@@ -6622,7 +6622,9 @@ impl LibraryScanner {
         let affected = self.scoped_libraries(&folders, scope, also_path).await?;
         if affected.is_empty() {
             if scope.is_item_refresh() {
-                tracing::warn!(
+                // debug: a scheduled task refreshes one item or series at a time, so this
+                // is O(items) (LOGGING.md §1).
+                tracing::debug!(
                     paths = ?roots,
                     "item refresh: no library location or folder under the root holds the path; nothing refreshed"
                 );
@@ -6759,7 +6761,7 @@ impl LibraryScanner {
                 .any(|location| inside.iter().any(|path| path_is_under(path, location)));
             if holds {
                 tracing::debug!(
-                    path = ?library.locations,
+                    locations = ?library.locations,
                     "item refresh: a library holds another path of this refresh under the \
                      folder outside every library; the folder is not planned"
                 );
