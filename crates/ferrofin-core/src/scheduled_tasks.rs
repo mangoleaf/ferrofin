@@ -351,7 +351,8 @@ pub struct FerrofinTaskManager {
     localization: Arc<Mutex<Option<Arc<dyn ferrofin_traits::localization::LocalizationManager>>>>,
     /// Set by [`shutdown`](Self::shutdown): no run starts after it, and the
     /// scheduler fires nothing (upstream's disposed worker, its triggers
-    /// disposed). Written and read under the `tasks` lock.
+    /// disposed). Written and read under the `tasks` lock; the queue's drain
+    /// also reads it, where `claim` refusing is the guarantee.
     shut_down: Arc<AtomicBool>,
 }
 
@@ -993,8 +994,19 @@ impl FerrofinTaskManager {
     /// from another trigger takes a library change's place), and starts
     /// those tasks that are idle. It runs in the completing worker's context, so a
     /// started run inherits that worker's culture scope like upstream's.
+    ///
+    /// A request for a task that is still busy stays queued for the end of
+    /// the run holding it, which drains again. Upstream drops it, which loses
+    /// it whenever this drain is not that run's: another task's run ended, or
+    /// a newer run took the task between the finished run going Idle and this
+    /// drain (a Live TV write's guide refresh, a library change's scan).
     fn drain_busy_queue(&self) {
         let mut queue = lock(&self.busy_queue);
+        // Nothing starts after a shutdown; dropped here, its refusals stay out of the log.
+        if self.shut_down.load(Ordering::Acquire) {
+            queue.clear();
+            return;
+        }
         let mut requests: Vec<QueuedRun> = Vec::new();
         while let Some(request) = queue.pop_front() {
             match requests.iter_mut().find(|(key, ..)| *key == request.0) {
@@ -1007,11 +1019,15 @@ impl FerrofinTaskManager {
             }
         }
         for (key, trigger, max_runtime_ticks) in requests {
-            let idle = lock(&self.tasks)
-                .get(&key)
-                .is_some_and(|reg| reg.state == TaskState::Idle);
-            if idle && let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
-                tracing::warn!(task = key, %error, "queued task failed to start");
+            let state = lock(&self.tasks).get(&key).map(|reg| reg.state);
+            match state {
+                Some(TaskState::Idle) => {
+                    if let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
+                        tracing::warn!(task = key, %error, "queued task failed to start");
+                    }
+                }
+                Some(_) => queue.push_back((key, trigger, max_runtime_ticks)),
+                None => {}
             }
         }
     }
@@ -1273,7 +1289,8 @@ impl FerrofinTaskManager {
                 .collect()
         };
         // `claim` refusing is the guarantee; clearing the queue (and the
-        // sweep's early return) keeps those refusals out of the log.
+        // sweep's and the drain's early returns) keeps those refusals out of
+        // the log.
         lock(&self.busy_queue).clear();
         // Every run is cancelled before any is waited on, so the runs stop
         // together rather than one wait after another. The token goes after
@@ -2836,6 +2853,27 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1, "nothing starts beside it");
         wait_for_runs(&runs, 2).await;
         assert_eq!(mgr.get("counted-gated").unwrap().state, TaskState::Running);
+        gate.notify_one();
+    }
+
+    /// A busy task's request waits for that task's own run to end: another
+    /// task's run ending first drains the queue without dropping it.
+    #[tokio::test]
+    async fn a_busy_tasks_request_outlasts_another_tasks_run_ending() {
+        let (mgr, runs, gate) = counted_gated();
+        mgr.register(Arc::new(CountingTask {
+            runs: Arc::new(AtomicU32::new(0)),
+            fail: false,
+            hidden: false,
+        }));
+        mgr.queue("counted-gated").expect("started");
+        wait_for_runs(&runs, 1).await;
+        mgr.queue_scheduled("counted-gated", "schedule", None)
+            .expect("queued");
+        mgr.run_now("counting").await.expect("the other task's run");
+
+        gate.notify_one();
+        wait_for_runs(&runs, 2).await;
         gate.notify_one();
     }
 
