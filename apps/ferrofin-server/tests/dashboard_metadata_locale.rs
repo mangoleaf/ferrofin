@@ -3406,6 +3406,12 @@ async fn seed_by_name_locale_items(
                 type_: format!("MediaBrowser.Controller.Entities.{kind}"),
                 name: Some(format!("Locale {kind}")),
                 is_folder: kind == "Movies.BoxSet",
+                // Refreshed just now, so polling GET /Items/{id} starts no
+                // on-demand person refresh (RefreshOnDemandIfNeeded) beside the
+                // test's own. When one ran first it saved the overview, and the
+                // test's replaceAllImages refresh then cleared the images before
+                // fetching them again: the poll saw the overview with no image.
+                date_last_refreshed: Some(chrono::Utc::now()),
                 ..Default::default()
             }])
             .await
