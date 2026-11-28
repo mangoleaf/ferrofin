@@ -153,7 +153,10 @@ pub enum ScanTarget {
     /// (`ProviderManager.RefreshSingleItem`, a non-folder's `RefreshItem`):
     /// a movie's, an episode's, a track's refresh, or an Identify of one. A
     /// file that is gone is never removed by it — upstream's item refresh
-    /// deletes nothing — and it runs no library-wide closing pass.
+    /// deletes no item — and it runs no library-wide closing pass. It finds
+    /// the item's extras in the folder it sits in again, as upstream's
+    /// `RefreshedOwnedItems` → `RefreshExtras` does, and removes the stored
+    /// ones whose files are gone.
     Items(Vec<String>),
     /// `ProviderManager.RefreshArtist`: the CHILDREN of `folders` — the
     /// artist folders the artist's credited albums sit under — and the
@@ -640,14 +643,17 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// - a direct builder (`GetMovieMovies`, `GetTvSeries`, `GetBooks`, and
     ///   the other builders that select items without Folder's policy) sets
-    ///   its own kinds and recursion, if it has any, and reports the view
-    ///   itself, with no Folder policy;
+    ///   its own kinds, recursion, filters, order and limit, if it has any,
+    ///   and reports the view itself, with no Folder policy;
+    ///   `GetMovieCollections` clears the parent and reports none;
     /// - a `movies` or `tvshows` view browsed recursively runs Folder's
     ///   recursive query, with the view's default kinds when the request
     ///   names none, and reports the kind of the folder it shows (the view's
     ///   own when there is none), with Folder policy. Browsed without
     ///   `recursive` it is left as asked and reports itself, with no Folder
-    ///   policy;
+    ///   policy: [`Self::query_items`] then lists its sub-views
+    ///   (`GetMovieFolders`, `GetTvView`), as it lists a genres view's genre
+    ///   views;
     /// - any other view reports the kind of the folder it shows, with Folder
     ///   policy unless that folder is a channel or in one. A non-recursive
     ///   browse, any browse of a Season, and any browse of a playlists folder
