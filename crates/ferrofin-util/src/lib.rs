@@ -24,6 +24,7 @@
 
 #[cfg(feature = "tokio")]
 pub mod change_watch;
+pub mod code_page;
 pub mod composite_format;
 pub mod current_culture;
 pub mod directory_path;
