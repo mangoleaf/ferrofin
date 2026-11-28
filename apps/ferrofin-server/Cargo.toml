@@ -138,9 +138,9 @@ homepage = "https://github.com/mangoleaf/ferrofin"
 description = """Jellyfin-compatible media server written in Rust
 Ferrofin serves the Jellyfin HTTP API, so existing Jellyfin web, mobile and
 TV clients connect to it unchanged. It can adopt an existing Jellyfin
-database in place. Adoption is one-way: Ferrofin keeps a
-jellyfin.db.pre-ferrofin backup, then migrates the database, which may not
-open under Jellyfin again. This package installs the server, a systemd
+database in place, keeping a jellyfin.db.pre-ferrofin backup, and export
+a stopped data directory back to Jellyfin's docker image with
+ferrofin-server export-jellyfin. This package installs the server, a systemd
 unit, configuration and the service user; ffmpeg and the web client come
 from jellyfin-ffmpeg8 and jellyfin-web."""
 # The glibc floor is enforced: release.yml builds against GLIBC_FLOOR and fails

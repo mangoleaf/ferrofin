@@ -126,10 +126,6 @@ pub enum Command {
     /// Copy a stopped data directory and a snapshot of its database into a
     /// new directory, with its configuration as the XML Jellyfin reads,
     /// leaving the source untouched.
-    // Hidden from `--help` (the man page's synopsis still shows a generic
-    // `[subcommands]`) until the round trip is proven on every route: the export still lacks the removal of Ferrofin's
-    // own objects (gl-1553) and the remaining source generations (gl-1551, gl-1552); gl-1570 documents it.
-    #[command(hide = true)]
     ExportJellyfin(crate::export_cmd::ExportJellyfinArgs),
 }
 
@@ -2798,6 +2794,11 @@ mod tests {
             Cli::try_parse_from(["ferrofin-server", "export-jellyfin"]).is_err(),
             "--out is required"
         );
+        // The documented way back to Jellyfin (docs/INSTALL.md) is listed in `--help`.
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        assert!(help.contains("export-jellyfin"), "{help}");
     }
 
     #[test]
