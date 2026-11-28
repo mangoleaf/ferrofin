@@ -8,7 +8,7 @@ By contributing you agree your work is licensed under the same terms.
 
 ## Development setup
 
-Rust workspace, edition 2024, toolchain pinned to **1.100.0** (stable — see
+Rust workspace, edition 2024, toolchain pinned to **1.100.1** (stable — see
 `rust-toolchain.toml`, which rustup honors automatically). The build also needs a C
 compiler, **cmake**, **curl**, and on x86-64 **nasm**, for libjpeg-turbo:
 `scripts/libjpeg-turbo.sh` downloads the official release it pins, checks its SHA-256 and builds

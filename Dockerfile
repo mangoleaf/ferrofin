@@ -71,7 +71,7 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
 FROM ${WEB_IMAGE} AS web
 
 # ── server binary ───────────────────────────────────────────────────────
-FROM rust:1.100.0-trixie AS build
+FROM rust:1.100.1-trixie AS build
 # cmake builds libjpeg-turbo (scripts/libjpeg-turbo.sh, below), and nasm assembles its
 # x86-64 SIMD (the script fails the build without it; arm64 uses Neon intrinsics).
 RUN apt-get update \
