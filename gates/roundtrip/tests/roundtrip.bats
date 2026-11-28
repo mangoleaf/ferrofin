@@ -52,9 +52,16 @@ scratch_repo() { # scratch_repo <gates>: the gates, and what the run reads from 
   cp "$1/../crates/ferrofin-db/src/export/classify.rs" "$export/"
 }
 
-teardown() { # no fake server outlives its test
-  local pid
+teardown() { # no fake server outlives its test, and a test that failed names every check its runs failed, and why
+  local pid results
   for pid in "$TMP"/state/*.pid; do [ ! -f "$pid" ] || kill "$(cat "$pid")" 2>/dev/null || true; done
+  [ -z "${BATS_TEST_COMPLETED:-}" ] || return 0
+  # bats prints this with the failure; the run's results.jsonl goes with the test's directory
+  for results in "$TMP"/*/results.jsonl "$TMP"/gates/runs/*/results.jsonl; do
+    [ ! -f "$results" ] || jq -r --arg work "${results#"$TMP"/}" \
+      'select(.event == "check" and .verdict == "FAIL") | "\($work): \(.fixture) \(.stage)|\(.check) FAILED: \(.detail)"' \
+      "$results" || true
+  done
 }
 
 run_gate() { # run_gate <work> [args…]: run.sh on the fake fixtures and the fake docker
@@ -448,7 +455,7 @@ EOS
   check="it ran the code migrations it runs on the source, and no schema migration"
   [ "$(jq -r --arg c "$check" 'select(.event == "check" and .check == $c) | .verdict' "$TMP/w/results.jsonl")" = FAIL ]
   # the one check that failed: Jellyfin started and answered as Ferrofin did
-  [ "$(jq -r 'select(.event == "check" and .verdict == "FAIL") | .check' "$TMP/w/results.jsonl")" = "$check" ]
+  [ "$(failed "$TMP/w")" = "Jellyfin|$check" ]
 }
 
 @test "run.sh: an export that leaves to run a code migration it should record as applied fails the 10.11.8 route, naming it" {
