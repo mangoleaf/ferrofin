@@ -546,7 +546,8 @@ fn write_property(
     key: &str,
     tables: &Tables,
 ) {
-    // A JSON null, which no writer stores (both leave a null out), reads as none.
+    // A JSON null reads as none: Jellyfin leaves a null out, and Ferrofin's probe stores one
+    // for a key it cleared (`DefaultVideoStreamIndex`, `Timestamp`).
     let stored = data.get(name).filter(|value| !value.is_null());
     match source {
         Source::Data(shape) => write_stored(out, name, shape, stored),
@@ -1157,6 +1158,12 @@ mod tests {
             // a stale list of another file's subtitle, no external stream; sorted keys; a collection
             ("A2", MOVIE, Some(r#"{"AdditionalParts":[],"CollectionName":"Saga","Container":"mkv","DefaultVideoStreamIndex":0,"ExtraIds":[],"HasSubtitles":false,"LinkedChildren":[],"SubtitleFiles":["/media/other.srt"],"VideoType":"VideoFile"}"#), Some(61963), 320, 180, None,
              Some(format!(r#"{{"TmdbCollectionName":"Saga","AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"DefaultVideoStreamIndex":0,"VideoType":"VideoFile",{video_tail}}}"#))),
+            // an M2TS's timestamp as the probe stores it, written where Jellyfin 12.4 wrote it for
+            // the same file (but its `DateLastSaved`); a timestamp the probe cleared is left out
+            ("A10", MOVIE, Some(r#"{"AdditionalParts":[],"Container":"ts","DefaultVideoStreamIndex":0,"HasSubtitles":false,"LocalAlternateVersions":[],"Timestamp":"Valid","VideoType":"VideoFile"}"#), Some(61440), 320, 240, None,
+             Some(r#"{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"Timestamp":"Valid","SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"DefaultVideoStreamIndex":0,"VideoType":"VideoFile","Size":61440,"Container":"ts","IsHD":false,"IsShortcut":false,"Width":320,"Height":240,"DateLastSaved":"2026-11-27T14:48:01.903005Z","RemoteTrailers":[]}"#.to_owned())),
+            ("A11", MOVIE, Some(r#"{"Container":"mkv","Timestamp":null,"VideoType":"VideoFile"}"#), Some(61963), 320, 180, None,
+             Some(format!(r#"{{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"VideoType":"VideoFile",{video_tail}}}"#))),
             ("A3", "MediaBrowser.Controller.Playlists.Playlist", Some(r#"{"OpenAccess":false,"OwnerUserId":"747E95ED-3A7B-47BC-8135-E597606D4F73","PlaylistMediaType":"Video","Shares":[{"CanEdit":true,"UserId":"24b5faf9115c4796be5345382afae25f"}]}"#), None, 0, 0, None,
              Some(format!(r#"{{"OwnerUserId":"747e95ed3a7b47bc8135e597606d4f73","OpenAccess":false,"Shares":[{{"UserId":"24b5faf9115c4796be5345382afae25f","CanEdit":true}}],"PlaylistMediaType":"Video","IsRoot":false,{tail}}}"#))),
             ("A4", "MediaBrowser.Controller.Entities.Movies.BoxSet", Some(r#"{"LibraryFolderIds":["becdaa9a51902a2f8ea07296dcf217e3"]}"#), None, 0, 0, None,
@@ -1222,16 +1229,17 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 12);
+        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 14);
         for (id, .., expected) in &cases {
             assert_eq!(data(&mut conn, id).await, *expected, "{id}");
         }
         assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
     }
 
-    /// Rows of shapes no writer means to store: `Data` that is not JSON or not
-    /// an object reads as a new item's (Jellyfin's deserialiser fails it), a
-    /// JSON null as none, Ferrofin's `CollectionName` before a stale
+    /// Rows of odd shapes: `Data` that is not JSON or not an object, which no
+    /// writer means to store, reads as a new item's (Jellyfin's deserialiser
+    /// fails it), a JSON null (Ferrofin's probe stores one for a key it
+    /// cleared) as none, Ferrofin's `CollectionName` before a stale
     /// `TmdbCollectionName`, the nil `Guid` as Jellyfin writes it for a
     /// `Guid` (zeros) and a `Guid?` (null); ids in other cases still find
     /// their streams and links; and a database without the stream, link and
