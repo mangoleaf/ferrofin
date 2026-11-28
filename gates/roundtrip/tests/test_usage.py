@@ -73,7 +73,7 @@ class UsageStage(unittest.TestCase):
                        "members Playlist Round trip playlist renamed = Movie 3,Movie 2",
                        "collection BoxSet 2 Round trip collection", "members BoxSet Round trip collection = Movie 4,Movie 5",
                        "image BoxSet Round trip collection Primary", "image Playlist Round trip playlist renamed -",
-                       "item Round trip edited movie lock=1 fields=Name,Overview overview=37",
+                       "item Round trip edited movie lock=1 fields=Name,Overview overview=37 custom=R",
                        f"shares synthetic-adult {SHARED_NAME} = -",
                        "shares synthetic-adult Round trip playlist renamed = error=403",
                        f"entries synthetic-adult {PRIVATE_NAME} = -",
