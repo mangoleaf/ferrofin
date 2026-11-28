@@ -2239,6 +2239,10 @@ fn _assert_object_safe_user_manager(_: &dyn UserManager) {}
 #[async_trait]
 pub trait UserDataSaveListener: Send + Sync {
     /// Handles a successfully persisted write. Listener failures must not undo it.
+    ///
+    /// The user-data manager polls this once inline, as the event fires, and
+    /// runs whatever is left in a detached task, which can outlast the request:
+    /// decide on any live setting before the first await that can pend.
     async fn user_data_saved(
         &self,
         user_id: Uuid,
