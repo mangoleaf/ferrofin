@@ -1216,6 +1216,7 @@ pub async fn build_app_state(
             // A lockout is a dashboard Alert, not just a log line, and every
             // password change writes its entry (`UserPasswordChangedLogger`).
             .with_activity(Arc::clone(&activity))
+            .with_localization(Arc::clone(&localization))
             // A rename or policy save is announced (`UserUpdated`).
             .with_events(Arc::clone(&event_manager))
             // Resolves each user's CastReceiverId against the configured
@@ -2443,7 +2444,8 @@ pub async fn build_app_state(
         )
         .with_virtual_folders(Arc::clone(&virtual_folders))
         .with_self_writes(Arc::clone(&self_writes_guard))
-        .with_activity(Arc::clone(&activity)),
+        .with_activity(Arc::clone(&activity))
+        .with_localization(Arc::clone(&localization)),
     );
     let subtitle_downloader = Arc::new(
         ferrofin_core::subtitle_downloader::SubtitleDownloader::new(
@@ -2955,6 +2957,7 @@ pub async fn build_app_state(
     // concrete bus and spawn the async send so publication never blocks.
     {
         use ferrofin_model::session::SessionMessageType;
+        use ferrofin_traits::localization::LocalizationManager as Localizer;
         let forward = |bus: &FerrofinEventManager,
                        event: &'static str,
                        message_type: SessionMessageType,
@@ -3020,13 +3023,15 @@ pub async fn build_app_state(
 
         // Session start/end also land in the dashboard's activity feed — the
         // bulk of what Jellyfin's feed shows (port of the SessionStartedLogger
-        // / SessionEndedLogger event consumers).
+        // / SessionEndedLogger event consumers). `template` formats the entry's
+        // name from the user and the device, in the server UI culture.
         let log_session_event =
             |bus: &FerrofinEventManager,
              event: &'static str,
              type_: &'static str,
-             template: fn(&str, &str) -> String| {
+             template: fn(&dyn Localizer, &str, &str) -> String| {
                 let activity = Arc::clone(&activity);
+                let localization = Arc::clone(&localization);
                 bus.subscribe(
                     event,
                     Arc::new(move |payload: &str| {
@@ -3043,15 +3048,15 @@ pub async fn build_app_state(
                         let user_id = (!session.user_id.is_nil()).then_some(session.user_id);
                         let device = session.device_name.unwrap_or_default();
                         let entry = ferrofin_traits::activity::ActivityLogCreate {
-                            name: template(&user_name, &device),
+                            name: template(localization.as_ref(), &user_name, &device),
                             type_: type_.to_owned(),
                             user_id,
                             // `LabelIpAddressValue`, formatted whatever the
                             // endpoint: a session with none (Quick Connect's)
                             // gets a bare "IP address: ", as upstream's does.
-                            short_overview: Some(format!(
-                                "IP address: {}",
-                                session.remote_end_point.as_deref().unwrap_or_default()
+                            short_overview: Some(localization.format_server_localized(
+                                "LabelIpAddressValue",
+                                &[session.remote_end_point.as_deref().unwrap_or_default()],
                             )),
                             ..Default::default()
                         };
@@ -3080,13 +3085,13 @@ pub async fn build_app_state(
             &event_bus,
             "SessionStarted",
             "SessionStarted",
-            |user, device| format!("{user} is online from {device}"),
+            |l, user, device| l.format_server_localized("UserOnlineFromDevice", &[user, device]),
         );
         log_session_event(
             &event_bus,
             "SessionEnded",
             "SessionEnded",
-            |user, device| format!("{user} has disconnected from {device}"),
+            |l, user, device| l.format_server_localized("UserOfflineFromDevice", &[user, device]),
         );
         // Port of `AuthenticationSucceededLogger`. It lives here, on the same
         // awaited bus, rather than in the `/Users/AuthenticateByName` handler:
@@ -3099,12 +3104,14 @@ pub async fn build_app_state(
             &event_bus,
             "AuthenticationSucceeded",
             "AuthenticationSucceeded",
-            |user, _device| format!("{user} successfully authenticated"),
+            |l, user, _device| {
+                l.format_server_localized("AuthenticationSucceededWithUserName", &[user])
+            },
         );
         // Port of `PlaybackStartLogger` / `PlaybackStopLogger`, on the same
         // awaited bus, so every route that reports playback (the obsolete
         // `/PlayingItems/{itemId}` forms included) writes its entry.
-        ferrofin_core::playback_activity::subscribe(&event_bus, &activity);
+        ferrofin_core::playback_activity::subscribe(&event_bus, &activity, &localization);
     }
 
     // These two maintenance tasks gate on active playback, so they register
@@ -3558,6 +3565,7 @@ pub async fn build_app_state(
             Arc::clone(&extension_cx.external_identities),
             Arc::clone(&state.sessions),
             Arc::clone(&state.activity),
+            Arc::clone(&state.localization),
             config.published_url.clone(),
         )
         .with_quick_connect(Arc::clone(&state.quick_connect))
