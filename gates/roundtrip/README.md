@@ -412,6 +412,12 @@ videos <names>                                                 the videos the pr
 stream <movie> <status> bytes=<n> sha256=<hex>                 the first movie by sort name played directly
                                                                 (/Videos/<id>/stream?static=true): the first 64 KiB
                                                                 of its file, how many came and their hash
+subviews <view> = <name>/<type>/<id>=<total>,…                 each movies or TV view the probed account lists
+                                                                with presetViews (its shadow views): the sub-views
+                                                                its browse without Recursive lists, in that order
+                                                                (the server writes them as it lists them, so
+                                                                Jellyfin reads Ferrofin's rows), and how many items
+                                                                each lists
 ```
 
 Lists inside a line are sorted unless they say otherwise. The sign-in probes write device rows, tokens and
