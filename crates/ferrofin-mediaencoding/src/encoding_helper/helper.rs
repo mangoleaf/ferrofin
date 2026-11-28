@@ -1025,6 +1025,24 @@ fn codec_specific_quality_args(
                 let level = x.wrapping_mul(10).wrapping_add(y);
                 let _ = write!(param, " -level {level}");
             }
+        } else if video_encoder.eq_ignore_ascii_case("hevc_qsv") {
+            // hevc_qsv takes the HEVC `general_level_idc` divided by 3, so the
+            // clamped 150 is spelled `-level 50`. Emitting `150` here makes
+            // the encoder fail at open with "some encoding parameters are not
+            // supported by the QSV runtime" (exit 218). Port of Jellyfin's
+            // `GetVideoQualityParam` arm, `hevc_qsv use -level 51 instead of
+            // -level 153`; the clamp runs first, so only 0..150 is divided.
+            if let Some(hevc_level) = invariant_float::parse::<f64>(&level) {
+                // The clamp above caps HEVC at 150, so the division lands in
+                // 0..=50; a wider value cannot reach here, and one that does
+                // is dropped rather than passed on.
+                let scaled = (hevc_level / 3.0).round();
+                // A rounded `f64` prints without a fraction, so this writes
+                // "-level 50", not "-level 50.0".
+                if scaled.is_finite() && (0.0..=51.0).contains(&scaled) {
+                    let _ = write!(param, " -level {scaled}");
+                }
+            }
         } else if is_nvenc_encoder(video_encoder) {
             // NVENC gets NO level. It cannot adjust one, so an unreachable
             // level is a hard failure rather than a clamp: real ffmpeg answers
@@ -3170,6 +3188,38 @@ mod tests {
         let param =
             helper(vec![]).video_quality_param(&state, "libsvtav1", &opts, EncoderPreset::veryfast);
         assert!(param.contains(expected), "{param}");
+    }
+
+    #[rstest]
+    // Jellyfin's `GetVideoQualityParam` divides the (already clamped) HEVC
+    // level by 3 for hevc_qsv, so the clamp's 150 reaches ffmpeg as `-level
+    // 50`. Emitting 150 fails the encoder at open on an Intel iGPU with
+    // "some encoding parameters are not supported by the QSV runtime" (exit
+    // 218); measured against ffmpeg 8.1.3-Jellyfin on an iHD driver.
+    #[case("150", " -level 50")]
+    #[case("153", " -level 50")]
+    #[case("120", " -level 40")]
+    #[case("51", " -level 17")]
+    #[case("5.1", " -level 2")]
+    fn video_quality_param_remaps_the_hevc_level_for_hevc_qsv(
+        #[case] requested: &str,
+        #[case] expected: &str,
+    ) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("hevc".to_owned());
+        state.base_request.level = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param =
+            helper(vec![]).video_quality_param(&state, "hevc_qsv", &opts, EncoderPreset::veryfast);
+        assert!(param.contains(expected), "{param}");
+        assert!(!param.contains(" -level 150"), "{param}");
+        // `-level` must appear at most once: the generic arm would otherwise
+        // also emit the raw clamp value.
+        assert_eq!(
+            param.matches(" -level ").count(),
+            usize::from(!expected.is_empty()),
+            "{param}"
+        );
     }
 
     #[test]

@@ -2146,6 +2146,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              where a quote inside ends the value. A disc-rip playlist file whose path holds a \
              line break is refused, since the concat demuxer would read the rest as \
              directives; upstream writes it. Jellyfin bugs not ported.",
+            "The output quality arguments are split differently from upstream but land the \
+             same: `video_quality_param_with` (helper.rs) builds the preset, bitrate, \
+             profile and level block that upstream's `GetVideoQualityParam` returns, and \
+             `codec_specific_quality_args` holds its level and x264/x265 tail. The level \
+             reaches each hardware encoder in the form it takes: `hevc_qsv` divides the \
+             clamped HEVC level by 3, as upstream's `hevc_qsv use -level 51 instead of \
+             -level 153` arm does (v12.4 EncodingHelper.cs:2337-2344), so the clamp's 150 \
+             is passed as `-level 50`; `av1_qsv` and `libsvtav1` repack it two-bits-minor, \
+             and NVENC gets none (both upstream's arms). Before this row, the hevc_qsv arm \
+             was missing: the clamp's integer 150 reached ffmpeg verbatim, which the QSV \
+             runtime refuses at encoder open (`some encoding parameters are not supported \
+             by the QSV runtime`, exit 218), so every HEVC transcode to that encoder failed. \
+             Port of the missing upstream arm (gl-2001).",
         ],
     },
     VerifiedSubsystem {
