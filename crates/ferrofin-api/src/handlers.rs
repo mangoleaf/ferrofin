@@ -9022,14 +9022,16 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in
 /// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
 /// entries), the playback stop and the subtitle download. The other writers
-/// it reaches (`POST /Users/New`, `DELETE /Users/{userId}`, the SessionEnded
-/// of `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
+/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
+/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
 /// no `VERIFIED` row yet; it applies to them too.
 const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
      the server's UICulture (Cornish LabelIpAddressValue and \
      SubtitleDownloadFailureFromForItem; Malayalam SubtitleDownloadFailureFromForItem, \
      UserCreatedWithName, UserDeletedWithName and UserStoppedPlayingItemWithValues; Maltese \
-     AuthenticationSucceededWithUserName, which names an argument upstream does not pass) is \
+     AuthenticationSucceededWithUserName, which names an argument upstream does not pass; Pirate \
+     UserStoppedPlayingItemWithValues, whose last item is unclosed) is \
      written from the en-US template; upstream's string.Format throws FormatException there and \
      the entry is never written, as a live 12.4 set to kw shows. Jellyfin bug not ported.";
 
