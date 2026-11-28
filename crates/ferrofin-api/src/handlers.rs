@@ -1612,7 +1612,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    DateLastRefreshed, a new item with no row takes its descendants along, a \
                    refresh of an item or folder ends with that item's own failure) and \
                    scan_item (the row is saved unstamped, and its stamp written after what \
-                   hangs off it, unless a cancel cut that short) \
+                   hangs off it, unless a cancel cut that short; a stored album records the \
+                   children-derived tags its save owes, FerrofinPendingChildMetadata, before \
+                   the first write, and the music pass, refresh_music, clears the record once \
+                   it has derived them, so a scan stopped between the two leaves the next scan \
+                   to derive them) \
                    ← parent_row (a failed read counts as \
                    no row, once per pass) ← sync_series_name (FindSeriesName), \
                    sync_season_name, remember_series_folder, locale_parent (GetParents, \
@@ -1632,14 +1636,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPreferredMetadataLanguage, GetPreferredMetadataCountryCode, GetParents), \
                    MediaBrowser.Providers/Manager/ProviderManager.cs (RefreshItem), \
                    MediaBrowser.Providers/Manager/MetadataService.cs (RefreshMetadata, \
-                   UpdatePremiereDate), \
+                   BeforeSave, UpdateMetadataFromChildren, UpdatePremiereDate), \
+                   MediaBrowser.Controller/Entities/Audio/MusicAlbum.cs \
+                   (RefreshAllMetadataInternal), \
+                   MediaBrowser.Providers/Music/AlbumMetadataService.cs \
+                   (UpdateMetadataFromChildren), \
                    MediaBrowser.Controller/Entities/TV/Season.cs (FindSeriesName, GetLookupInfo, \
                    Series, GetEpisodes), \
                    MediaBrowser.Providers/TV/SeasonMetadataService.cs \
                    (EnableUpdatingPremiereDateFromChildren, GetChildrenForMetadataUpdates), \
                    MediaBrowser.Controller/Entities/BaseItem.cs (GetParentalRatingScore) and \
                    MediaBrowser.Providers/TV/EpisodeMetadataService.cs (BeforeSaveInternal)",
-        date: "2026-11-15",
+        date: "2026-11-27",
         divergences: &[
             "An item whose parent chain cannot be read is scored from its own rating and \
              country, an ancestor's custom rating not counting, else takes the score stored on \
@@ -1673,6 +1681,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A new item that fails before its first save has no row until the next scan, \
              where upstream's CreateItems and first-refresh save keep one, so a new folder \
              that fails takes its descendants with it for this scan.",
+            "A stored album the walk saved for a change of its own (a new local image) shows \
+             that change with its old children-derived tags until its music pass derives \
+             them, and until the next scan's music pass when the scan stops first, where \
+             upstream validates the image and derives the tags in one RefreshMetadata: its \
+             stopped scan has saved neither, and its next scan saves both. Fix path: refresh \
+             an album after its tracks in the walk, as MusicAlbum.RefreshAllMetadata does, so \
+             its save and its derivation are one write (the walk plans an album before its \
+             tracks, which is why the music pass derives it today).",
+            "A track whose refresh changed something does not make its album's refresh a full \
+             one, as MusicAlbum.RefreshAllMetadataInternal does (childUpdateType > None), so \
+             a retagged or added track leaves its album's children-derived tags as they were \
+             until the album's own save or full refresh. Fix path: gl-2002.",
             "A stored folder that fails leaves its children to refresh, where \
              RefreshChildMetadata does not recurse into a folder that threw, because the \
              flat walk has already planned them and a persistent failure on a season must \
@@ -2196,8 +2216,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (BuildLeafIsPlayedFilter), src/Jellyfin.Database/\
                    Jellyfin.Database.Implementations/DescendantQueryHelper.cs \
                    (GetAllDescendantIds) and MediaBrowser.Controller/Entities/Folder.cs \
-                   (IsPlayed)",
-        date: "2026-11-20",
+                   (IsPlayed). And the played state of a folder's played/total counts \
+                   (UnplayedItemCount, PlayedPercentage, Played): item_count_service.rs \
+                   get_played_and_total_count_batch (folder_played_count_query, and \
+                   WHOLE_SERVER_PLAYED_COUNT_SQL for the AggregateFolder), \
+                   get_played_and_total_count and \
+                   get_played_and_total_count_from_linked_children (translate_query.rs \
+                   build_leaf_played_and_total_query), each leaf through push_is_played_by, \
+                   compared with Jellyfin.Server.Implementations/Item/ItemCountService.cs \
+                   (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
+                   DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
+                   counted is not part of this row",
+        date: "2026-11-26",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
@@ -2906,13 +2936,25 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    merges on by the pass's shouldReplace (on a scan or under \
                    ReplaceAllMetadata its values win, on a FullRefresh without it the owner's), \
                    and copy_owner_metadata_to_extras leaves those extras \
-                   (OwnerExtrasRefresh::titled) as they were saved. Compared with \
-                   RefreshMetadata, EnableUpdateMetadataFromChildren, \
-                   SeasonMetadataService.UpdateMetadataFromChildren and SaveIsVirtualItem, \
-                   Series.RefreshAllMetadataInternal and Folder.RefreshAllMetadataForContainer, \
+                   (OwnerExtrasRefresh::titled) as they were saved. \
+                   The generated Primary of a row a scan \
+                   refreshes (a music or photo album, a folder, a playlist file) is drawn in \
+                   its closing passes as the last of its providers (ferrofin-core \
+                   dynamic_images.rs refresh_rows_between), which writes the \
+                   DateLastRefreshed stamp the walk (library_scan.rs ItemPass::draw_pending) \
+                   or an album's music pass (library_scan/music.rs MusicRefresh::draw) left \
+                   it, withheld when the draw failed (RunCustomProvider's Failures), and \
+                   on an ImageUpdate makes the row's repository save (SaveInternal's \
+                   updateType > None: touch_item_updated moves DateLastSaved and announces \
+                   ItemUpdated) and runs its metadata savers (SaveItemAsync's \
+                   SaveMetadataAsync, library_scan.rs draw_refreshed_rows). Compared with \
+                   RefreshMetadata, RunCustomProvider, BaseDynamicImageProvider.FetchAsync, \
                    BaseItem.RefreshMetadata, RefreshedOwnedItems, RefreshExtras, \
                    RefreshMetadataForOwnedItem, \
                    Video.RefreshedOwnedItems, MediaSourceManager.GetPlaybackMediaSources, \
+                   EnableUpdateMetadataFromChildren, \
+                   SeasonMetadataService.UpdateMetadataFromChildren and SaveIsVirtualItem, \
+                   Series.RefreshAllMetadataInternal and Folder.RefreshAllMetadataForContainer, \
                    SaveItemAsync, LibraryManager.UpdatePeopleAsync, LibraryManager.GetPeople, \
                    BaseNfoSaver.AddCommonNodes, BaseXmlSaver.AddCommonNodesAsync, \
                    ApplySearchResult, \
@@ -2925,6 +2967,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    the answers merge field by field (gl-1813) are not part of this row.",
         date: "2026-11-26",
         divergences: &[
+            "A full refresh that changes nothing saves a row with a generated Primary for its \
+             DateLastRefreshed stamp before the closing pass draws it, so a draw that then \
+             fails leaves the row saved (DateLastSaved and Etag moved) without the stamp; \
+             upstream's failed provider drops the stamp-only save too. Fix path: gl-1993.",
             "A child of an identified item but a season or an episode (an album below an \
              identified artist, a box set the scan refreshes through the provider \
              manager) is looked up by its own ids, name and year; upstream's \
@@ -2976,7 +3022,20 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              refresh change the one cached BaseItem (LibraryManager.GetItemById): an edit \
              made after RefreshWithProviders' MergeData is saved with what the refresh \
              merged, and one made before it is merged by that rule, so an unlocked field \
-             the providers answer can replace it. Fix path: gl-1961.",
+             the providers answer can replace it. Fix path: gl-1968.",
+            "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
+             ProviderManager::lock_item_metadata only after its metadata and image \
+             providers, reads the row, its LockedFields and its ids again, and when an \
+             edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
+             lock) or any other writer changed them since its first read, merges again \
+             onto them with the answers it has (RefreshReplay), fetching nothing; a row \
+             deleted meanwhile is not saved back, and two refreshes of one item run one \
+             after the other (upstream's Identify refresh can run beside the queue's). \
+             Upstream merges onto the cached item \
+             when RefreshWithProviders' fetches return, so an edit made while its image \
+             providers run is saved as the edit wrote it there, and merged by the \
+             refresh's rule here, where an unlocked field the providers answer can \
+             replace it under a replacing mode.",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -9193,10 +9252,6 @@ const RESUME_DIVERGENCES: &[&str] = &[
     "BuildHasDescendantFilter's LinkedChildren arm is not emitted: the only folder kinds \
      the resumable rule applies to are Series and Season (_resumableFolderKinds), which \
      never have linked children, so the arm can never match.",
-    "A resumable Series or Season row's UnplayedItemCount / PlayedPercentage / Played \
-     count each leaf's own played row; v12.4's ItemCountService counts a leaf played \
-     through an alternate version (DescendantQueryHelper.IsPlayedBy). Fix path: the \
-     alternate-version arm in item_count_service's played statements (gl-441).",
     SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
     "The 400 (an API key with no userId, or a value the query binder cannot convert), \
      403 (another user's id without the administrator role) and 404 (a userId naming no \
