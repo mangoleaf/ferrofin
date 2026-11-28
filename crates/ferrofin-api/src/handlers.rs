@@ -8049,7 +8049,8 @@ pub const VERIFIED: &[Verified] = &[
                Folder.RefreshChildMetadata and IsLibraryFolderAccessible), another \
                folder's subtree (the folder, then ValidateChildren with the same options) \
                and a file's own path (RefreshSingleItem's metadata service), each as a scan \
-               through queue_refresh_scan; a music artist by artist_target \
+               through queue_refresh_scan but the AggregateFolder's, which \
+               queue_item_refresh spawns itself (spawn_scan); a music artist by artist_target \
                (RefreshArtist: the artist folders above its credited albums, found from \
                one read of the ancestors per album folder as MusicAlbum.GetMusicArtist \
                walks them, validate their children, then the artist refreshes); a box set, \

@@ -100,11 +100,12 @@
 //! - A library's or the root's refresh validates whole libraries the same
 //!   way, and also redraws the library tiles; the user root's reaches its
 //!   own image too, and the `AggregateFolder`'s its own and the user root's
-//!   ([`DynamicImageProviders::refresh_roots_between`]), then refreshes the
-//!   playlists of its `PlaylistsFolder` through the provider manager.
+//!   ([`DynamicImageProviders::refresh_roots_between`]).
 //!   The walk plans neither, so each is forced as its own refresh plan says
 //!   (`unwalked_refresh_plan`):
-//!   by the refresh's options, or by its own first or overdue refresh.
+//!   by the refresh's options, or by its own first or overdue refresh. The
+//!   `AggregateFolder`'s refresh then refreshes the playlists of its
+//!   `PlaylistsFolder` through the provider manager.
 //!
 //! Upstream's `GenresValidator`
 //! only refreshes genres it is seeing for the first time, so a genre whose
