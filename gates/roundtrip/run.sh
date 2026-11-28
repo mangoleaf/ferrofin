@@ -31,9 +31,10 @@
 #              with no unexpected error in the rest of its log; integrity_check and foreign_key_check clean;
 #              every library folder row Ferrofin stopped with is still there after that scan, with its
 #              DateCreated (checks_paths.py libraries). Then it starts again on the same file: ready, no
-#              migration, no unexpected error, the same answers, a clean stop. Its database is copied at the
-#              end of each window (its start, the gate's requests, its scan, the rest until its stop, its
-#              second start), and every row a window added, removed or changed must be explained by an entry
+#              migration, no unexpected error, the same answers, then a full metadata refresh of every library
+#              completes (api.py refresh-libraries), and a clean stop. Its database is copied at the end of each
+#              window (its start, the gate's requests, its scan, the rest until its stop, its second start, the
+#              full refresh), and every row a window added, removed or changed must be explained by an entry
 #              of allowlist.py (checks_db.py rows, rows-<window>.txt), which run.sh checks first.
 # Each route is a record in routes.sh: its fixture, the directories Ferrofin runs in, the media tree it mounts
 # and its kind (a scale route's time and size are recorded on its line, not gated). One PASS/FAIL line per
@@ -52,10 +53,10 @@
 # network share (refused). DIR defaults to the one build-fixtures.sh builds under $FERROFIN_GATES_DIR; the
 # work directory to $FERROFIN_GATES_DIR/runs/roundtrip-<id>, never reused.
 # Settings (environment): ROUNDTRIP_READY_TIMEOUT, the seconds a server may take to answer after its
-# start (default 300); ROUNDTRIP_SCAN_TIMEOUT, the seconds a library scan, a settle, the export or the
-# playlists' refresh may take (default 600, as the adoption gate's); ROUNDTRIP_STOP_TIMEOUT, the seconds a
-# TERM is given before docker kills the server (default 60); ROUNDTRIP_DOCKER_TIMEOUT, the seconds any other
-# docker call may take (default 120).
+# start (default 300); ROUNDTRIP_SCAN_TIMEOUT, the seconds a library scan, a settle, the export, the
+# playlists' or the libraries' refresh may take (default 600, as the adoption gate's); ROUNDTRIP_STOP_TIMEOUT,
+# the seconds a TERM is given before docker kills the server (default 60); ROUNDTRIP_DOCKER_TIMEOUT, the
+# seconds any other docker call may take (default 120).
 set -uo pipefail
 CALLER=$PWD
 SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/}
