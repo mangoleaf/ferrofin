@@ -3419,13 +3419,30 @@ async fn seed_by_name_locale_items(
 }
 
 async fn await_by_name_overview(api: &Api, id: uuid::Uuid, expected: &str) -> Value {
+    await_by_name(api, id, expected, false).await
+}
+
+/// As [`await_by_name_overview`], and also waits for the artwork an image
+/// refresh acquires. The image download and the `ImageTags.Primary` write are a
+/// later step than the overview's, so a caller that asserts on the tag needs
+/// both conditions in one poll: waiting only for the overview returns as soon
+/// as the metadata lands and races the image.
+async fn await_by_name_overview_and_image(api: &Api, id: uuid::Uuid, expected: &str) -> Value {
+    await_by_name(api, id, expected, true).await
+}
+
+async fn await_by_name(api: &Api, id: uuid::Uuid, expected: &str, image: bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let item = api.get(&format!("/Items/{id}")).await;
-        if item["Overview"] == expected {
+        if item["Overview"] == expected && (!image || item["ImageTags"]["Primary"].is_string()) {
             return item;
         }
-        assert!(Instant::now() < deadline, "expected {expected}: {item}");
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected}{}: {item}",
+            if image { " with a primary image" } else { "" }
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -3453,7 +3470,8 @@ async fn verify_by_name_metadata_languages(
         {
             requests.lock().unwrap().clear();
             api.post(&format!("/Items/{id}/Refresh?metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=true&replaceAllImages=true"), &Value::Null).await;
-            let item = await_by_name_overview(api, id, &format!("{label} {resolved}")).await;
+            let item =
+                await_by_name_overview_and_image(api, id, &format!("{label} {resolved}")).await;
             assert_eq!(
                 item["Id"]
                     .as_str()
