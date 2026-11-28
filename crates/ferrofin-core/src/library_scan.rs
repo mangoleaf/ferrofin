@@ -12880,9 +12880,9 @@ impl LibraryScanner {
     /// none of its episodes, or an end below its start). `None` too when a
     /// request for its group or one of its seasons failed, which TMDbLib
     /// throws out of `GetEpisodeAsync`, and when the series row cannot be
-    /// read for its order ([`series_display_order`](Self::series_display_order)),
-    /// as TheTVDB's episode lookup skips it: upstream's `Episode.GetLookupInfo`
-    /// has no series ids then, so `TmdbEpisodeProvider` asks nothing.
+    /// read for its order ([`series_display_order`](Self::series_display_order)):
+    /// upstream's `Episode.GetLookupInfo` has no series ids then, so
+    /// `TmdbEpisodeProvider` asks nothing.
     async fn fetch_tmdb_episode(
         &self,
         row: &BaseItemEntity,
@@ -12899,7 +12899,7 @@ impl LibraryScanner {
         let series_tmdb = lookup_series_tmdb_id(cache, lookup, &series_id)?;
         let language = lookup.tmdb_language();
         // A series row that cannot be read gives no order to look the episode
-        // up in, as for TheTVDB: upstream's lookup has no series ids then.
+        // up in: upstream's lookup has no series ids then.
         let order = self.series_display_order(cache, &series_id).await?;
         let group = self
             .episode_group_cached(cache, &series_id, series_tmdb, &order, language.as_deref())
@@ -15609,9 +15609,8 @@ impl LibraryScanner {
     /// `TmdbEpisodeImageProvider` asks `GetEpisodeAsync` in the series'
     /// display order with no language (`TmdbEpisodeImageProvider.cs:76`).
     /// `None` when the group request failed (TMDbLib throws there), or the
-    /// series row cannot be read for its order, as TheTVDB's child images
-    /// skip it (upstream's provider finds no series and asks nothing): the
-    /// provider offers nothing.
+    /// series row cannot be read for its order (upstream's provider finds no
+    /// series and asks nothing): the provider offers nothing.
     async fn tmdb_episode_image_numbers(
         &self,
         cache: &mut ArtworkCache,
@@ -15968,13 +15967,14 @@ impl LibraryScanner {
     /// The series' stored `DisplayOrder`, as the plugin's `SeriesDisplayOrder`
     /// carries it: raw, and empty when the row has none or no repository is
     /// attached. A row that fails to read answers `None`, and the caller skips
-    /// its TheTVDB lookup rather than guess an order that could fetch the
-    /// wrong episode: upstream gives a child of a series it cannot see no
-    /// `SeriesProviderIds` (`Episode.GetLookupInfo`), and the plugin answers
-    /// that with an empty result. No failure is counted, so this read no
-    /// longer keeps the child unstamped and refreshed again on every scan; a
-    /// transient read error costs the pass's children TheTVDB's answer until
-    /// a full refresh.
+    /// each lookup through the series (TheTVDB's for a child with no TheTVDB
+    /// id of its own, TheMovieDb's for an episode) rather than guess an order
+    /// that could fetch the wrong episode: upstream gives a child of a series
+    /// it cannot see no `SeriesProviderIds` (`Episode.GetLookupInfo`), and the
+    /// TheTVDB plugin answers such a child, without an id of its own, with an
+    /// empty result. No failure is counted, so this read no longer keeps the
+    /// child unstamped and refreshed again on every scan; a transient read
+    /// error costs the pass's children those answers until a full refresh.
     async fn series_display_order(&self, cache: &ArtworkCache, series_id: &str) -> Option<String> {
         if let Some(order) = cache.display_orders.get(series_id) {
             return Some(order.clone());

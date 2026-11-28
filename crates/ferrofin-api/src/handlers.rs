@@ -1622,7 +1622,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    apply_parental_rating_score and \
                    inherit_stored_rating; keep_stored_series_key; series_display_order \
                    (an unread series skips the TheTVDB lookups of its children with no \
-                   TheTVDB id of their own, counting no failure). Compared with \
+                   TheTVDB id of their own, and its episodes' TheMovieDb lookups, counting \
+                   no failure). Compared with \
                    MediaBrowser.Controller/Entities/TV/Episode.cs (GetLookupInfo), \
                    MediaBrowser.Controller/LibraryTaskScheduler/\
                    LimitedConcurrencyLibraryScheduler.cs (ProcessItem), \
@@ -3016,8 +3017,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    numbers; the scan keeps each group, and a series' miss or failed request, \
                    for the pass and at most TmdbClientManager's hour, by series, order and \
                    language (library_scan.rs episode_group_cached). In the scan, an episode \
-                   whose series row cannot be read is not looked up, as for TheTVDB: \
-                   upstream's lookup has no series ids then. The scan's lookup has its stored \
+                   whose series row cannot be read is not looked up: upstream's lookup has \
+                   no series ids then. The scan's lookup has its stored \
                    row's range end, else its file name's (under Replace all metadata the file \
                    name's first), never its NFO's (MergeNewData passes ids only). The same \
                    mapping serves TheMovieDb's episode image provider in the scan's image \

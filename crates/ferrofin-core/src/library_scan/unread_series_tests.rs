@@ -1,7 +1,7 @@
 //! The children of a series whose row cannot be read skip their TheTVDB
-//! lookups, and their episodes their TheMovieDb ones, without counting a
-//! failed request, so their refresh is stamped instead of repeated on every
-//! scan.
+//! lookups through it, and their episodes their TheMovieDb ones, without
+//! counting a failed request, so their refresh is stamped instead of repeated
+//! on every scan.
 
 use std::sync::Arc;
 
