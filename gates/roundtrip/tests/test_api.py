@@ -1,7 +1,8 @@
 """api.Server.settle against a stub whose scheduled tasks run for a while: it waits for two idle polls in a row,
 and gives up with a reason once its time is out. api.Server.refresh_playlists against the fake server: it waits until
 each playlist's DateLastRefreshed moved, and gives up with a reason once its time is out. api.Server.refresh_libraries
-the same, each library's folder row then waited for until every library reads Idle."""
+the same, each library's folder row then waited for until every library reads Idle. The fake server's copy: a poll
+reads it while a write is under way."""
 
 from contextlib import closing
 import shutil
@@ -71,6 +72,19 @@ class Served(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         return copy(tmp / "copy")
+
+
+class Copy(Served):
+    def test_a_poll_reads_the_copy_while_a_write_is_under_way(self):
+        # The copy is WAL, as Jellyfin's database is: in rollback mode a commit a busy disk held up past the poll's
+        # busy timeout failed the refresh's wait with "database is locked" (gl-2045).
+        db = api.database(self.copy())
+        with closing(sqlite3.connect(db)) as writer, closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True,
+                                                                             timeout=0)) as poll:
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.execute("UPDATE BaseItems SET DateLastRefreshed = '2026-02-02 00:00:00'")
+            self.assertEqual(poll.execute("SELECT count(*) FROM BaseItems WHERE DateLastRefreshed LIKE '2026-02-02%'")
+                             .fetchone(), (0,))
 
 
 class RefreshPlaylists(Served):

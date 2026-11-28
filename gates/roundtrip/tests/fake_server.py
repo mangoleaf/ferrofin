@@ -353,7 +353,7 @@ class Stub:
             self.libraries.append([query["name"][0], query["collectionType"][0], key])
             self.options[query["name"][0]] = (body or {}).get("LibraryOptions") or {}
             if self.db:   # its folder row
-                with closing(sqlite3.connect(self.db)) as db:
+                with closing(self.writer()) as db:
                     insert(db, "BaseItems", Id=str(uuid.UUID(key)).upper(), Type=LIBRARY, Name=query["name"][0],
                            DateCreated="2026-01-01 00:00:00", DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
                     db.commit()
@@ -388,7 +388,7 @@ class Stub:
         elif path == "/Library/Refresh":
             self.refreshes += 1
             if self.behaviour == "churns" and self.db:
-                with closing(sqlite3.connect(self.db)) as db:
+                with closing(self.writer()) as db:
                     db.execute("PRAGMA foreign_keys = ON")   # its image row goes with it, as in Jellyfin's schema
                     db.execute("DELETE FROM BaseItems WHERE Id = ?", (str(uuid.UUID(SHARED)).upper(),))
                     db.commit()
@@ -426,9 +426,10 @@ class Stub:
 
     def refreshed(self, key, library=False):
         """A queued refresh of `key` lands: its stamp moves; a library's moves every item's but the libraries' too, as
-        its children's refresh would (the first movie's and SHARED's here)."""
+        its children's refresh would (the first movie's and SHARED's here). It waits for the stub's other writes, as
+        Jellyfin's refresh queue saves one item at a time: two at once could meet SQLite's busy timeout if one stalls."""
         rescored = ", InheritedParentalRatingValue = 18" if library and self.behaviour == "rerates" else ""
-        with closing(sqlite3.connect(self.db)) as db:
+        with self.lock, closing(self.writer()) as db:
             db.execute(f"UPDATE BaseItems SET DateLastRefreshed = datetime('now', '+1 second'){rescored} WHERE Id = ?",
                        (str(uuid.UUID(key)).upper(),))
             if library:
@@ -449,6 +450,13 @@ class Stub:
 
     def movie(self, key):
         return {"Id": key, "Name": self.items[key]["Name"], "RunTimeTicks": 600_000_000, "UserData": dict(self.data[key])}
+
+    def writer(self):
+        """A connection to write the copy with, flushing nothing, as copy() does: WAL still locks a read out while the
+        last connection closes, and on a busy disk a flush can outlast the read's busy timeout."""
+        db = sqlite3.connect(self.db)
+        db.execute("PRAGMA synchronous = OFF")
+        return db
 
     def save(self):
         if self.state:
@@ -511,6 +519,8 @@ def copy(root):
     admin, adult = str(uuid.UUID(ADMIN)).upper(), str(uuid.UUID(ADULT)).upper()
     with closing(sqlite3.connect(root / "data" / "jellyfin.db")) as db:
         db.execute("PRAGMA synchronous = OFF")   # a throwaway file: no flush per statement
+        # WAL, as Jellyfin's and Ferrofin's databases are: a stage reading the copy does not wait for the stub's commit
+        db.execute("PRAGMA journal_mode = WAL")
         db.executescript(SCHEMA.read_text(encoding="utf-8"))
         insert(db, "ApiKeys", Id=1, Name="Synthetic adoption", AccessToken="apikey", DateCreated="2026-01-01",
                DateLastActivity="2026-01-01")
