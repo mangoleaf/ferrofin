@@ -5678,7 +5678,14 @@ pub const VERIFIED: &[Verified] = &[
          read), 401, 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &["access-filtering", "metadata-refresh", "metadata-providers"],
+        refs: &[
+            "access-filtering",
+            "metadata-refresh",
+            "metadata-providers",
+            "images",
+            "scan-failure-isolation",
+            "trickplay",
+        ],
     },
     Verified {
         method: "post",
