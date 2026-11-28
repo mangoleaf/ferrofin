@@ -3092,8 +3092,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "TheMovieDb's responses are kept only within one scan pass (its seasons and the \
              series' episode groups), where upstream's TmdbClientManager keeps every response \
              for an hour across the process: an episode refresh outside the scan (one with \
-             a remote path or outside every library), GET /Items/{itemId}/RemoteImages and a \
-             scan within the hour of another ask TMDb again. Fix path: gl-2034.",
+             a remote path or no TopParentId), GET /Items/{itemId}/RemoteImages and a scan \
+             within the hour of another ask TMDb again. Fix path: gl-2034.",
             "An episode with no season number is not looked up; upstream looks it up in \
              season 1 (TmdbEpisodeProvider.cs:99), with its resolver's season-1 default for \
              a loose episode, which Ferrofin's planner lacks too. Fix path: gl-1846.",
