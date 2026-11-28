@@ -1014,6 +1014,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// library scan stores as a music album's and a track's Primary, which the
 /// item and image operations serve. `route-matching` is which request paths
 /// find a route when one holds an empty segment, which every operation shares.
+/// `task-queue` is when a scheduled-task request queued behind a busy task
+/// starts, which the operations that queue a library scan, a guide refresh or
+/// a task run share.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1045,6 +1048,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "guide-listings",
     "music-artwork",
     "route-matching",
+    "task-queue",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1072,6 +1076,30 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "task-queue",
+        upstream_file: "Emby.Server.Implementations/ScheduledTasks/TaskManager.cs",
+        upstream_method: "ExecuteQueuedTasks",
+        ferrofin: "When a scheduled-task request queued behind a busy task starts. \
+                   scheduled_tasks.rs queue_scheduled (QueueScheduledTask: under the \
+                   queue's lock, an Idle task starts now and a busy one's request is \
+                   queued) and drain_busy_queue, which record_result and stop_run call once \
+                   a run has gone Idle (OnTaskCompleted, ExecuteQueuedTasks: every request \
+                   taken, the first for each task kept, and each Idle task started). A \
+                   library change's request, Ferrofin's own trigger where upstream's \
+                   QueueLibraryScan queues the whole task, gives way to another trigger's. \
+                   Compared with \
+                   QueueScheduledTask, OnTaskCompleted and ExecuteQueuedTasks at the pinned \
+                   v12.4 tag.",
+        date: "2026-11-28",
+        divergences: &[
+            "A request whose task is still busy when the queue is drained stays queued for \
+             the end of that task's run; upstream's ExecuteQueuedTasks drops it, so the \
+             request never starts when another task's run ends first, or when a newer run \
+             takes the task between the last one going Idle and its drain (a Live TV \
+             write's guide refresh, a library change's scan). Jellyfin bug not ported.",
+        ],
+    },
     VerifiedSubsystem {
         key: "route-matching",
         upstream_file: "Jellyfin.Server/Startup.cs",
@@ -1409,8 +1437,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-11",
         divergences: &[
             "A file being recorded is never selected; upstream's pass over the series \
-             folder would select one past the limit that was already a library item, which \
-             a Ferrofin capture is not until it ends. The library's delete of a non-episode \
+             folder selects any library item past the limit, so another capture of the \
+             series still running can be one. The library's delete of a non-episode \
              video that is not in a mixed folder still removes that folder, capture included, \
              as upstream's Video.GetDeletePaths does.",
             "Where the library refuses a delete (a protected folder, or a library this \
@@ -1422,10 +1450,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         key: "recording-images",
         upstream_file: "src/Jellyfin.LiveTv/Recordings/RecordingsMetadataManager.cs",
         upstream_method: "SaveRecordingImages",
-        ferrofin: "ferrofin-livetv manager.rs start_capture (OnStarted's SaveRecordingMetadata: \
-                   spawned, as its async void does not hold the recorder up; the NFO when \
-                   SaveRecordingNFO is on, then the images when SaveRecordingImages is on, a \
-                   failed NFO ending the task as the catch-all does) -> save_recording_images: \
+        ferrofin: "ferrofin-livetv manager.rs start_capture -> save_recording_metadata \
+                   (OnStarted's SaveRecordingMetadata: on a spawned task, as its async void \
+                   does not hold the recorder up, ahead of CreateRecordingFolders and \
+                   TriggerRefresh; the NFO when SaveRecordingNFO is on, then the images when \
+                   SaveRecordingImages is on, a failed NFO ending it as the catch-all does) -> \
+                   save_recording_images: \
                    the guide programme item the timer's facts came from \
                    (TimerRecordingInfo.program_item_id, set by apply_program_to_recording_info; \
                    none, like upstream's stand-in programme, saves nothing), its image rows -> \
@@ -2264,14 +2294,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              404. Upstream's GetStreamingState reads the item with no user, and its stream and \
              Stream.{format} actions are anonymous; only its attachment action already checks \
              the item for a user, and neither the policy nor the version. A channel takes the \
-             same check, as PlaybackInfo does. A DVR recording has no row here, so it takes \
-             Live TV access, IsVisibleStandalone over its entity, the libraries holding its \
-             file (found as GetCollectionFolders finds them, ignoring case) and then its \
-             channel. GET and POST PlaybackInfo use that rule for DVR ids as well, resolving \
-             sources through the recording media-source manager. GET and DELETE \
-             /LiveTv/Recordings/{recordingId} share the visibility check, and GET \
-             /LiveTv/Recordings lists by it. Upstream addresses recordings by their \
-             library item ids and has no separate DVR id to resolve. On the routes upstream \
+             same check, as PlaybackInfo does, and so does a DVR recording, which is the \
+             library item of its file (Live TV access does not gate it, as upstream). On the \
+             routes upstream \
              leaves anonymous, no credential, a token that names nobody and an API key \
              stay so, which binds a client that sends its token. The legacy /hls/ \
              routes are outside this: they serve a transcode's file by its random name, and \
@@ -3713,6 +3738,15 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
      parentId naming an item that is not a folder stays the parent, where upstream answers at \
      the user root; and contradictory filters answer 400 before the parent's visibility is \
      checked. Fix path: gl-1851.",
+    "With no user (an API key naming none), a movies or TV view's latest, resume, favourites, \
+     movies, shows, collections or genre sub-view lists its items; upstream's builder calls \
+     query.SetUser(null), which throws, and answers 500 (seen on 12.4). Jellyfin bug not \
+     ported, as for the movies, shows and books views before. Its Next Up sub-view answers \
+     400, as upstream's does (measured on 12.4).",
+    "A TV view's Next Up sub-view under a grouped TV view takes its queue from every library \
+     the user grouped into the view, an untyped one included, where GetTvNextUp's \
+     GetMediaFolders takes only the grouped tvshows libraries; and its DTO's ChildCount is 0, \
+     where upstream counts the queue. Fix path: gl-1995.",
 ];
 
 /// The divergences the six `/{kind}/{itemId}/Similar` rows share.
@@ -3990,7 +4024,14 @@ pub const VERIFIED: &[Verified] = &[
                    apply_media_stream_filter_rules, apply_location_types, apply_filters, \
                    check_parent_visibility (GetParentItem, IsVisible, and a UserView parent's \
                    UserViewBuilder through LibraryManager apply_user_view_builder, \
-                   ferrofin-core library_manager/user_view_builder.rs), redirect_container_browse \
+                   ferrofin-core library_manager/user_view_builder.rs: apply_sub_view_builder \
+                   forces the movies, shows, books, favourites, latest, resume, genre and \
+                   collections sub-views' queries; user_view_list_result answers a movies or TV \
+                   view browsed without Recursive with its sub-views and a genres view with its \
+                   genre views, through GetResult's Filter and SortAndPage, the sub-views made by \
+                   user_view_manager.rs user_sub_view and user_sub_view_with_name, \
+                   GetUserSubView's GetNamedView with its uniqueId; next_up_view_result answers a \
+                   Next Up view with GetTvNextUp's queue), redirect_container_browse \
                    (the BoxSet and Playlist re-root), list_playlists_folder_as_playlists \
                    (the playlists collection type's recursive [Playlist] listing, and with no \
                    user PlaylistsFolder.GetItemsInternal's own children unless the browse is \
@@ -4001,7 +4042,7 @@ pub const VERIFIED: &[Verified] = &[
                    → LibraryManager query_items and DtoService get_base_item_dtos, or \
                    get_linked_children_dtos for a box set's or playlist's own non-recursive \
                    listing",
-        date: "2026-11-15",
+        date: "2026-11-26",
         divergences: TRAILERS_DIVERGENCES,
         refs: &["access-filtering", "images", "paging-sort", "user-data"],
     },
@@ -4843,9 +4884,15 @@ pub const VERIFIED: &[Verified] = &[
                minted, as a store error elsewhere in the sign-in fails it upstream. The \
                minted Devices row, compared on 2026-11-26 (gl-1600), is the Device \
                constructor's: one instant in DateCreated, DateModified and \
-               DateLastActivity, and IsActive never set (0)",
+               DateLastActivity, and IsActive never set (0). The AuthenticationFailed \
+               entry's text, compared on 2026-11-26 (gl-429) with AuthenticationFailedLogger, \
+               is FailedLoginAttemptWithUserName and LabelIpAddressValue in the server's \
+               UICulture (LocalizationManager format_server_localized, \
+               GetServerLocalizedString with string.Format), whatever the request's culture, \
+               the same on a live 12.4 set to de",
         date: "2026-11-05",
         divergences: &[
+            MALFORMED_ACTIVITY_TEMPLATE,
             "User reads the database (the user's permissions, preferences, access schedules \
          and profile image) where upstream's GetUserDto reads the user it holds in memory, \
          so a read error there answers 500 with nothing minted; upstream cannot fail at that \
@@ -4960,7 +5007,8 @@ pub const VERIFIED: &[Verified] = &[
                to bind (measured), every provider asked in order whether enabled or not, \
                the first success answered, an expired record deleted, the PIN compared \
                ordinally with its dashes removed, the password set to the PIN as entered, \
-               the UserPasswordChanged activity entry, the record removed once the password \
+               the UserPasswordChanged activity entry (UserPasswordChangedWithName in the \
+               server's UICulture, gl-429), the record removed once the password \
                is saved, a record whose user is gone or that reads as null a 404, and no \
                match a 404",
         date: "2026-11-02",
@@ -5045,7 +5093,7 @@ pub const VERIFIED: &[Verified] = &[
          XMLTV file that is not there) bodies are Ferrofin's error shape, not upstream's. \
          Fix path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "delete",
@@ -5067,7 +5115,7 @@ pub const VERIFIED: &[Verified] = &[
                /LiveTv/TunerHosts row's",
         date: "2026-11-27",
         divergences: &[],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -5134,7 +5182,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (an unknown or missing tuner Type, or an M3U playlist file that is not \
          there) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "get",
@@ -5184,43 +5232,87 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
         upstream_method: "GetRecordings",
         ferrofin: "handlers/live_tv.rs get_recordings (items.rs resolve_user_opt, \
-               program_dto_options; ListedRecordingVisibility → recording_visible_given, \
-               holding_libraries over ferrofin-model entities_media.rs libraries_holding, \
-               libraries_allow) → ferrofin-livetv manager.rs \
-               get_recordings_matching (dvr_repository.rs recording_rows, \
-               recording_file_is_gone, visible_recording_rows, remove_fields, \
-               recording_dtos, add_info_to_recording_dtos) (RequestHelpers.GetUserId, \
+               program_dto_options, RemoveFields' four fields; recording_folder_items, \
+               GetRecordingFoldersAsync as GET /LiveTv/Recordings/Folders reads it, every \
+               library holding a location for no user; an empty page for no folder; \
+               InternalItemsQuery with set_user: MediaTypes Video, Recursive, AncestorIds the \
+               folders, IsFolder and IsVirtualItem false, DateCreated descending, \
+               enableTotalRecordCount, isMovie and isSeries as the Movie and Episode kinds, \
+               isSports and isKids as their genres; isInProgress=true drops limit, adds Tags \
+               and keeps the page's files LiveTvManager::active_recording_paths names, \
+               counting them; LibraryManager::query_items; DtoService get_base_item_dtos with \
+               IsVisible) → ferrofin-core dto_service.rs build_dto's recording rewrite \
+               (as_recording_in_progress) → ferrofin-livetv manager.rs \
+               add_info_to_recording_dto (active_recording_at; guide_repository.rs \
+               channel_row, channel_image_tags) (RequestHelpers.GetUserId, \
                LiveTvManager.GetRecordingsAsync, GetEmbyRecordingsAsync, \
-               GetRecordingFoldersAsync, LibraryManager.GetCollectionFolders, RemoveFields)",
-        date: "2026-11-05",
+               GetRecordingFoldersAsync, RemoveFields, DtoService.GetBaseItemDto, \
+               AddInfoToRecordingDto, RecordingsManager.GetActiveRecordingInfo)",
+        date: "2026-11-25",
         divergences: &[
-            "Recordings are the rows of Ferrofin's DVR table, not library items under the \
-         recording folders, so the list differs wherever the two models do: an id is the \
-         row's, not the library item's; a recording file with no row (one from an adopted \
-         Jellyfin database, or a partial file) is not listed; a finished recording whose file \
-         has gone from a folder that is still there leaves the list at once, where upstream \
-         lists the library item until a scan removes it; channelId, status, seriesTimerId \
-         and isNews filter the rows, where upstream ignores them; isMovie, isSeries, isKids \
-         and isSports match the programme's flags, either way, where upstream matches the \
-         Movie and Episode kinds and, for true only, the Sports, Kids, Children and Family \
-         genres; isInProgress=false filters the rows, where upstream ignores it, and \
-         isInProgress=true keeps limit and counts every capture in progress, where upstream \
-         drops limit and counts the page; the order is the capture's creation time, newest \
-         first, then the name; enableTotalRecordCount=false still counts every recording, \
-         where upstream reports the page's length; the parental rating, blocked and allowed \
-         tag and unrated rules see a Video with no rating or tags, where upstream applies \
-         them to the library item, its library's tags included; and a recording no library \
-         holds is listed, where upstream lists only under the recording folders the user may \
-         see, and answers an empty page when there is none. Fix path: gl-1077.",
             "A request with no user (an API key naming none, or an administrator naming an \
-         account that does not exist) lists every recording, as GET \
+         account that does not exist) lists the files under every recording folder, as GET \
          /LiveTv/Recordings/{recordingId} answers the same request for each, while GET \
          /LiveTv/Recordings/Folders answers it an empty list; upstream's \
          GetEmbyRecordingsAsync answers an empty page for a null user. Deliberate: API keys \
          are exempt from the library rule gl-1091 made a hard boundary.",
+            "The recording folders are GET /LiveTv/Recordings/Folders' folders, with that \
+         row's divergences: no channel's folder, and a location resolved to the libraries \
+         holding it from their configured locations.",
+            "A recording in progress reports CompletionPercentage as how far through its \
+         padded window it is, from 0 to 100; upstream divides the elapsed ticks by the end \
+         date's ticks since the year 1 (pct /= end), a figure that stays near 0. Jellyfin \
+         bug not ported.",
             "The 400 (a value the query binder cannot convert) and 403 (another user's id \
          without the administrator role) bodies are Ferrofin's error shape, not upstream's. \
          Fix path: gl-666.",
+        ],
+        refs: &["access-filtering"],
+    },
+    Verified {
+        method: "get",
+        path: "/LiveTv/Recordings/{recordingId}",
+        upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
+        upstream_method: "GetRecording",
+        ferrofin: "handlers/live_tv.rs get_recording (RequireLiveTvAccess; items.rs \
+               resolve_user_opt, RequestHelpers.GetUserId; the nil id the user root folder, \
+               LibraryManager::get_user_root_folder, else get_item_by_id_for_user, \
+               GetItemById(id, user), any item the user may open, a 404 otherwise; DtoService \
+               get_base_item_dto with DtoOptions::with_all_fields, new DtoOptions()) → \
+               ferrofin-core dto_service.rs build_dto's recording rewrite \
+               (as_recording_in_progress) → ferrofin-livetv manager.rs \
+               add_info_to_recording_dto (DtoService.GetBaseItemDto, \
+               AddInfoToRecordingDto)",
+        date: "2026-11-25",
+        divergences: &[
+            "The 403 (another user's id without the administrator role) body is \
+         Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering"],
+    },
+    Verified {
+        method: "delete",
+        path: "/LiveTv/Recordings/{recordingId}",
+        upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
+        upstream_method: "DeleteRecording",
+        ferrofin: "handlers/live_tv.rs delete_recording (RequireLiveTvManagement; a nil id is \
+               GetItemById's ArgumentException, a 400; get_item_by_id_for_user, \
+               GetItemById<BaseItem>(id, User.GetUserId()): a missing or hidden item is a \
+               404; LiveTvManager::delete_recording_file → ferrofin-livetv manager.rs \
+               cancel_recording and the file's removal; LibraryManager::delete_item with \
+               DeleteFileLocation = false; LiveTvManager::forget_recordings) \
+               (LibraryManager.DeleteItem)",
+        date: "2026-11-25",
+        divergences: &[
+            "A recording's file (one a capture is writing, or under a recording folder) is \
+         deleted before its item, after a capture still writing it is stopped; upstream \
+         deletes the item only (DeleteFileLocation = false), so the file stays, a capture \
+         goes on writing it, and the next scan lists the recording again. Any other item, \
+         and everything beside a recording's file, is deleted as upstream deletes it. Kept \
+         from Ferrofin's delete before recordings were library items, which removed the \
+         recording's file.",
+            "The 400 body (a nil id) is Ferrofin's error shape, not upstream's. Fix path: \
+         gl-666.",
         ],
         refs: &["access-filtering"],
     },
@@ -5358,7 +5450,7 @@ pub const VERIFIED: &[Verified] = &[
                still answers; upstream's call cannot fail",
         date: "2026-11-27",
         divergences: &[],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -5473,7 +5565,7 @@ pub const VERIFIED: &[Verified] = &[
          guide that cannot be read) bodies are Ferrofin's error shape, not upstream's. Fix \
          path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "post",
@@ -5622,7 +5714,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 500 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6154,7 +6246,7 @@ pub const VERIFIED: &[Verified] = &[
             BOX_SET_DISPLAY_ORDER_DIVERGENCE,
             BOX_SET_SAVE_LOCAL_DIVERGENCE,
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6365,7 +6457,7 @@ pub const VERIFIED: &[Verified] = &[
          computes the same list, finds it equal and saves nothing.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -6440,7 +6532,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400, 404 and 409 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6474,7 +6566,7 @@ pub const VERIFIED: &[Verified] = &[
          upstream's Stop disposes its FileRefreshers. Jellyfin bug not ported.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6537,7 +6629,7 @@ pub const VERIFIED: &[Verified] = &[
          upstream's Stop disposes its FileRefreshers. Jellyfin bug not ported.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -7421,8 +7513,7 @@ pub const VERIFIED: &[Verified] = &[
                GetSubtitles: a plugin outside the Jellyfin tree, not compared yet, gl-1644)",
         date: "2026-11-26",
         divergences: &[
-            "The failed download's activity entry is written in English, not the server's UI \
-         culture. Fix path: gl-429.",
+            MALFORMED_ACTIVITY_TEMPLATE,
             "The entry names the OpenSubtitles provider opensubtitles; the plugin's Name, which \
          upstream's entry shows, is Open Subtitles. Fix path: gl-1704.",
             "A nil itemId is a 404, not GetItemById's 400. Fix path: gl-1695.",
@@ -7810,7 +7901,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 401 (no or bad token), 403 (not an administrator) and 404 (no task has that \
          id) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -7841,7 +7932,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
          error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -8944,7 +9035,6 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
      advance between reports. Fix path: gl-803.",
-    "The activity entry is written in English, not the server's UI culture. Fix path: gl-429.",
     "The 400 bodies (a body or query member that does not bind) are Ferrofin's error shape. \
      Fix path: gl-666.",
 ];
@@ -8960,7 +9050,7 @@ const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
 
 /// The divergences of the two playback-stop reports.
 const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
-    "The activity entry is written in English, not the server's UI culture. Fix path: gl-429.",
+    MALFORMED_ACTIVITY_TEMPLATE,
     "The live stream is released and the stop published even when the user-data save fails, \
      and the item is always read again rather than taken from the session, so an item deleted \
      mid-play saves nothing; upstream skips the release when the save throws and throws on the \
@@ -8971,6 +9061,23 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
      waits keeps its files, as on DELETE /Videos/ActiveEncodings; upstream deletes them. \
      Jellyfin bug not ported (gl-1876).",
 ];
+
+/// An activity entry whose template is malformed in the server UI culture
+/// (gl-429), on the rows of the routes whose entries use one: the sign-in
+/// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
+/// entries), the playback stop and the subtitle download. The other writers
+/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
+/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
+/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// no `VERIFIED` row yet; it applies to them too.
+const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
+     the server's UICulture (Cornish LabelIpAddressValue and \
+     SubtitleDownloadFailureFromForItem; Malayalam SubtitleDownloadFailureFromForItem, \
+     UserCreatedWithName, UserDeletedWithName and UserStoppedPlayingItemWithValues; Maltese \
+     AuthenticationSucceededWithUserName, which names an argument upstream does not pass; Pirate \
+     UserStoppedPlayingItemWithValues, whose last item is unclosed) is \
+     written from the en-US template; upstream's string.Format throws FormatException there and \
+     the entry is never written, as a live 12.4 set to kw shows. Jellyfin bug not ported.";
 
 /// Where a session's `NowPlayingItem` is built (owner decision 2026-11-04,
 /// gl-1242): shared by the playback reports, `GET /Sessions` and the Sessions

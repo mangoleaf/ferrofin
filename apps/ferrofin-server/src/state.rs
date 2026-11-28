@@ -652,6 +652,22 @@ pub async fn build_app_state(
             tracing::warn!(%err, "sort-name transliteration repair failed; non-Latin titles may sort as written until the next boot retries it");
         }
     }
+    // One-shot: earlier builds folded every combining mark out of a name's
+    // `CleanName`/`CleanValue`/`SortName`, and kept the letters outside the
+    // BMP in its clean values; move those keys to upstream's (gl-1908).
+    match item_persistence_impl.repair_diacritic_folds().await {
+        Ok(0) => {}
+        Ok(repaired) => {
+            tracing::info!(
+                repaired,
+                "re-derived name keys with Jellyfin's diacritic table"
+            );
+        }
+        Err(err) => {
+            converted = false;
+            tracing::warn!(%err, "diacritic-fold repair failed; names with combining marks or characters outside the BMP may miss by-name lookups until the next boot retries it");
+        }
+    }
     // One-shot: box sets and playlists an older build created had no dates,
     // and a renamed playlist kept its old name's `CleanName`/`SortName`, so a
     // search for its new name missed it.
@@ -1200,6 +1216,7 @@ pub async fn build_app_state(
             // A lockout is a dashboard Alert, not just a log line, and every
             // password change writes its entry (`UserPasswordChangedLogger`).
             .with_activity(Arc::clone(&activity))
+            .with_localization(Arc::clone(&localization))
             // A rename or policy save is announced (`UserUpdated`).
             .with_events(Arc::clone(&event_manager))
             // Resolves each user's CastReceiverId against the configured
@@ -1693,7 +1710,7 @@ pub async fn build_app_state(
     // The virtual-folder manager gives `/Items/Latest` each library's collection
     // type (C# `CollectionFolder.CollectionType`), which is why the user-view
     // manager is built after it.
-    let user_views: Arc<dyn ferrofin_traits::library::UserViewManager> = Arc::new(
+    let user_views_impl = Arc::new(
         FerrofinUserViewManager::new(Arc::clone(&item_repository))
             .with_dashboard_configuration(Arc::clone(&config_trait), Arc::clone(&localization))
             .with_visibility(Arc::clone(&item_visibility))
@@ -1711,6 +1728,8 @@ pub async fn build_app_state(
             .with_users(Arc::clone(&users))
             .with_database(db.clone()),
     );
+    let user_views: Arc<dyn ferrofin_traits::library::UserViewManager> =
+        Arc::clone(&user_views_impl) as _;
     scope_user_views.bind(&user_views);
 
     // Close the Live TV <-> item-layer cycle: the guide refresh mirrors the
@@ -1794,6 +1813,17 @@ pub async fn build_app_state(
     let item_data_cleanup = Arc::new(ferrofin_core::item_data_cleanup::ItemDataCleanup::new(
         Arc::clone(&paths),
     ));
+    // The files Live TV is writing (`Video.IsActiveRecording`): the scan gives
+    // each its item but does not probe it, and the notifier does not announce
+    // it, until its capture ends.
+    let recording_paths: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let live_tv = Arc::downgrade(&live_tv);
+        Arc::new(move || {
+            live_tv
+                .upgrade()
+                .map_or_default(|live_tv| live_tv.paths_being_recorded())
+        })
+    };
     let mut scanner = ferrofin_core::LibraryScanner::new(
         Arc::clone(&virtual_folders),
         Arc::clone(&file_system),
@@ -1802,15 +1832,7 @@ pub async fn build_app_state(
     .with_metadata_savers(Arc::clone(&providers))
     .with_image_saver(image_saver)
     .with_self_writes(Arc::clone(&self_writes_guard))
-    // A file being recorded is left alone until its capture ends.
-    .with_recording_paths({
-        let live_tv = Arc::downgrade(&live_tv);
-        Arc::new(move || {
-            live_tv
-                .upgrade()
-                .map_or_default(|live_tv| live_tv.paths_being_recorded())
-        })
-    })
+    .with_recording_paths(Arc::clone(&recording_paths))
     .with_trickplay(Arc::clone(&trickplay), {
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.snapshot_shared().trickplay_options.scan_behavior
@@ -1991,7 +2013,8 @@ pub async fn build_app_state(
                 ferrofin_core::library_changed_notifier::DEFAULT_LIBRARY_UPDATE_DURATION_SECS,
             ),
         )
-        .with_config(Arc::clone(&config_trait)),
+        .with_config(Arc::clone(&config_trait))
+        .with_recording_paths(recording_paths),
     );
     scanner = scanner
         .with_events(Arc::clone(&event_manager))
@@ -2040,6 +2063,8 @@ pub async fn build_app_state(
         .with_user_root(user_root_store)
         .with_years(year_store)
         .with_by_name_store(by_name_store)
+        // A movies or TV view browsed without `Recursive` lists its sub-views.
+        .with_user_views(Arc::clone(&user_views_impl))
         // A stacked video's parts are found by the ids their paths derive to.
         .with_id_derivation(id_derivation)
         // `DELETE /Items` removes the item's files (`DeleteFileLocation`),
@@ -2423,7 +2448,8 @@ pub async fn build_app_state(
         )
         .with_virtual_folders(Arc::clone(&virtual_folders))
         .with_self_writes(Arc::clone(&self_writes_guard))
-        .with_activity(Arc::clone(&activity)),
+        .with_activity(Arc::clone(&activity))
+        .with_localization(Arc::clone(&localization)),
     );
     let subtitle_downloader = Arc::new(
         ferrofin_core::subtitle_downloader::SubtitleDownloader::new(
@@ -2935,6 +2961,7 @@ pub async fn build_app_state(
     // concrete bus and spawn the async send so publication never blocks.
     {
         use ferrofin_model::session::SessionMessageType;
+        use ferrofin_traits::localization::LocalizationManager as Localizer;
         let forward = |bus: &FerrofinEventManager,
                        event: &'static str,
                        message_type: SessionMessageType,
@@ -3000,13 +3027,15 @@ pub async fn build_app_state(
 
         // Session start/end also land in the dashboard's activity feed — the
         // bulk of what Jellyfin's feed shows (port of the SessionStartedLogger
-        // / SessionEndedLogger event consumers).
+        // / SessionEndedLogger event consumers). `template` formats the entry's
+        // name from the user and the device, in the server UI culture.
         let log_session_event =
             |bus: &FerrofinEventManager,
              event: &'static str,
              type_: &'static str,
-             template: fn(&str, &str) -> String| {
+             template: fn(&dyn Localizer, &str, &str) -> String| {
                 let activity = Arc::clone(&activity);
+                let localization = Arc::clone(&localization);
                 bus.subscribe(
                     event,
                     Arc::new(move |payload: &str| {
@@ -3023,15 +3052,15 @@ pub async fn build_app_state(
                         let user_id = (!session.user_id.is_nil()).then_some(session.user_id);
                         let device = session.device_name.unwrap_or_default();
                         let entry = ferrofin_traits::activity::ActivityLogCreate {
-                            name: template(&user_name, &device),
+                            name: template(localization.as_ref(), &user_name, &device),
                             type_: type_.to_owned(),
                             user_id,
                             // `LabelIpAddressValue`, formatted whatever the
                             // endpoint: a session with none (Quick Connect's)
                             // gets a bare "IP address: ", as upstream's does.
-                            short_overview: Some(format!(
-                                "IP address: {}",
-                                session.remote_end_point.as_deref().unwrap_or_default()
+                            short_overview: Some(localization.format_server_localized(
+                                "LabelIpAddressValue",
+                                &[session.remote_end_point.as_deref().unwrap_or_default()],
                             )),
                             ..Default::default()
                         };
@@ -3060,13 +3089,13 @@ pub async fn build_app_state(
             &event_bus,
             "SessionStarted",
             "SessionStarted",
-            |user, device| format!("{user} is online from {device}"),
+            |l, user, device| l.format_server_localized("UserOnlineFromDevice", &[user, device]),
         );
         log_session_event(
             &event_bus,
             "SessionEnded",
             "SessionEnded",
-            |user, device| format!("{user} has disconnected from {device}"),
+            |l, user, device| l.format_server_localized("UserOfflineFromDevice", &[user, device]),
         );
         // Port of `AuthenticationSucceededLogger`. It lives here, on the same
         // awaited bus, rather than in the `/Users/AuthenticateByName` handler:
@@ -3079,12 +3108,14 @@ pub async fn build_app_state(
             &event_bus,
             "AuthenticationSucceeded",
             "AuthenticationSucceeded",
-            |user, _device| format!("{user} successfully authenticated"),
+            |l, user, _device| {
+                l.format_server_localized("AuthenticationSucceededWithUserName", &[user])
+            },
         );
         // Port of `PlaybackStartLogger` / `PlaybackStopLogger`, on the same
         // awaited bus, so every route that reports playback (the obsolete
         // `/PlayingItems/{itemId}` forms included) writes its entry.
-        ferrofin_core::playback_activity::subscribe(&event_bus, &activity);
+        ferrofin_core::playback_activity::subscribe(&event_bus, &activity, &localization);
     }
 
     // These two maintenance tasks gate on active playback, so they register
@@ -3538,6 +3569,7 @@ pub async fn build_app_state(
             Arc::clone(&extension_cx.external_identities),
             Arc::clone(&state.sessions),
             Arc::clone(&state.activity),
+            Arc::clone(&state.localization),
             config.published_url.clone(),
         )
         .with_quick_connect(Arc::clone(&state.quick_connect))
