@@ -3023,6 +3023,12 @@ mod tests {
             probed.lock().unwrap().is_empty(),
             "a growing file is not probed"
         );
+        // `GetStreamingState` streams it from the same nil-user playback sources.
+        let streamed = recording
+            .get_stream_media_source(id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(streamed.id.as_deref(), Some("timer-1"));
 
         let finished = manager(&db)
             .with_remote_probe(probe)
@@ -3034,6 +3040,12 @@ mod tests {
         assert_eq!(sources[0].path.as_deref(), Some("/rec/News.ts"));
         assert!(sources[0].encoder_path.is_none());
         assert_eq!(probed.lock().unwrap().as_slice(), ["/rec/News.ts"]);
+        let streamed = finished
+            .get_stream_media_source(id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(streamed.path.as_deref(), Some("/rec/News.ts"));
+        assert!(streamed.encoder_path.is_none());
     }
 
     /// `GetPlaybackMediaSources`: with a probe allowed, a `.strm` — and a video
