@@ -292,8 +292,8 @@ impl FerrofinMediaSourceManager {
     /// [`get_static_media_sources`](MediaSourceManager::get_static_media_sources), over the
     /// item's row and the user's row when the caller has read them already (`known`, `user`).
     /// `read_timestamps` (the playback sources only: the session and DTO paths
-    /// take the stored value alone) reads the `Timestamp` of each local TS/M2TS
-    /// source whose row stores none from its file, which PlaybackInfo reports.
+    /// take the stored value alone) reads, from its file, the `Timestamp` of
+    /// each local TS/M2TS source whose row stores none; PlaybackInfo reports it.
     /// shortcut: the stream, subtitle and attachment routes read the playback
     /// sources too, so they pay for one header read per such file and ignore
     /// the value; pass the flag through if that read ever shows on slow storage.
@@ -1466,7 +1466,8 @@ async fn read_source_timestamps(
 /// `ExtractTimestamp`'s read: `GetMpegTimestamp` over the file's first bytes.
 /// Any read failure, a file shorter than the header included (`ReadExactly`
 /// throws), leaves the timestamp null; it is logged at debug, since this runs
-/// per PlaybackInfo request and the playback itself reports a missing file.
+/// per read of the playback sources (PlaybackInfo, stream, subtitle and
+/// attachment requests) and the playback itself reports a missing file.
 async fn read_mpeg_timestamp(item_id: Uuid, path: &str) -> Option<TransportStreamTimestamp> {
     match ferrofin_util::file_helper::read_head(path).await {
         Ok(packet) => Some(TransportStreamTimestamp::from_mpeg_header(&packet)),
@@ -2822,11 +2823,11 @@ mod tests {
         for id in [ids[1], ids[3], ids[4]] {
             assert_eq!(played(id).await.timestamp, None, "{id}");
         }
-        let streamed = mgr
+        let stored = mgr
             .get_static_media_sources(ids[0], false, None)
             .await
             .expect("sources");
-        assert_eq!(streamed[0].timestamp, None);
+        assert_eq!(stored[0].timestamp, None);
 
         // A probed row's stored value wins over the file's header, everywhere.
         seed_strm(
@@ -2840,11 +2841,11 @@ mod tests {
             played(ids[5]).await.timestamp,
             Some(TransportStreamTimestamp::Zero)
         );
-        let streamed = mgr
+        let stored = mgr
             .get_static_media_sources(ids[5], false, None)
             .await
             .expect("sources");
-        assert_eq!(streamed[0].timestamp, Some(TransportStreamTimestamp::Zero));
+        assert_eq!(stored[0].timestamp, Some(TransportStreamTimestamp::Zero));
     }
 
     /// `GetVersionInfo`'s `Path = enablePathSubstitution ? GetMappedPath(...)`
