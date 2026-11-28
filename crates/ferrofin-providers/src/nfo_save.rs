@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::container_types::{MetadataResult, PersonInfo};
 use crate::xbmc::{
-    config::NfoConfiguration,
+    config::{NfoConfiguration, NfoConfigurationFile},
     item::{NfoBaseItem, NfoItemKind},
     saver,
 };
@@ -42,6 +42,16 @@ fn person_kind(person: &PeopleEntity) -> ferrofin_model::data::PersonKind {
 }
 
 type SaveLocks = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The saved `xbmcmetadata` options' file, `{config}/named/xbmcmetadata.json`.
+fn options_path(configuration: &dyn ServerConfigurationManager) -> PathBuf {
+    PathBuf::from(
+        configuration
+            .application_paths()
+            .user_configuration_directory_path(),
+    )
+    .join("named/xbmcmetadata.json")
+}
 
 /// Whether the Nfo saver is enabled for `row` at `MetadataEdit`: upstream's
 /// `isSavingMetadata` (`ProviderManager.GetMetadataSavers(item,
@@ -87,6 +97,9 @@ pub struct NfoSaver {
     /// Brackets the files written beside the media (`ILibraryMonitor`).
     /// `None` in unit tests.
     self_writes: Option<Arc<dyn SelfWriteGuard>>,
+    /// The saved `xbmcmetadata` options as `GetNfoConfiguration()` reads
+    /// them, without an await, for the user-data consumer's selection check.
+    selection: NfoConfigurationFile,
 }
 
 impl NfoSaver {
@@ -101,6 +114,7 @@ impl NfoSaver {
         configuration: Arc<dyn ServerConfigurationManager>,
     ) -> Self {
         Self {
+            selection: NfoConfigurationFile::new(options_path(configuration.as_ref())),
             items,
             persistence,
             people,
@@ -298,12 +312,7 @@ impl NfoSaver {
     }
 
     async fn options(&self) -> Result<XbmcMetadataOptions, ServiceError> {
-        let path = PathBuf::from(
-            self.configuration
-                .application_paths()
-                .user_configuration_directory_path(),
-        )
-        .join("named/xbmcmetadata.json");
+        let path = options_path(self.configuration.as_ref());
         match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| ServiceError::backend(format!("read NFO options: {error}"))),
@@ -549,8 +558,12 @@ impl ferrofin_traits::library::UserDataSaveListener for NfoSaver {
         ) {
             return Ok(());
         }
-        let options = self.options().await?;
-        if options
+        // Read before the first await, as upstream's handler reads
+        // `GetNfoConfiguration().UserId`: `notify_saved` runs the rest in a
+        // detached task, by when the selection may have changed.
+        if self
+            .selection
+            .current()
             .user_id
             .as_deref()
             .is_none_or(|selected| selected.trim().is_empty())
