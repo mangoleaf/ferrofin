@@ -1014,6 +1014,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// library scan stores as a music album's and a track's Primary, which the
 /// item and image operations serve. `route-matching` is which request paths
 /// find a route when one holds an empty segment, which every operation shares.
+/// `task-queue` is when a scheduled-task request queued behind a busy task
+/// starts, which the operations that queue a library scan, a guide refresh or
+/// a task run share.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1045,6 +1048,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "guide-listings",
     "music-artwork",
     "route-matching",
+    "task-queue",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1072,6 +1076,30 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "task-queue",
+        upstream_file: "Emby.Server.Implementations/ScheduledTasks/TaskManager.cs",
+        upstream_method: "ExecuteQueuedTasks",
+        ferrofin: "When a scheduled-task request queued behind a busy task starts. \
+                   scheduled_tasks.rs queue_scheduled (QueueScheduledTask: under the \
+                   queue's lock, an Idle task starts now and a busy one's request is \
+                   queued) and drain_busy_queue, which record_result and stop_run call once \
+                   a run has gone Idle (OnTaskCompleted, ExecuteQueuedTasks: every request \
+                   taken, the first for each task kept, and each Idle task started). A \
+                   library change's request, Ferrofin's own trigger where upstream's \
+                   QueueLibraryScan queues the whole task, gives way to another trigger's. \
+                   Compared with \
+                   QueueScheduledTask, OnTaskCompleted and ExecuteQueuedTasks at the pinned \
+                   v12.4 tag.",
+        date: "2026-11-28",
+        divergences: &[
+            "A request whose task is still busy when the queue is drained stays queued for \
+             the end of that task's run; upstream's ExecuteQueuedTasks drops it, so the \
+             request never starts when another task's run ends first, or when a newer run \
+             takes the task between the last one going Idle and its drain (a Live TV \
+             write's guide refresh, a library change's scan). Jellyfin bug not ported.",
+        ],
+    },
     VerifiedSubsystem {
         key: "route-matching",
         upstream_file: "Jellyfin.Server/Startup.cs",
@@ -4840,9 +4868,15 @@ pub const VERIFIED: &[Verified] = &[
                minted, as a store error elsewhere in the sign-in fails it upstream. The \
                minted Devices row, compared on 2026-11-26 (gl-1600), is the Device \
                constructor's: one instant in DateCreated, DateModified and \
-               DateLastActivity, and IsActive never set (0)",
+               DateLastActivity, and IsActive never set (0). The AuthenticationFailed \
+               entry's text, compared on 2026-11-26 (gl-429) with AuthenticationFailedLogger, \
+               is FailedLoginAttemptWithUserName and LabelIpAddressValue in the server's \
+               UICulture (LocalizationManager format_server_localized, \
+               GetServerLocalizedString with string.Format), whatever the request's culture, \
+               the same on a live 12.4 set to de",
         date: "2026-11-05",
         divergences: &[
+            MALFORMED_ACTIVITY_TEMPLATE,
             "User reads the database (the user's permissions, preferences, access schedules \
          and profile image) where upstream's GetUserDto reads the user it holds in memory, \
          so a read error there answers 500 with nothing minted; upstream cannot fail at that \
@@ -4957,7 +4991,8 @@ pub const VERIFIED: &[Verified] = &[
                to bind (measured), every provider asked in order whether enabled or not, \
                the first success answered, an expired record deleted, the PIN compared \
                ordinally with its dashes removed, the password set to the PIN as entered, \
-               the UserPasswordChanged activity entry, the record removed once the password \
+               the UserPasswordChanged activity entry (UserPasswordChangedWithName in the \
+               server's UICulture, gl-429), the record removed once the password \
                is saved, a record whose user is gone or that reads as null a 404, and no \
                match a 404",
         date: "2026-11-02",
@@ -5042,7 +5077,7 @@ pub const VERIFIED: &[Verified] = &[
          XMLTV file that is not there) bodies are Ferrofin's error shape, not upstream's. \
          Fix path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "delete",
@@ -5064,7 +5099,7 @@ pub const VERIFIED: &[Verified] = &[
                /LiveTv/TunerHosts row's",
         date: "2026-11-27",
         divergences: &[],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -5131,7 +5166,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (an unknown or missing tuner Type, or an M3U playlist file that is not \
          there) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "get",
@@ -5399,7 +5434,7 @@ pub const VERIFIED: &[Verified] = &[
                still answers; upstream's call cannot fail",
         date: "2026-11-27",
         divergences: &[],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -5514,7 +5549,7 @@ pub const VERIFIED: &[Verified] = &[
          guide that cannot be read) bodies are Ferrofin's error shape, not upstream's. Fix \
          path: gl-666.",
         ],
-        refs: &["outbound-http"],
+        refs: &["outbound-http", "task-queue"],
     },
     Verified {
         method: "post",
@@ -5663,7 +5698,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 500 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6195,7 +6230,7 @@ pub const VERIFIED: &[Verified] = &[
             BOX_SET_DISPLAY_ORDER_DIVERGENCE,
             BOX_SET_SAVE_LOCAL_DIVERGENCE,
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6406,7 +6441,7 @@ pub const VERIFIED: &[Verified] = &[
          computes the same list, finds it equal and saves nothing.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -6481,7 +6516,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400, 404 and 409 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6515,7 +6550,7 @@ pub const VERIFIED: &[Verified] = &[
          upstream's Stop disposes its FileRefreshers. Jellyfin bug not ported.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -6578,7 +6613,7 @@ pub const VERIFIED: &[Verified] = &[
          upstream's Stop disposes its FileRefreshers. Jellyfin bug not ported.",
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -7462,8 +7497,7 @@ pub const VERIFIED: &[Verified] = &[
                GetSubtitles: a plugin outside the Jellyfin tree, not compared yet, gl-1644)",
         date: "2026-11-26",
         divergences: &[
-            "The failed download's activity entry is written in English, not the server's UI \
-         culture. Fix path: gl-429.",
+            MALFORMED_ACTIVITY_TEMPLATE,
             "The entry names the OpenSubtitles provider opensubtitles; the plugin's Name, which \
          upstream's entry shows, is Open Subtitles. Fix path: gl-1704.",
             "A nil itemId is a 404, not GetItemById's 400. Fix path: gl-1695.",
@@ -7851,7 +7885,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 401 (no or bad token), 403 (not an administrator) and 404 (no task has that \
          id) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -7882,7 +7916,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
          error shape, not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "post",
@@ -8985,7 +9019,6 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
      advance between reports. Fix path: gl-803.",
-    "The activity entry is written in English, not the server's UI culture. Fix path: gl-429.",
     "The 400 bodies (a body or query member that does not bind) are Ferrofin's error shape. \
      Fix path: gl-666.",
 ];
@@ -9001,7 +9034,7 @@ const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
 
 /// The divergences of the two playback-stop reports.
 const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
-    "The activity entry is written in English, not the server's UI culture. Fix path: gl-429.",
+    MALFORMED_ACTIVITY_TEMPLATE,
     "The live stream is released and the stop published even when the user-data save fails, \
      and the item is always read again rather than taken from the session, so an item deleted \
      mid-play saves nothing; upstream skips the release when the save throws and throws on the \
@@ -9012,6 +9045,23 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
      waits keeps its files, as on DELETE /Videos/ActiveEncodings; upstream deletes them. \
      Jellyfin bug not ported (gl-1876).",
 ];
+
+/// An activity entry whose template is malformed in the server UI culture
+/// (gl-429), on the rows of the routes whose entries use one: the sign-in
+/// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
+/// entries), the playback stop and the subtitle download. The other writers
+/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
+/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
+/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// no `VERIFIED` row yet; it applies to them too.
+const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
+     the server's UICulture (Cornish LabelIpAddressValue and \
+     SubtitleDownloadFailureFromForItem; Malayalam SubtitleDownloadFailureFromForItem, \
+     UserCreatedWithName, UserDeletedWithName and UserStoppedPlayingItemWithValues; Maltese \
+     AuthenticationSucceededWithUserName, which names an argument upstream does not pass; Pirate \
+     UserStoppedPlayingItemWithValues, whose last item is unclosed) is \
+     written from the en-US template; upstream's string.Format throws FormatException there and \
+     the entry is never written, as a live 12.4 set to kw shows. Jellyfin bug not ported.";
 
 /// Where a session's `NowPlayingItem` is built (owner decision 2026-11-04,
 /// gl-1242): shared by the playback reports, `GET /Sessions` and the Sessions
