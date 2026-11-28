@@ -20,7 +20,10 @@ test_usage.py serves a Stub in process. roundtrip.bats's fake docker starts one 
                                                           refresh shares it again with the account its stale
                                                           playlist.xml names, as Jellyfin's refresh merges the file;
                                                           "churns": a library scan deletes SHARED's row, as a scan that
-                                                          removes an item would; "exits": the server stops (status 3)
+                                                          removes an item would; "rerates": a library's full refresh
+                                                          scores its folder row's parental rating again, as a refresh
+                                                          that rewrites an inherited score would; "exits": the server
+                                                          stops (status 3)
                                                           as soon as its port is written. ROLE names the product.
     fake_server.py export OUT                             what the export does to the copy it wrote to OUT: drops the
                                                           tables of Ferrofin's from OUT/data/jellyfin.db and lists each
@@ -36,7 +39,10 @@ versions (VERSIONS): two pairs, each shown as its primary with two media sources
 first id given the primary, and synthetic-child is limited by parental rating. synthetic-adult also sees the playlists the
 stage makes, whose shares it is refused (403), as upstream refuses a playlist's shares to anyone but its owner. A full
 refresh of SHARED (POST /Items/SHARED/Refresh?metadataRefreshMode=FullRefresh) moves its DateLastRefreshed in
-CONFIG/data/jellyfin.db a moment later, as Jellyfin's queued refresh does; a refresh of another mode moves nothing.
+CONFIG/data/jellyfin.db a moment later, as Jellyfin's queued refresh does; a refresh of another mode moves nothing. A
+full refresh of a library moves its folder row's DateLastRefreshed the same way, and /Library/VirtualFolders reports it
+Active until a moment after that, as Jellyfin refreshes the library's children after its folder; a library the stage
+adds gets its folder row, as Jellyfin's does.
 Live TV answers as livetv.py asks it: a tuner and a guide, whose guide refresh (the RefreshGuide task) gives two
 channels and their programmes, timers, series timers and favourite channels.
 """
@@ -87,6 +93,8 @@ SCHEMA = Path(__file__).resolve().parents[3] / "crates" / "ferrofin-db" / "tests
 LOSS_REPORT = "ferrofin-export-report.txt"
 #: The id of the RefreshGuide task.
 GUIDE_TASK = "6c5d7b3a2e1f4a0b9c8d7e6f5a4b3c2d"
+#: A library's folder row's type.
+LIBRARY = "MediaBrowser.Controller.Entities.CollectionFolder"
 
 
 def fresh():
@@ -127,6 +135,7 @@ class Stub:
         self.fail, self.drop, self.state, self.product, self.behaviour = fail, drop, state, product, behaviour
         self.db = db or (state.parent / "data" / "jellyfin.db" if state else None)
         self.calls, self.lock = [], threading.Lock()
+        self.active = {}   # library id: when its full refresh ends (time.monotonic)
         self.setup_until = time.monotonic() + SETUP_SECONDS
         saved = json.loads(state.read_text()) if state and state.exists() else {}
         for field, value in fresh().items():
@@ -276,7 +285,9 @@ class Stub:
         if path == "/Library/MediaFolders":
             return 200, {"Items": [{"Name": name} for name, _, _ in self.libraries]}
         if path == "/Library/VirtualFolders":
-            return 200, [{"Name": name, "CollectionType": kind, "ItemId": key, "LibraryOptions": self.options.get(name, {})}
+            now = time.monotonic()
+            return 200, [{"Name": name, "CollectionType": kind, "ItemId": key, "LibraryOptions": self.options.get(name, {}),
+                          "RefreshStatus": "Active" if now < self.active.get(key, 0) else "Idle"}
                          for name, kind, key in self.libraries]
         if parts[:2] == ["System", "Configuration"]:
             return 200, self.config.get(parts[2] if len(parts) > 2 else "system", {})
@@ -338,22 +349,32 @@ class Stub:
             self.devices[query["id"][0]] = body["CustomName"]
             return 204, None
         elif path == "/Library/VirtualFolders":
-            self.libraries.append([query["name"][0], query["collectionType"][0], f"{len(self.libraries) + 50:032x}"])
+            key = f"{len(self.libraries) + 50:032x}"
+            self.libraries.append([query["name"][0], query["collectionType"][0], key])
             self.options[query["name"][0]] = (body or {}).get("LibraryOptions") or {}
+            if self.db:   # its folder row
+                with closing(sqlite3.connect(self.db)) as db:
+                    insert(db, "BaseItems", Id=str(uuid.UUID(key)).upper(), Type=LIBRARY, Name=query["name"][0],
+                           DateCreated="2026-01-01 00:00:00", DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
+                    db.commit()
             return 204, None
         elif path == "/Sessions/Playing/Stopped":
             user = re.search(r'Token="token-(\w+)"', auth).group(1)
             self.plays.setdefault(user, []).append(body["ItemId"])
             return 204, None
         elif parts[0] == "Items" and len(parts) == 2:
-            self.items[parts[1]].update({key: body[key] for key in ("Name", "LockData", "LockedFields", "Overview")})
+            self.items[parts[1]].update({key: body[key] for key in ("Name", "LockData", "LockedFields", "Overview",
+                                                                    "CustomRating") if key in body})
             return 204, None
         elif parts[0] == "Items" and parts[2] == "Refresh":
             if query.get("metadataRefreshMode") == ["FullRefresh"]:
-                if self.behaviour == "reshares":
+                library = any(key == parts[1] for _, _, key in self.libraries)
+                if self.behaviour == "reshares" and not library:
                     self.shares = [CHILD]
+                if library:   # its children after its folder
+                    self.active[parts[1]] = time.monotonic() + 2 * REFRESH_SECONDS
                 if self.db:   # queued: the stamp moves after the answer
-                    threading.Timer(REFRESH_SECONDS, self.refreshed, (parts[1],)).start()
+                    threading.Timer(REFRESH_SECONDS, self.refreshed, (parts[1], library)).start()
             return 204, None
         elif parts[0] == "Items" and parts[2] == "Images":
             try:   # Jellyfin takes the image base64-encoded
@@ -403,10 +424,16 @@ class Stub:
             self.collections = [c for c in self.collections if c[2] != parts[1]]
         return 204, None
 
-    def refreshed(self, key):
+    def refreshed(self, key, library=False):
+        """A queued refresh of `key` lands: its stamp moves; a library's moves every item's but the libraries' too, as
+        its children's refresh would (SHARED's here, the fake's one item)."""
+        rescored = ", InheritedParentalRatingValue = 18" if library and self.behaviour == "rerates" else ""
         with closing(sqlite3.connect(self.db)) as db:
-            db.execute("UPDATE BaseItems SET DateLastRefreshed = datetime('now', '+1 second') WHERE Id = ?",
+            db.execute(f"UPDATE BaseItems SET DateLastRefreshed = datetime('now', '+1 second'){rescored} WHERE Id = ?",
                        (str(uuid.UUID(key)).upper(),))
+            if library:
+                db.execute("UPDATE BaseItems SET DateLastRefreshed = datetime('now', '+1 second') WHERE Type != ?",
+                           (LIBRARY,))
             db.commit()
 
     def create(self, kind, name, movies):
@@ -474,8 +501,8 @@ def insert(db, table, **values):
 def copy(root):
     """A data directory holding Jellyfin's schema and the rows the stages read: an API key, an administrator and
     synthetic-adult each with a web session, and the rows (with their folders) of SHARED, whose playlist.xml lists its
-    share and which has a primary image, and of a library; and a table of Ferrofin's with a row, as an adopted copy
-    has."""
+    share and which has a primary image, and of a library, and the folder row of the other; and a table of Ferrofin's
+    with a row, as an adopted copy has."""
     for folder in ("data/playlists/Synthetic mixed order", "root/default/Synthetic Movies", "metadata"):
         (root / folder).mkdir(parents=True)
     (root / "metadata/playlist.jpg").write_bytes(b"\xff\xd8\xff\xe0 a jpeg")
@@ -499,8 +526,10 @@ def copy(root):
         insert(db, "BaseItemImageInfos", Id="12121212-1212-1212-1212-121212121212", ItemId=str(uuid.UUID(SHARED)).upper(),
                Path="%MetadataPath%/playlist.jpg", ImageType=0, DateModified="2026-01-01 00:00:00", Width=1, Height=1)
         insert(db, "BaseItems", Id="11111111-1111-1111-1111-111111111111", Name="Synthetic Movies",
-               Type="MediaBrowser.Controller.Entities.CollectionFolder", Path="/config/root/default/Synthetic Movies",
-               DateCreated="2026-01-01 00:00:00", IsFolder=1)
+               Type=LIBRARY, Path="/config/root/default/Synthetic Movies", DateCreated="2026-01-01 00:00:00",
+               DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
+        insert(db, "BaseItems", Id="22222222-2222-2222-2222-222222222222", Name="Synthetic Photos", Type=LIBRARY,
+               DateCreated="2026-01-01 00:00:00", DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
         db.executescript("CREATE TABLE FerrofinAdoption (Generation TEXT); INSERT INTO FerrofinAdoption VALUES ('fake');")
         db.commit()
     return root

@@ -22,8 +22,9 @@ user changes:
 The library is then scanned and the server left to settle: the metadata refresh each new playlist and
 collection queued is no scheduled task, and one that saves an item after a change to it would undo the
 change (or bring a deleted item back). Then
-  6. the playlist is renamed, a movie's metadata edited and locked, the collection given a primary image, and one
-     setting of each configuration document answers.py compares changed from its default (SETTINGS);
+  6. the playlist is renamed, a movie's metadata edited and locked (and given a custom rating), the collection given
+     a primary image, and one setting of each configuration document answers.py compares changed from its default
+     (SETTINGS);
   7. the second playlist and collection are deleted. The copy's media is read-only, so the items the stage
      deletes are these, whose files live in the data directory;
   8. every share of the playlist answers.SHARE_OWNER shared in Jellyfin is removed, as its owner;
@@ -59,6 +60,8 @@ DOOMED_PLAYLIST, DOOMED_COLLECTION = "Round trip deleted playlist", "Round trip 
 PLAYER, RESTRICTED = "roundtrip-user", "roundtrip-passwordless"   # both in answers.GATE_USERS
 DEVICE_NAME, API_KEY_APP, ADDED_LIBRARY = "Round trip device", "Round trip", "Round trip library"
 REMOVED_KIND, EDITED, OVERVIEW = "homevideos", "Round trip edited movie", "Edited by the round-trip usage stage."
+#: The custom rating the edit gives that movie, whose score Jellyfin's full refresh computes again (OnMetadataChanged).
+CUSTOM_RATING = "R"
 #: (document, setting, value): one setting of each document answers.CONFIGURATION compares, away from Jellyfin's
 #: default, so an export that loses a document, or a Jellyfin that cannot read one and falls back to its defaults,
 #: answers otherwise. Each changes little the gate does: the library monitor's delay, a transcode quality, the UDP
@@ -341,7 +344,8 @@ def run(base_url, data_dir, oracle_out, timeout):
     item = act(server, f"read {edited['Name']}", "GET", f"/Items/{edited['Id']}" + query(userId=user)) or {}
     item.pop("Trickplay", None)   # served but not bindable on 10.11.8 (gates/adoption/synthetic_fixture.py seed)
     act(server, f"edit and lock {edited['Name']}", "POST", f"/Items/{edited['Id']}", {
-        **item, "Name": EDITED, "Overview": OVERVIEW, "LockData": True, "LockedFields": ["Name", "Overview"]})
+        **item, "Name": EDITED, "Overview": OVERVIEW, "CustomRating": CUSTOM_RATING, "LockData": True,
+        "LockedFields": ["Name", "Overview"]})
     act(server, "give the collection a primary image", "POST", f"/Items/{collection}/Images/Primary",
         base64.b64encode(png(120, 180, (255, 165, 0))), content_type="image/png")
     for document, setting, wanted in SETTINGS:
@@ -372,6 +376,7 @@ def run(base_url, data_dir, oracle_out, timeout):
     in_playlist, in_collection = members(lines, "Playlist", RENAMED) or [], members(lines, "BoxSet", COLLECTION) or []
     gone = {doomed: server.send("GET", f"/Items/{doomed}" + query(userId=user))[0]
             for doomed in (doomed_playlist, doomed_collection)}
+    edited_line = f"item {EDITED} lock=1 fields=Name,Overview overview={len(OVERVIEW)} custom={CUSTOM_RATING}"
     for action, wanted, found in (
             (f"like {liked['Name']}", f"userplays {name} {liked['Id']} with likes=true",
              (after_the_prefix(lines, f"userplays {name} {liked['Id']} ") or "").endswith(" likes=true")),
@@ -399,8 +404,7 @@ def run(base_url, data_dir, oracle_out, timeout):
             ("remove from the collection", f"members BoxSet {COLLECTION} = {every[3]['Name']},{every[4]['Name']} by name",
              in_collection == sorted([every[3]["Name"], every[4]["Name"]])),
             ("give the collection a primary image", f"image BoxSet {COLLECTION} with Primary", "Primary" in image),
-            (f"edit and lock {edited['Name']}", f"item {EDITED} lock=1 fields=Name,Overview overview={len(OVERVIEW)}",
-             f"item {EDITED} lock=1 fields=Name,Overview overview={len(OVERVIEW)}" in lines),
+            (f"edit and lock {edited['Name']}", edited_line, edited_line in lines),
             (f"delete the playlist {DOOMED_PLAYLIST}", "GET /Items/<its id> 404 and no line for it",
              gone[doomed_playlist] == 404 and not any(line.endswith(f" {DOOMED_PLAYLIST}") for line in lines)),
             (f"delete the collection {DOOMED_COLLECTION}", "GET /Items/<its id> 404 and no line for it",

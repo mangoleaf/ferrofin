@@ -12,7 +12,8 @@
 # container"); each removal is logged by name in $FAKE_STATE/removed.
 # Knobs: FAKE_RUN_DELAY (seconds a run takes), FAKE_EXIT_CODE (what a stopped container exited with),
 # FAKE_JELLYFIN=loses (Jellyfin's copy has lost a favorite), =reshares (its playlist refresh shares a playlist
-# again, as a stale playlist.xml would), =churns (its scan deletes an item), =hang (it answers 503 and never
+# again, as a stale playlist.xml would), =churns (its scan deletes an item), =rerates (a library's full refresh
+# scores the library's own row again), =hang (it answers 503 and never
 # logs why), =exits (it stops with status 3 before it answers), =setup (its setup server answers first),
 # =killed (it exits 137 when stopped), =errs (a log read after its first one has an ERR entry more) or
 # =migrates-again (its second start logs a migration); FAKE_EXPORT=fails (the export exits 1), =hangs (it never
@@ -78,7 +79,8 @@ case "$1" in
       role=jellyfin
       case $config in */10.11.8/*) [ -f "$config/fake-ran" ] || behaviour=start-failed log=start-failed;; esac
       case ${FAKE_JELLYFIN:-} in
-        loses) behaviour=loses;; reshares) behaviour=reshares;; churns) behaviour=churns;; hang) behaviour=start-failed;;
+        loses) behaviour=loses;; reshares) behaviour=reshares;; churns) behaviour=churns;; rerates) behaviour=rerates;;
+        hang) behaviour=start-failed;;
         setup) behaviour=setup;; exits) behaviour=exits; echo 3 > "$state/$name.exit";;
       esac
       [ "${name%-jellyfin-again}" = "$name" ] || [ "$log" != ok ] || log=again

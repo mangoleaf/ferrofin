@@ -356,7 +356,8 @@ EOS
   # no scan, no usage stage and nothing compared: the clones would measure the fixture
   [ ! -e "$TMP/w/10.11.11-scale/oracle.txt" ]
   [ ! -e "$TMP/w/10.11.11-scale/answers.txt" ]
-  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers")))' "$TMP/w/results.jsonl"
+  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers|refresh")))' "$TMP/w/results.jsonl"
+  [ ! -e "$TMP/w/10.11.11-scale/rows-refresh.txt" ]   # nor a full refresh
   # a failed export: what did not run says so
   FAKE_EXPORT=fails run run_gate "$TMP/w2" --only 10.11.11-scale
   [ "$status" -eq 1 ]
@@ -372,8 +373,8 @@ EOS
   for route in 10.11.8 12.4-from-123; do
     checks=$(jq -r --arg r "$route" 'select(.event == "check" and .fixture == $r) | "\(.stage)|\(.check)|\(.verdict)"' \
       "$TMP/w/results.jsonl")
-    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 37 ]
-    [ "$(grep -c . <<<"$checks")" -eq 37 ]
+    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 39 ]
+    [ "$(grep -c . <<<"$checks")" -eq 39 ]
     grep -qx "Export|the export completes|PASS" <<<"$checks"
     grep -qx "Ferrofin|Live TV: a tuner, a guide, a timer, a series timer and a favourite channel|PASS" <<<"$checks"
     grep -qx "Jellyfin|Live TV: timers, a favourite channel and the guide equal Ferrofin's before and after its first guide refresh|PASS" <<<"$checks"
@@ -392,9 +393,13 @@ EOS
     grep -qx "Jellyfin again|it ran no migration|PASS" <<<"$checks"
     grep -qx "Jellyfin again|every row its start changed is explained|PASS" <<<"$checks"
     grep -qx "Jellyfin again|answers equal Ferrofin's before the stop|PASS" <<<"$checks"
-    # each window's rows: the playlist refresh moved one stamp, which an entry explains; nothing else changed
+    grep -qx "Jellyfin again|every library's full metadata refresh completes|PASS" <<<"$checks"
+    grep -qx "Jellyfin again|every row its full refresh changed is explained|PASS" <<<"$checks"
+    # each window's rows: the playlist refresh moved one stamp, and the full refresh each library's (the copy's and the
+    # one the usage stage added) and its item's, which an entry explains; nothing else changed
     grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 1' "$TMP/w/$route/rows-capture.txt"
-    for window in start scan stop restart; do grep -qx 'unexplained (0):' "$TMP/w/$route/rows-$window.txt"; done
+    grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 3' "$TMP/w/$route/rows-refresh.txt"
+    for window in start scan stop restart refresh; do grep -qx 'unexplained (0):' "$TMP/w/$route/rows-$window.txt"; done
     [ -f "$TMP/w/$route/rows-scan.txt.jsonl.gz" ]
     [ ! -e "$TMP/w/$route/db" ]   # a passing route keeps no snapshot
   done
@@ -590,6 +595,17 @@ Jellyfin|its scan kept every item, and the item counts by type" ]
   # what the diff compared is kept, to run it again with another allowlist
   [ -f "$TMP/w/12.4-from-123/db/captured.db" ]
   [ -f "$TMP/w/12.4-from-123/db/scanned.db" ]
+}
+
+@test "run.sh: a full refresh that scores an item's parental rating again fails its row diff, naming the score" {
+  FAKE_JELLYFIN=rerates run run_gate "$TMP/w" --only 12.4-from-123
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  12.4-from-123  2 row(s) the refresh changed that no allowlist entry explains: BaseItems 2 changed (rows-refresh.txt)"* ]]
+  [ "$(failed "$TMP/w")" = "Jellyfin again|every row its full refresh changed is explained" ]
+  [ "$(grep -c '^      InheritedParentalRatingValue: null -> 18$' "$TMP/w/12.4-from-123/rows-refresh.txt")" -eq 2 ]
+  run ! grep -q '^      DateLastRefreshed:' "$TMP/w/12.4-from-123/rows-refresh.txt"   # its stamp explained, the score alone named
+  [ -f "$TMP/w/12.4-from-123/db/answered.db" ]
+  [ -f "$TMP/w/12.4-from-123/db/refreshed.db" ]
 }
 
 @test "run.sh: a Jellyfin killed at its stop, logging an error after its startup or migrating again fails, named" {

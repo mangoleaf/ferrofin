@@ -200,6 +200,7 @@ class Rows(Databases):
         for name in ("saved", "saved-in-data", "refreshed", "image-id"):
             rule = next(r for r in allowlist.RULES if r.name == name)
             self.assertIn("scan", rule.windows, name)
+            self.assertIn("refresh", rule.windows, name)   # the full refresh after it saves every item
             self.assertNotIn("restart", rule.windows, name)
 
     def test_the_artefact_entries_explain_the_rows_jellyfin_writes_for_the_gate_and_nothing_else(self):
@@ -268,7 +269,7 @@ class Rows(Databases):
         for window, kind, image_type in (("scan", playlist, 0), ("capture", MOVIE, 0), ("capture", playlist, 2)):
             self.assertIsNone(explained(window, "BaseItemImageInfos", "changed", {**collage, "ImageType": image_type},
                                         {**drawn, "ImageType": image_type}, ("DateModified",), kind), (window, kind))
-        for window in ("capture", "scan"):
+        for window in ("capture", "scan", "refresh"):
             self.assertEqual(explained(window, "BaseItemImageInfos", "changed", collage, {**collage, "Blurhash": b"b"},
                                        ("Blurhash",), MOVIE), ["blurhash"], window)
         for window in ("stop", "restart"):   # Jellyfin measured images again only at the gate's requests and its scan
@@ -296,6 +297,118 @@ class Rows(Databases):
                                     ("RunTimeTicks",)))
         self.assertIsNone(explained("scan", "BaseItems", "changed", seeded, {**seeded, "RunTimeTicks": 320000000},
                                     ("RunTimeTicks",)))
+
+    def test_the_full_refresh_entries_leave_every_other_inherited_score_unexplained(self):
+        """The production entries of the full refresh's window: an extra that held no rating takes its owner's score, as
+        Jellyfin alone does; no other inherited score, and nothing outside that window."""
+        def explained(window, table, change, before=None, after=None, changed=(), item_type=None):
+            used, left = checks_db.explain(allowlist.RULES, window, table, change, list(changed), before, after, item_type)
+            return [rule.name for rule in used] if not left else None
+
+        video = "MediaBrowser.Controller.Entities.Video"
+        extra = {"Type": video, "ExtraType": 3, "OfficialRating": None, "CustomRating": None,
+                 "InheritedParentalRatingValue": None, "InheritedParentalRatingSubValue": None, "DateLastRefreshed": "1"}
+        filled = {**extra, "OfficialRating": "SAM 13", "InheritedParentalRatingValue": 13, "DateLastRefreshed": "2"}
+        scored = ("DateLastRefreshed", "InheritedParentalRatingValue", "OfficialRating")
+        self.assertEqual(explained("refresh", "BaseItems", "changed", extra, filled, scored),
+                         ["refreshed", "extra-from-owner"])
+        for window in ("scan", "stop", "restart"):
+            self.assertIsNone(explained(window, "BaseItems", "changed", extra, filled, scored), window)
+        for own in ({"OfficialRating": "G", "InheritedParentalRatingValue": 0},   # a rating of its own
+                    {"InheritedParentalRatingValue": 0}, {"InheritedParentalRatingSubValue": 0}):   # a stored score
+            rated = {**extra, **own}
+            self.assertIsNone(explained("refresh", "BaseItems", "changed", rated,
+                                        {**rated, "InheritedParentalRatingValue": 13}, ("InheritedParentalRatingValue",)),
+                              own)
+        for kind in (MOVIE, "MediaBrowser.Controller.Entities.TV.Episode", "MediaBrowser.Controller.Entities.TV.Season"):
+            item = {**extra, "Type": kind, "ExtraType": None}   # what a season or an episode inherits stays judged
+            for column, value in (("InheritedParentalRatingValue", 18), ("InheritedParentalRatingSubValue", 1)):
+                self.assertIsNone(explained("refresh", "BaseItems", "changed", item, {**item, column: value},
+                                            (column,)), (kind, column))
+        # a video's bitrate from the old releases' estimate only, and the probe's stream fields to NULL only
+        movie = {"Type": MOVIE, "TotalBitrate": 192825}
+        self.assertEqual(explained("refresh", "BaseItems", "changed", movie, {**movie, "TotalBitrate": 825},
+                                   ("TotalBitrate",)), ["probe-bitrate"])
+        for old, new in ((997, 825), (192825, None)):
+            self.assertIsNone(explained("refresh", "BaseItems", "changed", {**movie, "TotalBitrate": old},
+                                        {**movie, "TotalBitrate": new}, ("TotalBitrate",)), (old, new))
+        video_stream, audio_stream = {"StreamType": 1, "BitRate": 825, "Height": 180}, {"StreamType": 0, "BitRate": 192000,
+                                                                                         "Height": 0, "Level": 0.0}
+        self.assertEqual(explained("refresh", "MediaStreamInfos", "changed", video_stream,
+                                   {**video_stream, "BitRate": None}, ("BitRate",), MOVIE), ["probe-video-streams"])
+        self.assertEqual(explained("refresh", "MediaStreamInfos", "changed", audio_stream,
+                                   {**audio_stream, "Level": None}, ("Level",), MOVIE), ["probe-other-streams"])
+        for stream, column, value, kind in ((video_stream, "BitRate", 900, MOVIE),   # another value, not NULL
+                                            (video_stream, "Height", None, MOVIE),   # a video stream's size
+                                            (audio_stream, "BitRate", None, MOVIE),   # an audio stream's bitrate
+                                            (audio_stream, "Height", None, "MediaBrowser.Controller.Entities.Photo")):
+            self.assertIsNone(explained("refresh", "MediaStreamInfos", "changed", stream, {**stream, column: value},
+                                        (column,), kind), (stream["StreamType"], column, kind))
+        # the seeded box set's members renumbered, in any spelling of its id; any other container's are judged
+        link = {"ParentId": "341EEF04-C18A-3A5E-8C6F-E7CB338EC67D", "SortOrder": 2, "ChildId": "A", "ChildType": 0}
+        self.assertEqual(explained("refresh", "LinkedChildren", "changed", link, {**link, "ChildId": "B"}, ("ChildId",)),
+                         ["box-set-links-changed"])
+        unspelled = {**link, "ParentId": "341eef04c18a3a5e8c6fe7cb338ec67d"}
+        for change, before, after in (("added", None, link), ("removed", unspelled, None)):
+            self.assertEqual(explained("refresh", "LinkedChildren", change, before, after), [f"box-set-links-{change}"])
+            other = {**(before or after), "ParentId": "11111111-1111-1111-1111-111111111111"}
+            self.assertIsNone(explained("refresh", "LinkedChildren", change, before and other, after and other))
+        self.assertIsNone(explained("refresh", "LinkedChildren", "removed", {**link, "ChildType": 3}))
+        # the book's author only, and the messy fixtures' seeded people only
+        author = {"Type": "MediaBrowser.Controller.Entities.Person", "Name": "Synthetic Author"}
+        self.assertEqual(explained("refresh", "BaseItems", "added", after=author), ["book-author"])
+        self.assertIsNone(explained("refresh", "BaseItems", "added", after={**author, "Name": "Synthetic Actor One"}))
+        seeded = "bfa72b2e-6f60-58d7-a05b-cee0d1545dc4"   # synthetic_fixture.seed_id("messy-case-people-unicode-small")
+        for spelled in (seeded, seeded.upper(), seeded.replace("-", "")):
+            self.assertEqual(explained("refresh", "Peoples", "removed", {"Id": spelled}), ["messy-people"], spelled)
+        self.assertIsNone(explained("refresh", "Peoples", "removed", {"Id": "72187479-f234-5112-ae65-55006cc9d612"}))
+
+    def test_each_full_refresh_entry_explains_its_rows_in_its_window_only(self):
+        """The other entries of the full refresh's window, each on a row it explains, then on the same row in another
+        window and on one its pin leaves out."""
+        entities = "MediaBrowser.Controller.Entities"
+        image = {"ImageType": 0, "DateModified": "1"}
+        season = {"Type": f"{entities}.TV.Season", "PremiereDate": None, "ProductionYear": None}
+        artist = {"Type": f"{entities}.Audio.MusicArtist", "Genres": ""}
+        book = {"Type": f"{entities}.Book", "Overview": None}
+        author = {"Name": "Synthetic Author", "PersonType": "Author"}
+        cases = (   # (name, table, change, before, after, columns, item type, the same change a pin leaves out)
+            ("library-collage", "BaseItemImageInfos", "changed", image, {**image, "DateModified": "2"},
+             ("DateModified",), f"{entities}.CollectionFolder", {"ImageType": 2}),
+            ("season-premiere", "BaseItems", "changed", season,
+             {**season, "PremiereDate": "2020-01-01 00:00:00", "ProductionYear": 2020}, ("PremiereDate", "ProductionYear"),
+             None, {"PremiereDate": "2019-01-01 00:00:00"}),
+            ("artist-genres", "BaseItems", "changed", artist, {**artist, "Genres": "Ambient"}, ("Genres",), None,
+             {"Genres": "Rock"}),
+            ("artist-genre-links", "ItemValuesMap", "added", None, {"ItemValueId": "g"}, (), f"{entities}.Audio.MusicArtist",
+             {"ItemType": f"{entities}.Audio.MusicAlbum"}),
+            ("extra-genres", "ItemValuesMap", "added", None, {"ItemValueId": "g"}, (), f"{entities}.Video",
+             {"ItemType": MOVIE}),
+            ("book-overview", "BaseItems", "changed", book, {**book, "Overview": "An invented book."}, ("Overview",), None,
+             {"Overview": "Its own."}),
+            ("book-author-name", "Peoples", "added", None, author, (), None, {"Name": "Synthetic Actor One"}),
+            ("book-author-link", "PeopleBaseItemMap", "added", None, {"Role": ""}, (), f"{entities}.Book",
+             {"ItemType": MOVIE}),
+            ("track-people", "PeopleBaseItemMap", "added", None, {"Role": ""}, (), f"{entities}.Audio.Audio",
+             {"ItemType": MOVIE}),
+            ("folder-ancestors", "AncestorIds", "added", None, {"ParentItemId": "L"}, (), f"{entities}.Folder",
+             {"ItemType": MOVIE}),
+            ("messy-people-links", "PeopleBaseItemMap", "removed", {"PeopleId": "72187479-F234-5112-AE65-55006CC9D611"},
+             None, (), MOVIE, {"PeopleId": "72187479-F234-5112-AE65-55006CC9D612"}),
+        )
+        for name, table, change, before, after, changed, item_type, outside in cases:
+            def explained(window, row_before, row_after, kind):
+                used, left = checks_db.explain(allowlist.RULES, window, table, change, list(changed), row_before, row_after,
+                                               kind)
+                return [rule.name for rule in used] if not left else None
+
+            self.assertEqual(explained("refresh", before, after, item_type), [name], name)
+            for window in ("scan", "stop", "restart"):
+                self.assertIsNone(explained(window, before, after, item_type), (name, window))
+            kind = outside.pop("ItemType", item_type)
+            pinned = (lambda row: row and {**row, **outside})
+            self.assertIsNone(explained("refresh", pinned(before), pinned(after) if change == "added" else after, kind),
+                              (name, "outside its pin"))
 
     def test_a_removed_row_is_explained_only_where_its_entry_applies(self):
         log = {"Name": "x", "UserId": "u", "DateCreated": "d", "LogSeverity": 1}
