@@ -66,6 +66,10 @@ pub struct FerrofinSubtitleManager {
     /// Where a failed download is recorded (`SubtitleDownloadFailureLogger`).
     /// `None` in unit tests.
     activity: Option<Arc<dyn ActivityManager>>,
+    /// That entry's text, in the server UI culture. `en-US` until
+    /// [`with_localization`](FerrofinSubtitleManager::with_localization) sets
+    /// it.
+    localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
 }
 
 impl std::fmt::Debug for FerrofinSubtitleManager {
@@ -97,6 +101,7 @@ impl FerrofinSubtitleManager {
             metadata_path: metadata_path.into(),
             self_writes: None,
             activity: None,
+            localization: Arc::new(crate::localization_manager::LocalizationManager::default()),
         }
     }
 
@@ -106,6 +111,18 @@ impl FerrofinSubtitleManager {
     #[must_use]
     pub fn with_activity(mut self, activity: Arc<dyn ActivityManager>) -> Self {
         self.activity = Some(activity);
+        self
+    }
+
+    /// Writes the failed-download entry in the server UI culture this
+    /// localizer reads, as upstream's logger does through
+    /// `GetServerLocalizedString`.
+    #[must_use]
+    pub fn with_localization(
+        mut self,
+        localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
+    ) -> Self {
+        self.localization = localization;
         self
     }
 
@@ -202,6 +219,32 @@ impl FerrofinSubtitleManager {
             .iter()
             .find(|p| provider_id(p.name()) == head)
             .map(|p| (p, local.to_owned()))
+    }
+
+    /// [`route`](Self::route) to a provider that takes part: a disabled
+    /// plugin's provider is not registered upstream, so its ids name no
+    /// provider (gl-2025).
+    async fn route_enabled(
+        &self,
+        id: &str,
+    ) -> Result<(&Arc<dyn SubtitleProvider>, String), ServiceError> {
+        match self.route(id) {
+            Some((provider, local)) if provider.is_enabled().await => Ok((provider, local)),
+            _ => Err(ServiceError::invalid_input(
+                "unknown subtitle provider for id",
+            )),
+        }
+    }
+
+    /// The registered providers that take part (gl-2025).
+    async fn enabled_providers(&self) -> Vec<&Arc<dyn SubtitleProvider>> {
+        let mut enabled = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            if provider.is_enabled().await {
+                enabled.push(provider);
+            }
+        }
+        enabled
     }
 
     /// A failed provider contributes no candidates, letting ordered fallback
@@ -464,8 +507,9 @@ impl SubtitleManager for FerrofinSubtitleManager {
             return Ok(Vec::new());
         }
         let mut providers: Vec<_> = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| {
                 provider
                     .supported_media_types()
@@ -506,9 +550,7 @@ impl SubtitleManager for FerrofinSubtitleManager {
         item_id: Uuid,
         subtitle_id: &str,
     ) -> Result<(), ServiceError> {
-        let (provider, local) = self
-            .route(subtitle_id)
-            .ok_or_else(|| ServiceError::invalid_input("unknown subtitle provider for id"))?;
+        let (provider, local) = self.route_enabled(subtitle_id).await?;
         let downloaded = async {
             let response = provider.get_subtitles(&local).await?;
             self.attach(item_id, &response).await
@@ -530,9 +572,7 @@ impl SubtitleManager for FerrofinSubtitleManager {
     }
 
     async fn get_remote_subtitles(&self, id: &str) -> Result<SubtitleResponse, ServiceError> {
-        let (provider, local) = self
-            .route(id)
-            .ok_or_else(|| ServiceError::invalid_input("unknown subtitle provider for id"))?;
+        let (provider, local) = self.route_enabled(id).await?;
         provider.get_subtitles(&local).await
     }
 
@@ -561,9 +601,9 @@ impl SubtitleManager for FerrofinSubtitleManager {
             .flatten()
             .map_or_default(|item| item_name(&item));
         let entry = ActivityLogCreate {
-            name: format!(
-                "Subtitles failed to download from {} for {item}",
-                provider.name()
+            name: self.localization.format_server_localized(
+                "SubtitleDownloadFailureFromForItem",
+                &[provider.name(), &item],
             ),
             type_: "SubtitleDownloadFailure".to_owned(),
             item_id: Some(item_id),
@@ -675,8 +715,9 @@ impl SubtitleManager for FerrofinSubtitleManager {
             return Ok(Vec::new());
         };
         Ok(self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| provider.supported_media_types().contains(&content_type))
             .map(|p| SubtitleProviderInfo {
                 name: Some(p.name().to_owned()),
@@ -685,14 +726,26 @@ impl SubtitleManager for FerrofinSubtitleManager {
             .collect())
     }
 
+    async fn enabled_provider_names(&self) -> Option<Vec<String>> {
+        Some(
+            self.enabled_providers()
+                .await
+                .into_iter()
+                .map(|provider| provider.name().to_owned())
+                .collect(),
+        )
+    }
+
     async fn validate_provider_login(
         &self,
         provider_name: &str,
         config_json: &[u8],
     ) -> Result<ProviderLogin, ServiceError> {
+        // A disabled plugin's controller is not loaded upstream either.
         let provider = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .find(|p| p.name() == provider_name)
             .ok_or_else(|| ServiceError::not_found(format!("subtitle provider {provider_name}")))?;
         provider.validate_login(config_json).await
@@ -1092,7 +1145,8 @@ mod tests {
     /// for a failed fetch or save, and `SubtitleDownloadFailureLogger` records
     /// it; a spent quota (`catch (RateLimitExceededException) { throw; }`) and
     /// an id naming no provider (`GetProvider`, before the `try`) record
-    /// nothing.
+    /// nothing. The entry is in the server UI culture
+    /// (`SubtitleDownloadFailureFromForItem`).
     #[tokio::test]
     async fn a_failed_download_records_an_activity_entry_but_a_spent_quota_does_not() {
         let db = test_db().await;
@@ -1115,7 +1169,11 @@ mod tests {
         )
         .await;
         let activity = Arc::new(crate::FerrofinActivityManager::new(db.clone()));
-        let mgr = manager(db, vec![Arc::new(FailingProvider)]).with_activity(activity.clone());
+        let mgr = manager(db, vec![Arc::new(FailingProvider)])
+            .with_activity(activity.clone())
+            .with_localization(Arc::new(
+                crate::localization_manager::LocalizationManager::default().with_ui_culture("de"),
+            ));
         let namespace = provider_id("Failing");
 
         for local in ["auth", "quota", "nfo"] {
@@ -1144,7 +1202,8 @@ mod tests {
         for entry in &entries {
             assert_eq!(
                 entry.name,
-                "Subtitles failed to download from Failing for Show - S1, Ep2 - Pilot"
+                "Untertitel von Failing für Show - S1, Ep2 - Pilot konnten nicht \
+                 heruntergeladen werden"
             );
             assert_eq!(entry.type_, "SubtitleDownloadFailure");
             assert_eq!(entry.item_id, Some(item.simple().to_string()));
@@ -1680,6 +1739,73 @@ mod tests {
         assert_eq!(resp.format, "srt");
         assert!(matches!(
             mgr.get_remote_subtitles("unknown_1").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+    }
+
+    /// A provider a disabled plugin supplies.
+    struct DisabledProvider;
+
+    #[async_trait]
+    impl SubtitleProvider for DisabledProvider {
+        fn name(&self) -> &'static str {
+            "off"
+        }
+        async fn is_enabled(&self) -> bool {
+            false
+        }
+        async fn search(
+            &self,
+            _request: &SubtitleSearchRequest,
+        ) -> Result<Vec<RemoteSubtitleInfo>, ServiceError> {
+            panic!("a disabled provider is never searched")
+        }
+        async fn get_subtitles(&self, _local: &str) -> Result<SubtitleResponse, ServiceError> {
+            panic!("a disabled provider never downloads")
+        }
+    }
+
+    /// gl-2025: a disabled plugin's provider is not loaded upstream, so it is
+    /// in no list, and an id it would own names no provider.
+    #[tokio::test]
+    async fn a_disabled_provider_is_listed_nowhere_and_owns_no_id() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let mgr = manager(db, vec![Arc::new(FakeProvider), Arc::new(DisabledProvider)]);
+        let listed: Vec<_> = mgr
+            .get_supported_providers(item)
+            .await
+            .expect("providers")
+            .into_iter()
+            .filter_map(|provider| provider.name)
+            .collect();
+        assert_eq!(listed, ["fake"]);
+        assert_eq!(
+            mgr.enabled_provider_names().await,
+            Some(vec!["fake".to_owned()])
+        );
+        assert!(matches!(
+            mgr.validate_provider_login("off", b"{}").await,
+            Err(ServiceError::NotFound(_))
+        ));
+        // `DisabledProvider::search` panics if it is asked.
+        let found = mgr
+            .search_subtitles(&SubtitleSearchRequest {
+                item_id: item,
+                language: "eng".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        assert_eq!(found.len(), 1);
+        let id = format!("{}_1", provider_id("off"));
+        assert!(matches!(
+            mgr.get_remote_subtitles(&id).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            mgr.download_subtitles(item, &id).await,
             Err(ServiceError::InvalidInput(_))
         ));
     }
