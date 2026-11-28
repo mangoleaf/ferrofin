@@ -475,6 +475,7 @@ const ARTIST_FACTS: FileFacts = FileFacts {
     probe: ProbeKind::None,
     sidecars_changed: false,
     lyrics_changed: false,
+    timestamp_unprobed: false,
     local_metadata: None,
     supports_cumulative_run_time: true,
     is_shortcut: false,

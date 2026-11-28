@@ -6695,7 +6695,8 @@ const LOCKED_FILLABLE_COLUMNS: &[&str] = &[
 /// minified). The video fields move only when the incoming blob names a
 /// `VideoType` (it is a `Video`). Then each of the [`PROBE_OWNED_KEYS`] the
 /// incoming blob carries takes its value (a JSON `null` reads as absent and
-/// is stored absent), and the [`PROBE_CLEARED_KEY`] goes when it does not
+/// is stored absent, but the [`PROBE_NULL_KEPT_KEY`]'s, set as a `null` after
+/// the merge patch), and the [`PROBE_CLEARED_KEY`] goes when it does not
 /// carry it: upstream's probe runs before a refresh's lock check and saves
 /// the item whole. A key the incoming blob does not carry is otherwise kept,
 /// as a failed probe on a row the scan could not read sends none. Left as
@@ -6722,6 +6723,7 @@ const LOCKED_FILLABLE_COLUMNS: &[&str] = &[
 /// [`RESOLVED_VIDEO_PATH_LISTS`]: crate::item_data::RESOLVED_VIDEO_PATH_LISTS
 /// [`PROBE_OWNED_KEYS`]: crate::item_data::PROBE_OWNED_KEYS
 /// [`PROBE_CLEARED_KEY`]: crate::item_data::PROBE_CLEARED_KEY
+/// [`PROBE_NULL_KEPT_KEY`]: crate::item_data::PROBE_NULL_KEPT_KEY
 /// [`with_resolved_video_fields`]: crate::item_data::with_resolved_video_fields
 /// [`with_locked_scan_fields`]: crate::item_data::with_locked_scan_fields
 fn locked_data_sql() -> &'static str {
@@ -6780,6 +6782,16 @@ fn locked_data_sql() -> &'static str {
             if key == crate::item_data::PROBE_CLEARED_KEY {
                 differs.push(format!("{stored} IS NOT {incoming}"));
                 probe_patch.push(format!("'{key}', json({incoming})"));
+            } else if key == crate::item_data::PROBE_NULL_KEPT_KEY {
+                // Its `null` is a value here, so the raw `->` texts compare,
+                // and it is set after the patch, which would drop a `null`.
+                let (stored, incoming) = (
+                    format!("{STORED} -> '$.{key}'"),
+                    format!("{INCOMING} -> '$.{key}'"),
+                );
+                differs.push(format!(
+                    "{incoming} IS NOT NULL AND {stored} IS NOT {incoming}"
+                ));
             } else {
                 // A key the incoming blob does not carry keeps its stored value.
                 let carried = format!("{INCOMING} -> '$.{key}' IS NOT NULL");
@@ -6797,6 +6809,14 @@ fn locked_data_sql() -> &'static str {
         let patched = format!(
             "json_patch({video_patched}, json_object({}))",
             probe_patch.join(", ")
+        );
+        // The kept-null key, set whole: the incoming value when carried, else
+        // the stored one; absent from both, it stays absent.
+        let key = crate::item_data::PROBE_NULL_KEPT_KEY;
+        let kept = format!("coalesce({INCOMING} -> '$.{key}', {STORED} -> '$.{key}')");
+        let patched = format!(
+            "CASE WHEN {kept} IS NULL THEN {patched} \
+             ELSE json_set({patched}, '$.{key}', json({kept})) END"
         );
         format!(
             r#"CASE WHEN json_valid({INCOMING}) = 1
@@ -13009,7 +13029,8 @@ mod tests {
     /// being `[]` (one the incoming blob does not carry stays) — and the
     /// probe's keys (`PROBE_OWNED_KEYS`, the pre-refresh probe's, a TS video's
     /// `Timestamp` among them) the incoming blob carries, a `null` being
-    /// absent, and `LyricFiles` absent when it does not carry them; every
+    /// absent but a `Timestamp`'s, which is kept (gl-2040), and `LyricFiles`
+    /// absent when it does not carry them; every
     /// other key keeps its value and its place, though `json_patch`
     /// re-renders the document minified. A blob that is not a JSON object,
     /// video fields in an incoming blob with no `VideoType` (no `Video`), or
@@ -13203,10 +13224,25 @@ mod tests {
         Some(r#"{"Timestamp":"Valid","VideoType":"VideoFile"}"#),
         Some(r#"{"Timestamp":"Valid","VideoType":"VideoFile"}"#)
     )]
-    #[case::unread_timestamp_is_absent(
+    #[case::unread_timestamp_is_kept_null(
         Some(r#"{"Timestamp":"Valid","VideoType":"VideoFile"}"#),
         Some(r#"{"Timestamp":null,"VideoType":"VideoFile"}"#),
-        Some(r#"{"VideoType":"VideoFile"}"#)
+        Some(r#"{"Timestamp":null,"VideoType":"VideoFile"}"#)
+    )]
+    #[case::unread_timestamp_marks_a_row_without_one(
+        Some(r#"{"VideoType":"VideoFile", "Container":"ts"}"#),
+        Some(r#"{"Timestamp":null,"VideoType":"VideoFile","Container":"ts"}"#),
+        Some(r#"{"VideoType":"VideoFile","Container":"ts","Timestamp":null}"#)
+    )]
+    #[case::timestamp_null_and_null_match(
+        Some(r#"{"Timestamp":null, "VideoType":"VideoFile"}"#),
+        Some(r#"{"Timestamp":null,"VideoType":"VideoFile"}"#),
+        Some(r#"{"Timestamp":null, "VideoType":"VideoFile"}"#)
+    )]
+    #[case::timestamp_not_carried_stays_null(
+        Some(r#"{"Timestamp":null,"VideoType":"Dvd"}"#),
+        Some(r#"{"VideoType":"VideoFile"}"#),
+        Some(r#"{"Timestamp":null,"VideoType":"VideoFile"}"#)
     )]
     #[tokio::test]
     async fn a_locked_rows_data_takes_only_the_resolvers_and_the_probes_fields(

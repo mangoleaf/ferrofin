@@ -139,6 +139,13 @@ pub struct FileFacts {
     /// The external lyric files of an audio item differ from the stored
     /// ones (`LyricFiles`).
     pub lyrics_changed: bool,
+    /// The stored row is a video its last probe found in a TS/M2TS container
+    /// and whose `Data` has no `Timestamp` key: it was probed before the probe
+    /// stored one (gl-2040). A completed probe stores the key, a JSON null when
+    /// the header could not be read (a locked row's save too), so this fires
+    /// once per file; a probe that fails stores nothing, so the next scan tries
+    /// again.
+    pub timestamp_unprobed: bool,
     /// The NFO/XML sidecar the local reader would read.
     pub local_metadata: Option<LocalMetadataFile>,
     /// `Folder.SupportsCumulativeRunTimeTicks` (a music album or artist).
@@ -259,6 +266,8 @@ pub enum RefreshReason {
     Sidecars,
     /// The external lyric files beside the audio changed.
     Lyrics,
+    /// A TS/M2TS video was probed before its `Timestamp` was stored.
+    Timestamp,
     /// The stored row has no media info yet.
     MissingMediaInfo,
     /// The scan's backfill rule (owner decision D2) asks the remote
@@ -284,6 +293,7 @@ impl RefreshReason {
             Self::LocalMetadata => "nfo",
             Self::Sidecars => "sidecar",
             Self::Lyrics => "lyrics",
+            Self::Timestamp => "timestamp",
             Self::MissingMediaInfo => "media_info",
             Self::Backfill => "backfill",
             Self::Unchanged => "unchanged",
@@ -387,6 +397,15 @@ fn probe_changed(stored: &StoredState, fs: &FileFacts) -> Option<RefreshReason> 
         Some(RefreshReason::Sidecars)
     } else if !is_video && supports_local_metadata && fs.lyrics_changed {
         Some(RefreshReason::Lyrics)
+    } else if is_video
+        && fs.is_file_protocol
+        && !fs.is_shortcut
+        && !fs.is_placeholder
+        && fs.timestamp_unprobed
+    {
+        // Ferrofin's own arm, no upstream one: Jellyfin's probe always stored
+        // the value, so it never holds a row without it (gl-2040).
+        Some(RefreshReason::Timestamp)
     } else if missing_media_info {
         Some(RefreshReason::MissingMediaInfo)
     } else {

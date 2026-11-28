@@ -2902,6 +2902,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              heuristics pick, merging their answers fill-only; upstream runs no remote \
              provider on an unchanged Default refresh. Kept by owner decision 2026-09-24 \
              until the effect of removing the heuristics is understood.",
+            "A stored local TS/M2TS video whose Data has no Timestamp, probed by Ferrofin \
+             before its probe stored one, is re-probed once by the next scan, a failed probe \
+             again at the scan after (refresh_plan.rs probe_changed, RefreshReason::Timestamp); upstream's \
+             ProbeProvider.HasChanged has no such arm, as its probe always stored the value. \
+             Owner decision 2026-11-28 (gl-2040).",
             "An item the provider manager refreshes (a box set, person, genre, studio, or \
              virtual season or episode) asks no plugin metadata source. Fix path: gl-1773.",
             "An item the provider manager refreshes runs no local image provider \

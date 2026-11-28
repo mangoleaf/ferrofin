@@ -1431,15 +1431,25 @@ async fn resolve_symlink_paths(sources: &mut [MediaSourceInfo], enable_path_subs
 }
 
 /// `GetVersionInfo`'s `Timestamp = video.Timestamp` for a source whose row
-/// stores none: the probe stores it in `Data` (`FFProbeVideoInfo.cs:247`,
-/// which [`FerrofinMediaSourceManager::static_source`] copies), but a row Ferrofin
-/// probed before it stored the value (gl-2037) has none, so PlaybackInfo reads
-/// it from each such local TS/M2TS source's file. The container is the probed
-/// one (`BaseItem.Container`), as upstream's guard sees it, else the extension.
+/// holds no `Timestamp` key: the probe stores it in `Data`
+/// (`FFProbeVideoInfo.cs:247`, which [`FerrofinMediaSourceManager::static_source`]
+/// copies), a JSON null for a header it could not read, so a row without the
+/// key is one no completed probe has answered. PlaybackInfo reads such a local
+/// TS/M2TS source's value from its file. The container is the probed one
+/// (`BaseItem.Container`), as upstream's guard sees it, else the extension.
 ///
-/// TODO(parity, gl-2040): once those rows have their value (the owner picks how:
-/// a scan-time re-probe, a boot repair or an export-side read), PlaybackInfo
-/// takes the stored value alone, as `GetVersionInfo` does, and this read goes.
+/// The next library scan re-probes a row probed before the store (gl-2040,
+/// `library_scan.rs` `timestamp_unprobed`) once, and this read never reaches it
+/// again. It stays for the rows no completed probe has answered yet: not
+/// scanned since the upgrade, never probed, or their probe failed or could not
+/// run (no ffmpeg). There the header gives the value the probe would store,
+/// where reading the stored value alone would answer none.
+///
+/// TODO(parity, gl-2040): the owner's decision has PlaybackInfo read the stored
+/// value only, as `GetVersionInfo` does. That stays open while a row can lack
+/// the key with a readable header, since dropping this read would change its
+/// answer from the file's value to none; it goes once the owner accepts that
+/// answer for those rows, as upstream gives for a video it never probed.
 async fn read_source_timestamps(
     item_id: Uuid,
     group: &[(&BaseItemEntity, MediaSourceType)],
@@ -1449,10 +1459,20 @@ async fn read_source_timestamps(
         .iter_mut()
         .filter(|source| source.timestamp.is_none())
     {
-        let container = group
+        let row = group
             .iter()
             .find(|(row, _)| row.path == source.path)
-            .and_then(|(row, _)| crate::item_data::stored_container(row.data.as_deref()))
+            .map(|(row, _)| *row);
+        // A completed probe's answer stands, a null for an unreadable header too.
+        if row.is_some_and(|row| {
+            row.data
+                .as_deref()
+                .is_some_and(|data| data.contains("\"Timestamp\""))
+        }) {
+            continue;
+        }
+        let container = row
+            .and_then(|row| crate::item_data::stored_container(row.data.as_deref()))
             .or_else(|| source.container.clone());
         if TransportStreamTimestamp::applies_to(
             source.video_type,
@@ -2784,7 +2804,7 @@ mod tests {
             )
             .await,
         );
-        let ids: Vec<Uuid> = (0x311..0x317).map(Uuid::from_u128).collect();
+        let ids: Vec<Uuid> = (0x311..0x318).map(Uuid::from_u128).collect();
         seed_strm(&db, ids[0], &format!("{dir}/clip.m2ts"), "{}").await;
         seed_strm(&db, ids[1], &format!("{dir}/clip.mkv"), "{}").await;
         // AVCHD: the extension is `mts`, the probed container `ts`.
@@ -2847,6 +2867,17 @@ mod tests {
             .await
             .expect("sources");
         assert_eq!(streamed[0].timestamp, Some(TransportStreamTimestamp::Zero));
+
+        // The null a probe leaves for a header it could not read is its answer:
+        // the file, readable now, is not read per request (gl-2040).
+        seed_strm(
+            &db,
+            ids[6],
+            &format!("{dir}/clip.m2ts"),
+            r#"{"Container":"m2ts","Timestamp":null}"#,
+        )
+        .await;
+        assert_eq!(played(ids[6]).await.timestamp, None);
     }
 
     /// `GetVersionInfo`'s `Path = enablePathSubstitution ? GetMappedPath(...)`

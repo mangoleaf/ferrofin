@@ -328,23 +328,32 @@ pub const PROBE_OWNED_KEYS: [&str; 6] = [
 /// track with no lyric file stores no `LyricFiles`.
 pub const PROBE_CLEARED_KEY: &str = "LyricFiles";
 
+/// The one [`PROBE_OWNED_KEYS`] entry whose JSON `null` is the probe's answer
+/// and is stored as one: a TS video's `Timestamp` when its header could not be
+/// read, which marks the file probed for it (gl-2040).
+pub const PROBE_NULL_KEPT_KEY: &str = "Timestamp";
+
 /// `stored` as a locked row's scan save leaves it: the resolver's video
 /// fields ([`with_resolved_video_fields`]), then each of the
 /// [`PROBE_OWNED_KEYS`] `incoming` carries, as it holds it (a JSON `null`
-/// reads as absent and is stored absent). A key `incoming` does not carry is
+/// reads as absent and is stored absent, but the [`PROBE_NULL_KEPT_KEY`]'s,
+/// which is stored as a `null`). A key `incoming` does not carry is
 /// kept as stored, since a scan that could not read the stored row sends the
 /// planner's blob, which a failed probe leaves without them; except the
 /// [`PROBE_CLEARED_KEY`], whose absence is the probe's answer (a row a scan
 /// read carries its stored list unless the probe cleared it, and one it could
 /// not read loses the list only until the lyric check re-probes it). Every
 /// other key is kept. A probe that found no `Timestamp` sends a JSON `null`
-/// only over a stored row the scan read (`overlay_probe_data`), so a row it
-/// could not read keeps its stored timestamp until its next probe.
+/// for a TS header it could not read, and over a stored row the scan read for
+/// any other container (`overlay_probe_data`), so a row it could not read
+/// keeps its stored timestamp until its next probe. A locked row keeps that
+/// null too, so its file is probed for the timestamp once
+/// (`library_scan.rs` `timestamp_unprobed`).
 ///
 /// `None` when that changes nothing, or either blob is not a JSON object (an
 /// empty or absent `stored` is an empty object). The SQL twin is the
 /// persistence service's `locked_data_sql`, whose changed-or-not answer this
-/// is; its text can differ (it stores no probe key as a JSON `null`).
+/// is; its text can differ (it stores no other probe key as a JSON `null`).
 #[must_use]
 pub fn with_locked_scan_fields(stored: Option<&str>, incoming: Option<&str>) -> Option<String> {
     let Value::Object(probed) = serde_json::from_str::<Value>(incoming?).ok()? else {
@@ -363,8 +372,15 @@ pub fn with_locked_scan_fields(stored: Option<&str>, incoming: Option<&str>) -> 
         if key != PROBE_CLEARED_KEY && !probed.contains_key(key) {
             continue;
         }
-        let value = probed.get(key).filter(|value| !value.is_null());
-        if object.get(key).filter(|value| !value.is_null()) != value {
+        let null_kept = key == PROBE_NULL_KEPT_KEY;
+        let value = probed
+            .get(key)
+            .filter(|value| null_kept || !value.is_null());
+        if object
+            .get(key)
+            .filter(|value| null_kept || !value.is_null())
+            != value
+        {
             match value {
                 Some(value) => object.insert(key.to_owned(), value.clone()),
                 None => object.remove(key),
