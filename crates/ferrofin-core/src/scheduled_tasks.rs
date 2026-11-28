@@ -256,6 +256,63 @@ impl Registration {
     }
 }
 
+/// A run's length as `TaskCompletedLogger.ToUserFriendlyString` words it, in
+/// English whatever the culture ("1 hour and 2 minutes"): years of 365 days,
+/// months of 30, then days, hours, minutes and seconds, each only when at
+/// least 1, the seconds also when nothing else is.
+fn user_friendly_duration(span: chrono::TimeDelta) -> String {
+    const DAYS_IN_YEAR: i64 = 365;
+    const DAYS_IN_MONTH: i64 = 30;
+    let mut values = Vec::new();
+    let mut days = span.num_days();
+    if days >= DAYS_IN_YEAR {
+        values.push(value_string(days / DAYS_IN_YEAR, "year"));
+        days %= DAYS_IN_YEAR;
+    }
+    if days >= DAYS_IN_MONTH {
+        values.push(value_string(days / DAYS_IN_MONTH, "month"));
+        days %= DAYS_IN_MONTH;
+    }
+    if days >= 1 {
+        values.push(value_string(days, "day"));
+    }
+    // `TimeSpan.Hours`, `.Minutes`, `.Seconds`: truncated toward zero.
+    let hours = span.num_hours() % 24;
+    if hours >= 1 {
+        values.push(value_string(hours, "hour"));
+    }
+    let minutes = span.num_minutes() % 60;
+    if minutes >= 1 {
+        values.push(value_string(minutes, "minute"));
+    }
+    let seconds = span.num_seconds() % 60;
+    if seconds >= 1 || values.is_empty() {
+        values.push(value_string(seconds, "second"));
+    }
+    let last = values.len() - 1;
+    let mut out = String::new();
+    for (i, value) in values.iter().enumerate() {
+        if !out.is_empty() {
+            out.push_str(if i == last { " and " } else { ", " });
+        }
+        out.push_str(value);
+    }
+    out
+}
+
+/// `TaskCompletedLogger.CreateValueString`: `{0:#,##0} {1}`, the unit plural
+/// unless the value is 1.
+///
+/// shortcut: no thousands separator, which only a run of 1,000 years would
+/// show.
+fn value_string(value: i64, unit: &str) -> String {
+    if value == 1 {
+        format!("{value} {unit}")
+    } else {
+        format!("{value} {unit}s")
+    }
+}
+
 /// A task's `text` as it is shown: a core task's localization key in the
 /// ambient UI culture (upstream's `GetLocalizedString(key)`, which falls back
 /// to the server culture, then `en-US`, then the key), any other task's string
@@ -351,7 +408,8 @@ pub struct FerrofinTaskManager {
     localization: Arc<Mutex<Option<Arc<dyn ferrofin_traits::localization::LocalizationManager>>>>,
     /// Set by [`shutdown`](Self::shutdown): no run starts after it, and the
     /// scheduler fires nothing (upstream's disposed worker, its triggers
-    /// disposed). Written and read under the `tasks` lock.
+    /// disposed). Written and read under the `tasks` lock; the queue's drain
+    /// also reads it, where `claim` refusing is the guarantee.
     shut_down: Arc<AtomicBool>,
 }
 
@@ -906,7 +964,9 @@ impl FerrofinTaskManager {
 
     /// Writes the `TaskFailed` activity entry for a failed run (best-effort,
     /// spawned — recording never blocks on the write). Only `Failed` outcomes
-    /// are logged, matching upstream's `TaskCompletedLogger`.
+    /// are logged, matching upstream's `TaskCompletedLogger`, whose text is in
+    /// the server UI culture: the task's name, the run's length, and the error
+    /// with its details on the next line.
     fn log_failed_task(&self, result: &TaskResult) {
         if result.status != TaskCompletionStatus::Failed {
             return;
@@ -914,11 +974,25 @@ impl FerrofinTaskManager {
         let Some(activity) = lock(&self.activity).clone() else {
             return;
         };
+        let localization = self.localizer();
+        let running_time = user_friendly_duration(result.end_time_utc - result.start_time_utc);
+        // `string.Join(Environment.NewLine, vals)` of the non-empty messages.
+        let overview = [&result.error_message, &result.long_error_message]
+            .into_iter()
+            .filter_map(|message| message.as_deref().filter(|m| !m.is_empty()))
+            .collect::<Vec<_>>()
+            .join("\n");
         let entry = ferrofin_traits::activity::ActivityLogCreate {
-            name: format!("{} failed", result.name.clone().unwrap_or_default()),
+            name: localization.format_server_localized(
+                "ScheduledTaskFailedWithName",
+                &[result.name.as_deref().unwrap_or_default()],
+            ),
             type_: "TaskFailed".to_owned(),
             severity: ferrofin_model::activity::LogLevel::Error,
-            overview: result.error_message.clone(),
+            overview: Some(overview),
+            short_overview: Some(
+                localization.format_server_localized("LabelRunningTimeValue", &[&running_time]),
+            ),
             ..Default::default()
         };
         let task = result.key.clone().unwrap_or_default();
@@ -1009,8 +1083,19 @@ impl FerrofinTaskManager {
     /// from another trigger takes a library change's place), and starts
     /// those tasks that are idle. It runs in the completing worker's context, so a
     /// started run inherits that worker's culture scope like upstream's.
+    ///
+    /// A request for a task that is still busy stays queued for the end of
+    /// the run holding it, which drains again. Upstream drops it, which loses
+    /// it whenever this drain is not that run's: another task's run ended, or
+    /// a newer run took the task between the finished run going Idle and this
+    /// drain (a Live TV write's guide refresh, a library change's scan).
     fn drain_busy_queue(&self) {
         let mut queue = lock(&self.busy_queue);
+        // Nothing starts after a shutdown; dropped here, its refusals stay out of the log.
+        if self.shut_down.load(Ordering::Acquire) {
+            queue.clear();
+            return;
+        }
         let mut requests: Vec<QueuedRun> = Vec::new();
         while let Some(request) = queue.pop_front() {
             match requests.iter_mut().find(|(key, ..)| *key == request.0) {
@@ -1023,11 +1108,15 @@ impl FerrofinTaskManager {
             }
         }
         for (key, trigger, max_runtime_ticks) in requests {
-            let idle = lock(&self.tasks)
-                .get(&key)
-                .is_some_and(|reg| reg.state == TaskState::Idle);
-            if idle && let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
-                tracing::warn!(task = key, %error, "queued task failed to start");
+            let state = lock(&self.tasks).get(&key).map(|reg| reg.state);
+            match state {
+                Some(TaskState::Idle) => {
+                    if let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
+                        tracing::warn!(task = key, %error, "queued task failed to start");
+                    }
+                }
+                Some(_) => queue.push_back((key, trigger, max_runtime_ticks)),
+                None => {}
             }
         }
     }
@@ -1291,7 +1380,8 @@ impl FerrofinTaskManager {
                 .collect()
         };
         // `claim` refusing is the guarantee; clearing the queue (and the
-        // sweep's early return) keeps those refusals out of the log.
+        // sweep's and the drain's early returns) keeps those refusals out of
+        // the log.
         lock(&self.busy_queue).clear();
         // Every run is cancelled before any is waited on, so the runs stop
         // together rather than one wait after another. The token goes after
@@ -2534,6 +2624,68 @@ mod tests {
         }
     }
 
+    /// `TaskCompletedLogger`'s entry is in the server UI culture: the name is
+    /// `ScheduledTaskFailedWithName`, the short overview `LabelRunningTimeValue`
+    /// over the run's length in English words, and the overview the error and
+    /// its details (`LongErrorMessage`) on two lines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_runs_entry_is_in_the_server_culture_with_its_running_time_and_details() {
+        let mgr = FerrofinTaskManager::new();
+        let activity = Arc::new(RecordingActivity::default());
+        mgr.set_activity_manager(activity.clone());
+        mgr.set_localization_manager(Arc::new(
+            crate::localization_manager::LocalizationManager::new("US").with_ui_culture("de"),
+        ));
+        mgr.register(Arc::new(ChainedFailureTask));
+
+        mgr.run_now("chained").await.expect_err("the body fails");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let entry = loop {
+            if let Some(entry) = crate::scheduled_tasks::lock(&activity.entries).first() {
+                break entry.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TaskFailed entry never written"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(entry.name, "Chained Task ist fehlgeschlagen");
+        assert_eq!(
+            entry.overview.as_deref(),
+            Some(
+                "guide refresh failed\ncould not read the guide\n\
+                 connection refused: https://guide.example"
+            )
+        );
+        let short = entry.short_overview.expect("running time");
+        assert!(
+            short == "Laufzeit: 0 seconds" || short == "Laufzeit: 1 second",
+            "{short}"
+        );
+    }
+
+    /// `TaskCompletedLogger.ToUserFriendlyString`, worked through its C# for
+    /// each case (Jellyfin ships no test of it).
+    #[rstest::rstest]
+    #[case::nothing(0, "0 seconds")]
+    #[case::one_second(1, "1 second")]
+    #[case::seconds(59, "59 seconds")]
+    #[case::a_minute_and_a_second(61, "1 minute and 1 second")]
+    #[case::an_hour_alone(3_600, "1 hour")]
+    #[case::three_parts(3_661, "1 hour, 1 minute and 1 second")]
+    #[case::two_hours_no_seconds(7_320, "2 hours and 2 minutes")]
+    #[case::a_day(86_400, "1 day")]
+    #[case::months_of_thirty_days(86_400 * 61, "2 months and 1 day")]
+    #[case::years_of_365_days(86_400 * 400 + 7_200, "1 year, 1 month, 5 days and 2 hours")]
+    #[case::a_clock_set_back(-5, "-5 seconds")]
+    fn a_runs_length_is_worded_as_upstream_words_it(#[case] seconds: i64, #[case] expected: &str) {
+        assert_eq!(
+            super::user_friendly_duration(chrono::TimeDelta::seconds(seconds)),
+            expected
+        );
+    }
+
     /// A task whose body panics, after waiting for its gate when it has one.
     struct PanickingTask {
         runs: Arc<AtomicU32>,
@@ -2891,6 +3043,27 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1, "nothing starts beside it");
         wait_for_runs(&runs, 2).await;
         assert_eq!(mgr.get("counted-gated").unwrap().state, TaskState::Running);
+        gate.notify_one();
+    }
+
+    /// A busy task's request waits for that task's own run to end: another
+    /// task's run ending first drains the queue without dropping it.
+    #[tokio::test]
+    async fn a_busy_tasks_request_outlasts_another_tasks_run_ending() {
+        let (mgr, runs, gate) = counted_gated();
+        mgr.register(Arc::new(CountingTask {
+            runs: Arc::new(AtomicU32::new(0)),
+            fail: false,
+            hidden: false,
+        }));
+        mgr.queue("counted-gated").expect("started");
+        wait_for_runs(&runs, 1).await;
+        mgr.queue_scheduled("counted-gated", "schedule", None)
+            .expect("queued");
+        mgr.run_now("counting").await.expect("the other task's run");
+
+        gate.notify_one();
+        wait_for_runs(&runs, 2).await;
         gate.notify_one();
     }
 
