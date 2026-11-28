@@ -65,7 +65,10 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   their settings page (served via `GET /web/ConfigurationPage`).
 - **Runtime enable/disable, no restart.** The persisted enabled flag lives in the
   `PluginManager`; each extension self-gates on it (disabled → its routes return `404`, its
-  scheduled tasks no-op).
+  scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
+  extension, follows it too: disabled, its subtitle provider is gone from searches,
+  downloads, its login check and the library options' subtitle fetchers, as Jellyfin's
+  unloaded plugin is.
 - **Vendored settings pages.** The upstream plugin's HTML settings page is committed into
   `crates/ferrofin-extensions/assets/<name>/` at build time, so normal builds are hermetic
   (no network fetch). Refresh with `FERROFIN_REFRESH_PLUGIN_ASSETS=1 cargo build -p ferrofin-extensions`.
@@ -286,6 +289,10 @@ without it. It removes none while a `*.wasm` file fails to load or the directory
 listed. A plugin taken out by moving its file away or renaming it to something other than
 `*.wasm` loses its segment output the same way and has to analyse the library again.
 
+An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugins/`, say)
+still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/state.json`, and
+each start deletes it before loading the directory and does not load it while it cannot.
+
 **The plugin's image.** A package whose repository entry has an `imageUrl` gets that image
 as its dashboard icon, as on Jellyfin: the install downloads it into the plugin's directory
 (`{config_dir}/plugins/{id}/`), and a catalog fetch downloads it for an installed plugin
@@ -325,7 +332,9 @@ that a nested object's default ships comes back after a save that removed it. Gi
 whose entries a user may remove (per-library settings keyed by id, say) an empty default,
 `{}`: an empty object has nothing to fill from and is stored exactly as posted. Jellyfin
 replaces a settable `Dictionary` property outright, but a JSON default cannot tell a map
-from a class, and upstream's nested settings are classes in practice.
+from a class, and upstream's nested settings are classes in practice. A read fills the
+same way, so a configuration saved by an older version of the plugin is read back with the
+keys a newer `default-config` added, nested ones included.
 
 **The sandbox is the point.** A WASM plugin gets *no filesystem, no direct network, no
 environment, no stdio* — its only capabilities are the functions the WIT `host` interface
@@ -543,7 +552,8 @@ and size-capped:
   declare it in their documentation and that you trust. A finer-grained per-plugin
   grant is planned (same status as the egress-`*` UX).
 - **`write-lyrics` / `write-subtitles`** — save a sidecar next to the media file
-  (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). The host sanitizes the
+  (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). A saved subtitle
+  queues the item's refresh, whose probe lists it as a stream. The host sanitizes the
   file name: the format is allowlisted to real lyric/subtitle extensions and the
   language reduced to a plain tag, so a plugin can never choose a path or drop a
   scanner-authoritative file (`.nfo`, `.strm`) next to your media.

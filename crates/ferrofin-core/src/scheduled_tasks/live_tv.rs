@@ -25,7 +25,7 @@ const LIVE_TV: &str = "Live TV";
 /// (XMLTV) and rewrites the channel/guide cache. Port of
 /// `RefreshGuideScheduledTask`, whose `ExecuteAsync` is
 /// `GuideManager.RefreshGuide`; Ferrofin's equivalent is
-/// [`LiveTvManager::refresh_guide`].
+/// [`LiveTvManager::refresh_guide_until`], handed the run's progress and token.
 pub struct RefreshGuideTask {
     live_tv: Arc<dyn LiveTvManager>,
 }
@@ -77,12 +77,20 @@ impl ScheduledTask for RefreshGuideTask {
     }
 
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
-        // Divergence: upstream's `GuideManager.RefreshGuide(progress, ct)`
-        // reports across its tuner and listing passes, so the dashboard shows a
-        // moving bar; Ferrofin's `refresh_guide` takes no progress handle, so
-        // the run reads 0% until it finishes. Closing it means widening the
-        // manager seam, not faking intermediate percentages here.
-        self.live_tv.refresh_guide().await?;
+        // `RefreshGuide(progress, cancellationToken)` throws for a run already
+        // stopped: the check before its first service does (gl-2004).
+        if progress.stop_requested() {
+            return Ok(());
+        }
+        // `GuideManager.RefreshGuide(progress, cancellationToken)`: the
+        // refresh reports through the run's handle and checks its token where
+        // upstream's does, and says when a stop ended it: recorded Cancelled,
+        // with no closing 100 %.
+        if !self.live_tv.refresh_guide_until(progress).await? {
+            progress.stopped();
+            return Ok(());
+        }
+        // `RefreshGuide`'s closing `progress.Report(100)` (:167).
         progress.report(100.0);
         Ok(())
     }
@@ -100,7 +108,24 @@ mod tests {
     struct FakeLiveTv {
         refreshes: AtomicU32,
         tuners: AtomicBool,
+        /// A Stop arrives while the refresh runs.
+        stopped_inside: AtomicBool,
+        /// When set, a refresh runs until it is stopped or `released`.
+        held: AtomicBool,
+        /// Lets one held refresh finish.
+        released: tokio::sync::Notify,
+        /// The configuration writes so far.
+        writes: AtomicU32,
+        /// How many writes each held refresh found stored as it started.
+        read: std::sync::Mutex<Vec<u32>>,
+        /// The held refreshes under way.
+        running: AtomicU32,
+        /// Whether two held refreshes ever ran at once.
+        overlapped: AtomicBool,
     }
+
+    /// What [`FakeLiveTv`]'s refresh reports through the run it is handed.
+    const REFRESH_REPORT: f64 = 57.5;
 
     #[async_trait]
     impl LiveTvManager for FakeLiveTv {
@@ -123,6 +148,28 @@ mod tests {
         async fn refresh_guide(&self) -> Result<(), ServiceError> {
             self.refreshes.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        }
+        async fn refresh_guide_until(&self, run: &TaskProgress) -> Result<bool, ServiceError> {
+            self.refresh_guide().await?;
+            run.report(REFRESH_REPORT);
+            if self.stopped_inside.load(Ordering::Relaxed) {
+                run.cancel_token().cancel();
+            }
+            if self.held.load(Ordering::Relaxed) {
+                // Read before it shows as running: a test that waits for a
+                // running refresh then knows what that one read.
+                let stored = self.writes.load(Ordering::SeqCst);
+                self.read.lock().expect("read").push(stored);
+                if self.running.fetch_add(1, Ordering::SeqCst) > 0 {
+                    self.overlapped.store(true, Ordering::SeqCst);
+                }
+                let _ = run
+                    .cancel_token()
+                    .unless_cancelled(self.released.notified())
+                    .await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(!run.cancel_token().is_cancelled())
         }
         async fn get_schedules_direct_countries(&self) -> Result<Vec<u8>, ServiceError> {
             unreachable!("the guide-refresh task never asks for listings countries")
@@ -289,23 +336,123 @@ mod tests {
         async fn cancel_series_timer(&self, _id: &str) -> Result<(), ServiceError> {
             unimplemented!()
         }
-        async fn get_recordings(
-            &self,
-        ) -> Result<
-            ferrofin_model::querying::QueryResult<ferrofin_model::dto::BaseItemDto>,
-            ServiceError,
-        > {
-            unimplemented!()
+    }
+
+    /// gl-2004: a run stopped before it starts refreshes no guide, and is
+    /// recorded Cancelled.
+    #[tokio::test]
+    async fn a_stopped_run_refreshes_no_guide() {
+        let fake = Arc::new(FakeLiveTv::default());
+        let task = RefreshGuideTask::new(fake.clone());
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert_eq!(fake.refreshes.load(Ordering::Relaxed), 0);
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
+
+    /// The refresh is handed the run itself
+    /// (`RefreshGuide(progress, cancellationToken)`): what it reports shows on
+    /// the run, and a stop inside it reaches it through the run's own token.
+    /// It ends early and the run is recorded Cancelled, with no closing 100 %.
+    #[tokio::test]
+    async fn a_stop_inside_the_refresh_cancels_the_run() {
+        let fake = Arc::new(FakeLiveTv::default());
+        fake.stopped_inside.store(true, Ordering::Relaxed);
+        let task = RefreshGuideTask::new(fake.clone());
+        let progress = TaskProgress::default();
+        task.execute(&progress).await.expect("run");
+        assert_eq!(fake.refreshes.load(Ordering::Relaxed), 1);
+        assert!(
+            progress.cancel_token().is_cancelled(),
+            "the refresh was handed the run's token"
+        );
+        assert!(progress.was_stopped(), "recorded Cancelled");
+        assert_eq!(
+            progress.reported(),
+            Some(REFRESH_REPORT),
+            "the refresh's own report, and no 100 % for a stopped refresh"
+        );
+    }
+
+    /// A Live TV configuration write: it stores its change, then asks for the
+    /// task as upstream's `CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`.
+    async fn write(fake: &FakeLiveTv, tasks: &crate::scheduled_tasks::FerrofinTaskManager) {
+        fake.writes.fetch_add(1, Ordering::SeqCst);
+        let id = ferrofin_traits::tasks::task_id_for_key("RefreshGuide");
+        ferrofin_traits::tasks::TaskManager::cancel_if_running_and_queue(tasks, &id)
+            .await
+            .expect("queued");
+    }
+
+    /// The last write is never lost. A refresh is under way when the other
+    /// writes arrive, all at the same moment: it is stopped, and the run that
+    /// ends last started after every write, so it read them all. No two
+    /// refreshes ever run at once, however many writes ask for one.
+    #[rstest::rstest]
+    #[case::two(2)]
+    #[case::many(33)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_refresh_that_ends_last_started_after_the_last_write(#[case] writes: u32) {
+        let fake = Arc::new(FakeLiveTv::default());
+        fake.held.store(true, Ordering::Relaxed);
+        let tasks = crate::scheduled_tasks::FerrofinTaskManager::new();
+        tasks.register(Arc::new(RefreshGuideTask::new(fake.clone())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+
+        write(&fake, &tasks).await;
+        while fake.running.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "no refresh started");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        async fn get_recording(
-            &self,
-            _id: uuid::Uuid,
-        ) -> Result<Option<ferrofin_model::dto::BaseItemDto>, ServiceError> {
-            unimplemented!()
+        let together = Arc::new(tokio::sync::Barrier::new(writes as usize - 1));
+        let later: Vec<_> = (1..writes)
+            .map(|_| {
+                let (fake, tasks, together) = (fake.clone(), tasks.clone(), together.clone());
+                tokio::spawn(async move {
+                    together.wait().await;
+                    write(&fake, &tasks).await;
+                })
+            })
+            .collect();
+        for write in later {
+            write.await.expect("write");
         }
-        async fn delete_recording(&self, _id: uuid::Uuid) -> Result<(), ServiceError> {
-            unimplemented!()
+
+        // Every write has answered. Refreshes are let finish from here on, and
+        // the task comes to rest on one that read every write.
+        loop {
+            fake.released.notify_one();
+            let task = tasks.get("RefreshGuide").expect("task");
+            let completed = task.last_execution_result.is_some_and(|result| {
+                result.status == ferrofin_model::tasks::TaskCompletionStatus::Completed
+            });
+            let read = fake.read.lock().expect("read").clone();
+            if task.state == ferrofin_model::tasks::TaskState::Idle
+                && completed
+                && read.last() == Some(&writes)
+            {
+                assert_eq!(read.first(), Some(&1), "the first write started a refresh");
+                assert!(
+                    read.is_sorted(),
+                    "a later refresh never read less: {read:?}"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the last write was never refreshed: {writes} writes, refreshes read {read:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+        assert!(
+            !fake.overlapped.load(Ordering::SeqCst),
+            "one refresh at a time"
+        );
+        assert!(
+            fake.refreshes.load(Ordering::Relaxed) <= writes,
+            "at most one refresh a write"
+        );
     }
 
     #[tokio::test]

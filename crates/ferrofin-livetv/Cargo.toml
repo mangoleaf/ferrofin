@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 # `M3uParser.KeyValueRegex`, ported verbatim.
 regex.workspace = true
-ferrofin-util.workspace = true
+ferrofin-util = { workspace = true, features = ["reqwest"] }
 ferrofin-traits.workspace = true
 ferrofin-model.workspace = true
 ferrofin-common.workspace = true
@@ -35,8 +35,6 @@ encoding_rs.workspace = true
 tracing.workspace = true
 shlex.workspace = true
 tokio = { workspace = true }
-# The recording listing's file checks, as many at a time as there are usable cores.
-futures-util.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 # A guide write sets the airings it reads aside in an anonymous file.
 tempfile.workspace = true

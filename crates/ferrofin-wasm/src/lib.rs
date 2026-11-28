@@ -136,6 +136,10 @@ pub struct WasmSettings {
     /// run every surface it declares, gated on and fed the compiled-in
     /// plugin's flag and configuration, while invisible on `/Plugins`.
     pub reserved_ids: Vec<Uuid>,
+    /// Files an uninstall marked for deletion that the start could not
+    /// delete (not a knob: the composition root fills it). None is loaded,
+    /// as upstream skips a plugin whose status is `Deleted`.
+    pub skipped_files: Vec<std::path::PathBuf>,
 }
 
 impl Default for WasmSettings {
@@ -152,6 +156,7 @@ impl Default for WasmSettings {
             subtitle_extract_mb: 10,
             private_http_allow: Vec::new(),
             reserved_ids: Vec::new(),
+            skipped_files: Vec::new(),
         }
     }
 }
@@ -162,6 +167,13 @@ impl WasmSettings {
     #[must_use]
     pub fn with_reserved_ids(mut self, ids: impl IntoIterator<Item = Uuid>) -> Self {
         self.reserved_ids = ids.into_iter().collect();
+        self
+    }
+
+    /// Never loads `files` (see [`skipped_files`](Self::skipped_files)).
+    #[must_use]
+    pub fn with_skipped_files(mut self, files: Vec<std::path::PathBuf>) -> Self {
+        self.skipped_files = files;
         self
     }
 
@@ -394,7 +406,8 @@ impl WasmPluginHost {
     /// world version, reports an invalid descriptor, or duplicates an id is
     /// **skipped with an `error!`** — one bad file never blocks the server
     /// or the other plugins. With no `*.wasm` file it builds nothing: no
-    /// engine, no epoch-ticker thread, no guest HTTP clients.
+    /// engine, no epoch-ticker thread, no guest HTTP clients. A file in
+    /// [`WasmSettings::skipped_files`] is not loaded at all.
     ///
     /// It also removes the segment cache (`{id}.segments/`) of every plugin
     /// not installed, unless the directory could not be listed or a file
@@ -422,6 +435,7 @@ impl WasmPluginHost {
                 })
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|ext| ext == "wasm"))
+                .filter(|p| !settings.skipped_files.contains(p))
                 .collect(),
             // A missing directory is the normal no-plugins state; anything
             // else (permissions, I/O) must not masquerade as it.
@@ -1244,6 +1258,7 @@ fn config_pages_for(
             name: page.name.clone(),
             bytes: page.content.clone(),
             enable_in_main_menu: page.enable_in_main_menu,
+            content_type: None,
         })
         .collect();
     if kept.is_empty() {
@@ -1314,6 +1329,7 @@ fn fallback_config_page(descriptor: &PluginDescriptor) -> PluginConfigPage {
         name: format!("wasm-settings-{id}"),
         bytes: html.into_bytes(),
         enable_in_main_menu: false,
+        content_type: None,
     }
 }
 
@@ -1684,7 +1700,7 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
                 // scan — same rule as every other plugin offer.
                 Err(reason) => warn!(
                     plugin = %self.plugin.descriptor.id,
-                    item = %item.item_id,
+                    item_id = %item.item_id,
                     kind = ?kind,
                     reason,
                     "wasm plugin artwork candidate refused/failed; skipping"
@@ -2185,7 +2201,7 @@ impl WasmMediaAnalysisTask {
                         // library size); one aggregated warn per pass.
                         tracing::debug!(
                             plugin = plugin.descriptor.name,
-                            item = %entity.id,
+                            item_id = %entity.id,
                             error = %e,
                             "scan-media failed for one item (offered once; not retried)"
                         );

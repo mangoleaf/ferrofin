@@ -9,9 +9,10 @@
 //!   provider that errors is skipped (logged) rather than failing the whole
 //!   search, matching Jellyfin's per-provider aggregation.
 //! - `Self::download_subtitles` routes the namespaced id back to its provider,
-//!   fetches the content, and **attaches** it to the item (a sidecar in the library
-//!   configured media or internal-metadata folder + an external [`MediaStream`](ferrofin_model::entities_media::MediaStream)
-//!   row). `Self::upload_subtitle` attaches caller-supplied content the same way.
+//!   fetches the content, and **attaches** it to the item: a sidecar in the
+//!   library's configured media or internal-metadata folder. The stream is left
+//!   to the refresh the caller runs next, whose probe finds the file.
+//!   `Self::upload_subtitle` attaches caller-supplied content the same way.
 //!   A failed download is recorded in the activity log
 //!   (`Self::report_download_failure`, `SubtitleDownloadFailureLogger`).
 //! - `Self::get_remote_subtitles` routes an id to its provider and returns the
@@ -30,7 +31,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
-use ferrofin_db::entities::base_items::{BaseItemEntity, MediaStreamInfoEntity};
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::providers::{RemoteSubtitleInfo, SubtitleProviderInfo};
 use uuid::Uuid;
@@ -203,6 +204,32 @@ impl FerrofinSubtitleManager {
             .map(|p| (p, local.to_owned()))
     }
 
+    /// [`route`](Self::route) to a provider that takes part: a disabled
+    /// plugin's provider is not registered upstream, so its ids name no
+    /// provider (gl-2025).
+    async fn route_enabled(
+        &self,
+        id: &str,
+    ) -> Result<(&Arc<dyn SubtitleProvider>, String), ServiceError> {
+        match self.route(id) {
+            Some((provider, local)) if provider.is_enabled().await => Ok((provider, local)),
+            _ => Err(ServiceError::invalid_input(
+                "unknown subtitle provider for id",
+            )),
+        }
+    }
+
+    /// The registered providers that take part (gl-2025).
+    async fn enabled_providers(&self) -> Vec<&Arc<dyn SubtitleProvider>> {
+        let mut enabled = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            if provider.is_enabled().await {
+                enabled.push(provider);
+            }
+        }
+        enabled
+    }
+
     /// A failed provider contributes no candidates, letting ordered fallback
     /// proceed. An all-provider search calls this concurrently but keeps the
     /// configured provider order when assembling results.
@@ -239,8 +266,8 @@ impl FerrofinSubtitleManager {
     }
 
     /// Writes subtitle content to the configured destination, preserving any
-    /// existing subtitle file, then records an external subtitle stream row
-    /// and the item's `HasSubtitles`.
+    /// existing subtitle file (`TrySaveSubtitle`). Like upstream it records no
+    /// stream: the refresh the caller runs next probes the new file.
     async fn attach(&self, item_id: Uuid, response: &SubtitleResponse) -> Result<(), ServiceError> {
         let item = self
             .library_manager
@@ -282,47 +309,10 @@ impl FerrofinSubtitleManager {
         };
         // The pinned SubtitleManager selects one destination. An unwritable
         // media folder is an error, not permission to write into metadata.
-        let sidecar = write_sidecar(&destination, &response.content, self.self_writes.as_ref())
+        write_sidecar(&destination, &response.content, self.self_writes.as_ref())
             .await
-            .map_err(|error| ServiceError::backend(error.to_string()))?;
-        let sidecar_str = sidecar.to_string_lossy().into_owned();
-
-        // Append the new external subtitle to the item's stream set (the repo
-        // save is a full replace, so re-save the existing streams alongside it).
-        let mut streams = self
-            .media_streams
-            .get_media_streams(&MediaStreamQuery {
-                item_id,
-                stream_type: None,
-                index: None,
-            })
-            .await?;
-        let next_index = streams
-            .iter()
-            .map(|s| s.stream_index)
-            .max()
-            .map_or(0, |m| m + 1);
-        streams.push(MediaStreamInfoEntity {
-            stream_index: next_index,
-            stream_type: media_stream_type_disc(
-                ferrofin_model::entities::MediaStreamType::Subtitle,
-            ),
-            is_external: true,
-            path: Some(sidecar_str),
-            language: (!response.language.is_empty()).then(|| response.language.to_lowercase()),
-            codec: codec_for(&response.format.to_ascii_lowercase()).map(str::to_owned),
-            is_forced: response.is_forced,
-            is_hearing_impaired: Some(response.is_hearing_impaired),
-            ..Default::default()
-        });
-        self.media_streams
-            .save_media_streams(item_id, &streams)
-            .await?;
-        // Upstream's refresh after a download or upload re-probes, and
-        // `FFProbeVideoInfo.cs:270` counts the new subtitle in `HasSubtitles`,
-        // which only `Data` holds (gl-1632). Here the row just saved matches
-        // the sidecar on disk, so the next scan sees no change to re-probe.
-        self.media_streams.sync_has_subtitles(item_id).await
+            .map(drop)
+            .map_err(|error| ServiceError::backend(error.to_string()))
     }
 }
 
@@ -489,20 +479,6 @@ fn sidecar_name(media_path: &str, response: &SubtitleResponse) -> Result<String,
     ))
 }
 
-/// Codec for the immediate external-stream record. Matroska subtitle files
-/// can contain several codecs; the queued probe resolves their contents.
-fn codec_for(extension: &str) -> Option<&str> {
-    match extension {
-        "vtt" => Some("webvtt"),
-        "ssa" => Some("ssa"),
-        "ass" => Some("ass"),
-        "smi" | "sami" => Some("sami"),
-        "sup" => Some("hdmv_pgs_subtitle"),
-        "mks" => None,
-        _ => Some("subrip"),
-    }
-}
-
 #[async_trait]
 impl SubtitleManager for FerrofinSubtitleManager {
     async fn search_subtitles(
@@ -514,8 +490,9 @@ impl SubtitleManager for FerrofinSubtitleManager {
             return Ok(Vec::new());
         }
         let mut providers: Vec<_> = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| {
                 provider
                     .supported_media_types()
@@ -556,9 +533,7 @@ impl SubtitleManager for FerrofinSubtitleManager {
         item_id: Uuid,
         subtitle_id: &str,
     ) -> Result<(), ServiceError> {
-        let (provider, local) = self
-            .route(subtitle_id)
-            .ok_or_else(|| ServiceError::invalid_input("unknown subtitle provider for id"))?;
+        let (provider, local) = self.route_enabled(subtitle_id).await?;
         let downloaded = async {
             let response = provider.get_subtitles(&local).await?;
             self.attach(item_id, &response).await
@@ -580,9 +555,7 @@ impl SubtitleManager for FerrofinSubtitleManager {
     }
 
     async fn get_remote_subtitles(&self, id: &str) -> Result<SubtitleResponse, ServiceError> {
-        let (provider, local) = self
-            .route(id)
-            .ok_or_else(|| ServiceError::invalid_input("unknown subtitle provider for id"))?;
+        let (provider, local) = self.route_enabled(id).await?;
         provider.get_subtitles(&local).await
     }
 
@@ -725,8 +698,9 @@ impl SubtitleManager for FerrofinSubtitleManager {
             return Ok(Vec::new());
         };
         Ok(self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| provider.supported_media_types().contains(&content_type))
             .map(|p| SubtitleProviderInfo {
                 name: Some(p.name().to_owned()),
@@ -735,14 +709,26 @@ impl SubtitleManager for FerrofinSubtitleManager {
             .collect())
     }
 
+    async fn enabled_provider_names(&self) -> Option<Vec<String>> {
+        Some(
+            self.enabled_providers()
+                .await
+                .into_iter()
+                .map(|provider| provider.name().to_owned())
+                .collect(),
+        )
+    }
+
     async fn validate_provider_login(
         &self,
         provider_name: &str,
         config_json: &[u8],
     ) -> Result<ProviderLogin, ServiceError> {
+        // A disabled plugin's controller is not loaded upstream either.
         let provider = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .find(|p| p.name() == provider_name)
             .ok_or_else(|| ServiceError::not_found(format!("subtitle provider {provider_name}")))?;
         provider.validate_login(config_json).await
@@ -1061,8 +1047,11 @@ mod tests {
         );
     }
 
+    /// `TrySaveSubtitle` writes the file and nothing else: the stream is the
+    /// queued refresh's probe to record, in the probe's order and with its
+    /// codec (gl-1641).
     #[tokio::test]
-    async fn download_routes_to_provider_and_attaches() {
+    async fn download_writes_the_sidecar_and_leaves_the_stream_to_the_refresh() {
         let db = test_db().await;
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Movie).await;
@@ -1071,31 +1060,36 @@ mod tests {
         let media = tmp.path().join("Movie.mkv");
         std::fs::write(&media, b"x").expect("media");
         set_item_path(&db, item, &media).await;
+        let repo = FerrofinMediaStreamRepository::new(db.clone());
+        let probed = vec![MediaStreamInfoEntity {
+            stream_index: 0,
+            codec: Some("h264".to_owned()),
+            stream_type: media_stream_type_disc(MediaStreamType::Video),
+            ..Default::default()
+        }];
+        repo.save_media_streams(item, &probed).await.expect("seed");
+        let all = MediaStreamQuery {
+            item_id: item,
+            stream_type: None,
+            index: None,
+        };
+        let before = repo.get_media_streams(&all).await.expect("streams");
 
         let mgr = manager(db.clone(), vec![Arc::new(FakeProvider)]);
         mgr.download_subtitles(item, &format!("{}_42", provider_id("fake")))
             .await
             .expect("download");
 
-        // The sidecar was written and an external subtitle row recorded.
         let sidecar = tmp.path().join("Movie.eng.srt");
         assert!(sidecar.exists(), "sidecar written");
-        let repo = FerrofinMediaStreamRepository::new(db.clone());
-        let streams = repo
-            .get_media_streams(&MediaStreamQuery {
-                item_id: item,
-                stream_type: Some(MediaStreamType::Subtitle),
-                index: None,
-            })
-            .await
-            .expect("streams");
-        assert_eq!(streams.len(), 1);
-        assert!(streams[0].is_external);
-        // The video now has a subtitle, which `Data` records (gl-1632).
+        let after = repo.get_media_streams(&all).await.expect("streams");
+        assert_eq!(after, before, "the download must not record a stream");
         let data = crate::test_support::fetch_item(&db, item).await.data;
-        assert_eq!(
-            crate::item_data::parse_data(data.as_deref())["HasSubtitles"],
-            true
+        assert!(
+            crate::item_data::parse_data(data.as_deref())
+                .get("HasSubtitles")
+                .is_none(),
+            "{data:?}"
         );
     }
 
@@ -1426,7 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uploaded_image_subtitles_keep_image_codecs_and_containers_require_probing() {
+    async fn uploaded_image_subtitles_and_containers_are_saved_for_the_probe() {
         let db = test_db().await;
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Movie).await;
@@ -1443,35 +1437,22 @@ mod tests {
         mgr.upload_subtitle(item, &response).await.unwrap();
         response.format = "MKS".to_owned();
         mgr.upload_subtitle(item, &response).await.unwrap();
+        for name in ["Movie.eng.sup", "Movie.eng.mks"] {
+            assert_eq!(
+                std::fs::read(tmp.path().join(name)).unwrap(),
+                b"PG",
+                "{name}"
+            );
+        }
         let streams = FerrofinMediaStreamRepository::new(db)
             .get_media_streams(&MediaStreamQuery {
                 item_id: item,
-                stream_type: Some(MediaStreamType::Subtitle),
+                stream_type: None,
                 index: None,
             })
             .await
             .unwrap();
-        assert_eq!(streams.len(), 2);
-        assert_eq!(streams[0].codec.as_deref(), Some("hdmv_pgs_subtitle"));
-        assert_eq!(
-            streams[0].path.as_deref(),
-            tmp.path().join("Movie.eng.sup").to_str()
-        );
-        let image_subtitle = ferrofin_model::entities_media::MediaStream {
-            stream_type: MediaStreamType::Subtitle,
-            codec: streams[0].codec.clone(),
-            is_external: true,
-            ..Default::default()
-        };
-        assert!(!image_subtitle.is_text_subtitle_stream());
-        assert!(
-            streams[1].codec.is_none(),
-            "MKS contents determine the codec at probe time"
-        );
-        assert_eq!(
-            streams[1].path.as_deref(),
-            tmp.path().join("Movie.eng.mks").to_str()
-        );
+        assert!(streams.is_empty(), "{streams:?}");
     }
 
     #[tokio::test]
@@ -1588,26 +1569,12 @@ mod tests {
         let streams = FerrofinMediaStreamRepository::new(db)
             .get_media_streams(&MediaStreamQuery {
                 item_id: item,
-                stream_type: Some(MediaStreamType::Subtitle),
+                stream_type: None,
                 index: None,
             })
             .await
             .unwrap();
-        assert_eq!(streams.len(), 5);
-        for (index, expected) in [
-            tmp.path().join("Movie.eng.0.srt"),
-            tmp.path().join("Movie.eng.1.srt"),
-            internal.join("Movie.eng.srt"),
-            internal.join("Movie.eng.0.srt"),
-            tmp.path().join("Movie.eng.2.srt"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(streams[index].path.as_deref(), expected.to_str());
-            assert_eq!(streams[index].language.as_deref(), Some("eng"));
-            assert!(streams[index].is_external);
-        }
+        assert!(streams.is_empty(), "the refresh records them: {streams:?}");
     }
 
     /// A [`SelfWriteGuard`] recording each call, in order.
@@ -1723,18 +1690,6 @@ mod tests {
             "subtitle written to configured metadata destination"
         );
 
-        let repo = FerrofinMediaStreamRepository::new(db);
-        let streams = repo
-            .get_media_streams(&MediaStreamQuery {
-                item_id: item,
-                stream_type: Some(MediaStreamType::Subtitle),
-                index: None,
-            })
-            .await
-            .expect("streams");
-        assert_eq!(streams.len(), 1);
-        assert!(streams[0].is_external);
-        assert_eq!(streams[0].path.as_deref(), expected.to_str());
         let replacement = tempfile::tempdir().expect("new metadata");
         *current.write().unwrap() = replacement.path().to_path_buf();
         mgr.upload_subtitle(item, &resp)
@@ -1761,6 +1716,73 @@ mod tests {
         assert_eq!(resp.format, "srt");
         assert!(matches!(
             mgr.get_remote_subtitles("unknown_1").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+    }
+
+    /// A provider a disabled plugin supplies.
+    struct DisabledProvider;
+
+    #[async_trait]
+    impl SubtitleProvider for DisabledProvider {
+        fn name(&self) -> &'static str {
+            "off"
+        }
+        async fn is_enabled(&self) -> bool {
+            false
+        }
+        async fn search(
+            &self,
+            _request: &SubtitleSearchRequest,
+        ) -> Result<Vec<RemoteSubtitleInfo>, ServiceError> {
+            panic!("a disabled provider is never searched")
+        }
+        async fn get_subtitles(&self, _local: &str) -> Result<SubtitleResponse, ServiceError> {
+            panic!("a disabled provider never downloads")
+        }
+    }
+
+    /// gl-2025: a disabled plugin's provider is not loaded upstream, so it is
+    /// in no list, and an id it would own names no provider.
+    #[tokio::test]
+    async fn a_disabled_provider_is_listed_nowhere_and_owns_no_id() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let mgr = manager(db, vec![Arc::new(FakeProvider), Arc::new(DisabledProvider)]);
+        let listed: Vec<_> = mgr
+            .get_supported_providers(item)
+            .await
+            .expect("providers")
+            .into_iter()
+            .filter_map(|provider| provider.name)
+            .collect();
+        assert_eq!(listed, ["fake"]);
+        assert_eq!(
+            mgr.enabled_provider_names().await,
+            Some(vec!["fake".to_owned()])
+        );
+        assert!(matches!(
+            mgr.validate_provider_login("off", b"{}").await,
+            Err(ServiceError::NotFound(_))
+        ));
+        // `DisabledProvider::search` panics if it is asked.
+        let found = mgr
+            .search_subtitles(&SubtitleSearchRequest {
+                item_id: item,
+                language: "eng".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        assert_eq!(found.len(), 1);
+        let id = format!("{}_1", provider_id("off"));
+        assert!(matches!(
+            mgr.get_remote_subtitles(&id).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            mgr.download_subtitles(item, &id).await,
             Err(ServiceError::InvalidInput(_))
         ));
     }

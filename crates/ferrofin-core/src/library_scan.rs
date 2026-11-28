@@ -150,6 +150,13 @@ struct ArtworkCache {
     /// request — is recorded too, so neither is re-requested once per
     /// episode.
     season_details: ProviderCache<SeasonKey, SeasonLookup>,
+    /// (series item id, display order, language) → the series' TMDB episode
+    /// group of that order, kept for as long as `TmdbClientManager` would
+    /// keep it ([`LibraryScanner::episode_group_cached`]): every episode of
+    /// the series in that order is looked up through it. A series TMDB lists
+    /// no such group for, and a failed request, are recorded too, so neither
+    /// is asked again per episode.
+    episode_groups: ProviderCache<GroupKey, GroupLookup>,
     /// Series item id → the matched TVDB series details (when the TVDB
     /// provider answered for the series), kept for the TVDB plugin's
     /// `CacheDurationInHours` ([`tvdb_cache`]). Its `tvdb_id` lets episodes
@@ -222,16 +229,29 @@ struct LocaleParent {
     country: Option<String>,
 }
 
-/// One season's `/tv/{id}/season/{n}` lookup, as the scan cached it.
-enum SeasonLookup {
+/// One TMDB lookup as the scan cached it: a season's `/tv/{id}/season/{n}`
+/// ([`SeasonLookup`]) or a series' episode group ([`GroupLookup`]).
+enum TmdbLookup<T> {
     /// TMDB answered.
-    Found(ferrofin_providers::tmdb::SeasonDetails),
-    /// TMDB answered that it has no such season.
+    Found(T),
+    /// TMDB answered that it has no such season, or no such group.
     Missing,
     /// The request failed. Every item that reads this entry counts the
     /// failure again, so none of them is stamped as a completed refresh.
     Failed,
 }
+
+/// One season's `/tv/{id}/season/{n}` lookup, as the scan cached it.
+type SeasonLookup = TmdbLookup<Arc<ferrofin_providers::tmdb::SeasonDetails>>;
+
+/// A series' episode group lookup, as the scan cached it
+/// ([`ArtworkCache::episode_groups`]).
+type GroupLookup = TmdbLookup<Arc<ferrofin_providers::tmdb::EpisodeGroup>>;
+
+/// The key [`ArtworkCache::episode_groups`] keeps a group under: the series
+/// item id (which the scan resolves to one TMDB id), its display order and
+/// the TMDB language, where upstream's is `group-{tmdbId}-{displayOrder}-{language}`.
+type GroupKey = (String, String, Option<String>);
 
 /// The key [`ArtworkCache::season_details`] keeps a season under: the series
 /// item id, the season number and the TMDB language.
@@ -279,7 +299,31 @@ impl SeasonLookup {
             Self::Missing | Self::Failed => 1,
         }
     }
+}
 
+impl GroupLookup {
+    /// `EstimateSize`'s `TvGroupCollection` arm
+    /// ([`EpisodeGroup::estimate_size`](ferrofin_providers::tmdb::EpisodeGroup::estimate_size));
+    /// a miss or a failure weighs one, as a season's does.
+    fn estimate_size(&self) -> u64 {
+        match self {
+            Self::Found(group) => group.estimate_size(),
+            Self::Missing | Self::Failed => 1,
+        }
+    }
+
+    /// The group this lookup found, `Ok(None)` when TMDB has none, `Err`
+    /// when the request failed.
+    fn group(&self) -> Result<Option<Arc<ferrofin_providers::tmdb::EpisodeGroup>>, ()> {
+        match self {
+            Self::Found(group) => Ok(Some(Arc::clone(group))),
+            Self::Missing => Ok(None),
+            Self::Failed => Err(()),
+        }
+    }
+}
+
+impl<T> TmdbLookup<T> {
     /// A failed request counted into the reading item's own refresh (the
     /// scope the original request ran in is the first reader's only).
     fn count_failure(&self) {
@@ -292,8 +336,8 @@ impl SeasonLookup {
 /// TMDB season responses, kept by `TmdbClientManager`'s rules: for
 /// [`TMDB_CACHE_DURATION`], and at most [`TMDB_CACHE_SIZE_LIMIT`] records.
 /// Upstream's one cache holds every TMDB response (series, movies, people,
-/// searches) within that limit; the scan keeps only seasons, so they have
-/// the whole of it.
+/// searches) within that limit; the scan keeps seasons here and episode
+/// groups beside them, each under the whole limit.
 fn tmdb_season_cache() -> ProviderCache<SeasonKey, SeasonLookup> {
     ProviderCache::bounded(
         TMDB_CACHE_DURATION,
@@ -313,6 +357,19 @@ fn tvdb_cache<V>(duration: std::time::Duration) -> ProviderCache<String, V> {
 impl Default for ProviderCache<SeasonKey, SeasonLookup> {
     fn default() -> Self {
         tmdb_season_cache()
+    }
+}
+
+/// TMDB episode groups, kept by `TmdbClientManager`'s rules as the seasons
+/// are ([`tmdb_season_cache`]), with a limit of their own: upstream's one
+/// limit covers both, and a group weighs a few records.
+impl Default for ProviderCache<GroupKey, GroupLookup> {
+    fn default() -> Self {
+        ProviderCache::bounded(
+            TMDB_CACHE_DURATION,
+            TMDB_CACHE_SIZE_LIMIT,
+            GroupLookup::estimate_size,
+        )
     }
 }
 
@@ -702,6 +759,34 @@ fn series_tmdb_id_of(cache: &ArtworkCache, series_id: &str) -> Option<i64> {
         .or_else(|| recorded_provider_id(cache, series_id, "Tmdb"))
 }
 
+/// [`LibraryScanner::tmdb_episode_image_numbers`] from what the pass has
+/// read: the series' display order (none when it was not read, as for a row
+/// that cannot be) and its group for TheMovieDb's image provider. `None` when
+/// the group is not read yet, or its request failed.
+fn cached_image_numbers(
+    cache: &ArtworkCache,
+    series_id: &str,
+    (season, episode): (i32, i32),
+) -> Option<(i32, i32)> {
+    let order = cache
+        .display_orders
+        .get(series_id)
+        .map_or("", String::as_str);
+    if ferrofin_providers::tmdb::episode_group_type(order).is_none() {
+        return Some((season, episode));
+    }
+    let group = cache
+        .episode_groups
+        .get(&(series_id.to_owned(), order.to_owned(), None))?
+        .group()
+        .ok()?;
+    Some(
+        group
+            .and_then(|group| group.aired_numbers(season, episode))
+            .unwrap_or((season, episode)),
+    )
+}
+
 /// TMDB's `/images` list for one episode: the answer the previous episode's
 /// image pass started early when it is for exactly this request
 /// ([`ArtworkCache::episode_images`]), else asked now. The early request's
@@ -808,7 +893,7 @@ async fn download_image(
         if let Err(err) =
             off_runtime(|| ferrofin_util::file_helper::atomic_write_media(&dest, &bytes))
         {
-            tracing::warn!(%err, item = %item_id, "failed to write downloaded artwork");
+            tracing::warn!(%err, %item_id, "failed to write downloaded artwork");
             return None;
         }
         dest
@@ -1555,7 +1640,7 @@ fn spawn_probe(
     slots: Option<Arc<tokio::sync::Semaphore>>,
     fanout: Option<fanout::Permit>,
 ) -> tokio::task::JoinHandle<Option<MediaInfo>> {
-    tokio::task::spawn(async move {
+    tokio::task::spawn(tracing::Instrument::in_current_span(async move {
         // Keep the fanout slot inside the task until I/O or cancellation finishes.
         let _fanout = fanout;
         // Held for the probe: the scan's budget of running ffprobes.
@@ -1606,7 +1691,7 @@ fn spawn_probe(
             None => {}
         }
         Some(probed)
-    })
+    }))
 }
 
 /// `AudioFileProber.AddExternalLyrics`: every lyric sidecar of the track is
@@ -5061,15 +5146,11 @@ impl LibraryScanner {
         self
     }
 
-    /// Reads the files Live TV is recording to right now, which the walk leaves
-    /// out until the capture's own refresh finds them.
-    ///
-    /// TODO(parity, open work item — NOT an accepted divergence; gl-1077):
-    /// upstream gives such a file an item from `OnStarted`, which
-    /// `Video.SourceType` (`LiveTV`), `IsCompleteMedia` and `DtoService`'s
-    /// `Type: Recording` keep away from everything a finished video reaches.
-    /// None of that is ported, so an item here would be a partial file posing
-    /// as a finished one. Un-defer path: port those, then remove this.
+    /// Reads the files Live TV is recording to right now. Such a file gets
+    /// its item, as upstream's `OnStarted` refresh gives it one, but is not
+    /// probed while it grows: `Video.IsCompleteMedia` is false while it is an
+    /// active recording, which keeps `ProbeProvider` off it. The capture's
+    /// closing refresh probes the finished file.
     ///
     /// Called once by the composition root.
     #[must_use]
@@ -7224,7 +7305,7 @@ impl LibraryScanner {
             ))
             .await;
             work.served(&touched);
-            tracing::debug!(item = %item.id, "scanning item");
+            tracing::debug!(item_id = %item.id, "scanning item");
             self.log_scan_progress(scanned, planned.len());
             // Boxed: the read is awaited inside the loop, and inlining its
             // future would grow the scan future (`large_futures`).
@@ -7954,8 +8035,10 @@ impl LibraryScanner {
     /// presentation key (its episodes further on take it) — and every lookup
     /// this scan resolved for them is dropped: a series' TMDB and TVDB
     /// match, its seasons' TMDB details (the names, overviews and stills of
-    /// the episodes further on), an episode's TVDB still and an item's OMDb
-    /// poster, so what follows resolves by the ids now stored. The stored
+    /// the episodes further on), its display order and its TMDB episode
+    /// groups (which number those episodes, asked under the old match), an
+    /// episode's TVDB still and an item's OMDb poster, so what follows
+    /// resolves by the ids and order now stored. The stored
     /// rows themselves are read again by the caller, which restarts its
     /// window at the current item, and with them every other item's
     /// provider ids and every item's image probes ([`StoredRows::enter`]).
@@ -7998,6 +8081,10 @@ impl LibraryScanner {
         cache
             .season_details
             .retain(|(series, _, _), _| !keys.contains(series));
+        cache
+            .episode_groups
+            .retain(|(series, _, _), _| !keys.contains(series));
+        cache.display_orders.retain(|id, _| !keys.contains(id));
         cache.episode_tvdb_still.retain(|id, _| !keys.contains(id));
         // An episode request started early was keyed by the ids before it.
         cache.next_episode = None;
@@ -8033,7 +8120,8 @@ impl LibraryScanner {
 
     /// The closing passes of an item or folder refresh, and of the library
     /// monitor's scan ([`ScanPasses::Touched`]): the music refresh of the
-    /// albums and artists it refreshed,
+    /// albums and artists it refreshed, the missing and obsolete episodes and
+    /// path-less seasons of the series it refreshed,
     /// the children-derived columns of the folders it planned, the generated
     /// Primaries of the music and photo albums, folders and playlists it
     /// refreshed, and
@@ -8062,6 +8150,19 @@ impl LibraryScanner {
             .await
         {
             tracing::warn!(%err, "missing episode pass failed");
+        }
+        // Then its obsolete virtual episodes go, as every refresh of a series
+        // ends (`SeriesMetadataService.AfterMetadataRefresh`).
+        if let Err(err) = self.remove_obsolete_episodes(&work.series, run).await {
+            tracing::warn!(%err, "obsolete episode pass failed");
+        }
+        // Then the path-less seasons and missing episodes of each, which the
+        // walk does not refresh (`Series.RefreshAllMetadata`).
+        if let Err(err) = self
+            .refresh_pathless_series_children(&work.series, planned, run)
+            .await
+        {
+            tracing::warn!(%err, "series' path-less children pass failed");
         }
         if let Err(err) = self.update_folder_aggregates(planned, run).await {
             tracing::warn!(%err, "folder aggregates pass failed");
@@ -8251,6 +8352,9 @@ impl LibraryScanner {
                 .path
                 .as_deref()
                 .and_then(|path| library_holding(path, library_locations(folders))),
+            // The planned row's: a stored one keeps the series a content-type
+            // override has since made a folder of shows.
+            in_folder: item.entity.series_id.is_none(),
         };
         // The options this item refreshes with (the scan's, or the defaults
         // for an ancestor a path-scoped scan carries along).
@@ -8400,7 +8504,7 @@ impl LibraryScanner {
                 guesses.index_number_end = info.ending_episode_number.filter(|_| !info.is_by_date);
             }
         }
-        let rows = Self::apply_probe(&mut entity, probe.info.as_ref(), probe.is_audio, policy);
+        let mut rows = Self::apply_probe(&mut entity, probe.info.as_ref(), probe.is_audio, policy);
         // `if (audio.AlbumEntity is not null && !audio.AlbumEntity.
         // NormalizationGain.HasValue)` in `FetchDataFromTags`, which runs for
         // an unlocked track only: the first tagged track names its album's
@@ -9236,9 +9340,9 @@ impl LibraryScanner {
         self.persist_probe_rows(item.id, &rows, subtitle_downloader.map(AsRef::as_ref))
             .await?;
         // Like FFProbeVideoInfo.AddExternalSubtitlesAsync, only a successful
-        // video probe in Default/FullRefresh downloads. Save first: attachment
-        // reads the item and appends streams, so it must follow the probe's
-        // full stream replacement. Failed probes cannot establish absence.
+        // video probe in Default/FullRefresh downloads. Save first: the
+        // download reads the saved item, and a subtitle it saves then joins
+        // the probe's streams. Failed probes cannot establish absence.
         if probe_ran
             && matches!(
                 options.metadata_refresh_mode,
@@ -9248,7 +9352,7 @@ impl LibraryScanner {
         {
             // Upstream downloads before applying AllowEmbeddedSubtitles. A
             // hidden embedded stream still satisfies its language during this
-            // scan; the downloader also reads newly attached external streams
+            // scan; the downloader also reads the stored external streams
             // before each language rather than trusting the probe snapshot.
             let unfiltered = probe.info.as_ref().map_or_else(Vec::new, |info| {
                 info.media_source
@@ -9257,12 +9361,27 @@ impl LibraryScanner {
                     .map(|s| stream_dto_to_entity(&entity.id, s))
                     .collect::<Vec<_>>()
             });
-            downloader
+            let saved = downloader
                 .download_missing_from_probe_locked(&entity, options, cancel, &unfiltered)
                 .await;
             // A subtitle saved beside the video lands in its folder's listing.
             if let (Some(dirs), Some(path)) = (&state.art_cache.dirs, &entity.path) {
                 dirs.invalidate(path);
+            }
+            if saved
+                && let (Some(info), Some(seam)) =
+                    (probe.info.as_mut(), state.refresh.externals.as_ref())
+            {
+                self.add_downloaded_subtitles(
+                    item.id,
+                    &mut entity,
+                    &mut rows,
+                    info,
+                    seam,
+                    policy,
+                    downloader,
+                )
+                .await?;
             }
         }
         self.persist_video_chapters(
@@ -9384,6 +9503,8 @@ impl LibraryScanner {
                 None
             }
         };
+        // `Video.IsCompleteMedia`, read once per window.
+        let recording = self.recording_paths.as_ref().map_or_default(|read| read());
         // Each item's plan stats its file and lists its sidecars.
         window.plans = off_runtime(|| {
             let mut plans: Vec<ItemRefreshPlan> = Vec::with_capacity(end - start);
@@ -9402,8 +9523,15 @@ impl LibraryScanner {
                     window.links(item.id),
                 );
                 // A superseded copy is skipped by the walk: it must not reach
-                // the probe pipeline, whose results are taken in order.
-                if refresh.superseded.contains(&(start + offset)) {
+                // the probe pipeline, whose results are taken in order. A file
+                // a capture is writing is no complete media yet.
+                if refresh.superseded.contains(&(start + offset))
+                    || item
+                        .entity
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| recording.contains(path))
+                {
                     plan.probe = false;
                 }
                 // An undecodable row runs nothing (`Stored::Undecodable`).
@@ -9634,7 +9762,7 @@ impl LibraryScanner {
                 .replace_provider_ids(item_id, &settled.merged)
                 .await
             {
-                tracing::warn!(%err, item = %item_id, "failed to persist provider ids");
+                tracing::warn!(%err, %item_id, "failed to persist provider ids");
             }
         } else {
             // Otherwise only what the record does not hold as it is: a new
@@ -9642,7 +9770,7 @@ impl LibraryScanner {
             // REPLACE on the item and provider).
             for (key, value) in &settled.upserts {
                 if let Err(err) = self.persistence.save_provider_id(item_id, key, value).await {
-                    tracing::warn!(%err, item = %item_id, provider = key, "failed to persist provider id");
+                    tracing::warn!(%err, %item_id, provider = key, "failed to persist provider id");
                 }
             }
         }
@@ -9681,7 +9809,7 @@ impl LibraryScanner {
                 repo.save_media_streams(item_id, &probe.streams).await?;
             }
             // The item's row went first, with the flag the probe's snapshot
-            // gave (`FFProbeVideoInfo.cs:270`); a subtitle a download attached
+            // gave (`FFProbeVideoInfo.cs:270`); a subtitle a refresh recorded
             // since, kept above or replaced, must not leave the two apart.
             if probe.save_attachments {
                 repo.sync_has_subtitles(item_id).await?;
@@ -9694,6 +9822,87 @@ impl LibraryScanner {
                 .await?;
         }
         Ok(())
+    }
+
+    /// `AddExternalSubtitlesAsync`'s rescan (`FFProbeVideoInfo.cs:567-577`),
+    /// once an automatic download saved a subtitle: the video's external
+    /// streams are resolved again and lead its own, numbered from 0, as the
+    /// probe orders them. The streams saved and the video's
+    /// `DefaultVideoStreamIndex` and `HasSubtitles` follow, as
+    /// [`apply_probe`](Self::apply_probe) sets them; the item's row is saved
+    /// already, so those two keys are written into its `Data` here.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a storage failure from the stream or `Data` write.
+    #[allow(clippy::too_many_arguments)]
+    async fn add_downloaded_subtitles(
+        &self,
+        item_id: Uuid,
+        entity: &mut BaseItemEntity,
+        rows: &mut ProbeRows,
+        info: &mut MediaInfo,
+        seam: &ExternalProbeSeam,
+        policy: FetcherPolicy<'_>,
+        downloader: &crate::subtitle_downloader::SubtitleDownloader,
+    ) -> Result<(), ServiceError> {
+        let Some(path) = entity.path.clone() else {
+            return Ok(());
+        };
+        let internal = seam.internal_metadata_path(item_id);
+        // `TrySaveToFiles` invalidates the file it saved, beside the video or
+        // in the item's metadata folder.
+        if let Some(dirs) = &seam.dirs {
+            dirs.invalidate(&path);
+            if let Some(internal) = &internal {
+                dirs.invalidate(internal);
+            }
+        }
+        let target =
+            crate::media_info_resolver::ExternalMediaTarget::for_video(entity, &path, internal);
+        let externals = seam.resolvers.external_streams(&target, 0).await;
+        let embedded = std::mem::take(&mut info.media_source.media_streams)
+            .into_iter()
+            .filter(|s| !s.is_external)
+            .collect();
+        info.media_source.media_streams =
+            ExternalStreamResolvers::merge_with_embedded(externals, embedded);
+        let streams = &info.media_source.media_streams;
+        let video = streams
+            .iter()
+            .find(|s| s.stream_type == ferrofin_model::entities::MediaStreamType::Video)
+            .map(|s| s.index);
+        let kept = saved_streams(streams, false, policy);
+        let has_subtitles = kept
+            .iter()
+            .any(|s| s.stream_type == ferrofin_model::entities::MediaStreamType::Subtitle);
+        let fields = serde_json::Map::from_iter([
+            (
+                "DefaultVideoStreamIndex".to_owned(),
+                serde_json::json!(video),
+            ),
+            ("HasSubtitles".to_owned(), serde_json::json!(has_subtitles)),
+        ]);
+        let merge: Vec<_> = fields
+            .iter()
+            .map(|(key, value)| (key.as_str(), Some(value.clone())))
+            .collect();
+        if let Some(data) = crate::item_data::merge_data_fields(entity.data.as_deref(), &merge) {
+            entity.data = Some(data);
+        }
+        rows.streams = kept
+            .into_iter()
+            .map(|s| stream_dto_to_entity(&entity.id, s))
+            .collect();
+        downloader
+            .save_probed_streams(item_id, &rows.streams)
+            .await?;
+        self.persistence.merge_data_fields(item_id, &fields).await?;
+        // The gated save can keep a stored subtitle this listing missed.
+        match &self.media_streams {
+            Some(repo) => repo.sync_has_subtitles(item_id).await,
+            None => Ok(()),
+        }
     }
 
     /// Chapter generation uses the same pure generator as the media-info
@@ -9937,6 +10146,7 @@ impl LibraryScanner {
     /// | music | the walk's per-item decision for each album and artist ([`music`]); the item keeps what made it due until this pass writes it; then every album the scan planned, its artist credits written where they moved | `MetadataService.RefreshMetadata`; `AlbumMetadataService.SetPeople` |
     /// | artists | the by-name artists a library artist supersedes; the by-name artists never refreshed (`DateLastRefreshed IS NULL`) | `ArtistsValidator.cs:86-91` (`isNew \|\| neverRefreshed`) |
     /// | dead by-name rows | the unlocked genres, music genres and studios no item value names, and the by-name artists no item credits | `GenresValidator.cs:107-119`, `StudiosValidator.cs:108-120`, `ArtistsValidator.cs:130-143` |
+    /// | series' path-less children | of every series the scan refreshed, the path-less seasons the walk did not plan and the missing episodes but those aired over 30 days ago (every one on a full or replacing refresh), each refreshed by the provider manager with the scan's options; each one's refresh decides what it fetches | `Series.RefreshAllMetadataInternal` (`Series.cs:347-406`) |
     /// | folder aggregates | every series, album and artist the scan planned, written where the value moved | `UpdateMetadataFromChildren` in each folder's `RefreshMetadata` |
     /// | by-name paths | the by-name rows with no `Path` | `CreateItemByName` sets it at insert |
     /// | first refreshes | the genres and music genres never refreshed, stamped; the root and user root too where their opening refresh cannot run; the Playlists folder never refreshed, once its directory holds an entry | `GenresValidator.cs:79-83`, `MusicGenresValidator.cs:64-67`, `ValidateTopLibraryFolders`; `Folder.cs:400-412` |
@@ -10026,8 +10236,9 @@ impl LibraryScanner {
             return false;
         }
         // Each refreshed series' obsolete virtual episodes go
-        // (`SeriesMetadataService.AfterMetadataRefresh`), then the
-        // children-derived columns of every folder the scan planned:
+        // (`SeriesMetadataService.AfterMetadataRefresh`), its path-less
+        // seasons and missing episodes refresh (`Series.RefreshAllMetadata`),
+        // then the children-derived columns of every folder the scan planned:
         // cumulative runtime (albums, artists) and last media added
         // (series).
         timings.aggregates = post_scan_pass(aggregates, done + 1, run.cancel, async {
@@ -10041,6 +10252,13 @@ impl LibraryScanner {
             }
             if let Err(err) = self.remove_obsolete_episodes(&work.series, run).await {
                 tracing::warn!(%err, "obsolete episode pass failed");
+                succeeded = false;
+            }
+            if let Err(err) = self
+                .refresh_pathless_series_children(&work.series, planned, run)
+                .await
+            {
+                tracing::warn!(%err, "series' path-less children pass failed");
                 succeeded = false;
             }
             if let Err(err) = self.update_folder_aggregates(planned, run).await {
@@ -11722,8 +11940,10 @@ impl LibraryScanner {
             }
         };
         if let Err(error) = parsed {
-            // A malformed season/album/artist NFO: upstream's plain `Fetch`
-            // lets the `XmlException` fail the local provider, which is logged.
+            // A malformed season/album/artist NFO (upstream's plain `Fetch`
+            // lets the `XmlException` through), or a value whose exception no
+            // parser catches (an empty `<watched/>`): it fails upstream's local
+            // provider, which is logged.
             tracing::warn!(path = %nfo_path, ?error, "local NFO not read");
             return LocalNfo::default();
         }
@@ -12300,7 +12520,7 @@ impl LibraryScanner {
         };
         let provider = ferrofin_drawing::photo_provider::PhotoProvider::new(Arc::clone(processor));
         if let Err(err) = provider.fetch(&mut photo).await {
-            tracing::warn!(%err, item = %entity.id, "photo embedded-information pass failed");
+            tracing::warn!(%err, item_id = %entity.id, "photo embedded-information pass failed");
             return Vec::new();
         }
         if photo.width > 0 {
@@ -12636,13 +12856,24 @@ impl LibraryScanner {
     /// from one episode request ([`TmdbClient::episode_extras_for_language`]).
     ///
     /// A multi-episode file (the lookup's `IndexNumberEnd`) takes every
-    /// episode of its range the season lists, their names and overviews
-    /// joined ([`ferrofin_providers::episode::tmdb_episode_in_range`],
+    /// episode of its range TMDB has, their names and overviews joined
+    /// ([`ferrofin_providers::episode::TmdbEpisodeLookup`],
     /// `TmdbEpisodeProvider.cs:106-158`), and the first one's own request.
+    ///
+    /// Each episode is looked up in the series' display order
+    /// (`info.SeriesDisplayOrder`, `TmdbEpisodeProvider.cs:115,160`): under
+    /// an order TMDB keeps an episode group for, the aired numbers the
+    /// series' group maps it to ([`episode_group_cached`](Self::episode_group_cached)),
+    /// else its own (`TmdbClientManager.GetEpisodeAsync`, `:286-297`).
     ///
     /// `None` when TMDB has nothing for this episode: no series id to look
     /// it up under, no such season, or no such episode in it (for a range,
-    /// none of its episodes, or an end below its start).
+    /// none of its episodes, or an end below its start). `None` too when a
+    /// request for its group or one of its seasons failed, which TMDbLib
+    /// throws out of `GetEpisodeAsync`, and when the series row cannot be
+    /// read for its order ([`series_display_order`](Self::series_display_order)),
+    /// as TheTVDB's episode lookup skips it: upstream's `Episode.GetLookupInfo`
+    /// has no series ids then, so `TmdbEpisodeProvider` asks nothing.
     async fn fetch_tmdb_episode(
         &self,
         row: &BaseItemEntity,
@@ -12657,34 +12888,58 @@ impl LibraryScanner {
             return None;
         };
         let series_tmdb = lookup_series_tmdb_id(cache, lookup, &series_id)?;
-        let ep = {
-            let details = self
-                .season_details_cached(
-                    cache,
-                    &series_id,
-                    series_tmdb,
-                    season,
-                    lookup.tmdb_language().as_deref(),
-                )
-                .await?;
-            ferrofin_providers::episode::tmdb_episode_in_range(
-                &details,
-                number,
-                lookup.index_number_end,
-            )?
-        };
+        let language = lookup.tmdb_language();
+        // A series row that cannot be read gives no order to look the episode
+        // up in, as for TheTVDB: upstream's lookup has no series ids then.
+        let order = self.series_display_order(cache, &series_id).await?;
+        let group = self
+            .episode_group_cached(cache, &series_id, series_tmdb, &order, language.as_deref())
+            .await
+            .ok()?;
+        let episodes = ferrofin_providers::episode::TmdbEpisodeLookup::new(
+            group.as_deref(),
+            season,
+            (number, lookup.index_number_end),
+        );
+        let (listings, failures) =
+            ferrofin_providers::rate_limit::count_request_failures(Box::pin(async {
+                let mut listings = HashMap::new();
+                for aired in episodes.seasons() {
+                    if let Some(details) = self
+                        .season_details_cached(
+                            cache,
+                            &series_id,
+                            series_tmdb,
+                            aired,
+                            language.as_deref(),
+                        )
+                        .await
+                    {
+                        listings.insert(aired, details);
+                    }
+                }
+                listings
+            }))
+            .await;
+        if failures > 0 {
+            // The scope above hides it from the caller's.
+            ferrofin_providers::rate_limit::note_request_failure();
+            return None;
+        }
+        let (aired_season, ep) = episodes.episode(|aired| listings.get(&aired).map(|d| &**d))?;
         let mut answer = RemoteAnswer::for_row(row, None);
         apply_tmdb_episode(&mut answer.item, &ep);
         // The episode's external ids, trailers and credits, in one request
         // (`TmdbEpisodeProvider` asks `GetEpisodeAsync` with
-        // `credits,images,external_ids,videos` appended).
+        // `credits,images,external_ids,videos` appended), under its aired
+        // numbers.
         let extras = match &self.tmdb {
             Some(tmdb) => {
                 tmdb.episode_extras_for_language(
                     series_tmdb,
-                    season,
+                    aired_season,
                     ep.episode_number,
-                    lookup.tmdb_language().as_deref(),
+                    language.as_deref(),
                 )
                 .await
             }
@@ -13295,7 +13550,7 @@ impl LibraryScanner {
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(%err, person = %id, "failed to persist person image");
+                            tracing::warn!(%err, item_id = %id, "failed to persist person image");
                         }
                     }
                 }
@@ -13358,7 +13613,7 @@ impl LibraryScanner {
                     asked().insert(person.id);
                 }
                 if let Err(err) = repo.set_person_metadata(person.id, metadata).await {
-                    tracing::warn!(%err, person = %id, "failed to persist person biography");
+                    tracing::warn!(%err, item_id = %id, "failed to persist person biography");
                 }
             }
         }
@@ -13695,7 +13950,7 @@ impl LibraryScanner {
         {
             Ok(extracted) => extracted,
             Err(err) => {
-                tracing::warn!(%err, item = %item_id, ?image_type, "failed to extract embedded image");
+                tracing::warn!(%err, %item_id, ?image_type, "failed to extract embedded image");
                 return None;
             }
         };
@@ -15203,14 +15458,14 @@ impl LibraryScanner {
     /// `None` when TMDB is unwired or the request failed — a failure, cached
     /// or fresh, is counted into the caller's `count_request_failures` scope,
     /// so an episode resolved against it is not stamped as refreshed.
-    async fn season_details_cached<'a>(
+    async fn season_details_cached(
         &self,
-        cache: &'a mut ArtworkCache,
+        cache: &mut ArtworkCache,
         series_id: &str,
         tmdb_id: i64,
         season: i32,
         language: Option<&str>,
-    ) -> Option<std::borrow::Cow<'a, ferrofin_providers::tmdb::SeasonDetails>> {
+    ) -> Option<Arc<ferrofin_providers::tmdb::SeasonDetails>> {
         let key = (series_id.to_owned(), season, language.map(str::to_owned));
         // One instant for the check and the read, so an entry that expires
         // between them cannot read as a miss nothing was asked for.
@@ -15222,7 +15477,7 @@ impl LibraryScanner {
             )
             .await;
             let lookup = match details {
-                Some(details) => SeasonLookup::Found(details),
+                Some(details) => SeasonLookup::Found(Arc::new(details)),
                 None if failures > 0 => SeasonLookup::Failed,
                 None => SeasonLookup::Missing,
             };
@@ -15233,7 +15488,7 @@ impl LibraryScanner {
             if let Some(unkept) = cache.season_details.insert(key.clone(), lookup) {
                 unkept.count_failure();
                 return match unkept {
-                    SeasonLookup::Found(details) => Some(std::borrow::Cow::Owned(details)),
+                    SeasonLookup::Found(details) => Some(details),
                     SeasonLookup::Missing | SeasonLookup::Failed => None,
                 };
             }
@@ -15241,9 +15496,91 @@ impl LibraryScanner {
         let lookup = cache.season_details.get_at(&key, now)?;
         lookup.count_failure();
         match lookup {
-            SeasonLookup::Found(details) => Some(std::borrow::Cow::Borrowed(details)),
+            SeasonLookup::Found(details) => Some(Arc::clone(details)),
             SeasonLookup::Missing | SeasonLookup::Failed => None,
         }
+    }
+
+    /// `TmdbClientManager.GetSeriesGroupAsync` for the series `series_id`
+    /// (TMDB id `tmdb_id`): its episode group of display order `order`, in
+    /// `language` ([`TmdbClient::episode_group`]), kept for the pass, at most
+    /// as long as upstream keeps it ([`ArtworkCache::episode_groups`]).
+    ///
+    /// `Ok(None)` when the order names no group type (nothing is asked or
+    /// kept) or TMDB lists no such group. Upstream keeps only a group it
+    /// found, but it keeps the series response it looked in, so neither asks
+    /// again; here the miss is kept. `Err` when a request failed: kept for
+    /// the pass, as a failed season is, and counted once into each reader's
+    /// `count_request_failures` scope.
+    async fn episode_group_cached(
+        &self,
+        cache: &mut ArtworkCache,
+        series_id: &str,
+        tmdb_id: i64,
+        order: &str,
+        language: Option<&str>,
+    ) -> Result<Option<Arc<ferrofin_providers::tmdb::EpisodeGroup>>, ()> {
+        let Some(tmdb) = self
+            .tmdb
+            .as_ref()
+            .filter(|_| ferrofin_providers::tmdb::episode_group_type(order).is_some())
+        else {
+            return Ok(None);
+        };
+        let key = (
+            series_id.to_owned(),
+            order.to_owned(),
+            language.map(str::to_owned),
+        );
+        // One instant for the check and the read, as for a season.
+        let now = std::time::Instant::now();
+        if !cache.episode_groups.contains_key_at(&key, now) {
+            // Its own scope, so each reader, the first included, counts a
+            // failure once ([`TmdbLookup::count_failure`]).
+            let (group, _) = ferrofin_providers::rate_limit::count_request_failures(Box::pin(
+                tmdb.episode_group(tmdb_id, order, language),
+            ))
+            .await;
+            let lookup = match group {
+                Ok(Some(group)) => GroupLookup::Found(Arc::new(group)),
+                Ok(None) => GroupLookup::Missing,
+                Err(_) => GroupLookup::Failed,
+            };
+            // A group the cache has no room for still answers this reader.
+            if let Some(unkept) = cache.episode_groups.insert(key.clone(), lookup) {
+                unkept.count_failure();
+                return unkept.group();
+            }
+        }
+        let lookup = cache.episode_groups.get_at(&key, now).ok_or(())?;
+        lookup.count_failure();
+        lookup.group()
+    }
+
+    /// The aired numbers TheMovieDb's episode image provider asks episode
+    /// `(season, episode)` of series `series_id` (TMDB id `tmdb_id`) for:
+    /// `TmdbEpisodeImageProvider` asks `GetEpisodeAsync` in the series'
+    /// display order with no language (`TmdbEpisodeImageProvider.cs:76`).
+    /// `None` when the group request failed (TMDbLib throws there), or the
+    /// series row cannot be read for its order, as TheTVDB's child images
+    /// skip it (upstream's provider finds no series and asks nothing): the
+    /// provider offers nothing.
+    async fn tmdb_episode_image_numbers(
+        &self,
+        cache: &mut ArtworkCache,
+        (series_id, tmdb_id): (&str, i64),
+        (season, episode): (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let order = self.series_display_order(cache, series_id).await?;
+        let group = self
+            .episode_group_cached(cache, series_id, tmdb_id, &order, None)
+            .await
+            .ok()?;
+        Some(
+            group
+                .and_then(|group| group.aired_numbers(season, episode))
+                .unwrap_or((season, episode)),
+        )
     }
 
     /// The walk's item at `index`, when it is a new episode whose refresh runs
@@ -15315,11 +15652,19 @@ impl LibraryScanner {
         {
             return;
         }
-        let (Some(season), Some(episode), Some(tmdb)) = (
+        let (Some(series_id), Some(season), Some(episode), Some(tmdb)) = (
+            next.series_id.as_deref(),
             next.parent_index_number.and_then(|n| i32::try_from(n).ok()),
             next.index_number.and_then(|n| i32::try_from(n).ok()),
             self.tmdb.clone(),
         ) else {
+            return;
+        };
+        // Its aired numbers, from the order and group this episode's pass
+        // just read (`tmdb_episode_image_numbers`); unknown, it is not
+        // started.
+        let Some((season, episode)) = cached_image_numbers(cache, series_id, (season, episode))
+        else {
             return;
         };
         if fetch != ImageFetch::All
@@ -15386,24 +15731,30 @@ impl LibraryScanner {
             Vec::new()
         };
         let tmdb_images = if policy.image_enabled(short, fetcher_names::TMDB) {
+            let series_id = entity.series_id.as_deref();
             match (
-                entity
-                    .series_id
-                    .as_deref()
-                    .and_then(|series| series_tmdb_id_of(cache, series)),
+                series_id.zip(series_id.and_then(|series| series_tmdb_id_of(cache, series))),
                 entity
                     .parent_index_number
                     .and_then(|n| i32::try_from(n).ok()),
                 entity.index_number.and_then(|n| i32::try_from(n).ok()),
             ) {
-                (Some(series), Some(season), Some(episode)) => {
-                    let key = (series, season, episode, language.clone());
-                    let images = episode_images(tmdb, cache, &key).await;
-                    self.prefetch_next_episode_images(entity, &key, cache);
-                    ferrofin_providers::tmdb::ordered_download_images(
-                        images,
-                        language.as_deref().unwrap_or("en"),
-                    )
+                (Some((series_id, series)), Some(season), Some(episode)) => {
+                    match self
+                        .tmdb_episode_image_numbers(cache, (series_id, series), (season, episode))
+                        .await
+                    {
+                        Some((season, episode)) => {
+                            let key = (series, season, episode, language.clone());
+                            let images = episode_images(tmdb, cache, &key).await;
+                            self.prefetch_next_episode_images(entity, &key, cache);
+                            ferrofin_providers::tmdb::ordered_download_images(
+                                images,
+                                language.as_deref().unwrap_or("en"),
+                            )
+                        }
+                        None => Vec::new(),
+                    }
                 }
                 _ => Vec::new(),
             }
@@ -15954,17 +16305,12 @@ impl LibraryScanner {
                 // walk comes through here, `FindExtras`' own filter included.
                 let mut dot_ignore = ctx.dot_ignore.borrow_mut();
                 dot_ignore.begin_listing();
-                // Read after the listing: a capture registers before it
-                // creates its file, so a file listed here is never missed.
-                let recording = self.recording_paths.as_ref().map(|read| read());
-                let recording = recording.as_deref().unwrap_or_default();
                 entries
                     .into_iter()
                     .filter(|entry| {
                         let is_dir = entry.type_ == FileSystemEntryType::Directory;
                         if crate::resolvers::should_ignore_path(&entry.path)
                             || dot_ignore.should_ignore(&entry.path, is_dir)
-                            || recording.contains(&entry.path)
                         {
                             ctx.excluded.borrow_mut().push(entry.path.clone());
                             false
@@ -17658,7 +18004,8 @@ impl LibraryScanner {
     /// TV library: each top-level folder is a `Series`; its `Season NN` subfolders
     /// are `Season`s and the videos beneath them `Episode`s. A folder whose own
     /// content-type override is `tvshows` is a folder of shows instead
-    /// ([`Self::plan_tv_folder`]).
+    /// ([`Self::plan_tv_folder`]). A video directly in the location is an
+    /// `Episode` with no series ([`Self::plan_shows_in`]).
     ///
     /// The series keys read `ctx.key_folders`, every configured library, not
     /// just the one being planned: a series' presentation key names EVERY
@@ -17703,12 +18050,12 @@ impl LibraryScanner {
         ctx.tv_library.set(tv_library);
     }
 
-    /// What a folder holds where its children resolve as in a tvshows library:
-    /// each subfolder a series or a folder of shows ([`Self::plan_tv_folder`]),
-    /// hanging off `parent`, resolved independently, up to the library fanout
-    /// limit at once, its rows taken back in listing order.
-    ///
-    /// Loose files are skipped, as directly under a tvshows root.
+    /// What a folder holds where its children resolve as in a tvshows library,
+    /// all hanging off `parent`: each subfolder a series or a folder of shows
+    /// ([`Self::plan_tv_folder`]), resolved independently, up to the library
+    /// fanout limit at once, its rows taken back in listing order; then its
+    /// videos, which `ResolveVideos<Episode>` makes episodes with no series
+    /// (`MovieResolver.cs:232-235`), and the extras a lone one owns.
     fn plan_shows_in(
         &self,
         dir: &str,
@@ -17718,10 +18065,26 @@ impl LibraryScanner {
         out: &mut Vec<Planned>,
     ) {
         let entries = self.list(dir, ctx);
+        // A location, whose rows hang off the library until
+        // `place_under_location` moves them, is a top parent (`IsTopParent`).
+        let top_parent = parent.0 == cf;
+        // Extra files are no items, and below a folder that is no top parent
+        // neither is an extras folder (`CoreResolutionIgnoreRule.cs:45-61`).
+        let set_aside = set_aside_extras(
+            &entries
+                .iter()
+                .filter(|entry| !top_parent || entry.type_ != FileSystemEntryType::Directory)
+                .cloned()
+                .collect::<Vec<_>>(),
+            dir,
+            ctx,
+        );
         let dirs: Vec<_> = entries
             .iter()
             .filter(|entry| {
-                entry.type_ == FileSystemEntryType::Directory && ctx.scope.visits(&entry.path)
+                entry.type_ == FileSystemEntryType::Directory
+                    && !set_aside.contains(&entry.path)
+                    && ctx.scope.visits(&entry.path)
             })
             .collect();
         for rows in fanout::map(&dirs, ctx, |entry, ctx| {
@@ -17731,6 +18094,25 @@ impl LibraryScanner {
         }) {
             out.extend(rows);
         }
+        note_episode_folder(dir, &entries, top_parent, ctx);
+        let home = EpisodeHome {
+            cf,
+            owner: EpisodeOwner::Folder(parent.0, &parent.1),
+            season: None,
+            season_name: None,
+            virtual_season: false,
+        };
+        for entry in &entries {
+            if entry.type_ != FileSystemEntryType::Directory
+                && !set_aside.contains(&entry.path)
+                && video_resolver::is_video_file(&entry.path, ctx.naming)
+                && episode_file_kept(&entry.path, ctx)
+            {
+                self.plan_episode_file(&entry.path, home, ctx, out);
+            }
+        }
+        // After the episodes: an extra's owner saves first.
+        self.plan_episode_folder_extras(&entries, dir, cf, ctx, out);
     }
 
     /// A folder resolved as in a tvshows library, hanging off `parent`
@@ -17918,7 +18300,7 @@ impl LibraryScanner {
             .borrow_mut()
             .insert(series_id, series_dir.to_owned());
         let entries = self.list(series_dir, ctx);
-        note_episode_folder(series_dir, &entries, ctx);
+        note_episode_folder(series_dir, &entries, false, ctx);
         let extras = self.plan_folder_extras(&entries, series_dir, series_id, cf, ctx, out);
         let names = self.season_names(ctx, cf, series_dir);
         // The subfolders (seasons, or folders of loose episodes) resolve
@@ -18107,7 +18489,7 @@ impl LibraryScanner {
         out_paths: &mut Vec<String>,
     ) {
         let entries = self.list(dir, ctx);
-        note_episode_folder(dir, &entries, ctx);
+        note_episode_folder(dir, &entries, false, ctx);
         let extras = set_aside_extras(&entries, dir, ctx);
         self.plan_episode_folder_extras(&entries, dir, cf, ctx, owned_extras);
         for entry in entries {
@@ -18230,10 +18612,8 @@ impl LibraryScanner {
             let season_name = names.virtual_season(num);
             let home = EpisodeHome {
                 cf,
-                series_id,
+                owner: EpisodeOwner::Series(series_id, series_name, series_key),
                 season,
-                series_name,
-                series_key,
                 season_name: Some(&season_name),
                 virtual_season: true,
             };
@@ -18260,7 +18640,7 @@ impl LibraryScanner {
         let owner = season.map_or(series_id, |(id, _)| id);
         let owner_dir = ctx.owner_paths.borrow().get(&owner).cloned();
         let entries = self.list(dir, ctx);
-        note_episode_folder(dir, &entries, ctx);
+        note_episode_folder(dir, &entries, false, ctx);
         let extras = if owner_dir.as_deref() == Some(dir) {
             self.plan_folder_extras(&entries, dir, owner, cf, ctx, out)
         } else {
@@ -18301,10 +18681,8 @@ impl LibraryScanner {
             {
                 let home = EpisodeHome {
                     cf,
-                    series_id,
+                    owner: EpisodeOwner::Series(series_id, series_name, series_key),
                     season,
-                    series_name,
-                    series_key,
                     season_name,
                     virtual_season: false,
                 };
@@ -18458,10 +18836,16 @@ impl LibraryScanner {
         home: EpisodeHome<'_>,
         ctx: &PlanCtx<'_>,
     ) -> Option<Planned<BaseItemEntity>> {
-        let info = EpisodeResolver::new(ctx.naming).resolve_simple(
-            below_library(path, library_locations(ctx.key_folders)),
-            false,
-        );
+        let below = |path| below_library(path, library_locations(ctx.key_folders));
+        let resolver = EpisodeResolver::new(ctx.naming);
+        let info = resolver.resolve_simple(below(path), false).or_else(|| {
+            // A file that reads as no episode takes the numbers of the plain
+            // folder it hangs off ([`resolve_episode_path`]).
+            let EpisodeOwner::Folder(..) = home.owner else {
+                return None;
+            };
+            resolver.resolve_simple(below(Path::new(path).parent()?.to_str()?), true)
+        });
         let (parent, ancestors) = home.parent();
         let (id, mut entity) = self.base_item(
             ctx,
@@ -18494,12 +18878,14 @@ impl LibraryScanner {
         // series.Name`). A filename-derived series name is release-group noise
         // ("Show.2009", "Show - 4x09 - Title") and fragments the parent line on
         // every episode card.
-        entity.series_name = Some(home.series_name.to_owned());
-        entity.season_name = home.season_name.map(str::to_owned);
         // Link the episode to its series/season so the `/Shows/{id}/Episodes`
         // query (which filters on `SeriesPresentationUniqueKey`) returns it.
-        entity.series_id = Some(guid_to_db(home.series_id));
-        entity.series_presentation_unique_key = Some(home.series_key.to_owned());
+        if let EpisodeOwner::Series(series_id, series_name, series_key) = home.owner {
+            entity.series_name = Some(series_name.to_owned());
+            entity.series_id = Some(guid_to_db(series_id));
+            entity.series_presentation_unique_key = Some(series_key.to_owned());
+        }
+        entity.season_name = home.season_name.map(str::to_owned);
         entity.season_id = home.season.map(|(sid, _)| guid_to_db(sid));
         // Episodes sort by position, not title (`Episode.CreateSortName`) — the
         // numbers are only known here, after the resolver ran.
@@ -18873,7 +19259,7 @@ impl LibraryScanner {
         }
         let out = dir.join(format!("{stem}.{extension}"));
         if let Err(err) = tokio::fs::write(&out, &bytes).await {
-            tracing::warn!(%err, item = %entity.id, "failed to write book cover");
+            tracing::warn!(%err, item_id = %entity.id, "failed to write book cover");
             return Vec::new();
         }
         vec![ItemImageInfo {
@@ -20965,19 +21351,26 @@ struct EpisodeFolder {
 struct EpisodeHome<'a> {
     /// The library's collection folder.
     cf: Uuid,
-    /// The series.
-    series_id: Uuid,
+    /// The series, or the folder of an episode with none.
+    owner: EpisodeOwner<'a>,
     /// The season's id and number, when the episode has one.
     season: Option<(Uuid, Option<i32>)>,
-    /// The series' name.
-    series_name: &'a str,
-    /// The series' presentation key.
-    series_key: &'a str,
     /// The season's name.
     season_name: Option<&'a str>,
     /// Whether the season is virtual: grouped from files in the series folder
     /// (`SeriesMetadataService.CreateSeasonsAsync`), not the folder they are in.
     virtual_season: bool,
+}
+
+/// What an episode belongs to besides its season.
+#[derive(Clone, Copy)]
+enum EpisodeOwner<'a> {
+    /// Its series: the id, name and presentation key.
+    Series(Uuid, &'a str, &'a str),
+    /// No series: a video in a folder whose children resolve as in a tvshows
+    /// library (`ResolveVideos<Episode>`, `MovieResolver.cs:232-235`), which
+    /// hangs off that folder. Its id and ancestors.
+    Folder(Uuid, &'a [Uuid]),
 }
 
 impl EpisodeHome<'_> {
@@ -20987,12 +21380,16 @@ impl EpisodeHome<'_> {
     /// links by `SeasonId`. Either way the season is an ancestor
     /// (`Episode.GetAncestorIds()` adds `SeasonId`).
     fn parent(self) -> (Uuid, Vec<Uuid>) {
+        let series_id = match self.owner {
+            EpisodeOwner::Series(series_id, ..) => series_id,
+            EpisodeOwner::Folder(folder, ancestors) => return (folder, ancestors.to_vec()),
+        };
         match self.season {
             Some((season_id, _)) if self.virtual_season => {
-                (self.series_id, vec![self.cf, self.series_id, season_id])
+                (series_id, vec![self.cf, series_id, season_id])
             }
-            Some((season_id, _)) => (season_id, vec![self.cf, self.series_id, season_id]),
-            None => (self.series_id, vec![self.cf, self.series_id]),
+            Some((season_id, _)) => (season_id, vec![self.cf, series_id, season_id]),
+            None => (series_id, vec![self.cf, series_id]),
         }
     }
 }
@@ -21033,12 +21430,18 @@ fn set_aside_extras(
 /// tvshows library resolves a folder's files through `ResolveVideos<Episode>`
 /// (`MovieResolver.cs:231-234`), which groups stacks and episode versions
 /// (`VideoListResolver.GetEpisodesGroupedByVersion`) and sets
-/// `IsInMixedFolder = Count > 1` — a series or season folder is never a top
-/// parent — and whether it resolved an item: if not, `ResolvePaths` resolves
-/// each file on its own (`LibraryManager.cs:1064`), never in a mixed folder.
-/// A folder of an untyped library's series is not recorded: its files
+/// `IsInMixedFolder = Count > 1 || parent.IsTopParent` (`MovieResolver.cs:
+/// 287`) — `top_parent` for a library location; a series or season folder is
+/// never one — and whether it resolved an item: if not, `ResolvePaths`
+/// resolves each file on its own (`LibraryManager.cs:1064`), never in a mixed
+/// folder. A folder of an untyped library's series is not recorded: its files
 /// resolve one by one (`MovieResolver.cs:219-222`).
-fn note_episode_folder(dir: &str, entries: &[FileSystemEntryInfo], ctx: &PlanCtx<'_>) {
+fn note_episode_folder(
+    dir: &str,
+    entries: &[FileSystemEntryInfo],
+    top_parent: bool,
+    ctx: &PlanCtx<'_>,
+) {
     if !ctx.tv_library.get() {
         return;
     }
@@ -21051,7 +21454,7 @@ fn note_episode_folder(dir: &str, entries: &[FileSystemEntryInfo], ctx: &PlanCtx
         Some(ferrofin_model::data::CollectionType::tvshows),
     );
     let has_items = videos.iter().any(|video| video.extra_type.is_none());
-    let mixed = has_items && videos.len() > 1;
+    let mixed = has_items && (videos.len() > 1 || top_parent);
     let groups = VideoGroups::of(videos, ctx.naming);
     let grouped = groups
         .videos
@@ -21703,6 +22106,10 @@ struct EpisodeNaming<'a> {
     /// The library location holding the episode: only the path below it is
     /// read ([`below_library`]).
     library: Option<&'a str>,
+    /// The episode hangs off a plain `Folder`, which the planner makes its
+    /// parent only when it has no series ([`EpisodeOwner::Folder`]): a path
+    /// that reads as no episode reads that folder ([`resolve_episode_path`]).
+    in_folder: bool,
 }
 
 /// MovieResolver.FindMovie accepts one resolved movie (including versions)
@@ -22787,8 +23194,8 @@ fn names_its_own_folder(row: &BaseItemEntity) -> bool {
 /// (`season_index`).
 ///
 /// Resolved as the planner resolves episodes: the path below its library
-/// ([`below_library`]), and no plain-folder parent (the planner creates
-/// none).
+/// ([`below_library`]), or the plain folder an episode with no series hangs
+/// off ([`resolve_episode_path`]).
 ///
 /// A series whose `DisplayOrder` is `absolute` resolves with
 /// `isAbsoluteNaming` (`LibraryManager.cs:3292-3298`): only the expressions
@@ -22835,19 +23242,27 @@ fn fill_episode_numbers_from_path(
 
 /// `FillMissingEpisodeNumbersFromPath`'s resolve: the path below its library
 /// ([`below_library`]), with `isAbsoluteNaming` `null` (no filter) unless
-/// the series is absolute.
+/// the series is absolute. A path that reads as no episode, of an episode
+/// whose parent is a plain `Folder` ([`EpisodeNaming::in_folder`]), reads
+/// that folder instead, as a directory (`LibraryManager.cs:3324-3333`).
 fn resolve_episode_path(
     path: &str,
     naming: EpisodeNaming<'_>,
 ) -> Option<ferrofin_naming::tv::EpisodeInfo> {
-    EpisodeResolver::new(NamingOptions::shared()).resolve(
-        below_library(path, naming.library),
-        false,
-        None,
-        None,
-        naming.absolute.then_some(true),
-        true,
-    )
+    let resolve = |path, is_directory| {
+        EpisodeResolver::new(NamingOptions::shared()).resolve(
+            below_library(path, naming.library),
+            is_directory,
+            None,
+            None,
+            naming.absolute.then_some(true),
+            true,
+        )
+    };
+    resolve(path, false).or_else(|| {
+        let folder = Path::new(path).parent()?.to_str()?;
+        naming.in_folder.then(|| resolve(folder, true)).flatten()
+    })
 }
 
 /// A NEW episode's range end from its path, where its providers (an NFO)
@@ -25228,6 +25643,7 @@ mod music;
 mod obsolete_episodes;
 mod playlists;
 mod provider_cache;
+mod series_children;
 mod trickplay;
 
 #[cfg(test)]
@@ -25236,6 +25652,8 @@ mod art_dir_images_tests;
 mod directory_cache_tests;
 #[cfg(test)]
 mod downloaded_art_tests;
+#[cfg(test)]
+mod episode_group_tests;
 #[cfg(test)]
 mod episode_images_tests;
 #[cfg(test)]
@@ -34747,7 +35165,7 @@ mod tests {
             None,
             super::EpisodeNaming {
                 absolute: true,
-                library: None,
+                ..super::EpisodeNaming::default()
             },
         );
         assert_eq!(
@@ -34762,7 +35180,7 @@ mod tests {
             None,
             super::EpisodeNaming {
                 absolute: true,
-                library: None,
+                ..super::EpisodeNaming::default()
             },
         );
         assert_eq!(bare.index_number, Some(101));
@@ -34781,14 +35199,37 @@ mod tests {
                 false,
                 None,
                 super::EpisodeNaming {
-                    absolute: false,
                     library,
+                    ..super::EpisodeNaming::default()
                 },
             );
             (row.parent_index_number, row.index_number)
         };
         assert_eq!(refill(Some("/srv/media-v12-2/tv")), (None, None));
         assert_eq!(refill(None), (Some(12), Some(2)));
+    }
+
+    /// A file that reads as no episode takes the numbers of the plain folder
+    /// it hangs off, read as a directory (`LibraryManager.cs:3324-3333`); an
+    /// episode whose parent is a season or the series takes none.
+    #[test]
+    fn the_refill_reads_a_plain_parent_folder() {
+        let refill = |in_folder| {
+            let mut row = stored_row("TV.Episode", "/tv/Odd S02E05/Bonus.mkv", None, None);
+            super::before_metadata_refresh(
+                &mut row,
+                false,
+                None,
+                super::EpisodeNaming {
+                    library: Some("/tv"),
+                    in_folder,
+                    ..super::EpisodeNaming::default()
+                },
+            );
+            (row.parent_index_number, row.index_number)
+        };
+        assert_eq!(refill(true), (Some(2), Some(5)));
+        assert_eq!(refill(false), (None, None));
     }
 
     #[test]
@@ -35150,7 +35591,7 @@ mod tests {
 
     /// A video probe's stream save leaves the video's `HasSubtitles` agreeing
     /// with the rows it saved (gl-1914): the item's row went first, with the
-    /// probe snapshot's flag, and a subtitle a download attached in between
+    /// probe snapshot's flag, and a subtitle a refresh recorded in between
     /// (whose flag the row overwrote) or one the save replaced must not leave
     /// them apart, on the plain save and on the download gate's, which keeps a
     /// subtitle the snapshot lacked. Every other key of `Data` stays, and an
@@ -35221,8 +35662,8 @@ mod tests {
         if probe_kind == "subtitle" {
             probe.streams.push(stream(1, 2));
         }
-        // What a download attached after the probe's snapshot: its sidecar
-        // and row, the row the gate's save keeps.
+        // What a refresh recorded after the probe's snapshot (a scheduled
+        // download's): its sidecar and row, the row the gate's save keeps.
         let manager: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> =
             Arc::new(crate::FerrofinSubtitleManager::new(
                 db.clone(),
@@ -35250,6 +35691,189 @@ mod tests {
             serde_json::from_str(data.as_deref().expect("data")).expect("json");
         assert_eq!(data["HasSubtitles"].as_bool(), expected, "{data}");
         assert_eq!(data["VideoType"], "VideoFile", "{data}");
+    }
+
+    /// ffprobe of a sidecar subtitle: one subtitle stream, whatever the file.
+    struct SidecarProbe;
+
+    #[async_trait]
+    impl MediaEncoder for SidecarProbe {
+        fn encoder_path(&self) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn probe_path(&self) -> String {
+            "ffprobe".to_owned()
+        }
+        async fn set_ffmpeg_path(&self) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn get_media_info(
+            &self,
+            _request: &MediaInfoRequest,
+        ) -> Result<MediaSourceInfo, ServiceError> {
+            Ok(MediaSourceInfo {
+                media_streams: vec![MediaStream {
+                    stream_type: MediaStreamType::Subtitle,
+                    codec: Some("subrip".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+        async fn extract_audio_image(
+            &self,
+            _path: &str,
+            _image_stream_index: Option<i32>,
+        ) -> Result<String, ServiceError> {
+            unreachable!()
+        }
+        async fn extract_video_image(
+            &self,
+            _input_file: &str,
+            _container: &str,
+            _media_source: &MediaSourceInfo,
+            _video_stream: &MediaStream,
+            _threed_format: Option<ferrofin_model::entities::Video3DFormat>,
+            _offset_ticks: Option<i64>,
+        ) -> Result<String, ServiceError> {
+            unreachable!()
+        }
+        fn get_input_argument(&self, input_file: &str, _media_source: &MediaSourceInfo) -> String {
+            input_file.to_owned()
+        }
+        fn get_time_parameter(&self, _ticks: i64) -> String {
+            String::new()
+        }
+        async fn convert_image(&self, _i: &str, _o: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
+
+    /// `AddExternalSubtitlesAsync`'s rescan (gl-1641): a subtitle a scan's
+    /// download saved leads the probe's own streams, which are numbered after
+    /// it, with the hole `AllowEmbeddedSubtitles` leaves kept; the video's
+    /// `DefaultVideoStreamIndex` and `HasSubtitles` follow, in memory and in
+    /// `Data`.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_downloaded_subtitle_leads_the_probes_streams() {
+        use ferrofin_model::configuration::EmbeddedSubtitleOptions;
+        use ferrofin_model::media_info::MediaInfo;
+        use ferrofin_traits::persistence::{MediaStreamQuery, MediaStreamRepository};
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let tmp = tempfile::tempdir().unwrap();
+        let movie = tmp.path().join("Heat (1995).mkv");
+        std::fs::write(&movie, b"video").unwrap();
+        std::fs::write(tmp.path().join("Heat (1995).eng.srt"), b"1\n").unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut entity = BaseItemEntity {
+            id: ferrofin_db::store::guid_to_db(id),
+            parent_id: None,
+            path: Some(movie.to_string_lossy().into_owned()),
+            data: Some(
+                r#"{"VideoType":"VideoFile","DefaultVideoStreamIndex":0,"HasSubtitles":false}"#
+                    .to_owned(),
+            ),
+            ..planned_movie()
+        };
+        persistence
+            .save_items(std::slice::from_ref(&entity))
+            .await
+            .unwrap();
+        let folders = Arc::new(FerrofinVirtualFolderManager::new(tmp.path().join("views")));
+        let mut scanner =
+            LibraryScanner::new(folders, Arc::new(FerrofinFileSystem::new()), persistence);
+        let streams: Arc<dyn MediaStreamRepository> =
+            Arc::new(crate::FerrofinMediaStreamRepository::new(db.clone()));
+        scanner.media_streams = Some(Arc::clone(&streams));
+        let manager: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> =
+            Arc::new(crate::FerrofinSubtitleManager::new(
+                db.clone(),
+                crate::test_support::library_manager_over(db.clone()),
+                Arc::clone(&streams),
+                Vec::new(),
+                tmp.path().join("metadata"),
+            ));
+        let downloader =
+            crate::subtitle_downloader::SubtitleDownloader::new(&manager, Arc::clone(&streams));
+        let seam = super::ExternalProbeSeam {
+            resolvers: Arc::new(crate::media_info_resolver::ExternalStreamResolvers::new(
+                Arc::clone(ferrofin_naming::common::NamingOptions::shared()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("")),
+                Arc::new(SidecarProbe),
+                Arc::new(FerrofinFileSystem::new()),
+            )),
+            metadata_dir: Some(tmp.path().join("metadata").into()),
+            dirs: None,
+        };
+        // The probe as it stood before the download: no sidecar, and an
+        // embedded image subtitle the library's AllowText option drops.
+        let stream = |index, stream_type, codec: &str| MediaStream {
+            index,
+            stream_type,
+            codec: Some(codec.to_owned()),
+            ..Default::default()
+        };
+        let mut info = MediaInfo::default();
+        info.media_source.media_streams = vec![
+            stream(0, MediaStreamType::Video, "h264"),
+            stream(1, MediaStreamType::Subtitle, "hdmv_pgs_subtitle"),
+            stream(2, MediaStreamType::Audio, "aac"),
+        ];
+        let options = ferrofin_model::configuration::LibraryOptions {
+            allow_embedded_subtitles: EmbeddedSubtitleOptions::AllowText,
+            ..Default::default()
+        };
+        let policy = super::FetcherPolicy {
+            options: Some(&options),
+            ..super::FetcherPolicy::default()
+        };
+        let mut rows = super::ProbeRows::default();
+
+        scanner
+            .add_downloaded_subtitles(
+                id,
+                &mut entity,
+                &mut rows,
+                &mut info,
+                &seam,
+                policy,
+                &downloader,
+            )
+            .await
+            .unwrap();
+
+        let shape = |rows: &[ferrofin_db::entities::base_items::MediaStreamInfoEntity]| {
+            rows.iter()
+                .map(|s| (s.stream_index, s.stream_type, s.is_external))
+                .collect::<Vec<_>>()
+        };
+        let disc = crate::db_error::media_stream_type_disc;
+        let expected = vec![
+            (0, disc(MediaStreamType::Subtitle), true),
+            (1, disc(MediaStreamType::Video), false),
+            (3, disc(MediaStreamType::Audio), false),
+        ];
+        assert_eq!(shape(&rows.streams), expected);
+        let stored = streams
+            .get_media_streams(&MediaStreamQuery {
+                item_id: id,
+                stream_type: None,
+                index: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(shape(&stored), expected);
+        for data in [
+            entity.data.clone(),
+            crate::test_support::fetch_item(&db, id).await.data,
+        ] {
+            let data = crate::item_data::parse_data(data.as_deref());
+            assert_eq!(data["DefaultVideoStreamIndex"], 1, "{data:?}");
+            assert_eq!(data["HasSubtitles"], true, "{data:?}");
+            assert_eq!(data["VideoType"], "VideoFile", "{data:?}");
+        }
     }
 
     /// `FFProbeVideoInfo.Fetch` (`FFProbeVideoInfo.cs:263-266`): a video's
@@ -36478,10 +37102,10 @@ mod tests {
         use ferrofin_providers::tmdb::{EpisodeDetails, SeasonDetails};
 
         let season = |records: u64| {
-            SeasonLookup::Found(SeasonDetails {
+            SeasonLookup::Found(Arc::new(SeasonDetails {
                 episodes: vec![EpisodeDetails::default(); usize::try_from(records - 1).unwrap()],
                 ..SeasonDetails::default()
-            })
+            }))
         };
         let key = |number: i32| ("SERIES".to_owned(), number, None);
         assert_eq!(season(20).estimate_size(), 20);
@@ -40343,6 +40967,94 @@ mod tests {
         assert_eq!(
             rows[0].mime_type.as_deref(),
             Some("application/x-truetype-font")
+        );
+    }
+
+    /// A file a capture is writing gets its item, unprobed
+    /// (`Video.IsCompleteMedia` keeps `ProbeProvider` off it), and the scan
+    /// once the capture has ended probes it.
+    #[tokio::test]
+    async fn a_file_being_recorded_is_not_probed_until_its_capture_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("recordings");
+        std::fs::create_dir_all(&media).unwrap();
+        let file = media.join("Evening News (2026).ts");
+        std::fs::write(&file, b"recording").unwrap();
+
+        let db = Database::connect_in_memory().await.unwrap();
+        db.run_migrations().await.unwrap();
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let vf: Arc<dyn VirtualFolderManager> = Arc::new(
+            FerrofinVirtualFolderManager::new(tmp.path().join("default"))
+                .with_item_store(persistence.clone()),
+        );
+        vf.add_virtual_folder(
+            "Recorded Movies",
+            Some(CollectionTypeOptions::movies),
+            &LibraryOptions {
+                path_infos: vec![MediaPathInfo {
+                    path: media.to_string_lossy().into_owned(),
+                }],
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let recording = Arc::new(std::sync::Mutex::new(vec![
+            file.to_string_lossy().into_owned(),
+        ]));
+        let read = Arc::clone(&recording);
+        let scanner =
+            LibraryScanner::new(vf.clone(), Arc::new(FerrofinFileSystem::new()), persistence)
+                .with_probe(
+                    Arc::new(FakeProbe),
+                    Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
+                    Arc::new(crate::chapter_repository::FerrofinChapterRepository::new(
+                        db.clone(),
+                    )),
+                )
+                .with_recording_paths(Arc::new(move || read.lock().unwrap().clone()));
+        let probed = async || -> (Option<i64>, usize) {
+            use ferrofin_traits::persistence::MediaStreamRepository as _;
+            let item = crate::test_support::item_repository_over(db.clone())
+                .get_item_list(&ferrofin_traits::options::InternalItemsQuery {
+                    path: Some(file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .pop()
+                .expect("the recording's item");
+            let streams = FerrofinMediaStreamRepository::new(db.clone())
+                .get_media_streams(&ferrofin_traits::persistence::MediaStreamQuery {
+                    item_id: uuid::Uuid::parse_str(&item.id).unwrap(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            (item.run_time_ticks, streams.len())
+        };
+
+        scanner.scan_all().await.unwrap();
+        assert_eq!(
+            probed().await,
+            (None, 0),
+            "the capture's file is not probed"
+        );
+
+        recording.lock().unwrap().clear();
+        std::fs::write(&file, b"recording, finished").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        scanner.scan_all().await.unwrap();
+        assert_eq!(
+            probed().await,
+            (Some(30_000_000), 2),
+            "the finished file is"
         );
     }
 

@@ -17,7 +17,6 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::entities::VideoType;
-use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::media_encoding::HlsStreamRequest;
 use ferrofin_traits::options::AuthorizationInfo;
@@ -28,7 +27,6 @@ use uuid::Uuid;
 use crate::auth::user_authorization;
 use crate::error::ApiError;
 use crate::handlers::hls::transcode_stream_fallback;
-use crate::handlers::live_tv::recording_visible;
 use crate::state::AppState;
 
 /// What a static (direct-play) request is served from: the requested media
@@ -79,10 +77,9 @@ pub(crate) struct StaticSource {
 /// the account rules already: running them again reads nothing, and keeps this
 /// the one check every route calls.
 ///
-/// An id with no `BaseItems` row is no item of a library. A DVR recording's id
-/// has none (a scan gives its file a library item with another id) and answers
-/// to [`recording_access`]. Anything else is left for the route, which finds an
-/// unmirrored channel's tuner or answers as it always has. An open live stream
+/// An id with no `BaseItems` row is no item of a library: it is left for the
+/// route, which finds an unmirrored channel's tuner or answers as it always
+/// has. A DVR recording is its file's library item. An open live stream
 /// is not checked: its id is a capability, as on `PlaybackInfo`, which reads it
 /// by id once the item passes.
 ///
@@ -99,15 +96,8 @@ pub(crate) async fn require_streamable_item(
         return Ok(());
     };
     let client = state.client_address_of(extensions, headers);
-    let policy = user_authorization(auth, client, state, true).await?;
-    let refused = match row_access(state, item_id, user).await? {
-        RowAccess::Visible => false,
-        RowAccess::Hidden => true,
-        RowAccess::Absent => {
-            recording_access(state, item_id, Some(user), Some(&policy)).await? == Some(false)
-        }
-    };
-    if refused {
+    user_authorization(auth, client, state, true).await?;
+    if matches!(row_access(state, item_id, user).await?, RowAccess::Hidden) {
         return Err(ApiError::NotFound(format!("item {item_id}")));
     }
     // `GetStaticMediaSources(item, …, user)` keeps a hidden version out of
@@ -149,39 +139,6 @@ async fn row_access(state: &AppState, id: Uuid, user: &UserEntity) -> Result<Row
     } else {
         RowAccess::Absent
     })
-}
-
-/// Whether the caller may play a DVR recording, or `None` when the id is
-/// not a recording. A request with no user has no user policy to apply.
-pub(crate) async fn recording_access(
-    state: &AppState,
-    id: Uuid,
-    user: Option<&UserEntity>,
-    policy: Option<&UserPolicy>,
-) -> Result<Option<bool>, ApiError> {
-    let Some(live_tv) = state.live_tv.as_ref() else {
-        return Ok(None);
-    };
-    let Some(recording) = live_tv.get_recording_item(id).await? else {
-        return Ok(None);
-    };
-    let Some(user) = user else {
-        return Ok(Some(true));
-    };
-    let loaded;
-    let policy = if let Some(policy) = policy {
-        policy
-    } else {
-        loaded = super::users::user_policy(state, user).await?;
-        let Some(policy) = loaded.as_ref() else {
-            return Ok(Some(false));
-        };
-        policy
-    };
-    if !policy.is_administrator && !policy.enable_live_tv_access {
-        return Ok(Some(false));
-    }
-    Ok(Some(recording_visible(state, recording, user).await?))
 }
 
 /// Resolves the direct-play source a stream request names.
@@ -387,9 +344,9 @@ async fn serve_remote_static(
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     // `NamedClient.Default` always names the server; a source's required agent
     // replaces it per request (reqwest fills only headers a request leaves unset).
+    // A redirect it does not follow (https to http) is relayed as its 3xx.
     let client = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(ferrofin_health::USER_AGENT)
+        ferrofin_util::http_client::builder(ferrofin_health::USER_AGENT)
             .build()
             .unwrap_or_default()
     });
@@ -983,6 +940,65 @@ mod remote_static_tests {
         for secret in ["acct-user", "info-secret", "path-secret", "query-secret"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+
+    /// `NamedClient.Default`'s headers go to the origin: the server's
+    /// `User-Agent` and the `Accept` list.
+    #[tokio::test]
+    async fn the_origin_is_asked_with_the_default_client_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/media.mkv", listener.local_addr().expect("addr"));
+        let head = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0_u8; 4096];
+            let read = stream.read(&mut buffer).await.expect("read");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase()
+        });
+        serve_remote_static(&url, None, Request::new(Body::empty()), GUARD)
+            .await
+            .expect("relayed");
+
+        let head = head.await.expect("head");
+        let agent = format!(
+            "\r\nuser-agent: {}\r\n",
+            ferrofin_health::USER_AGENT.to_ascii_lowercase()
+        );
+        assert!(head.contains(&agent), "{head}");
+        assert!(
+            head.contains(
+                "\r\naccept: application/json; q=1.0, application/xml; q=0.9, */*; q=0.8\r\n"
+            ),
+            "{head}"
+        );
+    }
+
+    /// A redirect the client does not follow (https to http, or past the
+    /// limit) is relayed with its status, as `GetStaticRemoteStreamResult`
+    /// copies `response.StatusCode`, not answered as a failure.
+    #[tokio::test]
+    async fn a_redirect_the_client_does_not_follow_is_relayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/media.mkv", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /media.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let response = serve_remote_static(&url, None, Request::new(Body::empty()), GUARD)
+            .await
+            .expect("relayed");
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
     }
 
     /// The timeout stops at the headers (`ResponseHeadersRead`): a body that

@@ -1487,6 +1487,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha1 0.11.0",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -1504,6 +1505,7 @@ dependencies = [
  "ferrofin-common",
  "ferrofin-db",
  "ferrofin-drawing",
+ "ferrofin-health",
  "ferrofin-keyframes",
  "ferrofin-model",
  "ferrofin-naming",
@@ -1557,6 +1559,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -1572,10 +1575,11 @@ dependencies = [
  "ferrofin-model",
  "ferrofin-traits",
  "ferrofin-util",
+ "flate2",
  "image",
- "jpeg-decoder",
  "jpeg-encoder",
  "kamadak-exif",
+ "quick-xml",
  "rstest",
  "tempfile",
  "thiserror 2.0.21",
@@ -1688,7 +1692,6 @@ dependencies = [
  "ferrofin-traits",
  "ferrofin-util",
  "flate2",
- "futures-util",
  "quick-xml",
  "regex",
  "reqwest",
@@ -1930,6 +1933,7 @@ dependencies = [
 name = "ferrofin-util"
 version = "0.4.1"
 dependencies = [
+ "encoding_rs",
  "icu_casemap",
  "icu_collator",
  "icu_collections",
@@ -1942,6 +1946,7 @@ dependencies = [
  "libc",
  "rand 0.10.3",
  "regex",
+ "reqwest",
  "rstest",
  "tempfile",
  "thiserror 2.0.21",
@@ -3097,12 +3102,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-decoder"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "jpeg-encoder"
@@ -6064,7 +6063,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49b5a974bc59382d35927e3a07eef2ba9a24fe7227cefe52ec44b508e1b90f86"
 dependencies = [
  "anyhow",
- "cmake",
  "libc",
 ]
 
