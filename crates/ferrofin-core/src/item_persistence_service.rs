@@ -13013,9 +13013,9 @@ mod tests {
     /// other key keeps its value and its place, though `json_patch`
     /// re-renders the document minified. A blob that is not a JSON object,
     /// video fields in an incoming blob with no `VideoType` (no `Video`), or
-    /// one that already matches leave the stored text as it is. `scan_save_changes_row` agrees with the SQL in every
-    /// case here (a value that differs only by a JSON escape it does not:
-    /// `locked_data_sql`).
+    /// one that already matches leave the stored text as it is.
+    /// `scan_save_changes_row` agrees with the SQL in every case here (a value
+    /// that differs only by a JSON escape it does not: `locked_data_sql`).
     #[rstest::rstest]
     #[case::replaced(
         Some(r#"{"VideoType":"Dvd", "RemoteTrailers":[{"Url":"u"}],"IsoType":"Dvd"}"#),
