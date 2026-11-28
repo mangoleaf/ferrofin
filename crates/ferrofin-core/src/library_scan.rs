@@ -32226,16 +32226,16 @@ mod tests {
         /// artist.
         async fn pass(&self, scanner: &LibraryScanner, policy: super::FetcherPolicy<'_>) {
             use super::music::MusicKind;
-            scanner
-                .music_pass_for_test(
-                    &[
-                        (self.album_id, MusicKind::Album),
-                        (self.artist_id, MusicKind::ByNameArtist),
-                    ],
-                    policy,
-                    true,
-                )
-                .await;
+            // Boxed: the music pass future is at clippy's `large_futures` ceiling.
+            Box::pin(scanner.music_pass_for_test(
+                &[
+                    (self.album_id, MusicKind::Album),
+                    (self.artist_id, MusicKind::ByNameArtist),
+                ],
+                policy,
+                true,
+            ))
+            .await;
         }
 
         async fn row(&self, id: Uuid) -> BaseItemEntity {
