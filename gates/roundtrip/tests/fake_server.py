@@ -40,9 +40,9 @@ first id given the primary, and synthetic-child is limited by parental rating. s
 stage makes, whose shares it is refused (403), as upstream refuses a playlist's shares to anyone but its owner. A full
 refresh of SHARED (POST /Items/SHARED/Refresh?metadataRefreshMode=FullRefresh) moves its DateLastRefreshed in
 CONFIG/data/jellyfin.db a moment later, as Jellyfin's queued refresh does; a refresh of another mode moves nothing. A
-full refresh of a library moves its folder row's DateLastRefreshed the same way, and /Library/VirtualFolders reports it
-Active until a moment after that, as Jellyfin refreshes the library's children after its folder; a library the stage
-adds gets its folder row, as Jellyfin's does.
+full refresh of a library moves its folder row's DateLastRefreshed the same way, and every other item's but the
+libraries', and /Library/VirtualFolders reports it Active until a moment after that, as Jellyfin refreshes the library's
+children after its folder; a library the stage adds gets its folder row, as Jellyfin's does.
 Live TV answers as livetv.py asks it: a tuner and a guide, whose guide refresh (the RefreshGuide task) gives two
 channels and their programmes, timers, series timers and favourite channels.
 """
@@ -426,7 +426,7 @@ class Stub:
 
     def refreshed(self, key, library=False):
         """A queued refresh of `key` lands: its stamp moves; a library's moves every item's but the libraries' too, as
-        its children's refresh would (SHARED's here, the fake's one item)."""
+        its children's refresh would (the first movie's and SHARED's here)."""
         rescored = ", InheritedParentalRatingValue = 18" if library and self.behaviour == "rerates" else ""
         with closing(sqlite3.connect(self.db)) as db:
             db.execute(f"UPDATE BaseItems SET DateLastRefreshed = datetime('now', '+1 second'){rescored} WHERE Id = ?",
@@ -501,8 +501,8 @@ def insert(db, table, **values):
 def copy(root):
     """A data directory holding Jellyfin's schema and the rows the stages read: an API key, an administrator and
     synthetic-adult each with a web session, and the rows (with their folders) of SHARED, whose playlist.xml lists its
-    share and which has a primary image, and of a library, and the folder row of the other; and a table of Ferrofin's
-    with a row, as an adopted copy has."""
+    share and which has a primary image, and of a library, the folder row of the other and the first movie's row (no
+    file: what a library's full refresh reaches); and a table of Ferrofin's with a row, as an adopted copy has."""
     for folder in ("data/playlists/Synthetic mixed order", "root/default/Synthetic Movies", "metadata"):
         (root / folder).mkdir(parents=True)
     (root / "metadata/playlist.jpg").write_bytes(b"\xff\xd8\xff\xe0 a jpeg")
@@ -530,6 +530,9 @@ def copy(root):
                DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
         insert(db, "BaseItems", Id="22222222-2222-2222-2222-222222222222", Name="Synthetic Photos", Type=LIBRARY,
                DateCreated="2026-01-01 00:00:00", DateLastRefreshed="2026-01-01 00:00:00", IsFolder=1)
+        insert(db, "BaseItems", Id=str(uuid.UUID(MOVIES[0])).upper(), Name="Movie 1",
+               Type="MediaBrowser.Controller.Entities.Movies.Movie", DateCreated="2026-01-01 00:00:00",
+               DateLastRefreshed="2026-01-01 00:00:00")
         db.executescript("CREATE TABLE FerrofinAdoption (Generation TEXT); INSERT INTO FerrofinAdoption VALUES ('fake');")
         db.commit()
     return root

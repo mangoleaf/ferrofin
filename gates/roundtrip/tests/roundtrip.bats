@@ -396,9 +396,9 @@ EOS
     grep -qx "Jellyfin again|every library's full metadata refresh completes|PASS" <<<"$checks"
     grep -qx "Jellyfin again|every row its full refresh changed is explained|PASS" <<<"$checks"
     # each window's rows: the playlist refresh moved one stamp, and the full refresh each library's (the copy's and the
-    # one the usage stage added) and its item's, which an entry explains; nothing else changed
+    # one the usage stage added) and the items', which an entry explains; nothing else changed
     grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 1' "$TMP/w/$route/rows-capture.txt"
-    grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 3' "$TMP/w/$route/rows-refresh.txt"
+    grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 4' "$TMP/w/$route/rows-refresh.txt"
     for window in start scan stop restart refresh; do grep -qx 'unexplained (0):' "$TMP/w/$route/rows-$window.txt"; done
     [ -f "$TMP/w/$route/rows-scan.txt.jsonl.gz" ]
     [ ! -e "$TMP/w/$route/db" ]   # a passing route keeps no snapshot
