@@ -387,19 +387,18 @@ accounts**, with the identity's subject. Or give an account the default provider
 
 ## Going back to Jellyfin
 
-Adoption is one-way: going back to Jellyfin means restoring `jellyfin.db.pre-ferrofin`, the copy
-taken before Ferrofin first changed the database ([`INSTALL.md`](INSTALL.md)), which holds no
-account Single Sign-On created. Ferrofin's export to a Jellyfin database
-(`ferrofin-server export-jellyfin`) is hidden while it is unfinished. It drops Ferrofin's own
-tables, the identity links among them, and keeps every account's saved provider, so an account
-Single Sign-On created carries a provider Jellyfin does not know and cannot sign in there until
-it has the default provider. Saving its profile page in Jellyfin's dashboard gives it that
-provider (with only the default one, the page hides the choice and saves it), and from then on
-the account signs in with a password an administrator sets after that save (one set before it is
-ignored). Until then no password signs in to it, an empty one included: its stored hash is in
-Jellyfin's own password format, which Jellyfin checks as it checks any other (read from
-jellyfin-web 12.4 and Jellyfin 12.4, not run on Jellyfin). The export's loss report says the
-same.
+There are two ways back ([Going back to Jellyfin](INSTALL.md#going-back-to-jellyfin)). Restoring
+`jellyfin.db.pre-ferrofin`, the copy taken before Ferrofin first changed the database, gives
+back no account Single Sign-On created. The export (`ferrofin-server export-jellyfin`) carries
+those accounts. It drops Ferrofin's own tables, the identity links among them, and keeps every
+account's saved provider, so an account Single Sign-On created carries a provider Jellyfin does
+not know and cannot sign in there until it has the default provider. Saving its profile page in
+Jellyfin's dashboard gives it that provider (with only the default one, the page hides the
+choice and saves it), and from then on the account signs in with a password an administrator
+sets after that save (one set before it is ignored). Until then no password signs in to it, an
+empty one included: its stored hash is in Jellyfin's own password format, which Jellyfin checks
+as it checks any other (read from jellyfin-web 12.4 and Jellyfin 12.4, not run on Jellyfin). The
+export's loss report says the same.
 
 ## Known limits
 

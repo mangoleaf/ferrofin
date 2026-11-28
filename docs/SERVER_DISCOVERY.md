@@ -53,7 +53,8 @@ Do not add `-p` mappings with host networking. This example requires Linux host
 networking; it does not establish broadcast support through a desktop VM.
 
 `:latest` follows final releases only. Pin `vX.Y.Z` for a long-running install, because
-adoption and migrations are one-way.
+Ferrofin's own database migrations are one-way: an older release may not open a database a
+newer one migrated.
 
 A container with its own LAN-attached interface (for example, an appropriately
 configured macvlan network) can also receive broadcasts. Ensure the advertised URL
