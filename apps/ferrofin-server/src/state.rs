@@ -3946,8 +3946,9 @@ async fn load_server_id(
     let device_id_path = data_path.join("device.txt");
     // Kept as stored once it parses, like `GetCachedId`; trimmed (and a BOM
     // dropped, as `File.ReadAllText` drops it) so a stray newline never
-    // reaches the `Id` clients see. Ferrofin never writes Jellyfin's file:
-    // a minted id lives in `system_id` alone, as adoption is one-way.
+    // reaches the `Id` clients see. The server never writes Jellyfin's file
+    // (a minted id lives in `system_id` alone); `export-jellyfin` writes it
+    // into its output.
     let adopted = match tokio::fs::read_to_string(&device_id_path).await {
         Ok(value) => {
             let value = value.trim_start_matches('\u{feff}').trim();

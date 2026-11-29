@@ -141,21 +141,29 @@ what makes drop-in adoption of an existing Jellyfin DB possible (point Ferrofin 
 migrates in place). Ferrofin-own tables/indexes live in a collision-proof
 `Ferrofin*`/`FerrofinIX_*` namespace. The `schema_conformance` test guards the pin.
 
-**Adoption is one-way, and every doc must say so.** The migration chain rebuilds several
-Jellyfin-owned tables (0007, 0032) and normalises stored values (GUID casing, presentation keys),
-so a database Ferrofin has migrated is not guaranteed to open under Jellyfin again. The
+**Adoption migrates in place; the way back is the export, and the docs claim only what the
+round-trip gate proves.** The migration chain rebuilds several Jellyfin-owned tables (0007,
+0032) and normalises stored values (GUID casing, presentation keys), so a database Ferrofin has
+migrated is not guaranteed to open under Jellyfin again, and no doc tells anyone to try. The
 adoption path copies the original to `jellyfin.db.pre-ferrofin` before touching it and logs
 the path; the table-rebuilding migrations (`0007`, `0032`) and the dangling-row cleanup
 (`0044`) each snapshot the file to `jellyfin.db.pre-00NN` first, the 10.11 missing-item
 removal (`adoption_repairs.rs`) snapshots it to `jellyfin.db.pre-missing-items` first, and
-every file-backed boot runs `PRAGMA foreign_key_check`; returning to Jellyfin means restoring
-`jellyfin.db.pre-ferrofin`, the only copy older than every change Ferrofin made. Any other
-migrating boot also snapshots the file, to a `.pre-NNNN` it deletes once it has passed (as
-Jellyfin does) and only warns about when it cannot write it. Every snapshot is written to
-`.partial` and renamed whole, and an existing one is kept, never replaced. Never describe the
-swap as two-way or round-trip in user-facing text. (Suite v3 exercises adoption — every server
-boots a disposable copy of a Jellyfin-scanned database and Ferrofin migrates it in place —
-but nothing checks that Jellyfin still opens the result, and nothing is expected to.)
+every file-backed boot runs `PRAGMA foreign_key_check`. There are two ways back to Jellyfin:
+`ferrofin-server export-jellyfin`, which copies a stopped data directory into a new one for
+Jellyfin's docker image and never modifies the source, and restoring `jellyfin.db.pre-ferrofin`,
+the only copy older than every change Ferrofin made, which loses everything done in Ferrofin
+since. Any other migrating boot also snapshots the file, to a `.pre-NNNN` it deletes once it
+has passed (as Jellyfin does) and only warns about when it cannot write it. Every snapshot is
+written to `.partial` and renamed whole, and an existing one is kept, never replaced.
+User-facing text says no more about the export than a pass of `gates/roundtrip/` covers
+("What a pass covers" in its README): the synthetic routes, the Jellyfin release `UPSTREAM_TAG`
+names, the docker layout and the windows the gate runs. Whatever it does not cover (a real
+library, other Jellyfin releases, other layouts, refreshes that replace metadata or fetch it,
+real clients, going back more than once) is named as a limit, never implied away. Never call the
+swap two-way or a sync. A claim grows only when the gate grows to prove it. (Suite v3 exercises
+adoption: every server boots a disposable copy of a Jellyfin-scanned database and Ferrofin
+migrates it in place. The round-trip gate is what starts Jellyfin on the export.)
 
 **A migration or one-shot repair runs beside the previous version.** The chart's default
 `RollingUpdate` keeps the old pod serving and writing until the new one is ready, and nothing

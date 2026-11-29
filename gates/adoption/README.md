@@ -1,8 +1,9 @@
 # Adoption smoke test
 
 Ferrofin supports in-place adoption of Jellyfin **10.11.8, 10.11.9, 10.11.10, 10.11.11,
-12.0.0, 12.1.0, 12.2.0, 12.3.0 and 12.4.0** databases. Adoption is one-way; returning to Jellyfin requires
-restoring a backup. Follow the
+12.0.0, 12.1.0, 12.2.0, 12.3.0 and 12.4.0** databases. Jellyfin is not guaranteed to open the database Ferrofin
+adopted: the way back is the export, which [the round-trip gate](../roundtrip/README.md) checks, or restoring the
+backup taken before adoption ([Going back to Jellyfin](../../docs/INSTALL.md#going-back-to-jellyfin)). Follow the
 [migration procedure](../../docs/INSTALL.md#migrate-an-existing-jellyfin-installation) for a
 real installation.
 
@@ -1070,7 +1071,8 @@ no reliance on a paid account or a live provider response.
 A failed copy and its local reports remain for inspection. A successful copy is
 removed; the Jellyfin source remains available for another run. No fixture
 snapshots, media files, credentials, or per-item reports belong in Git.
-Adoption remains one-way: Jellyfin is never started against an adopted copy.
+Jellyfin is never started against an adopted copy: the
+[round-trip gate](../roundtrip/README.md) starts it on the export instead.
 
 The synthetic harness regression tests run through `bats gates/adoption/tests`, along
 with the original metadata and watch-history tests. The PR CI does not encode or scan these

@@ -1,8 +1,9 @@
 # Round trip: back to Jellyfin
 
 Answers one question: **does the latest Jellyfin release start on what Ferrofin leaves behind, with
-everything the user did in Ferrofin?** It is the proof the way back is built against. Until it passes on
-every route, adoption stays one-way in every document.
+everything the user did in Ferrofin?** It is the proof the way back is built against: what the documents say
+about going back to Jellyfin ([`docs/INSTALL.md`](../../docs/INSTALL.md#going-back-to-jellyfin)) is what a pass
+covers, below, and no more.
 
 Each route copies a pristine synthetic fixture. Ferrofin adopts and scans the copy, a scripted usage
 stage changes it, and Ferrofin stops. Then `ferrofin-server export-jellyfin` from the image under test
