@@ -811,6 +811,32 @@ fn take_job_to_admit(
     }
 }
 
+/// Whether `KillTranscodingJobs(deviceId, playSessionId, _)` selects `job`: by
+/// its play session, or by its device when `play_session_id` is blank.
+///
+/// No `device_id` is a request without a `DeviceId`: it selects the jobs
+/// without one, as upstream's `string.Equals(deviceId, j.DeviceId)` is true
+/// of two nulls. Only a start passes it (owner decision 2026-11-24). The stop
+/// routes name a device, as upstream's require one, and select no such job.
+fn kill_selects(
+    job: &TranscodingJobHandle,
+    device_id: Option<&str>,
+    play_session_id: Option<&str>,
+) -> bool {
+    match (play_session_id, device_id) {
+        (Some(psid), _) if !psid.trim().is_empty() => job
+            .play_session_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(psid)),
+        (_, Some(device)) => job
+            .device_id
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(device)),
+        // A blank one is none: the binder reads an empty `DeviceId` as null.
+        (_, None) => job.device_id.as_deref().is_none_or(|d| d.trim().is_empty()),
+    }
+}
+
 /// The `ferrofin-traits` [`TranscodeManager`] implementation plus `StartFfMpeg`.
 ///
 /// Generic over the [`SessionReporter`] and [`FileCleaner`] seams. Owns the
@@ -1648,6 +1674,17 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         self.with_running(handle, |running| running.start_number)
     }
 
+    /// The extension of the segment files the job behind `handle` writes
+    /// (`.ts`), or `None` when no process is attached to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn segment_extension(&self, handle: &TranscodingJobHandle) -> Option<String> {
+        self.with_running(handle, |running| running.segment_extension.clone())
+    }
+
     /// Whether the running job behind `handle` has served a segment at or past
     /// `index`, its own or one an earlier job left. Rolling deletion removes
     /// segments only up to one the job has served, so until then every segment
@@ -1722,18 +1759,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let killed: Vec<TranscodingJobHandle> = {
             let jobs = self.jobs.lock().expect("jobs lock poisoned");
             jobs.iter()
-                .filter(|j| match play_session_id {
-                    Some(psid) if !psid.trim().is_empty() => j
-                        .handle
-                        .play_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(psid)),
-                    _ => j
-                        .handle
-                        .device_id
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(device_id)),
-                })
+                .filter(|j| kill_selects(&j.handle, Some(device_id), play_session_id))
                 .map(|j| j.handle.clone())
                 .collect()
         };
@@ -1751,18 +1777,48 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         deletions
     }
 
+    /// The jobs `KillTranscodingJobs(deviceId, playSessionId, _)` selects,
+    /// those of `play_session_id` or of `device_id` when it is blank, whose
+    /// ffmpeg has not exited: running, or still starting. No `device_id`
+    /// selects the jobs without one, which [`Self::stop_transcoding_jobs`]
+    /// never does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn unfinished_jobs_of(
+        &self,
+        device_id: Option<&str>,
+        play_session_id: Option<&str>,
+    ) -> Vec<TranscodingJobHandle> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter()
+            .filter(|j| kill_selects(&j.handle, device_id, play_session_id))
+            .filter(|j| {
+                j.running
+                    .as_ref()
+                    .is_none_or(|running| !running.child.has_exited())
+            })
+            .map(|j| j.handle.clone())
+            .collect()
+    }
+
     /// Stops the ffmpeg of the job behind `handle` for a later start of its
     /// play session and leaves the job registered, as one whose ffmpeg has
     /// exited.
     ///
-    /// Upstream's `KillTranscodingJobs(.., p => false)` before a restart
-    /// removes the job and keeps its files for the job it starts on the same
-    /// output, and they go when that job is killed. Here the stopped job keeps
-    /// owning them until that job registers ([`Self::start_ffmpeg`] replaces
-    /// it), so a restart that starts no job leaves them an owner: a stop or
-    /// the idle reaper, a ping timeout from now, deletes them with it, where
-    /// upstream leaves them to a later job of that output or the daily
-    /// cleanup. A job with no process
+    /// Upstream's `KillTranscodingJobs(.., p => false)` before a start
+    /// removes the killed job and keeps its files for the job it starts on the
+    /// same output, and they go when that job is killed. Here the stopped job
+    /// keeps owning them. A restart on its own output leaves it registered
+    /// until the new job registers ([`Self::start_ffmpeg`] replaces it), so a
+    /// restart that starts no job leaves them an owner: a stop or the idle
+    /// reaper, a ping timeout from now, deletes them with it, where upstream
+    /// leaves them to a later job of that output or the daily cleanup. A start
+    /// on another output (gl-860) leaves it the owner of its own: its segments
+    /// are served from disk, and deleted when the play session's jobs are
+    /// stopped or it sits idle past its ping timeout. A job with no process
     /// yet, its start still in flight, is removed instead, files kept, as
     /// [`Self::kill_and_remove`] does.
     ///
@@ -2002,11 +2058,36 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             // `OnTranscodeKillTimerStopped`: `KillTranscodingJob(job, true, _)` —
             // the consumer is gone for good, so the tuner goes back. Each job
             // has its own timer upstream and nothing waits on it, so the sweep
-            // does not wait out one job's deletion delays before the next.
-            self.remove_and_tear_down(handle, PartialFiles::DeleteDetached("schedule"), true)
+            // does not wait out one job's deletion delays before the next. A
+            // tuner another job of the play session still reads stays open
+            // (a superseded job and the one that took over share it): the
+            // last of them to go gives it back.
+            let shared = self.live_stream_has_another_reader(handle);
+            self.remove_and_tear_down(handle, PartialFiles::DeleteDetached("schedule"), !shared)
                 .await;
         }
         idle.into_iter().map(|(handle, _)| handle).collect()
+    }
+
+    /// Whether another registered job of `handle`'s play session is on its
+    /// live stream. Upstream has one job a play session, so its kill timer
+    /// never meets one.
+    fn live_stream_has_another_reader(&self, handle: &TranscodingJobHandle) -> bool {
+        let Some(live_stream_id) = handle.live_stream_id.as_deref() else {
+            return false;
+        };
+        let play_session = handle.play_session_id.as_deref().unwrap_or_default();
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter().any(|j| {
+            !(j.handle.job_type == handle.job_type
+                && j.handle.path.eq_ignore_ascii_case(&handle.path))
+                && j.handle.live_stream_id.as_deref() == Some(live_stream_id)
+                && j.handle
+                    .play_session_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(play_session)
+        })
     }
 
     /// Runs [`Self::reap_idle_jobs`], sweeping every `interval`, until the
@@ -3828,6 +3909,151 @@ mod start_ffmpeg_tests {
         // The partial files (containing the stem "out") are gone.
         assert!(!out_dir.join("out0.ts").exists());
         assert!(!playlist.exists());
+    }
+
+    /// A job stopped for another of its play session keeps its files and its
+    /// place in the registry, where upstream's kept files pass to the job
+    /// started on the same output; the play session's stop takes both.
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_job_keeps_its_files_until_its_play_session_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager();
+        let playlist = start_in(&m, tmp.path()).await;
+        let job = m.unfinished_jobs_of(Some("dev"), Some("sess")).remove(0);
+
+        m.supersede(&job).await;
+
+        assert!(
+            m.unfinished_jobs_of(Some("dev"), Some("sess")).is_empty(),
+            "its ffmpeg still runs"
+        );
+        assert_eq!(m.active_job_count(), 1, "the job was removed");
+        // Well past the delay a stop's deletion waits out.
+        tokio::time::sleep(super::PARTIAL_FILES_FIRST_DELAY * 4).await;
+        assert!(playlist.exists(), "its files were deleted");
+
+        m.kill_transcoding_jobs("dev", Some("sess"), true)
+            .await
+            .unwrap();
+        assert_eq!(m.active_job_count(), 0);
+        assert!(!playlist.exists(), "the stop left its files");
+    }
+
+    /// `KillTranscodingJobs` with no play session compares the device ids, and
+    /// two nulls are equal: a start without a `DeviceId` selects the jobs
+    /// without one. A stop route names a device, as upstream's require one,
+    /// and a blank one selects no such job.
+    #[tokio::test]
+    async fn only_a_start_selects_the_jobs_without_a_device() {
+        let m = manager();
+        m.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            play_session_id: Some("sess".to_owned()),
+            path: "/t/out.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: None,
+            live_stream_id: None,
+            media_source: None,
+            user_id: None,
+        });
+
+        // A blank device is none, as the binder reads it.
+        m.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            play_session_id: Some("sess".to_owned()),
+            path: "/t/blank.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: Some(" ".to_owned()),
+            live_stream_id: None,
+            media_source: None,
+            user_id: None,
+        });
+        m.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            play_session_id: Some("sess".to_owned()),
+            path: "/t/tv.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: Some("tv".to_owned()),
+            live_stream_id: None,
+            media_source: None,
+            user_id: None,
+        });
+
+        assert_eq!(m.unfinished_jobs_of(None, None).len(), 2);
+        assert_eq!(m.unfinished_jobs_of(None, Some(" ")).len(), 2);
+        assert_eq!(m.unfinished_jobs_of(Some(""), None).len(), 0);
+        assert_eq!(m.unfinished_jobs_of(Some("dev"), None).len(), 0);
+        m.kill_transcoding_jobs("", None, true).await.unwrap();
+        assert_eq!(m.active_job_count(), 3, "a stop route took a job");
+    }
+
+    /// A job whose start is still in flight has no process to stop: it is
+    /// removed, as a kill removes it.
+    #[tokio::test]
+    async fn superseding_a_job_without_a_process_removes_it() {
+        let m = manager();
+        let job = m.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            play_session_id: Some("sess".to_owned()),
+            path: "/t/out.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: Some("dev".to_owned()),
+            live_stream_id: None,
+            media_source: None,
+            user_id: None,
+        });
+        assert_eq!(m.unfinished_jobs_of(Some("dev"), Some("sess")).len(), 1);
+
+        m.supersede(&job).await;
+
+        assert_eq!(m.active_job_count(), 0);
+    }
+
+    /// A superseded job and the one that took over read one tuner. The reaper
+    /// leaves it open while the other is registered, and the last of the two
+    /// to go gives it back: also the superseded one, when the start that
+    /// stopped it never got a job going.
+    #[rstest::rstest]
+    #[case::the_job_that_took_over_goes_last(false)]
+    #[case::the_superseded_job_goes_last(true)]
+    #[tokio::test]
+    async fn the_idle_reaper_closes_a_live_stream_with_its_play_sessions_last_job(
+        #[case] superseded_last: bool,
+    ) {
+        use super::tests::{RecordingReporter, ReporterHandle};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reporter = Arc::new(RecordingReporter::default());
+        let m = TranscodeManagerImpl::new(ReporterHandle(Arc::clone(&reporter)));
+        let fake = FakeSegmentTranscoder::new(FakeScript {
+            segment_files: vec!["a0.ts".to_owned(), "b0.ts".to_owned()],
+            extra_files: vec!["a.m3u8".to_owned(), "b.m3u8".to_owned()],
+            ..FakeScript::default()
+        });
+        let mut jobs = Vec::new();
+        for name in ["a.m3u8", "b.m3u8"] {
+            let playlist = tmp.path().join(name);
+            let mut st = state(&playlist, Some(&playlist));
+            st.base_request.live_stream_id = Some("tuner".to_owned());
+            let job = m.start_ffmpeg(&fake, ffmpeg_req(&st, &playlist, vec![]));
+            jobs.push(job.await.unwrap());
+        }
+        m.supersede(&jobs[0]).await;
+
+        let (first, last) = if superseded_last { (1, 0) } else { (0, 1) };
+        for index in [first, last] {
+            for job in m.jobs.lock().unwrap().iter_mut() {
+                if job.handle.path == jobs[index].path {
+                    job.ping_timeout_ms = -1;
+                }
+            }
+            assert_eq!(m.reap_idle_jobs().await.len(), 1);
+        }
+
+        let killed = reporter.killed.lock().unwrap();
+        assert_eq!(
+            *killed,
+            [
+                (jobs[first].path.clone(), true, false),
+                (jobs[last].path.clone(), true, true)
+            ]
+        );
     }
 
     /// `StopEncodingProcess` does not await `KillTranscodingJobs`: the jobs are
