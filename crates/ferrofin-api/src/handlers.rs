@@ -2216,8 +2216,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (BuildLeafIsPlayedFilter), src/Jellyfin.Database/\
                    Jellyfin.Database.Implementations/DescendantQueryHelper.cs \
                    (GetAllDescendantIds) and MediaBrowser.Controller/Entities/Folder.cs \
-                   (IsPlayed)",
-        date: "2026-11-20",
+                   (IsPlayed). And the played state of a folder's played/total counts \
+                   (UnplayedItemCount, PlayedPercentage, Played): item_count_service.rs \
+                   get_played_and_total_count_batch (folder_played_count_query, and \
+                   WHOLE_SERVER_PLAYED_COUNT_SQL for the AggregateFolder), \
+                   get_played_and_total_count and \
+                   get_played_and_total_count_from_linked_children (translate_query.rs \
+                   build_leaf_played_and_total_query), each leaf through push_is_played_by, \
+                   compared with Jellyfin.Server.Implementations/Item/ItemCountService.cs \
+                   (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
+                   DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
+                   counted is not part of this row",
+        date: "2026-11-26",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
@@ -2267,7 +2277,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    grouped view and shadow_view a shadow view (GetNamedView's user overload, \
                    GetShadowView), folders_view and provision_live_tv_view the Folders and \
                    Live TV views (GetNamedView(name, viewType, sortName), \
-                   MetadataService.RefreshMetadata; compared 2026-11-26), reading a library's \
+                   MetadataService.RefreshMetadata; compared 2026-11-26), and queue_view_image \
+                   drawing a grouped or Playlists view's collage in the background through \
+                   dynamic_images.rs DynamicImageKind::UserView, user_view_sources and \
+                   strip_collage_path (DynamicImageProvider: Supports, GetItemsWithImages, \
+                   CreateImage; BaseDynamicImageProvider: FetchAsync, HasChanged, \
+                   GetStripCollageImagePaths, CreateThumbCollage; MetadataService.GetProviders' \
+                   runAllProviders; StripCollageBuilder.BuildThumbCollageBitmap; compared \
+                   2026-11-27, and live against Jellyfin 12.4), reading a library's \
                    options at its \
                    Path expanded as BaseItemMapper.Map expands it \
                    (CollectionFolder.GetLibraryOptions, compared 2026-11-05); handlers/items.rs \
@@ -2342,8 +2359,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              when one is stored without a refresh, as an earlier Ferrofin left them, which \
              upstream leaves alone (it refreshes those two only when new or renamed, and \
              renaming one already refreshed saves only its name here, as upstream's refresh \
-             then has nothing to save). The collage that refresh draws upstream on the \
-             Playlists views and the movies and TV shows grouped views is TODO(gl-1656). It \
+             then has nothing to save). That refresh's collage on a Playlists or grouped \
+             view (DynamicImageProvider) is drawn in the background after the save, with \
+             every provider on the view's first refresh and otherwise behind HasChanged; \
+             its paths are the first window of 500 random items with a local image, where \
+             upstream reads on past a window whose every file fails to decode. A season or \
+             episode the user sees under a series they may not see does not draw that \
+             series, which upstream does (a Jellyfin bug not ported). A TV shows view's \
+             collage is drawn from its series alone, so a season or episode with no series, \
+             which upstream can draw itself, never is. Fix path: gl-2007, a repository \
+             filter for the view's seasons and episodes that have no series. The refresh \
              falls due only where the views are read: on every GET /UserViews (a shadow \
              view only on one naming presetViews), and on the query path when that writes \
              them, so a refresh due while the set stays the same waits for the next GET \
@@ -3001,7 +3026,20 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              refresh change the one cached BaseItem (LibraryManager.GetItemById): an edit \
              made after RefreshWithProviders' MergeData is saved with what the refresh \
              merged, and one made before it is merged by that rule, so an unlocked field \
-             the providers answer can replace it. Fix path: gl-1961.",
+             the providers answer can replace it. Fix path: gl-1968.",
+            "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
+             ProviderManager::lock_item_metadata only after its metadata and image \
+             providers, reads the row, its LockedFields and its ids again, and when an \
+             edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
+             lock) or any other writer changed them since its first read, merges again \
+             onto them with the answers it has (RefreshReplay), fetching nothing; a row \
+             deleted meanwhile is not saved back, and two refreshes of one item run one \
+             after the other (upstream's Identify refresh can run beside the queue's). \
+             Upstream merges onto the cached item \
+             when RefreshWithProviders' fetches return, so an edit made while its image \
+             providers run is saved as the edit wrote it there, and merged by the \
+             refresh's rule here, where an unlocked field the providers answer can \
+             replace it under a replacing mode.",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -9197,10 +9235,6 @@ const RESUME_DIVERGENCES: &[&str] = &[
     "BuildHasDescendantFilter's LinkedChildren arm is not emitted: the only folder kinds \
      the resumable rule applies to are Series and Season (_resumableFolderKinds), which \
      never have linked children, so the arm can never match.",
-    "A resumable Series or Season row's UnplayedItemCount / PlayedPercentage / Played \
-     count each leaf's own played row; v12.4's ItemCountService counts a leaf played \
-     through an alternate version (DescendantQueryHelper.IsPlayedBy). Fix path: the \
-     alternate-version arm in item_count_service's played statements (gl-441).",
     SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
     "The 400 (an API key with no userId, or a value the query binder cannot convert), \
      403 (another user's id without the administrator role) and 404 (a userId naming no \
