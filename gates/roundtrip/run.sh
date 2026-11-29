@@ -94,7 +94,7 @@ for setting in READY_TIMEOUT SCAN_TIMEOUT STOP_TIMEOUT; do
   [[ "${!setting}" =~ ^[1-9][0-9]*$ ]] || die "ROUNDTRIP_$setting must be a positive integer"
 done
 [[ "$ROUNDTRIP_DOCKER_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "ROUNDTRIP_DOCKER_TIMEOUT must be a positive integer"
-for t in docker sqlite3 jq curl python3 timeout; do command -v "$t" >/dev/null || die "$t not installed"; done
+for t in docker sqlite3 jq curl python3 timeout pgrep; do command -v "$t" >/dev/null || die "$t not installed"; done
 # every allowlist entry must name what Jellyfin's schema has, and say why: one that cannot apply explains nothing
 held=$(python3 "$HERE/allowlist.py" check --schema "$RT_SCHEMA" 2>&1) || die "the allowlist does not hold: $held"
 RUN_ID=${RUN_ID:-$(rt_new_run_id)}
@@ -140,7 +140,14 @@ cleanup() {
   local rc=$? cid
   trap '' INT TERM HUP
   gates_ack
-  for cid in "${MADE[@]}"; do rt_remove "$cid"; done
+  # A stop TERMs the run's whole process group (gates_supervise): that ends the shell waiting on a docker run, but
+  # not the client, which timeout keeps in a group of its own and which may still be creating its container. Each
+  # cidfile is waited for while its client lives (bounded by the client's own timeout: ROUNDTRIP_DOCKER_TIMEOUT, or
+  # SCAN_TIMEOUT for the export's), so no container appears after the removals.
+  for cid in "${MADE[@]}"; do
+    while [ ! -s "$cid" ] && pgrep -f -- "--cidfile $cid " >/dev/null; do sleep 0.1; done   # a short poll
+    rt_remove "$cid"
+  done
   [ -z "$TAGGED" ] || rt_docker rmi "$TAG" >/dev/null 2>&1   # the tag only: the image keeps its other names
   if report=$(python3 "$HERE/report.py" build "$WORK" 2>&1); then echo "report: $report"; else echo "report: $report" >&2; fi
   exit "$rc"

@@ -51,6 +51,7 @@ case "$1" in
     for mount in "${mounts[@]}"; do case $mount in *:"$data") config=${mount%:"$data"};; esac; done
     if [ -e "$state/$name.name" ]; then echo "Conflict. The container name \"/$name\" is already in use" >&2; exit 125; fi
     case $image in ferrofin-roundtrip:*) image=$(cat "$state/tag-${image#*:}");; esac
+    : > "$cid"   # as docker does: the cidfile is there, empty, until the container is created
     sleep "${FAKE_RUN_DELAY:-0}"
     id=cid-$(printf '%s' "$name" | sha1sum | cut -c1-12)
     echo "$name" > "$state/$name.name"; echo "$name" > "$state/$id.id"; echo "$id" > "$cid"

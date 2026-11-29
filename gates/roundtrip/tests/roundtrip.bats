@@ -501,6 +501,22 @@ EOS
   [ "$(started rt-cut- | wc -l)" -eq 2 ]
 }
 
+@test "run.sh: a run stopped while docker creates the export's container removes it once created" {
+  # FAKE_RUN_DELAY: the stop lands before the export's id is in its cidfile; the client goes on and writes it
+  FAKE_EXPORT=hangs FAKE_RUN_DELAY=1 ROUNDTRIP_SCAN_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test \
+    --jellyfin-image jellyfin/jellyfin:test --fixtures "$TMP/fixtures" --work "$TMP/w" --run-id early \
+    --only 12.4-from-123 > out.txt 2>&1 &
+  pid=$!
+  for _ in $(seq 150); do grep -qs -- '--name rt-early-12.4-from-123-export ' state/calls && break; sleep 0.2; done
+  grep -q -- '--name rt-early-12.4-from-123-export ' state/calls
+  kill -TERM "$pid"
+  start=$SECONDS; status=0; wait "$pid" || status=$?
+  [ "$status" -eq 143 ]
+  [ $((SECONDS - start)) -lt 10 ]   # the create, not the 120 s the export may take
+  [ "$(started rt-early-)" = "$(removed rt-early-)" ]
+  [ "$(started rt-early- | wc -l)" -eq 2 ]
+}
+
 @test "run.sh: a route whose first-start log is missing fails before anything starts" {
   rm fixtures/jellyfin-12.4-from-10.server.log
   run run_gate "$TMP/w" --only 10.11.8
@@ -667,12 +683,13 @@ Jellyfin|answers equal Ferrofin's before the stop" ]
 }
 
 @test "run.sh: a run stopped mid-stage removes the containers it started and its tag" {
-  # run.sh itself in the background, not run_gate: $! must be the gate's shell, not a bats subshell
-  FAKE_JELLYFIN=hang ROUNDTRIP_READY_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
+  # run.sh itself in the background, not run_gate: $! must be the gate's shell, not a bats subshell.
+  # FAKE_RUN_DELAY: the stop lands while docker creates the Jellyfin container, before its id is in the cidfile
+  FAKE_JELLYFIN=hang FAKE_RUN_DELAY=1 ROUNDTRIP_READY_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
     --fixtures "$TMP/fixtures" --work "$TMP/w" --run-id stopped --only 12.4-from-123 > out.txt 2>&1 &
   pid=$!
   for _ in $(seq 150); do grep -qs -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls && break; sleep 0.2; done
-  grep -q -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls   # it is waiting on a Jellyfin that never comes up
+  grep -q -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls   # docker is creating it (or it never answers)
   kill -TERM "$pid"
   status=0; wait "$pid" || status=$?
   [ "$status" -eq 143 ]
