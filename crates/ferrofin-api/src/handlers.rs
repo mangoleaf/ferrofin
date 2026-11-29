@@ -1629,8 +1629,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    episodes, and UpdatePremiereDate, which changes nothing without them); \
                    apply_parental_rating_score and \
                    inherit_stored_rating; keep_stored_series_key; series_display_order \
-                   (an unread series skips its children's TheTVDB lookups, counting no \
-                   failure). Compared with \
+                   (an unread series skips the TheTVDB lookups of its children with no \
+                   TheTVDB id of their own, and its episodes' TheMovieDb lookups, counting \
+                   no failure). Compared with \
                    MediaBrowser.Controller/Entities/TV/Episode.cs (GetLookupInfo), \
                    MediaBrowser.Controller/LibraryTaskScheduler/\
                    LimitedConcurrencyLibraryScheduler.cs (ProcessItem), \
@@ -1665,11 +1666,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              child is fetched, and stamped, in that locale, where upstream's read of such a \
              row would throw into the per-child catch and the item would not refresh.",
             "An episode, or a season whose refresh reaches its TheTVDB lookups, whose series \
-             row cannot be read is refreshed and stamped without TheTVDB's answer, as \
-             upstream treats a child with no series (GetLookupInfo sets no \
-             SeriesProviderIds, and jellyfin-plugin-tvdb 5c4592f returns an empty result), \
-             where upstream's read of such a row would throw into the per-child catch and \
-             the item would not refresh.",
+             row cannot be read is refreshed and stamped as upstream treats a child with no \
+             series: GetLookupInfo sets no SeriesProviderIds, so jellyfin-plugin-tvdb v24 \
+             answers only by the child's own Tvdb id (an episode as in aired order) and \
+             returns an empty result without one; upstream's read of such a row would \
+             instead throw into the per-child catch and the item would not refresh.",
             "A season whose series row cannot be read keeps its premiere date and year where \
              its refresh would take them from its episodes, and is stamped, as upstream treats \
              a season with no series (GetEpisodes lists none, and UpdatePremiereDate changes \
@@ -2915,8 +2916,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    RefreshContext::identified, and its providers resolve the series by the \
                    chosen ids alone, ResolverGuesses::identified_series_ids: TheMovieDb's \
                    season and episode, TheTVDB's season and episode and OMDb's episode \
-                   lookups, as SeriesProviderIds; its image providers read the series \
-                   itself), remote_sources and provider_order \
+                   lookups, as SeriesProviderIds; its image providers read the ids the \
+                   pass leaves it, TheTVDB's own Tvdb id first, else the series itself), \
+                   remote_sources and provider_order \
                    (GetMetadataProvidersInternal: MetadataFetcherOrder, then IHasOrder, then \
                    registration, the plugins' sources among them; the chosen result's provider \
                    first, a stable OrderBy) and the artwork chain by FetcherPolicy::image_order \
@@ -3171,8 +3173,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    numbers; the scan keeps each group, and a series' miss or failed request, \
                    for the pass and at most TmdbClientManager's hour, by series, order and \
                    language (library_scan.rs episode_group_cached). In the scan, an episode \
-                   whose series row cannot be read is not looked up, as for TheTVDB: \
-                   upstream's lookup has no series ids then. The scan's lookup has its stored \
+                   whose series row cannot be read is not looked up: upstream's lookup has \
+                   no series ids then. The scan's lookup has its stored \
                    row's range end, else its file name's (under Replace all metadata the file \
                    name's first), never its NFO's (MergeNewData passes ids only). The same \
                    mapping serves TheMovieDb's episode image provider in the scan's image \
@@ -4043,12 +4045,17 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      23 clear art, which TheTVDB's own Kodi scraper numbers the other way round; not yet \
      confirmed against /artwork/types), where the plugin maps each by its name through \
      /artwork/types. Fix path: gl-1856.",
-    "TheTVDB's lookups differ from plugin 5c4592f only where a request fails or TheTVDB's \
-     data is unusual: a series' artwork comes from /series/{id}/extended rather than \
-     /series/{id}/artworks, a failed display-order season falls back to the aired one where \
-     the plugin answers none, a season's type is matched ignoring case, an episode row must \
-     match its numbers, an artwork language TheTVDB's /languages does not list is kept, and \
-     artwork with no URL is dropped. Fix path: gl-791.",
+    "TheTVDB's lookups differ from plugin v24 where a request fails or TheTVDB's data is \
+     unusual: a series' artwork comes from /series/{id}/extended rather than \
+     /series/{id}/artworks; a season whose request fails (by its own Tvdb id or not), or a \
+     display-order season the series does not list, falls back to the aired one where the \
+     plugin answers none; a season's type is matched ignoring case; an episode row must match \
+     its numbers; and an artwork language TheTVDB's /languages does not list is kept. Fix \
+     path: gl-2003.",
+    "TheTVDB's image URLs are not validated as the plugin's are: one that is not an absolute \
+     http(s) URL naming a file (such as TheTVDB's image base URL, answered for a record \
+     without an image) is offered, and a thumbnail URL like it passed on, where the plugin \
+     drops the image and nulls the thumbnail (b2996a3). Fix path: gl-2003.",
     "TheTVDB's series artwork carries its score as CommunityRating and keeps a missing width \
      or height unknown, so it is ordered by score within each language, where the plugin \
      sets no rating and 0 (owner decision 2026-11-19, gl-1873).",
@@ -8479,9 +8486,10 @@ pub const VERIFIED: &[Verified] = &[
                preview, the dimensions only at the original size, vote average and count, \
                GetImageLanguage with the region added only when it contradicts the request \
                and \"\" for an untagged image, a languaged backdrop as a Thumb, RatingType \
-               Score), tvdb_images and tvdb.rs (jellyfin-plugin-tvdb 5c4592f \
-               TvdbSeriesImageProvider, TvdbSeasonImageProvider in the series' display order \
-               else the aired one, TvdbEpisodeImageProvider, no IHasOrder so 50; \
+               Score), tvdb_images and tvdb.rs (jellyfin-plugin-tvdb v24 \
+               TvdbSeriesImageProvider, TvdbSeasonImageProvider and TvdbEpisodeImageProvider, \
+               a season or an episode by its own Tvdb id, else by its numbers in the series' \
+               display order, a season's art else the aired season's; no IHasOrder so 50; \
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
