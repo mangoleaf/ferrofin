@@ -146,8 +146,8 @@ create-release:
 # ci-image — the Rust CI base image (toolchain + rustfmt/clippy/nextest/llvm-cov),
 # built with kaniko and pushed to $CI_REGISTRY_IMAGE/ci:rust-1.100.1. The lint and
 # coverage jobs use it as their `image:` so they don't reinstall tools every run.
-# Rebuilds automatically when ci/Dockerfile changes, on main or on the merge-request
-# pipeline that proposes the change; force a rebuild
+# Rebuilds automatically when ci/Dockerfile or rust-toolchain.toml (which it copies in)
+# changes, on main or on the merge-request pipeline that proposes the change; force a rebuild
 # otherwise by running a pipeline with REBUILD_CI_IMAGE set. Lives in .pre so it
 # publishes before the test stage.
 #
@@ -178,9 +178,11 @@ ci-image:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes:
         - ci/Dockerfile
+        - rust-toolchain.toml
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - ci/Dockerfile
+        - rust-toolchain.toml
     - if: '$REBUILD_CI_IMAGE'   # force a rebuild: run a pipeline with this var set
 
 # ---------------------------------------------------------------------------

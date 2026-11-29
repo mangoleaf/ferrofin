@@ -1,14 +1,21 @@
 # CI base image: the pinned Rust toolchain plus the tools every Rust CI job needs,
 # baked in so lint/coverage don't reinstall them on each pipeline run. Built and
 # pushed by the `ci-image` job to $CI_REGISTRY_IMAGE/ci:rust-1.100.1 whenever this
-# file changes; lint/coverage use it as their `image:`. Keep this in step with
+# file or rust-toolchain.toml changes; lint/coverage use it as their `image:`. Keep this in step with
 # rust-toolchain.toml; bump the tag (ci:rust-<version>) whenever the toolchain moves.
-FROM rust:1.100.1-trixie
+# The base names the minor line: the official image trails a Rust patch release by days, and
+# rust-toolchain.toml names the exact compiler (scripts/ci-config-check.sh checks both).
+FROM rust:1.100-trixie
 
-# rustfmt + clippy (lint) and llvm-tools-preview (coverage instrumentation).
-# wasm32-wasip2 builds the WASM example plugin (crates/ferrofin-wasm's
-# FERROFIN_WASM_GUEST_TESTS=1 end-to-end test — the WIT contract anchor).
-RUN rustup component add rustfmt clippy llvm-tools-preview  && rustup target add wasm32-wasip2
+# At the root, rustup takes the compiler rust-toolchain.toml names in every directory without a
+# toolchain file of its own, so the target and the tools below go to that compiler, and the jobs'
+# checkouts find it installed.
+COPY rust-toolchain.toml /rust-toolchain.toml
+
+# The pinned compiler with the components rust-toolchain.toml lists: rustfmt + clippy (lint) and
+# llvm-tools-preview (coverage instrumentation). wasm32-wasip2 builds the WASM example plugin
+# (crates/ferrofin-wasm's FERROFIN_WASM_GUEST_TESTS=1 end-to-end test — the WIT contract anchor).
+RUN rustup toolchain install && rustup target add wasm32-wasip2
 
 # cmake and nasm build libjpeg-turbo, which the lint and coverage jobs do with
 # scripts/libjpeg-turbo.sh before they compile (nasm assembles its x86-64 SIMD; the script fails
