@@ -3192,6 +3192,7 @@ struct ItemPass<'a> {
 }
 
 /// The scan-wide state [`LibraryScanner::scan_item`] reads and updates.
+#[allow(clippy::struct_excessive_bools)] // independent facts scan_item records, not a state machine
 struct ItemState<'s, 'a> {
     art_cache: &'s mut ArtworkCache,
     series_keys: &'s mut HashMap<Uuid, String>,
