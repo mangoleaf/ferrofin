@@ -196,6 +196,13 @@ impl UserManager for OkUsers {
     ) -> Result<Option<UserEntity>, ServiceError> {
         unimplemented!()
     }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!()
+    }
     async fn get_authentication_providers(
         &self,
     ) -> Result<Vec<ferrofin_model::dto::NameIdPair>, ServiceError> {
@@ -297,6 +304,9 @@ struct Tree {
     configured_content_type: Option<CollectionType>,
     /// `update_people` calls: the item and the credits written.
     people_written: Mutex<Vec<(String, Vec<PeopleEntity>)>>,
+    /// Every row as last saved (`update_items`, or a test's stand-in for a
+    /// refresh), which `get_item_by_id` reads before the rows above.
+    rows: Mutex<std::collections::HashMap<Uuid, BaseItemEntity>>,
 }
 
 /// The refreshes the library was asked to queue: the item and the options.
@@ -334,18 +344,30 @@ impl LibraryManager for OkLibrary {
     }
 
     async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
-        if let Some(other) = self.tree.others.iter().find(|row| row.id == id.to_string()) {
+        if let Some(saved) = self.tree.rows.lock().unwrap().get(&id) {
+            return Ok(Some(saved.clone()));
+        }
+        let key = id.to_string();
+        if let Some(other) = self.tree.others.iter().find(|row| row.id == key) {
             return Ok(Some(other.clone()));
         }
-        if let Some(root) = &self.tree.root {
-            return Ok((id == self.item_id).then(|| root.clone()));
+        if id == self.item_id {
+            return Ok(Some(self.tree.root.clone().unwrap_or_else(|| {
+                let mut entity = base_item_entity(self.item_id);
+                entity.is_folder = self.is_folder;
+                entity.top_parent_id = self.top_parent_id.map(|id| id.to_string());
+                entity
+            })));
         }
-        Ok((id == self.item_id).then(|| {
-            let mut entity = base_item_entity(self.item_id);
-            entity.is_folder = self.is_folder;
-            entity.top_parent_id = self.top_parent_id.map(|id| id.to_string());
-            entity
-        }))
+        // A child the cascade reads again by id.
+        Ok(self
+            .tree
+            .children
+            .values()
+            .flatten()
+            .chain(&self.tree.descendants)
+            .find(|row| row.id == key)
+            .cloned())
     }
     async fn queue_item_refresh(
         &self,
@@ -364,7 +386,16 @@ impl LibraryManager for OkLibrary {
         _parent_id: Option<Uuid>,
     ) -> Result<(), ServiceError> {
         self.assert_metadata_locked();
+        // `UpdateItem` queues the display-order refresh as its last step.
+        assert!(
+            self.refreshes.lock().unwrap().is_empty(),
+            "the edit wrote a row after queuing its refresh"
+        );
         self.updated.lock().unwrap().extend(items.iter().cloned());
+        let mut rows = self.tree.rows.lock().unwrap();
+        for item in items {
+            rows.insert(Uuid::parse_str(&item.id).expect("id"), item.clone());
+        }
         Ok(())
     }
     async fn update_item_provider_ids(
@@ -587,6 +618,8 @@ impl DtoService for OkDto {
 /// external-id / metadata-editor routes return data).
 struct RecordingProviders {
     queued: Arc<Mutex<Vec<Uuid>>>,
+    /// The library's queued item refreshes: a save after one fails the test.
+    library_refreshes: RecordedRefreshes,
     /// The options each queued refresh ran with.
     options: RecordedOptions,
     /// What `lock_item_metadata` locks, for every item.
@@ -599,6 +632,9 @@ struct RecordingProviders {
 struct MetadataLock {
     lock: Arc<tokio::sync::Mutex<()>>,
     asked: Arc<Mutex<Vec<Uuid>>>,
+    /// Items with a lock of their own instead of `lock`: a test holds one to
+    /// stand in for a refresh of that item alone.
+    own: Arc<Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// The options of the provider refreshes the handler queued.
@@ -618,7 +654,16 @@ impl ProviderManager for RecordingProviders {
     }
     async fn lock_item_metadata(&self, item_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
         self.metadata_lock.asked.lock().unwrap().push(item_id);
-        Arc::clone(&self.metadata_lock.lock).lock_owned().await
+        let lock = self
+            .metadata_lock
+            .own
+            .lock()
+            .unwrap()
+            .get(&item_id)
+            .cloned();
+        lock.unwrap_or_else(|| Arc::clone(&self.metadata_lock.lock))
+            .lock_owned()
+            .await
     }
     async fn get_external_id_infos(
         &self,
@@ -678,11 +723,24 @@ impl ProviderManager for RecordingProviders {
     }
     async fn save_metadata(
         &self,
+        _item_id: Uuid,
+        _update_type: ItemUpdateType,
+    ) -> Result<(), ServiceError> {
+        unreachable!("the editor's saves, the cascades' included, end in update_to_repository")
+    }
+    /// `UpdateToRepositoryAsync(MetadataEdit)`, which measures the images
+    /// (`UpdateImagesAsync`) where `save_metadata` only runs the savers.
+    async fn update_to_repository(
+        &self,
         item_id: Uuid,
         update_type: ItemUpdateType,
     ) -> Result<(), ServiceError> {
         assert!(!item_id.is_nil());
         assert_eq!(update_type, ItemUpdateType::MetadataEdit);
+        assert!(
+            self.library_refreshes.lock().unwrap().is_empty(),
+            "the edit saved an item after queuing its refresh"
+        );
         Ok(())
     }
     async fn get_all_metadata_plugins(
@@ -833,6 +891,7 @@ fn build_state(
     config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
     metadata_lock: MetadataLock,
 ) -> AppState {
+    let library_refreshes = library.refreshes.clone();
     AppState::new(
         library,
         Arc::new(OkUsers),
@@ -845,6 +904,7 @@ fn build_state(
         config,
         Arc::new(RecordingProviders {
             queued,
+            library_refreshes,
             options,
             metadata_lock,
         }),
@@ -1058,7 +1118,7 @@ async fn an_edit_without_lock_data_leaves_the_item_unlocked() {
 }
 
 /// `item.OriginalLanguage = string.IsNullOrWhiteSpace(request.OriginalLanguage)
-/// ? null : request.OriginalLanguage` (v12.2 `ItemUpdateController.cs:245`)
+/// ? null : request.OriginalLanguage` (v12.4 `ItemUpdateController.cs:245`)
 /// through the `BaseItem.OriginalLanguage` setter: a known language is stored
 /// as its two-letter code, an unknown one untrimmed as sent, whitespace as
 /// null, and an absent member clears the stored `"ja"`.
@@ -1385,6 +1445,85 @@ async fn a_changed_series_custom_rating_reaches_the_children_following_it() {
     assert_eq!(open.official_rating.as_deref(), Some("TV-14"));
 }
 
+/// gl-1961: the cascade rewrites each child under that child's metadata lock
+/// and reads it again there. A refresh of the season that read its row and
+/// holds its lock while the series is edited saves first, and the cascade
+/// lands on what it saved: neither the refresh's overview nor the cascaded
+/// rating is lost.
+#[tokio::test]
+async fn a_cascade_waits_for_a_childs_refresh_and_lands_on_its_save() {
+    let season_id = Uuid::from_u128(0x51);
+    let library = tree_library(Uuid::from_u128(0x5E), rated_series("TV-PG", &[]));
+    let lock = MetadataLock::default();
+    let season_lock = Arc::new(tokio::sync::Mutex::new(()));
+    lock.own
+        .lock()
+        .unwrap()
+        .insert(season_id, Arc::clone(&season_lock));
+    // The season's refresh holds its lock and has read its row.
+    let refresh = Arc::clone(&season_lock).lock_owned().await;
+    let read = library
+        .get_item_by_id(season_id)
+        .await
+        .expect("read")
+        .expect("season");
+    let router = create_router(build_state(
+        Arc::clone(&library),
+        Arc::default(),
+        RecordedOptions::default(),
+        Arc::new(FakeConfig),
+        lock.clone(),
+    ));
+    let edit = tokio::spawn(
+        router.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/Items/{}", Uuid::from_u128(0x5E)))
+                .header("X-Emby-Token", "valid")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"OfficialRating":"TV-MA"}"#))
+                .unwrap(),
+        ),
+    );
+    // Enough turns for a cascade that ignored the lock to have written.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    // The refresh saves the row it read, with what its providers answered.
+    library
+        .update_items(
+            &[BaseItemEntity {
+                overview: Some("From TMDB".into()),
+                ..read
+            }],
+            None,
+        )
+        .await
+        .expect("the refresh's save");
+    drop(refresh);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), edit)
+        .await
+        .expect("the edit finished once the season's lock was free")
+        .expect("join")
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let season = library.tree.rows.lock().unwrap()[&season_id].clone();
+    assert_eq!(
+        season.overview.as_deref(),
+        Some("From TMDB"),
+        "the cascade saved over the refresh"
+    );
+    assert_eq!(
+        season.official_rating.as_deref(),
+        Some("TV-MA"),
+        "the refresh saved over the cascade"
+    );
+    assert!(
+        lock.asked.lock().unwrap().contains(&season_id),
+        "the cascade locked the season"
+    );
+}
+
 /// A series' episodes follow their SEASON's change: a season with a
 /// rating of its own keeps it, and so do the episodes that followed it.
 #[tokio::test]
@@ -1467,8 +1606,8 @@ async fn season_and_album_rating_changes_reach_only_the_children_following_them(
 /// `IHasDisplayOrder.DisplayOrder = request.DisplayOrder` (`:412-415`): a box
 /// set's and a series' display order is written to the row as sent, a null
 /// clears it, and no other kind keeps one; a series whose order changed
-/// (compared case-insensitively, null as empty) queues a `FullRefresh` that
-/// replaces its metadata (`:83-86,120-132`) — a box set's change does not.
+/// (compared `OrdinalIgnoreCase`, null as empty) queues a `FullRefresh` that
+/// replaces its metadata (`:86-90,122-133`) — a box set's change does not.
 #[tokio::test]
 async fn a_display_order_edit_is_stored_and_a_series_one_refreshes_it() {
     let id = Uuid::from_u128(0xD0);
@@ -1500,6 +1639,14 @@ async fn a_display_order_edit_is_stored_and_a_series_one_refreshes_it() {
             Some(r#"{"DisplayOrder":"DVD"}"#),
             r#","DisplayOrder":"dvd""#,
             Some(r#"{"DisplayOrder":"dvd"}"#),
+            false,
+        ),
+        // OrdinalIgnoreCase folds beyond ASCII.
+        (
+            "TV.Series",
+            Some(r#"{"DisplayOrder":"Ä"}"#),
+            r#","DisplayOrder":"ä""#,
+            Some(r#"{"DisplayOrder":"ä"}"#),
             false,
         ),
         ("TV.Series", None, "", None, false),
@@ -1592,7 +1739,7 @@ async fn season_and_album_edits_cascade_to_their_children() {
         assert_eq!(kid.official_rating, None, "{kind}: a blank rating clears");
         assert_eq!(kid.tags.as_deref(), Some("T"), "{kind}");
         assert_eq!(kid.series_name.as_deref(), Some("Old series"), "{kind}");
-        // `ep.SeasonName = season.Name` (v12.2 `ItemUpdateController.cs:365`):
+        // `ep.SeasonName = season.Name` (v12.4 `ItemUpdateController.cs:365`):
         // a season's episodes take its new name; an album's tracks have none.
         let season_name = (kind == "TV.Season").then_some("P");
         assert_eq!(kid.season_name.as_deref(), season_name, "{kind}");
@@ -1629,8 +1776,8 @@ fn data_of(item: &BaseItemEntity) -> serde_json::Value {
         })
 }
 
-/// The editor fields `UpdateItem` writes per kind (v12.2
-/// `ItemUpdateController.cs:259-264, 423-437, 465-473`): a series' status,
+/// The editor fields `UpdateItem` writes per kind (v12.4
+/// `ItemUpdateController.cs:259-264, 429-443, 469-477`): a series' status,
 /// air days, air time and runtime; an episode's special placement, kept in
 /// `Data` compactly; a video's 3D format; a Live TV channel's height.
 #[tokio::test]
@@ -1698,8 +1845,9 @@ async fn an_edit_writes_each_kinds_editor_fields() {
     );
 }
 
-/// A status `Enum.Parse` cannot read, on a series: upstream throws (500);
-/// the request is refused with a 400 instead, and nothing is written. On any
+/// A status `Enum.Parse` cannot read, on a series: upstream throws
+/// `ArgumentException` (a 400) after writing the cast and the cascade; here
+/// the 400 comes first and nothing is written. On any
 /// other kind `Status` is never read, so the edit applies.
 #[tokio::test]
 async fn an_unreadable_series_status_is_a_bad_request() {
@@ -1825,6 +1973,42 @@ async fn a_lock_change_on_a_folder_cascades_to_every_descendant() {
     assert_eq!(library.updated.lock().unwrap().len(), 1);
 }
 
+/// The display-order refresh is the edit's last step (v12.4
+/// `ItemUpdateController.cs:105-133`), so the refresh reads what the edit
+/// wrote and runs on locked episodes. The fakes fail any row save
+/// (`update_items`) or `update_to_repository` made after a refresh was
+/// queued, so this pins the episode's lock write, and the series' own saves,
+/// before the refresh.
+#[tokio::test]
+async fn a_series_edit_queues_its_display_order_refresh_last() {
+    let series = Uuid::from_u128(0x90);
+    let tree = Tree {
+        root: Some(BaseItemEntity {
+            type_: "MediaBrowser.Controller.Entities.TV.Series".into(),
+            is_folder: true,
+            path: Some("/media/library/Series".to_owned()),
+            data: Some(r#"{"DisplayOrder":"dvd"}"#.to_owned()),
+            ..base_item_entity(series)
+        }),
+        descendants: vec![child(0x91, "TV.Episode", series, None)],
+        ..Tree::default()
+    };
+    let library = post_update(
+        tree_library(series, tree),
+        format!(r#"{{"Id":"{series}","Name":"S","LockData":true,"DisplayOrder":"absolute"}}"#),
+    )
+    .await;
+    let queued = library.refreshes.lock().unwrap().clone();
+    assert_eq!(
+        queued.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
+        vec![series]
+    );
+    assert!(
+        written(&library, 0x91).is_locked,
+        "the episode takes the lock"
+    );
+}
+
 /// A save that changes nothing honors the checkbox: LockData=false stays
 /// unlocked (this is how an item is un-locked from the editor).
 #[tokio::test]
@@ -1901,11 +2085,48 @@ async fn update_item_replaces_the_external_ids() {
     );
 }
 
-/// A body with no `ProviderIds` key leaves the stored ids alone rather than
-/// clearing them: the vendored contract types the field `nullable: true`, so an
-/// absent key is a legal request that says nothing about the ids.
+/// `ProviderIds` binds as C#'s `Dictionary<string, string>`: a null value is
+/// taken (and dropped, as `TrySetProviderId` skips it), and the pairs reach
+/// the manager in document order, which decides which of two spellings of one
+/// name `SetProviderIds` keeps the value of (the later).
 #[tokio::test]
-async fn update_item_without_provider_ids_leaves_them_alone() {
+async fn update_item_takes_provider_ids_in_document_order_and_null_values() {
+    let item_id = Uuid::from_u128(0x59);
+    let recorded: RecordedProviderIds = Arc::default();
+    let library = Arc::new(OkLibrary {
+        item_id,
+        is_folder: false,
+        top_parent_id: None,
+        refreshes: Arc::default(),
+        provider_ids: recorded.clone(),
+        updated: Arc::default(),
+        tree: Arc::default(),
+        lock_probe: None,
+    });
+    post_update(
+        library,
+        format!(
+            r#"{{"Id":"{item_id}","Name":"X","ProviderIds":{{"tmdb":"11","Imdb":null,"Tmdb":"12"}}}}"#
+        ),
+    )
+    .await;
+    let written = recorded.lock().unwrap();
+    assert_eq!(
+        written.first().map(|(_, ids)| ids.clone()),
+        Some(vec![
+            ("tmdb".to_owned(), "11".to_owned()),
+            ("Tmdb".to_owned(), "12".to_owned()),
+        ])
+    );
+}
+
+/// A body with no `ProviderIds` key, or a null one, leaves the stored ids
+/// alone rather than clearing them (`if (request.ProviderIds is not null)`).
+#[rstest::rstest]
+#[case::absent("")]
+#[case::null(r#","ProviderIds":null"#)]
+#[tokio::test]
+async fn update_item_without_provider_ids_leaves_them_alone(#[case] provider_ids: &str) {
     let item_id = Uuid::from_u128(0x59);
     let recorded: RecordedProviderIds = Arc::default();
     let router = create_router(state_with_library(
@@ -1929,7 +2150,7 @@ async fn update_item_without_provider_ids_leaves_them_alone() {
                 .header("X-Emby-Token", "valid")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"Renamed"}}"#
+                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"Renamed"{provider_ids}}}"#
                 )))
                 .unwrap(),
         )
@@ -1938,13 +2159,19 @@ async fn update_item_without_provider_ids_leaves_them_alone() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(
         recorded.lock().unwrap().is_empty(),
-        "an absent ProviderIds key must not write (and so must not clear) the id set"
+        "an absent or null ProviderIds key must not write (and so must not clear) the id set"
     );
 }
 
-/// `POST /Items/{itemId}` for a missing item is a `404`.
+/// `POST /Items/{itemId}` for a missing item is a `404`; for the nil id a
+/// `400`, as `GetItemById(Guid.Empty)` throws `ArgumentException`
+/// ("Guid can't be empty"), which `ExceptionMiddleware` answers 400 (v12.4
+/// `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xF00D), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn update_missing_item_is_404() {
+async fn update_unresolved_item(#[case] item_id: Uuid, #[case] expected: StatusCode) {
     let router = create_router(state(
         Uuid::from_u128(0x5A),
         Arc::new(Mutex::new(Vec::new())),
@@ -1953,18 +2180,17 @@ async fn update_missing_item_is_404() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/Items/{}", Uuid::from_u128(0xF00D)))
+                .uri(format!("/Items/{item_id}"))
                 .header("X-Emby-Token", "valid")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"Id":"{}","Type":"Movie","MediaType":"Video","Name":"X"}}"#,
-                    Uuid::from_u128(0xF00D)
+                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"X"}}"#
                 )))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), expected);
 }
 
 /// A folder row of `kind` at `path` for the refresh tests.

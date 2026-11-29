@@ -4,11 +4,13 @@
 .SH NAME
 ferrofin\-server \- Ferrofin media server
 .SH SYNOPSIS
-\fBferrofin\-server\fR [\fB\-\-data\-dir\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-\-published\-url\fR] [\fB\-\-ffmpeg\fR] [\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+\fBferrofin\-server\fR [\fB\-\-data\-dir\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-\-published\-url\fR] [\fB\-\-ffmpeg\fR] [\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Ferrofin is a Rust implementation of the Jellyfin media server. It speaks the same HTTP API, so existing Jellyfin web, mobile and TV clients connect to it unchanged.
 .PP
-Pointed at a data directory holding a Jellyfin database, it adopts it in place. Adoption is one\-way: Ferrofin copies the original to jellyfin.db.pre\-ferrofin, then migrates it, and the result may not open under Jellyfin again.
+Pointed at a data directory holding a Jellyfin database, it adopts it in place: Ferrofin copies the original to jellyfin.db.pre\-ferrofin, then migrates it.
+.PP
+\fBferrofin\-server export\-jellyfin \-\-out\fR \fIDIR\fR, run while the server is stopped, copies its data directory into DIR for Jellyfin\*(Aqs docker image and leaves the source untouched. The steps and limits are in \fI/usr/share/doc/ferrofin/INSTALL.md\fR, "Going back to Jellyfin".
 .SH OPTIONS
 .TP
 \fB\-\-data\-dir\fR \fI<DIR>\fR

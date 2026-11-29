@@ -52,21 +52,18 @@ impl std::fmt::Debug for FerrofinMusicManager {
 }
 
 /// The display genres of a row (its `Genres` column, pipe-split).
-fn row_genres(row: &BaseItemEntity) -> Vec<String> {
-    row.genres
-        .as_deref()
-        .map(|g| {
-            g.split('|')
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn row_genres(row: &BaseItemEntity) -> Vec<String> {
+    row.genres.as_deref().map_or_default(|g| {
+        g.split('|')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// C# `Jellyfin.Extensions.DistinctNames` — distinct, case-insensitive, first
 /// spelling wins, input order preserved. Diacritics are removed only from the key.
-fn distinct_names(names: Vec<String>) -> Vec<String> {
+pub(crate) fn distinct_names(names: Vec<String>) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     names
         .into_iter()
@@ -296,7 +293,9 @@ mod tests {
     #[case("ς", "σ", true)]
     #[case("é", "E", true)]
     #[case("𐐨", "𐐀", true)]
-    #[case("ı", "I", false)]
+    // The `Diacritics` table maps the dotless `ı` to `i` before the compare
+    // (gl-1908), so upstream's `DistinctNames` merges it with `I`.
+    #[case("ı", "I", true)]
     #[case("ſ", "s", false)]
     fn unicode_distinct_names(#[case] first: &str, #[case] second: &str, #[case] equal: bool) {
         let expected = if equal {

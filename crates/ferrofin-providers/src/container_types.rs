@@ -22,6 +22,7 @@ use std::hash::BuildHasher;
 use ferrofin_model::data::PersonKind;
 use ferrofin_model::entities::ImageType;
 use ferrofin_model::entities_media::MetadataProvider;
+use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
 
 /// A person stub attached to a library item.
@@ -204,9 +205,10 @@ pub struct LocalImageInfo {
 ///
 /// Port of `ProviderIdsExtensions.SetProviderId(string, string)`. Upstream
 /// throws on null/whitespace keys or values and on keys containing `'='`; a
-/// pure-data-type port drops such calls instead. Existing keys that differ only
-/// in case are replaced so the map never holds case-variant duplicates (upstream
-/// uses an `OrdinalIgnoreCase` dictionary).
+/// pure-data-type port drops such calls instead. A key already there that
+/// differs only in case keeps its spelling and takes the value, as upstream's
+/// `OrdinalIgnoreCase` dictionary does, so the map never holds case-variant
+/// duplicates.
 pub fn set_provider_id<S: BuildHasher>(
     provider_ids: &mut HashMap<String, String, S>,
     name: &str,
@@ -218,9 +220,14 @@ pub fn set_provider_id<S: BuildHasher>(
 
     let key = canonical_provider_key(name);
 
-    // Emulate the OrdinalIgnoreCase dictionary: drop any case-variant of the key
-    // before inserting the canonical spelling.
-    provider_ids.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+    // `ProviderIds[name] = value` on the `OrdinalIgnoreCase` dictionary.
+    if let Some(existing) = provider_ids
+        .iter_mut()
+        .find_map(|(existing, id)| equals_ordinal_ignore_case(existing, &key).then_some(id))
+    {
+        value.clone_into(existing);
+        return;
+    }
     provider_ids.insert(key, value.to_owned());
 }
 
@@ -288,7 +295,8 @@ pub fn add_person(people: &mut Vec<PersonInfo>, mut person: PersonInfo) {
     // Check for dupes based on the combination of Name, Type and Role
     // (v12.2, jellyfin/jellyfin#17466).
     let mut existing = people.iter().position(|p| {
-        is_same_credit(p, &person) && credit_role(p).eq_ignore_ascii_case(credit_role(&person))
+        is_same_credit(p, &person)
+            && equals_ordinal_ignore_case(credit_role(p), credit_role(&person))
     });
     if existing.is_none() {
         if credit_role(&person).is_empty() {
@@ -325,7 +333,7 @@ fn credit_role(person: &PersonInfo) -> &str {
 /// GuestStar counting as one (a guest star is a promoted actor).
 fn is_same_credit(existing: &PersonInfo, person: &PersonInfo) -> bool {
     let cast = |kind: PersonKind| matches!(kind, PersonKind::Actor | PersonKind::GuestStar);
-    existing.name.eq_ignore_ascii_case(&person.name)
+    equals_ordinal_ignore_case(&existing.name, &person.name)
         && (existing.type_ == person.type_ || cast(existing.type_) && cast(person.type_))
 }
 
@@ -383,6 +391,17 @@ mod tests {
         assert_eq!(ids.len(), 2);
     }
 
+    /// gl-2020: upstream's `OrdinalIgnoreCase` `ProviderIds` dictionary folds
+    /// case beyond ASCII too.
+    #[test]
+    fn set_provider_id_replaces_a_non_ascii_case_variant() {
+        let mut ids = HashMap::new();
+        set_provider_id(&mut ids, "Ärzte", "1");
+        set_provider_id(&mut ids, "äRZTE", "2");
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        assert_eq!(ids.get("Ärzte"), Some(&"2".to_owned()));
+    }
+
     #[test]
     fn set_provider_id_drops_invalid_input() {
         let mut ids = HashMap::new();
@@ -395,12 +414,13 @@ mod tests {
     #[test]
     fn set_provider_id_replaces_case_variants() {
         let mut ids = HashMap::new();
-        // An arbitrary (non-enum) provider name keeps its spelling but is still
-        // de-duped case-insensitively.
+        // An arbitrary (non-enum) provider name is de-duped case-insensitively,
+        // the first spelling kept with the later value, as upstream's
+        // `OrdinalIgnoreCase` dictionary keeps it.
         set_provider_id(&mut ids, "MyProvider", "1");
         set_provider_id(&mut ids, "myprovider", "2");
         assert_eq!(ids.len(), 1);
-        assert_eq!(ids.get("myprovider"), Some(&"2".to_owned()));
+        assert_eq!(ids.get("MyProvider"), Some(&"2".to_owned()));
     }
 
     #[test]
@@ -549,6 +569,19 @@ mod tests {
                 (PersonKind::GuestStar, Some("Villain")),
             ]
         );
+    }
+
+    /// `StringComparison.OrdinalIgnoreCase` folds the case of every letter,
+    /// not only ASCII: an accented name or role in another case is the same
+    /// credit.
+    #[test]
+    fn add_person_matches_names_and_roles_in_any_case() {
+        let mut people = vec![credit("élodie", PersonKind::Actor, Some("ève"))];
+        add_person(
+            &mut people,
+            credit("ÉLODIE", PersonKind::GuestStar, Some("ÈVE")),
+        );
+        assert_eq!(credits(&people), [(PersonKind::GuestStar, Some("ève"))]);
     }
 
     #[test]

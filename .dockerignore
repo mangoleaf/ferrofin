@@ -1,6 +1,8 @@
 # Keep the docker build context small — the root Dockerfile builds from the repo root.
 # (suite/ stays ignored defensively: retired v2 data dirs may linger on old checkouts.)
 **/target/
+# The image builds its own libjpeg-turbo (scripts/libjpeg-turbo.sh); never the host's.
+**/libjpeg-turbo.sh.out/
 **/.git
 suite/
 suite.*/
@@ -30,6 +32,9 @@ verify/
 **/*.db-wal
 **/jellyfin-10.*/
 **/jellyfin-12.*/
+# Docker drops a pattern's trailing slash, so the line above also takes this file, Jellyfin's schema, which the
+# export builds into the server (crates/ferrofin-db/src/export/shapes.rs).
+!crates/ferrofin-db/tests/data/jellyfin-12.2-schema.sql
 **/media-mounts.sh
 **/smoke-jellyfin-*.txt
 gates/adoption/oracle/

@@ -774,6 +774,35 @@ async fn a_failed_provider_is_retried_but_one_that_found_nothing_is_not() {
     assert_eq!(fx.stamps(&fx.heat).await, stamped);
 }
 
+/// A provider failure's warning names the item whose refresh it failed, at
+/// the server's default `info` level (gl-1880): the rate limiter's warnings
+/// carry only the provider and, for TMDB, the redacted context `lookup`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_provider_warning_names_the_item() {
+    use tracing::instrument::WithSubscriber as _;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fx = Fixture::new(tmp.path(), 0).await;
+    fx.tmdb.answer_heat(Answer::Fail);
+    let log = tmp.path().join("scan.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(Arc::new(std::fs::File::create(&log).expect("log")))
+        .finish();
+    assert_eq!(fx.scan().with_subscriber(subscriber).await.created, 2);
+
+    let logs = std::fs::read_to_string(&log).expect("read log");
+    let heat = derive_item_id(BaseItemKind::Movie, &fx.heat.to_string_lossy()).expect("id");
+    let rejected: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("request rejected"))
+        .collect();
+    assert!(!rejected.is_empty(), "no rejection warning:\n{logs}");
+    for line in rejected {
+        assert!(line.contains(&format!("item_id={heat}")), "{line}");
+    }
+}
+
 /// A music album with a cover beside its tracks stores its shared,
 /// content-addressed cover — the loop and the post-scan album pass agree on
 /// it, so an unchanged rescan rewrites neither the album's images nor
@@ -1350,7 +1379,7 @@ async fn a_locked_item_asks_no_provider_but_discovers_a_new_local_poster() {
     // The first scan grabbed a frame for the Primary (the Screen Grabber).
     let grabbed = images().await;
     assert!(
-        grabbed.len() == 1 && grabbed[0].ends_with("primary.jpg"),
+        grabbed.len() == 1 && grabbed[0].ends_with("poster.jpg"),
         "{grabbed:?}"
     );
 
@@ -1362,8 +1391,11 @@ async fn a_locked_item_asks_no_provider_but_discovers_a_new_local_poster() {
         "no remote provider runs for a locked item"
     );
     let found = images().await;
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].ends_with("poster.jpg"));
+    assert_eq!(
+        found,
+        [fx.heat.with_file_name("poster.jpg").to_string_lossy()],
+        "the poster beside the movie, not the grabbed frame"
+    );
 }
 
 /// Phase 3L: a `Cast` field lock keeps the stored credits through a
@@ -2074,7 +2106,10 @@ async fn identify_pins_the_chosen_id_skips_the_nfo_and_keeps_locked_fields() {
     let chosen = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Heat".into()),
         production_year: Some(1995),
-        provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "949".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Tmdb".to_owned(),
+            "949".to_owned(),
+        )])),
         search_provider_name: Some("TheMovieDb".into()),
         ..Default::default()
     };
@@ -2117,7 +2152,10 @@ async fn identify_with_an_imdb_id_resolves_through_tmdb_find() {
     let fx = scanned_once(tmp.path(), 0).await;
     let chosen = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Heat".into()),
-        provider_ids: Some(HashMap::from([("Imdb".to_owned(), "tt0113277".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Imdb".to_owned(),
+            "tt0113277".to_owned(),
+        )])),
         search_provider_name: Some("The Open Movie Database".into()),
         ..Default::default()
     };
@@ -2145,7 +2183,10 @@ async fn a_movie_imdb_id_tmdb_cannot_resolve_is_not_searched_by_name() {
     let fx = scanned_once(tmp.path(), 0).await;
     let chosen = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Heat".into()),
-        provider_ids: Some(HashMap::from([("Imdb".to_owned(), "tt0000404".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Imdb".to_owned(),
+            "tt0000404".to_owned(),
+        )])),
         search_provider_name: Some("The Open Movie Database".into()),
         ..Default::default()
     };
@@ -2246,7 +2287,10 @@ async fn identify_with_omdb_first_then_tmdb_fills_what_omdb_left() {
 
     let chosen = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Heat".into()),
-        provider_ids: Some(HashMap::from([("Imdb".to_owned(), "tt0113277".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Imdb".to_owned(),
+            "tt0113277".to_owned(),
+        )])),
         search_provider_name: Some("The Open Movie Database".into()),
         ..Default::default()
     };
@@ -2328,7 +2372,10 @@ fn identify_as(title: Title) -> MetadataRefreshOptions {
     apply(ferrofin_model::providers::RemoteSearchResult {
         name: Some(title.name.into()),
         production_year: Some(title.year),
-        provider_ids: Some(HashMap::from([("Tmdb".to_owned(), title.tmdb.to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Tmdb".to_owned(),
+            title.tmdb.to_owned(),
+        )])),
         search_provider_name: Some("TheMovieDb".into()),
         ..Default::default()
     })
@@ -2688,7 +2735,10 @@ async fn an_identified_series_episodes_never_take_the_old_shows_season() {
     };
     let right = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Right Show".into()),
-        provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "200".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Tmdb".to_owned(),
+            "200".to_owned(),
+        )])),
         search_provider_name: Some("TheMovieDb".into()),
         ..Default::default()
     };
@@ -2781,7 +2831,10 @@ async fn an_identify_that_clears_the_year_holds_through_a_quiet_rescan() {
     let fx = scanned_once(tmp.path(), 0).await;
     let nameless = ferrofin_model::providers::RemoteSearchResult {
         name: Some("Nameless".into()),
-        provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "111".to_owned())])),
+        provider_ids: Some(FromIterator::from_iter([(
+            "Tmdb".to_owned(),
+            "111".to_owned(),
+        )])),
         search_provider_name: Some("TheMovieDb".into()),
         ..Default::default()
     };

@@ -293,16 +293,12 @@ async fn get_universal_audio_stream(
         query.media_source_id.as_deref(),
     )
     .await?;
-    let containers: Vec<&str> = query
-        .container
-        .as_deref()
-        .map(|c| {
-            c.split(',')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let containers: Vec<&str> = query.container.as_deref().map_or_default(|c| {
+        c.split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect()
+    });
     let profile = std::sync::Arc::new(universal_device_profile(&query, &containers));
     let negotiated = universal_audio_source(
         &state,
@@ -386,7 +382,15 @@ async fn get_universal_audio_stream(
         // request names (the item's first by default), never a live stream.
         // Upstream passes the query's `mediaSourceId`, not the ranked source's
         // id, so with several versions and none named this is the first.
-        let source = static_source(&state, item_id, req.media_source_id.as_deref(), None).await?;
+        let source = static_source(
+            &state,
+            item_id,
+            req.media_source_id.as_deref(),
+            None,
+            req.play_session_id.as_deref(),
+            req.user_id,
+        )
+        .await?;
         // `UniversalAudioController` passes no container on its static path.
         return serve_static_source(&state, source, None, request).await;
     }
@@ -436,8 +440,7 @@ mod tests {
         let containers: Vec<&str> = query
             .container
             .as_deref()
-            .map(|c| c.split(',').filter(|c| !c.is_empty()).collect())
-            .unwrap_or_default();
+            .map_or_default(|c| c.split(',').filter(|c| !c.is_empty()).collect());
         universal_device_profile(&query, &containers)
     }
 

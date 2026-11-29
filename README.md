@@ -19,7 +19,8 @@ Ferrofin speaks the **same HTTP API** as [Jellyfin](https://github.com/jellyfin/
 existing Jellyfin clients (the web UI and native TV/mobile apps such as Swiftfin, Findroid, and
 Wolphin) connect to it **unchanged**. A client only ever sees an HTTP endpoint; it cannot tell
 the server is Rust. Point Ferrofin at an existing Jellyfin database and it adopts it in place
-(one-way: back up first).
+(back up first). To go back, an export writes a copy that Jellyfin 12.4 starts on
+([Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin)).
 
 Ferrofin is an independent project. It is not affiliated with or endorsed by the Jellyfin
 project. It exists because of the work of the Jellyfin team and contributors: the API it speaks,
@@ -27,7 +28,7 @@ the clients that connect to it, and the server code it ports. Thank you.
 
 - **Want to try it?** → [Quickstart](#quickstart)
 - **Coming from Jellyfin?** → [Migrating from Jellyfin](#migrating-from-jellyfin) (read the
-  one-way warning first)
+  backup warning first)
 - **What actually works?** → [Feature status](docs/FEATURES.md)
 - **Want to contribute?** → [CONTRIBUTING.md](CONTRIBUTING.md)
 
@@ -95,11 +96,12 @@ on the Docker host and finish the setup wizard. Then recreate the container with
 `-e FERROFIN_ADMIN_PASSWORD='<choose-a-password>'` to seed the password; the port can then be
 published on all interfaces from the start.
 
-`:latest` follows final releases only, never a release candidate. Adoption and the database
-migrations are one-way, so re-pulling `:latest` and recreating the container upgrades the
-install whether or not you planned to. For a long-running install, pin a release tag
-(`ghcr.io/mangoleaf/ferrofin:vX.Y.Z`, from the
-[releases page](https://github.com/mangoleaf/ferrofin/releases)) and upgrade on purpose.
+`:latest` follows final releases only, never a release candidate. Ferrofin's own database
+migrations are one-way (an older release may not open a database a newer one migrated), so
+re-pulling `:latest` and recreating the container upgrades the install whether or not you
+planned to. For a long-running install, pin a release tag (`ghcr.io/mangoleaf/ferrofin:vX.Y.Z`,
+from the [releases page](https://github.com/mangoleaf/ferrofin/releases)) and upgrade on
+purpose.
 
 For automatic LAN server discovery, see [server discovery deployment](docs/SERVER_DISCOVERY.md).
 The TCP mapping above supports manual URL connections; it does not forward discovery broadcasts.
@@ -118,10 +120,12 @@ apt repository, ships a systemd unit): add the repository, then
 `apt-get install ./ferrofin_<version>_<arch>.deb` from the releases page. The full walk-through,
 including the plain release tarball, is [`docs/INSTALL.md`](docs/INSTALL.md).
 
-**From source** (needs the pinned Rust toolchain; ffmpeg is optional and its absence only
-disables transcoding):
+**From source** (needs the pinned Rust toolchain, a C compiler, cmake, curl, and on x86-64 nasm;
+ffmpeg is optional and its absence only disables transcoding). The first command downloads the
+libjpeg-turbo release the build links, checks it and builds it, once per checkout:
 
 ```sh
+scripts/libjpeg-turbo.sh
 cargo run -p ferrofin-server -- --data-dir ./data --bind 127.0.0.1 --port 8096
 ```
 
@@ -149,8 +153,9 @@ Ferrofin reads Jellyfin's database directly. Point it at a data directory contai
 **10.11.8, 10.11.9, 10.11.10, 10.11.11, 12.0.0, 12.1.0, 12.2.0, 12.3.0 or 12.4.0** `jellyfin.db` and
 on first boot it detects the database, validates its migration set (and refuses loudly rather than
 half-adopting an unexpected version), and adopts it in place: **no re-scan, no re-import**. Users,
-watch state, playlists, and Live TV configuration carry forward. A 10.11 database also loses the
-items whose files are gone (see [below](#items-whose-files-are-gone-1011-databases)). Ferrofin
+watch state, playlists, and Live TV configuration and recording schedule carry forward. A 10.11
+database also loses the items whose files are gone (see
+[below](#items-whose-files-are-gone-1011-databases)). Ferrofin
 retains the `Users.NormalizedUsername` column and unique index from Jellyfin 10.11.10/10.11.11 and
 adds them to older databases. Login, creation, and renaming use Unicode-aware invariant uppercase
 keys compatible with Jellyfin, while the original spelling remains visible. If existing usernames
@@ -164,11 +169,12 @@ repairs after restart. See the [support matrix and tested build](gates/adoption/
 Support is determined by the exact migration history; these version numbers do not imply
 support for every 10.11.x or 12.x release.
 
-> ### ⚠ Migration is one-way until v1.6.0. Back up first.
+> ### ⚠ Back up first.
 >
 > Adopting the database runs Ferrofin's own migrations on it. Some of those rebuild
 > Jellyfin's tables and normalise stored values, so the result is a Ferrofin database that
-> Jellyfin is **not** guaranteed to open again. Ferrofin writes a copy of the original to
+> Jellyfin is **not** guaranteed to open again: the way back is an export (below), never that
+> file. Ferrofin writes a copy of the original to
 > `jellyfin.db.pre-ferrofin` before it touches anything and logs the path, but do not rely
 > on that alone:
 >
@@ -178,11 +184,15 @@ support for every 10.11.x or 12.x release.
 >    separately, for example in `/etc/jellyfin` on Debian. Include any external state
 >    directories too.
 > 3. Copy Jellyfin's `data/jellyfin.db`, `data/playlists/`, `data/collections/`,
->    `root/default/`, `metadata/` and, if Jellyfin used LDAP-Auth,
->    `plugins/configurations/LDAP-Auth.xml` to the same relative paths under Ferrofin's data
->    directory, and its XML configuration into Ferrofin's config directory, **before
->    Ferrofin's first startup**. [`scripts/migrate-jellyfin.sh`](scripts/migrate-jellyfin.sh)
->    does this for the Debian layout. Keep the originals and backup intact. An existing
+>    `data/trickplay/`, `root/default/`, `metadata/`, the metadata plugins' settings
+>    (`plugins/configurations/Jellyfin.Plugin.{Tmdb,Omdb,MusicBrainz,AudioDb,StudioImages}.xml`)
+>    and those of the plugins Jellyfin used that Ferrofin has a counterpart of
+>    (`plugins/configurations/LDAP-Auth.xml`, `IntroSkipper.xml` and
+>    `Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles}.xml`) to the same
+>    relative paths under Ferrofin's data directory, and its XML configuration into
+>    Ferrofin's config directory, **before Ferrofin's first startup**.
+>    [`scripts/migrate-jellyfin.sh`](scripts/migrate-jellyfin.sh) does this for the Debian
+>    layout. Keep the originals and backup intact. An existing
 >    `ferrofin.db` or Ferrofin JSON configuration takes precedence over copied Jellyfin
 >    files.
 >
@@ -196,11 +206,16 @@ support for every 10.11.x or 12.x release.
 > Follow the [migration procedure](docs/INSTALL.md#migrate-an-existing-jellyfin-installation)
 > for copying, startup verification, and rollback.
 >
-> If you decide to go back to Jellyfin, restore that backup. Anything that happened in
-> Ferrofin after the switch (watch state, new users, playlists) stays in Ferrofin.
->
-> An export back to Jellyfin is planned and in progress for the v1.6.0 release. Until it
-> ships, migration stays one-way and restoring that backup is the only way back.
+> **Going back to Jellyfin.** Stop Ferrofin and run
+> `ferrofin-server export-jellyfin --out <dir>`. It copies the data directory, without changing it, into a new directory that
+> Jellyfin 12.4's docker image starts on: accounts with their passwords, watch state,
+> playlists, collections, libraries and settings, and a loss report of what it leaves behind:
+> Ferrofin's own data and settings. Install Jellyfin's .NET plugins again from its catalogue.
+> Before every release a gate takes 22 synthetic libraries through it and checks that
+> Jellyfin answers as Ferrofin did; a real library, any other Jellyfin release and any layout
+> but the docker image's are not tested. Restoring the backup instead gives you Jellyfin as
+> it was before the switch, without anything done in Ferrofin since. The steps and the
+> limits: [Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin).
 
 Existing Ferrofin databases upgrade in place across releases; steps that need operator
 action are listed in [`docs/UPGRADING.md`](docs/UPGRADING.md).
@@ -214,7 +229,8 @@ already adopted. Items under a media folder that is missing or empty are kept, b
 looks the same as storage that did not mount. Play state for a removed item moves to a
 placeholder, as in Jellyfin, and no media file is touched. Before the first removal Ferrofin
 snapshots the database to `jellyfin.db.pre-missing-items`. Restoring that copy brings the items
-back in Ferrofin; it is not a way back to Jellyfin, which is `jellyfin.db.pre-ferrofin`. The
+back in Ferrofin; it is not a way back to Jellyfin, which is an export or
+`jellyfin.db.pre-ferrofin` ([Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin)). The
 details are in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Results
@@ -247,7 +263,7 @@ Measured from commit `961c0b412`. Every graph and table, the withheld cells and 
 
 ### Adopting an existing Jellyfin database
 
-Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.5.0** (commit `961c0b412329`, 2026-11-08): **21 of 21 passed**. Adoption is one-way; see [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.5.0/README.md](docs/results/v1.5.0/README.md).
+Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.5.0** (commit `961c0b412329`, 2026-11-08): **21 of 21 passed**. See [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.5.0/README.md](docs/results/v1.5.0/README.md).
 
 ### Answering like Jellyfin
 
@@ -402,3 +418,10 @@ Thank you for the consideration.
 `LICENSE` is GPL-2.0, and the library `.csproj` packages that Ferrofin ports declare
 `GPL-3.0-only`. Ferrofin follows the `GPL-3.0-only` metadata of the packages it derives from.
 See [`LICENSE`](LICENSE).
+
+The server binary is built with third-party Rust crates and C libraries that keep their own
+licenses. Every artifact carries their notices in `THIRD-PARTY-NOTICES.txt`, generated from
+`Cargo.lock` by [`scripts/third-party-notices.sh`](scripts/third-party-notices.sh), beside
+[`contrib/debian/copyright`](contrib/debian/copyright): in `/usr/share/doc/ferrofin/` in the
+image and the `.deb`, and at the top of a release archive. The binary links libjpeg-turbo, so
+this software is based in part on the work of the Independent JPEG Group.

@@ -4,11 +4,12 @@
 //! over the real composition root and a data directory that survives a restart.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_model::tasks::{TaskCompletionStatus, TaskState};
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ use tower::ServiceExt as _;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "recording-folders-pw";
+/// How long [`library_scanned_since`] waits for a scan to end.
+const SCAN_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Boots the real server over `root`.
 async fn boot(root: &Path) -> WiredApp {
@@ -175,12 +178,50 @@ fn media_locations(wired: &WiredApp) -> Value {
         .state
         .config
         .application_paths()
-        .user_configuration_directory_path();
+        .configuration_directory_path();
     let saved: Value = serde_json::from_slice(
-        &std::fs::read(Path::new(&directory).join("named/livetv.json")).expect("livetv.json"),
+        &std::fs::read(Path::new(&directory).join("livetv.json")).expect("livetv.json"),
     )
     .expect("json");
     saved["MediaLocationsCreated"].clone()
+}
+
+/// Waits for the end of the "Scan Media Library" run that a `livetv` save
+/// after `since` queues when it adds a recording library
+/// (`AddVirtualFolder(…, refreshLibrary: true)` in `CreateRecordingFolders`):
+/// the task is idle after a completed run that started later. A file written
+/// into the folder before that run ends may be scanned by it.
+///
+/// # Panics
+///
+/// When that run did not complete, or none ended within a minute.
+async fn library_scanned_since(wired: &WiredApp, since: chrono::DateTime<chrono::Utc>) {
+    let id = ferrofin_traits::tasks::task_id_for_key("RefreshLibrary");
+    let deadline = Instant::now() + SCAN_DEADLINE;
+    loop {
+        let task = wired
+            .state
+            .tasks
+            .get_task(&id)
+            .await
+            .expect("tasks")
+            .expect("the Scan Media Library task");
+        let run = task
+            .last_execution_result
+            .filter(|run| run.start_time_utc >= since);
+        if task.state == TaskState::Idle
+            && let Some(run) = run
+        {
+            assert_eq!(run.status, TaskCompletionStatus::Completed, "{run:?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no library scan ended: the task is {:?}",
+            task.state
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -277,24 +318,39 @@ async fn a_folder_inside_a_library_is_answered_with_that_library() {
     );
 }
 
-/// `DELETE /Items/{id}` of a movie in its own folder takes the folder, which
-/// must end the recording too, where nothing else would: no file and no
-/// folder is what an unmounted share looks like.
+/// A recording is the library item of its file (`GetEmbyRecordingsAsync`):
+/// `GET /LiveTv/Recordings` lists the scanned files under the recording
+/// folders, a file no timer made included (an adopted Jellyfin database's, a
+/// partial one), by the item's own id, which every item route answers. A user
+/// the recording folder's library is not granted to sees none of them, and
+/// `DELETE /LiveTv/Recordings/{id}` takes the item and its file.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one recording, through every route that reaches it"
+)]
 #[tokio::test]
-async fn a_library_delete_ends_the_recording() {
+async fn a_recording_is_its_library_item() {
     let temp = tempfile::tempdir().expect("temp dir");
     let wired = boot(temp.path()).await;
     let router = ferrofin_api::create_router(wired.state.clone());
     let token = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
-    let movies = made(temp.path(), "dvr");
+    let dvr = made(temp.path(), "dvr");
+    let since = chrono::Utc::now();
+    save_live_tv(&router, &token, &json!({ "RecordingPath": dvr })).await;
+    // The save scans the library it adds; the recording comes after that scan.
+    library_scanned_since(&wired, since).await;
     let file = temp.path().join("dvr/Evening Movie/Evening Movie.ts");
     std::fs::create_dir_all(file.parent().expect("a folder")).expect("dir");
     std::fs::write(&file, b"recorded").expect("file");
+    let film_library = made(temp.path(), "films");
+    let movie_file = temp.path().join("films/A Film (2001)/A Film (2001).mkv");
+    std::fs::create_dir_all(movie_file.parent().expect("a folder")).expect("dir");
+    std::fs::write(&movie_file, b"a film").expect("file");
     let (status, body) = call(
         &router,
         "POST",
         &format!(
-            "/Library/VirtualFolders?name=Films&collectionType=movies&paths={movies}\
+            "/Library/VirtualFolders?name=Films&collectionType=movies&paths={film_library}\
              &refreshLibrary=false"
         ),
         Some(&token),
@@ -303,34 +359,16 @@ async fn a_library_delete_ends_the_recording() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
-    let db = Database::connect(&Config::test_stub(temp.path()).database_url())
-        .await
-        .expect("open db");
-    let id = uuid::Uuid::new_v4();
-    let info = ferrofin_livetv::TimerRecordingInfo {
-        id: "timer".to_owned(),
-        name: "Evening Movie".to_owned(),
-        ..ferrofin_livetv::TimerRecordingInfo::default()
-    };
-    let created = "2026-10-30T00:00:00Z".parse().expect("a date");
-    ferrofin_livetv::dvr_repository::insert_recording(&db, id, &info, &file, created)
-        .await
-        .expect("insert");
-    ferrofin_livetv::dvr_repository::finish_recording(
-        &db,
-        id,
-        ferrofin_model::live_tv::RecordingStatus::Completed,
-        file.to_str(),
-    )
-    .await
-    .expect("finish");
-
-    let recordings = async |router: &axum::Router| -> usize {
-        let (status, body) = call(router, "GET", "/LiveTv/Recordings", Some(&token), None).await;
+    let recordings = async |token: &str| -> Value {
+        let (status, body) = call(&router, "GET", "/LiveTv/Recordings", Some(token), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        body["Items"].as_array().expect("items").len()
+        body
     };
-    assert_eq!(recordings(&router).await, 1);
+    assert_eq!(
+        recordings(&token).await["TotalRecordCount"],
+        0,
+        "not scanned yet"
+    );
 
     assert!(
         wired
@@ -341,29 +379,125 @@ async fn a_library_delete_ends_the_recording() {
             .expect("scan"),
         "the scan ran to its end"
     );
+    let listed = recordings(&token).await;
+    assert_eq!(listed["TotalRecordCount"], 1, "{listed}");
+    let id = listed["Items"][0]["Id"].as_str().expect("an id").to_owned();
     let (status, body) = call(
         &router,
         "GET",
-        "/Items?recursive=true&includeItemTypes=Movie",
+        "/Items?recursive=true&mediaTypes=Video&fields=Path",
         Some(&token),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let item = body["Items"][0]["Id"].as_str().expect("the scanned item");
+    let by_path = |path: &Path| {
+        body["Items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["Path"] == path.display().to_string())
+            .and_then(|item| item["Id"].as_str())
+            .expect("an item")
+            .to_owned()
+    };
+    assert_eq!(by_path(&file), id, "one id for one recording");
+    let movie_id = by_path(&movie_file);
+    for route in [
+        format!("/LiveTv/Recordings/{id}"),
+        format!("/Items/{id}"),
+        format!("/Items/{id}/PlaybackInfo"),
+    ] {
+        let (status, body) = call(&router, "GET", &route, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+    let (_, in_progress) = call(
+        &router,
+        "GET",
+        "/LiveTv/Recordings?isInProgress=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        in_progress["TotalRecordCount"], 0,
+        "nothing is being recorded"
+    );
 
+    // A user with Live TV but not the recording library sees no recording.
+    let (status, created) = call(
+        &router,
+        "POST",
+        "/Users/New",
+        Some(&token),
+        Some(&json!({ "Name": "viewer", "Password": "viewer-pw" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let mut policy = created["Policy"].clone();
+    policy["EnableAllFolders"] = json!(false);
+    policy["EnabledFolders"] = json!([]);
+    policy["EnableLiveTvAccess"] = json!(true);
+    let viewer = created["Id"].as_str().expect("id");
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/Users/{viewer}/Policy"),
+        Some(&token),
+        Some(&policy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // One device: this sign-in ends the administrator's session.
+    let viewer_token = login(&router, "viewer", "viewer-pw").await;
+    let hidden = recordings(&viewer_token).await;
+    assert_eq!(hidden["TotalRecordCount"], 0, "{hidden}");
+    let (status, _) = call(
+        &router,
+        "GET",
+        &format!("/LiveTv/Recordings/{id}"),
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let token = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
     let (status, body) = call(
         &router,
         "DELETE",
-        &format!("/Items/{item}"),
+        &format!("/LiveTv/Recordings/{id}"),
         Some(&token),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-
     assert!(!file.exists());
-    assert_eq!(recordings(&router).await, 0);
+    assert_eq!(recordings(&token).await["TotalRecordCount"], 0);
+    let (status, _) = call(&router, "GET", &format!("/Items/{id}"), Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Any other item it names goes as upstream deletes it: the item, not its
+    // file.
+    let (status, body) = call(
+        &router,
+        "DELETE",
+        &format!("/LiveTv/Recordings/{movie_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(movie_file.exists(), "a film is no recording");
+    let (status, _) = call(
+        &router,
+        "GET",
+        &format!("/Items/{movie_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// `RecordingsHost.StartAsync`: the pass runs at boot, for a directory that

@@ -22,7 +22,7 @@ use ferrofin_traits::persistence::ItemRepository;
 use uuid::Uuid;
 
 struct Library {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     db: Database,
     scanner: LibraryScanner,
     vf: Arc<dyn VirtualFolderManager>,
@@ -91,7 +91,7 @@ impl Library {
         .with_items(Arc::clone(&items))
         .with_root_folder(roots.aggregate);
         Self {
-            _tmp: tmp,
+            tmp,
             db,
             scanner,
             vf,
@@ -106,8 +106,90 @@ impl Library {
         derive_item_id(BaseItemKind::Folder, &self.media.to_string_lossy()).expect("id")
     }
 
+    /// A library's folder under the user-views root, where its shortcuts and
+    /// options live.
+    fn library_dir(&self, name: &str) -> std::path::PathBuf {
+        self.tmp.path().join("root/default").join(name)
+    }
+
+    /// Adds the movie library `name` over a folder of its own holding one
+    /// movie: the ids of its location's folder and of the movie.
+    async fn add_library(&self, name: &str) -> (Uuid, Uuid) {
+        let media = self.media.with_file_name(name.to_lowercase());
+        let file = media.join("Ronin (1998)/Ronin (1998).mkv");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, b"").expect("write");
+        let path = media.to_string_lossy().into_owned();
+        self.vf
+            .add_virtual_folder(
+                name,
+                Some(CollectionTypeOptions::movies),
+                &LibraryOptions {
+                    path_infos: vec![MediaPathInfo { path: path.clone() }],
+                    ..LibraryOptions::default()
+                },
+            )
+            .await
+            .expect("add library");
+        (
+            derive_item_id(BaseItemKind::Folder, &path).expect("id"),
+            derive_item_id(BaseItemKind::Movie, &file.to_string_lossy()).expect("id"),
+        )
+    }
+
+    /// Scans with the library `More` holding one movie and a library created
+    /// with no folder, then removes `More`: the ids of its location's folder
+    /// and of its movie, which the next scan prunes unless held back.
+    async fn remove_a_library_beside_an_empty_one(&self) -> (Uuid, Uuid) {
+        let removed = self.add_library("More").await;
+        self.vf
+            .add_virtual_folder("Empty", None, &LibraryOptions::default())
+            .await
+            .expect("add an empty library");
+        self.scanner.scan_all().await.expect("scan");
+        assert!(self.row(removed.1).await.is_some(), "scanned");
+        assert_eq!(
+            self.root_data().await["PhysicalLocationsList"],
+            self.listed_locations(),
+            "the root lists the library's location"
+        );
+        self.vf
+            .remove_virtual_folder("More")
+            .await
+            .expect("remove the library");
+        removed
+    }
+
     async fn row(&self, id: Uuid) -> Option<BaseItemEntity> {
         self.items.retrieve_item(id).await.expect("read")
+    }
+
+    /// The aggregate root's `Data`.
+    async fn root_data(&self) -> serde_json::Value {
+        let root = self.row(self.aggregate).await.expect("the root");
+        serde_json::from_str(root.data.as_deref().expect("data")).expect("json")
+    }
+
+    /// The root's locations as Jellyfin's root gathers them
+    /// (`AggregateFolder.CreateResolveArgs`): its own path, then each
+    /// library's shortcut targets, the libraries and their shortcuts in the
+    /// order their folders list them.
+    fn listed_locations(&self) -> serde_json::Value {
+        let root = self.tmp.path().join("root");
+        let mut list = vec![root.to_string_lossy().into_owned()];
+        for library in std::fs::read_dir(root.join("default")).expect("libraries") {
+            let library = library.expect("library").path();
+            if !library.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(library).expect("library folder") {
+                let path = entry.expect("entry").path();
+                if path.extension().is_some_and(|ext| ext == "mblink") {
+                    list.push(std::fs::read_to_string(path).expect("shortcut"));
+                }
+            }
+        }
+        serde_json::json!(list)
     }
 
     async fn ancestors(&self, id: Uuid) -> Vec<String> {
@@ -241,9 +323,8 @@ async fn a_library_under_its_location_reads_rescans_and_prunes() {
 
 /// A location removed from its library takes its folder, and what hangs off
 /// it, on the next scan (`AggregateFolder.ValidateChildren`), counted as
-/// removed; the library's other location stays. Never while a library lists
-/// no location: a shortcut that did not resolve reads that way, and must not
-/// read as a removed location.
+/// removed; the library's other location stays. A library created with no
+/// folder beside it adds no location and holds nothing back.
 #[tokio::test]
 async fn a_removed_location_takes_its_folder_and_items() {
     let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
@@ -278,15 +359,6 @@ async fn a_removed_location_takes_its_folder_and_items() {
         .add_virtual_folder("Empty", None, &LibraryOptions::default())
         .await
         .expect("add an empty library");
-    lib.scanner.scan_all().await.expect("held");
-    assert!(
-        lib.row(ronin).await.is_some(),
-        "held while a library lists no location"
-    );
-    lib.vf
-        .remove_virtual_folder("Empty")
-        .await
-        .expect("remove the empty library");
     let rescan = lib.scanner.scan_all().await.expect("rescan");
     assert_eq!(
         rescan.removed, 2,
@@ -301,6 +373,228 @@ async fn a_removed_location_takes_its_folder_and_items() {
         lib.row(lib.location()).await.is_some(),
         "the other location stays"
     );
+}
+
+/// A removed library's location takes its folder and items at the next scan
+/// beside a library created with no folder, as Jellyfin's root reads its
+/// locations from the libraries and that one adds none.
+#[tokio::test]
+async fn a_removed_library_goes_beside_a_library_with_no_folder() {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (folder, movie) = lib.remove_a_library_beside_an_empty_one().await;
+    let rescan = lib.scanner.scan_all().await.expect("rescan");
+    assert_eq!(rescan.removed, 2, "the folder and its movie: {rescan:?}");
+    assert!(
+        lib.row(folder).await.is_none(),
+        "the location's folder goes"
+    );
+    assert!(lib.row(movie).await.is_none(), "and what hung off it");
+    assert!(
+        lib.row(lib.location()).await.is_some(),
+        "the kept library's location stays"
+    );
+}
+
+/// Each scan stores the root's `PhysicalLocationsList` as Jellyfin's root
+/// gathers it: its own path, then every library's locations, the libraries
+/// and each one's shortcuts in the order their folders list them, unsorted.
+/// A removed library leaves it at the next scan, and the root keeps `IsRoot`.
+#[tokio::test]
+async fn each_scan_stores_the_roots_locations() {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    assert_eq!(
+        lib.root_data().await,
+        serde_json::json!({ "IsRoot": true }),
+        "nothing before a scan"
+    );
+    // Two more shortcuts in the Movies folder, which neither their creation
+    // order nor its reverse lists sorted.
+    for name in ["zeta", "alpha"] {
+        let location = lib.media.with_file_name(name);
+        std::fs::create_dir_all(&location).expect("mkdir");
+        lib.vf
+            .add_media_path(
+                "Movies",
+                &MediaPathInfo {
+                    path: location.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("add location");
+    }
+    lib.add_library("Shows").await;
+    lib.scanner.scan_all().await.expect("scan");
+    let listed = lib.listed_locations();
+    assert_eq!(listed.as_array().map(Vec::len), Some(5), "{listed}");
+    assert_eq!(
+        lib.root_data().await,
+        serde_json::json!({ "IsRoot": true, "PhysicalLocationsList": listed })
+    );
+
+    lib.vf
+        .remove_virtual_folder("Shows")
+        .await
+        .expect("remove the library");
+    lib.scanner.scan_all().await.expect("rescan");
+    let listed = lib.listed_locations();
+    assert_eq!(listed.as_array().map(Vec::len), Some(4), "{listed}");
+    assert_eq!(lib.root_data().await["PhysicalLocationsList"], listed);
+}
+
+/// A library listing no location holds every removal back unless its options
+/// read and list no folder either: options that cannot be read, that are
+/// gone, or that name a folder no shortcut gives may hide a location, which
+/// must never read as removed. Once they read as a library with no folder,
+/// the next scan prunes.
+#[rstest::rstest]
+#[case::unreadable("unreadable")]
+#[case::missing("missing")]
+#[case::naming_a_folder("naming a folder")]
+#[tokio::test]
+async fn a_library_with_no_location_and_no_readable_empty_options_holds_removals(
+    #[case] options: &str,
+) {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (folder, movie) = lib.remove_a_library_beside_an_empty_one().await;
+    let stored = lib.root_data().await;
+    let file = lib.library_dir("Empty").join("options.json");
+    std::fs::remove_file(&file).expect("rm options");
+    match options {
+        // A directory reads as no file, even for root.
+        "unreadable" => std::fs::create_dir(&file).expect("unreadable options"),
+        "naming a folder" => {
+            let named = LibraryOptions {
+                path_infos: vec![MediaPathInfo {
+                    path: lib.media.to_string_lossy().into_owned(),
+                }],
+                ..LibraryOptions::default()
+            };
+            std::fs::write(&file, serde_json::to_vec(&named).expect("json")).expect("write");
+        }
+        _ => {}
+    }
+    lib.scanner.scan_all().await.expect("held");
+    assert!(lib.row(folder).await.is_some(), "{options}: folder held");
+    assert!(lib.row(movie).await.is_some(), "{options}: movie held");
+    assert_eq!(
+        lib.root_data().await,
+        stored,
+        "{options}: the root keeps its list"
+    );
+
+    if file.is_dir() {
+        std::fs::remove_dir(&file).expect("rm");
+    }
+    let empty = serde_json::to_vec(&LibraryOptions::default()).expect("json");
+    std::fs::write(&file, empty).expect("write");
+    lib.scanner.scan_all().await.expect("rescan");
+    assert!(lib.row(folder).await.is_none(), "{options}: pruned");
+    assert!(lib.row(movie).await.is_none(), "{options}: pruned");
+    assert_eq!(
+        lib.root_data().await["PhysicalLocationsList"],
+        lib.listed_locations(),
+        "{options}: the root's list follows"
+    );
+}
+
+/// A shortcut that resolves to no location (one that cannot be read, or an
+/// empty one) holds every removal back, even beside a shortcut of the same
+/// library that resolves: the location it names cannot be known.
+#[rstest::rstest]
+#[case::unreadable(true)]
+#[case::empty(false)]
+#[tokio::test]
+async fn an_unresolved_shortcut_holds_removals(#[case] unreadable: bool) {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (folder, movie) = lib.remove_a_library_beside_an_empty_one().await;
+    let stored = lib.root_data().await;
+    let shortcut = lib.library_dir("Movies").join("broken.mblink");
+    if unreadable {
+        std::os::unix::fs::symlink(lib.media.with_file_name("gone"), &shortcut).expect("link");
+    } else {
+        std::fs::write(&shortcut, b"").expect("empty shortcut");
+    }
+    lib.scanner.scan_all().await.expect("held");
+    assert!(lib.row(folder).await.is_some(), "folder held");
+    assert!(lib.row(movie).await.is_some(), "movie held");
+    // Upstream's root leaves the shortcut out and stores a shorter list.
+    assert_eq!(lib.root_data().await, stored, "the root keeps its list");
+
+    std::fs::remove_file(&shortcut).expect("rm shortcut");
+    lib.scanner.scan_all().await.expect("rescan");
+    assert!(lib.row(folder).await.is_none(), "pruned");
+    assert!(lib.row(movie).await.is_none(), "pruned");
+    assert_eq!(
+        lib.root_data().await["PhysicalLocationsList"],
+        lib.listed_locations(),
+        "the root's list follows"
+    );
+}
+
+/// A location whose shortcut stops resolving keeps its folder and items while
+/// its library still lists another location: only the shortcut failed, the
+/// location was never removed.
+#[tokio::test]
+async fn a_location_whose_shortcut_breaks_keeps_its_folder() {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let more = lib.media.with_file_name("more");
+    let ronin_file = more.join("Ronin (1998)/Ronin (1998).mkv");
+    std::fs::create_dir_all(ronin_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&ronin_file, b"").expect("write");
+    let more_path = more.to_string_lossy().into_owned();
+    lib.vf
+        .add_media_path(
+            "Movies",
+            &MediaPathInfo {
+                path: more_path.clone(),
+            },
+        )
+        .await
+        .expect("add location");
+    lib.scanner.scan_all().await.expect("scan");
+    let folder = derive_item_id(BaseItemKind::Folder, &more_path).expect("id");
+    let ronin = derive_item_id(BaseItemKind::Movie, &ronin_file.to_string_lossy()).expect("id");
+    assert!(lib.row(ronin).await.is_some(), "scanned");
+
+    let shortcut = std::fs::read_dir(lib.library_dir("Movies"))
+        .expect("library folder")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| std::fs::read_to_string(path).is_ok_and(|text| text == more_path))
+        .expect("the location's shortcut");
+    std::fs::remove_file(&shortcut).expect("rm");
+    std::os::unix::fs::symlink(lib.media.with_file_name("gone"), &shortcut).expect("link");
+    lib.scanner.scan_all().await.expect("held");
+    assert!(
+        lib.row(folder).await.is_some(),
+        "the location's folder stays"
+    );
+    assert!(lib.row(ronin).await.is_some(), "and its movie");
+}
+
+/// A library whose media folder is missing (a share not mounted) still lists
+/// its location, so its folder and items stay, while a library removed beside
+/// it goes.
+#[tokio::test]
+async fn a_missing_media_folder_keeps_its_location_folder() {
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (folder, movie) = lib.remove_a_library_beside_an_empty_one().await;
+    let heat = derive_item_id(
+        BaseItemKind::Movie,
+        &lib.media
+            .join("Heat (1995)/Heat (1995).mkv")
+            .to_string_lossy(),
+    )
+    .expect("id");
+    let offline = lib.media.with_file_name("offline");
+    std::fs::rename(&lib.media, &offline).expect("unmount");
+    lib.scanner.scan_all().await.expect("rescan");
+    assert!(
+        lib.row(lib.location()).await.is_some(),
+        "the missing folder's location stays"
+    );
+    assert!(lib.row(heat).await.is_some(), "and its movie");
+    assert!(lib.row(folder).await.is_none(), "the removed library goes");
+    assert!(lib.row(movie).await.is_none(), "with its movie");
 }
 
 /// A location inside another location is no child of the root
@@ -510,6 +804,8 @@ async fn the_first_path_refresh_provisions_its_physical_parent() {
 async fn removing_the_last_library_prunes_its_media_once_a_library_is_configured() {
     let lib = Library::new(&["Heat/Heat.mkv"]).await;
     lib.scanner.scan_all().await.unwrap();
+    let stored = lib.root_data().await;
+    assert_eq!(stored["PhysicalLocationsList"], lib.listed_locations());
     let movie = derive_item_id(
         BaseItemKind::Movie,
         &lib.media.join("Heat/Heat.mkv").to_string_lossy(),
@@ -525,6 +821,7 @@ async fn removing_the_last_library_prunes_its_media_once_a_library_is_configured
         lib.row(movie).await.is_some(),
         "held while no library is configured"
     );
+    assert_eq!(lib.root_data().await, stored, "the root keeps its list");
     let other = lib.media.parent().expect("media parent").join("other");
     std::fs::create_dir_all(&other).unwrap();
     lib.vf
@@ -544,6 +841,11 @@ async fn removing_the_last_library_prunes_its_media_once_a_library_is_configured
     assert!(lib.row(movie).await.is_none());
     assert!(lib.row(lib.location()).await.is_none());
     assert!(lib.media.join("Heat/Heat.mkv").is_file());
+    assert_eq!(
+        lib.root_data().await["PhysicalLocationsList"],
+        lib.listed_locations(),
+        "the root's list follows"
+    );
 }
 
 /// Disabling photos invalidates the previously resolved photo rows as well as
@@ -1362,4 +1664,373 @@ async fn a_removed_locations_history_is_detached_once_and_recovered() {
         "recovered once onto its id"
     );
     assert_eq!(snapshots().await, 0, "the snapshot is consumed");
+}
+
+/// The full refresh an item's `POST /Items/{id}/Refresh` with "Replace all
+/// metadata" runs, and the options of the folders planned around it.
+fn full_refresh() -> (
+    ferrofin_traits::providers::MetadataRefreshOptions,
+    ferrofin_traits::providers::MetadataRefreshOptions,
+) {
+    use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+    (
+        MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            ..MetadataRefreshOptions::default()
+        },
+        MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::None,
+            image_refresh_mode: MetadataRefreshMode::None,
+            ..MetadataRefreshOptions::default()
+        },
+    )
+}
+
+impl Library {
+    /// Adds the location `more` holding `Ronin (1998)` and its NFO to the
+    /// library, which reads no NFO, scans, and takes the location out of the
+    /// library again (no scan): the location's path, its folder's id and
+    /// Ronin's path and id.
+    async fn a_location_left_behind(&self) -> (String, Uuid, String, Uuid) {
+        let more = self.media.with_file_name("more");
+        let file = more.join("Ronin (1998)/Ronin (1998).mkv");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, b"").expect("write");
+        std::fs::write(
+            more.join("Ronin (1998)/Ronin (1998).nfo"),
+            "<movie><title>Ronin</title><plot>From the NFO.</plot></movie>",
+        )
+        .expect("nfo");
+        let more_path = more.to_string_lossy().into_owned();
+        self.vf
+            .update_library_options(
+                "Movies",
+                &LibraryOptions {
+                    path_infos: vec![
+                        MediaPathInfo {
+                            path: self.media.to_string_lossy().into_owned(),
+                        },
+                        MediaPathInfo {
+                            path: more_path.clone(),
+                        },
+                    ],
+                    disabled_local_metadata_readers: vec!["Nfo".to_owned()],
+                    ..LibraryOptions::default()
+                },
+            )
+            .await
+            .expect("options");
+        self.scanner.scan_all().await.expect("scan");
+        let path = file.to_string_lossy().into_owned();
+        let ronin = derive_item_id(BaseItemKind::Movie, &path).expect("id");
+        assert_eq!(
+            self.row(ronin).await.expect("scanned").overview,
+            None,
+            "the library reads no NFO"
+        );
+        self.vf
+            .remove_media_path("Movies", &more_path)
+            .await
+            .expect("remove location");
+        let folder = derive_item_id(BaseItemKind::Folder, &more_path).expect("id");
+        (more_path, folder, path, ronin)
+    }
+}
+
+/// gl-1770: an item whose location left its library, and that no scan has
+/// pruned yet, refreshes all the same, as `RefreshItem` runs on any item
+/// `GetItemById` returns. No library holds it, so it refreshes with
+/// `new LibraryOptions()` (`LibraryManager.GetLibraryOptions` when
+/// `GetCollectionFolders` finds none) — its NFO, which its library had
+/// disabled, is read — and its ancestors name no collection folder
+/// (`GetAncestorIds`); its parent and top parent stay its location's folder,
+/// which nothing removes.
+#[tokio::test]
+async fn an_item_whose_location_left_its_library_refreshes_with_default_options() {
+    use ferrofin_core::{ScanCancel, ScanPasses, ScanRun};
+    use ferrofin_traits::library::ScanTarget;
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (_, folder, path, ronin) = lib.a_location_left_behind().await;
+    let heat = derive_item_id(
+        BaseItemKind::Movie,
+        &lib.media
+            .join("Heat (1995)/Heat (1995).mkv")
+            .to_string_lossy(),
+    )
+    .expect("id");
+    let heat_before = lib.row(heat).await.expect("Heat");
+    let (options, around) = full_refresh();
+
+    lib.scanner
+        .scan_target(
+            &ScanTarget::Items(vec![path]),
+            ScanRun::new(&options, &around, &ScanCancel::new()).with_passes(ScanPasses::Touched),
+        )
+        .await
+        .expect("refresh");
+
+    let row = lib.row(ronin).await.expect("still there");
+    assert_eq!(row.overview.as_deref(), Some("From the NFO."));
+    assert_eq!(row.parent_id, Some(guid_to_db(folder)));
+    assert_eq!(row.top_parent_id, Some(guid_to_db(folder)));
+    let mut expected = vec![guid_to_db(folder), guid_to_db(lib.aggregate)];
+    expected.sort();
+    assert_eq!(lib.ancestors(ronin).await, expected, "no collection folder");
+    assert!(lib.row(folder).await.is_some(), "nothing is removed");
+    assert_eq!(
+        lib.row(heat).await,
+        Some(heat_before),
+        "the library's own items are left alone"
+    );
+}
+
+/// gl-1770: a folder outside every library location validates its children
+/// (`RefreshItem` → `ValidateChildren`): a new file under it is added and a
+/// gone one removed, outside every library as above. A folder holding a
+/// location a library still lists is that library's to scan: its refresh
+/// plans nothing there, nor does a refresh naming a path in it beside one
+/// in that location (gl-2030).
+#[tokio::test]
+async fn a_folder_whose_location_left_its_library_validates_its_children() {
+    use ferrofin_traits::library::ScanTarget;
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (more, folder, ronin_path, ronin) = lib.a_location_left_behind().await;
+    let added = format!("{more}/Collateral (2004)/Collateral (2004).mkv");
+    std::fs::create_dir_all(format!("{more}/Collateral (2004)")).expect("mkdir");
+    std::fs::write(&added, b"").expect("write");
+    std::fs::remove_file(&ronin_path).expect("remove Ronin");
+
+    refresh(&lib, ScanTarget::Paths(vec![more.clone()])).await;
+
+    let collateral = derive_item_id(BaseItemKind::Movie, &added).expect("id");
+    let row = lib.row(collateral).await.expect("added");
+    assert_eq!(row.parent_id, Some(guid_to_db(folder)));
+    let mut expected = vec![guid_to_db(folder), guid_to_db(lib.aggregate)];
+    expected.sort();
+    assert_eq!(lib.ancestors(collateral).await, expected);
+    assert!(lib.row(ronin).await.is_none(), "the gone file's row goes");
+
+    // The library takes a folder under `more` as a location of its own.
+    let inner = format!("{more}/Inner");
+    std::fs::create_dir_all(format!("{inner}/Drive (2011)")).expect("mkdir");
+    std::fs::write(format!("{inner}/Drive (2011)/Drive (2011).mkv"), b"").expect("write");
+    let late = format!("{more}/Thief (1981)/Thief (1981).mkv");
+    std::fs::create_dir_all(format!("{more}/Thief (1981)")).expect("mkdir");
+    std::fs::write(&late, b"").expect("write");
+    lib.vf
+        .add_media_path(
+            "Movies",
+            &MediaPathInfo {
+                path: inner.clone(),
+            },
+        )
+        .await
+        .expect("add location");
+    refresh(&lib, ScanTarget::Paths(vec![more.clone()])).await;
+    let thief = derive_item_id(BaseItemKind::Movie, &late).expect("id");
+    assert!(
+        lib.row(thief).await.is_none(),
+        "nothing is planned under a folder holding a library's location"
+    );
+
+    // A refresh naming a path of each: the library plans its own, and no
+    // stand-in plans the folder holding it, which would plan it again.
+    std::fs::write(
+        format!("{more}/Collateral (2004)/Collateral (2004).nfo"),
+        "<movie><title>Collateral</title><plot>From the NFO.</plot></movie>",
+    )
+    .expect("nfo");
+    let drive = format!("{inner}/Drive (2011)/Drive (2011).mkv");
+    refresh(&lib, ScanTarget::Items(vec![added, drive.clone()])).await;
+    let drive = derive_item_id(BaseItemKind::Movie, &drive).expect("id");
+    assert!(lib.row(drive).await.is_some(), "the library's own path");
+    assert_eq!(
+        lib.row(collateral).await.expect("kept").overview,
+        None,
+        "not planned outside the library"
+    );
+}
+
+/// The refresh `scan_target` runs for `target` with [`full_refresh`]'s
+/// options, as a refresh route queues it.
+async fn refresh(lib: &Library, target: ferrofin_traits::library::ScanTarget) {
+    use ferrofin_core::{ScanCancel, ScanPasses, ScanRun};
+    let (options, around) = full_refresh();
+    lib.scanner
+        .scan_target(
+            &target,
+            ScanRun::new(&options, &around, &ScanCancel::new()).with_passes(ScanPasses::Touched),
+        )
+        .await
+        .expect("refresh");
+}
+
+/// gl-1770: a TV item outside every library keeps what it is: an episode's
+/// refresh, and its series' (`ValidateChildren`), plan them as a TV library
+/// does, so the episode keeps its id, season and series, and a new episode
+/// joins the season.
+#[tokio::test]
+async fn a_series_whose_location_left_its_library_keeps_its_episodes() {
+    use ferrofin_traits::library::ScanTarget;
+    let lib = Library::of_type(
+        &["Firefly (2002)/Season 1/Firefly S01E01.mkv"],
+        CollectionTypeOptions::tvshows,
+    )
+    .await;
+    lib.scanner.scan_all().await.expect("scan");
+    let path = |p: &str| lib.media.join(p).to_string_lossy().into_owned();
+    let id = |kind, p: &str| derive_item_id(kind, &path(p)).expect("id");
+    let series = id(BaseItemKind::Series, "Firefly (2002)");
+    let season = id(BaseItemKind::Season, "Firefly (2002)/Season 1");
+    let first = "Firefly (2002)/Season 1/Firefly S01E01.mkv";
+    let before = lib
+        .row(id(BaseItemKind::Episode, first))
+        .await
+        .expect("scanned");
+    assert_eq!(before.season_id, Some(guid_to_db(season)));
+    lib.vf
+        .remove_media_path("Movies", &lib.media.to_string_lossy())
+        .await
+        .expect("remove location");
+
+    refresh(&lib, ScanTarget::Items(vec![path(first)])).await;
+    let after = lib
+        .row(id(BaseItemKind::Episode, first))
+        .await
+        .expect("kept");
+    assert_eq!(
+        (
+            &after.type_,
+            &after.parent_id,
+            &after.season_id,
+            &after.series_id
+        ),
+        (
+            &before.type_,
+            &before.parent_id,
+            &before.season_id,
+            &before.series_id
+        )
+    );
+    let mut expected = vec![
+        guid_to_db(series),
+        guid_to_db(season),
+        guid_to_db(lib.location()),
+        guid_to_db(lib.aggregate),
+    ];
+    expected.sort();
+    assert_eq!(
+        lib.ancestors(id(BaseItemKind::Episode, first)).await,
+        expected
+    );
+
+    let second = "Firefly (2002)/Season 1/Firefly S01E02.mkv";
+    std::fs::write(path(second), b"").expect("write");
+    refresh(&lib, ScanTarget::Paths(vec![path("Firefly (2002)")])).await;
+    let added = lib
+        .row(id(BaseItemKind::Episode, second))
+        .await
+        .expect("a new episode");
+    assert_eq!(added.season_id, Some(guid_to_db(season)));
+    assert_eq!(added.series_id, Some(guid_to_db(series)));
+    assert!(
+        lib.row(id(BaseItemKind::Episode, first)).await.is_some(),
+        "the first episode keeps its id"
+    );
+}
+
+/// gl-1770: an artist whose library was removed refreshes as `RefreshArtist`
+/// does (`ScanTarget::Artist`), planned as a music library would: it reads
+/// its NFO, its album and track keep their ids and kinds, and its ancestors
+/// name no collection folder.
+#[tokio::test]
+async fn an_artist_whose_library_was_removed_refreshes_as_music() {
+    use ferrofin_traits::library::ScanTarget;
+    let lib = Library::of_type(
+        &["Artist/Album/01 - Song.mp3"],
+        CollectionTypeOptions::music,
+    )
+    .await;
+    lib.scanner.scan_all().await.expect("scan");
+    let path = |p: &str| lib.media.join(p).to_string_lossy().into_owned();
+    let id = |kind, p: &str| derive_item_id(kind, &path(p)).expect("id");
+    let artist = id(BaseItemKind::MusicArtist, "Artist");
+    let album = id(BaseItemKind::MusicAlbum, "Artist/Album");
+    let track = id(BaseItemKind::Audio, "Artist/Album/01 - Song.mp3");
+    for item in [artist, album, track] {
+        assert!(lib.row(item).await.is_some(), "scanned");
+    }
+    lib.vf
+        .remove_virtual_folder("Movies")
+        .await
+        .expect("remove the library");
+    std::fs::write(
+        path("Artist/artist.nfo"),
+        "<artist><name>Artist</name><biography>From the NFO.</biography></artist>",
+    )
+    .expect("nfo");
+
+    refresh(
+        &lib,
+        ScanTarget::Artist {
+            id: artist,
+            path: Some(path("Artist")),
+            folders: vec![path("Artist")],
+        },
+    )
+    .await;
+
+    assert_eq!(
+        lib.row(artist).await.expect("artist").overview.as_deref(),
+        Some("From the NFO."),
+        "refreshed"
+    );
+    for item in [album, track] {
+        assert!(lib.row(item).await.is_some(), "kept under its id");
+    }
+    let mut expected = vec![guid_to_db(lib.location()), guid_to_db(lib.aggregate)];
+    expected.sort();
+    assert_eq!(
+        lib.ancestors(artist).await,
+        expected,
+        "no collection folder"
+    );
+
+    // The location's own folder names no type: what is stored under it
+    // does, so its artist and album stay what they are.
+    refresh(
+        &lib,
+        ScanTarget::Paths(vec![lib.media.to_string_lossy().into_owned()]),
+    )
+    .await;
+    for item in [artist, album, track] {
+        assert!(lib.row(item).await.is_some(), "kept under its id");
+    }
+    for folder in ["Artist", "Artist/Album"] {
+        assert!(
+            lib.row(id(BaseItemKind::Folder, folder)).await.is_none(),
+            "no plain folder beside the {folder} row"
+        );
+    }
+}
+
+/// gl-1770: a folder whose location moved away (or whose share is not
+/// mounted) removes nothing when refreshed outside every library: its
+/// directory lists as gone, which is no proof its items are.
+#[tokio::test]
+async fn a_folder_outside_every_library_whose_directory_is_gone_removes_nothing() {
+    use ferrofin_traits::library::ScanTarget;
+    let lib = Library::new(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let (more, folder, ronin_path, ronin) = lib.a_location_left_behind().await;
+    std::fs::rename(&more, format!("{more}-moved")).expect("move the location away");
+
+    refresh(&lib, ScanTarget::Paths(vec![more])).await;
+    refresh(&lib, ScanTarget::Items(vec![ronin_path])).await;
+
+    assert!(
+        lib.row(folder).await.is_some(),
+        "the location's folder stays"
+    );
+    assert!(lib.row(ronin).await.is_some(), "and what hangs off it");
 }

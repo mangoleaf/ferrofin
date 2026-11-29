@@ -52,8 +52,6 @@ struct OneItemLibrary {
     refreshes: std::sync::Mutex<Vec<(Uuid, MetadataRefreshOptions)>>,
     /// The scanner is stopped: the refresh reports it did not finish.
     stopped: bool,
-    /// The scan cannot reach the item: the refresh is refused.
-    unreachable: bool,
     /// How long a refresh takes before it records itself.
     refresh_delay: std::time::Duration,
     /// The culture the last refresh ran under.
@@ -96,11 +94,6 @@ impl LibraryManager for OneItemLibrary {
         item: &BaseItemEntity,
         options: &MetadataRefreshOptions,
     ) -> Result<bool, ServiceError> {
-        if self.unreachable {
-            return Err(ServiceError::conflict(
-                "the item is not under any library location",
-            ));
-        }
         tokio::time::sleep(self.refresh_delay).await;
         *self.refresh_culture.lock().unwrap() = Some(ferrofin_util::current_culture::capture());
         self.refreshes
@@ -233,7 +226,10 @@ impl ProviderManager for SearchProviders {
                 request.artists.join(","),
                 request.series_name.clone().unwrap_or_default()
             )),
-            provider_ids: request.artist_provider_ids.clone(),
+            provider_ids: request
+                .artist_provider_ids
+                .clone()
+                .map(|ids| ids.into_iter().collect()),
             search_provider_name: Some("TheMovieDb".to_owned()),
             ..RemoteSearchResult::default()
         }])
@@ -501,6 +497,40 @@ async fn apply_refreshes_existing_item() {
     assert_eq!(chosen.provider_ids.unwrap()["Tmdb"], "603");
 }
 
+/// gl-2028: the chosen result's ids reach the refresh in the order they were
+/// posted, as upstream's `Dictionary<string, string>` binds them; a key
+/// posted twice keeps its first place and takes the later value.
+#[tokio::test]
+async fn apply_keeps_the_posted_order_of_the_chosen_ids() {
+    for (posted, expected) in [
+        (
+            r#"{"ProviderIds":{"zz":"1","Tmdb":"603","ZZ":"2"}}"#,
+            vec![("zz", "1"), ("Tmdb", "603"), ("ZZ", "2")],
+        ),
+        (
+            r#"{"ProviderIds":{"k":"1","x":"2","k":"3"}}"#,
+            vec![("k", "3"), ("x", "2")],
+        ),
+    ] {
+        let library = Arc::new(OneItemLibrary::default());
+        let uri = format!("/Items/RemoteSearch/Apply/{ITEM_ID}");
+        let (status, _) = send_to(state_over(&library), "POST", &uri, Body::from(posted)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{posted}");
+        let chosen = the_refresh(&library)
+            .1
+            .search_result
+            .expect("chosen result");
+        let ids: Vec<(&str, &str)> = chosen
+            .provider_ids
+            .as_ref()
+            .expect("ids")
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(ids, expected, "{posted}");
+    }
+}
+
 /// `replaceAllImages=false` reaches the refresh, and the chosen ids ride in
 /// the refresh's save: the handler writes no provider ids of its own, so a
 /// failed refresh leaves no half-applied ids.
@@ -541,22 +571,6 @@ async fn apply_when_the_scanner_is_stopped_is_503() {
         library.ids_set.lock().unwrap().is_empty(),
         "nothing written"
     );
-}
-
-/// An item the scan cannot reach (its library's folder was removed or
-/// moved) is refused by the library's refresh: a `409`, not a silent `204`.
-#[tokio::test]
-async fn apply_on_an_item_the_scan_cannot_reach_is_409() {
-    let library = Arc::new(OneItemLibrary {
-        unreachable: true,
-        ..OneItemLibrary::default()
-    });
-    let uri = format!("/Items/RemoteSearch/Apply/{ITEM_ID}");
-    let body = Body::from(r#"{"Name":"Heat","ProviderIds":{"Tmdb":"949"}}"#);
-    let (status, _) = send_to(state_over(&library), "POST", &uri, body).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(library.refreshes.lock().unwrap().is_empty());
-    assert!(library.ids_set.lock().unwrap().is_empty());
 }
 
 /// Apply respects the `replaceAllImages` query flag (still `204`).

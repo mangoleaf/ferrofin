@@ -53,6 +53,11 @@ use uuid::Uuid;
 /// The stable id of the compiled-in OpenSubtitles plugin (dashboard config key).
 pub const PLUGIN_ID: Uuid = Uuid::from_u128(0x4a3f_8e21_6c94_4d17_a2b8_0f5e_9c3d_7a10);
 
+/// The OpenSubtitles plugin's settings file in Jellyfin's `plugins/configurations`, named after
+/// its assembly (`BasePlugin<T>.ConfigurationFileName`), which `/Plugins`
+/// reports and adoption imports.
+pub const CONFIGURATION_FILE_NAME: &str = "Jellyfin.Plugin.OpenSubtitles.xml";
+
 /// The provider's name, the plugin's `OpenSubtitleDownloader.Name`: the
 /// fetcher name a library's `DisabledSubtitleFetchers` and
 /// `SubtitleFetcherOrder` hold, each candidate's `ProviderName`, and (as its
@@ -1330,6 +1335,19 @@ fn update_reset_time(state: &mut DownloadState, reset: chrono::DateTime<chrono::
 impl SubtitleProvider for OpenSubtitlesProvider {
     fn name(&self) -> &'static str {
         PLUGIN_NAME
+    }
+
+    /// The OpenSubtitles plugin's enabled flag (gl-2025). A plugin state that
+    /// cannot be read leaves the provider on, as it was before the flag was
+    /// read.
+    async fn is_enabled(&self) -> bool {
+        match self.plugins.get_plugin(PLUGIN_ID).await {
+            Ok(plugin) => plugin.is_none_or(|plugin| plugin.enabled),
+            Err(error) => {
+                tracing::debug!(%error, "could not read the OpenSubtitles plugin's state; using it");
+                true
+            }
+        }
     }
 
     async fn search(
@@ -3190,5 +3208,24 @@ mod tests {
         };
         let found = provider.search(&automated).await.expect("search");
         assert_eq!(ids(&found), ["srt-eng-2"]);
+    }
+
+    /// gl-2025: the provider follows the OpenSubtitles plugin's enabled flag;
+    /// a plugin the manager does not report leaves it on.
+    #[tokio::test]
+    async fn the_provider_follows_the_plugins_enabled_flag() {
+        use crate::plugin_config::tests_support::{disabled_plugin, enabled_plugin, manager_with};
+        let disabled = OpenSubtitlesProvider::new(disabled_plugin(PLUGIN_ID, b"{}".to_vec()));
+        assert!(!disabled.is_enabled().await);
+        assert!(
+            OpenSubtitlesProvider::new(enabled_plugin(PLUGIN_ID))
+                .is_enabled()
+                .await
+        );
+        assert!(
+            OpenSubtitlesProvider::new(manager_with(PLUGIN_ID, b"{}".to_vec()))
+                .is_enabled()
+                .await
+        );
     }
 }

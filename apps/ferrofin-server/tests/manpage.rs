@@ -37,10 +37,22 @@ fn render() -> String {
         .control("PP", [])
         .text([roman(
             "Pointed at a data directory holding a Jellyfin database, it adopts \
-             it in place. Adoption is one-way: Ferrofin copies the original to \
-             jellyfin.db.pre-ferrofin, then migrates it, and the result may not \
-             open under Jellyfin again.",
-        )]);
+             it in place: Ferrofin copies the original to \
+             jellyfin.db.pre-ferrofin, then migrates it.",
+        )])
+        .control("PP", [])
+        .text([
+            bold("ferrofin-server export-jellyfin --out"),
+            roman(" "),
+            italic("DIR"),
+            roman(
+                ", run while the server is stopped, copies its data directory into \
+                 DIR for Jellyfin's docker image and leaves the source untouched. The \
+                 steps and limits are in ",
+            ),
+            italic("/usr/share/doc/ferrofin/INSTALL.md"),
+            roman(", \"Going back to Jellyfin\"."),
+        ]);
     description.to_writer(&mut out).expect("render description");
 
     man.render_options_section(&mut out)

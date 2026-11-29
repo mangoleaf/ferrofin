@@ -160,6 +160,66 @@ async fn a_jpeg_over_a_limit_takes_no_reduced_scale_either() {
     );
 }
 
+/// gl-1347: a JPEG coded in more than one scan (a progressive one here) makes
+/// libjpeg-turbo hold the coefficients of its whole frame while it decodes, 2
+/// bytes a sample, whatever size it decodes to, and they count against the
+/// decode memory beside the bitmap. 200×200 at 4:2:0 is 120 KB of RGB, and
+/// its planes, padded to whole 16×16 MCUs, are 208×208 luma samples and two
+/// of 104×104 chroma samples.
+#[rstest]
+#[tokio::test]
+async fn a_progressive_jpeg_counts_the_coefficients_its_decode_holds(
+    #[values(false, true)] auto_orient: bool,
+) {
+    const NEEDED: u64 = 120_000 + 2 * (208 * 208 + 2 * 104 * 104);
+    let fixture = Fixture::new();
+    let input = fixture.path("in.jpg");
+    let mut writer = jpeg_encoder::Encoder::new_file(&input, 90).expect("create fixture");
+    writer.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+    writer.set_progressive(true);
+    writer
+        .encode(
+            &SMALL_COLOR.repeat(200 * 200),
+            200,
+            200,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .expect("write fixture");
+    let output = fixture.path("out.jpg");
+
+    let a_byte_short = ImageCrateEncoder::new().with_limits(ImageLimits {
+        max_alloc: NEEDED - 1,
+        ..ROOMY
+    });
+    assert_refused(
+        encode(
+            &a_byte_short,
+            &input,
+            &output,
+            auto_orient,
+            &resize_to(50, 50),
+        )
+        .await,
+        "image_decode_max_memory_mb",
+    );
+    assert_refused(
+        a_byte_short.get_image_blur_hash(4, 3, &input).await,
+        "image_decode_max_memory_mb",
+    );
+    assert!(!Path::new(&output).exists());
+
+    let enough = ImageCrateEncoder::new().with_limits(ImageLimits {
+        max_alloc: NEEDED,
+        ..ROOMY
+    });
+    assert_eq!(
+        encode(&enough, &input, &output, auto_orient, &resize_to(50, 50))
+            .await
+            .expect("on the limit"),
+        output
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_blur_hash_runs_under_the_limits(
@@ -178,12 +238,16 @@ async fn a_blur_hash_runs_under_the_limits(
 }
 
 /// A blur hash resizes to a fit of 128 px, and the source's width is what its
-/// scratch buffer depends on.
+/// scratch depends on: a first pass of 20000 by the fit's height of 1, 3 bytes
+/// an RGB pixel and one more pixel to align it, and the weights of each side,
+/// 12 bytes for each of a window of 2 * ceil(3 * 20000 / 128) + 1 = 939 per
+/// output pixel and 40 more (the height's window, from 2 to 1, is 13), and a
+/// row of 20000 accumulators, 4 times a pixel's size each.
 #[tokio::test]
 async fn a_blur_hash_of_a_long_image_runs_under_the_budget() {
     let fixture = Fixture::new();
-    let input = fixture.color("in.png", 20_000, 1);
-    let scratch = 20_000 * 16;
+    let input = fixture.color("in.png", 20_000, 2);
+    let scratch = (20_000 + 1) * 3 + 128 * (939 * 12 + 40) + (13 * 12 + 40) + 20_000 * 3 * 4;
     let refused = ImageCrateEncoder::new().with_limits(ImageLimits {
         resize_budget: scratch - 1,
         ..ROOMY
@@ -203,8 +267,11 @@ async fn a_blur_hash_of_a_long_image_runs_under_the_budget() {
         .expect("the budget holds it");
 }
 
-/// A resize needs 16 bytes for each pixel of the source's width by the
-/// output's height, whatever the file's format.
+/// An RGB resize that changes both sides needs 3 bytes for each pixel of the
+/// source's width by the output's height and one more pixel to align them,
+/// each side's weights, a window of 9 (2 * ceil(3 * 200 / 199) + 1) for each
+/// output pixel, 12 bytes each, and 40 bytes more, and a row of 200
+/// accumulators, 4 times a pixel's size each.
 #[rstest]
 #[tokio::test]
 async fn a_resize_past_the_budget_is_refused_and_one_on_it_runs(
@@ -213,8 +280,8 @@ async fn a_resize_past_the_budget_is_refused_and_one_on_it_runs(
     let fixture = Fixture::new();
     let input = fixture.color("in.png", 200, 200);
     let output = fixture.path("out.jpg");
-    let scratch = 200 * 199 * 16;
-    let options = resize_to(200, 199);
+    let scratch = (200 * 199 + 1) * 3 + 2 * 199 * (9 * 12 + 40) + 200 * 3 * 4;
+    let options = resize_to(199, 199);
 
     let past = ImageCrateEncoder::new().with_limits(ImageLimits {
         resize_budget: scratch - 1,
@@ -438,8 +505,10 @@ async fn a_collage_skips_an_image_the_limits_refuse(
 #[rstest]
 #[case::decode("big.png", 2000, 2000, ImageLimits { max_pixels: 1_000_000, ..ROOMY })]
 #[case::decode_jpeg("big.jpg", 2000, 2000, ImageLimits { max_pixels: 1_000_000, ..ROOMY })]
-// 360 is the wall's row height.
-#[case::resize("wide.png", 4000, 100, ImageLimits { resize_budget: 4000 * 360 * 16 - 1, ..ROOMY })]
+// 360 is the wall's row height. The budget is a byte under the wide image's
+// first pass alone, (4000 * 360 + 1) * 3 bytes; the poster's and the
+// backdrop's whole resizes fit in it.
+#[case::resize("wide.png", 4000, 100, ImageLimits { resize_budget: (4000 * 360 + 1) * 3 - 1, ..ROOMY })]
 #[tokio::test]
 async fn a_splashscreen_skips_an_image_the_limits_refuse(
     #[case] name: &str,

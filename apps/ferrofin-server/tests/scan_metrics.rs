@@ -100,6 +100,29 @@ async fn scrape(router: &axum::Router) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
+/// Scrapes until `ready` holds (500 tries 20 ms apart) and returns that
+/// scrape; panics with the last one if it never does.
+async fn scrape_until(router: &axum::Router, what: &str, ready: impl Fn(&str) -> bool) -> String {
+    let mut metrics = String::new();
+    for _ in 0..500 {
+        metrics = scrape(router).await;
+        if ready(&metrics) {
+            return metrics;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never {what}:\n{metrics}");
+}
+
+/// Whether no scan queue worker is running. The worker drops
+/// `ferrofin_library_scan_in_progress` only after recording its last pass, and
+/// a scrape runs that gauge's callback before it reads any counter
+/// (`opentelemetry_sdk`'s `Pipeline::produce`), so an idle scrape holds in full
+/// every pass recorded so far. It proves a pass ran only once the pass was seen.
+fn idle(metrics: &str) -> bool {
+    sample(metrics, "ferrofin_library_scan_in_progress", &[]) == Some(0.0)
+}
+
 fn probe_calls(calls: &Path) -> usize {
     std::fs::read_to_string(calls).map_or(0, |s| s.lines().count())
 }
@@ -277,17 +300,7 @@ async fn scans_record_trigger_outcomes_passes_and_probes() {
     // A scan waiter is released when its pass finishes. The queue worker
     // drops ScanInProgress only after draining the queue, so its gauge may
     // still be 1 immediately after run_library_scan returns.
-    let first = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let metrics = scrape(&router).await;
-            if sample(&metrics, "ferrofin_library_scan_in_progress", &[]) == Some(0.0) {
-                break metrics;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("scan queue worker became idle after the completed pass");
+    let first = scrape_until(&router, "idle after the scheduled pass", idle).await;
     let schedule = ("trigger", "schedule");
     let items = |text: &str, outcome: &str| {
         sample(
@@ -422,19 +435,18 @@ async fn scans_record_trigger_outcomes_passes_and_probes() {
         .await
         .expect("reported");
     let webhook = ("trigger", "webhook");
-    let mut third = String::new();
-    for _ in 0..500 {
-        third = scrape(&router).await;
-        if sample(
-            &third,
+    // The worker counts a pass before its items and duration, so a scrape can
+    // see the pass without them: wait for the pass, then for the worker to
+    // stand down (idle before the pass is no proof it ran).
+    scrape_until(&router, "a completed trigger=webhook pass", |metrics| {
+        sample(
+            metrics,
             "ferrofin_library_scans_total",
             &[webhook, ("result", "completed")],
         ) == Some(1.0)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
+    let third = scrape_until(&router, "idle after the webhook pass", idle).await;
     assert_eq!(
         sample(
             &third,

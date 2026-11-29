@@ -10,7 +10,9 @@
 //! the album's stored row as it stood before the scan
 //! (`MetadataService.RefreshMetadata`'s `isFirstRefresh`/`requiresRefresh`
 //! and `GetProviders`, `MetadataService.cs:89-270,647-715`). So an unchanged
-//! album or artist runs nothing here and makes no request; a new,
+//! album or artist runs nothing here and makes no request (an album an
+//! earlier scan's walk saved and left owing its tags, when that scan stopped
+//! before this pass, derives them here, which asks no provider); a new,
 //! interval-expired, "Search for missing metadata" or "Replace all
 //! metadata" one runs its providers once (a folder has no `DateModified`
 //! to drift, so a changed directory is no trigger), merged by
@@ -27,6 +29,7 @@
 //! ([`refresh_by_name_artist`](LibraryScanner::refresh_by_name_artist)).
 
 use ferrofin_traits::providers::ItemUpdateType;
+use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -99,6 +102,8 @@ pub(super) fn owns_providers(short: &str) -> bool {
 
 /// One album or artist this scan owes a music refresh, with the decision
 /// the walk took for it.
+// One flag per part of the refresh the walk hands this pass or the next.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 pub(super) struct MusicRefresh<'r> {
     /// The item.
@@ -117,20 +122,37 @@ pub(super) struct MusicRefresh<'r> {
     /// Its children-derived metadata is recomputed: upstream's
     /// `UpdateMetadataFromChildren` past its `isFullRefresh || updateType >
     /// None` gate (`MetadataService.cs:404-483`, `AlbumMetadataService.cs:
-    /// 77-95`) — a first, required, full or replacing refresh, or one whose
-    /// walk saved the item. A child that changed does not make it due. The
+    /// 72-104`) — a first, required, full or replacing refresh, or one whose
+    /// walk saved the item (this scan's, or an earlier scan's that stopped
+    /// before this pass: [`pending_row`](Self::pending_row)). A child that
+    /// changed does not make it due. The
     /// cumulative runtime is the folder aggregate pass's, over every folder
     /// the scan planned: upstream derives it only past this gate too
     /// (`MetadataService.cs:451-454`), and deriving it on every validation
     /// is a deliberate, harmless divergence
     /// ([`update_folder_aggregates`](LibraryScanner::update_folder_aggregates)).
+    //
+    // TODO(parity, open work item — NOT an accepted divergence; gl-2002):
+    // upstream refreshes the album with `FullRefresh` when any track's
+    // refresh returned `updateType > None` (`MusicAlbum.cs:200-207`), so a
+    // retagged or added track re-derives its album. Fix path: make the album
+    // of every track the walk saved due here with those options, recorded as
+    // `pending_row` before the track's save.
     pub(super) aggregate: bool,
+    /// A `FerrofinPendingChildMetadata` row records that `aggregate` is owed
+    /// (a walk saved the album, perhaps in an earlier scan that stopped before
+    /// this pass): the pass deletes it once the album's refresh is done.
+    pub(super) pending_row: bool,
     /// This pass stamps the item's `DateLastRefreshed`: the walk left it to
     /// it (a refresh that fails or never runs leaves the item due).
     pub(super) owns_stamp: bool,
     /// This pass decides whether the item is saved at all (`SaveInternal`):
     /// no walk refreshed it (a by-name artist).
     pub(super) owns_save: bool,
+    /// Its generated Primary is drawn after this pass, the last of its
+    /// providers: the stamp this pass earns is left to the draw, which
+    /// withholds it when the draw fails ([`refresh_music`](LibraryScanner::refresh_music)).
+    pub(super) draw: bool,
 }
 
 /// Which of the music providers one refresh runs.
@@ -188,7 +210,9 @@ struct MusicAnswer {
 /// (`MusicBrainzId` in `AlbumInfoExtensions.cs:87-88`).
 fn valid_id(ids: &[(String, String)], name: &str) -> Option<String> {
     ids.iter()
-        .find(|(key, value)| key.eq_ignore_ascii_case(name) && is_valid_provider_id(key, value))
+        .find(|(key, value)| {
+            equals_ordinal_ignore_case(key, name) && is_valid_provider_id(key, value)
+        })
         .map(|(_, value)| value.trim().to_owned())
 }
 
@@ -214,8 +238,15 @@ fn first_song_id(
 pub(super) fn fill_ids(target: &mut Vec<(String, String)>, ids: &[(String, String)]) {
     for (key, value) in ids {
         if is_valid_provider_id(key, value) && valid_id(target, key).is_none() {
-            target.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-            target.push((key.clone(), value.clone()));
+            // The `OrdinalIgnoreCase` dictionary: an unusable id already there
+            // keeps its spelling and takes the value.
+            match target
+                .iter_mut()
+                .find(|(k, _)| equals_ordinal_ignore_case(k, key))
+            {
+                Some(existing) => existing.1.clone_from(value),
+                None => target.push((key.clone(), value.clone())),
+            }
         }
     }
 }
@@ -475,6 +506,7 @@ const ARTIST_FACTS: FileFacts = FileFacts {
     probe: ProbeKind::None,
     sidecars_changed: false,
     lyrics_changed: false,
+    timestamp_unprobed: false,
     local_metadata: None,
     supports_cumulative_run_time: true,
     is_shortcut: false,
@@ -560,15 +592,19 @@ impl LibraryScanner {
     /// ([`Self::set_album_people`]), a sweep that does not serve the lane.
     /// An album in `album_gains` (its tracks' `REPLAYGAIN_ALBUM_GAIN`, read
     /// by this scan's probes) is due, and takes the gain if it has none.
+    ///
+    /// Returns the albums whose stamp this pass earned and left to their draw
+    /// ([`MusicRefresh::draw`]), each saved.
     pub(super) async fn refresh_music(
         &self,
         work: &[MusicRefresh<'_>],
         album_gains: &HashMap<Uuid, f64>,
         run: ScanRun<'_>,
         served: &mut Served,
-    ) {
+    ) -> HashSet<Uuid> {
+        let mut left_to_draw = HashSet::new();
         if self.item_repository.is_none() {
-            return;
+            return left_to_draw;
         }
         let mut skipped = super::SkippedItems::default();
         // The pass's parent reads for the metadata locale: an unreadable
@@ -599,16 +635,27 @@ impl LibraryScanner {
                 // One item that cannot be read or written is skipped: the
                 // items after it still refresh, and it keeps what made it
                 // due for the next scan.
-                if let Err(err) = Box::pin(self.refresh_music_item(
+                match Box::pin(self.refresh_music_item(
                     item,
                     album_gain,
                     run.cancel,
                     &mut skipped,
                     &mut locales,
+                    &mut left_to_draw,
                 ))
                 .await
                 {
-                    skipped.note(item.id, &err);
+                    // Its tags are derived (and saved where they moved). A
+                    // failed delete only derives them once more next scan.
+                    Ok(Some(_)) if item.pending_row => {
+                        if let Err(err) =
+                            self.persistence.clear_pending_child_metadata(item.id).await
+                        {
+                            skipped.note(item.id, &err);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => skipped.note(item.id, &err),
                 }
             }
             if kind == MusicKind::Album {
@@ -617,6 +664,7 @@ impl LibraryScanner {
             }
         }
         skipped.report("music");
+        left_to_draw
     }
 
     /// The close of `MusicAlbum.RefreshAllMetadata` (`MusicAlbum.cs:212-236`):
@@ -779,7 +827,8 @@ impl LibraryScanner {
                     if cancel.is_cancelled() {
                         return;
                     }
-                    self.persist_people(id, Some(credits)).await;
+                    let written = self.persist_people(id, Some(credits)).await;
+                    self.enrich_written_people(written).await;
                 }
             }
         }
@@ -876,8 +925,10 @@ impl LibraryScanner {
                 identified: None,
                 policy: outside,
                 aggregate: full_refresh(&plan, &request),
+                pending_row: false,
                 owns_stamp: true,
                 owns_save: true,
+                draw: false,
             };
             if let Err(err) = Box::pin(self.refresh_music_item(
                 &work,
@@ -885,6 +936,7 @@ impl LibraryScanner {
                 run.cancel,
                 &mut skipped,
                 &mut locales,
+                &mut HashSet::new(),
             ))
             .await
             {
@@ -952,8 +1004,10 @@ impl LibraryScanner {
                 ..Default::default()
             },
             aggregate: full_refresh(&plan, &request),
+            pending_row: false,
             owns_stamp: true,
             owns_save: true,
+            draw: false,
         };
         let mut skipped = super::SkippedItems::default();
         let saved = Box::pin(self.refresh_music_item(
@@ -962,6 +1016,7 @@ impl LibraryScanner {
             run.cancel,
             &mut skipped,
             &mut Box::<super::ArtworkCache>::default(),
+            &mut HashSet::new(),
         ))
         .await;
         skipped.report("artist refresh");
@@ -1004,8 +1059,9 @@ impl LibraryScanner {
         cancel: &ScanCancel,
         skipped: &mut super::SkippedItems,
         locales: &mut super::ArtworkCache,
+        left_to_draw: &mut HashSet<Uuid>,
     ) -> Result<Option<bool>, ServiceError> {
-        use ferrofin_providers::rate_limit::count_request_failures;
+        use ferrofin_providers::rate_limit::{count_request_failures, for_item};
         let Some(items) = &self.item_repository else {
             return Ok(Some(false));
         };
@@ -1142,14 +1198,17 @@ impl LibraryScanner {
                 Vec::new()
             };
             let fetched = cancel
-                .unless_cancelled(count_request_failures(Box::pin(self.fetch_music_answer(
-                    work,
-                    fetch,
-                    &current,
-                    &children,
-                    &child_ids,
-                    &parent_ids,
-                ))))
+                .unless_cancelled(for_item(
+                    work.id,
+                    count_request_failures(Box::pin(self.fetch_music_answer(
+                        work,
+                        fetch,
+                        &current,
+                        &children,
+                        &child_ids,
+                        &parent_ids,
+                    ))),
+                ))
                 .await;
             let Some(fetched) = fetched else {
                 return Ok(None);
@@ -1209,14 +1268,17 @@ impl LibraryScanner {
                 .clone()
                 .or_else(|| valid_id(&ids, "MusicBrainzArtist"));
             let fetched = cancel
-                .unless_cancelled(count_request_failures(Box::pin(self.music_images(
-                    work,
-                    &row,
-                    fetch,
-                    &ids,
-                    artist_key,
-                    answer.audiodb_images,
-                ))))
+                .unless_cancelled(for_item(
+                    work.id,
+                    count_request_failures(Box::pin(self.music_images(
+                        work,
+                        &row,
+                        fetch,
+                        &ids,
+                        artist_key,
+                        answer.audiodb_images,
+                    ))),
+                ))
                 .await;
             let Some(fetched) = fetched else {
                 return Ok(None);
@@ -1288,12 +1350,15 @@ impl LibraryScanner {
         if let Some(images) = images {
             self.persistence.save_item_images(work.id, &images).await?;
         }
-        if stamp {
+        if stamp && !work.draw {
             row.date_last_refreshed = Some(Utc::now());
         }
         self.persistence
             .save_items(std::slice::from_ref(&row))
             .await?;
+        if stamp && work.draw {
+            left_to_draw.insert(work.id);
+        }
         self.save_metadata_sidecars(
             work.id,
             if answered || work.request.force_save || work.request.options.replace_all_metadata {
@@ -1648,7 +1713,7 @@ impl LibraryScanner {
                         .collect();
                         fold.take(&mut temp, result);
                     }
-                    audiodb_images = Some(album.map(|a| a.images).unwrap_or_default());
+                    audiodb_images = Some(album.map_or_default(|a| a.images));
                 }
                 MusicSource::Dynamic(index) => {
                     let Some(result) = self
@@ -1768,15 +1833,20 @@ impl LibraryScanner {
                     fold.take(&mut temp, result);
                 }
                 MusicSource::AudioDb => {
-                    let id = artist_id(&fold.lookup);
-                    let (true, Some(adb), Some(id)) = (
+                    // `GetArtist(info.GetMusicBrainzArtistId(),
+                    // info.GetProviderId(AudioDbArtist))`.
+                    let musicbrainz_id = artist_id(&fold.lookup);
+                    let audiodb_id = valid_id(&fold.lookup, "AudioDbArtist");
+                    let (true, Some(adb), true) = (
                         fetch.audiodb || fetch.audiodb_images,
                         &self.audiodb,
-                        id.as_deref(),
+                        musicbrainz_id.is_some() || audiodb_id.is_some(),
                     ) else {
                         continue;
                     };
-                    let artist = adb.artist(id).await;
+                    let artist = adb
+                        .artist(musicbrainz_id.as_deref(), audiodb_id.as_deref())
+                        .await;
                     if fetch.audiodb
                         && let Some(artist) = &artist
                     {
@@ -1795,6 +1865,11 @@ impl LibraryScanner {
                         item.genres = joined(&genres);
                         item.production_year = artist.formed_year.map(i64::from);
                         item.production_locations.clone_from(&artist.country);
+                        // `ProcessResult`: `strWebsite` is the home page.
+                        item.data = artist
+                            .website
+                            .as_ref()
+                            .map(|site| serde_json::json!({ "HomePageUrl": site }).to_string());
                         result.provider_ids = [
                             ("AudioDbArtist", &artist.audiodb_id),
                             ("MusicBrainzArtist", &artist.musicbrainz_id),
@@ -1804,7 +1879,7 @@ impl LibraryScanner {
                         .collect();
                         fold.take(&mut temp, result);
                     }
-                    audiodb_images = Some(artist.map(|a| a.images).unwrap_or_default());
+                    audiodb_images = Some(artist.map_or_default(|a| a.images));
                 }
                 MusicSource::Dynamic(index) => {
                     let Some(result) = self
@@ -1889,37 +1964,42 @@ impl LibraryScanner {
                     match (audiodb, &self.audiodb, group.as_deref()) {
                         (Some(images), ..) => found.extend(images),
                         (None, Some(adb), Some(group)) => {
-                            found.extend(
-                                adb.album(group).await.map(|a| a.images).unwrap_or_default(),
-                            );
+                            found.extend(adb.album(group).await.map_or_default(|a| a.images));
                         }
                         _ => {}
                     }
                 }
                 if fetch.fanart_images
                     && needs(fetcher_names::FANART)
-                    && let (Some(fanart), Some(group), Some(artist)) = (
-                        &self.fanart,
-                        group.as_deref(),
-                        valid_id(ids, "MusicBrainzAlbumArtist"),
-                    )
+                    && let (Some(fanart), Some(artist)) =
+                        (&self.fanart, valid_id(ids, "MusicBrainzAlbumArtist"))
                 {
                     let fanart = fanart
                         .as_ref()
                         .clone()
                         .with_language(&work.policy.metadata_language());
-                    fanart_found.extend(fanart.album_images(&artist, group).await);
+                    let release = valid_id(ids, "MusicBrainzAlbum");
+                    fanart_found.extend(
+                        fanart
+                            .album_images(&artist, release.as_deref(), group.as_deref())
+                            .await,
+                    );
                 }
             }
             MusicKind::Artist | MusicKind::ByNameArtist => {
                 if fetch.audiodb_images && needs(fetcher_names::AUDIODB) {
-                    match (audiodb, &self.audiodb, artist_key.as_deref()) {
-                        (Some(images), ..) => found.extend(images),
-                        (None, Some(adb), Some(id)) => {
-                            found
-                                .extend(adb.artist(id).await.map(|a| a.images).unwrap_or_default());
-                        }
-                        _ => {}
+                    // `AudioDbArtistImageProvider.GetImages`: `GetArtist`.
+                    match (audiodb, &self.audiodb) {
+                        (Some(images), _) => found.extend(images),
+                        (None, Some(adb)) => found.extend(
+                            adb.artist(
+                                artist_key.as_deref(),
+                                valid_id(ids, "AudioDbArtist").as_deref(),
+                            )
+                            .await
+                            .map_or_default(|a| a.images),
+                        ),
+                        (None, None) => {}
                     }
                 }
                 if fetch.fanart_images
@@ -2011,8 +2091,10 @@ impl LibraryScanner {
             }
         }
         if fetch.images == ImageFetch::All {
-            let legacy = crate::dynamic_images::legacy_art_dir(&meta_root, work.id);
-            super::artwork::prune_old_backdrops_in(&[dir.clone(), legacy], &images);
+            super::artwork::prune_replaced_in(
+                &crate::dynamic_images::internal_metadata_dirs(&meta_root, work.id),
+                &images,
+            );
             let acquired: HashSet<_> = images.iter().map(|image| image.image_type).collect();
             images.extend(
                 stored
@@ -2080,8 +2162,10 @@ impl LibraryScanner {
                 identified: None,
                 policy,
                 aggregate: true,
+                pending_row: false,
                 owns_stamp: remote,
                 owns_save: kind == MusicKind::ByNameArtist,
+                draw: false,
             })
             .collect();
         self.refresh_music(
@@ -2097,10 +2181,27 @@ impl LibraryScanner {
 #[cfg(test)]
 mod tests {
     use super::{MusicKind, heals_from_children, ids_from_songs, restore_from_children, same_ids};
+
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_model::entities::MetadataField;
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    /// gl-2020: `MergeData`'s ProviderIds rule writes into the
+    /// `OrdinalIgnoreCase` dictionary: a valid id under another non-ASCII
+    /// case of its name is kept, and an unusable one keeps its spelling and
+    /// takes the value.
+    #[test]
+    fn fill_ids_folds_names_beyond_ascii() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let mut target = vec![pair("Ärzte", "1")];
+        super::fill_ids(&mut target, &[pair("äRZTE", "2")]);
+        assert_eq!(target, vec![pair("Ärzte", "1")]);
+
+        let mut target = vec![pair("Ärzte", " ")];
+        super::fill_ids(&mut target, &[pair("äRZTE", "2")]);
+        assert_eq!(target, vec![pair("Ärzte", "2")]);
+    }
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values

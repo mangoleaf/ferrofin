@@ -125,6 +125,7 @@ struct Effects {
     album_ancestors: std::collections::HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
     folder_ancestors: std::collections::HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
     episode_folders: std::collections::HashMap<String, super::EpisodeFolder>,
+    refound: std::collections::HashSet<uuid::Uuid>,
 }
 
 impl Effects {
@@ -141,6 +142,7 @@ impl Effects {
             album_ancestors: ctx.album_ancestors.into_inner(),
             folder_ancestors: ctx.folder_ancestors.into_inner(),
             episode_folders: ctx.episode_folders.into_inner(),
+            refound: ctx.refound.into_inner(),
         }
     }
 
@@ -162,6 +164,7 @@ impl Effects {
         ctx.episode_folders
             .borrow_mut()
             .extend(self.episode_folders);
+        ctx.refound.borrow_mut().extend(self.refound);
     }
 }
 
@@ -209,7 +212,7 @@ pub(super) fn map<T: Sync, R: Send + Default>(
     let chunks: Vec<_> = entries.chunks(width).collect();
     let seed = Seed::of(ctx);
     std::thread::scope(|scope| {
-        let mut results: Vec<Option<Vec<R>>> = (0..chunks.len()).map(|_| None).collect();
+        let mut results: Vec<Option<Vec<R>>> = Vec::from_fn(chunks.len(), |_| None);
         let mut handles = Vec::new();
         let mut permits = permits.into_iter();
         let mut can_spawn = true;

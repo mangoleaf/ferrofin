@@ -4,7 +4,7 @@ Ferrofin answers Jellyfin clients' IPv4 discovery requests on UDP **7359**, retu
 its server ID, name and advertised HTTP(S) URL. Discovery is enabled by default.
 The persisted network configuration's `AutoDiscovery` setting applies at server
 startup; restart the server after changing it. The configuration is stored at
-`{config}/users/named/network.json` and exposed through
+`{config}/network.json` and exposed through
 `GET/POST /System/Configuration/network`. This is Jellyfin server discovery,
 separate from DLNA/SSDP and tuner discovery.
 
@@ -53,7 +53,8 @@ Do not add `-p` mappings with host networking. This example requires Linux host
 networking; it does not establish broadcast support through a desktop VM.
 
 `:latest` follows final releases only. Pin `vX.Y.Z` for a long-running install, because
-adoption and migrations are one-way.
+Ferrofin's own database migrations are one-way: an older release may not open a database a
+newer one migrated.
 
 A container with its own LAN-attached interface (for example, an appropriately
 configured macvlan network) can also receive broadcasts. Ensure the advertised URL

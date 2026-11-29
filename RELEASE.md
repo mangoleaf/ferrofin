@@ -51,6 +51,15 @@ from.
    crate the workspace builds blocks the release too. `main` and `release/vX.Y.Z` get CI on
    every push, and the workflow reads that push run. The release PR (release branch → `main`)
    shows the same run's checks and runs no CI of its own.
+
+   **libjpeg-turbo is checked by hand.** No advisory database covers the C library every build
+   links (`scripts/libjpeg-turbo.sh` pins its release): its fixes, security fixes included, are
+   announced in its change log only. Compare the pin with the newest release
+   (`gh api repos/libjpeg-turbo/libjpeg-turbo/releases/latest --jq .tag_name`; the workflow's
+   `release-advisories` job prints a warning when they differ). When a newer one is out, read
+   its `ChangeLog.md` down to the pinned version: an entry that fixes compression,
+   decompression or the TurboJPEG API (a CVE, an overrun, a hardening) moves the pin before
+   the release, as the script's header describes; anything else can wait for the next one.
 2. **Freeze and measure the release branch.** PRs are not benchmarked individually, so this
    is the only performance gate.
 
@@ -141,7 +150,7 @@ from.
    | Row | Measures | Relative | Absolute |
    |---|---|---:|---:|
    | `screens` | screen p50 | 15 % | 2 ms |
-   | `endpoints` | endpoint p50 (the screens' endpoints, and each endpoint of the per-endpoint pass) | 15 % | 0.5 ms |
+   | `endpoints` | endpoint p50 (the screens' endpoints, and each endpoint of the per-endpoint pass; the mean for one whose work is drawn at random) | 15 % | 0.5 ms |
    | `memory` | peak (under load) and steady idle anon memory; scan and migration peak anon | 25 % | 40 MiB |
    | `scan` | library-scan and adoption-migration wall time | 15 % | 1 s |
    | `ramp` | throughput ceiling (higher is better; *Throughput ceiling* below) | 15 % | 5 screens/s |
@@ -197,7 +206,9 @@ from.
    `python3 gates/bench/gate.py endpoints ghcr.io/mangoleaf/ferrofin:vPREV ferrofin:vX.Y.Z-rc`.
    Three interleaved pairs of `gates/bench/run.sh --servers ferrofin --only endpoints`; after one
    shared warm-up each endpoint gets 200 sequential requests or 10 s, whichever comes first.
-   Each endpoint's p50 is judged by the `endpoints` row on the same rule as the other cells.
+   Each endpoint's p50 is judged by the `endpoints` row on the same rule as the other cells; an
+   endpoint whose work is drawn at random (`RANDOM_DRAW` in `gates/bench/endpoints.py`) is judged on
+   its mean instead, and the report marks it.
    Only the `gates/bench/screens.js` shapes and the parity edge-case GETs block: a regressed one, or
    one that cannot be judged because its answers differ between runs. Every other endpoint is
    reported; file a regression there as an issue. The oracle-pin record and the rule that a
@@ -232,7 +243,10 @@ from.
    that commit and runs the full adoption validation in
    [`gates/adoption/README.md`](gates/adoption/README.md): `gates/adoption/run.sh` (eighteen paths, including the
    fresh-install 12.2, 12.3 and 12.4 rows and a 12.4 first run adopted into other directories) **and** the synthetic preservation matrix (fourteen paths; the
-   seedless fresh-install rows are validated by `run.sh` alone). Every push to `release/**` starts it; for a patch
+   seedless fresh-install rows are validated by `run.sh` alone), then the round-trip gate
+   ([`gates/roundtrip/README.md`](gates/roundtrip/README.md)) over every route of `gates/roundtrip/routes.sh` on
+   the same fixtures and image; a failing route (a missing fixture fails its route, never skips it) fails the
+   workflow and blocks the release as an adoption failure does. Every push to `release/**` starts it; for a patch
    release from `main`, start it with **Actions → Adoption → Run workflow** on `main`. Keep
    the run's link for step 5. A manual run of the same commands is for debugging only and
    does not replace the CI run. An adoption failure is never waived; fix it, which means
