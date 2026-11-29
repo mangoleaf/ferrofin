@@ -632,7 +632,7 @@ where
         // may own a given `{stem}{n}.ts` set: a second one started for a seek
         // re-numbers into the same files and tears the stream. So if the request
         // is only just ahead of the running job's on-disk progress, wait for it;
-        // otherwise (a real seek, or the job is gone) evict the stale job and
+        // otherwise (a real seek, or the job is gone) stop the stale job and
         // (re)start from this segment. Port of `GetDynamicSegment`'s current-index
         // restart decision.
         if let Some(handle) = self

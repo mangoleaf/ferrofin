@@ -2433,7 +2433,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    OnTranscodeBeginRequest, compared 2026-11-11; the ffmpeg log's name, \
                    ffmpeg_log_file_name, with the request's MediaSourceId as sent, compared \
                    2026-11-14; a start whose ffmpeg never runs, with OnTranscodeFailedToStart, \
-                   and supersede, the stop of an HLS output's job before its restart, with \
+                   and supersede, the stop of an HLS output's job before its restart or \
+                   before a start on another output of its play session, with \
                    KillTranscodingJob and DynamicHlsController.cs GetDynamicSegment's \
                    KillTranscodingJobs(.., p => false), compared 2026-11-26) and \
                    Emby.Server.Implementations/Session/SessionManager.cs (MaxActiveSessions)",
@@ -2484,6 +2485,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              OnTranscodeFailedToStart removes the new one, so the files of a restart that \
              fails to start wait for a later job of that output or the daily cleanup. \
              Jellyfin bug not ported (gl-1947).",
+            "A segment or init start stops the other unfinished jobs of its play session, or \
+             of its device when it names none, or the jobs without a device when it names \
+             neither, as GetDynamicSegment's \
+             KillTranscodingJobs(.., p => false) does, but each shape of a play session has \
+             its own output here (gl-860), where upstream's share one. A job so stopped on \
+             another output stays registered, the owner of the segments it keeps (all but the \
+             one its exit cut short): they are served from disk when the player returns to \
+             that shape, and deleted with the play session's jobs at its stop or with the job \
+             once it sits idle past its ping timeout. Upstream's kept files pass to the job \
+             it starts on the same output (gl-1942).",
         ],
     },
     VerifiedSubsystem {
