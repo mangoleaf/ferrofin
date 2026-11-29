@@ -532,7 +532,7 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
     running on the 10.11.8 route the code migrations the export left to run;
   - an export that leaves the history as it was (the 10.11.8 route fails with the migration named), one
     that records every id (no code migration runs), one that fails, one that never ends and a run stopped
-    during the export;
+    during the export, or while docker still creates its container;
   - a route whose first-start log is missing;
   - a Jellyfin whose setup server answers first;
   - a Jellyfin whose copy lost a write (the comparison fails), one whose playlist refresh shares a
@@ -544,7 +544,7 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
     an export that leaves a table of Ferrofin's, misses one in its loss report (Jellyfin never boots) or loses
     the settings (every answers comparison fails);
   - a Ferrofin that exits at once, and one that does not exit 0 on TERM;
-  - a run stopped mid-stage (it removes its containers and its tag);
+  - a run stopped mid-stage (it removes its containers and its tag), also while docker creates Jellyfin's;
   - the refusals (no route to run among them), and two runs at the same time sharing nothing, run directories
     included;
   - a route of each other kind: the Debian-layout route, its configuration directory moved apart for
