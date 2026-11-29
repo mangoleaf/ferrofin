@@ -3269,6 +3269,7 @@ const UNWALKED_FACTS: FileFacts = FileFacts {
     probe: ProbeKind::None,
     sidecars_changed: false,
     lyrics_changed: false,
+    timestamp_unprobed: false,
     local_metadata: None,
     supports_cumulative_run_time: false,
     is_shortcut: false,
@@ -3357,6 +3358,31 @@ fn sidecars_changed(
     };
     differs(seam.resolvers.subtitles(), &links.external_subtitles)
         || differs(seam.resolvers.audio(), &links.external_audio)
+}
+
+/// Whether `stored` is a video its last probe found in a TS/M2TS container
+/// and whose `Data` has no `Timestamp` key: it was probed before the probe
+/// stored one (gl-2040). A probe stores the key, a JSON null when the header
+/// could not be read, so this holds until the row's next completed probe. The
+/// text is read first: a blob naming no TS container is not parsed.
+fn timestamp_unprobed(stored: Option<&BaseItemEntity>) -> bool {
+    let Some(text) = stored
+        .and_then(|row| row.data.as_deref())
+        .filter(|text| !text.contains("\"Timestamp\""))
+        .filter(|text| {
+            // The containers `TransportStreamTimestamp::applies_to` names, as stored (lowercase).
+            ["\"ts\"", "\"m2ts\"", "\"mpeg2ts\""]
+                .iter()
+                .any(|c| text.contains(c))
+        })
+    else {
+        return false;
+    };
+    ferrofin_model::media_info::TransportStreamTimestamp::applies_to(
+        Some(crate::item_data::video_format(Some(text)).video_type),
+        ferrofin_model::media_info::MediaProtocol::File,
+        crate::item_data::stored_container(Some(text)).as_deref(),
+    )
 }
 
 /// Whether the lyric files beside `item`'s audio track differ from the ones
@@ -12264,6 +12290,10 @@ impl LibraryScanner {
             sidecars_changed,
             lyrics_changed: matches!(probe, ProbeKind::Audio)
                 && externals.is_some_and(|seam| lyrics_changed(seam, item, stored)),
+            // Without an encoder nothing could probe it, and the arm would fire at every scan.
+            timestamp_unprobed: matches!(probe, ProbeKind::Video { .. })
+                && externals.is_some()
+                && timestamp_unprobed(stored),
             local_metadata: nfo_file(entity, policy),
             supports_cumulative_run_time: matches!(
                 kind,
@@ -12413,11 +12443,17 @@ impl LibraryScanner {
                 })
                 .map(|stream| stream.index);
             // `video.Timestamp = mediaInfo.Timestamp` (`FFProbeVideoInfo.cs:247`):
-            // the probe reads one for a local TS/M2TS file only; none is no key
-            // (`overlay_probe_data` clears a stored one).
-            let timestamp = source
-                .timestamp
-                .map(|timestamp| serde_json::json!(timestamp));
+            // the probe reads one for a local TS/M2TS file only, a JSON null when
+            // the header could not be read, which marks the file probed for it
+            // (`timestamp_unprobed`; the export leaves a null out, as Jellyfin
+            // does); any other video stores no key (`overlay_probe_data` clears a
+            // stored one).
+            let timestamp = ferrofin_model::media_info::TransportStreamTimestamp::applies_to(
+                source.video_type,
+                source.protocol,
+                source.container.as_deref(),
+            )
+            .then(|| serde_json::json!(source.timestamp));
             if let Some(data) = crate::item_data::merge_data_fields(
                 entity.data.as_deref(),
                 &[
@@ -24831,8 +24867,8 @@ fn set_has_subtitles(
 /// `Timestamp` regardless of the metadata replacement choice
 /// (FFProbeVideoInfo.cs:247, 268, 270); metadata fill rules must not restore
 /// any from the previous probe, and a probe that found no timestamp clears
-/// the stored one with a JSON null, which a locked row's save also reads as
-/// clear (a key it does not carry it keeps). An audio probe owns `LyricFiles`
+/// the stored one with a JSON null, which a locked row's save stores too
+/// (`PROBE_NULL_KEPT_KEY`; a key it does not carry it keeps). An audio probe owns `LyricFiles`
 /// the same way (`AudioFileProber.AddExternalLyrics`), so the lyric files
 /// that are gone do not survive as "existing" data.
 fn overlay_probe_data(row: &mut BaseItemEntity, scanned: &BaseItemEntity) {
@@ -42222,6 +42258,250 @@ mod tests {
         );
     }
 
+    /// ffprobe of a local M2TS: one video stream in the `ts` container, with
+    /// the timestamp the encoder read from its header (`None` for a header it
+    /// could not read). Counts its probes.
+    struct TsProbe {
+        timestamp: Option<ferrofin_model::media_info::TransportStreamTimestamp>,
+        calls: std::sync::atomic::AtomicUsize,
+        /// How many of the next probes fail.
+        failures: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MediaEncoder for TsProbe {
+        fn encoder_path(&self) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn probe_path(&self) -> String {
+            "ffprobe".to_owned()
+        }
+        async fn set_ffmpeg_path(&self) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn get_media_info(
+            &self,
+            _request: &MediaInfoRequest,
+        ) -> Result<MediaSourceInfo, ServiceError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .failures
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err(ServiceError::backend("ffprobe failed"));
+            }
+            Ok(MediaSourceInfo {
+                container: Some("ts".to_owned()),
+                video_type: Some(ferrofin_model::entities::VideoType::VideoFile),
+                timestamp: self.timestamp,
+                run_time_ticks: Some(30_000_000),
+                media_streams: vec![MediaStream {
+                    stream_type: MediaStreamType::Video,
+                    codec: Some("h264".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+        async fn extract_audio_image(
+            &self,
+            _path: &str,
+            _image_stream_index: Option<i32>,
+        ) -> Result<String, ServiceError> {
+            unreachable!()
+        }
+        async fn extract_video_image(
+            &self,
+            _input_file: &str,
+            _container: &str,
+            _media_source: &MediaSourceInfo,
+            _video_stream: &MediaStream,
+            _threed_format: Option<ferrofin_model::entities::Video3DFormat>,
+            _offset_ticks: Option<i64>,
+        ) -> Result<String, ServiceError> {
+            unreachable!()
+        }
+        fn get_input_argument(&self, input_file: &str, _media_source: &MediaSourceInfo) -> String {
+            input_file.to_owned()
+        }
+        fn get_time_parameter(&self, _ticks: i64) -> String {
+            String::new()
+        }
+        async fn convert_image(&self, _i: &str, _o: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
+
+    /// A local M2TS video probed before the probe stored its `Timestamp`
+    /// (gl-2040), its file unchanged, is re-probed once by the next scan, locked
+    /// or not, but not while a capture is still writing it. The value, or the
+    /// JSON null a header that could not be read leaves, marks it probed: the
+    /// scan after that probes nothing. A probe that fails stores nothing, and
+    /// the scan after it tries again.
+    #[rstest::rstest]
+    #[case::read(
+        Some(ferrofin_model::media_info::TransportStreamTimestamp::Valid),
+        false,
+        0,
+        serde_json::json!("Valid")
+    )]
+    #[case::read_locked(
+        Some(ferrofin_model::media_info::TransportStreamTimestamp::Valid),
+        true,
+        0,
+        serde_json::json!("Valid")
+    )]
+    #[case::unreadable(None, false, 0, serde_json::Value::Null)]
+    #[case::unreadable_locked(None, true, 0, serde_json::Value::Null)]
+    #[case::after_a_failed_probe(
+        Some(ferrofin_model::media_info::TransportStreamTimestamp::Valid),
+        false,
+        1,
+        serde_json::json!("Valid")
+    )]
+    #[tokio::test]
+    async fn a_ts_video_probed_before_its_timestamp_was_stored_is_reprobed_once(
+        #[case] timestamp: Option<ferrofin_model::media_info::TransportStreamTimestamp>,
+        #[case] locked: bool,
+        #[case] failures: usize,
+        #[case] stored: serde_json::Value,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("movies");
+        let dir = media.join("Clip (2020)");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Clip (2020).m2ts");
+        std::fs::write(&file, b"m2ts").unwrap();
+
+        let db = Database::connect_in_memory().await.unwrap();
+        db.run_migrations().await.unwrap();
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let vf: Arc<dyn VirtualFolderManager> = Arc::new(
+            FerrofinVirtualFolderManager::new(tmp.path().join("default"))
+                .with_item_store(persistence.clone()),
+        );
+        vf.add_virtual_folder(
+            "Movies",
+            Some(CollectionTypeOptions::movies),
+            &LibraryOptions {
+                path_infos: vec![MediaPathInfo {
+                    path: media.to_string_lossy().into_owned(),
+                }],
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let probe = Arc::new(TsProbe {
+            timestamp,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let recording = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let read = Arc::clone(&recording);
+        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
+            .with_items(crate::test_support::item_repository_over(db.clone()))
+            .with_recording_paths(Arc::new(move || read.lock().unwrap().clone()))
+            .with_probe(
+                probe.clone(),
+                Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
+                Arc::new(crate::chapter_repository::FerrofinChapterRepository::new(
+                    db.clone(),
+                )),
+            );
+        let video = async || {
+            crate::test_support::item_repository_over(db.clone())
+                .get_item_list(&ferrofin_traits::options::InternalItemsQuery {
+                    path: Some(file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .pop()
+                .expect("the video's item")
+        };
+        let probes = || probe.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let timestamp_of = |row: &BaseItemEntity| {
+            crate::item_data::parse_data(row.data.as_deref())
+                .get("Timestamp")
+                .cloned()
+        };
+
+        scanner.scan_all().await.unwrap();
+        let mut row = video().await;
+        assert_eq!((probes(), timestamp_of(&row)), (1, Some(stored.clone())));
+
+        // The row as the previous version's probe left it: no `Timestamp`.
+        row.data = Some(
+            crate::item_data::merge_data_fields(row.data.as_deref(), &[("Timestamp", None)])
+                .expect("the key was stored"),
+        );
+        row.is_locked = locked;
+        crate::test_support::save_item(&db, &row).await;
+        // A capture writing the file keeps every probe off it.
+        recording
+            .lock()
+            .unwrap()
+            .push(file.to_string_lossy().into_owned());
+        scanner.scan_all().await.unwrap();
+        assert_eq!((probes(), timestamp_of(&video().await)), (1, None));
+
+        recording.lock().unwrap().clear();
+        probe
+            .failures
+            .store(failures, std::sync::atomic::Ordering::SeqCst);
+        for failed in 1..=failures {
+            scanner.scan_all().await.unwrap();
+            assert_eq!(
+                (probes(), timestamp_of(&video().await)),
+                (1 + failed, None),
+                "a failed probe stores nothing"
+            );
+        }
+        scanner.scan_all().await.unwrap();
+        assert_eq!(
+            (probes(), timestamp_of(&video().await)),
+            (2 + failures, Some(stored)),
+            "the next scan re-probes it"
+        );
+
+        scanner.scan_all().await.unwrap();
+        assert_eq!(probes(), 2 + failures, "and the scan after that does not");
+    }
+
+    /// `timestamp_unprobed` (gl-2040): only a stored `VideoFile` its probe found
+    /// in a TS container, with no `Timestamp` key at all, is due a re-probe; a
+    /// value or the null an unreadable header leaves, another container, a
+    /// disc or an image, no container and no row are not.
+    #[rstest::rstest]
+    #[case::ts(Some(r#"{"Container":"ts","VideoType":"VideoFile"}"#), true)]
+    #[case::m2ts_no_type(Some(r#"{"Container":"m2ts"}"#), true)]
+    #[case::mpeg2ts(Some(r#"{"Container":"mpeg2ts"}"#), true)]
+    #[case::value(Some(r#"{"Container":"ts","Timestamp":"Valid"}"#), false)]
+    #[case::null(Some(r#"{"Container":"ts","Timestamp":null}"#), false)]
+    #[case::matroska(Some(r#"{"Container":"mkv","VideoType":"VideoFile"}"#), false)]
+    #[case::dvd(Some(r#"{"Container":"ts","VideoType":"Dvd"}"#), false)]
+    #[case::bluray(Some(r#"{"Container":"ts","VideoType":"BluRay"}"#), false)]
+    #[case::iso(Some(r#"{"Container":"ts","VideoType":"Iso"}"#), false)]
+    #[case::no_container(Some(r#"{"ShortcutPath":"ts","VideoType":"VideoFile"}"#), false)]
+    #[case::no_data(None, false)]
+    fn a_ts_video_is_due_its_timestamp_only_without_the_key(
+        #[case] data: Option<&str>,
+        #[case] due: bool,
+    ) {
+        let row = BaseItemEntity {
+            data: data.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(super::timestamp_unprobed(Some(&row)), due);
+        assert!(!super::timestamp_unprobed(None));
+    }
+
     /// A probe that answers with a duration derived from the file it was given
     /// and records how many probes were in flight at once.
     ///
@@ -49622,10 +49902,10 @@ mod chapter_image_refresh_tests {
 
     /// `video.Timestamp = mediaInfo.Timestamp` (`FFProbeVideoInfo.cs:247`,
     /// gl-2037): a completed video probe stores a local TS/M2TS file's
-    /// transport stream timestamp in `Data`; one that found none (its header
-    /// unreadable, or another container) clears the stored one with a JSON
-    /// null. The metadata merge keeps the probe's answer, and a locked row's
-    /// save (`with_locked_scan_fields`) stores it, a null as no key. A failed
+    /// transport stream timestamp in `Data`, a JSON null for a header it could
+    /// not read; another container clears the stored one with a JSON null.
+    /// The metadata merge keeps the probe's answer, and a locked row's
+    /// save (`with_locked_scan_fields`) stores it, a null too. A failed
     /// probe leaves the stored value.
     #[rstest::rstest]
     #[case::m2ts(
@@ -49657,13 +49937,12 @@ mod chapter_image_refresh_tests {
                 let mut scanned = stored.clone();
                 LibraryScanner::apply_probe(&mut scanned, probed, false, FetcherPolicy::default());
                 if let Some(probed) = probed {
-                    // The probe's own answer: its value, or no key (never a null).
+                    // The probe's own answer: a TS file's value, a null for its
+                    // unread header (gl-2040's marker); no key for another container.
                     assert_eq!(
                         crate::item_data::parse_data(scanned.data.as_deref()).get("Timestamp"),
-                        probed
-                            .media_source
-                            .timestamp
-                            .map(|timestamp| serde_json::json!(timestamp))
+                        (container != "matroska")
+                            .then(|| serde_json::json!(probed.media_source.timestamp))
                             .as_ref()
                     );
                 }
@@ -49699,7 +49978,7 @@ mod chapter_image_refresh_tests {
                     .or_else(|| stored.data.clone());
                     assert_eq!(
                         crate::item_data::parse_data(kept.as_deref()).get("Timestamp"),
-                        expected.as_ref().filter(|value| !value.is_null()),
+                        expected.as_ref(),
                         "locked save, probe={}",
                         probed.is_some()
                     );
