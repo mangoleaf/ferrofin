@@ -11,8 +11,9 @@
 #   ci-config-check.sh check [--gitlab]  validate the CI configuration in the working tree:
 #                                        - every .github/workflows file and .gitlab-ci.yml parses as YAML;
 #                                        - actionlint and zizmor run when installed (skipped with a note);
-#                                        - every Rust toolchain pin names rust-toolchain.toml's channel, and
-#                                          every tool pinned in several places names one version (PINS);
+#                                        - every Rust toolchain pin names rust-toolchain.toml's channel (an
+#                                          official rust image its minor line), and every tool pinned in
+#                                          several places names one version (PINS);
 #                                        - --gitlab also runs GitLab's CI Lint on .gitlab-ci.yml. It needs
 #                                          glab and a GitLab token, so it is a local-only step: CI never has
 #                                          one, and the pipeline itself is the check there.
@@ -23,7 +24,8 @@ GITLAB_PROJECT=${GITLAB_PROJECT:-76} # GitLab project id for CI Lint (resolves i
 
 # Every Rust toolchain pin and every tool version pinned in more than one place, one "<group> <file> <ERE>"
 # per line; the last dotted number in each match is the version. Group rust must name rust-toolchain.toml's
-# channel, any other group one version throughout. A line that matches nothing fails, so a file cannot lose
+# channel, group rust-minor its minor line (the official rust image, which trails a patch release by days),
+# any other group one version throughout. A line that matches nothing fails, so a file cannot lose
 # all its pins unnoticed; one site of several reworded out of its pattern is not seen, so keep a pin's form,
 # and give a new pin site its own line here. Only these files are read:
 # dated prose such as docs/reviews/ records the toolchain a measurement was built with. Override via the
@@ -31,8 +33,9 @@ GITLAB_PROJECT=${GITLAB_PROJECT:-76} # GitLab project id for CI Lint (resolves i
 PINS=${CI_CONFIG_PINS:-'
 rust examples/wasm-hello/rust-toolchain.toml ^channel = "[0-9.]+"
 rust mise.toml ^rust = \{ version = "[0-9.]+"
-rust Dockerfile ^FROM rust:[0-9.]+
-rust ci/Dockerfile rust[:-][0-9.]+
+rust-minor Dockerfile ^FROM rust:[0-9.]+
+rust-minor ci/Dockerfile ^FROM rust:[0-9.]+
+rust ci/Dockerfile ci:rust-[0-9.]+
 rust .gitlab-ci.yml ci:rust-[0-9.]+
 rust .github/workflows/ci.yml toolchain: [0-9.]+
 rust .github/workflows/ci.yml the [0-9.]+ branch
@@ -110,6 +113,8 @@ pins() {
     return 1
   fi
   from[rust]=rust-toolchain.toml
+  want[rust-minor]=$(grep -o -E '^[0-9]+\.[0-9]+' <<<"${want[rust]}")
+  from[rust-minor]=rust-toolchain.toml
   while read -r group file re; do
     [ -n "$group" ] || continue
     if ! found=$(grep -n -o -E -- "$re" "$file" 2>/dev/null); then
@@ -168,7 +173,7 @@ check() {
     fi
   done
 
-  echo "── pins: rust-toolchain.toml's channel everywhere, each repeated tool version once"
+  echo "── pins: rust-toolchain.toml's channel everywhere (its minor line on rust images), each repeated tool version once"
   pins || fail=1
 
   if [ "$gitlab" = 1 ]; then

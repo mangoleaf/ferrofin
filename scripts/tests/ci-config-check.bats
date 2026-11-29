@@ -14,12 +14,15 @@ setup() {
   printf 'on: push\njobs: {}\n' >.github/workflows/ci.yml
   echo 'stages: [test]' >.gitlab-ci.yml
   echo 'fn main() {}' >crates/a.rs
-  # A small pin table in place of the repository's: a toolchain pin and a tool pinned twice.
+  # A small pin table in place of the repository's: a toolchain pin, an image on the toolchain's minor
+  # line and a tool pinned twice.
   printf '[toolchain]\nchannel = "1.2.3"\n' >rust-toolchain.toml
   printf 'rust = "1.2.3"\ntool = "0.4.0"\n' >pins.toml
+  echo 'FROM img:1.2-slim' >image.txt
   echo 'install tool@0.4.0' >tools.txt
   export CI_CONFIG_PINS='
 rust pins.toml ^rust = "[0-9.]+"
+rust-minor image.txt ^FROM img:[0-9.]+
 tool pins.toml ^tool = "[0-9.]+"
 tool tools.txt tool@[0-9.]+'
   git add -A
@@ -232,6 +235,29 @@ commit_file() {
   run "$SCRIPT" check
   [ "$status" -eq 1 ]
   [[ "$output" == *"pins.toml:1: rust 1.2.3, but rust-toolchain.toml names 1.3.0"* ]]
+  [[ "$output" == *"image.txt:1: rust-minor 1.2, but rust-toolchain.toml names 1.3"* ]]
+}
+
+@test "check: a patch bump leaves the image on the minor line" {
+  printf '[toolchain]\nchannel = "1.2.4"\n' >rust-toolchain.toml
+  printf 'rust = "1.2.4"\ntool = "0.4.0"\n' >pins.toml
+  run "$SCRIPT" check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pins agree (rust 1.2.4)"* ]]
+}
+
+@test "check: an image naming the exact channel, not its minor line, fails" {
+  echo 'FROM img:1.2.3-slim' >image.txt
+  run "$SCRIPT" check
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"image.txt:1: rust-minor 1.2.3, but rust-toolchain.toml names 1.2"* ]]
+}
+
+@test "check: an image line its pattern no longer finds fails" {
+  echo 'FROM other-img' >image.txt
+  run "$SCRIPT" check
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"image.txt: no rust-minor pin matches"* ]]
 }
 
 @test "check: a tool pinned twice must name one version" {

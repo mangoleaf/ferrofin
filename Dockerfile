@@ -71,12 +71,18 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
 FROM ${WEB_IMAGE} AS web
 
 # ── server binary ───────────────────────────────────────────────────────
-FROM rust:1.100.1-trixie AS build
+# The image names the minor line: the official image trails a Rust patch release by days, and
+# rust-toolchain.toml names the exact compiler (scripts/ci-config-check.sh checks both).
+FROM rust:1.100-trixie AS build
 # cmake builds libjpeg-turbo (scripts/libjpeg-turbo.sh, below), and nasm assembles its
 # x86-64 SIMD (the script fails the build without it; arm64 uses Neon intrinsics).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake nasm \
  && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+# rustup installs the compiler rust-toolchain.toml names at its first use below, in a cached layer
+# rather than in the server build's, so the tools and the server are built by the pinned compiler.
+COPY rust-toolchain.toml rust-toolchain.toml
 # cargo-auditable embeds the crate list in the binary (a .dep-v0 section) for `cargo audit bin`
 # and image scanners; release.yml installs the same version. Before COPY, so a rebuild keeps it.
 RUN cargo install --locked cargo-auditable@0.7.7
@@ -84,7 +90,6 @@ RUN cargo install --locked cargo-auditable@0.7.7
 # archives (scripts/third-party-notices.sh); ci.yml and release.yml install the same version. Its
 # binary is behind the crate's `cli` feature.
 RUN cargo install --locked --features cli cargo-about@0.9.3
-WORKDIR /src
 # The libjpeg-turbo the binary links statically: the official release the script pins, checks and
 # builds beside itself, in scripts/libjpeg-turbo.sh.out, which the build context never carries
 # (.dockerignore). Before `COPY . .`, so a source change does not build it again.
