@@ -8048,10 +8048,10 @@ pub const VERIFIED: &[Verified] = &[
          ported.",
             "A body still running STOP_WAIT (2 s) after the stop is dropped and recorded \
          Cancelled; upstream waits for ExecuteAsync however long it takes. The ferrofin-core \
-         bodies check their token where upstream's do (gl-129, gl-1709, gl-2004, gl-2013), \
-         but work running when the wait ends is still cut off mid-item. The Keyframe \
-         Extractor, the five library bodies, Update Plugins and Migrate Trickplay Image \
-         Location hand their per-item work no token, and Optimize database checks only \
+         bodies check their token where upstream's do (gl-129, gl-1709, gl-2004, gl-2013, \
+         gl-2017), but work running when the wait ends is still cut off mid-item. The \
+         Keyframe Extractor, the five library bodies, Update Plugins and Migrate Trickplay \
+         Image Location hand their per-item work no token, and Optimize database checks only \
          before its first statement (gl-2006). The guide refresh writes a tuner's channels, \
          and a listings provider's airings, as one write each and checks before it, where \
          upstream checks before each channel (gl-2006). The extensions' and WASM bodies \
