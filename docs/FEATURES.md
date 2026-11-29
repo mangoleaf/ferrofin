@@ -195,6 +195,12 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
 
 Wired and working, with a documented limitation or lighter verification:
 
+- **Adopting a Jellyfin database, and going back** — a 10.11.8 to 12.4 database adopted in place
+  ([adoption gate](../gates/adoption/README.md)); `ferrofin-server export-jellyfin` copies a
+  stopped data directory into one that Jellyfin 12.4's docker image starts on, checked on 22
+  synthetic libraries before every release ([round-trip gate](../gates/roundtrip/README.md)).
+  The export writes the docker layout only, for Jellyfin 12.4 only; its other limits, and
+  what is not tested, are in [Going back to Jellyfin](INSTALL.md#going-back-to-jellyfin).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
   Ferrofin Settings entry, lists every Ferrofin setting in nine tabs in a pane on the left, with a

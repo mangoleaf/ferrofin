@@ -4,14 +4,15 @@
 # refresh-playlists), compare its answers with Ferrofin's oracle, compare its Live TV with Ferrofin's before and
 # after its first guide refresh (livetv.py), probe the files it serves (probes.py), scan its libraries, compare its
 # answers again, stop it, and check its file and library rows (checks_paths.py); then start it a second time on the
-# same file, which must run no migration, change no row the allowlist does not explain and give the same answers.
+# same file, which must run no migration, change no row the allowlist does not explain and give the same answers,
+# and last refresh every library's metadata in full (api.py refresh-libraries).
 # Its database is copied at the end of each window (allowlist.py WINDOWS: its start, the gate's requests, its scan,
-# the rest until its stop, its second start), and every row a window added, removed or changed must be explained by
-# an allowlist entry (checks_db.py rows); its scan must keep every item and the counts by type (checks_db.py
-# counts). On the scale route, where Ferrofin captured no answers, there is no playlist refresh, answer, Live TV
-# check, probe or scan (stage_ferrofin.sh says why): its starts, logs, windows, stops and file are checked. It uses
-# run.sh's state: route, kind, dst, first_start, the settings, FIXTURES, JELLYFIN_ID, MEDIA, MADE, and why[]
-# through check and mark.
+# the rest until its stop, its second start, the full refresh), and every row a window added, removed or changed must
+# be explained by an allowlist entry (checks_db.py rows); its scan must keep every item and the counts by type
+# (checks_db.py counts). On the scale route, where Ferrofin captured no answers, there is no playlist refresh, answer,
+# Live TV check, probe, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and file
+# are checked. It uses run.sh's state: route, kind, dst, first_start, the settings, FIXTURES, JELLYFIN_ID, MEDIA,
+# MADE, and why[] through check and mark.
 # shellcheck disable=SC2154  # run.sh sets what this reads
 
 # jellyfin_start <stage> <role>: start Jellyfin on the export as the container <role> and wait until it answers and
@@ -144,6 +145,23 @@ jellyfin_stage() {
   jellyfin_again
 }
 
+# refreshed: last of all, a full metadata refresh of every library (api.py refresh-libraries), Jellyfin's own save of
+# every item, which shows what it rewrites of the rows the export left (an inherited parental score among them), as its
+# own window from after the answers. No answers follow it: it changes some as it does on a database of its own (a
+# reader it runs only on a full refresh, as for a book's author).
+refreshed() {
+  local out
+  if out=$(python3 "$HERE/checks_db.py" snapshot --db "$dst/jellyfin/data/jellyfin.db" --to "$dst/db/answered.db" 2>&1); then
+    check reasons python3 "$HERE/api.py" refresh-libraries --base-url "$url" --data-dir "$dst/jellyfin" \
+      --timeout "$SCAN_TIMEOUT"
+    mark "Jellyfin again" "every library's full metadata refresh completes"
+    window "Jellyfin again" refresh answered refreshed "every row its full refresh changed is explained"
+  else
+    why+=("cannot copy its database before its full refresh: $out")
+    mark "Jellyfin again" "every library's full metadata refresh completes"
+  fi
+}
+
 # jellyfin_again: Jellyfin's second start on the file its first left, each check recorded.
 jellyfin_again() {
   local name cid url ran=''
@@ -156,7 +174,10 @@ jellyfin_again() {
   fi
   if [ -n "$url" ]; then
     window "Jellyfin again" restart stopped restarted "every row its start changed is explained"
-    [ -z "$full" ] || answers_equal "Jellyfin again" answers-again.txt "answers equal Ferrofin's before the stop"
+    if [ -n "$full" ]; then
+      answers_equal "Jellyfin again" answers-again.txt "answers equal Ferrofin's before the stop"
+      refreshed
+    fi
   fi
   stopped "Jellyfin again" jellyfin-again.log
   if [ -n "$ran" ]; then   # an empty log fails here rather than passing unread

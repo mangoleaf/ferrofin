@@ -1,8 +1,9 @@
 # Round trip: back to Jellyfin
 
 Answers one question: **does the latest Jellyfin release start on what Ferrofin leaves behind, with
-everything the user did in Ferrofin?** It is the proof the way back is built against. Until it passes on
-every route, adoption stays one-way in every document.
+everything the user did in Ferrofin?** It is the proof the way back is built against: what the documents say
+about going back to Jellyfin ([`docs/INSTALL.md`](../../docs/INSTALL.md#going-back-to-jellyfin)) is what a pass
+covers, below, and no more.
 
 Each route copies a pristine synthetic fixture. Ferrofin adopts and scans the copy, a scripted usage
 stage changes it, and Ferrofin stops. Then `ferrofin-server export-jellyfin` from the image under test
@@ -21,7 +22,7 @@ are compared with Ferrofin's.
 | `12.4-debian` | a 12.4 first run in a Debian package's layout (`/var/lib/jellyfin`, `/etc/jellyfin`; 12.2.0) | `/var/lib/ferrofin`, its configuration at `/etc/ferrofin` | runs no migration; the export reads Ferrofin's two directories and writes the docker layout, the only one it writes |
 | `native` | none: Ferrofin's own first start on an empty directory, which never came from Jellyfin, seeded through the API as each fixture's Jellyfin is (`gates/adoption/synthetic_fixture.py`), with a non-default HTTP port, throttling on and a custom cast receiver, and a decoy `data/library.db.old` written once it stops; its database is `ferrofin.db` | `/data` | runs no migration: a database with no Jellyfin history is exported with exactly the history a fresh install records (105 ids, the code migrations as applied), so the settings and rows Jellyfin's code migrations would reset or import stay as Ferrofin left them; Jellyfin serves on the exported port. Before Jellyfin starts on it, the version-drift guard (`stage_drift.sh`) starts the same release on an empty directory and fails when the history that fresh install records is not the one the export wrote: a release that adds a migration the exporter does not classify fails there, by name |
 | `10.11.11-messy`, `12.4-messy` | `messy.py`'s copies of `jellyfin-10.11.11` and `jellyfin-12.4-from-123`, with the rows of shapes no API makes (10.11.11, 12.2.0), on `media-messy/` | `/data` | as on its source's route |
-| `10.11.11-scale` | `scale.py`'s copy of `jellyfin-10.11.11`, cloned up to 40,000 items (10.11.11), on `media-scale/` | `/data` | as on the `10.11.11` route; the time each stage took and the export's size are on its line, recorded, not gated. Ferrofin adopts it and stops with no scan and no usage stage, and Jellyfin starts, stops and starts again with no playlist refresh, answers, Live TV check, probes or scan ([Stages and checks](#stages-and-checks) lists what runs): the clones' files are hard links to their templates', so a scan re-identifies and re-extracts every clone, which measures the fixture rather than the way back (the adoption gate scans it neither). Jellyfin's time on its line covers both starts and the copies and row diffs of its windows. It needs a few GB free under the run directory (the export alone came to 1.6 GB on the development host, and a failed route keeps four copies of its database, about 270 MB each) and, unlike the adoption gate's scale row, checks no free space first |
+| `10.11.11-scale` | `scale.py`'s copy of `jellyfin-10.11.11`, cloned up to 40,000 items (10.11.11), on `media-scale/` | `/data` | as on the `10.11.11` route; the time each stage took and the export's size are on its line, recorded, not gated. Ferrofin adopts it and stops with no scan and no usage stage, and Jellyfin starts, stops and starts again with no playlist refresh, answers, Live TV check, probes, scan or full refresh ([Stages and checks](#stages-and-checks) lists what runs): the clones' files are hard links to their templates', so a scan re-identifies and re-extracts every clone, which measures the fixture rather than the way back (the adoption gate scans it neither). Jellyfin's time on its line covers both starts and the copies and row diffs of its windows. It needs a few GB free under the run directory (the export alone came to 1.6 GB on the development host, and a failed route keeps four copies of its database, about 270 MB each) and, unlike the adoption gate's scale row, checks no free space first |
 
 The routes are in [`routes.sh`](routes.sh): one record per route, every fixture `build-fixtures.sh` builds, with
 everything that makes a route differ in its own fields (its fixture, the generation Ferrofin adopts it as, the
@@ -119,7 +120,7 @@ Settings (environment), each a whole number of seconds:
 | Setting | Default | What |
 |---|---|---|
 | `ROUNDTRIP_READY_TIMEOUT` | 300 | how long a server may take to answer after its start |
-| `ROUNDTRIP_SCAN_TIMEOUT` | 600 | how long a library scan, the export, Jellyfin's startup tasks at either start (and Ferrofin's on the scale route), the tasks after its scan, its playlists' refresh, Jellyfin's answers, its probes or a window's row diff may take (the adoption gate's scan timeout); five times that bounds the whole usage stage (two scans, each followed by a settle, and the probes) |
+| `ROUNDTRIP_SCAN_TIMEOUT` | 600 | how long a library scan, the export, Jellyfin's startup tasks at either start (and Ferrofin's on the scale route), the tasks after its scan, its playlists' refresh, its libraries' full refresh, Jellyfin's answers, its probes or a window's row diff may take (the adoption gate's scan timeout); five times that bounds the whole usage stage (two scans, each followed by a settle, and the probes) |
 | `ROUNDTRIP_STOP_TIMEOUT` | 60 | how long a server is given to stop after TERM before docker kills it |
 | `ROUNDTRIP_DOCKER_TIMEOUT` | 120 | how long any other docker call may take (a stop gets `ROUNDTRIP_STOP_TIMEOUT` more) |
 
@@ -164,6 +165,8 @@ Settings (environment), each a whole number of seconds:
 | | it ran no migration | it began a migration (`Perform migration`): its first start applied every one it runs, so a second that runs one repairs something ([`checks_boot.py`](checks_boot.py) `quiet`). Jellyfin's start has no other repair; anything else a second start changes shows in its row diff, the next check |
 | | every row its start changed is explained | as for its first start, from the file its first start left to the end of its second start |
 | | answers equal Ferrofin's before the stop | `answers-again.txt` differs from `oracle.txt`, as above |
+| | every library's full metadata refresh completes | last of all: a library's folder row (`CollectionFolder`) has not had its `DateLastRefreshed` moved, or `/Library/VirtualFolders` has not reported every library's `RefreshStatus` `Idle` on two polls in a row, within `ROUNDTRIP_SCAN_TIMEOUT` of `POST /Items/{id}/Refresh?Recursive=true&metadataRefreshMode=FullRefresh&imageRefreshMode=None` (jellyfin-web's "Refresh metadata" on a library, replacing nothing, for the metadata only; `Recursive` is no parameter of the endpoint and only mirrors the web client's request) sent for every library it lists ([`api.py`](api.py) `refresh-libraries`); or no item but the libraries' folder rows and their folders had its `DateLastRefreshed` moved by then (a refresh that reached no library's content); or it lists no library, or a library with no folder row in its database; or a refresh request is refused or unanswered. A full refresh saves every item it reaches, probes every file again and scores each item's parental rating again (`MetadataService.RefreshMetadata`, `BaseItem.OnMetadataChanged`), which a scan does only to the items it finds changed. It comes after the last answers: it changes some of them as it does on a database of Jellyfin's own (a book's author, which only a full refresh reads), so no answers follow it |
+| | every row its full refresh changed is explained | the same, from after its answers to the end of the full refresh: whatever Jellyfin's own save of every item rewrites of the rows the export left, an `InheritedParentalRatingValue` or `InheritedParentalRatingSubValue` among them |
 | | it stops cleanly | as for its first start |
 | | no ERR or FTL outside the allowlist | an error entry outside `ALLOWED` in its whole log |
 | | integrity_check and foreign_key_check | as for its first start |
@@ -173,21 +176,23 @@ fails, the route stops there, and only a Jellyfin that answered is started again
 answers of Ferrofin's to compare, and no scan (the scale route's line in the routes table says why), so Jellyfin's
 checks there are its starts, their logs, the rows its start, the rest until its stop and its second start changed,
 its stops and its file; the playlist refresh, the answers, the Live TV check, the probes, the scan with its row diff
-and its counts, and the library rows do not run.
+and its counts, the library rows and the full refresh with its row diff do not run.
 
 What a pass covers: after its first start, its playlists' full refresh and its first library scan, and after a
 second start on the same file, the Jellyfin release under test answers as Ferrofin did before its stop, serves the
-files its database lists, keeps every item and library, and changes no row the allowlist does not explain.
+files its database lists, keeps every item and library, and changes no row the allowlist does not explain; and a full
+metadata refresh of every library after that changes no row the allowlist does not explain either.
 
 ### The row diff and the allowlist
 
 Jellyfin's database is copied (`checks_db.py snapshot`, SQLite's backup, which a running server does not tear) at the
 end of each window: its start (from the export as written), the gate's requests (playlist refresh, answers, the Live
-TV check with its guide refresh, probes), its scan, the rest until its stop, and its second start. Each window's copy
-is compared with the one before it, table by table, every column as stored (text byte for byte whatever its collation,
-numbers by value), so a rewrite to another casing or form shows. A row is keyed by its primary key: one only before is
-removed, one only after added, one in both changed, with the columns that changed. `BaseItemImageInfos`, which
-Jellyfin re-inserts under a new `Id` on every save, is also paired by item, type and path (`checks_db.py` `NATURAL`).
+TV check with its guide refresh, probes), its scan, the rest until its stop, its second start, and the full refresh of
+every library after the answers there. Each window's copy is compared with the one before it, table by table, every
+column as stored (text byte for byte whatever its collation, numbers by value), so a rewrite to another casing or
+form shows. A row is keyed by its primary key: one only before is removed, one only after added, one in both changed,
+with the columns that changed. `BaseItemImageInfos`, which Jellyfin re-inserts under a new `Id` on every save, is also
+paired by item, type and path (`checks_db.py` `NATURAL`).
 
 Every change must be explained by an entry of [`allowlist.py`](allowlist.py) `RULES`: the windows it applies in,
 the table, the change, for a changed row the columns it may change (for a number, within a relative tolerance;
@@ -203,39 +208,51 @@ write), `checked` (a change another check judges one by one, the migrations its 
 Ferrofin in between, makes the same change, the control below) and `allowlisted` (a difference the owner accepted,
 or an audit verdict). The gate's own writes are told apart from Jellyfin's in two
 ways: by window (the playlist refresh, answers, Live TV check and probes run only in the "gate's requests" window, and
-the answers again in "until its stop"; the start, scan and second start windows have no request of the gate's but its
-polls of the scheduled tasks and the scan's own `POST /Library/Refresh`), and by the `gate` entries, which apply only
-in those two windows and only to the accounts and devices the answers sign in (`answers.GATE_USERS`,
-`answers.DEVICE_ID`). A change the gate's requests caused Jellyfin to make, such as a playlist refresh rewriting a
-playlist row, is Jellyfin's and must be explained like any other.
+the answers again in "until its stop"; the start, scan, second start and full refresh windows have no request of the
+gate's but its polls of the scheduled tasks and the libraries and the scan's and refresh's own requests), and by the
+`gate` entries, which apply only in those two windows and only to the accounts and devices the answers sign in
+(`answers.GATE_USERS`, `answers.DEVICE_ID`). A change the gate's requests caused Jellyfin to make, such as a
+playlist refresh rewriting a playlist row, is Jellyfin's and must be explained like any other.
 
 The entries today are the artefact rules, each pointing at the upstream code that writes it (the save and refresh
-stamps only in the first start's windows: a second start that saves or refreshes an item fails); two `jellyfin-alone`
-entries, in the gate's requests only, for what Jellyfin does when the gate refreshes every playlist in full (each
-playlist's collage drawn again, so its image row's `DateModified` is new; and the runtime of the two playlists the
-fixtures seeded with a stale `80000000` summed again from their members: every other playlist's runtime is judged,
-the ones Ferrofin made or emptied among them); and three owner decisions: a trickplay `TrickplayInfos.Bandwidth`
-within 5% (gl-1596, every window), `DateLastSaved` on guide programmes (gl-1628, within the general `DateLastSaved`
-rule) and Jellyfin's own BlurHash of an image whose hash it measures again, at the gate's requests or its scan
+stamps only in the first start's windows and the full refresh: a second start that saves or refreshes an item fails);
+two `jellyfin-alone` entries, in the gate's requests only, for what Jellyfin does when the gate refreshes every
+playlist in full (each playlist's collage drawn again, so its image row's `DateModified` is new; and the runtime of
+the two playlists the fixtures seeded with a stale `80000000` summed again from their members: every other playlist's
+runtime is judged, the ones Ferrofin made or emptied among them); the full refresh's `jellyfin-alone` entries, in its
+window only, each for a change Jellyfin 12.4's own full refresh makes to the same rows of its own database (the
+"Jellyfin alone" control below, `allowlist.ALONE`): a library's and a photo album's collage drawn again; a video's
+`TotalBitrate` and its streams' fields stored as 12.4's probe gives them (`NULL` where the fixtures' releases stored
+`0` or a value); an extra that held no rating of its own given its owner's title metadata and so its owner's parental
+score, as upstream's refresh of the owner copies it (the only inherited score the window changes on any route; any
+other `InheritedParentalRatingValue` or `InheritedParentalRatingSubValue` it changes is unexplained); a season dated
+and an artist given genres from its children; a book's description and author, which only a full refresh reads; a
+track's artists linked as its people; a library's folders given the library as an ancestor; a box set's members
+numbered again from 0; and, on the messy fixtures, the people rows seeded with a case-only duplicate name dropped from
+a movie, as its NFO names its people; and three owner decisions: a trickplay `TrickplayInfos.Bandwidth` within 5%
+(gl-1596, every window), `DateLastSaved` on guide programmes (gl-1628, within the general `DateLastSaved` rule) and
+Jellyfin's own BlurHash of an image whose hash it measures again, at the gate's requests, its scan or the full refresh
 (gl-1058, recorded in the relations ledger: a hash on both sides, so a missing one filled in, or one lost, is not
 covered). A difference with neither an owner decision nor an audit verdict gets no entry: it is a bug, filed, and the
 route stays red until it is fixed. An entry's `where` may name `ItemType` on a table with an `ItemId`: the
 `BaseItems.Type` of the row's item, read from either copy (none when neither holds it). The other differences the
 owner accepted, and the rows the audits recorded as Jellyfin bugs not ported, change no row in any window of the
-matrix's routes today, so they have no entry: a summed `MusicArtist` runtime (gl-1594), extras copying their owner's
-metadata after its refresh (gl-1595), a container's own play state cleared (gl-1064), an EXIF UserComment's character
-set (gl-1613) and the EXIF fields of WebP and AVIF photos (gl-1614), no sidecar for a playlist file (gl-1915), stored
-artists keeping their ids (gl-1928), and the scan's pruning hold (gl-1929). No route shows the `PLACEHOLDER` row's
-`CleanName` either, which a database an earlier Ferrofin created keeps (gl-1585's fix converges only the databases
-that had not filled it yet, as its comment on gl-1552 says): no route's source is one, and it is no accepted
-divergence, so a route that showed it would stay red on it. The `native` route, whose library rows Ferrofin wrote
-from scratch, stops at its export until gl-1969 is fixed (its tables' column order and `AUTOINCREMENT`; a scratch run
-that ignored the schema difference reached Jellyfin and showed none of them either), and the scale route runs no
-scan. One gets an entry, citing its decision, when a route shows its row. An entry is checked before every run
-(`allowlist.py check --schema "$RT_SCHEMA"`; `run.sh` refuses a run when one fails): it names a table and columns
-Jellyfin's schema has, a window, change and kind the file knows, and a cause (an `allowlisted` one naming its issue,
-a `jellyfin-alone` one the run of Jellyfin alone), a tolerance only on a number, JSON keys only on text, `becomes`
-only on a changed row, and a name of its own, which the row diff's files use.
+matrix's routes today, so they have no entry: a summed `MusicArtist` runtime (gl-1594), a container's own play state
+cleared (gl-1064), an EXIF UserComment's character set (gl-1613) and the EXIF fields of WebP and AVIF photos
+(gl-1614), no sidecar for a playlist file (gl-1915), stored artists keeping their ids (gl-1928), and the scan's
+pruning hold (gl-1929). Extras copying their owner's metadata after its refresh (gl-1595) shows only as Jellyfin's own
+fill in the full refresh, which `extra-from-owner` and `extra-genres` explain as Jellyfin alone makes it: on the
+adopted routes Ferrofin keeps a fixture's extra as Jellyfin left it, and on the native route Jellyfin's refresh gives
+the extra what Ferrofin's first scan gave it. No route shows the `PLACEHOLDER` row's `CleanName` either, which a
+database an earlier Ferrofin created keeps (gl-1585's fix converges only the databases that had not filled it yet, as
+its comment on gl-1552 says): no route's source is one, and it is no accepted divergence, so a route that showed it
+would stay red on it. The `native` route, whose library rows Ferrofin wrote from scratch, shows none of them either,
+its full refresh included, and the scale route runs no scan and no full refresh. One gets an entry, citing its
+decision, when a route shows its row. An entry is checked before every run (`allowlist.py check --schema
+"$RT_SCHEMA"`; `run.sh` refuses a run when one fails): it names a table and columns Jellyfin's schema has, a window,
+change and kind the file knows, and a cause (an `allowlisted` one naming its issue, a `jellyfin-alone` one the run of
+Jellyfin alone), a tolerance only on a number, JSON keys only on text, `becomes` only on a changed row, and a name of
+its own, which the row diff's files use.
 `rows-<window>.txt` counts the rows of each table, change and set of columns by the entries that explained them (each
 by its kind and name; the `.jsonl.gz` gives every change the name, kind and cause of each), so an entry that never
 appears there explained nothing in that window.
@@ -247,8 +264,9 @@ python3 gates/roundtrip/checks_db.py rows --window scan --before <route>/db/capt
   --after <route>/db/scanned.db --out /tmp/rows-scan.txt
 ```
 
-The windows' copies are `export`, `started`, `captured`, `scanned`, `stopped` and `restarted` (`stop` compares
-`scanned`, or `started` on the scale route, with `stopped`; `restart` compares `stopped` with `restarted`).
+The windows' copies are `export`, `started`, `captured`, `scanned`, `stopped`, `restarted`, `answered` and
+`refreshed` (`stop` compares `scanned`, or `started` on the scale route, with `stopped`; `restart` compares `stopped`
+with `restarted`; `refresh` compares `answered`, taken after the second start's answers, with `refreshed`).
 Metadata refreshes a scan queues are no scheduled task, so one still running when the scan's tasks have settled
 lands in the next window.
 
@@ -296,11 +314,18 @@ is part of a run; they are done by hand when the history rule, the checks above 
 - **Jellyfin alone** (the evidence of the `jellyfin-alone` entries): boot the image `run.sh` runs for Jellyfin on a
   copy of a fixture (`jellyfin-10.11.8`, `jellyfin-12.4-from-123`) with the fixtures' `media/` at `/media`, and take
   the windows the route takes, with no Ferrofin in between: `api.py settle`, `checks_db.py snapshot`, `api.py
-  refresh-playlists`, a snapshot, `api.py scan` and `settle`, a snapshot, then `checks_db.py rows` over each pair. On
+  refresh-playlists`, a snapshot, `api.py scan` and `settle`, a snapshot, a stop and a snapshot, a second start and
+  `settle`, a snapshot, `api.py refresh-libraries`, a snapshot, then `checks_db.py rows` over each pair. On
   both fixtures the playlists' refresh draws every playlist's collage again and changes the same two playlists'
   `RunTimeTicks` (`80000000` to `320000000` and to `160000000`) as on the route; it also derives the private
   playlist's rating from its members, which the route's usage stage removes first. The 12.4 fixture's scan changes
-  nothing.
+  nothing. The full refresh's entries rest on the same run on a copy of every route's fixture but the scale one's (the
+  messy ones on `media-messy/`), `jellyfin-12.4-fresh` standing for the native and Debian-layout routes (allowlist.py
+  `ALONE`): on each, the full refresh makes to Jellyfin's own rows the changes those entries explain on that route,
+  but those a fresh install's own first scan already made (the probe's bitrates and streams, the book's reader, the
+  tracks' people, the box set's renumbering), and only the messy fixtures drop their seeded case-duplicate people; on
+  `jellyfin-10.11.11-messy` Jellyfin fills the extra from its owner already at its scan, as its messy extras change
+  the owner's set. The refresh took 8 to 9 s on each fixture, and the gate's refresh window 8 to 12 s a route.
 - **Every id recorded:** in a scratch copy of the repository's `gates/`, never in a commit, have
   `export_stage` insert every row of `crates/ferrofin-db/tests/data/jellyfin-12.4-fresh-history.tsv` the
   history lacks into `$dst/jellyfin/data/jellyfin.db` after the export (`INSERT OR IGNORE`). Jellyfin then runs none of its code migrations, and
@@ -403,7 +428,8 @@ shares <owner> <playlist> = <user>:<can edit 0|1>,…            synthetic-adult
                                                                 has no web session of the owner's
 entries <owner> <playlist> = <item names>                      those playlists' items in their order, as the owner
                                                                 asks, "-" for none
-item <name> lock=<0|1> fields=<locked fields> overview=<n>     the probed account's movies, by name
+item <name> lock=<0|1> fields=<locked fields> overview=<n>     the probed account's movies, by name, and each one's
+     custom=<rating>                                            custom rating ("-" for none)
 video <name> sources=<n> parts=<n>                             each of them: its media sources (its versions) and
                                                                 its additional parts
 videos <names>                                                 the videos the probed account lists that are no
@@ -440,11 +466,12 @@ times `ROUNDTRIP_SCAN_TIMEOUT`. The actions, each checked in the answers it lead
 - add a library and remove the copy's home-videos library;
 - scan the library and let the server settle, so the metadata refreshes those changes queued (no
   scheduled task shows them) have run before anything they could undo;
-- rename the playlist, edit and lock a movie's metadata, give the collection a primary image, and change one
-  setting of each document the `config` lines compare from its default (`usage.SETTINGS`: the library monitor's
-  delay, a transcode quality, UDP discovery, the sign-in disclaimer, how a new file's date added is read, NFO extra
-  thumbs), so an export that loses a document, or a Jellyfin that cannot read one and falls back to its defaults,
-  answers otherwise (the library the stage adds turns its realtime monitor off, which its `virtualfolder` line shows);
+- rename the playlist, edit and lock a movie's metadata (giving it a custom rating, whose parental score Jellyfin's
+  full refresh scores again), give the collection a primary image, and change one setting of each document the
+  `config` lines compare from its default (`usage.SETTINGS`: the library monitor's delay, a transcode quality, UDP
+  discovery, the sign-in disclaimer, how a new file's date added is read, NFO extra thumbs), so an export that loses
+  a document, or a Jellyfin that cannot read one and falls back to its defaults, answers otherwise (the library the
+  stage adds turns its realtime monitor off, which its `virtualfolder` line shows);
 - delete the second playlist and collection: the copy's media is mounted read-only, so the items the
   stage deletes are these, whose files live in the data directory;
 - remove every share of the playlist synthetic-adult shared in Jellyfin (the fixtures' `Synthetic mixed
@@ -480,7 +507,7 @@ One file per stage and per check family, so later work adds files instead of gro
 | [`stage_jellyfin.sh`](stage_jellyfin.sh) | the Jellyfin stage |
 | [`routes.sh`](routes.sh) | the routes |
 | [`lib.sh`](lib.sh) | run ids, names, containers, ports and the comparison |
-| [`api.py`](api.py) | the HTTP client, the library scan, the settle and the playlists' refresh |
+| [`api.py`](api.py) | the HTTP client, the library scan, the settle, the playlists' refresh and the libraries' full refresh |
 | [`usage.py`](usage.py) | the usage stage |
 | [`answers.py`](answers.py) | the answers both servers give |
 | [`checks_boot.py`](checks_boot.py) | Jellyfin's log |
@@ -511,7 +538,8 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
   - a Jellyfin whose copy lost a write (the comparison fails), one whose playlist refresh shares a
     playlist again (the comparison fails on its `shares` line), one that never answers (given up at the
     deadline) and one that exits (named with its status);
-  - a Jellyfin whose scan removes an item (its row diff and its counts fail, and its copies stay), one killed
+  - a Jellyfin whose scan removes an item (its row diff and its counts fail, and its copies stay), one whose full
+    refresh scores the libraries' parental rating again (its row diff fails naming the score), one killed
     at its stop, one that logs an error after its startup, one whose second start migrates (each named), and
     an export that leaves a table of Ferrofin's, misses one in its loss report (Jellyfin never boots) or loses
     the settings (every answers comparison fails);
@@ -535,7 +563,8 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
   Jellyfin's answers; the fake server answers its Live TV calls, so every route above runs it.
 - The same fake server, in process, exercises `usage.py` and `answers.py` (a lost write included, a copy
   with no shared playlist or no stale `playlist.xml`, an owner with no session, the versions split and merged,
-  the emptied playlist, a playlist the played filter returns) and `api.py`'s settle and playlist refresh (waited
-  for, never landing, another mode, no playlist at all).
+  the emptied playlist, a playlist the played filter returns) and `api.py`'s settle, playlist refresh (waited
+  for, never landing, another mode, no playlist at all) and libraries' full refresh (waited for until every library
+  is idle again, never landing, never idle, stamping no item but the folders, no library or no folder row).
 - `tests/roundtrip.bats` also runs the 10.11.8 route with an export that leaves to run a code migration the
   export records as applied: it fails, naming it.

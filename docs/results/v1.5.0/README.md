@@ -257,7 +257,7 @@ Ferrofin **v1.5.0** against **Ferrofin v1.4.1** (`ghcr.io/mangoleaf/ferrofin:v1.
 
 ## Adopting an existing Jellyfin database
 
-Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.5.0** (commit `961c0b412329`, 2026-11-08): **21 of 21 passed**. Adoption is one-way; see [Migrating from Jellyfin](../../../README.md#migrating-from-jellyfin).
+Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.5.0** (commit `961c0b412329`, 2026-11-08): **21 of 21 passed**. See [Migrating from Jellyfin](../../../README.md#migrating-from-jellyfin).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./adoption-dark.svg">

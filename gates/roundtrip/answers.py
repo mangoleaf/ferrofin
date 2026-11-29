@@ -48,7 +48,9 @@ The lines (README.md, "The usage-stage contract"):
                                                                    owner's
     entries <owner> <playlist> = <item names>                     those playlists' items in their order, as the
                                                                    owner asks, "-" for none
-    item <name> lock=<0|1> fields=<locked fields> overview=<n>    the smoke user's movies, by name
+    item <name> lock=<0|1> fields=<locked fields> overview=<n> custom=<rating>
+                                                                   the smoke user's movies, by name ("-": no custom
+                                                                   rating)
     video <name> sources=<n> parts=<n>                            each of them: its media sources (its versions) and
                                                                    its additional parts
     videos <names>                                                the videos the smoke user lists that are no movie
@@ -332,7 +334,8 @@ def movie_lines(server, user_id):
             out.append(f"item {movie.get('Name')} error={status}")
             continue
         out.append(f"item {item.get('Name')} lock={flag(item.get('LockData'))} "
-                   f"fields={','.join(sorted(item.get('LockedFields') or [])) or '-'} overview={len(item.get('Overview') or '')}")
+                   f"fields={','.join(sorted(item.get('LockedFields') or [])) or '-'} overview={len(item.get('Overview') or '')} "
+                   f"custom={item.get('CustomRating') or '-'}")
         status, parts = server.send("GET", f"/Videos/{movie.get('Id')}/AdditionalParts?{by_user}")
         parts = parts.get("TotalRecordCount") if status == 200 and isinstance(parts, dict) else f"error={status}"
         out.append(f"video {item.get('Name')} sources={len(item.get('MediaSources') or [])} parts={parts}")

@@ -9,6 +9,8 @@ already waits for a library scan the way the adoption gate does; this adds reque
     api.py settle --base-url URL --data-dir DIR [--timeout S]   wait until no scheduled task is running
     api.py refresh-playlists --base-url URL --data-dir DIR [--timeout S]
                                                                a full metadata refresh of every playlist, waited for
+    api.py refresh-libraries --base-url URL --data-dir DIR [--timeout S]
+                                                               a full metadata refresh of every library, waited for
 
 Exit status 0 when done, 1 with one line on stdout saying why not.
 """
@@ -30,9 +32,12 @@ import metadata  # noqa: E402  (gates/adoption/metadata.py: Api, CheckError)
 CheckError = metadata.CheckError
 #: A playlist's stored type in BaseItems.
 PLAYLIST = "MediaBrowser.Controller.Playlists.Playlist"
+#: A library's folder row's stored type in BaseItems, and its folders', which its refresh stamps before their children.
+LIBRARY = "MediaBrowser.Controller.Entities.CollectionFolder"
+FOLDERS = (LIBRARY, "MediaBrowser.Controller.Entities.Folder")
 #: How long one request may take, in seconds, before the server counts as not answering it.
 REQUEST_SECONDS = 30
-#: How often a wait polls the scheduled tasks or the playlists' refresh, in seconds.
+#: How often a wait polls the scheduled tasks, or the playlists' or the libraries' refresh, in seconds.
 POLL_SECONDS = 2
 
 
@@ -122,10 +127,58 @@ class Server(metadata.Api):
                 raise CheckError(f"{len(waiting)} of {len(before)} playlists were not refreshed after {timeout:.0f} s")
             time.sleep(interval)
 
+    def refresh_libraries(self, db, timeout, interval=POLL_SECONDS):
+        """A full metadata refresh of every library /Library/VirtualFolders lists, replacing nothing, for the metadata
+        only, as the playlists' (refresh_playlists): a full refresh saves every item it reaches, probes every file again
+        and scores each item's parental rating again (MetadataService.RefreshMetadata, BaseItem.OnMetadataChanged).
+        No task shows it, so it is waited for in two steps: each library's folder row in the copy's database `db` has a
+        new DateLastRefreshed, which its queued refresh saves before it refreshes the library's children
+        (ProviderManager.RefreshItem); then /Library/VirtualFolders reports every library's RefreshStatus Idle on two
+        polls in a row (Active while its folders' children are refreshed, Queued while it waits its turn:
+        LibraryManager.GetVirtualFolderInfo). A copy with no library, a library with no folder row, or a refresh that
+        stamped no item but the folders is a reason: the window would show nothing having refreshed nothing."""
+        def libraries():
+            found = self.request("/Library/VirtualFolders")
+            if not isinstance(found, list) or not all(isinstance(f, dict) for f in found):
+                raise CheckError("the library list is not a list")
+            return found
+
+        def stamps():
+            """{item id: (its type, its DateLastRefreshed)} of every item."""
+            with closing(metadata.connect(db)) as conn:
+                return {metadata.item_id(key): (kind, stamp) for key, kind, stamp in conn.execute(
+                    'SELECT "Id", "Type", "DateLastRefreshed" FROM "BaseItems"')}
+        keys = [str(f.get("ItemId") or "") for f in libraries()]
+        if not keys:
+            raise CheckError("the copy has no library to refresh")
+        before = stamps()
+        if missing := [key or "?" for key in keys if before.get(key, ("",))[0] != LIBRARY]:
+            raise CheckError(f"{len(missing)} of {len(keys)} libraries have no folder row in the copy's database")
+        for key in keys:   # Recursive is no parameter of the endpoint: it only mirrors jellyfin-web's request
+            self.request(f"/Items/{key}/Refresh?Recursive=true&metadataRefreshMode=FullRefresh&imageRefreshMode=None",
+                         method="POST")
+        deadline, idle = time.monotonic() + timeout, 0
+        while True:
+            after = stamps()
+            waiting = [key for key in keys if key in after and after[key] == before[key]]
+            reached = any(kind not in FOLDERS and key in after and after[key][1] != stamp
+                          for key, (kind, stamp) in before.items())
+            busy = [f for f in libraries() if f.get("RefreshStatus") != "Idle"]
+            idle = idle + 1 if not waiting and reached and not busy else 0
+            if idle == 2:
+                return
+            if time.monotonic() >= deadline:
+                if waiting:
+                    raise CheckError(f"{len(waiting)} of {len(keys)} libraries were not refreshed after {timeout:.0f} s")
+                if not reached:
+                    raise CheckError(f"the libraries' refresh stamped no item but their folders after {timeout:.0f} s")
+                raise CheckError(f"{len(busy)} of {len(keys)} libraries were still refreshing after {timeout:.0f} s")
+            time.sleep(interval)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("mode", choices=("scan", "settle", "refresh-playlists"))
+    parser.add_argument("mode", choices=("scan", "settle", "refresh-playlists", "refresh-libraries"))
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--timeout", type=float, default=600)   # seconds a wait may take; the stages pass SCAN_TIMEOUT
@@ -136,6 +189,8 @@ def main(argv=None):
             server.scan(args.timeout)
         elif args.mode == "refresh-playlists":
             server.refresh_playlists(database(args.data_dir), args.timeout)
+        elif args.mode == "refresh-libraries":
+            server.refresh_libraries(database(args.data_dir), args.timeout)
         else:
             server.settle(args.timeout)
     except CheckError as error:

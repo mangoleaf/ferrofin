@@ -977,6 +977,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// whose operations have no row of their own yet, when the progressive body
 /// they answer with ends, and how many jobs ffmpeg may run for them and the
 /// HLS routes;
+/// `stream-media-source` is which media source a request on the stream, HLS
+/// and universal audio routes reads, whose operations have no row of their own
+/// yet;
 /// `stream-parameter-patterns` is which container, codec and level values the
 /// HLS and stream routes refuse before their action runs, whose operations
 /// have no row of their own yet;
@@ -1029,6 +1032,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "websocket-streams",
     "scan-failure-isolation",
     "progressive-transcode",
+    "stream-media-source",
     "stream-parameter-patterns",
     "transcode-arguments",
     "trickplay-extraction",
@@ -1612,7 +1616,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    DateLastRefreshed, a new item with no row takes its descendants along, a \
                    refresh of an item or folder ends with that item's own failure) and \
                    scan_item (the row is saved unstamped, and its stamp written after what \
-                   hangs off it, unless a cancel cut that short) \
+                   hangs off it, unless a cancel cut that short; a stored album records the \
+                   children-derived tags its save owes, FerrofinPendingChildMetadata, before \
+                   the first write, and the music pass, refresh_music, clears the record once \
+                   it has derived them, so a scan stopped between the two leaves the next scan \
+                   to derive them) \
                    ← parent_row (a failed read counts as \
                    no row, once per pass) ← sync_series_name (FindSeriesName), \
                    sync_season_name, remember_series_folder, locale_parent (GetParents, \
@@ -1632,14 +1640,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPreferredMetadataLanguage, GetPreferredMetadataCountryCode, GetParents), \
                    MediaBrowser.Providers/Manager/ProviderManager.cs (RefreshItem), \
                    MediaBrowser.Providers/Manager/MetadataService.cs (RefreshMetadata, \
-                   UpdatePremiereDate), \
+                   BeforeSave, UpdateMetadataFromChildren, UpdatePremiereDate), \
+                   MediaBrowser.Controller/Entities/Audio/MusicAlbum.cs \
+                   (RefreshAllMetadataInternal), \
+                   MediaBrowser.Providers/Music/AlbumMetadataService.cs \
+                   (UpdateMetadataFromChildren), \
                    MediaBrowser.Controller/Entities/TV/Season.cs (FindSeriesName, GetLookupInfo, \
                    Series, GetEpisodes), \
                    MediaBrowser.Providers/TV/SeasonMetadataService.cs \
                    (EnableUpdatingPremiereDateFromChildren, GetChildrenForMetadataUpdates), \
                    MediaBrowser.Controller/Entities/BaseItem.cs (GetParentalRatingScore) and \
                    MediaBrowser.Providers/TV/EpisodeMetadataService.cs (BeforeSaveInternal)",
-        date: "2026-11-15",
+        date: "2026-11-27",
         divergences: &[
             "An item whose parent chain cannot be read is scored from its own rating and \
              country, an ancestor's custom rating not counting, else takes the score stored on \
@@ -1673,6 +1685,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A new item that fails before its first save has no row until the next scan, \
              where upstream's CreateItems and first-refresh save keep one, so a new folder \
              that fails takes its descendants with it for this scan.",
+            "A stored album the walk saved for a change of its own (a new local image) shows \
+             that change with its old children-derived tags until its music pass derives \
+             them, and until the next scan's music pass when the scan stops first, where \
+             upstream validates the image and derives the tags in one RefreshMetadata: its \
+             stopped scan has saved neither, and its next scan saves both. Fix path: refresh \
+             an album after its tracks in the walk, as MusicAlbum.RefreshAllMetadata does, so \
+             its save and its derivation are one write (the walk plans an album before its \
+             tracks, which is why the music pass derives it today).",
+            "A track whose refresh changed something does not make its album's refresh a full \
+             one, as MusicAlbum.RefreshAllMetadataInternal does (childUpdateType > None), so \
+             a retagged or added track leaves its album's children-derived tags as they were \
+             until the album's own save or full refresh. Fix path: gl-2002.",
             "A stored folder that fails leaves its children to refresh, where \
              RefreshChildMetadata does not recurse into a folder that threw, because the \
              flat walk has already planned them and a persistent failure on a season must \
@@ -2196,8 +2220,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (BuildLeafIsPlayedFilter), src/Jellyfin.Database/\
                    Jellyfin.Database.Implementations/DescendantQueryHelper.cs \
                    (GetAllDescendantIds) and MediaBrowser.Controller/Entities/Folder.cs \
-                   (IsPlayed)",
-        date: "2026-11-20",
+                   (IsPlayed). And the played state of a folder's played/total counts \
+                   (UnplayedItemCount, PlayedPercentage, Played): item_count_service.rs \
+                   get_played_and_total_count_batch (folder_played_count_query, and \
+                   WHOLE_SERVER_PLAYED_COUNT_SQL for the AggregateFolder), \
+                   get_played_and_total_count and \
+                   get_played_and_total_count_from_linked_children (translate_query.rs \
+                   build_leaf_played_and_total_query), each leaf through push_is_played_by, \
+                   compared with Jellyfin.Server.Implementations/Item/ItemCountService.cs \
+                   (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
+                   DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
+                   counted is not part of this row",
+        date: "2026-11-26",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
@@ -2247,7 +2281,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    grouped view and shadow_view a shadow view (GetNamedView's user overload, \
                    GetShadowView), folders_view and provision_live_tv_view the Folders and \
                    Live TV views (GetNamedView(name, viewType, sortName), \
-                   MetadataService.RefreshMetadata; compared 2026-11-26), reading a library's \
+                   MetadataService.RefreshMetadata; compared 2026-11-26), and queue_view_image \
+                   drawing a grouped or Playlists view's collage in the background through \
+                   dynamic_images.rs DynamicImageKind::UserView, user_view_sources and \
+                   strip_collage_path (DynamicImageProvider: Supports, GetItemsWithImages, \
+                   CreateImage; BaseDynamicImageProvider: FetchAsync, HasChanged, \
+                   GetStripCollageImagePaths, CreateThumbCollage; MetadataService.GetProviders' \
+                   runAllProviders; StripCollageBuilder.BuildThumbCollageBitmap; compared \
+                   2026-11-27, and live against Jellyfin 12.4), reading a library's \
                    options at its \
                    Path expanded as BaseItemMapper.Map expands it \
                    (CollectionFolder.GetLibraryOptions, compared 2026-11-05); handlers/items.rs \
@@ -2322,8 +2363,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              when one is stored without a refresh, as an earlier Ferrofin left them, which \
              upstream leaves alone (it refreshes those two only when new or renamed, and \
              renaming one already refreshed saves only its name here, as upstream's refresh \
-             then has nothing to save). The collage that refresh draws upstream on the \
-             Playlists views and the movies and TV shows grouped views is TODO(gl-1656). It \
+             then has nothing to save). That refresh's collage on a Playlists or grouped \
+             view (DynamicImageProvider) is drawn in the background after the save, with \
+             every provider on the view's first refresh and otherwise behind HasChanged; \
+             its paths are the first window of 500 random items with a local image, where \
+             upstream reads on past a window whose every file fails to decode. A season or \
+             episode the user sees under a series they may not see does not draw that \
+             series, which upstream does (a Jellyfin bug not ported). A TV shows view's \
+             collage is drawn from its series alone, so a season or episode with no series, \
+             which upstream can draw itself, never is. Fix path: gl-2007, a repository \
+             filter for the view's seasons and episodes that have no series. The refresh \
              falls due only where the views are read: on every GET /UserViews (a shadow \
              view only on one naming presetViews), and on the query path when that writes \
              them, so a refresh due while the set stays the same waits for the next GET \
@@ -2430,6 +2479,57 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              OnTranscodeFailedToStart removes the new one, so the files of a restart that \
              fails to start wait for a later job of that output or the daily cleanup. \
              Jellyfin bug not ported (gl-1947).",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "stream-media-source",
+        upstream_file: "Jellyfin.Api/Helpers/StreamingHelpers.cs",
+        upstream_method: "GetStreamingState",
+        ferrofin: "Which media source a request on the /Videos and /Audio stream routes, the \
+                   HLS routes and /Audio/{itemId}/universal reads; the rest of the streaming \
+                   state is not part of this row. ferrofin-traits library.rs \
+                   MediaSourceManager::get_stream_media_source (GetStreamingState's selection: \
+                   with a LiveStreamId the open live stream, \
+                   GetLiveStreamWithDirectStreamProvider; otherwise the source of the job \
+                   TranscodeManager.GetTranscodingJob(PlaySessionId) finds, \
+                   TranscodingJobHandle::media_source_for; otherwise \
+                   GetPlaybackMediaSources(item, null, false, false) and the source \
+                   MediaSourceId names, the first when none is named or it names the item \
+                   itself), reached from apps/ferrofin-server planner.rs resolve_media_source, \
+                   whose job comes from ferrofin-mediaencoding transcoding/manager.rs \
+                   get_transcoding_job_by_session (GetTranscodingJob(string playSessionId), \
+                   ignoring case) over the source start_ffmpeg records (OnTranscodeBeginning, \
+                   MediaSource = state.MediaSource), and from handlers/streaming.rs \
+                   static_source through HlsStreamManager::get_transcoding_job; ferrofin-core \
+                   media_source_manager.rs playback_sources for the nil user \
+                   (MediaSourceManager.GetPlaybackMediaSources with a null User: \
+                   GetStaticMediaSources without its per-user tail, ResolveSymlinkPaths, the \
+                   sources GetDynamicMediaSources adds through LiveTvMediaSourceProvider: a \
+                   channel's tuner sources, or the capture of a video being recorded \
+                   (active_recording_sources, Video.IsActiveRecording), SortMediaSources)",
+        date: "2026-11-26",
+        divergences: &[
+            "A mediaSourceId that names no source, or a playable item left with no source, \
+             answers 404. Upstream's answer comes from an exception, not a check: a GUID naming \
+             no source is a 400 (AttachMediaSourceInfo's ArgumentNullException), a non-GUID a \
+             500 (Guid.Parse) and an empty source list a 500 (mediaSources[0]). Jellyfin bug \
+             not ported, kept from the gl-8 fix. An item that is not IHasMediaSources is a \
+             400, as upstream (GetStaticMediaSources' ArgumentException).",
+            "A mediaSourceId selects its source in any GUID spelling; upstream compares the \
+             string exactly (StringComparison.Ordinal). Clients echo the id they were given, \
+             and an adopted database may hold the hyphenated form.",
+            "A request naming a user reads a running job's source only when the job was \
+             started for that user; with another user's job it reads the sources as if no \
+             job ran. Upstream reads any job's, but here the stream routes hold a request \
+             naming a user to the item and version that user may open (access-filtering, \
+             owner decision 2026-10-31, gl-1090), and another user's job could be for an \
+             item this one may not. A request naming no user reads any job's, as upstream.",
+            "A running job's source is the one the planner resolved. Upstream's StartFfMpeg \
+             first runs AcquireResources, which opens a source that RequiresOpening when no \
+             LiveStreamId is named and re-attaches the job to the opened stream, so a Live TV \
+             transcode started without a LiveStreamId hands later requests of its play \
+             session the opened stream's source there and the unopened tuner source here. \
+             Fix path: gl-1963.",
         ],
     },
     VerifiedSubsystem {
@@ -2986,7 +3086,20 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              refresh change the one cached BaseItem (LibraryManager.GetItemById): an edit \
              made after RefreshWithProviders' MergeData is saved with what the refresh \
              merged, and one made before it is merged by that rule, so an unlocked field \
-             the providers answer can replace it. Fix path: gl-1961.",
+             the providers answer can replace it. Fix path: gl-1968.",
+            "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
+             ProviderManager::lock_item_metadata only after its metadata and image \
+             providers, reads the row, its LockedFields and its ids again, and when an \
+             edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
+             lock) or any other writer changed them since its first read, merges again \
+             onto them with the answers it has (RefreshReplay), fetching nothing; a row \
+             deleted meanwhile is not saved back, and two refreshes of one item run one \
+             after the other (upstream's Identify refresh can run beside the queue's). \
+             Upstream merges onto the cached item \
+             when RefreshWithProviders' fetches return, so an edit made while its image \
+             providers run is saved as the edit wrote it there, and merged by the \
+             refresh's rule here, where an unlocked field the providers answer can \
+             replace it under a replacing mode.",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -9182,10 +9295,6 @@ const RESUME_DIVERGENCES: &[&str] = &[
     "BuildHasDescendantFilter's LinkedChildren arm is not emitted: the only folder kinds \
      the resumable rule applies to are Series and Season (_resumableFolderKinds), which \
      never have linked children, so the arm can never match.",
-    "A resumable Series or Season row's UnplayedItemCount / PlayedPercentage / Played \
-     count each leaf's own played row; v12.4's ItemCountService counts a leaf played \
-     through an alternate version (DescendantQueryHelper.IsPlayedBy). Fix path: the \
-     alternate-version arm in item_count_service's played statements (gl-441).",
     SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
     "The 400 (an API key with no userId, or a value the query binder cannot convert), \
      403 (another user's id without the administrator role) and 404 (a userId naming no \
