@@ -31264,6 +31264,99 @@ mod tests {
         );
     }
 
+    /// gl-2044: the NFO user-data consumer decides on the `UserId` selection
+    /// when the event fires, as `NfoUserDataSaver.OnUserDataSaved` reads
+    /// `GetNfoConfiguration()` before its first await. A rating saved while
+    /// nobody is selected saves nothing, even once a user is selected before
+    /// the rest of the handler runs. The runtime's one blocking thread is held
+    /// until then, so a check behind `tokio::fs` would read the new selection.
+    #[test]
+    fn the_nfo_user_data_consumer_decides_on_the_selection_when_the_event_fires() {
+        use crate::item_repository::FerrofinItemRepository;
+        use crate::item_type_lookup::{ItemTypeLookup, stored_type_name};
+        use crate::media_stream_repository::FerrofinMediaStreamRepository;
+        use crate::people_repository::FerrofinPeopleRepository;
+        use crate::test_support::test_db;
+        use ferrofin_traits::configuration::ServerConfigurationManager as _;
+        use ferrofin_traits::library::UserDataSaveListener as _;
+        use std::future::Future as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = test_db().await;
+            let persistence = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+            let episode = super::Uuid::new_v4();
+            let season = tmp.path().join("Show").join("Season 01");
+            std::fs::create_dir_all(&season).unwrap();
+            persistence
+                .save_items(&[BaseItemEntity {
+                    id: ferrofin_db::store::guid_to_db(episode),
+                    type_: stored_type_name(BaseItemKind::Episode).unwrap().to_owned(),
+                    name: Some("Pilot".into()),
+                    path: Some(
+                        season
+                            .join("Show - S01E01.mkv")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    ..Default::default()
+                }])
+                .await
+                .expect("seed");
+            let configuration = saver_configuration(tmp.path()).await;
+            let options = std::path::PathBuf::from(
+                configuration
+                    .application_paths()
+                    .configuration_directory_path(),
+            )
+            .join("xbmcmetadata.json");
+            std::fs::create_dir_all(options.parent().unwrap()).unwrap();
+            std::fs::write(&options, br#"{"UserId":" "}"#).unwrap();
+            let folders = std::sync::Arc::new(CountingFolders::default());
+            let saver = ferrofin_providers::nfo_save::NfoSaver::new(
+                std::sync::Arc::new(FerrofinItemRepository::new(
+                    db.clone(),
+                    std::sync::Arc::new(ItemTypeLookup::new()),
+                )),
+                persistence,
+                std::sync::Arc::new(FerrofinPeopleRepository::new(db.clone())),
+                std::sync::Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
+                folders.clone(),
+                configuration,
+            );
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let user = super::Uuid::new_v4();
+            let mut event = std::pin::pin!(saver.user_data_saved(
+                user,
+                episode,
+                ferrofin_model::entities::UserDataSaveReason::UpdateUserRating,
+            ));
+            // `notify_saved`'s inline first poll: the moment the event fires.
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(event.as_mut().poll(cx))).await;
+            std::fs::write(&options, format!(r#"{{"UserId":"{user}"}}"#)).unwrap();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            if first.is_pending() {
+                event.await.expect("the event");
+            }
+
+            assert_eq!(folders.counts(), (0, 0), "the save never ran");
+            assert!(
+                matches!(first, std::task::Poll::Ready(Ok(()))),
+                "decided when the event fired"
+            );
+        });
+    }
+
     /// A person's downloaded profile art must be persisted with its real pixel
     /// dimensions (and blurhash), not the `0x0` placeholder `download_images`
     /// returns.
