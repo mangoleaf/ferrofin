@@ -739,7 +739,7 @@ async fn a_series_identify_gives_its_path_less_children_no_ids_of_its_own() {
         replace_all_metadata: true,
         search_result: Some(ferrofin_model::providers::RemoteSearchResult {
             name: Some("Show".to_owned()),
-            provider_ids: Some(std::collections::HashMap::from([(
+            provider_ids: Some(FromIterator::from_iter([(
                 "Tmdb".to_owned(),
                 "1399".to_owned(),
             )])),

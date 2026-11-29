@@ -95,7 +95,9 @@ def ok(status, body, what):
 
 def refresh_guide(server, timeout):
     """Runs the RefreshGuide task and waits until it finished again. A run under way is waited out first: saving
-    a tuner or a guide queues one, and its end, which may be Cancelled, is not this refresh's."""
+    a tuner or a guide queues one, and its end, which may be Cancelled, is not this refresh's. A queued run that
+    takes the task between the read and the start is this refresh: the start leaves a running task alone and answers
+    204 on both servers (ScheduledTasksController.StartTask, TaskManager.Execute)."""
     tasks = server.request("/ScheduledTasks")
     task = next((t for t in tasks if isinstance(t, dict) and t.get("Key") == "RefreshGuide"), None)
     if task is None:
@@ -107,10 +109,8 @@ def refresh_guide(server, timeout):
         last = task.get("LastExecutionResult") or {}
         if task.get("State") == "Idle" and not started:
             before = last.get("EndTimeUtc")
-            status, _ = server.send("POST", f"/ScheduledTasks/Running/{task['Id']}")
-            if status != 400:   # 400: a queued run took the task first; asked again once that one has ended
-                ok(status, None, "starting the guide refresh")
-                started = True
+            ok(*server.send("POST", f"/ScheduledTasks/Running/{task['Id']}"), "starting the guide refresh")
+            started = True
         elif task.get("State") == "Idle" and last.get("EndTimeUtc") != before:
             if last.get("Status") != "Completed":
                 raise api.CheckError(f"the guide refresh ended {last.get('Status')}")

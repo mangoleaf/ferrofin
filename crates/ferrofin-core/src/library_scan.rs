@@ -19,7 +19,7 @@
 
 use ferrofin_traits::providers::ItemUpdateType;
 use ferrofin_util::directory_path::DirectoryPath;
-use ferrofin_util::string_extensions::ordinal_ignore_case_key;
+use ferrofin_util::string_extensions::{equals_ordinal_ignore_case, ordinal_ignore_case_key};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -722,16 +722,16 @@ impl EnrichedView {
 /// lookup and the controller sets them on the item (`SetProviderIds`: each
 /// through `TrySetProviderId`, trimmed and validated).
 fn search_result_ids(result: &RemoteSearchResult) -> Vec<(String, String)> {
-    // A `HashMap` has no order; the lookups read by key, so a stable one keeps
-    // logs and tests deterministic.
-    let mut pairs: Vec<(&str, &str)> = result
-        .provider_ids
-        .iter()
-        .flatten()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    pairs.sort_unstable();
-    ferrofin_providers::metadata_merge::set_provider_ids(pairs)
+    // In the order the result holds them (the posted document's), as
+    // `SetProviderIds` takes upstream's dictionary: of two spellings of one
+    // name, the first spelling stays with the later value (gl-2028).
+    ferrofin_providers::metadata_merge::set_provider_ids(
+        result
+            .provider_ids
+            .iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
 }
 
 /// A series' TMDB id as resolved so far this scan: the direct TMDB match if
@@ -837,7 +837,7 @@ fn recorded_provider_id(cache: &ArtworkCache, id: &str, provider: &str) -> Optio
 /// The numeric `provider` id among `ids`.
 fn provider_id_in(ids: &[(String, String)], provider: &str) -> Option<i64> {
     ids.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(provider))
+        .find(|(key, _)| equals_ordinal_ignore_case(key, provider))
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
@@ -2188,7 +2188,8 @@ pub enum ScanPasses {
     /// Primaries of the music and photo albums, folders and playlists among
     /// them — plus
     /// the library tiles for a library's or the root's refresh, and the user
-    /// root's image for the root's.
+    /// root's image for the root's (for the `AggregateFolder`'s, its own image
+    /// and the playlists of its `PlaylistsFolder` too).
     /// An item or folder refresh over the API, and the library monitor's
     /// refresh of what a changed path belongs to (the watcher, the
     /// webhooks): upstream's `ProviderManager.RefreshItem` runs no post-scan
@@ -2445,6 +2446,11 @@ pub struct ScanRun<'a> {
     /// It validates every library from the root ([`ScanTarget::All`]): a
     /// refresh of the root reaches the user root's image too.
     from_root: bool,
+    /// It is the `AggregateFolder`'s refresh, which reaches the aggregate's
+    /// own image and every playlist in its virtual child, the
+    /// `PlaylistsFolder` (`LibraryManager.CreateRootFolder`,
+    /// `AggregateFolder.GetNonCachedChildren`), as well as the user root's.
+    pub aggregate: bool,
     /// The directory listings the run shares between its items (one per
     /// run, as upstream's validation has one `DirectoryService`); set by
     /// [`LibraryScanner::scan_target`].
@@ -2484,6 +2490,7 @@ impl<'a> ScanRun<'a> {
             edits: None,
             touched: None,
             from_root: false,
+            aggregate: false,
             dirs: None,
         }
     }
@@ -2501,6 +2508,13 @@ impl<'a> ScanRun<'a> {
     #[must_use]
     pub fn with_passes(self, passes: ScanPasses) -> Self {
         Self { passes, ..self }
+    }
+
+    /// This run as the `AggregateFolder`'s refresh, when `aggregate`
+    /// ([`aggregate`](Self::aggregate)).
+    #[must_use]
+    pub fn with_aggregate(self, aggregate: bool) -> Self {
+        Self { aggregate, ..self }
     }
 
     /// This run serving `lane` while it runs.
@@ -2886,6 +2900,13 @@ impl<'a> PathScope<'a> {
         }
     }
 
+    /// Whether this is an item's or a folder's own refresh (`RefreshItem`,
+    /// `RefreshArtist`), which runs on any item, as against the library
+    /// monitor's changed paths.
+    fn is_item_refresh(self) -> bool {
+        self.roots_requested || self.also.is_some()
+    }
+
     /// Whether `item` is an item a refresh was asked for: it stands at a
     /// root. `ProviderManager.RefreshItem` awaits that item's `RefreshMetadata`
     /// with no catch, while `LimitedConcurrencyLibraryScheduler.ProcessItem`
@@ -3252,6 +3273,19 @@ const UNWALKED_FACTS: FileFacts = FileFacts {
     path_rebased: false,
     locations_changed: false,
 };
+
+/// Whether the directory at `path` holds an entry: upstream's
+/// `DirectoryService.IsAccessible`, by which a validation skips a top parent
+/// whose directory is empty or gone (`Folder.cs:400-412`).
+async fn holds_an_entry(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match tokio::fs::read_dir(path).await {
+        Ok(mut entries) => entries.next_entry().await.is_ok_and(|e| e.is_some()),
+        Err(_) => false,
+    }
+}
 
 /// The refresh plan of `row`, a row a library or root refresh reaches
 /// without the walk planning it: a library tile (`library` is its options)
@@ -6610,7 +6644,9 @@ impl LibraryScanner {
 
     /// The path-scoped half of [`scan_target`](Self::scan_target): plans the
     /// libraries holding `scope.roots` (or `also_path`, the extra item's own
-    /// folder) and keeps the items at or under a root, the folders above
+    /// folder) — for an item's own refresh, also the ones standing in for a
+    /// library where none holds them ([`scoped_libraries`](Self::scoped_libraries))
+    /// — and keeps the items at or under a root, the folders above
     /// them, and the item at `also_path`. `changed` is how many paths the
     /// request named, for the log. `listed` is the run's library listing when
     /// the caller has already read it; otherwise the libraries are listed here.
@@ -6627,17 +6663,19 @@ impl LibraryScanner {
             Some(folders) => folders,
             None => self.virtual_folders.get_virtual_folders().await?,
         };
-        let affected = affected_libraries(&folders, roots, also_path);
+        let affected = self.scoped_libraries(&folders, scope, also_path).await?;
         if affected.is_empty() {
-            if prune {
+            if scope.is_item_refresh() {
+                // debug: a scheduled task refreshes one item or series at a time, so this
+                // is O(items) (LOGGING.md §1).
+                tracing::debug!(
+                    paths = ?roots,
+                    "item refresh: no library location or folder under the root holds the path; nothing refreshed"
+                );
+            } else {
                 tracing::debug!(
                     paths = roots.len(),
                     "changed paths match no library; nothing to scan"
-                );
-            } else {
-                tracing::warn!(
-                    paths = ?roots,
-                    "item refresh: the item's path is under no library location; nothing refreshed"
                 );
             }
             return Ok(ScanOutcome::default());
@@ -6722,6 +6760,111 @@ impl LibraryScanner {
             .finish(result.as_ref().is_ok_and(|outcome| !outcome.stopped))
             .await;
         result
+    }
+
+    /// The libraries a path-scoped scan plans `scope` in: those whose
+    /// locations hold its roots or `also_path` ([`affected_libraries`]), and
+    /// for an item's own refresh, which runs on any item, the libraries
+    /// standing in for those paths no location holds
+    /// ([`libraries_outside`](Self::libraries_outside)) — but none whose
+    /// location holds a path a library holds too, which that library plans.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure reading the items outside every library.
+    async fn scoped_libraries(
+        &self,
+        folders: &[VirtualFolderInfo],
+        scope: PathScope<'_>,
+        also_path: Option<&str>,
+    ) -> Result<Vec<VirtualFolderInfo>, ServiceError> {
+        let mut affected = affected_libraries(folders, scope.roots, also_path);
+        if !scope.is_item_refresh() {
+            return Ok(affected);
+        }
+        let held = |path: &str| {
+            folders
+                .iter()
+                .flat_map(|folder| &folder.locations)
+                .any(|location| path_is_under(path, location))
+        };
+        let (inside, outside): (Vec<&str>, Vec<&str>) = scope
+            .roots
+            .iter()
+            .map(String::as_str)
+            .chain(also_path)
+            .partition(|path| held(path));
+        if outside.is_empty() {
+            return Ok(affected);
+        }
+        let mut standing = self.libraries_outside(&outside, folders).await?;
+        standing.retain(|library| {
+            let holds = library
+                .locations
+                .iter()
+                .any(|location| inside.iter().any(|path| path_is_under(path, location)));
+            if holds {
+                tracing::debug!(
+                    locations = ?library.locations,
+                    "item refresh: a library holds another path of this refresh under the \
+                     folder outside every library; the folder is not planned"
+                );
+            }
+            !holds
+        });
+        affected.extend(standing);
+        Ok(affected)
+    }
+
+    /// The libraries a refresh plans `paths` in, which no library location
+    /// holds: one per folder under the root their stored items hang off
+    /// ([`outside_library`]), as upstream's `RefreshItem` runs on any item
+    /// `GetItemById` returns. Empty when no item is stored at them.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure reading the items or their parents.
+    async fn libraries_outside(
+        &self,
+        paths: &[&str],
+        folders: &[VirtualFolderInfo],
+    ) -> Result<Vec<VirtualFolderInfo>, ServiceError> {
+        let Some(items) = &self.item_repository else {
+            return Ok(Vec::new());
+        };
+        let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+        let rows = self.persistence.items_at_paths(&paths).await?;
+        let mut libraries: Vec<VirtualFolderInfo> = Vec::new();
+        for row in rows.iter().flatten() {
+            let parents = items.get_ancestor_chain(row.id).await?.unwrap_or_default();
+            let Some(mut library) = outside_library(row, &parents, folders) else {
+                tracing::debug!(
+                    item_id = %row.id,
+                    path = row.path.as_deref().unwrap_or_default(),
+                    "item refresh: no folder under the root holds the item outside every \
+                     library, or its path holds a library's location; it is not planned"
+                );
+                continue;
+            };
+            // A plain folder and its parents name no type: what is stored
+            // under it does.
+            if library.collection_type.is_none()
+                && let (Some(top), Some(path)) = (
+                    library.item_id.as_deref().and_then(parse_id),
+                    row.path.clone(),
+                )
+            {
+                let below = self.persistence.items_in_scope(&[top], &[path]).await?;
+                library.collection_type = stored_walk_type(&below.unwrap_or_default());
+            }
+            if !libraries
+                .iter()
+                .any(|known| known.item_id == library.item_id)
+            {
+                libraries.push(library);
+            }
+        }
+        Ok(libraries)
     }
 
     /// Moves a stored video the scan now resolves as another kind to the id
@@ -8468,7 +8611,10 @@ impl LibraryScanner {
     /// Primaries of the music and photo albums, folders and playlists it
     /// refreshed, and
     /// the tiles of the `libraries` a library's or the root's refresh
-    /// validated whole — never a pass over the whole database. (The folders
+    /// validated whole, the root images, and for the `AggregateFolder`'s
+    /// refresh the playlists of its `PlaylistsFolder`
+    /// ([`refresh_folder_playlists`](Self::refresh_folder_playlists)) — never
+    /// a pass over the whole database. (The folders
     /// planned for context included: see the owner-approved divergence at
     /// [`update_folder_aggregates`](Self::update_folder_aggregates).)
     async fn touched_passes(
@@ -8537,22 +8683,87 @@ impl LibraryScanner {
             {
                 tracing::warn!(%err, "failed to record the library tiles' refresh");
             }
-            // The user root's image a root's refresh reaches, after the tiles
-            // it copies.
+            // The root images a root's refresh reaches, after the tiles they
+            // copy: the user root's, and for the aggregate's refresh its own
+            // first, as library validation orders them.
             if run.cancel.is_cancelled() {
                 return false;
             }
+            let roots: &[BaseItemKind] = if run.aggregate {
+                &[BaseItemKind::AggregateFolder, BaseItemKind::UserRootFolder]
+            } else {
+                &[BaseItemKind::UserRootFolder]
+            };
             if runs
                 && run.from_root
                 && let Err(err) = providers
-                    .refresh_roots_between(&[BaseItemKind::UserRootFolder], run.options, &between)
+                    .refresh_roots_between(roots, run.options, &between)
                     .await
             {
                 tracing::warn!(%err, "root image pass failed");
             }
         }
+        if run.aggregate {
+            self.refresh_folder_playlists(run).await;
+        }
         run.report(100.0);
         !run.cancel.is_cancelled()
+    }
+
+    /// The `AggregateFolder` refresh's last child: its virtual child, the
+    /// `PlaylistsFolder` (`LibraryManager.CreateRootFolder`,
+    /// `AggregateFolder.GetNonCachedChildren`), which refreshes with the
+    /// refresh's options and then every playlist in it
+    /// (`Folder.RefreshChildMetadata`), unless its directory is empty or gone
+    /// (`IsLibraryFolderAccessible`, a top parent). They refresh through the
+    /// provider manager, as an item with no file of its own does, which draws
+    /// each playlist's collage (`PlaylistImageProvider`); the lane is served
+    /// between two. A failure is logged.
+    async fn refresh_folder_playlists(&self, run: ScanRun<'_>) {
+        let (Some(items), Some(providers)) = (&self.item_repository, &self.metadata_savers) else {
+            return;
+        };
+        let of_kind = |kind| InternalItemsQuery {
+            include_item_types: vec![kind],
+            ..InternalItemsQuery::default()
+        };
+        let (folders, playlists) = match (
+            items
+                .get_item_list(&of_kind(BaseItemKind::PlaylistsFolder))
+                .await,
+            items.get_item_list(&of_kind(BaseItemKind::Playlist)).await,
+        ) {
+            (Ok(folders), Ok(playlists)) => (folders, playlists),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(%err, "could not list the playlists folder's playlists");
+                return;
+            }
+        };
+        for folder in folders {
+            if !holds_an_entry(folder.path.as_deref()).await {
+                continue;
+            }
+            let Ok(folder_id) = Uuid::parse_str(&folder.id) else {
+                continue;
+            };
+            let children = playlists.iter().filter_map(|row| {
+                (row.parent_id
+                    .as_deref()
+                    .and_then(|p| Uuid::parse_str(p).ok())
+                    == Some(folder_id))
+                .then(|| Uuid::parse_str(&row.id).ok())
+                .flatten()
+            });
+            for id in std::iter::once(folder_id).chain(children) {
+                if run.cancel.is_cancelled() {
+                    return;
+                }
+                Box::pin(self.serve_lane(run)).await;
+                if let Err(err) = providers.refresh_single_item(id, run.options).await {
+                    tracing::warn!(%err, item_id = %id, "could not refresh an item of the playlists folder");
+                }
+            }
+        }
     }
 
     /// Keeps the stored-row window (see `StoredRows`) over item `scanned`,
@@ -12647,7 +12858,7 @@ impl LibraryScanner {
                     self.fetch_tmdb_season(&row, cache, lookup).await
                 }
                 RemoteSource::Tvdb if short == "Season" => {
-                    self.fetch_tvdb_season(&row, cache, lookup, &preferred_language)
+                    self.fetch_tvdb_season(&row, cache, lookup, &fold.lookup, &preferred_language)
                         .await
                 }
                 RemoteSource::Tmdb => {
@@ -13246,7 +13457,9 @@ impl LibraryScanner {
         let id_of = |provider: &str| {
             known_ids
                 .iter()
-                .find(|(key, value)| key.eq_ignore_ascii_case(provider) && !value.trim().is_empty())
+                .find(|(key, value)| {
+                    equals_ordinal_ignore_case(key, provider) && !value.trim().is_empty()
+                })
                 .map(|(_, value)| value.trim().to_owned())
         };
         let find = async |source: &str, id: String| {
@@ -13298,9 +13511,9 @@ impl LibraryScanner {
     /// none of its episodes, or an end below its start). `None` too when a
     /// request for its group or one of its seasons failed, which TMDbLib
     /// throws out of `GetEpisodeAsync`, and when the series row cannot be
-    /// read for its order ([`series_display_order`](Self::series_display_order)),
-    /// as TheTVDB's episode lookup skips it: upstream's `Episode.GetLookupInfo`
-    /// has no series ids then, so `TmdbEpisodeProvider` asks nothing.
+    /// read for its order ([`series_display_order`](Self::series_display_order)):
+    /// upstream's `Episode.GetLookupInfo` has no series ids then, so
+    /// `TmdbEpisodeProvider` asks nothing.
     async fn fetch_tmdb_episode(
         &self,
         row: &BaseItemEntity,
@@ -13317,7 +13530,7 @@ impl LibraryScanner {
         let series_tmdb = lookup_series_tmdb_id(cache, lookup, &series_id)?;
         let language = lookup.tmdb_language();
         // A series row that cannot be read gives no order to look the episode
-        // up in, as for TheTVDB: upstream's lookup has no series ids then.
+        // up in: upstream's lookup has no series ids then.
         let order = self.series_display_order(cache, &series_id).await?;
         let group = self
             .episode_group_cached(cache, &series_id, series_tmdb, &order, language.as_deref())
@@ -13452,16 +13665,19 @@ impl LibraryScanner {
     }
 
     /// The TheTVDB **season** provider — port of the TVDB plugin's
-    /// `TvdbSeasonProvider` (jellyfin-plugin-tvdb `5c4592f`, `:53-123`),
-    /// through [`ferrofin_providers::season::tvdb_season`]: the season's id
-    /// from its series' record by number and ordering, then the season's
-    /// record, whose overview is the translation into `language` (the item's
-    /// preferred metadata language, matched through the culture table's
-    /// ISO 639-2 codes, `IsMatch`).
+    /// `TvdbSeasonProvider` (jellyfin-plugin-tvdb `v24`, `:53-123`),
+    /// through [`ferrofin_providers::season::tvdb_season`]: the season's
+    /// record by its own `Tvdb` id among the lookup's `known_ids` (stored, an
+    /// NFO's, a folder name's, or an earlier provider's this pass) when there
+    /// is one (`228f7b3`), else the season's id from its series' record by
+    /// number and ordering, then its record; its overview is the translation
+    /// into `language` (the item's preferred metadata language, matched
+    /// through the culture table's ISO 639-2 codes, `IsMatch`).
     ///
-    /// It resolves under the series' `Tvdb` id — this scan's TVDB match, else
-    /// the recorded one (TMDB's answer for the series hands its TVDB id on
-    /// to the record), and under an Identify the chosen result's alone
+    /// Without its own id it resolves under the series' `Tvdb` id — this
+    /// scan's TVDB match, else the recorded one (TMDB's answer for the series
+    /// hands its TVDB id on to the record), and under an Identify the chosen
+    /// result's alone, the season keeping no ids of its own
     /// ([`lookup_series_tvdb_id`]) — and without one there is no answer and
     /// no request;
     /// neither is there when the series row cannot be read
@@ -13475,26 +13691,39 @@ impl LibraryScanner {
     /// their defaults; their separate plugin configuration page is an open
     /// settings work item, as recorded in `ferrofin_providers::tvdb`.
     ///
-    /// The season is looked up in the series' own ordering
-    /// (`info.SeriesDisplayOrder`, `official` when blank, `:65-74`), with no
+    /// Without its own id the season is looked up in the series' own ordering
+    /// (`info.SeriesDisplayOrder`, `official` when blank, `:67-75`), with no
     /// fallback to another ordering when the series lists no such season.
     async fn fetch_tvdb_season(
         &self,
         row: &BaseItemEntity,
         cache: &ArtworkCache,
         lookup: &ResolverGuesses,
+        known_ids: &[(String, String)],
         language: &str,
     ) -> Option<RemoteAnswer> {
         let tvdb = self.tvdb.as_ref()?;
-        let (Some(series_id), Some(number)) = (row.series_id.as_deref(), lookup.index(row)) else {
-            return None;
+        let own_id = ferrofin_providers::tvdb::own_tvdb_id(known_ids)?;
+        let number = lookup.index(row);
+        let display_order;
+        let series = if own_id == 0 {
+            let (Some(series_id), Some(_)) = (row.series_id.as_deref(), number) else {
+                return None;
+            };
+            let series_tvdb =
+                lookup_series_tvdb_id(cache, lookup, series_id).filter(|id| *id > 0)?;
+            display_order = self.series_display_order(cache, series_id).await?;
+            Some((
+                series_tvdb,
+                ferrofin_providers::tvdb::season_lookup_order(&display_order),
+            ))
+        } else {
+            None
         };
-        let series_tvdb = lookup_series_tvdb_id(cache, lookup, series_id).filter(|id| *id > 0)?;
-        let display_order = self.series_display_order(cache, series_id).await?;
         let result = ferrofin_providers::season::tvdb_season(
             tvdb,
-            series_tvdb,
-            ferrofin_providers::tvdb::season_lookup_order(&display_order),
+            own_id,
+            series,
             number,
             language,
             &self.three_letter_language_names(language),
@@ -13542,7 +13771,8 @@ impl LibraryScanner {
     }
 
     /// The TheTVDB provider — port of the TVDB plugin's `TvdbSeriesProvider`
-    /// and `TvdbEpisodeProvider` (jellyfin-plugin-tvdb `5c4592f`).
+    /// and `TvdbEpisodeProvider` (jellyfin-plugin-tvdb `5c4592f`; how an
+    /// episode is looked up is `v24`'s `228f7b3`).
     ///
     /// For a **series** it fetches the series the `Tvdb` id in the lookup
     /// pins — an NFO's, a previous match's, the chosen Identify result's, or
@@ -13553,8 +13783,9 @@ impl LibraryScanner {
     /// by name/year (`Identify`) — a lone Tmdb id included. It caches the
     /// details (its `tvdb_id` lets episodes resolve, its artwork feeds the
     /// image pass). For an
-    /// **episode** it resolves the episode by (season, number) against the
-    /// series' TVDB id. The plugin `ResetPeople`s on every answer
+    /// **episode** it fetches the episode by its own `Tvdb` id among
+    /// `known_ids` when it has one, else resolves it by (season, number)
+    /// against the series' TVDB id. The plugin `ResetPeople`s on every answer
     /// (`TvdbSeriesProvider.cs:228`, `TvdbEpisodeProvider.cs:225`), so its
     /// `People` is a list, empty when TVDB credits nobody.
     ///
@@ -13588,7 +13819,7 @@ impl LibraryScanner {
                     known_ids
                         .iter()
                         .find(|(key, value)| {
-                            key.eq_ignore_ascii_case(provider) && !value.trim().is_empty()
+                            equals_ordinal_ignore_case(key, provider) && !value.trim().is_empty()
                         })
                         .map(|(_, value)| value.trim())
                 };
@@ -13668,27 +13899,47 @@ impl LibraryScanner {
                 Some(answer)
             }
             "Episode" => {
-                let (Some(series_id), Some(number)) = (row.series_id.clone(), lookup.index(row))
-                else {
-                    return None;
+                // `TvdbEpisodeProvider.GetEpisode` (plugin `v24`, `228f7b3`):
+                // the episode's own `Tvdb` id among the lookup's when it has
+                // one, the series and its numbers only without.
+                let own_id = ferrofin_providers::tvdb::own_tvdb_id(known_ids)?;
+                let (mut ep, display_order) = if own_id == 0 {
+                    let (Some(series_id), Some(number)) =
+                        (row.series_id.as_deref(), lookup.index(row))
+                    else {
+                        return None;
+                    };
+                    // The parent series matched TVDB earlier this scan, or a
+                    // previous scan recorded its Tvdb id (an unchanged series
+                    // runs no provider, so only the record has it); under an
+                    // Identify, the chosen result's.
+                    let tvdb_id = lookup_series_tvdb_id(cache, lookup, series_id)?;
+                    // `GetEpisodeTvdbId`: the series' ordering decides the
+                    // season type and numbers asked for; a season-less episode
+                    // is in season 1.
+                    let display_order = self.series_display_order(cache, series_id).await?;
+                    let (season_type, season, number) = ferrofin_providers::tvdb::episode_lookup(
+                        &display_order,
+                        lookup.parent_index(row),
+                        number,
+                    );
+                    let ep = tvdb
+                        .episode_by_number(tvdb_id, season_type, season, number)
+                        .await?;
+                    (ep, display_order)
+                } else {
+                    // Here the order only places specials (`Airs*`): a series
+                    // that cannot be read is no series to the plugin, so its
+                    // episode is in aired order.
+                    let display_order = match row.series_id.as_deref() {
+                        Some(series_id) => self
+                            .series_display_order(cache, series_id)
+                            .await
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    (tvdb.episode_details(own_id).await?, display_order)
                 };
-                // The parent series matched TVDB earlier this scan, or a
-                // previous scan recorded its Tvdb id (an unchanged series runs
-                // no provider, so only the record has it); under an Identify,
-                // the chosen result's.
-                let tvdb_id = lookup_series_tvdb_id(cache, lookup, &series_id)?;
-                // `GetEpisodeTvdbId`: the series' ordering decides the season
-                // type and numbers asked for; a season-less episode is in
-                // season 1.
-                let display_order = self.series_display_order(cache, &series_id).await?;
-                let (season_type, season, number) = ferrofin_providers::tvdb::episode_lookup(
-                    &display_order,
-                    lookup.parent_index(row),
-                    number,
-                );
-                let mut ep = tvdb
-                    .episode_by_number(tvdb_id, season_type, season, number)
-                    .await?;
                 let language = lookup.metadata_language(FetcherPolicy::default());
                 ep.localize(&language, &self.three_letter_language_names(&language));
                 if let Some(url) = &ep.image_url {
@@ -14114,14 +14365,7 @@ impl LibraryScanner {
             .await?;
         if let (Some(repo), false) = (&self.item_repository, folders.is_empty()) {
             for mut row in repo.retrieve_items(&folders).await? {
-                let accessible = match row.path.as_deref() {
-                    Some(path) => match tokio::fs::read_dir(path).await {
-                        Ok(mut entries) => entries.next_entry().await.is_ok_and(|e| e.is_some()),
-                        Err(_) => false,
-                    },
-                    None => false,
-                };
-                if !accessible {
+                if !holds_an_entry(row.path.as_deref()).await {
                     continue;
                 }
                 ferrofin_providers::provider_manager::restat_directory(&mut row).await;
@@ -15989,9 +16233,8 @@ impl LibraryScanner {
     /// `TmdbEpisodeImageProvider` asks `GetEpisodeAsync` in the series'
     /// display order with no language (`TmdbEpisodeImageProvider.cs:76`).
     /// `None` when the group request failed (TMDbLib throws there), or the
-    /// series row cannot be read for its order, as TheTVDB's child images
-    /// skip it (upstream's provider finds no series and asks nothing): the
-    /// provider offers nothing.
+    /// series row cannot be read for its order (upstream's provider finds no
+    /// series and asks nothing): the provider offers nothing.
     async fn tmdb_episode_image_numbers(
         &self,
         cache: &mut ArtworkCache,
@@ -16348,13 +16591,14 @@ impl LibraryScanner {
     /// The series' stored `DisplayOrder`, as the plugin's `SeriesDisplayOrder`
     /// carries it: raw, and empty when the row has none or no repository is
     /// attached. A row that fails to read answers `None`, and the caller skips
-    /// its TheTVDB lookup rather than guess an order that could fetch the
-    /// wrong episode: upstream gives a child of a series it cannot see no
-    /// `SeriesProviderIds` (`Episode.GetLookupInfo`), and the plugin answers
-    /// that with an empty result. No failure is counted, so this read no
-    /// longer keeps the child unstamped and refreshed again on every scan; a
-    /// transient read error costs the pass's children TheTVDB's answer until
-    /// a full refresh.
+    /// each lookup through the series (TheTVDB's for a child with no TheTVDB
+    /// id of its own, TheMovieDb's for an episode) rather than guess an order
+    /// that could fetch the wrong episode: upstream gives a child of a series
+    /// it cannot see no `SeriesProviderIds` (`Episode.GetLookupInfo`), and the
+    /// TheTVDB plugin answers such a child, without an id of its own, with an
+    /// empty result. No failure is counted, so this read no longer keeps the
+    /// child unstamped and refreshed again on every scan; a transient read
+    /// error costs the pass's children those answers until a full refresh.
     async fn series_display_order(&self, cache: &ArtworkCache, series_id: &str) -> Option<String> {
         if let Some(order) = cache.display_orders.get(series_id) {
             return Some(order.clone());
@@ -16398,36 +16642,20 @@ impl LibraryScanner {
         absolute
     }
 
-    /// TVDB artwork resolves through the series and its display order, even
-    /// when metadata refresh was disabled. Episode-local ids do not select art.
+    /// TheTVDB's season and episode artwork (`TvdbSeasonImageProvider`,
+    /// `TvdbEpisodeImageProvider`, plugin `v24`), even when metadata refresh
+    /// was disabled: by the item's own `Tvdb` id when it has one (`228f7b3`;
+    /// its ids as this pass settled them), else through the series' id and
+    /// display order and the item's numbers.
     async fn tvdb_child_images(
         &self,
         entity: &BaseItemEntity,
         cache: &ArtworkCache,
     ) -> Vec<RemoteImage> {
-        let Some(series_id) = entity.series_id.as_deref() else {
-            return Vec::new();
-        };
-        let Some(tvdb_id) = cache
-            .series_tvdb
-            .get(series_id)
-            .map(|d| d.tvdb_id)
-            .or_else(|| recorded_provider_id(cache, series_id, "Tvdb"))
-            .filter(|id| *id > 0)
-        else {
-            return Vec::new();
-        };
-        let Some(order) = self.series_display_order(cache, series_id).await else {
-            return Vec::new();
-        };
-        let order = if order.is_empty() {
-            ferrofin_providers::tvdb::DEFAULT_SEASON_TYPE
-        } else {
-            order.as_str()
-        };
-        // The metadata episode provider looked the episode up in the same
-        // series order ([`ferrofin_providers::tvdb::episode_lookup`]), so the
-        // still it found is the one this provider would resolve.
+        // The metadata episode provider looked the episode up by the same
+        // id, or in the same series order
+        // ([`ferrofin_providers::tvdb::episode_lookup`]), so the still it
+        // found is the one this provider would resolve.
         if entity.type_.ends_with("Episode")
             && let Some(url) = cache.episode_tvdb_still.get(&entity.id)
         {
@@ -16440,25 +16668,65 @@ impl LibraryScanner {
         let Some(client) = &self.tvdb else {
             return Vec::new();
         };
-        let Some(number) = entity.index_number.and_then(|n| i32::try_from(n).ok()) else {
+        let own_ids = cache
+            .item_provider_ids
+            .get(&entity.id)
+            .map_or(&[][..], Vec::as_slice);
+        let Some(own_id) = ferrofin_providers::tvdb::own_tvdb_id(own_ids) else {
             return Vec::new();
         };
+        let series_tvdb = entity
+            .series_id
+            .as_deref()
+            .and_then(|series_id| {
+                cache
+                    .series_tvdb
+                    .get(series_id)
+                    .map(|d| d.tvdb_id)
+                    .or_else(|| recorded_provider_id(cache, series_id, "Tvdb"))
+            })
+            .filter(|id| *id > 0);
+        let number = entity.index_number.and_then(|n| i32::try_from(n).ok());
+        let order = match (own_id, entity.series_id.as_deref(), series_tvdb, number) {
+            (0, Some(series_id), Some(_), Some(_)) => {
+                let Some(order) = self.series_display_order(cache, series_id).await else {
+                    return Vec::new();
+                };
+                order
+            }
+            (0, ..) => return Vec::new(),
+            // By its own id only the official season is asked by number.
+            _ => String::new(),
+        };
+        let order = if order.is_empty() {
+            ferrofin_providers::tvdb::DEFAULT_SEASON_TYPE
+        } else {
+            order.as_str()
+        };
         if entity.type_.ends_with("Season") {
+            // `IndexNumber ?? 0` for a season looked up by its own id.
             return client
-                .season_images(tvdb_id, order, number)
+                .season_images(own_id, series_tvdb, order, number.unwrap_or(0))
                 .await
                 .into_iter()
                 .map(RemoteImage::from)
                 .collect();
         }
-        let season = entity
-            .parent_index_number
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(1);
-        let (order, season) = ferrofin_providers::tvdb::episode_image_order(order, season);
-        client
-            .episode_by_number(tvdb_id, order, season, number)
-            .await
+        let details = match (own_id, series_tvdb, number) {
+            (0, Some(tvdb_id), Some(number)) => {
+                let season = entity
+                    .parent_index_number
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(1);
+                let (order, season) = ferrofin_providers::tvdb::episode_image_order(order, season);
+                client
+                    .episode_by_number(tvdb_id, order, season, number)
+                    .await
+            }
+            (0, ..) => None,
+            (own, ..) => client.episode_details(own).await,
+        };
+        details
             .and_then(|details| details.image_url)
             .filter(|url| !url.is_empty())
             .map_or_default(|url| {
@@ -18747,7 +19015,7 @@ impl LibraryScanner {
         );
         let mut ids: Vec<(String, String)> = provider_ids.to_vec();
         for (key, value) in known_ids {
-            if !ids.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            if !ids.iter().any(|(k, _)| equals_ordinal_ignore_case(k, key)) {
                 ids.push((key.clone(), value.clone()));
             }
         }
@@ -21157,6 +21425,108 @@ fn write_video_type(entity: &mut BaseItemEntity, video_type: VideoType) {
     {
         entity.data = Some(data);
     }
+}
+
+/// The library a refresh plans `row` in when no library location covers it
+/// ([`LibraryScanner::libraries_outside`]), from its `parents` (nearest
+/// first). Its one location is the folder under the `AggregateFolder` they
+/// lead up to — the physical folder `LibraryManager.GetCollectionFolders`
+/// walks up to and finds in no library's `PhysicalLocations` — whose id
+/// stands in for the library's, so the item keeps that folder as its parent
+/// and top parent and its ancestors name no collection folder
+/// (`GetAncestorIds`). Its options are `new LibraryOptions()`, what
+/// `GetLibraryOptions` returns then. Its type is the walk of the nearest
+/// kind among the item and its parents that a typed walk resolves
+/// ([`walk_type`]): upstream's refresh leaves the item the kind it is, where
+/// this planner resolves what it plans by its library's type (upstream keeps
+/// its cached locations until they are read again, and resolves with no
+/// content type after: gl-2031). When none of them names one (a plain
+/// folder), [`LibraryScanner::libraries_outside`] takes it from what is
+/// stored under the item ([`stored_walk_type`]).
+///
+/// `None` when the parents lead to no folder under the root (a row no scan
+/// of a library location saved), or when the item's path holds a location
+/// a library still lists: that library's to scan.
+fn outside_library(
+    row: &ItemPathRow,
+    parents: &[BaseItemEntity],
+    folders: &[VirtualFolderInfo],
+) -> Option<VirtualFolderInfo> {
+    let path = row.path.as_deref().filter(|path| !path.is_empty())?;
+    if folders
+        .iter()
+        .flat_map(|folder| &folder.locations)
+        .any(|location| path_is_under(location, path))
+    {
+        return None;
+    }
+    let kind = |type_name: &str| item_type_lookup::kind_from_type_name(type_name);
+    let root = parents
+        .iter()
+        .position(|parent| kind(&parent.type_) == Some(BaseItemKind::AggregateFolder))?;
+    let (id, location, top_type) = match root.checked_sub(1) {
+        // The item is the folder under the root itself.
+        None => (row.id, path, row.item_type.as_str()),
+        Some(top) => {
+            let top = &parents[top];
+            (parse_id(&top.id)?, top.path.as_deref()?, top.type_.as_str())
+        }
+    };
+    if kind(top_type) != Some(BaseItemKind::Folder) || !path_is_under(path, location) {
+        return None;
+    }
+    let collection_type = std::iter::once(kind(&row.item_type))
+        .flatten()
+        .chain(
+            parents[..root]
+                .iter()
+                .filter_map(|parent| kind(&parent.type_)),
+        )
+        .find_map(walk_type);
+    Some(VirtualFolderInfo {
+        name: folder_name(location),
+        locations: vec![location.to_owned()],
+        collection_type,
+        library_options: Some(LibraryOptionsModel::default()),
+        item_id: Some(guid_to_db(id)),
+        ..VirtualFolderInfo::default()
+    })
+}
+
+/// The collection type whose walk resolves an item of `kind` as that kind
+/// ([`outside_library`]); `None` for a kind no typed walk owns (a plain
+/// folder).
+fn walk_type(kind: BaseItemKind) -> Option<CollectionTypeOptions> {
+    match kind {
+        BaseItemKind::Series | BaseItemKind::Season | BaseItemKind::Episode => {
+            Some(CollectionTypeOptions::tvshows)
+        }
+        BaseItemKind::MusicAlbum | BaseItemKind::MusicArtist | BaseItemKind::Audio => {
+            Some(CollectionTypeOptions::music)
+        }
+        BaseItemKind::Book | BaseItemKind::AudioBook => Some(CollectionTypeOptions::books),
+        BaseItemKind::MusicVideo => Some(CollectionTypeOptions::musicvideos),
+        BaseItemKind::Video | BaseItemKind::Photo | BaseItemKind::PhotoAlbum => {
+            Some(CollectionTypeOptions::homevideos)
+        }
+        BaseItemKind::Movie => Some(CollectionTypeOptions::movies),
+        _ => None,
+    }
+}
+
+/// The walk of the items stored under a plain folder refreshed outside every
+/// library ([`LibraryScanner::libraries_outside`]), so they keep their
+/// kinds: the one collection type their kinds name ([`walk_type`]; an extra
+/// follows its owner), or `None` — an untyped library's walk, which resolves
+/// a mixed library's movies and shows — when they name several or none.
+fn stored_walk_type(rows: &[ItemPathRow]) -> Option<CollectionTypeOptions> {
+    let mut types = rows
+        .iter()
+        .filter(|row| row.extra_type.is_none())
+        .filter_map(|row| item_type_lookup::kind_from_type_name(&row.item_type))
+        .filter_map(walk_type);
+    let first = types.next()?;
+    types.all(|other| other == first).then_some(first)
 }
 
 /// The libraries a path-scoped scan walks: those with a location holding
@@ -24911,14 +25281,17 @@ fn settle_provider_ids(
     for (key, value) in tag_ids {
         let has = ids
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty());
+            .any(|(k, v)| equals_ordinal_ignore_case(k, key) && !v.is_empty());
         if !rule.replace_all_metadata && has {
             continue;
         }
         for (name, value) in
             ferrofin_providers::metadata_merge::set_provider_ids([(key.as_str(), value.as_str())])
         {
-            match ids.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            match ids
+                .iter_mut()
+                .find(|(k, _)| equals_ordinal_ignore_case(k, &name))
+            {
                 Some(existing) => existing.1 = value,
                 None => ids.push((name, value)),
             }
@@ -24934,7 +25307,7 @@ fn settle_provider_ids(
     let recorded: &[(String, String)] = stored.map_or(&[], Vec::as_slice);
     let drops_stored = recorded
         .iter()
-        .any(|(k, _)| !merged.iter().any(|(m, _)| m.eq_ignore_ascii_case(k)));
+        .any(|(k, _)| !merged.iter().any(|(m, _)| equals_ordinal_ignore_case(m, k)));
     let upserts: Vec<(String, String)> = merged
         .iter()
         .filter(|pair| !recorded.contains(pair))
@@ -24969,7 +25342,10 @@ fn prefer_local_ids(
     remote: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
     for (key, value) in remote {
-        if !local.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+        if !local
+            .iter()
+            .any(|(k, _)| equals_ordinal_ignore_case(k, &key))
+        {
             local.push((key, value));
         }
     }
@@ -26162,6 +26538,8 @@ mod person_biography_tests;
 mod person_image_tests;
 #[cfg(test)]
 mod plan_paths_tests;
+#[cfg(test)]
+mod tvdb_own_id_tests;
 #[cfg(test)]
 mod unread_series_tests;
 
@@ -36628,6 +37006,69 @@ mod tests {
         assert_eq!(settled.upserts, upserts);
     }
 
+    /// gl-2020: a tag id whose name differs from a recorded one only in
+    /// non-ASCII case is that id (`ProviderIds` is an `OrdinalIgnoreCase`
+    /// dictionary): kept unless the pass replaces all metadata, and never
+    /// added beside it.
+    #[test]
+    fn a_tag_id_folds_onto_its_recorded_name_beyond_ascii() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        for (replace_all_metadata, expected) in [(false, "1"), (true, "2")] {
+            let mut cache = super::ArtworkCache::default();
+            cache
+                .item_provider_ids
+                .insert("ID".to_owned(), vec![pair("Ärzte", "1")]);
+            let settled = super::settle_provider_ids(
+                &mut cache,
+                "ID",
+                &[],
+                &[],
+                &[],
+                &[pair("äRZTE", "2")],
+                super::IdSettle {
+                    merges: false,
+                    replace: false,
+                    replace_all_metadata,
+                },
+            );
+            assert_eq!(settled.merged, vec![pair("Ärzte", expected)]);
+            assert!(!settled.drops_stored);
+        }
+    }
+
+    /// gl-2028: an Identify result's ids are set in the order it was posted
+    /// in, as `SetProviderIds` takes upstream's dictionary: of two spellings
+    /// of one name, the first spelling stays and the later value wins.
+    #[test]
+    fn search_result_ids_keep_the_posted_order() {
+        let result = ferrofin_model::providers::RemoteSearchResult {
+            provider_ids: Some(FromIterator::from_iter([
+                ("zz".to_owned(), "1".to_owned()),
+                ("Tmdb".to_owned(), "3".to_owned()),
+                ("ZZ".to_owned(), "2".to_owned()),
+            ])),
+            ..ferrofin_model::providers::RemoteSearchResult::default()
+        };
+        assert_eq!(
+            super::search_result_ids(&result),
+            vec![
+                ("zz".to_owned(), "2".to_owned()),
+                ("Tmdb".to_owned(), "3".to_owned()),
+            ]
+        );
+    }
+
+    /// gl-2020: a remote id never sits beside a local one of the same name
+    /// in another case, non-ASCII included.
+    #[test]
+    fn prefer_local_ids_folds_names_beyond_ascii() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(
+            super::prefer_local_ids(vec![pair("Ärzte", "1")], vec![pair("äRZTE", "2")]),
+            vec![pair("Ärzte", "1")]
+        );
+    }
+
     /// An unusable recorded id is dropped only by a pass that merges, and a
     /// fill-only pass replaces it (`|| !IsValidProviderId(key, existingId)`),
     /// so the set is rewritten whole.
@@ -40441,7 +40882,7 @@ mod tests {
         let asked = || std::mem::take(&mut *requests.lock().unwrap());
 
         let _ = scanner
-            .fetch_tvdb_season(&season, &cache, &lookup, "en")
+            .fetch_tvdb_season(&season, &cache, &lookup, &[], "en")
             .await;
         assert_eq!(!asked().is_empty(), asks, "TheTVDB's season");
         let _ = scanner
@@ -43064,10 +43505,7 @@ mod tests {
             remove_old_metadata: true,
             search_result: Some(ferrofin_model::providers::RemoteSearchResult {
                 name: Some("Dune".into()),
-                provider_ids: Some(std::collections::HashMap::from([pair(
-                    "ISBN",
-                    "9780000000002",
-                )])),
+                provider_ids: Some(FromIterator::from_iter([pair("ISBN", "9780000000002")])),
                 ..Default::default()
             }),
             ..Default::default()

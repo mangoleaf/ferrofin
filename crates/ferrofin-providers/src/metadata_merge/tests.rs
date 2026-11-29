@@ -555,6 +555,33 @@ fn set_provider_ids_keeps_only_the_valid_pairs_given() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// `instance.ProviderIds` is a `StringComparer.OrdinalIgnoreCase`
+/// dictionary, which folds case beyond ASCII: two spellings of one name
+/// are one id, the first spelling kept and the later value taken.
+#[test]
+fn set_provider_ids_folds_names_ordinal_ignore_case() {
+    assert_eq!(
+        set_provider_ids([("Ärzte", "1"), ("äRZTE", "2")]),
+        ids(&[("Ärzte", "2")])
+    );
+}
+
+/// gl-2020: `MergeBaseItemData`'s ProviderIds rule writes into the
+/// `StringComparer.OrdinalIgnoreCase` dictionary, so two spellings of one
+/// non-ASCII name are one id, the stored spelling kept.
+#[test]
+fn merge_provider_ids_folds_names_ordinal_ignore_case() {
+    let stored = ids(&[("Ärzte", "1")]);
+    assert_eq!(
+        merge_provider_ids(&ids(&[("äRZTE", "2")]), &stored, true),
+        ids(&[("Ärzte", "2")])
+    );
+    assert_eq!(
+        merge_provider_ids(&ids(&[("äRZTE", "2")]), &stored, false),
+        stored
+    );
+}
+
 /// `ProviderIdsExtensionsTests.IsValidProviderId_ChecksKnownFormats`
 /// (`null` is the empty string here).
 #[rstest]

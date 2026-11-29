@@ -70,7 +70,8 @@ class Differences(unittest.TestCase):
 class Tasks:
     """A server's RefreshGuide task. `busy`: how many more reads the run under way lasts (a tuner or guide save
     queued it); it ends as the next of `ends`. A start runs an idle task for one read. `sneaks`: a queued run takes
-    the idle task just before the first start, which is then answered 400."""
+    the idle task just before the first start, which then starts nothing and is answered 204, as StartTask answers
+    for a running task."""
 
     def __init__(self, busy=0, ends=("Completed",), sneaks=False):
         self.busy, self.ends, self.sneaks, self.ended, self.starts = busy, list(ends), sneaks, [], []
@@ -94,9 +95,8 @@ class Tasks:
         if self.sneaks:
             self.sneaks, self.busy = False, 2
         self.starts.append("Running" if self.busy else "Idle")
-        if self.busy:
-            return 400, None
-        self.busy = 1
+        if not self.busy:
+            self.busy = 1
         return 204, None
 
 
@@ -116,10 +116,10 @@ class RefreshGuide(unittest.TestCase):
         livetv.refresh_guide(tasks, timeout=5)
         self.assertEqual((tasks.starts, tasks.ended), (["Idle"], ["Cancelled", "Completed"]))
 
-    def test_a_start_refused_for_a_run_that_got_in_first_is_asked_again(self):
-        tasks = Tasks(ends=("Completed", "Completed"), sneaks=True)
+    def test_a_run_that_got_in_first_is_the_refresh_waited_for(self):
+        tasks = Tasks(sneaks=True)
         livetv.refresh_guide(tasks, timeout=5)
-        self.assertEqual((tasks.starts, tasks.ended), (["Running", "Idle"], ["Completed", "Completed"]))
+        self.assertEqual((tasks.starts, tasks.ended), (["Running"], ["Completed"]))
 
     def test_a_refresh_that_does_not_complete_is_a_reason(self):
         with self.assertRaisesRegex(livetv.api.CheckError, "the guide refresh ended Failed"):
