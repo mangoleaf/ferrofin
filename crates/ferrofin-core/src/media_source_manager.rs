@@ -1436,9 +1436,11 @@ async fn resolve_symlink_paths(sources: &mut [MediaSourceInfo], enable_path_subs
 /// holds no `Timestamp` key: the probe stores it in `Data`
 /// (`FFProbeVideoInfo.cs:247`, which [`FerrofinMediaSourceManager::static_source`]
 /// copies), a JSON null for a header it could not read, so a row without the
-/// key is one no completed probe has answered. PlaybackInfo reads such a local
-/// TS/M2TS source's value from its file. The container is the probed one
-/// (`BaseItem.Container`), as upstream's guard sees it, else the extension.
+/// key is one no completed probe has answered. The playback sources read such a
+/// local TS/M2TS source's value from its file (PlaybackInfo reports it; the
+/// stream, subtitle and attachment routes, which read them too, ignore it).
+/// The container is the probed one (`BaseItem.Container`), as upstream's
+/// guard sees it, else the extension.
 ///
 /// The next library scan re-probes a row probed before the store (gl-2040,
 /// `library_scan.rs` `timestamp_unprobed`) once, and this read never reaches it
