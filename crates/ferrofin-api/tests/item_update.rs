@@ -386,6 +386,11 @@ impl LibraryManager for OkLibrary {
         _parent_id: Option<Uuid>,
     ) -> Result<(), ServiceError> {
         self.assert_metadata_locked();
+        // `UpdateItem` queues the display-order refresh as its last step.
+        assert!(
+            self.refreshes.lock().unwrap().is_empty(),
+            "the edit wrote a row after queuing its refresh"
+        );
         self.updated.lock().unwrap().extend(items.iter().cloned());
         let mut rows = self.tree.rows.lock().unwrap();
         for item in items {
@@ -613,6 +618,8 @@ impl DtoService for OkDto {
 /// external-id / metadata-editor routes return data).
 struct RecordingProviders {
     queued: Arc<Mutex<Vec<Uuid>>>,
+    /// The library's queued item refreshes: a save after one fails the test.
+    library_refreshes: RecordedRefreshes,
     /// The options each queued refresh ran with.
     options: RecordedOptions,
     /// What `lock_item_metadata` locks, for every item.
@@ -730,6 +737,10 @@ impl ProviderManager for RecordingProviders {
     ) -> Result<(), ServiceError> {
         assert!(!item_id.is_nil());
         assert_eq!(update_type, ItemUpdateType::MetadataEdit);
+        assert!(
+            self.library_refreshes.lock().unwrap().is_empty(),
+            "the edit saved an item after queuing its refresh"
+        );
         Ok(())
     }
     async fn get_all_metadata_plugins(
@@ -880,6 +891,7 @@ fn build_state(
     config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
     metadata_lock: MetadataLock,
 ) -> AppState {
+    let library_refreshes = library.refreshes.clone();
     AppState::new(
         library,
         Arc::new(OkUsers),
@@ -892,6 +904,7 @@ fn build_state(
         config,
         Arc::new(RecordingProviders {
             queued,
+            library_refreshes,
             options,
             metadata_lock,
         }),
@@ -1105,7 +1118,7 @@ async fn an_edit_without_lock_data_leaves_the_item_unlocked() {
 }
 
 /// `item.OriginalLanguage = string.IsNullOrWhiteSpace(request.OriginalLanguage)
-/// ? null : request.OriginalLanguage` (v12.2 `ItemUpdateController.cs:245`)
+/// ? null : request.OriginalLanguage` (v12.4 `ItemUpdateController.cs:245`)
 /// through the `BaseItem.OriginalLanguage` setter: a known language is stored
 /// as its two-letter code, an unknown one untrimmed as sent, whitespace as
 /// null, and an absent member clears the stored `"ja"`.
@@ -1593,8 +1606,8 @@ async fn season_and_album_rating_changes_reach_only_the_children_following_them(
 /// `IHasDisplayOrder.DisplayOrder = request.DisplayOrder` (`:412-415`): a box
 /// set's and a series' display order is written to the row as sent, a null
 /// clears it, and no other kind keeps one; a series whose order changed
-/// (compared case-insensitively, null as empty) queues a `FullRefresh` that
-/// replaces its metadata (`:83-86,120-132`) — a box set's change does not.
+/// (compared `OrdinalIgnoreCase`, null as empty) queues a `FullRefresh` that
+/// replaces its metadata (`:86-90,122-133`) — a box set's change does not.
 #[tokio::test]
 async fn a_display_order_edit_is_stored_and_a_series_one_refreshes_it() {
     let id = Uuid::from_u128(0xD0);
@@ -1626,6 +1639,14 @@ async fn a_display_order_edit_is_stored_and_a_series_one_refreshes_it() {
             Some(r#"{"DisplayOrder":"DVD"}"#),
             r#","DisplayOrder":"dvd""#,
             Some(r#"{"DisplayOrder":"dvd"}"#),
+            false,
+        ),
+        // OrdinalIgnoreCase folds beyond ASCII.
+        (
+            "TV.Series",
+            Some(r#"{"DisplayOrder":"Ä"}"#),
+            r#","DisplayOrder":"ä""#,
+            Some(r#"{"DisplayOrder":"ä"}"#),
             false,
         ),
         ("TV.Series", None, "", None, false),
@@ -1718,7 +1739,7 @@ async fn season_and_album_edits_cascade_to_their_children() {
         assert_eq!(kid.official_rating, None, "{kind}: a blank rating clears");
         assert_eq!(kid.tags.as_deref(), Some("T"), "{kind}");
         assert_eq!(kid.series_name.as_deref(), Some("Old series"), "{kind}");
-        // `ep.SeasonName = season.Name` (v12.2 `ItemUpdateController.cs:365`):
+        // `ep.SeasonName = season.Name` (v12.4 `ItemUpdateController.cs:365`):
         // a season's episodes take its new name; an album's tracks have none.
         let season_name = (kind == "TV.Season").then_some("P");
         assert_eq!(kid.season_name.as_deref(), season_name, "{kind}");
@@ -1755,8 +1776,8 @@ fn data_of(item: &BaseItemEntity) -> serde_json::Value {
         })
 }
 
-/// The editor fields `UpdateItem` writes per kind (v12.2
-/// `ItemUpdateController.cs:259-264, 423-437, 465-473`): a series' status,
+/// The editor fields `UpdateItem` writes per kind (v12.4
+/// `ItemUpdateController.cs:259-264, 429-443, 469-477`): a series' status,
 /// air days, air time and runtime; an episode's special placement, kept in
 /// `Data` compactly; a video's 3D format; a Live TV channel's height.
 #[tokio::test]
@@ -1824,8 +1845,9 @@ async fn an_edit_writes_each_kinds_editor_fields() {
     );
 }
 
-/// A status `Enum.Parse` cannot read, on a series: upstream throws (500);
-/// the request is refused with a 400 instead, and nothing is written. On any
+/// A status `Enum.Parse` cannot read, on a series: upstream throws
+/// `ArgumentException` (a 400) after writing the cast and the cascade; here
+/// the 400 comes first and nothing is written. On any
 /// other kind `Status` is never read, so the edit applies.
 #[tokio::test]
 async fn an_unreadable_series_status_is_a_bad_request() {
@@ -1951,6 +1973,42 @@ async fn a_lock_change_on_a_folder_cascades_to_every_descendant() {
     assert_eq!(library.updated.lock().unwrap().len(), 1);
 }
 
+/// The display-order refresh is the edit's last step (v12.4
+/// `ItemUpdateController.cs:105-133`), so the refresh reads what the edit
+/// wrote and runs on locked episodes. The fakes fail any row save
+/// (`update_items`) or `update_to_repository` made after a refresh was
+/// queued, so this pins the episode's lock write, and the series' own saves,
+/// before the refresh.
+#[tokio::test]
+async fn a_series_edit_queues_its_display_order_refresh_last() {
+    let series = Uuid::from_u128(0x90);
+    let tree = Tree {
+        root: Some(BaseItemEntity {
+            type_: "MediaBrowser.Controller.Entities.TV.Series".into(),
+            is_folder: true,
+            path: Some("/media/library/Series".to_owned()),
+            data: Some(r#"{"DisplayOrder":"dvd"}"#.to_owned()),
+            ..base_item_entity(series)
+        }),
+        descendants: vec![child(0x91, "TV.Episode", series, None)],
+        ..Tree::default()
+    };
+    let library = post_update(
+        tree_library(series, tree),
+        format!(r#"{{"Id":"{series}","Name":"S","LockData":true,"DisplayOrder":"absolute"}}"#),
+    )
+    .await;
+    let queued = library.refreshes.lock().unwrap().clone();
+    assert_eq!(
+        queued.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
+        vec![series]
+    );
+    assert!(
+        written(&library, 0x91).is_locked,
+        "the episode takes the lock"
+    );
+}
+
 /// A save that changes nothing honors the checkbox: LockData=false stays
 /// unlocked (this is how an item is un-locked from the editor).
 #[tokio::test]
@@ -2027,11 +2085,48 @@ async fn update_item_replaces_the_external_ids() {
     );
 }
 
-/// A body with no `ProviderIds` key leaves the stored ids alone rather than
-/// clearing them: the vendored contract types the field `nullable: true`, so an
-/// absent key is a legal request that says nothing about the ids.
+/// `ProviderIds` binds as C#'s `Dictionary<string, string>`: a null value is
+/// taken (and dropped, as `TrySetProviderId` skips it), and the pairs reach
+/// the manager in document order, which decides which of two spellings of one
+/// name `SetProviderIds` keeps the value of (the later).
 #[tokio::test]
-async fn update_item_without_provider_ids_leaves_them_alone() {
+async fn update_item_takes_provider_ids_in_document_order_and_null_values() {
+    let item_id = Uuid::from_u128(0x59);
+    let recorded: RecordedProviderIds = Arc::default();
+    let library = Arc::new(OkLibrary {
+        item_id,
+        is_folder: false,
+        top_parent_id: None,
+        refreshes: Arc::default(),
+        provider_ids: recorded.clone(),
+        updated: Arc::default(),
+        tree: Arc::default(),
+        lock_probe: None,
+    });
+    post_update(
+        library,
+        format!(
+            r#"{{"Id":"{item_id}","Name":"X","ProviderIds":{{"tmdb":"11","Imdb":null,"Tmdb":"12"}}}}"#
+        ),
+    )
+    .await;
+    let written = recorded.lock().unwrap();
+    assert_eq!(
+        written.first().map(|(_, ids)| ids.clone()),
+        Some(vec![
+            ("tmdb".to_owned(), "11".to_owned()),
+            ("Tmdb".to_owned(), "12".to_owned()),
+        ])
+    );
+}
+
+/// A body with no `ProviderIds` key, or a null one, leaves the stored ids
+/// alone rather than clearing them (`if (request.ProviderIds is not null)`).
+#[rstest::rstest]
+#[case::absent("")]
+#[case::null(r#","ProviderIds":null"#)]
+#[tokio::test]
+async fn update_item_without_provider_ids_leaves_them_alone(#[case] provider_ids: &str) {
     let item_id = Uuid::from_u128(0x59);
     let recorded: RecordedProviderIds = Arc::default();
     let router = create_router(state_with_library(
@@ -2055,7 +2150,7 @@ async fn update_item_without_provider_ids_leaves_them_alone() {
                 .header("X-Emby-Token", "valid")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"Renamed"}}"#
+                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"Renamed"{provider_ids}}}"#
                 )))
                 .unwrap(),
         )
@@ -2064,13 +2159,19 @@ async fn update_item_without_provider_ids_leaves_them_alone() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(
         recorded.lock().unwrap().is_empty(),
-        "an absent ProviderIds key must not write (and so must not clear) the id set"
+        "an absent or null ProviderIds key must not write (and so must not clear) the id set"
     );
 }
 
-/// `POST /Items/{itemId}` for a missing item is a `404`.
+/// `POST /Items/{itemId}` for a missing item is a `404`; for the nil id a
+/// `400`, as `GetItemById(Guid.Empty)` throws `ArgumentException`
+/// ("Guid can't be empty"), which `ExceptionMiddleware` answers 400 (v12.4
+/// `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xF00D), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn update_missing_item_is_404() {
+async fn update_unresolved_item(#[case] item_id: Uuid, #[case] expected: StatusCode) {
     let router = create_router(state(
         Uuid::from_u128(0x5A),
         Arc::new(Mutex::new(Vec::new())),
@@ -2079,18 +2180,17 @@ async fn update_missing_item_is_404() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/Items/{}", Uuid::from_u128(0xF00D)))
+                .uri(format!("/Items/{item_id}"))
                 .header("X-Emby-Token", "valid")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"Id":"{}","Type":"Movie","MediaType":"Video","Name":"X"}}"#,
-                    Uuid::from_u128(0xF00D)
+                    r#"{{"Id":"{item_id}","Type":"Movie","MediaType":"Video","Name":"X"}}"#
                 )))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), expected);
 }
 
 /// A folder row of `kind` at `path` for the refresh tests.
