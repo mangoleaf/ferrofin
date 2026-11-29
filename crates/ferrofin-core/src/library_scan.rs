@@ -19,7 +19,7 @@
 
 use ferrofin_traits::providers::ItemUpdateType;
 use ferrofin_util::directory_path::DirectoryPath;
-use ferrofin_util::string_extensions::ordinal_ignore_case_key;
+use ferrofin_util::string_extensions::{equals_ordinal_ignore_case, ordinal_ignore_case_key};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -130,6 +130,10 @@ struct ArtworkCache {
     resolved_locales: HashMap<String, (String, String)>,
     /// Track → actual album identity, including multi-disc descendants.
     track_albums: HashMap<Uuid, Uuid>,
+    /// The albums an earlier scan's walk saved and that still owe their
+    /// children-derived tags ([`records_child_metadata`]), read once per scan
+    /// that plans an album.
+    pending_child_metadata: std::collections::HashSet<Uuid>,
     /// Album → the first `REPLAYGAIN_ALBUM_GAIN` its unlocked tracks' probes
     /// read this scan, for the music pass to store on an album that has none.
     album_gains: HashMap<Uuid, f64>,
@@ -718,16 +722,16 @@ impl EnrichedView {
 /// lookup and the controller sets them on the item (`SetProviderIds`: each
 /// through `TrySetProviderId`, trimmed and validated).
 fn search_result_ids(result: &RemoteSearchResult) -> Vec<(String, String)> {
-    // A `HashMap` has no order; the lookups read by key, so a stable one keeps
-    // logs and tests deterministic.
-    let mut pairs: Vec<(&str, &str)> = result
-        .provider_ids
-        .iter()
-        .flatten()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    pairs.sort_unstable();
-    ferrofin_providers::metadata_merge::set_provider_ids(pairs)
+    // In the order the result holds them (the posted document's), as
+    // `SetProviderIds` takes upstream's dictionary: of two spellings of one
+    // name, the first spelling stays with the later value (gl-2028).
+    ferrofin_providers::metadata_merge::set_provider_ids(
+        result
+            .provider_ids
+            .iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
 }
 
 /// A series' TMDB id as resolved so far this scan: the direct TMDB match if
@@ -833,7 +837,7 @@ fn recorded_provider_id(cache: &ArtworkCache, id: &str, provider: &str) -> Optio
 /// The numeric `provider` id among `ids`.
 fn provider_id_in(ids: &[(String, String)], provider: &str) -> Option<i64> {
     ids.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(provider))
+        .find(|(key, _)| equals_ordinal_ignore_case(key, provider))
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
@@ -2184,7 +2188,8 @@ pub enum ScanPasses {
     /// Primaries of the music and photo albums, folders and playlists among
     /// them — plus
     /// the library tiles for a library's or the root's refresh, and the user
-    /// root's image for the root's.
+    /// root's image for the root's (for the `AggregateFolder`'s, its own image
+    /// and the playlists of its `PlaylistsFolder` too).
     /// An item or folder refresh over the API, and the library monitor's
     /// refresh of what a changed path belongs to (the watcher, the
     /// webhooks): upstream's `ProviderManager.RefreshItem` runs no post-scan
@@ -2441,6 +2446,11 @@ pub struct ScanRun<'a> {
     /// It validates every library from the root ([`ScanTarget::All`]): a
     /// refresh of the root reaches the user root's image too.
     from_root: bool,
+    /// It is the `AggregateFolder`'s refresh, which reaches the aggregate's
+    /// own image and every playlist in its virtual child, the
+    /// `PlaylistsFolder` (`LibraryManager.CreateRootFolder`,
+    /// `AggregateFolder.GetNonCachedChildren`), as well as the user root's.
+    pub aggregate: bool,
     /// The directory listings the run shares between its items (one per
     /// run, as upstream's validation has one `DirectoryService`); set by
     /// [`LibraryScanner::scan_target`].
@@ -2480,6 +2490,7 @@ impl<'a> ScanRun<'a> {
             edits: None,
             touched: None,
             from_root: false,
+            aggregate: false,
             dirs: None,
         }
     }
@@ -2497,6 +2508,13 @@ impl<'a> ScanRun<'a> {
     #[must_use]
     pub fn with_passes(self, passes: ScanPasses) -> Self {
         Self { passes, ..self }
+    }
+
+    /// This run as the `AggregateFolder`'s refresh, when `aggregate`
+    /// ([`aggregate`](Self::aggregate)).
+    #[must_use]
+    pub fn with_aggregate(self, aggregate: bool) -> Self {
+        Self { aggregate, ..self }
     }
 
     /// This run serving `lane` while it runs.
@@ -2610,6 +2628,9 @@ struct RefreshContext<'a> {
     request: RefreshRequest<'a>,
     /// The options for a planned item outside a path-scoped scan's scope.
     context: RefreshRequest<'a>,
+    /// The scan's options with `ForceSave`, for the item an item refresh
+    /// refreshed the extras of ([`PathScope::forces_save`]).
+    forced: RefreshRequest<'a>,
     /// A path-scoped scan's scope ([`PathScope`]); `None` puts every item in
     /// it.
     scope: Option<PathScope<'a>>,
@@ -2662,6 +2683,10 @@ impl<'a> RefreshContext<'a> {
             context: RefreshRequest {
                 options: run.ancestors,
                 force_save: run.ancestors.force_save,
+            },
+            forced: RefreshRequest {
+                options: run.options,
+                force_save: true,
             },
             scope: None,
             now: Utc::now(),
@@ -2736,7 +2761,9 @@ impl<'a> RefreshContext<'a> {
     /// scan planned it only for context ([`is_context`](Self::is_context)).
     /// `exists` says whether it has a stored row.
     fn request_for(&self, item: &Planned, exists: bool) -> &RefreshRequest<'a> {
-        if self.is_context(item, exists) {
+        if self.scope.is_some_and(|scope| scope.forces_save(item)) {
+            &self.forced
+        } else if self.is_context(item, exists) {
             &self.context
         } else {
             &self.request
@@ -2764,6 +2791,7 @@ impl<'a> RefreshContext<'a> {
 
 /// Which items of a path-scoped scan refresh with its options.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of one scope, not a state machine
 struct PathScope<'a> {
     /// The scanned folders (or changed paths).
     roots: &'a [String],
@@ -2776,7 +2804,8 @@ struct PathScope<'a> {
     /// `RefreshArtist` was asked for.
     also: Option<Uuid>,
     /// Whether the rows under the roots whose files are gone are removed:
-    /// a folder's validation removes them, an item's own refresh never does.
+    /// a folder's validation removes them, an item's own refresh never does
+    /// (it removes only its gone extras, [`Self::refound`]).
     prune: bool,
     /// The planned items a covered one brings into scope: the path-less
     /// ones that sit in a folder the scope covers — a virtual season of a
@@ -2800,6 +2829,22 @@ struct PathScope<'a> {
     /// failure the scan ends with: an item's or a folder's own refresh, not
     /// the library monitor's roots.
     roots_requested: bool,
+    /// Whether the items at the roots find their extras again, beside them
+    /// and in the extras folders of the folder they sit in: an item's own
+    /// refresh (`BaseItem.RefreshMetadata` → `RefreshedOwnedItems` →
+    /// `RefreshExtras`, `BaseItem.cs:1643-1747`), which refreshes the extras
+    /// it finds when the set changed or the refresh runs in full, and
+    /// removes the ones that are gone, though it removes nothing else.
+    refinds_extras: bool,
+    /// The owners whose extras the plan found whole for that
+    /// ([`PlanOutput::refound`]): the stored extras of theirs it did not
+    /// find are removed. `None` before the plan is known.
+    refound: Option<&'a std::collections::HashSet<Uuid>>,
+    /// Whether their extras refresh with the scope's options, and the item at
+    /// the root that owns them saves whatever else changed
+    /// ([`LibraryScanner::refreshes_extras`]: `RefreshExtras` past its early
+    /// return, which `RefreshMetadata` answers with `ForceSave`).
+    refound_refresh: bool,
 }
 
 impl<'a> PathScope<'a> {
@@ -2815,7 +2860,36 @@ impl<'a> PathScope<'a> {
             regrouped: None,
             moved: None,
             roots_requested: false,
+            refinds_extras: false,
+            refound: None,
+            refound_refresh: false,
         }
+    }
+
+    /// Whether the walk found every extra of `owner`: a whole library's walk
+    /// finds every one, a path-scoped one only those of the owners it
+    /// re-found extras for ([`Self::refound`]).
+    fn found_extras_of(scope: Option<Self>, owner: Uuid) -> bool {
+        scope.is_none_or(|scope| scope.refound.is_some_and(|set| set.contains(&owner)))
+    }
+
+    /// Whether `item` is an extra that refreshes with the scope's options
+    /// ([`Self::refound_refresh`]): one of an owner the plan found its extras
+    /// again for, by its owner, whatever id the scan gave it.
+    fn refreshes_extra(&self, item: &Planned) -> bool {
+        self.refound_refresh
+            && item.entity.extra_type.is_some()
+            && owner_of(item).is_some_and(|owner| self.refound.is_some_and(|s| s.contains(&owner)))
+    }
+
+    /// Whether `item` is the refreshed item whose extras refreshed, which
+    /// `BaseItem.RefreshMetadata` refreshes with `ForceSave`
+    /// ([`Self::refound_refresh`]).
+    fn forces_save(&self, item: &Planned) -> bool {
+        self.refound_refresh
+            && item.entity.extra_type.is_none()
+            && self.refound.is_some_and(|s| s.contains(&item.id))
+            && self.is_requested(item)
     }
 
     /// This scope with its roots being what a refresh was asked for.
@@ -2824,6 +2898,13 @@ impl<'a> PathScope<'a> {
             roots_requested: true,
             ..self
         }
+    }
+
+    /// Whether this is an item's or a folder's own refresh (`RefreshItem`,
+    /// `RefreshArtist`), which runs on any item, as against the library
+    /// monitor's changed paths.
+    fn is_item_refresh(self) -> bool {
+        self.roots_requested || self.also.is_some()
     }
 
     /// Whether `item` is an item a refresh was asked for: it stands at a
@@ -2848,12 +2929,14 @@ impl<'a> PathScope<'a> {
     }
 
     /// Whether `item` is in scope: below a root, at one when the roots
-    /// refresh, the extra item, an item a covered one carries, or an item
-    /// the scan moved. The folders above the roots are context.
+    /// refresh, the extra item, an item a covered one carries, an item the
+    /// scan moved, or an extra an item refresh refreshes
+    /// ([`Self::refreshes_extra`]). The folders above the roots are context.
     fn covers(&self, item: &Planned) -> bool {
         if self.also == Some(item.id)
             || self.carried.is_some_and(|set| set.contains(&item.id))
             || self.moved.is_some_and(|set| set.contains(&item.id))
+            || self.refreshes_extra(item)
         {
             return true;
         }
@@ -3118,12 +3201,19 @@ struct ItemPass<'a> {
     /// (a first refresh stays first; owner decision D1 — a provider that
     /// fails leaves it unstamped).
     music_pending: bool,
+    /// Its generated Primary is drawn by the closing passes, the last of its
+    /// providers (`RefreshWithProviders`' custom providers): the stamp is
+    /// left for that pass to write, which withholds it when the draw fails
+    /// (`RunCustomProvider`), so a scan stopped between the two leaves it
+    /// due, as for [`music_pending`](Self::music_pending).
+    draw_pending: bool,
     /// The edits recorded before its stored row was read
     /// ([`StoredRows::edit_mark`]).
     edit_mark: u64,
 }
 
 /// The scan-wide state [`LibraryScanner::scan_item`] reads and updates.
+#[allow(clippy::struct_excessive_bools)] // independent facts scan_item records, not a state machine
 struct ItemState<'s, 'a> {
     art_cache: &'s mut ArtworkCache,
     series_keys: &'s mut HashMap<Uuid, String>,
@@ -3135,12 +3225,21 @@ struct ItemState<'s, 'a> {
     /// `renamedExtraIds`, the extras whose corrected name differs from the
     /// persisted one, whatever a local reader then makes of it.
     renamed_extra: bool,
+    /// Set by [`LibraryScanner::scan_item`] for an extra whose row it built
+    /// from its owner's title metadata, copied in before its own readers ran
+    /// ([`LibraryScanner::extras_title_source`]): the copy after the walk
+    /// leaves the row it saved as it is.
+    titled_extra: bool,
     /// Set by [`LibraryScanner::scan_item`] just before it saves the item's
     /// row: from then on a failure may leave the row behind, even a failure
     /// of the save itself, which writes the row before the names it pushes to
     /// its children. Its stamp is withheld until the end, except a stamp the
     /// scan could not read, which the save keeps.
     save_attempted: bool,
+    /// Set by [`LibraryScanner::scan_item`] once it decided the save: the
+    /// refresh earned its `DateLastRefreshed` stamp (no provider failed),
+    /// which a pending draw writes ([`ItemPass::draw_pending`]).
+    stamp_earned: bool,
     /// Set by [`LibraryScanner::scan_item`] when it read a playlist folder's
     /// `playlist.xml`: what the walk merges once every row is saved.
     playlist_xml: Option<playlists::PlaylistXmlRead>,
@@ -3179,6 +3278,19 @@ const UNWALKED_FACTS: FileFacts = FileFacts {
     path_rebased: false,
     locations_changed: false,
 };
+
+/// Whether the directory at `path` holds an entry: upstream's
+/// `DirectoryService.IsAccessible`, by which a validation skips a top parent
+/// whose directory is empty or gone (`Folder.cs:400-412`).
+async fn holds_an_entry(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match tokio::fs::read_dir(path).await {
+        Ok(mut entries) => entries.next_entry().await.is_ok_and(|e| e.is_some()),
+        Err(_) => false,
+    }
+}
 
 /// The refresh plan of `row`, a row a library or root refresh reaches
 /// without the walk planning it: a library tile (`library` is its options)
@@ -3533,6 +3645,12 @@ struct PlanScope<'a> {
     /// One more path whose item alone (not its subtree) is resolved: the
     /// artist `RefreshArtist` refreshes besides the folders it validates.
     exact: Option<&'a str>,
+    /// Whether the items at the scoped paths find their extras again
+    /// ([`PathScope::refinds_extras`]): a video at a scoped path keeps the
+    /// extras the full plan gives it and its local versions, beside it and in
+    /// the extras folders of the folder it sits in, and those alone
+    /// ([`PlanOutput::refound`]).
+    extras: bool,
 }
 
 impl<'a> PlanScope<'a> {
@@ -3540,6 +3658,7 @@ impl<'a> PlanScope<'a> {
     const ALL: PlanScope<'static> = PlanScope {
         roots: None,
         exact: None,
+        extras: false,
     };
 
     /// The items at or under `roots`, the folders above them, and the item
@@ -3548,7 +3667,18 @@ impl<'a> PlanScope<'a> {
         Self {
             roots: Some(roots),
             exact,
+            extras: false,
         }
+    }
+
+    /// Whether the owner at `path` finds its extras again: it is at a scoped
+    /// path of a scope that [`extras`](Self::extras) says so for.
+    fn refinds_extras_of(&self, path: &str) -> bool {
+        let path = path.trim_end_matches('/');
+        self.extras
+            && self
+                .roots
+                .is_some_and(|roots| roots.iter().any(|root| root.trim_end_matches('/') == path))
     }
 
     /// Whether the walk descends into `dir`: it leads to a scoped path (or to
@@ -3594,6 +3724,8 @@ struct PlanCtx<'a> {
     superseded: std::cell::RefCell<Vec<String>>,
     /// Resolved movie owners, including files outside a scoped refresh.
     owner_paths: std::cell::RefCell<HashMap<Uuid, String>>,
+    /// The owners whose extras the pass finds again ([`PlanOutput::refound`]).
+    refound: std::cell::RefCell<std::collections::HashSet<Uuid>>,
     /// What each disc rip and multi-disc set takes in whole
     /// ([`PlanOutput::rip_folds`]).
     rip_folds: std::cell::RefCell<Vec<RipFold>>,
@@ -3614,8 +3746,8 @@ struct PlanCtx<'a> {
     tv_library: std::cell::Cell<bool>,
     /// Every configured library, which a series' presentation key reads.
     key_folders: &'a [VirtualFolderInfo],
-    /// Each photo album's ancestors as [`LibraryScanner::plan_photos`]
-    /// planned them, which a video in the album extends.
+    /// Each photo album's ancestors as [`LibraryScanner::plan_photo_album`]
+    /// planned them, which what is in the album extends.
     album_ancestors: std::cell::RefCell<HashMap<Uuid, Vec<Uuid>>>,
     /// Each plain `Folder`'s ancestors as the movie walk planned it
     /// ([`LibraryScanner::plan_folder`]), which what is in it extends.
@@ -3664,6 +3796,7 @@ impl<'a> PlanCtx<'a> {
             excluded: std::cell::RefCell::new(Vec::new()),
             superseded: std::cell::RefCell::new(Vec::new()),
             owner_paths: std::cell::RefCell::new(HashMap::new()),
+            refound: std::cell::RefCell::new(std::collections::HashSet::new()),
             rip_folds: std::cell::RefCell::new(Vec::new()),
             prelisted: std::cell::RefCell::new(HashMap::new()),
             dot_ignore: std::cell::RefCell::default(),
@@ -3751,6 +3884,20 @@ fn album_cover_key(album: Uuid, track: &BaseItemEntity) -> Option<AlbumCoverKey>
             .find(|a| !a.is_empty()),
     )?;
     Some((album, tag.to_owned(), artist.to_owned()))
+}
+
+/// Whether the walk records an item's children-derived metadata as owed
+/// before it saves the item
+/// ([`record_pending_child_metadata`](ItemPersistenceService::record_pending_child_metadata)):
+/// an album's, which the music pass derives after the walk (upstream derives
+/// it in the same `RefreshMetadata` as the save, `isFullRefresh ||
+/// updateType > None`, `AlbumMetadataService.cs:72-104`), so a scan stopped in between
+/// leaves the next scan to derive it. Not a new album: it has no row to
+/// record yet, and its unset stamp, which the walk leaves to the music pass
+/// ([`ItemPass::music_pending`]), keeps it due. (A row the walk could not read
+/// is recorded if it exists.)
+fn records_child_metadata(music: Option<MusicKind>, stored: Stored<'_>) -> bool {
+    music == Some(MusicKind::Album) && !matches!(stored, Stored::New)
 }
 
 /// Each planned track's album, by id from the plan, never by album title
@@ -3970,6 +4117,13 @@ struct PlanOutput {
     /// item whose owner the scan does not plan points at
     /// ([`LibraryScanner::reuse_stored_extra_ids`]).
     owner_paths: HashMap<Uuid, String>,
+    /// The owners whose extras the pass found whole though the scope keeps
+    /// only their own paths ([`PlanScope::extras`]): each video at a scoped
+    /// path that searches the folder it sits in for extras, and its local
+    /// versions (`GetOwnedVersionIds`) — never a version at one
+    /// (`Video.RefreshedOwnedItems` leaves a version group's extras to its
+    /// primary), nor a stacked part, which the planner gives no extras.
+    refound: std::collections::HashSet<Uuid>,
     /// What each disc rip and multi-disc set takes in whole: rows older
     /// scans stored there fold into its video or are pruned
     /// ([`LibraryScanner::fold_rip_contents`]).
@@ -4016,6 +4170,28 @@ impl PlanCtx<'_> {
             tracing::debug!(path = dir, %err, "could not list a library directory");
             unlisted.push(dir.to_owned());
         }
+    }
+
+    /// Whether the folder `dir`'s extras are found again
+    /// ([`PlanScope::extras`]): the owner the walk registered first there —
+    /// the folder's primary, which `FindExtras` runs for — is at a scoped
+    /// path. Then the walk reads the folder's extras folders, and keeps every
+    /// extra of the folder's owners.
+    fn refinds_extras_in(
+        &self,
+        dir: &str,
+        movies_by_dir: &std::collections::HashMap<String, Vec<(Uuid, String)>>,
+    ) -> bool {
+        self.scope.extras
+            && movies_by_dir
+                .get(dir)
+                .and_then(|owners| owners.first())
+                .is_some_and(|(primary, _)| {
+                    self.owner_paths
+                        .borrow()
+                        .get(primary)
+                        .is_some_and(|path| self.scope.refinds_extras_of(path))
+                })
     }
 
     /// Adds `item` to the plan when the scope keeps it. A path-less item — a
@@ -4303,12 +4479,13 @@ struct ScanWork<'r> {
     served: Served,
     /// The fetcher policy of an item in no library (a by-name artist).
     outside: FetcherPolicy<'r>,
-    /// The rows with a generated Primary (a photo album, folder or playlist,
-    /// [`DynamicImageKind`](crate::dynamic_images::DynamicImageKind)) the walk
-    /// refreshed, each with whether that refresh ran every provider
-    /// (`runAllProviders`, which forces the redraw). Their providers run in
-    /// the closing passes, once the art they draw from is saved.
-    generated_images: Vec<(Uuid, bool)>,
+    /// The rows with a generated Primary (a music or photo album, folder or
+    /// playlist, [`DynamicImageKind`](crate::dynamic_images::DynamicImageKind))
+    /// the walk refreshed, each with whether that refresh ran every provider
+    /// (`runAllProviders`, which forces the redraw) and the stamp it left to
+    /// the draw ([`ItemPass::draw_pending`]). Their providers run in the
+    /// closing passes, once the art they draw from is saved.
+    generated_images: Vec<crate::dynamic_images::RefreshedRow>,
     /// The series this scan refreshes, not those it carries for context:
     /// each one's refresh ends removing its obsolete virtual episodes
     /// ([`obsolete_episodes`]), once the walk saved every row.
@@ -4321,6 +4498,23 @@ struct ScanWork<'r> {
 }
 
 impl ScanWork<'_> {
+    /// The rows whose generated Primary the closing passes draw, with the
+    /// stamps the music pass earned and left to the draw (`left_to_draw`,
+    /// [`refresh_music`](LibraryScanner::refresh_music)), each saved.
+    fn rows_to_draw(
+        &self,
+        left_to_draw: &std::collections::HashSet<Uuid>,
+    ) -> Vec<crate::dynamic_images::RefreshedRow> {
+        self.generated_images
+            .iter()
+            .map(|&row| crate::dynamic_images::RefreshedRow {
+                stamp: row.stamp || left_to_draw.contains(&row.id),
+                saved: row.saved || left_to_draw.contains(&row.id),
+                ..row
+            })
+            .collect()
+    }
+
     /// The series the TMDb missing/unaired episode provider runs for: those
     /// the walk refreshed with their custom providers that the scan
     /// refreshes rather than carries for context.
@@ -4845,6 +5039,32 @@ impl LibraryScanner {
     ) -> Self {
         self.metadata_savers = Some(providers);
         self
+    }
+
+    /// The generated Primaries of the rows a scan refreshed, the last of
+    /// their providers ([`refresh_rows_between`](crate::dynamic_images::DynamicImageProviders::refresh_rows_between)),
+    /// then the metadata savers of each row drawn, as its `ImageUpdate` save
+    /// runs them (`SaveItemAsync`). Whether the pass read its rows; a failure
+    /// is logged.
+    async fn draw_refreshed_rows<'b>(
+        &self,
+        providers: &crate::dynamic_images::DynamicImageProviders,
+        rows: &[crate::dynamic_images::RefreshedRow],
+        between: &'b (dyn Fn() -> crate::dynamic_images::BetweenFuture<'b> + Send + Sync),
+    ) -> bool {
+        match providers.refresh_rows_between(rows, between).await {
+            Ok((_, drawn)) => {
+                for id in drawn {
+                    self.save_metadata_sidecars(id, ItemUpdateType::ImageUpdate)
+                        .await;
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(%err, "dynamic image pass over the refreshed rows failed");
+                false
+            }
+        }
     }
 
     async fn save_metadata_sidecars(
@@ -5652,23 +5872,13 @@ impl LibraryScanner {
             ScanTarget::Changed(paths) => Box::pin(self.scan_changed(paths, run)).await,
             ScanTarget::Items(paths) => {
                 // `RefreshSingleItem`: the items at the paths, which remove
-                // nothing when their file is gone.
-                //
-                // TODO(item refresh extras): upstream's `RefreshedOwnedItems`
-                // → `RefreshExtras` (`BaseItem.cs:1610-1700`) also re-finds a
-                // movie's extras in its containing folder (when it
-                // `SearchesContainingFolderForExtras` and its parent folder
-                // does not), refreshes them when the set changed or on
-                // FullRefresh/ReplaceAll, and deletes the extras that are
-                // gone. This plans the item's own path only, so a new
-                // `trailers/` file or `-trailer` sibling arrives with the next
-                // library or folder scan instead. To port: an owner-extras arm
-                // in `PlanScope` for these roots (visit the containing
-                // folder's extras directories, keep the extras whose owner is
-                // a kept item in `plan_movies`), covered by
-                // `plan_paths_tests`, plus a prune of only the `ExtraType`
-                // rows under that folder.
-                let scope = PathScope::of(paths, false).requested();
+                // nothing when their file is gone, and the extras each finds
+                // in the folder it sits in (`RefreshExtras`), of which the
+                // gone ones are removed.
+                let scope = PathScope {
+                    refinds_extras: true,
+                    ..PathScope::of(paths, false).requested()
+                };
                 self.scan_scoped(scope, None, paths.len(), None, run).await
             }
             ScanTarget::Artist { id, path, folders } => {
@@ -6414,7 +6624,9 @@ impl LibraryScanner {
 
     /// The path-scoped half of [`scan_target`](Self::scan_target): plans the
     /// libraries holding `scope.roots` (or `also_path`, the extra item's own
-    /// folder) and keeps the items at or under a root, the folders above
+    /// folder) — for an item's own refresh, also the ones standing in for a
+    /// library where none holds them ([`scoped_libraries`](Self::scoped_libraries))
+    /// — and keeps the items at or under a root, the folders above
     /// them, and the item at `also_path`. `changed` is how many paths the
     /// request named, for the log. `listed` is the run's library listing when
     /// the caller has already read it; otherwise the libraries are listed here.
@@ -6431,17 +6643,19 @@ impl LibraryScanner {
             Some(folders) => folders,
             None => self.virtual_folders.get_virtual_folders().await?,
         };
-        let affected = affected_libraries(&folders, roots, also_path);
+        let affected = self.scoped_libraries(&folders, scope, also_path).await?;
         if affected.is_empty() {
-            if prune {
+            if scope.is_item_refresh() {
+                // debug: a scheduled task refreshes one item or series at a time, so this
+                // is O(items) (LOGGING.md §1).
+                tracing::debug!(
+                    paths = ?roots,
+                    "item refresh: no library location or folder under the root holds the path; nothing refreshed"
+                );
+            } else {
                 tracing::debug!(
                     paths = roots.len(),
                     "changed paths match no library; nothing to scan"
-                );
-            } else {
-                tracing::warn!(
-                    paths = ?roots,
-                    "item refresh: the item's path is under no library location; nothing refreshed"
                 );
             }
             return Ok(ScanOutcome::default());
@@ -6463,11 +6677,14 @@ impl LibraryScanner {
         // Only the roots' subtrees, the folders above them and the item at
         // `also_path` are resolved — never a walk of the whole library.
         let started = std::time::Instant::now();
-        let plan = off_runtime(|| {
+        let mut plan = off_runtime(|| {
             self.plan_in(
                 &affected,
                 &folders,
-                PlanScope::paths(roots, also_path),
+                PlanScope {
+                    extras: scope.refinds_extras,
+                    ..PlanScope::paths(roots, also_path)
+                },
                 self.date_added(),
                 Some(run.cancel),
                 run.dirs,
@@ -6496,9 +6713,15 @@ impl LibraryScanner {
         let mut carried = covered_pathless(&plan.items, scope);
         let (owned, regrouped) = covered_versions(&plan.items, scope);
         carried.extend(owned);
+        let refound = std::mem::take(&mut plan.refound);
+        let refound_refresh = self
+            .refreshes_extras(&plan.items, &refound, run.options)
+            .await;
         let scope = PathScope {
             carried: Some(&carried),
             regrouped: Some(&regrouped),
+            refound: Some(&refound),
+            refound_refresh,
             ..scope
         };
         let result = self
@@ -6517,6 +6740,111 @@ impl LibraryScanner {
             .finish(result.as_ref().is_ok_and(|outcome| !outcome.stopped))
             .await;
         result
+    }
+
+    /// The libraries a path-scoped scan plans `scope` in: those whose
+    /// locations hold its roots or `also_path` ([`affected_libraries`]), and
+    /// for an item's own refresh, which runs on any item, the libraries
+    /// standing in for those paths no location holds
+    /// ([`libraries_outside`](Self::libraries_outside)) — but none whose
+    /// location holds a path a library holds too, which that library plans.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure reading the items outside every library.
+    async fn scoped_libraries(
+        &self,
+        folders: &[VirtualFolderInfo],
+        scope: PathScope<'_>,
+        also_path: Option<&str>,
+    ) -> Result<Vec<VirtualFolderInfo>, ServiceError> {
+        let mut affected = affected_libraries(folders, scope.roots, also_path);
+        if !scope.is_item_refresh() {
+            return Ok(affected);
+        }
+        let held = |path: &str| {
+            folders
+                .iter()
+                .flat_map(|folder| &folder.locations)
+                .any(|location| path_is_under(path, location))
+        };
+        let (inside, outside): (Vec<&str>, Vec<&str>) = scope
+            .roots
+            .iter()
+            .map(String::as_str)
+            .chain(also_path)
+            .partition(|path| held(path));
+        if outside.is_empty() {
+            return Ok(affected);
+        }
+        let mut standing = self.libraries_outside(&outside, folders).await?;
+        standing.retain(|library| {
+            let holds = library
+                .locations
+                .iter()
+                .any(|location| inside.iter().any(|path| path_is_under(path, location)));
+            if holds {
+                tracing::debug!(
+                    locations = ?library.locations,
+                    "item refresh: a library holds another path of this refresh under the \
+                     folder outside every library; the folder is not planned"
+                );
+            }
+            !holds
+        });
+        affected.extend(standing);
+        Ok(affected)
+    }
+
+    /// The libraries a refresh plans `paths` in, which no library location
+    /// holds: one per folder under the root their stored items hang off
+    /// ([`outside_library`]), as upstream's `RefreshItem` runs on any item
+    /// `GetItemById` returns. Empty when no item is stored at them.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure reading the items or their parents.
+    async fn libraries_outside(
+        &self,
+        paths: &[&str],
+        folders: &[VirtualFolderInfo],
+    ) -> Result<Vec<VirtualFolderInfo>, ServiceError> {
+        let Some(items) = &self.item_repository else {
+            return Ok(Vec::new());
+        };
+        let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+        let rows = self.persistence.items_at_paths(&paths).await?;
+        let mut libraries: Vec<VirtualFolderInfo> = Vec::new();
+        for row in rows.iter().flatten() {
+            let parents = items.get_ancestor_chain(row.id).await?.unwrap_or_default();
+            let Some(mut library) = outside_library(row, &parents, folders) else {
+                tracing::debug!(
+                    item_id = %row.id,
+                    path = row.path.as_deref().unwrap_or_default(),
+                    "item refresh: no folder under the root holds the item outside every \
+                     library, or its path holds a library's location; it is not planned"
+                );
+                continue;
+            };
+            // A plain folder and its parents name no type: what is stored
+            // under it does.
+            if library.collection_type.is_none()
+                && let (Some(top), Some(path)) = (
+                    library.item_id.as_deref().and_then(parse_id),
+                    row.path.clone(),
+                )
+            {
+                let below = self.persistence.items_in_scope(&[top], &[path]).await?;
+                library.collection_type = stored_walk_type(&below.unwrap_or_default());
+            }
+            if !libraries
+                .iter()
+                .any(|known| known.item_id == library.item_id)
+            {
+                libraries.push(library);
+            }
+        }
+        Ok(libraries)
     }
 
     /// Moves a stored video the scan now resolves as another kind to the id
@@ -7092,6 +7420,8 @@ impl LibraryScanner {
             excluded,
             superseded,
             owner_paths,
+            // What the scope's caller took into the scope.
+            refound: _,
             rip_folds,
             local_versions,
             mut unlisted,
@@ -7292,6 +7622,8 @@ impl LibraryScanner {
         // ([`PathScope::is_requested`]).
         let mut target_failure: Option<ServiceError> = None;
         let targeted = |item: &Planned| scope.is_some_and(|scope| scope.is_requested(item));
+        // Whether the closing passes draw generated Primaries at all.
+        let has_image_providers = self.dynamic_image_providers().is_some();
         for (scanned, item) in planned.iter().enumerate() {
             report_items(&run, scanned, planned.len(), &mut reported);
             probes.pause_foreground();
@@ -7325,7 +7657,7 @@ impl LibraryScanner {
             // read that takes seconds never delays the stop by an item.
             if run.cancel.is_cancelled() {
                 self.sync_local_version_groups(&[], &released).await;
-                self.copy_to_owned_videos(&owners, false).await;
+                self.copy_to_owned_videos(&owners, |_| false).await;
                 // A stopped walk writes no file back ([`Self::save_playlist_files`]).
                 let _ = self.sync_playlists(&due_playlists, key_folders).await;
                 let stop = self.stop_early(
@@ -7395,6 +7727,11 @@ impl LibraryScanner {
                 ) {
                     series_keys.insert(item.id, key.clone());
                 }
+                // An extra an item's refresh found again and does not refresh
+                // takes its owner's dates (`InheritDatesFromOwner`).
+                if item.entity.extra_type.is_some() {
+                    owners.note_extra(item, false);
+                }
                 log_scoped_item(item, "context", false);
                 outcome.unchanged += 1;
                 if let Some(tracking) = run.tracking
@@ -7435,6 +7772,18 @@ impl LibraryScanner {
                 crate::refresh_plan::full_refresh(&plan, &request)
                     || self.music_fetch(kind, &plan, policy, locked).any()
             });
+            // `RefreshWithProviders`' custom providers (`MetadataService.cs:
+            // 922-925`), skipped for a locked item (`:785-788`) and with
+            // metadata mode `None`: the generated Primary, drawn by the
+            // closing passes. An artist's provider draws nothing
+            // (`ArtistSources`), so it is not asked.
+            let draw_pending = !locked
+                && !undecodable
+                && request.options.metadata_refresh_mode != MetadataRefreshMode::None
+                && has_image_providers
+                && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
+                    |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
+                );
             art_cache.next_episode =
                 self.next_episode_for_images(&planned, scanned + 1, &stored_rows, &refresh);
             let pass = ItemPass {
@@ -7447,6 +7796,7 @@ impl LibraryScanner {
                 locked,
                 policy,
                 music_pending,
+                draw_pending,
                 edit_mark: stored_rows.edit_mark,
             };
             let mut state = ItemState {
@@ -7456,7 +7806,9 @@ impl LibraryScanner {
                 folders: key_folders,
                 refresh: &refresh,
                 renamed_extra: false,
+                titled_extra: false,
                 save_attempted: false,
+                stamp_earned: false,
                 playlist_xml: None,
             };
             // Boxed: the per-item pipeline is the deepest future the scan
@@ -7464,8 +7816,10 @@ impl LibraryScanner {
             // `large_futures` ceiling.
             let scanned_item = Box::pin(self.scan_item(pass, &mut state)).await;
             let extra_renamed = state.renamed_extra;
+            let titled_extra = state.titled_extra;
             let mut playlist_xml = state.playlist_xml.take();
             let save_attempted = state.save_attempted;
+            let stamp_earned = state.stamp_earned;
             if undecodable || scanned_item.is_err() {
                 self.keep_stored_series_key(item, &mut series_keys).await;
             }
@@ -7542,6 +7896,10 @@ impl LibraryScanner {
             if let (Some(kind), false) =
                 (music, undecodable || matches!(saved, ItemSaved::Cancelled))
             {
+                // What an earlier scan's walk saved and its music pass never
+                // derived, and what this walk's save recorded.
+                let pending_row = art_cache.pending_child_metadata.contains(&item.id)
+                    || (matches!(saved, ItemSaved::Saved) && records_child_metadata(music, stored));
                 work.music.push(MusicRefresh {
                     id: item.id,
                     kind,
@@ -7549,27 +7907,15 @@ impl LibraryScanner {
                     request,
                     identified: refresh.identified(item),
                     policy,
-                    // `isFullRefresh || updateType > None`: the walk saved it.
-                    //
-                    // TODO(parity, open work item — NOT an accepted
-                    // divergence): the `updateType > None` half lives only
-                    // in this scan's memory. The full-refresh half survives
-                    // a cancel between the walk and the music pass (the
-                    // walk leaves the stamp for the music pass,
-                    // `music_pending`), but an album the walk
-                    // saved for another reason (a new local image, a moved
-                    // parent) loses its children-derived tags if the scan
-                    // stops before the music pass; upstream derives them in
-                    // the same `RefreshMetadata` as that save. Un-defer path:
-                    // persist the owed derivation with the walk's save (a
-                    // Ferrofin-namespaced pending-refresh row keyed by the
-                    // item, cleared by the music pass's save and selected by
-                    // the next validation's music pass), and test it with a
-                    // scan cancelled after the walk.
+                    // `isFullRefresh || updateType > None`: the walk saved it,
+                    // or an earlier walk did and its scan stopped first.
                     aggregate: crate::refresh_plan::full_refresh(&plan, &request)
-                        || matches!(saved, ItemSaved::Saved),
+                        || matches!(saved, ItemSaved::Saved)
+                        || pending_row,
+                    pending_row,
                     owns_stamp: music_pending,
                     owns_save: false,
+                    draw: draw_pending,
                 });
             }
             // A playlist's local readers run with the rest of its refresh
@@ -7592,32 +7938,26 @@ impl LibraryScanner {
                     xml,
                 });
             }
-            // `RefreshWithProviders`' custom providers (`MetadataService.cs:
-            // 922-925`), skipped for a locked item (`:785-788`) and with
-            // metadata mode `None`: the generated Primary, drawn by the
-            // closing passes. An artist's provider draws nothing
-            // (`ArtistSources`), so it is not asked.
+            // The draw writes the stamp the walk left it: an album's music
+            // pass hands on its own. An item edited since keeps the edit's.
             //
             // TODO(parity, open work item — NOT an accepted divergence;
-            // gl-593): the walk has already decided this row's save and stamped its
-            // `DateLastRefreshed` when the closing pass draws, so a failed
-            // draw does not withhold the stamp and a drawn image does not
-            // re-save the row, as `RunCustomProvider` and `SaveInternal` do in
-            // the same `RefreshMetadata` upstream. Un-defer path: leave these
-            // rows' stamp and save to the closing pass, as `music_pending`
-            // leaves an album's to the music pass, which stamps only a
-            // successful draw and saves on `ImageUpdate`; test it with a draw
-            // that fails.
-            if !locked
-                && !undecodable
-                && !matches!(saved, ItemSaved::Cancelled)
-                && request.options.metadata_refresh_mode != MetadataRefreshMode::None
-                && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
-                    |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
-                )
-            {
+            // gl-1993): the save is still decided before the draw, so a full
+            // refresh that changes nothing saves the row for its stamp, and a
+            // draw that then fails leaves it saved without one, where
+            // upstream's failed provider drops that save too. Fix path: skip
+            // a stamp-only save here (and in the music pass) and let the draw
+            // write the stamp with `DateLastSaved`.
+            if draw_pending && !matches!(saved, ItemSaved::Cancelled) {
                 work.generated_images
-                    .push((item.id, plan.run_all_providers));
+                    .push(crate::dynamic_images::RefreshedRow {
+                        id: item.id,
+                        force: plan.run_all_providers,
+                        stamp: stamp_earned
+                            && !music_pending
+                            && matches!(saved, ItemSaved::Saved | ItemSaved::Unchanged),
+                        saved: matches!(saved, ItemSaved::Saved),
+                    });
             }
             // `TmdbMissingEpisodeProvider`, a series' custom provider (and an
             // `IHasItemChangeMonitor`, so it runs on every refresh of a series
@@ -7652,7 +7992,7 @@ impl LibraryScanner {
                     }
                     let at = "inside an item, before its row was written";
                     self.sync_local_version_groups(&[], &released).await;
-                    self.copy_to_owned_videos(&owners, false).await;
+                    self.copy_to_owned_videos(&owners, |_| false).await;
                     // A stopped walk writes no file back ([`Self::save_playlist_files`]).
                     let _ = self.sync_playlists(&due_playlists, key_folders).await;
                     return Ok(self.stop_early(
@@ -7691,6 +8031,10 @@ impl LibraryScanner {
                     item,
                     extra_changed(stored, item, extra_renamed, request.options),
                 );
+                // An edit that landed mid-pass left the row as it wrote it.
+                if titled_extra && matches!(saved, ItemSaved::Saved | ItemSaved::Unchanged) {
+                    owners.titled.insert(item.id);
+                }
             }
             // An item left as an edit wrote it keeps its stored owner link,
             // so its owner keeps it too until a later refresh saves it.
@@ -7714,7 +8058,7 @@ impl LibraryScanner {
         // and the closing passes, as one between items does.
         if run.cancel.is_cancelled() {
             self.sync_local_version_groups(&[], &released).await;
-            self.copy_to_owned_videos(&owners, false).await;
+            self.copy_to_owned_videos(&owners, |_| false).await;
             // A stopped walk writes no file back ([`Self::save_playlist_files`]).
             let _ = self.sync_playlists(&due_playlists, key_folders).await;
             let stop = self.stop_early(
@@ -7733,9 +8077,11 @@ impl LibraryScanner {
         self.sync_local_version_groups(&resolved_groups, &released)
             .await;
         // After the groups are linked, so each local version points at its
-        // primary. A whole scan of a library found every extra of it, so an
-        // extra stored but not found is one gone.
-        self.copy_to_owned_videos(&owners, scope.is_none()).await;
+        // primary. A whole scan of a library found every extra of it, and an
+        // item's refresh every extra of the owners it found them again for,
+        // so an extra of theirs stored but not found is one gone.
+        self.copy_to_owned_videos(&owners, |owner| PathScope::found_extras_of(scope, owner))
+            .await;
         // After every row is saved, so each entry finds its item, and before
         // the closing passes, whose collage draws the members.
         if self.sync_playlists(&due_playlists, key_folders).await {
@@ -7897,7 +8243,10 @@ impl LibraryScanner {
     /// only rows that differ are written, so a quiet rescan stays quiet.
     /// Best-effort, as the version links are: a failure is logged, and the
     /// primary's next save copies again.
-    async fn copy_to_owned_videos(&self, owners: &OwnedCopies, found_all: bool) {
+    ///
+    /// `found` says of an extra's owner whether the walk found every extra of
+    /// it, so a stored one it did not find is one gone.
+    async fn copy_to_owned_videos(&self, owners: &OwnedCopies, found: impl Fn(Uuid) -> bool) {
         let mut saved = owners.saved.clone();
         saved.sort_unstable();
         saved.dedup();
@@ -7927,21 +8276,18 @@ impl LibraryScanner {
         for &(owner, extra, changed) in &owners.extras {
             let refresh = by_owner.entry(owner).or_insert_with(|| OwnerExtrasRefresh {
                 owner,
-                found: found_all.then(Vec::new),
+                found: found(owner).then(Vec::new),
                 changed: false,
+                titled: Vec::new(),
             });
             refresh.changed |= changed;
             if let Some(found) = &mut refresh.found {
                 found.push(extra);
             }
+            if owners.titled.contains(&extra) {
+                refresh.titled.push(extra);
+            }
         }
-        // TODO(parity, open work item — NOT an accepted divergence; gl-742):
-        // upstream gives the title metadata as the start of each extra's own
-        // refresh (`RefreshMetadataForOwnedItem` copies, then refreshes the
-        // extra), so an extra's own NFO wins; copied here after the walk, the
-        // owner's values win. Un-defer path: apply the copy to the extra
-        // before its own readers run in the walk, and test an extra NFO's
-        // plot surviving a full refresh.
         let refreshes: Vec<OwnerExtrasRefresh> = by_owner.into_values().collect();
         if let Err(err) = self
             .persistence
@@ -7961,8 +8307,9 @@ impl LibraryScanner {
     /// path-scoped scan. `folders` are the libraries scanned and every
     /// configured one ([`Self::prune_deleted`]). Best-effort: a failure does not fail the scan. An
     /// item's own refresh removes nothing (upstream's `RefreshSingleItem`
-    /// deletes no item), and nothing at or under a directory that failed to
-    /// list (`unlisted`) is removed.
+    /// deletes no item) but the extras it found gone ([`Self::gone_extras`]),
+    /// and nothing at or under a directory that failed to list (`unlisted`)
+    /// is removed.
     async fn prune_after_scan(
         &self,
         folders: (&[VirtualFolderInfo], &[VirtualFolderInfo]),
@@ -7971,11 +8318,132 @@ impl LibraryScanner {
         unlisted: &[String],
         reconciled: (&[String], &[String], &[Uuid]),
     ) -> Vec<(Uuid, Vec<Uuid>)> {
-        if scope.is_some_and(|scope| !scope.prune) {
-            return Vec::new();
+        if let Some(scope) = scope
+            && !scope.prune
+        {
+            let gone = self.gone_extras(planned, scope).await;
+            if gone.is_empty() {
+                return Vec::new();
+            }
+            // A folder validation's prune of those paths alone, so an extra
+            // whose file is still on disk, or under a folder that failed to
+            // list, stays as it would there.
+            let scope = PathScope {
+                roots: &gone,
+                prune: true,
+                ..scope
+            };
+            return self
+                .prune_deleted(folders, planned, Some(scope), unlisted, reconciled)
+                .await;
         }
         self.prune_deleted(folders, planned, scope, unlisted, reconciled)
             .await
+    }
+
+    /// Whether an item's refresh refreshes the extras of the owners it found
+    /// them again for (`refound`), as `RefreshExtras` does unless its early
+    /// return holds: the set the plan found is the stored one, `FindExtras`
+    /// renamed none, and the refresh is neither a FullRefresh nor a
+    /// ReplaceAllMetadata. Otherwise they are read for context and take only
+    /// their owner's dates. The sets are compared by path, which a stored
+    /// extra's id an older scan derived differently keeps
+    /// ([`Self::reuse_stored_extra_ids`]); stored extras that cannot be read
+    /// count as changed, which refreshes them, as a folder validation would.
+    async fn refreshes_extras(
+        &self,
+        planned: &[Planned],
+        refound: &std::collections::HashSet<Uuid>,
+        options: &MetadataRefreshOptions,
+    ) -> bool {
+        if refound.is_empty() {
+            return false;
+        }
+        if options.replace_all_metadata
+            || options.metadata_refresh_mode == MetadataRefreshMode::FullRefresh
+        {
+            return true;
+        }
+        let found: HashMap<&str, &Planned> = planned
+            .iter()
+            .filter(|p| p.entity.extra_type.is_some())
+            .filter(|p| owner_of(p).is_some_and(|owner| refound.contains(&owner)))
+            .filter_map(|p| Some((p.entity.path.as_deref()?, p)))
+            .collect();
+        let owners: Vec<Uuid> = refound.iter().copied().collect();
+        let Ok(Some(links)) = self.persistence.child_links(&owners).await else {
+            tracing::debug!(
+                owners = owners.len(),
+                "could not read the stored extras; refreshing them"
+            );
+            return true;
+        };
+        let stored: HashMap<String, Uuid> = links
+            .into_iter()
+            .filter(|row| {
+                row.extra_type.is_some() && row.owner_id.is_some_and(|o| refound.contains(&o))
+            })
+            .filter_map(|row| Some((row.path?, row.id)))
+            .collect();
+        if stored.len() != found.len() || found.keys().any(|path| !stored.contains_key(*path)) {
+            return true;
+        }
+        let Some(items) = &self.item_repository else {
+            return true;
+        };
+        let ids: Vec<Uuid> = stored.values().copied().collect();
+        let (Ok(rows), Ok(locks)) = (
+            items.retrieve_items(&ids).await,
+            self.persistence.locked_fields_for_items(&ids).await,
+        ) else {
+            tracing::debug!(
+                extras = ids.len(),
+                "could not read the stored extras' names; refreshing them"
+            );
+            return true;
+        };
+        let rows: HashMap<Uuid, BaseItemEntity> = rows
+            .into_iter()
+            .filter_map(|row| Some((parse_id(&row.id)?, row)))
+            .collect();
+        found.iter().any(|(path, planned)| {
+            stored.get(*path).is_none_or(|id| {
+                rows.get(id).is_none_or(|row| {
+                    let locked = locks.get(id).map_or(&[][..], Vec::as_slice);
+                    renamed_extra(row, planned, locked).is_some()
+                })
+            })
+        })
+    }
+
+    /// The paths of the stored extras of the owners an item's refresh found
+    /// their extras again for ([`PathScope::refound`]) that it did not find:
+    /// `RefreshExtras`' `removedExtraIds`, the extras (`ExtraType` set, never
+    /// a version or a part) of the item and its local versions
+    /// (`GetOwnedVersionIds`) the walk did not plan. None when it found them
+    /// for no owner, or when they could not be read (logged).
+    async fn gone_extras(&self, planned: &[Planned], scope: PathScope<'_>) -> Vec<String> {
+        let Some(owners) = scope.refound.filter(|owners| !owners.is_empty()) else {
+            return Vec::new();
+        };
+        let ids: Vec<Uuid> = owners.iter().copied().collect();
+        let stored = match self.persistence.child_links(&ids).await {
+            Ok(stored) => stored.unwrap_or_default(),
+            Err(err) => {
+                tracing::warn!(%err, owners = ids.len(), "could not read the stored extras of the refreshed items; none removed");
+                return Vec::new();
+            }
+        };
+        let found: std::collections::HashSet<Uuid> = planned.iter().map(|p| p.id).collect();
+        stored
+            .into_iter()
+            .filter(|row| {
+                row.extra_type.is_some()
+                    && row.owner_id.is_some_and(|owner| owners.contains(&owner))
+                    && !found.contains(&row.id)
+            })
+            .filter_map(|row| row.path)
+            .collect()
     }
 
     /// Between two items: the item refreshes waiting in `run`'s lane run
@@ -8126,7 +8594,10 @@ impl LibraryScanner {
     /// Primaries of the music and photo albums, folders and playlists it
     /// refreshed, and
     /// the tiles of the `libraries` a library's or the root's refresh
-    /// validated whole — never a pass over the whole database. (The folders
+    /// validated whole, the root images, and for the `AggregateFolder`'s
+    /// refresh the playlists of its `PlaylistsFolder`
+    /// ([`refresh_folder_playlists`](Self::refresh_folder_playlists)) — never
+    /// a pass over the whole database. (The folders
     /// planned for context included: see the owner-approved divergence at
     /// [`update_folder_aggregates`](Self::update_folder_aggregates).)
     async fn touched_passes(
@@ -8141,7 +8612,8 @@ impl LibraryScanner {
             return false;
         }
         let mut served = work.served.clone();
-        self.refresh_music(&work.music, &art_cache.album_gains, run, &mut served)
+        let left_to_draw = self
+            .refresh_music(&work.music, &art_cache.album_gains, run, &mut served)
             .await;
         // The TMDb missing/unaired episodes of each series it refreshed (a
         // series' own refresh is a touched scan).
@@ -8180,12 +8652,8 @@ impl LibraryScanner {
             if run.cancel.is_cancelled() {
                 return false;
             }
-            if let Err(err) = providers
-                .refresh_rows_between(&work.generated_images, &between)
-                .await
-            {
-                tracing::warn!(%err, "dynamic image pass failed");
-            }
+            self.draw_refreshed_rows(&providers, &work.rows_to_draw(&left_to_draw), &between)
+                .await;
             let runs = run.options.metadata_refresh_mode != MetadataRefreshMode::None;
             // `CollectionFolderImageProvider`, of each library a library's or
             // the root's refresh validated.
@@ -8198,22 +8666,87 @@ impl LibraryScanner {
             {
                 tracing::warn!(%err, "failed to record the library tiles' refresh");
             }
-            // The user root's image a root's refresh reaches, after the tiles
-            // it copies.
+            // The root images a root's refresh reaches, after the tiles they
+            // copy: the user root's, and for the aggregate's refresh its own
+            // first, as library validation orders them.
             if run.cancel.is_cancelled() {
                 return false;
             }
+            let roots: &[BaseItemKind] = if run.aggregate {
+                &[BaseItemKind::AggregateFolder, BaseItemKind::UserRootFolder]
+            } else {
+                &[BaseItemKind::UserRootFolder]
+            };
             if runs
                 && run.from_root
                 && let Err(err) = providers
-                    .refresh_roots_between(&[BaseItemKind::UserRootFolder], run.options, &between)
+                    .refresh_roots_between(roots, run.options, &between)
                     .await
             {
                 tracing::warn!(%err, "root image pass failed");
             }
         }
+        if run.aggregate {
+            self.refresh_folder_playlists(run).await;
+        }
         run.report(100.0);
         !run.cancel.is_cancelled()
+    }
+
+    /// The `AggregateFolder` refresh's last child: its virtual child, the
+    /// `PlaylistsFolder` (`LibraryManager.CreateRootFolder`,
+    /// `AggregateFolder.GetNonCachedChildren`), which refreshes with the
+    /// refresh's options and then every playlist in it
+    /// (`Folder.RefreshChildMetadata`), unless its directory is empty or gone
+    /// (`IsLibraryFolderAccessible`, a top parent). They refresh through the
+    /// provider manager, as an item with no file of its own does, which draws
+    /// each playlist's collage (`PlaylistImageProvider`); the lane is served
+    /// between two. A failure is logged.
+    async fn refresh_folder_playlists(&self, run: ScanRun<'_>) {
+        let (Some(items), Some(providers)) = (&self.item_repository, &self.metadata_savers) else {
+            return;
+        };
+        let of_kind = |kind| InternalItemsQuery {
+            include_item_types: vec![kind],
+            ..InternalItemsQuery::default()
+        };
+        let (folders, playlists) = match (
+            items
+                .get_item_list(&of_kind(BaseItemKind::PlaylistsFolder))
+                .await,
+            items.get_item_list(&of_kind(BaseItemKind::Playlist)).await,
+        ) {
+            (Ok(folders), Ok(playlists)) => (folders, playlists),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(%err, "could not list the playlists folder's playlists");
+                return;
+            }
+        };
+        for folder in folders {
+            if !holds_an_entry(folder.path.as_deref()).await {
+                continue;
+            }
+            let Ok(folder_id) = Uuid::parse_str(&folder.id) else {
+                continue;
+            };
+            let children = playlists.iter().filter_map(|row| {
+                (row.parent_id
+                    .as_deref()
+                    .and_then(|p| Uuid::parse_str(p).ok())
+                    == Some(folder_id))
+                .then(|| Uuid::parse_str(&row.id).ok())
+                .flatten()
+            });
+            for id in std::iter::once(folder_id).chain(children) {
+                if run.cancel.is_cancelled() {
+                    return;
+                }
+                Box::pin(self.serve_lane(run)).await;
+                if let Err(err) = providers.refresh_single_item(id, run.options).await {
+                    tracing::warn!(%err, item_id = %id, "could not refresh an item of the playlists folder");
+                }
+            }
+        }
     }
 
     /// Keeps the stored-row window (see `StoredRows`) over item `scanned`,
@@ -8315,6 +8848,7 @@ impl LibraryScanner {
             locked,
             policy,
             music_pending,
+            draw_pending,
             edit_mark,
         } = pass;
         if matches!(stored, Stored::Undecodable) {
@@ -8415,7 +8949,32 @@ impl LibraryScanner {
         // takes it: the save compares the result with the stored row.
         let renamed = stored_row.and_then(|row| renamed_extra(row, item, locked_fields));
         state.renamed_extra = renamed.is_some();
-        let named_row = renamed.as_ref().or(stored_row);
+        // `RefreshMetadataForOwnedItem`: an extra its owner's refresh gives
+        // the title metadata takes it BEFORE its own refresh, so the probe
+        // and the readers below merge onto the owner's values by the pass's
+        // mode, as they would onto the stored ones: on a scan or a "Replace
+        // all metadata" its own NFO's plot wins, on "Search for missing
+        // metadata" the owner's. A locked extra's save keeps its stored
+        // columns, so it takes the copy after the walk, which writes past the
+        // lock as upstream's copy does.
+        let title_source = if item.entity.extra_type.is_some()
+            && !locked
+            && extra_changed(stored, item, renamed.is_some(), options)
+        {
+            self.extras_title_source(item, state.refresh.version_groups)
+                .await
+        } else {
+            None
+        };
+        let titled = title_source
+            .as_ref()
+            .zip(renamed.as_ref().or(stored_row))
+            .map(|(owner, row)| {
+                let mut row = row.clone();
+                crate::video_versions::copy_title_metadata(owner, &mut row);
+                row
+            });
+        let named_row = titled.as_ref().or(renamed.as_ref()).or(stored_row);
         let mut video_base = named_row.filter(|_| video_info.is_some()).cloned();
         let embedded_title = if let Some(info) = video_info {
             let base = video_base.as_mut().unwrap_or(&mut entity);
@@ -8853,6 +9412,9 @@ impl LibraryScanner {
             entity.premiere_date.is_some(),
             entity.production_year.is_some(),
         );
+        // The dates this pass's readers supplied: a new extra's file-name year
+        // is the resolver's guess, which its owner's dates replace.
+        let read_dates = (entity.production_year, entity.premiere_date);
         entity = match &local_row {
             // The local change first, by the pass's mode; then the
             // backfill's answers fill what is still empty.
@@ -8879,6 +9441,35 @@ impl LibraryScanner {
             }
             None => saved_row(metadata_stored, &guesses, &entity, facts),
         };
+        // A new extra's row is the pass's own result: the owner's title
+        // metadata it held before its refresh is merged under it as a stored
+        // row's would be ([`saved_row`]), a theme song's tags filling only
+        // the genres it lacks.
+        if metadata_stored.is_none()
+            && let Some(owner) = &title_source
+        {
+            let mut under_owner = entity.clone();
+            crate::video_versions::copy_title_metadata(owner, &mut under_owner);
+            let mut tags = std::mem::take(&mut entity);
+            (tags.production_year, tags.premiere_date) = read_dates;
+            entity = merge_onto_stored(&under_owner, &tags, facts, under_owner.parent_index_number);
+            if !facts.locked {
+                keep_stored_audio_tags(
+                    &mut entity,
+                    &under_owner,
+                    &tags,
+                    guesses.folder_album.as_deref(),
+                    facts,
+                );
+            }
+        }
+        // "Replace all metadata" (`RemoveOldMetadata`) replaces with only
+        // what the extra's readers supplied, which erases the rest of the
+        // owner's copy upstream; Ferrofin keeps it (Jellyfin bug not ported).
+        if let Some(owner) = &title_source {
+            crate::video_versions::fill_title_metadata(owner, &mut entity);
+        }
+        state.titled_extra = title_source.is_some();
         if metadata_stored.is_none()
             && let Some(tagged) = &new_item_tags
         {
@@ -9149,8 +9740,17 @@ impl LibraryScanner {
             save = decision.save,
             "item refresh decided"
         );
+        state.stamp_earned = decision.stamp_refreshed;
         if !decision.save {
             return Ok(ItemSaved::Unchanged);
+        }
+        // Before anything of the save is written (an edit or a cancel below
+        // still records the artwork): a scan stopped anywhere after it leaves
+        // the album's tags to the next scan's music pass (gl-608).
+        if records_child_metadata(MusicKind::of_planned(&entity), stored) {
+            self.persistence
+                .record_pending_child_metadata(item.id)
+                .await?;
         }
         // `BeforeSaveInternal`: a video whose file changed loses what was
         // extracted from the old file before this refresh's trickplay and
@@ -9422,10 +10022,11 @@ impl LibraryScanner {
         // A cancel may have cut the chapters, the subtitle downloads or the
         // trickplay short, so it leaves the row unstamped. Otherwise the
         // stamp this refresh earned is written, or the stored one is put
-        // back: a refresh with a failed provider keeps it, and an album's or
-        // artist's is the music pass's to write. Only that column: the row's
-        // save moved `DateLastSaved`, and so the Etag, once.
-        let stamp = if decision.stamp_refreshed && !music_pending {
+        // back: a refresh with a failed provider keeps it, an album's or
+        // artist's is the music pass's to write, and a row with a generated
+        // Primary the draw's. Only that column: the row's save moved
+        // `DateLastSaved`, and so the Etag, once.
+        let stamp = if decision.stamp_refreshed && !music_pending && !draw_pending {
             Some(Utc::now())
         } else {
             kept_stamp
@@ -9440,7 +10041,7 @@ impl LibraryScanner {
         if state.playlist_xml.is_none() {
             self.save_metadata_sidecars(
                 item.id,
-                if has_remote_metadata || options.force_save || options.replace_all_metadata {
+                if has_remote_metadata || request.force_save || options.replace_all_metadata {
                     ItemUpdateType::MetadataDownload
                 } else if images_changed {
                     ItemUpdateType::ImageUpdate
@@ -9650,6 +10251,41 @@ impl LibraryScanner {
                 }
             }
         };
+    }
+
+    /// The row whose title metadata the extra `item` takes before its own
+    /// refresh (`RefreshMetadataForOwnedItem`'s `this`): its owner's, as the
+    /// walk has saved it so far — an owner is planned before its extras, so
+    /// its values are the ones this scan read for it. `None` when the owner
+    /// is an alternate version, linked or in a group this walk resolved (its
+    /// primary gives it, `GetOwnedVersionIds`), or cannot be read: the copy
+    /// after the walk gives that extra its title metadata instead.
+    async fn extras_title_source(
+        &self,
+        item: &Planned,
+        groups: &VersionGroups,
+    ) -> Option<BaseItemEntity> {
+        let owner = owner_of(item)?;
+        // TODO(parity, open work item — NOT an accepted divergence; gl-1988):
+        // an extra a version owns takes its primary's title metadata after
+        // the walk, over its own NFO. Un-defer path: resolve the primary here
+        // (the resolved groups, else the stored local-version link), record
+        // it with the titled extra, and skip the copy only for that primary.
+        if groups.members.contains(&owner) && !groups.primaries.contains(&owner) {
+            return None;
+        }
+        let row = match self.item_repository.as_ref()?.retrieve_item(owner).await {
+            Ok(row) => row?,
+            Err(err) => {
+                tracing::debug!(
+                    item_id = %item.id,
+                    %err,
+                    "could not read the extra's owner; the copy after the walk gives its title metadata"
+                );
+                return None;
+            }
+        };
+        row.primary_version_id.is_none().then_some(row)
     }
 
     /// Whether writing `people` would change the credits stored for
@@ -9953,8 +10589,9 @@ impl LibraryScanner {
     }
 
     /// The batches the walk reads across items, gathered once up front: the
-    /// series' recorded provider ids and the locked-item set, with each
-    /// track's album from the plan. What only an item's own visit reads, its recorded provider ids and
+    /// series' recorded provider ids, the locked-item set and the albums that
+    /// still owe their children-derived tags, with each track's album from the
+    /// plan. What only an item's own visit reads, its recorded provider ids and
     /// stored image probes, is read with its stored-row window instead
     /// ([`read_window_prereads`](Self::read_window_prereads)).
     ///
@@ -9992,6 +10629,19 @@ impl LibraryScanner {
         self.preload_kept_provider_ids(planned, &mut art_cache)
             .await;
         art_cache.track_albums = track_albums(planned);
+        if planned.iter().any(|item| {
+            item_type_lookup::kind_from_type_name(&item.entity.type_)
+                == Some(BaseItemKind::MusicAlbum)
+        }) {
+            match self.persistence.pending_child_metadata_ids().await {
+                Ok(ids) => art_cache.pending_child_metadata = ids.into_iter().collect(),
+                Err(err) => tracing::warn!(
+                    %err,
+                    "failed to read the albums owing their tracks' tags; \
+                     the next scan derives them"
+                ),
+            }
+        }
         // One read of the locked-item set for the whole scan, for the items
         // whose stored row the walk has none of (see `locked_items`).
         let locked_items = self.locked_items(planned).await;
@@ -10152,7 +10802,7 @@ impl LibraryScanner {
     /// | first refreshes | the genres and music genres never refreshed, stamped; the root and user root too where their opening refresh cannot run; the Playlists folder never refreshed, once its directory holds an entry | `GenresValidator.cs:79-83`, `MusicGenresValidator.cs:64-67`, `ValidateTopLibraryFolders`; `Folder.cs:400-412` |
     /// | studio images | the studios never refreshed | `StudiosValidator.cs:69-84` (new studios) |
     /// | library tiles | their own 7-day staleness (`HasChangedByDate`), every tile when the validation runs every provider; never a locked library's | `CollectionFolderImageProvider` |
-    /// | dynamic images | first the music and photo albums, folders and playlist files the walk refreshed with every provider (`runAllProviders`), forced; then per item: no generated Primary yet, or its file changed (`HasChangedByDate`, never for a music album); never a locked row; never the two root folders, which the validation refreshes at its opening | `BaseDynamicImageProvider.HasChanged`, `MetadataService.GetProviders`; `ValidateTopLibraryFolders` |
+    /// | dynamic images | first the music and photo albums, folders and playlist files the walk refreshed, forced where that refresh ran every provider (`runAllProviders`), each writing the stamp its refresh left the draw and saved when drawn; then per item: no generated Primary yet, or its file changed (`HasChangedByDate`, never for a music album); never a locked row; never the two root folders, which the validation refreshes at its opening | `BaseDynamicImageProvider.HasChanged`, `MetadataService.GetProviders`; `ValidateTopLibraryFolders` |
     /// | collections | movies in libraries with automatic collections enabled | `CollectionPostScanTask` |
     /// | splashscreen | 30 random movies and series rated at most 13, for posters and thumbs (backdrops when no thumb); rebuilt on every validation, as upstream's | `SplashscreenPostScanTask` |
     // One straight sequence of the closing passes, each timed and logged by
@@ -10190,9 +10840,11 @@ impl LibraryScanner {
         let phase = std::time::Instant::now();
         let mut timings = PassTimings::default();
         let mut served = work.served.clone();
+        let mut left_to_draw = std::collections::HashSet::new();
         // Music: each album's and artist's providers as the walk decided.
         timings.music = post_scan_pass(music, done + 1, run.cancel, async {
-            self.refresh_music(&work.music, &art_cache.album_gains, run, &mut served)
+            left_to_draw = self
+                .refresh_music(&work.music, &art_cache.album_gains, run, &mut served)
                 .await;
             true
         })
@@ -10337,20 +10989,14 @@ impl LibraryScanner {
                         Box::pin(self.serve_lane(run)).await;
                     })
                 };
-            // The rows the walk refreshed with every provider redraw first;
-            // the gated pass over every other row follows.
-            let forced: Vec<(Uuid, bool)> = work
-                .generated_images
-                .iter()
-                .copied()
-                .filter(|&(_, force)| force)
-                .collect();
-            let mut succeeded = true;
-            if let Err(err) = providers.refresh_rows_between(&forced, &between).await {
-                tracing::warn!(%err, "forced dynamic image pass failed");
-                succeeded = false;
-            }
-            let drawn = forced.iter().map(|&(id, _)| id).collect();
+            // The rows the walk refreshed draw first, each forced as its
+            // refresh was, and write the stamps their refresh left them; the
+            // gated pass over every other row follows.
+            let walked = work.rows_to_draw(&left_to_draw);
+            let mut succeeded = self
+                .draw_refreshed_rows(&providers, &walked, &between)
+                .await;
+            let drawn = walked.iter().map(|row| row.id).collect();
             if let Err(err) = providers.refresh_all_between(&drawn, &between).await {
                 tracing::warn!(%err, "dynamic image pass failed");
                 succeeded = false;
@@ -10948,6 +11594,7 @@ impl LibraryScanner {
         // `IOException` before it removes a child).
         let unlisted = PathRoots::of(unlisted);
         let excluded = PathRoots::of(excluded);
+        let content_types = self.content_types.as_ref().map_or_default(|read| read());
         let listed = |row_path: Option<&str>| row_path.is_none_or(|rp| !unlisted.covers(rp));
         let planned_paths: std::collections::HashSet<&str> = planned
             .iter()
@@ -10963,11 +11610,46 @@ impl LibraryScanner {
         // plan also holds ([`held_by_unscanned`]) is that library's, kept
         // while its file is (a library whose location is inside a disc rip
         // another library resolves, say).
+        // Built only if a plain folder row nothing planned is found: the
+        // folders a video this scan planned on its own sits in. A plain
+        // folder that became a movie's own folder (`FindMovie` takes it in
+        // whole, so upstream's validation drops the `Folder` child) is
+        // stale though it is on disk: an older scan planned it while a
+        // content-type override resolved the folder without movies, or
+        // while its listing failed. A lone video's plain folder is planned
+        // with it ([`Self::plan_folder`]), so it is live and never judged
+        // here.
+        let video_folders = std::sync::OnceLock::new();
+        let own_folder = |path: &str| {
+            video_folders
+                .get_or_init(|| {
+                    planned
+                        .iter()
+                        .filter(|p| {
+                            p.entity.owner_id.is_none()
+                                && !p.entity.is_in_mixed_folder
+                                && matches!(
+                                    item_type_lookup::kind_from_type_name(&p.entity.type_),
+                                    Some(
+                                        BaseItemKind::Movie
+                                            | BaseItemKind::Video
+                                            | BaseItemKind::MusicVideo
+                                    )
+                                )
+                        })
+                        .filter_map(|p| Path::new(p.entity.path.as_deref()?).parent()?.to_str())
+                        .collect::<std::collections::HashSet<&str>>()
+                })
+                .contains(trimmed_dir(path))
+        };
         let keep_on_disk = |row: &ItemPathRow| {
             let path = row.path.as_deref();
             !path.is_some_and(|path| {
                 (excluded.covers(path)
-                    || (superseded.contains(trimmed_dir(path)) && planner_resolves(&row.item_type)))
+                    || (superseded.contains(trimmed_dir(path)) && planner_resolves(&row.item_type))
+                    || (item_type_lookup::kind_from_type_name(&row.item_type)
+                        == Some(BaseItemKind::Folder)
+                        && own_folder(path)))
                     && !held_by_unscanned(path, folders, key_folders)
             }) && self.still_on_disk(path, &planned_paths, &planned_folded)
         };
@@ -11027,21 +11709,33 @@ impl LibraryScanner {
             };
             let own = LibraryFolders::of(&top_parents, &folder.locations, folders);
             // PhotoResolver/PhotoAlbumResolver stop resolving existing photos
-            // too when the home-video option is disabled. Their source files
-            // remaining on disk must not preserve catalog rows after a scan.
-            let photos_disabled = folder.collection_type == Some(CollectionTypeOptions::homevideos)
-                && folder
-                    .library_options
-                    .as_ref()
-                    .is_some_and(|options| !options.enable_photos);
+            // too where their folder no longer resolves photos: the
+            // home-video option disabled, or a folder content-type override
+            // set or removed. Their source files remaining on disk must not
+            // preserve catalog rows after a scan.
+            let library = folder
+                .collection_type
+                .and_then(CollectionTypeOptions::collection_type);
+            let enable_photos = folder
+                .library_options
+                .as_ref()
+                .is_none_or(|options| options.enable_photos);
+            let takes_photos = |path: &str| {
+                resolves_photos(
+                    path_content_type(&content_types, path, library),
+                    enable_photos,
+                )
+            };
             // Nor does a photo whose file `PhotoResolver.IsImageFile` no
             // longer takes (an `.svg` older scans listed) keep its row.
             let keep_row = |row: &ItemPathRow| {
                 let kind = item_type_lookup::kind_from_type_name(&row.item_type);
-                let unresolved = (photos_disabled
-                    && matches!(kind, Some(BaseItemKind::Photo | BaseItemKind::PhotoAlbum)))
-                    || (kind == Some(BaseItemKind::Photo)
-                        && row.path.as_deref().is_some_and(|path| !is_photo_file(path)));
+                let unresolved =
+                    matches!(kind, Some(BaseItemKind::Photo | BaseItemKind::PhotoAlbum))
+                        && row.path.as_deref().is_some_and(|path| {
+                            !takes_photos(path)
+                                || (kind == Some(BaseItemKind::Photo) && !is_photo_file(path))
+                        });
                 !unresolved && keep_on_disk(row)
             };
             let Some((ids, children)) = self
@@ -12229,7 +12923,7 @@ impl LibraryScanner {
                     self.fetch_tmdb_season(&row, cache, lookup).await
                 }
                 RemoteSource::Tvdb if short == "Season" => {
-                    self.fetch_tvdb_season(&row, cache, lookup, &preferred_language)
+                    self.fetch_tvdb_season(&row, cache, lookup, &fold.lookup, &preferred_language)
                         .await
                 }
                 RemoteSource::Tmdb => {
@@ -12532,6 +13226,7 @@ impl LibraryScanner {
             tracing::warn!(%err, item_id = %entity.id, "photo embedded-information pass failed");
             return Vec::new();
         }
+        let exif_fields = photo_exif_written(&photo);
         if photo.width > 0 {
             entity.width = Some(i64::from(photo.width));
         }
@@ -12563,12 +13258,11 @@ impl LibraryScanner {
         // Same rule as the overview/rating above: these keys are written from
         // the tags, so a `None` CLEARS the stored value — but only when the
         // file was actually read. A photo whose EXIF failed to open says
-        // nothing about its camera or GPS and must keep what it had.
-        if photo.exif_was_read
-            && let Some(data) = crate::item_data::merge_data_fields(
-                entity.data.as_deref(),
-                &photo_exif_fields(&photo.exif),
-            )
+        // nothing about its camera or GPS and must keep what it had, and one
+        // read only up to its missing size writes its camera fields alone
+        // (`photo_exif_written`).
+        if let Some(data) =
+            crate::item_data::merge_data_fields(entity.data.as_deref(), &exif_fields)
         {
             entity.data = Some(data);
         }
@@ -12828,7 +13522,9 @@ impl LibraryScanner {
         let id_of = |provider: &str| {
             known_ids
                 .iter()
-                .find(|(key, value)| key.eq_ignore_ascii_case(provider) && !value.trim().is_empty())
+                .find(|(key, value)| {
+                    equals_ordinal_ignore_case(key, provider) && !value.trim().is_empty()
+                })
                 .map(|(_, value)| value.trim().to_owned())
         };
         let find = async |source: &str, id: String| {
@@ -12880,9 +13576,9 @@ impl LibraryScanner {
     /// none of its episodes, or an end below its start). `None` too when a
     /// request for its group or one of its seasons failed, which TMDbLib
     /// throws out of `GetEpisodeAsync`, and when the series row cannot be
-    /// read for its order ([`series_display_order`](Self::series_display_order)),
-    /// as TheTVDB's episode lookup skips it: upstream's `Episode.GetLookupInfo`
-    /// has no series ids then, so `TmdbEpisodeProvider` asks nothing.
+    /// read for its order ([`series_display_order`](Self::series_display_order)):
+    /// upstream's `Episode.GetLookupInfo` has no series ids then, so
+    /// `TmdbEpisodeProvider` asks nothing.
     async fn fetch_tmdb_episode(
         &self,
         row: &BaseItemEntity,
@@ -12899,7 +13595,7 @@ impl LibraryScanner {
         let series_tmdb = lookup_series_tmdb_id(cache, lookup, &series_id)?;
         let language = lookup.tmdb_language();
         // A series row that cannot be read gives no order to look the episode
-        // up in, as for TheTVDB: upstream's lookup has no series ids then.
+        // up in: upstream's lookup has no series ids then.
         let order = self.series_display_order(cache, &series_id).await?;
         let group = self
             .episode_group_cached(cache, &series_id, series_tmdb, &order, language.as_deref())
@@ -13034,16 +13730,19 @@ impl LibraryScanner {
     }
 
     /// The TheTVDB **season** provider — port of the TVDB plugin's
-    /// `TvdbSeasonProvider` (jellyfin-plugin-tvdb `5c4592f`, `:53-123`),
-    /// through [`ferrofin_providers::season::tvdb_season`]: the season's id
-    /// from its series' record by number and ordering, then the season's
-    /// record, whose overview is the translation into `language` (the item's
-    /// preferred metadata language, matched through the culture table's
-    /// ISO 639-2 codes, `IsMatch`).
+    /// `TvdbSeasonProvider` (jellyfin-plugin-tvdb `v24`, `:53-123`),
+    /// through [`ferrofin_providers::season::tvdb_season`]: the season's
+    /// record by its own `Tvdb` id among the lookup's `known_ids` (stored, an
+    /// NFO's, a folder name's, or an earlier provider's this pass) when there
+    /// is one (`228f7b3`), else the season's id from its series' record by
+    /// number and ordering, then its record; its overview is the translation
+    /// into `language` (the item's preferred metadata language, matched
+    /// through the culture table's ISO 639-2 codes, `IsMatch`).
     ///
-    /// It resolves under the series' `Tvdb` id — this scan's TVDB match, else
-    /// the recorded one (TMDB's answer for the series hands its TVDB id on
-    /// to the record), and under an Identify the chosen result's alone
+    /// Without its own id it resolves under the series' `Tvdb` id — this
+    /// scan's TVDB match, else the recorded one (TMDB's answer for the series
+    /// hands its TVDB id on to the record), and under an Identify the chosen
+    /// result's alone, the season keeping no ids of its own
     /// ([`lookup_series_tvdb_id`]) — and without one there is no answer and
     /// no request;
     /// neither is there when the series row cannot be read
@@ -13057,26 +13756,39 @@ impl LibraryScanner {
     /// their defaults; their separate plugin configuration page is an open
     /// settings work item, as recorded in `ferrofin_providers::tvdb`.
     ///
-    /// The season is looked up in the series' own ordering
-    /// (`info.SeriesDisplayOrder`, `official` when blank, `:65-74`), with no
+    /// Without its own id the season is looked up in the series' own ordering
+    /// (`info.SeriesDisplayOrder`, `official` when blank, `:67-75`), with no
     /// fallback to another ordering when the series lists no such season.
     async fn fetch_tvdb_season(
         &self,
         row: &BaseItemEntity,
         cache: &ArtworkCache,
         lookup: &ResolverGuesses,
+        known_ids: &[(String, String)],
         language: &str,
     ) -> Option<RemoteAnswer> {
         let tvdb = self.tvdb.as_ref()?;
-        let (Some(series_id), Some(number)) = (row.series_id.as_deref(), lookup.index(row)) else {
-            return None;
+        let own_id = ferrofin_providers::tvdb::own_tvdb_id(known_ids)?;
+        let number = lookup.index(row);
+        let display_order;
+        let series = if own_id == 0 {
+            let (Some(series_id), Some(_)) = (row.series_id.as_deref(), number) else {
+                return None;
+            };
+            let series_tvdb =
+                lookup_series_tvdb_id(cache, lookup, series_id).filter(|id| *id > 0)?;
+            display_order = self.series_display_order(cache, series_id).await?;
+            Some((
+                series_tvdb,
+                ferrofin_providers::tvdb::season_lookup_order(&display_order),
+            ))
+        } else {
+            None
         };
-        let series_tvdb = lookup_series_tvdb_id(cache, lookup, series_id).filter(|id| *id > 0)?;
-        let display_order = self.series_display_order(cache, series_id).await?;
         let result = ferrofin_providers::season::tvdb_season(
             tvdb,
-            series_tvdb,
-            ferrofin_providers::tvdb::season_lookup_order(&display_order),
+            own_id,
+            series,
             number,
             language,
             &self.three_letter_language_names(language),
@@ -13124,7 +13836,8 @@ impl LibraryScanner {
     }
 
     /// The TheTVDB provider — port of the TVDB plugin's `TvdbSeriesProvider`
-    /// and `TvdbEpisodeProvider` (jellyfin-plugin-tvdb `5c4592f`).
+    /// and `TvdbEpisodeProvider` (jellyfin-plugin-tvdb `5c4592f`; how an
+    /// episode is looked up is `v24`'s `228f7b3`).
     ///
     /// For a **series** it fetches the series the `Tvdb` id in the lookup
     /// pins — an NFO's, a previous match's, the chosen Identify result's, or
@@ -13135,8 +13848,9 @@ impl LibraryScanner {
     /// by name/year (`Identify`) — a lone Tmdb id included. It caches the
     /// details (its `tvdb_id` lets episodes resolve, its artwork feeds the
     /// image pass). For an
-    /// **episode** it resolves the episode by (season, number) against the
-    /// series' TVDB id. The plugin `ResetPeople`s on every answer
+    /// **episode** it fetches the episode by its own `Tvdb` id among
+    /// `known_ids` when it has one, else resolves it by (season, number)
+    /// against the series' TVDB id. The plugin `ResetPeople`s on every answer
     /// (`TvdbSeriesProvider.cs:228`, `TvdbEpisodeProvider.cs:225`), so its
     /// `People` is a list, empty when TVDB credits nobody.
     ///
@@ -13170,7 +13884,7 @@ impl LibraryScanner {
                     known_ids
                         .iter()
                         .find(|(key, value)| {
-                            key.eq_ignore_ascii_case(provider) && !value.trim().is_empty()
+                            equals_ordinal_ignore_case(key, provider) && !value.trim().is_empty()
                         })
                         .map(|(_, value)| value.trim())
                 };
@@ -13250,27 +13964,47 @@ impl LibraryScanner {
                 Some(answer)
             }
             "Episode" => {
-                let (Some(series_id), Some(number)) = (row.series_id.clone(), lookup.index(row))
-                else {
-                    return None;
+                // `TvdbEpisodeProvider.GetEpisode` (plugin `v24`, `228f7b3`):
+                // the episode's own `Tvdb` id among the lookup's when it has
+                // one, the series and its numbers only without.
+                let own_id = ferrofin_providers::tvdb::own_tvdb_id(known_ids)?;
+                let (mut ep, display_order) = if own_id == 0 {
+                    let (Some(series_id), Some(number)) =
+                        (row.series_id.as_deref(), lookup.index(row))
+                    else {
+                        return None;
+                    };
+                    // The parent series matched TVDB earlier this scan, or a
+                    // previous scan recorded its Tvdb id (an unchanged series
+                    // runs no provider, so only the record has it); under an
+                    // Identify, the chosen result's.
+                    let tvdb_id = lookup_series_tvdb_id(cache, lookup, series_id)?;
+                    // `GetEpisodeTvdbId`: the series' ordering decides the
+                    // season type and numbers asked for; a season-less episode
+                    // is in season 1.
+                    let display_order = self.series_display_order(cache, series_id).await?;
+                    let (season_type, season, number) = ferrofin_providers::tvdb::episode_lookup(
+                        &display_order,
+                        lookup.parent_index(row),
+                        number,
+                    );
+                    let ep = tvdb
+                        .episode_by_number(tvdb_id, season_type, season, number)
+                        .await?;
+                    (ep, display_order)
+                } else {
+                    // Here the order only places specials (`Airs*`): a series
+                    // that cannot be read is no series to the plugin, so its
+                    // episode is in aired order.
+                    let display_order = match row.series_id.as_deref() {
+                        Some(series_id) => self
+                            .series_display_order(cache, series_id)
+                            .await
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    (tvdb.episode_details(own_id).await?, display_order)
                 };
-                // The parent series matched TVDB earlier this scan, or a
-                // previous scan recorded its Tvdb id (an unchanged series runs
-                // no provider, so only the record has it); under an Identify,
-                // the chosen result's.
-                let tvdb_id = lookup_series_tvdb_id(cache, lookup, &series_id)?;
-                // `GetEpisodeTvdbId`: the series' ordering decides the season
-                // type and numbers asked for; a season-less episode is in
-                // season 1.
-                let display_order = self.series_display_order(cache, &series_id).await?;
-                let (season_type, season, number) = ferrofin_providers::tvdb::episode_lookup(
-                    &display_order,
-                    lookup.parent_index(row),
-                    number,
-                );
-                let mut ep = tvdb
-                    .episode_by_number(tvdb_id, season_type, season, number)
-                    .await?;
                 let language = lookup.metadata_language(FetcherPolicy::default());
                 ep.localize(&language, &self.three_letter_language_names(&language));
                 if let Some(url) = &ep.image_url {
@@ -13696,14 +14430,7 @@ impl LibraryScanner {
             .await?;
         if let (Some(repo), false) = (&self.item_repository, folders.is_empty()) {
             for mut row in repo.retrieve_items(&folders).await? {
-                let accessible = match row.path.as_deref() {
-                    Some(path) => match tokio::fs::read_dir(path).await {
-                        Ok(mut entries) => entries.next_entry().await.is_ok_and(|e| e.is_some()),
-                        Err(_) => false,
-                    },
-                    None => false,
-                };
-                if !accessible {
+                if !holds_an_entry(row.path.as_deref()).await {
                     continue;
                 }
                 ferrofin_providers::provider_manager::restat_directory(&mut row).await;
@@ -15571,9 +16298,8 @@ impl LibraryScanner {
     /// `TmdbEpisodeImageProvider` asks `GetEpisodeAsync` in the series'
     /// display order with no language (`TmdbEpisodeImageProvider.cs:76`).
     /// `None` when the group request failed (TMDbLib throws there), or the
-    /// series row cannot be read for its order, as TheTVDB's child images
-    /// skip it (upstream's provider finds no series and asks nothing): the
-    /// provider offers nothing.
+    /// series row cannot be read for its order (upstream's provider finds no
+    /// series and asks nothing): the provider offers nothing.
     async fn tmdb_episode_image_numbers(
         &self,
         cache: &mut ArtworkCache,
@@ -15930,13 +16656,14 @@ impl LibraryScanner {
     /// The series' stored `DisplayOrder`, as the plugin's `SeriesDisplayOrder`
     /// carries it: raw, and empty when the row has none or no repository is
     /// attached. A row that fails to read answers `None`, and the caller skips
-    /// its TheTVDB lookup rather than guess an order that could fetch the
-    /// wrong episode: upstream gives a child of a series it cannot see no
-    /// `SeriesProviderIds` (`Episode.GetLookupInfo`), and the plugin answers
-    /// that with an empty result. No failure is counted, so this read no
-    /// longer keeps the child unstamped and refreshed again on every scan; a
-    /// transient read error costs the pass's children TheTVDB's answer until
-    /// a full refresh.
+    /// each lookup through the series (TheTVDB's for a child with no TheTVDB
+    /// id of its own, TheMovieDb's for an episode) rather than guess an order
+    /// that could fetch the wrong episode: upstream gives a child of a series
+    /// it cannot see no `SeriesProviderIds` (`Episode.GetLookupInfo`), and the
+    /// TheTVDB plugin answers such a child, without an id of its own, with an
+    /// empty result. No failure is counted, so this read no longer keeps the
+    /// child unstamped and refreshed again on every scan; a transient read
+    /// error costs the pass's children those answers until a full refresh.
     async fn series_display_order(&self, cache: &ArtworkCache, series_id: &str) -> Option<String> {
         if let Some(order) = cache.display_orders.get(series_id) {
             return Some(order.clone());
@@ -15980,36 +16707,20 @@ impl LibraryScanner {
         absolute
     }
 
-    /// TVDB artwork resolves through the series and its display order, even
-    /// when metadata refresh was disabled. Episode-local ids do not select art.
+    /// TheTVDB's season and episode artwork (`TvdbSeasonImageProvider`,
+    /// `TvdbEpisodeImageProvider`, plugin `v24`), even when metadata refresh
+    /// was disabled: by the item's own `Tvdb` id when it has one (`228f7b3`;
+    /// its ids as this pass settled them), else through the series' id and
+    /// display order and the item's numbers.
     async fn tvdb_child_images(
         &self,
         entity: &BaseItemEntity,
         cache: &ArtworkCache,
     ) -> Vec<RemoteImage> {
-        let Some(series_id) = entity.series_id.as_deref() else {
-            return Vec::new();
-        };
-        let Some(tvdb_id) = cache
-            .series_tvdb
-            .get(series_id)
-            .map(|d| d.tvdb_id)
-            .or_else(|| recorded_provider_id(cache, series_id, "Tvdb"))
-            .filter(|id| *id > 0)
-        else {
-            return Vec::new();
-        };
-        let Some(order) = self.series_display_order(cache, series_id).await else {
-            return Vec::new();
-        };
-        let order = if order.is_empty() {
-            ferrofin_providers::tvdb::DEFAULT_SEASON_TYPE
-        } else {
-            order.as_str()
-        };
-        // The metadata episode provider looked the episode up in the same
-        // series order ([`ferrofin_providers::tvdb::episode_lookup`]), so the
-        // still it found is the one this provider would resolve.
+        // The metadata episode provider looked the episode up by the same
+        // id, or in the same series order
+        // ([`ferrofin_providers::tvdb::episode_lookup`]), so the still it
+        // found is the one this provider would resolve.
         if entity.type_.ends_with("Episode")
             && let Some(url) = cache.episode_tvdb_still.get(&entity.id)
         {
@@ -16022,25 +16733,65 @@ impl LibraryScanner {
         let Some(client) = &self.tvdb else {
             return Vec::new();
         };
-        let Some(number) = entity.index_number.and_then(|n| i32::try_from(n).ok()) else {
+        let own_ids = cache
+            .item_provider_ids
+            .get(&entity.id)
+            .map_or(&[][..], Vec::as_slice);
+        let Some(own_id) = ferrofin_providers::tvdb::own_tvdb_id(own_ids) else {
             return Vec::new();
         };
+        let series_tvdb = entity
+            .series_id
+            .as_deref()
+            .and_then(|series_id| {
+                cache
+                    .series_tvdb
+                    .get(series_id)
+                    .map(|d| d.tvdb_id)
+                    .or_else(|| recorded_provider_id(cache, series_id, "Tvdb"))
+            })
+            .filter(|id| *id > 0);
+        let number = entity.index_number.and_then(|n| i32::try_from(n).ok());
+        let order = match (own_id, entity.series_id.as_deref(), series_tvdb, number) {
+            (0, Some(series_id), Some(_), Some(_)) => {
+                let Some(order) = self.series_display_order(cache, series_id).await else {
+                    return Vec::new();
+                };
+                order
+            }
+            (0, ..) => return Vec::new(),
+            // By its own id only the official season is asked by number.
+            _ => String::new(),
+        };
+        let order = if order.is_empty() {
+            ferrofin_providers::tvdb::DEFAULT_SEASON_TYPE
+        } else {
+            order.as_str()
+        };
         if entity.type_.ends_with("Season") {
+            // `IndexNumber ?? 0` for a season looked up by its own id.
             return client
-                .season_images(tvdb_id, order, number)
+                .season_images(own_id, series_tvdb, order, number.unwrap_or(0))
                 .await
                 .into_iter()
                 .map(RemoteImage::from)
                 .collect();
         }
-        let season = entity
-            .parent_index_number
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(1);
-        let (order, season) = ferrofin_providers::tvdb::episode_image_order(order, season);
-        client
-            .episode_by_number(tvdb_id, order, season, number)
-            .await
+        let details = match (own_id, series_tvdb, number) {
+            (0, Some(tvdb_id), Some(number)) => {
+                let season = entity
+                    .parent_index_number
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(1);
+                let (order, season) = ferrofin_providers::tvdb::episode_image_order(order, season);
+                client
+                    .episode_by_number(tvdb_id, order, season, number)
+                    .await
+            }
+            (0, ..) => None,
+            (own, ..) => client.episode_details(own).await,
+        };
+        details
             .and_then(|details| details.image_url)
             .filter(|url| !url.is_empty())
             .map_or_default(|url| {
@@ -16170,29 +16921,24 @@ impl LibraryScanner {
                             Some(CollectionTypeOptions::homevideos) => BaseItemKind::Video,
                             _ => BaseItemKind::Movie,
                         };
-                        // Upstream folds the separate `photos` collection type
-                        // into `homevideos`, where photos are resolved only when
-                        // the library enables them (`PhotoResolver.Resolve`).
-                        let photos = folder.collection_type
-                            == Some(CollectionTypeOptions::homevideos)
-                            && folder
-                                .library_options
-                                .as_ref()
-                                .is_none_or(|o| o.enable_photos);
+                        // A home-video library resolves photos only when it
+                        // enables them (`PhotoResolver.Resolve`).
+                        let collection_type = folder
+                            .collection_type
+                            .and_then(CollectionTypeOptions::collection_type);
                         let walk = MovieWalk {
                             kind,
-                            collection_type: folder.collection_type,
-                            library: folder.collection_type,
-                            photos,
+                            collection_type,
+                            library: collection_type,
+                            enable_photos: folder
+                                .library_options
+                                .as_ref()
+                                .is_none_or(|o| o.enable_photos),
                             album: None,
                             folder: None,
                             under_title: false,
                             per_file: false,
                         };
-                        // Albums first: a clip in one hangs off it.
-                        if photos {
-                            self.plan_photos(location, location, cf, &[cf], &ctx, &mut out);
-                        }
                         self.plan_movies(location, location, cf, walk, &ctx, &mut out);
                     }
                     // `boxsets` is the only type left: a BoxSet's members are
@@ -16229,6 +16975,7 @@ impl LibraryScanner {
             excluded: ctx.excluded.into_inner(),
             superseded: ctx.superseded.into_inner(),
             owner_paths: ctx.owner_paths.into_inner(),
+            refound: ctx.refound.into_inner(),
             rip_folds: ctx.rip_folds.into_inner(),
             local_versions: ctx.local_versions.into_inner(),
             unlisted: ctx.unlisted.into_inner(),
@@ -16457,6 +17204,18 @@ impl LibraryScanner {
             &mut extras,
             &mut movies_by_dir,
         );
+        // An owner at a scoped path finds its extras again
+        // (`RefreshExtras`): those of its version group, the folder's
+        // primary being what refreshes them (`Video.RefreshedOwnedItems`).
+        if ctx.scope.extras {
+            for (dir, owners) in &movies_by_dir {
+                if ctx.refinds_extras_in(dir, &movies_by_dir) {
+                    ctx.refound
+                        .borrow_mut()
+                        .extend(owners.iter().map(|(id, _)| *id));
+                }
+            }
+        }
         // `FindExtras` names an owner's extras together, so every candidate
         // is named before the scope drops any.
         let extra_names = self.movie_extra_names(&extras, &movies_by_dir, ctx);
@@ -16469,12 +17228,13 @@ impl LibraryScanner {
             named,
         ) in extras.into_iter().zip(extra_names)
         {
-            if !ctx.scope.keeps(&path) {
+            let owner = owner_for_extra(&path, &movies_by_dir, ctx.naming);
+            if !ctx.scope.keeps(&path)
+                && !owner.is_some_and(|owner| ctx.refound.borrow().contains(&owner))
+            {
                 continue;
             }
-            let (Some(owner), Some(named)) =
-                (owner_for_extra(&path, &movies_by_dir, ctx.naming), named)
-            else {
+            let (Some(owner), Some(named)) = (owner, named) else {
                 // This candidate was listed, but no eligible containing movie
                 // searches for it. Reconcile legacy rows at this exact path.
                 ctx.excluded.borrow_mut().push(path);
@@ -16543,7 +17303,9 @@ impl LibraryScanner {
     }
 
     /// Emit the same owned media shape for movies, series, physical seasons,
-    /// music artists and music albums, named as `FindExtras` names it.
+    /// music artists and music albums, named as `FindExtras` names it. The
+    /// caller has kept it: the scope keeps its path, or its owner finds its
+    /// extras again ([`PlanScope::extras`]).
     fn emit_extra(
         &self,
         path: &str,
@@ -16600,14 +17362,14 @@ impl LibraryScanner {
                 .and_then(|info| info.year)
                 .map(i64::from);
         }
-        ctx.emit(
-            out,
+        out.push(
             Planned {
                 id,
                 entity,
                 ancestors: vec![cf],
                 generated_names: generated,
-            },
+            }
+            .into(),
         );
     }
 
@@ -16636,7 +17398,8 @@ impl LibraryScanner {
     /// the owner `owner` resolved as `owner_info` (a folder's, or an
     /// episode's file): the extras folders' files and the loose extras named
     /// after it. Sort every candidate before applying scope, so type
-    /// numbering is stable. Returns the entries it took.
+    /// numbering is stable; an owner that finds its extras again
+    /// ([`PlanCtx::refound`]) keeps them all. Returns the entries it took.
     // `plan_folder_extras`' arguments plus the owner's resolved name: the
     // scan's walk state (`ctx`, `out`) and the owner's identity are separate
     // things, and every caller has them apart.
@@ -16707,8 +17470,9 @@ impl LibraryScanner {
             })
             .collect();
         let names = self.name_extras(&candidates, Some(&owner_info.name), owner_dir, ctx.naming);
+        let refound = ctx.refound.borrow().contains(&owner);
         for ((path, mixed, ..), named) in found.iter().zip(names) {
-            if ctx.scope.keeps(path) {
+            if refound || ctx.scope.keeps(path) {
                 ctx.excluded.borrow_mut().push(path.clone());
                 let first = out.len();
                 self.emit_extra(path, named, owner, cf, ctx, out);
@@ -16863,10 +17627,8 @@ impl LibraryScanner {
             && !extras_folder
             && !walk.under_title
             && !ctx.content_types.is_empty()
-            && matches!(
-                walk.collection_type,
-                None | Some(CollectionTypeOptions::mixed)
-            ) {
+            && walk.collection_type.is_none()
+        {
             match retype(walk, resolved_content_type(ctx.content_types, dir)) {
                 Retype::Same => walk,
                 Retype::Walk(typed) => typed,
@@ -16882,25 +17644,37 @@ impl LibraryScanner {
         // Without a collection type a folder `SeriesResolver` takes (priority
         // Second, before `MovieResolver`) is a series, planned as a tvshows
         // library's is, hanging where the walk puts what it resolves.
-        let untyped = matches!(
-            walk.collection_type,
-            None | Some(CollectionTypeOptions::mixed)
-        );
+        let untyped = walk.collection_type.is_none();
         if untyped && dir != root && !extras_folder && is_untyped_series(dir, &entries, naming) {
             self.plan_untyped_series(dir, cf, walk.parent(cf, ctx), ctx, out);
             return;
         }
-        let (walk, album) = if walk.photos && dir != root && !extras_folder {
-            self.enter_photo_album(dir, walk, ctx, movies_by_dir)
+        // The images no sibling video owns, listed once for the folder's
+        // album and its photos.
+        let mut unowned: Option<std::collections::HashSet<String>> = None;
+        let (walk, album) = if walk.photos()
+            && dir != root
+            && !extras_folder
+            && !unowned
+                .insert(unowned_photo_paths(&entries, naming))
+                .is_empty()
+        {
+            self.plan_photo_album(dir, cf, walk, ctx, out, movies_by_dir)
         } else {
             (walk, None)
         };
+        // `MovieResolver` resolves no folder of a `photos` walk as a video
+        // (`MovieResolver.cs:96-140`): a disc rip or multi-disc set there is a
+        // plain folder whose files resolve one by one.
+        let finds_movie =
+            walk.collection_type != Some(ferrofin_model::data::CollectionType::photos);
         // A disc rip (`…/Movie (2009)/BDMV/` or `VIDEO_TS/`) is ONE item for the
         // containing folder, not one per .vob/.m2ts inside — port of
         // `BaseVideoResolver.ResolveVideo`'s directory arm.
         if dir != root
             && !extras_folder
             && album.is_none()
+            && finds_movie
             && let Some(video_type) = self.disc_video_type(&entries, ctx)
         {
             self.plan_disc_movie(
@@ -16919,7 +17693,7 @@ impl LibraryScanner {
         }
         // `FindExtras` counts every file of an extras folder (listed above).
         let extras_folder_mixed = extras_folder && holds_several_files(dir, ctx);
-        // A home-video library has no movie in its own folder
+        // A home-video or photo walk has no movie in its own folder
         // (`FindMovie`'s `isPhotosCollection`).
         // Without a collection type a folder holding `tvshow.nfo` or
         // `season.nfo` resolves its files one by one, as plain videos
@@ -16928,7 +17702,13 @@ impl LibraryScanner {
         let movie = (dir != root
             && !extras_folder
             && !per_file
-            && walk.collection_type != Some(CollectionTypeOptions::homevideos))
+            && !matches!(
+                walk.collection_type,
+                Some(
+                    ferrofin_model::data::CollectionType::homevideos
+                        | ferrofin_model::data::CollectionType::photos
+                )
+            ))
         .then(|| movie_in_own_folder(&entries, naming, root, kind != BaseItemKind::MusicVideo))
         .flatten();
         let own_folder = movie.is_some();
@@ -16966,6 +17746,7 @@ impl LibraryScanner {
         if dir != root
             && !extras_folder
             && album.is_none()
+            && finds_movie
             && movie.is_none()
             && videos.iter().all(|video| video.extra_type.is_some())
             && let Some(set) = self.multi_disc_movie(&entries, ctx)
@@ -16988,8 +17769,9 @@ impl LibraryScanner {
         // location holds, resolves with `GetContentType(folder)`, which a
         // folder content-type override can change ([`children_content_type`]).
         // The checks above resolve the folder itself, with its parent's type;
-        // this one only applies once it is known to be a plain folder.
-        let children = if (dir == root || (plain_folder && album.is_none() && !walk.under_title))
+        // this one only applies once it is known to be a plain folder or a
+        // photo album.
+        let children = if (dir == root || (plain_folder && !walk.under_title))
             && !ctx.content_types.is_empty()
         {
             retype(
@@ -17002,10 +17784,7 @@ impl LibraryScanner {
         let (walk, untyped, per_file, has_movie_files, videos) = match children {
             Retype::Same => (walk, untyped, per_file, has_movie_files, videos),
             Retype::Walk(typed) => {
-                let untyped = matches!(
-                    typed.collection_type,
-                    None | Some(CollectionTypeOptions::mixed)
-                );
+                let untyped = typed.collection_type.is_none();
                 let per_file = untyped && holds_tv_nfo(&entries);
                 let videos = if extras_folder || per_file {
                     Vec::new()
@@ -17021,6 +17800,8 @@ impl LibraryScanner {
                 // library's top level.
                 let parent = if dir == root {
                     (cf, vec![cf])
+                } else if album.is_some() {
+                    walk.parent(cf, ctx)
                 } else {
                     self.plan_folder(dir, cf, walk, ctx, out).parent(cf, ctx)
                 };
@@ -17076,14 +17857,30 @@ impl LibraryScanner {
             },
             groups: VideoGroups::of(videos, naming),
         };
+        // `PhotoResolver`: an image no sibling video owns is a photo where
+        // the folder's files resolve with a type that takes photos.
+        let photos = if !folder.walk.photos() {
+            std::collections::HashSet::new()
+        } else if extras_folder {
+            // Below the top an extras-named folder is never resolved
+            // (`CoreResolutionIgnoreRule.cs:57-61`): photos an older scan
+            // planned in one are reconciled away.
+            ctx.excluded.borrow_mut().push(dir.to_owned());
+            std::collections::HashSet::new()
+        } else {
+            unowned.unwrap_or_else(|| unowned_photo_paths(&entries, naming))
+        };
         // The subfolders resolve independently: up to the library fanout
-        // limit at once, their rows taken back in listing order.
+        // limit at once, their rows taken back in listing order. An item's
+        // own refresh reads the extras folders of the folder it owns.
+        let refinds = ctx.refinds_extras_in(dir, movies_by_dir);
+        let visits = |entry: &FileSystemEntryInfo| {
+            ctx.scope.visits(&entry.path) || (refinds && is_extras_dir(entry, naming))
+        };
         let dirs: Vec<_> = entries
             .iter()
             .filter(|entry| {
-                entry.type_ == FileSystemEntryType::Directory
-                    && !extras_folder
-                    && ctx.scope.visits(&entry.path)
+                entry.type_ == FileSystemEntryType::Directory && !extras_folder && visits(entry)
             })
             .collect();
         let mut children = fanout::map(&dirs, ctx, |entry, ctx| {
@@ -17111,7 +17908,7 @@ impl LibraryScanner {
                 continue;
             }
             if entry.type_ == FileSystemEntryType::Directory {
-                if ctx.scope.visits(&entry.path)
+                if visits(&entry)
                     && let Some((rows, found, owners)) = children.next()
                 {
                     out.extend(rows);
@@ -17122,8 +17919,49 @@ impl LibraryScanner {
                 }
                 continue;
             }
+            if photos.contains(&entry.path) {
+                self.plan_photo(&entry.path, &folder, ctx, out);
+                continue;
+            }
             self.plan_movie_walk_file(entry, &folder, ctx, out, extras);
         }
+    }
+
+    /// The `Photo` at `path`, a file of `folder` ([`unowned_photos`]),
+    /// hanging where the walk puts what it resolves: the album or plain
+    /// folder it sits in, or the library.
+    fn plan_photo(
+        &self,
+        path: &str,
+        folder: &MovieFolder<'_>,
+        ctx: &PlanCtx<'_>,
+        out: &mut Vec<Planned>,
+    ) {
+        if !ctx.scope.keeps(path) {
+            return;
+        }
+        let (parent, ancestors) = folder.walk.parent(folder.cf, ctx);
+        let Some((id, mut entity)) = self.base_item(
+            ctx,
+            BaseItemKind::Photo,
+            folder.cf,
+            parent,
+            file_stem(path),
+            path,
+            false,
+        ) else {
+            return;
+        };
+        entity.media_type = Some("Photo".to_owned());
+        ctx.emit(
+            out,
+            Planned {
+                id,
+                entity,
+                ancestors,
+                generated_names: Vec::new(),
+            },
+        );
     }
 
     /// One file of a folder the movie walk lists: an extra, a movie (or
@@ -17145,6 +17983,16 @@ impl LibraryScanner {
                 let parent = folder.walk.parent(folder.cf, ctx);
                 self.plan_playlist(&entry.path, None, folder.cf, parent, ctx, out);
             }
+            return;
+        }
+        // Where a folder content-type override gives an untyped library's
+        // folder a type, its playlist and audio files resolve as nothing
+        // (`PlaylistResolver` and `AudioResolver.cs:108-130` take them only
+        // without a type, or in music): a row an older scan planned at one
+        // is reconciled away.
+        let retyped = !folder.untyped && folder.walk.library.is_none();
+        if retyped && playlists::is_playlist_file(&entry.path) {
+            ctx.excluded.borrow_mut().push(entry.path);
             return;
         }
         // Upstream resolves EXTRAS first, over every file in the folder —
@@ -17179,6 +18027,8 @@ impl LibraryScanner {
             if folder.untyped && !folder.own_folder {
                 let parent = folder.walk.parent(folder.cf, ctx);
                 self.plan_untyped_audio(&entry, folder.cf, parent, ctx, out);
+            } else if retyped {
+                ctx.excluded.borrow_mut().push(entry.path);
             }
             return;
         }
@@ -17277,7 +18127,8 @@ impl LibraryScanner {
         ctx: &PlanCtx<'_>,
     ) -> Option<Planned<BaseItemEntity>> {
         let parsed = video_resolver::resolve_file(Some(path), ctx.naming, None);
-        let movies = folder.walk.collection_type == Some(CollectionTypeOptions::movies);
+        let movies =
+            folder.walk.collection_type == Some(ferrofin_model::data::CollectionType::movies);
         let (name, year) = match parsed {
             Some(info) if movies => (info.name, info.year),
             parsed => (
@@ -17421,33 +18272,53 @@ impl LibraryScanner {
         );
     }
 
-    /// The walk below `dir` when it is a folder of a home-video library the
-    /// photo walk made a `PhotoAlbum` (`PhotoAlbumResolver`, priority Second, before
-    /// `MovieResolver`; [`Self::plan_photos`] plans the row): what is in it
-    /// hangs off the album, and the album — not a video in it — owns the
-    /// folder's extras (`BaseItem.RefreshedOwnedItems`). Also the album's id.
-    fn enter_photo_album(
+    /// `dir`, a folder of a walk that resolves photos and holding a photo
+    /// ([`unowned_photos`]), as the `PhotoAlbum` it is (`PhotoAlbumResolver`,
+    /// priority Second, before `MovieResolver`), hanging where the walk puts
+    /// what it resolves. Returns the walk below it, where what is in it hangs
+    /// off the album, and the album's id; the album, not a video in it, owns
+    /// the folder's extras (`BaseItem.RefreshedOwnedItems`). The walk as it
+    /// is when no row is planned for the album.
+    fn plan_photo_album(
         &self,
         dir: &str,
+        cf: Uuid,
         walk: MovieWalk,
         ctx: &PlanCtx<'_>,
+        out: &mut Vec<Planned>,
         movies_by_dir: &mut std::collections::HashMap<String, Vec<(Uuid, String)>>,
     ) -> (MovieWalk, Option<Uuid>) {
-        // Only an album the photo walk planned: its own listing decided, and
-        // a folder that changed between the two listings must not point a
-        // clip at a row no plan has.
-        let Some(id) = item_type_lookup::derive_item_id_with(
-            &self.id_derivation,
+        let (parent, ancestors) = walk.parent(cf, ctx);
+        // A directory name is not a filename: `file_stem` would truncate
+        // "Trip 2024. Iceland" at the dot.
+        let name = folder_name(dir).unwrap_or_else(|| file_stem(dir));
+        let Some((id, album)) = self.base_item(
+            ctx,
             BaseItemKind::PhotoAlbum,
+            cf,
+            parent,
+            name.clone(),
             dir,
-        )
-        .filter(|id| ctx.album_ancestors.borrow().contains_key(id)) else {
+            true,
+        ) else {
             return (walk, None);
         };
+        ctx.album_ancestors
+            .borrow_mut()
+            .insert(id, ancestors.clone());
+        ctx.emit(
+            out,
+            Planned {
+                id,
+                entity: album,
+                ancestors,
+                generated_names: Vec::new(),
+            },
+        );
         movies_by_dir
             .entry(dir.to_owned())
             .or_default()
-            .push((id, folder_name(dir).unwrap_or_else(|| file_stem(dir))));
+            .push((id, name));
         let walk = MovieWalk {
             album: Some(id),
             ..walk
@@ -17934,10 +18805,7 @@ impl LibraryScanner {
             extras_root: rip.root,
             extras_folder: false,
             extras_folder_mixed: false,
-            untyped: matches!(
-                rip.walk.collection_type,
-                None | Some(CollectionTypeOptions::mixed)
-            ),
+            untyped: rip.walk.collection_type.is_none(),
             own_folder: true,
             has_movie_files: false,
             mixed: false,
@@ -17954,7 +18822,8 @@ impl LibraryScanner {
         };
         for entry in entries {
             if entry.type_ == FileSystemEntryType::Directory && is_extras_dir(&entry, naming) {
-                if ctx.scope.visits(&entry.path) {
+                // A set's own refresh (at its first disc) reads them too.
+                if ctx.scope.visits(&entry.path) || ctx.refinds_extras_in(rip.dir, movies_by_dir) {
                     self.collect_movie_plan(
                         &entry.path,
                         rip.root,
@@ -18211,7 +19080,7 @@ impl LibraryScanner {
         );
         let mut ids: Vec<(String, String)> = provider_ids.to_vec();
         for (key, value) in known_ids {
-            if !ids.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            if !ids.iter().any(|(k, _)| equals_ordinal_ignore_case(k, key)) {
                 ids.push((key.clone(), value.clone()));
             }
         }
@@ -18762,6 +19631,10 @@ impl LibraryScanner {
         let Some(info) = video_resolver::resolve_file(Some(&first), ctx.naming, Some(dir)) else {
             return;
         };
+        // The episode's own refresh finds its extras again (`RefreshExtras`).
+        if ctx.scope.refinds_extras_of(&first) {
+            ctx.refound.borrow_mut().insert(owner);
+        }
         self.plan_owned_extras(entries, dir, &info, owner, cf, ctx, out);
     }
 
@@ -19279,127 +20152,6 @@ impl LibraryScanner {
             height: 0,
             blur_hash: None,
         }]
-    }
-
-    /// Resolves the photos under `dir` — port of `PhotoResolver` and
-    /// `PhotoAlbumResolver`.
-    ///
-    /// Every image file that is not artwork owned by a sibling video becomes a
-    /// `Photo`; a **sub**directory holding at least one such image becomes a
-    /// `PhotoAlbum` its photos hang off (the library root is the collection
-    /// folder itself and never an album, matching upstream's `args.Parent.IsRoot`
-    /// guard elsewhere in the resolver chain).
-    fn plan_photos(
-        &self,
-        dir: &str,
-        root: &str,
-        cf: Uuid,
-        chain: &[Uuid],
-        ctx: &PlanCtx<'_>,
-        out: &mut Vec<Planned>,
-    ) {
-        // `chain`: the ancestors of what is planned directly in `dir`, the
-        // library first, its parent (the nearest enclosing album) last.
-        let parent = chain.last().copied().unwrap_or(cf);
-        let naming = ctx.naming;
-        let entries = self.list(dir, ctx);
-        // A playlist folder (`PlaylistResolver`, priority First, before
-        // `PhotoAlbumResolver`) is no album, and nothing in it resolves: the
-        // movie walk plans it.
-        if dir != root
-            && playlists::playlist_folder_name(dir, || playlists::holds_playlist_xml(&entries))
-                .is_some()
-        {
-            return;
-        }
-        let photos = unowned_photos(&entries, naming);
-        // A folder that is no album but a disc rip is one video
-        // (`FindMovie<Video>`): nothing below it resolves.
-        if dir != root && photos.is_empty() && self.disc_video_type(&entries, ctx).is_some() {
-            // Rows older scans planned below it are reconciled away.
-            for entry in entries {
-                if entry.type_ == FileSystemEntryType::Directory {
-                    ctx.excluded.borrow_mut().push(entry.path);
-                }
-            }
-            return;
-        }
-
-        // A sub-directory with photos in it is a PhotoAlbum; the library root
-        // is the collection folder itself and never an album, so its loose
-        // photos hang off it directly.
-        let (photo_parent, ancestors) = if !photos.is_empty() && dir != root {
-            // A directory name is not a filename: `file_stem` would truncate
-            // "Trip 2024. Iceland" at the dot.
-            let name = folder_name(dir).unwrap_or_else(|| file_stem(dir));
-            match self.base_item(ctx, BaseItemKind::PhotoAlbum, cf, parent, name, dir, true) {
-                Some((album_id, album)) => {
-                    ctx.album_ancestors
-                        .borrow_mut()
-                        .insert(album_id, chain.to_vec());
-                    ctx.emit(
-                        out,
-                        Planned {
-                            id: album_id,
-                            entity: album,
-                            ancestors: chain.to_vec(),
-                            generated_names: Vec::new(),
-                        },
-                    );
-                    let mut ancestors = chain.to_vec();
-                    ancestors.push(album_id);
-                    (album_id, ancestors)
-                }
-                None => (parent, chain.to_vec()),
-            }
-        } else {
-            (parent, chain.to_vec())
-        };
-
-        for path in photos {
-            if !ctx.scope.keeps(path) {
-                continue;
-            }
-            let Some((id, mut entity)) = self.base_item(
-                ctx,
-                BaseItemKind::Photo,
-                cf,
-                photo_parent,
-                file_stem(path),
-                path,
-                false,
-            ) else {
-                continue;
-            };
-            entity.media_type = Some("Photo".to_owned());
-            ctx.emit(
-                out,
-                Planned {
-                    id,
-                    entity,
-                    ancestors: ancestors.clone(),
-                    generated_names: Vec::new(),
-                },
-            );
-        }
-
-        // Below the top an extras-named folder is never resolved
-        // (`CoreResolutionIgnoreRule.cs:56-61`); rows older scans planned
-        // in one are reconciled away.
-        let mut dirs = Vec::new();
-        for entry in &entries {
-            if entry.type_ != FileSystemEntryType::Directory {
-                continue;
-            }
-            if is_extras_folder_below_top(&entry.path, root, naming) {
-                ctx.excluded.borrow_mut().push(entry.path.clone());
-                continue;
-            }
-            dirs.push(entry.clone());
-        }
-        fanout::directories(&dirs, ctx, out, |path, ctx, out| {
-            self.plan_photos(path, root, cf, &ancestors, ctx, out);
-        });
     }
 
     /// Resolves one directory beneath a music library: a `MusicArtist` (port of
@@ -20268,6 +21020,28 @@ fn photo_exif_fields(
     ]
 }
 
+/// The [`photo_exif_fields`] a photo's embedded-information pass writes: all
+/// of them for a file read whole; for one read only up to its missing size
+/// ([`PhotoItem::exif_partly_read`](ferrofin_drawing::photo_provider::PhotoItem::exif_partly_read)),
+/// the camera make and model, and the aperture and shutter speed it holds;
+/// none for a file not read.
+fn photo_exif_written(
+    photo: &ferrofin_drawing::photo_provider::PhotoItem,
+) -> Vec<(&'static str, Option<serde_json::Value>)> {
+    let mut fields = photo_exif_fields(&photo.exif);
+    if !photo.exif_was_read {
+        fields.retain(|(key, value)| {
+            photo.exif_partly_read
+                && match *key {
+                    "CameraMake" | "CameraModel" => true,
+                    "Aperture" | "ShutterSpeed" => value.is_some(),
+                    _ => false,
+                }
+        });
+    }
+    fields
+}
+
 /// Whether [`LibraryScanner::enrich_people`] fetches `person`'s biography: it
 /// has none yet, and a TMDB id to look one up by. Only these need the stored
 /// row, its locks and the libraries; a credit from an NFO without ids never
@@ -20611,6 +21385,17 @@ fn unowned_photos<'e>(entries: &'e [FileSystemEntryInfo], naming: &NamingOptions
         .collect()
 }
 
+/// [`unowned_photos`] as owned paths, for a folder the walk lists again.
+fn unowned_photo_paths(
+    entries: &[FileSystemEntryInfo],
+    naming: &NamingOptions,
+) -> std::collections::HashSet<String> {
+    unowned_photos(entries, naming)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether `path` is artwork belonging to one of the `siblings` videos — port of
 /// `PhotoResolver.IsOwnedByMedia`: a video file in the same directory whose own
 /// stem is a prefix of the image's stem (so `Movie-thumb.jpg` belongs to
@@ -20705,6 +21490,108 @@ fn write_video_type(entity: &mut BaseItemEntity, video_type: VideoType) {
     {
         entity.data = Some(data);
     }
+}
+
+/// The library a refresh plans `row` in when no library location covers it
+/// ([`LibraryScanner::libraries_outside`]), from its `parents` (nearest
+/// first). Its one location is the folder under the `AggregateFolder` they
+/// lead up to — the physical folder `LibraryManager.GetCollectionFolders`
+/// walks up to and finds in no library's `PhysicalLocations` — whose id
+/// stands in for the library's, so the item keeps that folder as its parent
+/// and top parent and its ancestors name no collection folder
+/// (`GetAncestorIds`). Its options are `new LibraryOptions()`, what
+/// `GetLibraryOptions` returns then. Its type is the walk of the nearest
+/// kind among the item and its parents that a typed walk resolves
+/// ([`walk_type`]): upstream's refresh leaves the item the kind it is, where
+/// this planner resolves what it plans by its library's type (upstream keeps
+/// its cached locations until they are read again, and resolves with no
+/// content type after: gl-2031). When none of them names one (a plain
+/// folder), [`LibraryScanner::libraries_outside`] takes it from what is
+/// stored under the item ([`stored_walk_type`]).
+///
+/// `None` when the parents lead to no folder under the root (a row no scan
+/// of a library location saved), or when the item's path holds a location
+/// a library still lists: that library's to scan.
+fn outside_library(
+    row: &ItemPathRow,
+    parents: &[BaseItemEntity],
+    folders: &[VirtualFolderInfo],
+) -> Option<VirtualFolderInfo> {
+    let path = row.path.as_deref().filter(|path| !path.is_empty())?;
+    if folders
+        .iter()
+        .flat_map(|folder| &folder.locations)
+        .any(|location| path_is_under(location, path))
+    {
+        return None;
+    }
+    let kind = |type_name: &str| item_type_lookup::kind_from_type_name(type_name);
+    let root = parents
+        .iter()
+        .position(|parent| kind(&parent.type_) == Some(BaseItemKind::AggregateFolder))?;
+    let (id, location, top_type) = match root.checked_sub(1) {
+        // The item is the folder under the root itself.
+        None => (row.id, path, row.item_type.as_str()),
+        Some(top) => {
+            let top = &parents[top];
+            (parse_id(&top.id)?, top.path.as_deref()?, top.type_.as_str())
+        }
+    };
+    if kind(top_type) != Some(BaseItemKind::Folder) || !path_is_under(path, location) {
+        return None;
+    }
+    let collection_type = std::iter::once(kind(&row.item_type))
+        .flatten()
+        .chain(
+            parents[..root]
+                .iter()
+                .filter_map(|parent| kind(&parent.type_)),
+        )
+        .find_map(walk_type);
+    Some(VirtualFolderInfo {
+        name: folder_name(location),
+        locations: vec![location.to_owned()],
+        collection_type,
+        library_options: Some(LibraryOptionsModel::default()),
+        item_id: Some(guid_to_db(id)),
+        ..VirtualFolderInfo::default()
+    })
+}
+
+/// The collection type whose walk resolves an item of `kind` as that kind
+/// ([`outside_library`]); `None` for a kind no typed walk owns (a plain
+/// folder).
+fn walk_type(kind: BaseItemKind) -> Option<CollectionTypeOptions> {
+    match kind {
+        BaseItemKind::Series | BaseItemKind::Season | BaseItemKind::Episode => {
+            Some(CollectionTypeOptions::tvshows)
+        }
+        BaseItemKind::MusicAlbum | BaseItemKind::MusicArtist | BaseItemKind::Audio => {
+            Some(CollectionTypeOptions::music)
+        }
+        BaseItemKind::Book | BaseItemKind::AudioBook => Some(CollectionTypeOptions::books),
+        BaseItemKind::MusicVideo => Some(CollectionTypeOptions::musicvideos),
+        BaseItemKind::Video | BaseItemKind::Photo | BaseItemKind::PhotoAlbum => {
+            Some(CollectionTypeOptions::homevideos)
+        }
+        BaseItemKind::Movie => Some(CollectionTypeOptions::movies),
+        _ => None,
+    }
+}
+
+/// The walk of the items stored under a plain folder refreshed outside every
+/// library ([`LibraryScanner::libraries_outside`]), so they keep their
+/// kinds: the one collection type their kinds name ([`walk_type`]; an extra
+/// follows its owner), or `None` — an untyped library's walk, which resolves
+/// a mixed library's movies and shows — when they name several or none.
+fn stored_walk_type(rows: &[ItemPathRow]) -> Option<CollectionTypeOptions> {
+    let mut types = rows
+        .iter()
+        .filter(|row| row.extra_type.is_none())
+        .filter_map(|row| item_type_lookup::kind_from_type_name(&row.item_type))
+        .filter_map(walk_type);
+    let first = types.next()?;
+    types.all(|other| other == first).then_some(first)
 }
 
 /// The libraries a path-scoped scan walks: those with a location holding
@@ -21136,19 +22023,19 @@ fn place_under_location(items: &mut [Planned], cf: Uuid, location_folder: Uuid, 
 /// and the collection type it resolves with.
 #[derive(Debug, Clone, Copy)]
 struct MovieWalk {
-    /// `Movie`, `MusicVideo` or (home videos) `Video`.
+    /// `Movie`, `MusicVideo` or (home videos and photos) `Video`.
     kind: BaseItemKind,
     /// The collection type the walk resolves with (`None` untyped): the
     /// library's, or a folder content-type override's ([`retype`]).
-    collection_type: Option<CollectionTypeOptions>,
+    collection_type: Option<ferrofin_model::data::CollectionType>,
     /// The library's own collection type, what a folder without an override
     /// passes to its children ([`children_content_type`]).
-    library: Option<CollectionTypeOptions>,
-    /// Whether the library resolves photos (a home-video library with
-    /// `EnablePhotos`), which makes a folder holding some a `PhotoAlbum`.
-    photos: bool,
-    /// The nearest enclosing `PhotoAlbum`, which a video below it hangs off,
-    /// as [`LibraryScanner::plan_photos`] parents its photos.
+    library: Option<ferrofin_model::data::CollectionType>,
+    /// The library's `EnablePhotos`, which a `homevideos` walk resolves
+    /// photos by ([`Self::photos`]).
+    enable_photos: bool,
+    /// The nearest enclosing `PhotoAlbum`, which what is resolved below it
+    /// hangs off ([`LibraryScanner::plan_photo_album`]).
     album: Option<Uuid>,
     /// The nearest enclosing plain `Folder` (`FolderResolver`), which what
     /// is resolved below it hangs off (`Folder.GetNonCachedChildren`), as
@@ -21163,9 +22050,14 @@ struct MovieWalk {
 }
 
 impl MovieWalk {
+    /// Whether the walk resolves photos ([`resolves_photos`]).
+    fn photos(self) -> bool {
+        resolves_photos(self.collection_type, self.enable_photos)
+    }
+
     /// What a video resolved in this walk hangs off, and its ancestors: the
-    /// nearest album's chain as the photo walk planned it, then the album;
-    /// else the nearest plain folder's chain, then the folder.
+    /// nearest album's chain, then the album; else the nearest plain
+    /// folder's chain, then the folder.
     fn parent(self, cf: Uuid, ctx: &PlanCtx<'_>) -> (Uuid, Vec<Uuid>) {
         let container = match (self.album, self.folder) {
             (Some(album), _) => Some((album, &ctx.album_ancestors)),
@@ -21198,44 +22090,37 @@ enum Retype {
 /// What resolving with `content_type` makes of `walk`
 /// (`LibraryManager.ResolvePath`'s collection type, `Folder.GetNonCachedChildren`).
 ///
-/// The movie walk takes the video types it resolves itself: `movies` and
-/// `musicvideos`, and no type, where it resolves as in an untyped library.
-/// `tvshows` goes to the TV walk.
+/// The movie walk takes the types it resolves itself: `movies`,
+/// `musicvideos`, `homevideos` and `photos` (videos, and photos where
+/// [`MovieWalk::photos`] says), and no type, where it resolves as in an
+/// untyped library. `tvshows` goes to the TV walk.
 ///
-/// TODO(parity, open work item gl-764): the other types are not followed yet.
-/// `homevideos` and `photos` need the photo walk, `music` and `books` their
-/// own walks. The walk then goes on with its type, as before overrides were
-/// read. A home-video library that resolves photos keeps its walk, because
-/// its photo walk has already run over the folder. The un-defer path:
-/// retype into [`LibraryScanner::plan_photos`], `plan_music` and
-/// `plan_books` from here.
+/// TODO(parity, open work item gl-764): `music` and `books` need their own
+/// walks (`MusicArtistResolver`, `MusicAlbumResolver` and `AudioResolver`;
+/// `BookResolver` and `AudioResolver`), and the types no resolver takes
+/// (`boxsets`, `folders`, `unknown`, an unnamed number, …) make every
+/// subfolder a plain `Folder` and resolve no file. The walk goes on with its
+/// type for them, as before overrides were read. The un-defer path: retype
+/// into `plan_music_node` and `plan_books` from here, and a walk that plans
+/// folders only.
 fn retype(walk: MovieWalk, content_type: Option<ferrofin_model::data::CollectionType>) -> Retype {
     use ferrofin_model::data::CollectionType;
-    if walk.photos
-        || content_type
-            == walk
-                .collection_type
-                .and_then(CollectionTypeOptions::collection_type)
-    {
+    if content_type == walk.collection_type {
         return Retype::Same;
     }
-    let typed = |kind, collection_type| {
+    let typed = |kind| {
         Retype::Walk(MovieWalk {
             kind,
-            collection_type,
+            collection_type: content_type,
             per_file: false,
             ..walk
         })
     };
     match content_type {
-        None => typed(BaseItemKind::Movie, walk.library),
-        Some(CollectionType::movies) => {
-            typed(BaseItemKind::Movie, Some(CollectionTypeOptions::movies))
-        }
-        Some(CollectionType::musicvideos) => typed(
-            BaseItemKind::MusicVideo,
-            Some(CollectionTypeOptions::musicvideos),
-        ),
+        None | Some(CollectionType::movies) => typed(BaseItemKind::Movie),
+        Some(CollectionType::musicvideos) => typed(BaseItemKind::MusicVideo),
+        // `ResolveVideos<Video>` (`MovieResolver.cs:206-209`).
+        Some(CollectionType::homevideos | CollectionType::photos) => typed(BaseItemKind::Video),
         Some(CollectionType::tvshows) => Retype::Shows,
         Some(_) => Retype::Same,
     }
@@ -21255,12 +22140,41 @@ fn retype(walk: MovieWalk, content_type: Option<ferrofin_model::data::Collection
 fn children_content_type(
     content_types: &[NameValuePair],
     dir: &str,
-    library: Option<CollectionTypeOptions>,
+    library: Option<ferrofin_model::data::CollectionType>,
 ) -> Option<ferrofin_model::data::CollectionType> {
     use ferrofin_model::content_type_overrides::content_type_override;
     content_type_override(content_types, dir, false)
         .or_else(|| content_type_override(content_types, dir, true))
-        .or_else(|| library.and_then(CollectionTypeOptions::collection_type))
+        .or(library)
+}
+
+/// Whether what resolves with `collection_type` takes photos: `photos`, or
+/// `homevideos` in a library with `EnablePhotos` (`PhotoResolver.cs:64-65`,
+/// `PhotoAlbumResolver.cs:49-50`).
+fn resolves_photos(
+    collection_type: Option<ferrofin_model::data::CollectionType>,
+    enable_photos: bool,
+) -> bool {
+    use ferrofin_model::data::CollectionType;
+    match collection_type {
+        Some(CollectionType::photos) => true,
+        Some(CollectionType::homevideos) => enable_photos,
+        _ => false,
+    }
+}
+
+/// The collection type the item at `path`, in a library of type `library`,
+/// resolves with: its folder's ([`children_content_type`]), else, in an
+/// untyped library, the override set for it or a folder above it
+/// ([`resolved_content_type`]).
+fn path_content_type(
+    content_types: &[NameValuePair],
+    path: &str,
+    library: Option<ferrofin_model::data::CollectionType>,
+) -> Option<ferrofin_model::data::CollectionType> {
+    let dir = Path::new(path).parent().and_then(Path::to_str)?;
+    children_content_type(content_types, dir, library)
+        .or_else(|| resolved_content_type(content_types, path))
 }
 
 /// The collection type a folder of an untyped walk resolves with:
@@ -21285,12 +22199,11 @@ fn movie_walk_resolution(
         return (false, false, None);
     }
     match walk.collection_type {
-        Some(CollectionTypeOptions::musicvideos) => {
-            (true, false, Some(CollectionType::musicvideos))
+        Some(CollectionType::musicvideos) => (true, false, Some(CollectionType::musicvideos)),
+        Some(home @ (CollectionType::homevideos | CollectionType::photos)) => {
+            (false, false, Some(home))
         }
-        Some(CollectionTypeOptions::homevideos) => (false, false, Some(CollectionType::homevideos)),
-        // `mixed.collection` parses to no collection type upstream.
-        None | Some(CollectionTypeOptions::mixed) => (false, true, None),
+        None => (false, true, None),
         Some(_) => (true, true, Some(CollectionType::movies)),
     }
 }
@@ -24094,6 +25007,9 @@ struct OwnedCopies {
     /// Each extra the walk refreshed: its owner, its id, and whether the
     /// walk created, re-owned or renamed it or refreshed it in full.
     extras: Vec<(Uuid, Uuid, bool)>,
+    /// The extras the walk saved from their owner's title metadata with
+    /// their own readers merged on ([`ItemState::titled_extra`]).
+    titled: std::collections::HashSet<Uuid>,
 }
 
 impl OwnedCopies {
@@ -24433,14 +25349,17 @@ fn settle_provider_ids(
     for (key, value) in tag_ids {
         let has = ids
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty());
+            .any(|(k, v)| equals_ordinal_ignore_case(k, key) && !v.is_empty());
         if !rule.replace_all_metadata && has {
             continue;
         }
         for (name, value) in
             ferrofin_providers::metadata_merge::set_provider_ids([(key.as_str(), value.as_str())])
         {
-            match ids.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            match ids
+                .iter_mut()
+                .find(|(k, _)| equals_ordinal_ignore_case(k, &name))
+            {
                 Some(existing) => existing.1 = value,
                 None => ids.push((name, value)),
             }
@@ -24456,7 +25375,7 @@ fn settle_provider_ids(
     let recorded: &[(String, String)] = stored.map_or(&[], Vec::as_slice);
     let drops_stored = recorded
         .iter()
-        .any(|(k, _)| !merged.iter().any(|(m, _)| m.eq_ignore_ascii_case(k)));
+        .any(|(k, _)| !merged.iter().any(|(m, _)| equals_ordinal_ignore_case(m, k)));
     let upserts: Vec<(String, String)> = merged
         .iter()
         .filter(|pair| !recorded.contains(pair))
@@ -24491,7 +25410,10 @@ fn prefer_local_ids(
     remote: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
     for (key, value) in remote {
-        if !local.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+        if !local
+            .iter()
+            .any(|(k, _)| equals_ordinal_ignore_case(k, &key))
+        {
             local.push((key, value));
         }
     }
@@ -25684,6 +26606,8 @@ mod person_biography_tests;
 mod person_image_tests;
 #[cfg(test)]
 mod plan_paths_tests;
+#[cfg(test)]
+mod tvdb_own_id_tests;
 #[cfg(test)]
 mod unread_series_tests;
 
@@ -28552,6 +29476,52 @@ mod tests {
         assert!(!crate::item_data::parse_data(Some(&cleared)).contains_key("CameraMake"));
     }
 
+    // gl-1951: a photo read only up to its missing size writes its camera make
+    // and model, and the aperture and shutter speed it holds, as Jellyfin 12.4
+    // stored them, and keeps every other key; a photo not read writes none.
+    #[test]
+    fn a_photo_read_partly_writes_only_its_camera_keys() {
+        use crate::item_data::{merge_data_fields, parse_data, read_data_f64, read_data_string};
+        use ferrofin_drawing::photo_provider::{PhotoExif, PhotoItem};
+        let stored = merge_data_fields(
+            None,
+            &super::photo_exif_fields(&PhotoExif {
+                camera_make: Some("OLD".into()),
+                camera_model: Some("OldModel".into()),
+                software: Some("OldSoft".into()),
+                aperture: Some(1.4),
+                ..Default::default()
+            }),
+        )
+        .expect("data");
+        let mut photo = PhotoItem {
+            exif_partly_read: true,
+            exif: PhotoExif {
+                camera_make: Some("ACME".into()),
+                shutter_speed: Some(8.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = merge_data_fields(Some(&stored), &super::photo_exif_written(&photo))
+            .expect("data changed");
+        let parsed = parse_data(Some(&merged));
+        assert_eq!(
+            read_data_string(&parsed, "CameraMake").as_deref(),
+            Some("ACME")
+        );
+        assert!(!parsed.contains_key("CameraModel"));
+        assert_eq!(
+            read_data_string(&parsed, "Software").as_deref(),
+            Some("OldSoft")
+        );
+        assert_eq!(read_data_f64(&parsed, "Aperture"), Some(1.4));
+        assert_eq!(read_data_f64(&parsed, "ShutterSpeed"), Some(8.0));
+
+        photo.exif_partly_read = false;
+        assert_eq!(super::photo_exif_written(&photo), Vec::new());
+    }
+
     // Unrelated Data keys (playlist membership, VideoType, …) survive the merge.
     #[test]
     fn merging_exif_preserves_other_data_keys() {
@@ -28599,11 +29569,22 @@ mod tests {
         let root_str = root.to_string_lossy().into_owned();
         let cf = uuid::Uuid::from_u128(0x7000);
         let naming = super::NamingOptions::new();
-        scanner.plan_photos(
+        let home = Some(ferrofin_model::data::CollectionType::homevideos);
+        let walk = super::MovieWalk {
+            kind: BaseItemKind::Video,
+            collection_type: home,
+            library: home,
+            enable_photos: true,
+            album: None,
+            folder: None,
+            under_title: false,
+            per_file: false,
+        };
+        scanner.plan_movies(
             &root_str,
             &root_str,
             cf,
-            &[cf],
+            walk,
             &super::PlanCtx::new(&naming, super::PlanScope::ALL),
             &mut out,
         );
@@ -30351,6 +31332,99 @@ mod tests {
         );
     }
 
+    /// gl-2044: the NFO user-data consumer decides on the `UserId` selection
+    /// when the event fires, as `NfoUserDataSaver.OnUserDataSaved` reads
+    /// `GetNfoConfiguration()` before its first await. A rating saved while
+    /// nobody is selected saves nothing, even once a user is selected before
+    /// the rest of the handler runs. The runtime's one blocking thread is held
+    /// until then, so a check behind `tokio::fs` would read the new selection.
+    #[test]
+    fn the_nfo_user_data_consumer_decides_on_the_selection_when_the_event_fires() {
+        use crate::item_repository::FerrofinItemRepository;
+        use crate::item_type_lookup::{ItemTypeLookup, stored_type_name};
+        use crate::media_stream_repository::FerrofinMediaStreamRepository;
+        use crate::people_repository::FerrofinPeopleRepository;
+        use crate::test_support::test_db;
+        use ferrofin_traits::configuration::ServerConfigurationManager as _;
+        use ferrofin_traits::library::UserDataSaveListener as _;
+        use std::future::Future as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = test_db().await;
+            let persistence = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+            let episode = super::Uuid::new_v4();
+            let season = tmp.path().join("Show").join("Season 01");
+            std::fs::create_dir_all(&season).unwrap();
+            persistence
+                .save_items(&[BaseItemEntity {
+                    id: ferrofin_db::store::guid_to_db(episode),
+                    type_: stored_type_name(BaseItemKind::Episode).unwrap().to_owned(),
+                    name: Some("Pilot".into()),
+                    path: Some(
+                        season
+                            .join("Show - S01E01.mkv")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    ..Default::default()
+                }])
+                .await
+                .expect("seed");
+            let configuration = saver_configuration(tmp.path()).await;
+            let options = std::path::PathBuf::from(
+                configuration
+                    .application_paths()
+                    .configuration_directory_path(),
+            )
+            .join("xbmcmetadata.json");
+            std::fs::create_dir_all(options.parent().unwrap()).unwrap();
+            std::fs::write(&options, br#"{"UserId":" "}"#).unwrap();
+            let folders = std::sync::Arc::new(CountingFolders::default());
+            let saver = ferrofin_providers::nfo_save::NfoSaver::new(
+                std::sync::Arc::new(FerrofinItemRepository::new(
+                    db.clone(),
+                    std::sync::Arc::new(ItemTypeLookup::new()),
+                )),
+                persistence,
+                std::sync::Arc::new(FerrofinPeopleRepository::new(db.clone())),
+                std::sync::Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
+                folders.clone(),
+                configuration,
+            );
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let user = super::Uuid::new_v4();
+            let mut event = std::pin::pin!(saver.user_data_saved(
+                user,
+                episode,
+                ferrofin_model::entities::UserDataSaveReason::UpdateUserRating,
+            ));
+            // `notify_saved`'s inline first poll: the moment the event fires.
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(event.as_mut().poll(cx))).await;
+            std::fs::write(&options, format!(r#"{{"UserId":"{user}"}}"#)).unwrap();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            if first.is_pending() {
+                event.await.expect("the event");
+            }
+
+            assert_eq!(folders.counts(), (0, 0), "the save never ran");
+            assert!(
+                matches!(first, std::task::Poll::Ready(Ok(()))),
+                "decided when the event fired"
+            );
+        });
+    }
+
     /// A person's downloaded profile art must be persisted with its real pixel
     /// dimensions (and blurhash), not the `0x0` placeholder `download_images`
     /// returns.
@@ -31886,16 +32960,16 @@ mod tests {
         /// artist.
         async fn pass(&self, scanner: &LibraryScanner, policy: super::FetcherPolicy<'_>) {
             use super::music::MusicKind;
-            scanner
-                .music_pass_for_test(
-                    &[
-                        (self.album_id, MusicKind::Album),
-                        (self.artist_id, MusicKind::ByNameArtist),
-                    ],
-                    policy,
-                    true,
-                )
-                .await;
+            // Boxed: the music pass future is at clippy's `large_futures` ceiling.
+            Box::pin(scanner.music_pass_for_test(
+                &[
+                    (self.album_id, MusicKind::Album),
+                    (self.artist_id, MusicKind::ByNameArtist),
+                ],
+                policy,
+                true,
+            ))
+            .await;
         }
 
         async fn row(&self, id: Uuid) -> BaseItemEntity {
@@ -34677,6 +35751,9 @@ mod tests {
             regrouped: None,
             moved: None,
             roots_requested: false,
+            refinds_extras: false,
+            refound: None,
+            refound_refresh: false,
         };
         let at = |id: u128, path: &str| super::Planned {
             id: uuid::Uuid::from_u128(id),
@@ -34782,6 +35859,10 @@ mod tests {
             context: super::RefreshRequest {
                 options: &defaults,
                 force_save: false,
+            },
+            forced: super::RefreshRequest {
+                options: &replace,
+                force_save: true,
             },
             scope: Some(super::PathScope::of(&roots, true)),
             now: chrono::Utc::now(),
@@ -36084,6 +37165,69 @@ mod tests {
             .filter(|pair| !recorded.contains(pair))
             .collect();
         assert_eq!(settled.upserts, upserts);
+    }
+
+    /// gl-2020: a tag id whose name differs from a recorded one only in
+    /// non-ASCII case is that id (`ProviderIds` is an `OrdinalIgnoreCase`
+    /// dictionary): kept unless the pass replaces all metadata, and never
+    /// added beside it.
+    #[test]
+    fn a_tag_id_folds_onto_its_recorded_name_beyond_ascii() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        for (replace_all_metadata, expected) in [(false, "1"), (true, "2")] {
+            let mut cache = super::ArtworkCache::default();
+            cache
+                .item_provider_ids
+                .insert("ID".to_owned(), vec![pair("Ärzte", "1")]);
+            let settled = super::settle_provider_ids(
+                &mut cache,
+                "ID",
+                &[],
+                &[],
+                &[],
+                &[pair("äRZTE", "2")],
+                super::IdSettle {
+                    merges: false,
+                    replace: false,
+                    replace_all_metadata,
+                },
+            );
+            assert_eq!(settled.merged, vec![pair("Ärzte", expected)]);
+            assert!(!settled.drops_stored);
+        }
+    }
+
+    /// gl-2028: an Identify result's ids are set in the order it was posted
+    /// in, as `SetProviderIds` takes upstream's dictionary: of two spellings
+    /// of one name, the first spelling stays and the later value wins.
+    #[test]
+    fn search_result_ids_keep_the_posted_order() {
+        let result = ferrofin_model::providers::RemoteSearchResult {
+            provider_ids: Some(FromIterator::from_iter([
+                ("zz".to_owned(), "1".to_owned()),
+                ("Tmdb".to_owned(), "3".to_owned()),
+                ("ZZ".to_owned(), "2".to_owned()),
+            ])),
+            ..ferrofin_model::providers::RemoteSearchResult::default()
+        };
+        assert_eq!(
+            super::search_result_ids(&result),
+            vec![
+                ("zz".to_owned(), "2".to_owned()),
+                ("Tmdb".to_owned(), "3".to_owned()),
+            ]
+        );
+    }
+
+    /// gl-2020: a remote id never sits beside a local one of the same name
+    /// in another case, non-ASCII included.
+    #[test]
+    fn prefer_local_ids_folds_names_beyond_ascii() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(
+            super::prefer_local_ids(vec![pair("Ärzte", "1")], vec![pair("äRZTE", "2")]),
+            vec![pair("Ärzte", "1")]
+        );
     }
 
     /// An unusable recorded id is dropped only by a pass that merges, and a
@@ -39899,7 +41043,7 @@ mod tests {
         let asked = || std::mem::take(&mut *requests.lock().unwrap());
 
         let _ = scanner
-            .fetch_tvdb_season(&season, &cache, &lookup, "en")
+            .fetch_tvdb_season(&season, &cache, &lookup, &[], "en")
             .await;
         assert_eq!(!asked().is_empty(), asks, "TheTVDB's season");
         let _ = scanner
@@ -42278,10 +43422,7 @@ mod tests {
             remove_old_metadata: true,
             search_result: Some(ferrofin_model::providers::RemoteSearchResult {
                 name: Some("Dune".into()),
-                provider_ids: Some(std::collections::HashMap::from([pair(
-                    "ISBN",
-                    "9780000000002",
-                )])),
+                provider_ids: Some(FromIterator::from_iter([pair("ISBN", "9780000000002")])),
                 ..Default::default()
             }),
             ..Default::default()

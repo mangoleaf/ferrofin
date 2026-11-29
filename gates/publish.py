@@ -865,7 +865,7 @@ def adoption_sentence(adoption, version, migrating="#migrating-from-jellyfin"):
     return (f"Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **{version}** "
             f"(commit `{src['commit'][:12]}`, {src['date']}): "
             f"**{passed} of {len(rows)} passed**" + (f" ({skipped} skipped: their fixtures were not built)" if skipped else "")
-            + f". Adoption is one-way; see [Migrating from Jellyfin]({migrating}).")
+            + f". See [Migrating from Jellyfin]({migrating}).")
 
 
 def adoption_section(adoption, version, rel, results_dir, migrating="#migrating-from-jellyfin"):

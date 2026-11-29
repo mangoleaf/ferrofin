@@ -154,9 +154,9 @@ An adopted Jellyfin's `plugins/configurations/LDAP-Auth.xml` is imported on the 
 with its uid map, and the plugin is turned on only when a user's saved authentication provider
 is LDAP-Auth's ([INSTALL.md](INSTALL.md) lists the file to copy). A file that cannot be read is
 a warning, and the next start tries again. The file itself is never changed, and changes made in
-Ferrofin never reach it. Adoption is one-way: the database Ferrofin migrates may not open under
-Jellyfin again, and going back means restoring `jellyfin.db.pre-ferrofin`, the copy taken before
-the first change ([INSTALL.md](INSTALL.md)).
+Ferrofin never reach it. On the way back to Jellyfin
+([INSTALL.md](INSTALL.md#going-back-to-jellyfin)), the export's loss report says what it wrote of
+LDAP-Auth's settings and uid map for Jellyfin's LDAP-Auth plugin.
 
 To try it, [`contrib/ldap-test-directory/`](../contrib/ldap-test-directory/README.md) starts a
 throwaway OpenLDAP directory with test users and prints the settings to enter. It has been
@@ -681,7 +681,9 @@ host capabilities are issues on this repository and land as additive WIT changes
 - **Internet channels** (Jellyfin's `IChannel`) — upstream's channel backends are .NET
   plugins; neither tier supplies one, so Ferrofin registers no channels. The
   `RefreshInternetChannels` scheduled task exists for API parity and, like a Jellyfin with
-  no channel plugin, hides itself while the channel set is empty.
+  no channel plugin, hides itself while the channel set is empty. Its 24 h run still does
+  upstream's `ChannelPostScanTask` cleanup: the channels an adopted Jellyfin database kept
+  from a channel plugin, and their items, are deleted (their media files are left alone).
 
 ## Updating installed plugins
 

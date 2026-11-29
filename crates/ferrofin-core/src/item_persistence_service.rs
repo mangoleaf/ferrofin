@@ -4921,6 +4921,39 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         Ok(written.rows_affected() > 0)
     }
 
+    async fn record_pending_child_metadata(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO "FerrofinPendingChildMetadata" ("ItemId")
+               SELECT ?1 WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ?1)"#,
+        )
+        .bind(guid_to_db(item_id))
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn pending_child_metadata_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
+        let ids: Vec<String> =
+            sqlx::query_scalar(r#"SELECT "ItemId" FROM "FerrofinPendingChildMetadata""#)
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect())
+    }
+
+    async fn clear_pending_child_metadata(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        sqlx::query(r#"DELETE FROM "FerrofinPendingChildMetadata" WHERE "ItemId" = ?1"#)
+            .bind(guid_to_db(item_id))
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn presentation_unique_key(&self, item_id: Uuid) -> Result<Option<String>, ServiceError> {
         let key: Option<Option<String>> = sqlx::query_scalar(
             r#"SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#,
@@ -8235,6 +8268,16 @@ async fn plan_extra_copies(
     if groups.is_empty() {
         return Ok(Vec::new());
     }
+    // Saved from their owner's title metadata with their own readers merged
+    // on: they stand as saved.
+    // TODO(parity, open work item — NOT an accepted divergence; gl-1989): an
+    // untitled sibling of a changed set whose own NFO changed in the same
+    // walk loses it here. Un-defer path: let the walk know `extrasChanged`
+    // before it reaches the extras and give every extra of the set the copy.
+    let titled: std::collections::HashSet<Uuid> = refreshes
+        .iter()
+        .flat_map(|r| r.titled.iter().copied())
+        .collect();
     let mut primaries: Vec<Uuid> = groups.keys().copied().collect();
     primaries.sort_unstable();
     let missing: Vec<Uuid> = primaries
@@ -8268,6 +8311,9 @@ async fn plan_extra_copies(
         let (Some(group), Some(owner)) = (groups.get(&primary), rows.get(&primary)) else {
             continue;
         };
+        if Uuid::parse_str(&row.id).is_ok_and(|id| titled.contains(&id)) {
+            continue;
+        }
         let mut copy = OwnedCopy {
             row: row.clone(),
             local: false,
@@ -8524,6 +8570,29 @@ mod tests {
     use ferrofin_db::store::guid_to_db;
 
     use super::FerrofinItemPersistenceService;
+
+    /// gl-608: an album's owed children-derived tags are recorded once and
+    /// listed until cleared; an id with no row is quietly not recorded, since
+    /// the walk also records an album whose row it could not read.
+    #[tokio::test]
+    async fn pending_child_metadata_records_lists_and_clears() {
+        let db = test_db().await;
+        let store = FerrofinItemPersistenceService::new(db.clone());
+        let album = Uuid::new_v4();
+        seed_item(&db, album, BaseItemKind::MusicAlbum).await;
+        store.record_pending_child_metadata(album).await.unwrap();
+        store.record_pending_child_metadata(album).await.unwrap();
+        store
+            .record_pending_child_metadata(Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(store.pending_child_metadata_ids().await.unwrap(), [album]);
+        store.clear_pending_child_metadata(album).await.unwrap();
+        assert_eq!(
+            store.pending_child_metadata_ids().await.unwrap(),
+            Vec::<Uuid>::new()
+        );
+    }
 
     /// One stored column of row `id`, as text.
     async fn stored_text(db: &ferrofin_db::Database, id: Uuid, column: &str) -> Option<String> {

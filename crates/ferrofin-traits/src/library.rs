@@ -153,7 +153,10 @@ pub enum ScanTarget {
     /// (`ProviderManager.RefreshSingleItem`, a non-folder's `RefreshItem`):
     /// a movie's, an episode's, a track's refresh, or an Identify of one. A
     /// file that is gone is never removed by it — upstream's item refresh
-    /// deletes nothing — and it runs no library-wide closing pass.
+    /// deletes no item — and it runs no library-wide closing pass. It finds
+    /// the item's extras in the folder it sits in again, as upstream's
+    /// `RefreshedOwnedItems` → `RefreshExtras` does, and removes the stored
+    /// ones whose files are gone.
     Items(Vec<String>),
     /// `ProviderManager.RefreshArtist`: the CHILDREN of `folders` — the
     /// artist folders the artist's credited albums sit under — and the
@@ -722,7 +725,10 @@ pub trait LibraryManager: Send + Sync {
     /// **assignment**, so a key the request omits is removed, not merged. Each
     /// pair goes through `TrySetProviderId`: trimmed, dropped when blank, when
     /// its name holds `=` or when the id cannot belong to its provider, and a
-    /// known provider's name stored in its canonical spelling.
+    /// known provider's name stored in its canonical spelling. The pairs are
+    /// taken in order, and of two spellings of one name (`OrdinalIgnoreCase`)
+    /// the later one's value is kept, so a caller passes them in the request's
+    /// document order.
     ///
     /// External ids live in their own table, not on [`BaseItemEntity`], so they
     /// cannot ride along with [`update_items`](Self::update_items) — hence a
@@ -802,11 +808,13 @@ pub trait LibraryManager: Send + Sync {
     }
 
     /// Deletes an item, honoring the given [`DeleteOptions`]. The core
-    /// implementation holds the item's metadata
+    /// implementation holds the item's refresh
+    /// ([`ProviderManager::lock_item_refresh`]) and then its metadata
     /// ([`ProviderManager::lock_item_metadata`]) from before it reads the row
     /// until the delete is done, so a refresh that loaded the row first
-    /// cannot save the deleted item back.
+    /// cannot save the deleted item back or write its images again.
     ///
+    /// [`ProviderManager::lock_item_refresh`]: crate::providers::ProviderManager::lock_item_refresh
     /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
     async fn delete_item(&self, id: Uuid, options: &DeleteOptions) -> Result<(), ServiceError>;
 
@@ -1380,16 +1388,20 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// - a library (`CollectionFolder`) scans that library
     ///   (`RefreshCollectionFolderChildren`), the root or the aggregate
-    ///   folder every library;
+    ///   folder every library; the aggregate folder's also draws its own
+    ///   image and the root's, and refreshes its `PlaylistsFolder` child and
+    ///   every playlist in it;
     /// - any other folder with a path validates its own subtree, the folder
     ///   included (`ValidateChildren`), and a file item refreshes itself
     ///   (`RefreshSingleItem`) through the scan of its own path — both
-    ///   through [`queue_refresh_scan`](Self::queue_refresh_scan);
+    ///   through [`queue_refresh_scan`](Self::queue_refresh_scan), which
+    ///   plans an item whose path no library location covers outside every
+    ///   library, with default library options;
     /// - a music artist validates the children of the artist folders above
     ///   the albums credited to it, then refreshes itself (`RefreshArtist`);
     /// - an item with no file and no physical children (a box set, a
     ///   playlist, a view, a virtual season, a person, a genre, a studio, a
-    ///   channel, an item outside every library) refreshes through the
+    ///   channel, a file with no top parent) refreshes through the
     ///   provider manager's queue at high priority.
     ///
     /// The default refuses: a manager without a scanner and a provider
@@ -1414,8 +1426,9 @@ pub trait LibraryManager: Send + Sync {
     /// Runs `item`'s own metadata refresh with `options` and returns once it
     /// has run: `item.RefreshMetadata(options, CancellationToken.None)`,
     /// which a caller awaits rather than queues. An item with a path of its
-    /// own in a library refreshes through the scan of that path in the scan queue's
-    /// priority lane ([`run_refresh_scan`](Self::run_refresh_scan)); any
+    /// own and a top parent refreshes through the scan of that path in the
+    /// scan queue's priority lane ([`run_refresh_scan`](Self::run_refresh_scan)),
+    /// outside every library when no location holds it; any
     /// other item is queued through the provider manager at high priority,
     /// and this returns once it is queued. A folder's children are not
     /// validated. Returns `Ok(false)` when the refresh was stopped before it
@@ -1453,9 +1466,6 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Conflict`] when the item's path lies under no library
-    /// location, or when it is a file- or folder-backed item that belongs to
-    /// no library: the scan cannot reach it, so it is not refreshed.
     /// [`ServiceError::Backend`] from a manager without a scanner and a
     /// provider manager, or the refresh failed.
     async fn refresh_full_item(
@@ -2234,6 +2244,10 @@ fn _assert_object_safe_user_manager(_: &dyn UserManager) {}
 #[async_trait]
 pub trait UserDataSaveListener: Send + Sync {
     /// Handles a successfully persisted write. Listener failures must not undo it.
+    ///
+    /// The user-data manager polls this once inline, as the event fires, and
+    /// runs whatever is left in a detached task, which can outlast the request:
+    /// decide on any live setting before the first await that can pend.
     async fn user_data_saved(
         &self,
         user_id: Uuid,
@@ -2911,7 +2925,8 @@ pub trait MediaSourceManager: Send + Sync {
         Ok(map)
     }
 
-    /// Gets the playback media sources for an item and user.
+    /// Gets the playback media sources for an item and user. A nil `user_id`
+    /// is no user, upstream's `null` `User`: nothing per-user is applied.
     async fn get_playback_media_sources(
         &self,
         item_id: Uuid,
@@ -2982,30 +2997,33 @@ pub trait MediaSourceManager: Send + Sync {
     /// Port of the selection in `StreamingHelpers.GetStreamingState`: an open
     /// live stream (`live_stream_id`) wins outright, since its source is the
     /// buffered copy of the tuner and the static sources would dial it again.
-    /// Otherwise the item's static sources (unsubstituted: the server reads
-    /// the file itself), taking the one `media_source_id` names, the first when
+    /// Otherwise the source of the transcode job the request's `PlaySessionId`
+    /// names (`job_source`, upstream's `GetTranscodingJob(PlaySessionId)
+    /// .MediaSource`), whatever `media_source_id` says. Otherwise the item's
+    /// playback sources for no user and unsubstituted, as the server reads the
+    /// file itself (`GetPlaybackMediaSources(item, null, false, false)`:
+    /// symlinks resolved, placeholders dropped, the queried version first, then
+    /// widest first), taking the one `media_source_id` names, the first when
     /// none is named, and the first when the named id is the item's own. An id
     /// naming no source is `NotFound`, a deliberate divergence: upstream fails
     /// the request by accident, `400` for an unknown GUID (a null-source
     /// `ArgumentNullException`) and `500` for a non-GUID (`Guid.Parse`).
-    ///
-    /// TODO: two upstream steps are not ported. Upstream picks from
-    /// `GetPlaybackMediaSources`, whose list has symlinked paths resolved and is
-    /// ordered by `SortMediaSources` (placeholders dropped, widest first after
-    /// the preferred version). It also first reuses the source of the
-    /// `PlaySessionId`'s running transcode job. Fix path: select from
-    /// [`Self::get_playback_media_sources`] once it can be called without a
-    /// user, and look the job up through the transcode manager.
     async fn get_stream_media_source(
         &self,
         item_id: Uuid,
         media_source_id: Option<&str>,
         live_stream_id: Option<&str>,
+        job_source: Option<&MediaSourceInfo>,
     ) -> Result<MediaSourceInfo, ServiceError> {
         if let Some(live_stream_id) = live_stream_id.map(str::trim).filter(|id| !id.is_empty()) {
             return self.get_live_stream(live_stream_id).await;
         }
-        let sources = self.get_static_media_sources(item_id, false, None).await?;
+        if let Some(source) = job_source {
+            return Ok(source.clone());
+        }
+        let sources = self
+            .get_playback_media_sources(item_id, Uuid::nil(), false, false)
+            .await?;
         let chosen = match media_source_id.filter(|id| !id.is_empty()) {
             Some(id) => match sources.iter().position(|s| s.id_matches(id)) {
                 Some(i) => sources.into_iter().nth(i),

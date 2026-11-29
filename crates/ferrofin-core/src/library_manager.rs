@@ -318,6 +318,10 @@ struct ScanRequest {
     /// It waits in the priority lane: an item refresh a caller is waiting
     /// for, which runs ahead of every queued scan and inside a running one.
     priority: bool,
+    /// It is the `AggregateFolder`'s refresh, which reaches the root's own
+    /// image and its `PlaylistsFolder`'s playlists too; the user root's, the
+    /// same [`ScanTarget::All`], does not ([`ScanRun::aggregate`]).
+    aggregate: bool,
 }
 
 impl ScanRequest {
@@ -331,6 +335,7 @@ impl ScanRequest {
             trigger,
             passes: ScanPasses::Library,
             priority: false,
+            aggregate: false,
         }
     }
 
@@ -349,6 +354,7 @@ impl ScanRequest {
             // `RefreshItem` runs no post-scan task.
             passes: ScanPasses::Touched,
             priority: false,
+            aggregate: false,
         }
     }
 
@@ -381,6 +387,7 @@ impl ScanRequest {
             trigger,
             passes: ScanPasses::Touched,
             priority: false,
+            aggregate: false,
         }
     }
 
@@ -392,7 +399,9 @@ impl ScanRequest {
     /// library's include the touched items'). A scan narrower than a
     /// library must also treat the folders it carries for context alike; a
     /// library's validation refreshes every item with its options, so a
-    /// full scan covers a path-scoped request's context folders too.
+    /// full scan covers a path-scoped request's context folders too. Only
+    /// the `AggregateFolder`'s refresh covers another of its own, which does
+    /// more than the user root's (`aggregate`).
     fn covers(&self, other: &Self) -> bool {
         let scope = match (&self.scope, &other.scope) {
             (ScanTarget::All, _) => true,
@@ -406,6 +415,7 @@ impl ScanRequest {
             && self.priority == other.priority
             && (self.passes == other.passes || self.passes == ScanPasses::Library)
             && (whole_libraries || self.ancestors == other.ancestors)
+            && (self.aggregate || !other.aggregate)
     }
 
     /// Whether this is a full library validation — upstream's
@@ -423,6 +433,7 @@ impl ScanRequest {
             && self.ancestors == other.ancestors
             && self.passes == other.passes
             && self.priority == other.priority
+            && self.aggregate == other.aggregate
     }
 }
 
@@ -974,6 +985,7 @@ impl ScanWorker {
                         ScanRun::new(&request.options, &request.ancestors, &cancel)
                             .with_progress(&report)
                             .with_passes(request.passes)
+                            .with_aggregate(request.aggregate)
                             .with_lane(&lane),
                     )
                     .await
@@ -3247,14 +3259,18 @@ impl LibraryManager for FerrofinLibraryManager {
         if id.is_nil() {
             return Err(ServiceError::invalid_input("item id can't be empty"));
         }
-        // A refresh holds the item from loading its row to its last save
-        // (`ProviderManager::lock_item_metadata`), and its save inserts a row
-        // that is gone: wait it out, and hold the next one off until the row
-        // and folder are deleted, so no provider refresh writes them back
-        // (gl-1577).
+        // A refresh holds the item from its start to its last save
+        // (`ProviderManager::lock_item_refresh`): it writes images into the
+        // item's folder, and its save inserts a row that is gone. Wait it out,
+        // and keep the next refresh, and an edit or its cascade
+        // (`ProviderManager::lock_item_metadata`), off until the row and
+        // folder are deleted, so none writes them back (gl-1577).
         // Upstream has the same window; its scan later drops the orphan.
-        let _metadata = match &self.providers {
-            Some(providers) => Some(providers.lock_item_metadata(id).await),
+        let _locks = match &self.providers {
+            Some(providers) => Some((
+                providers.lock_item_refresh(id).await,
+                providers.lock_item_metadata(id).await,
+            )),
             None => None,
         };
         let Some(row) = self.items.retrieve_item(id).await? else {
@@ -3667,6 +3683,18 @@ impl LibraryManager for FerrofinLibraryManager {
         options: &MetadataRefreshOptions,
     ) -> Result<(), ServiceError> {
         match self.refresh_target(item).await? {
+            // The aggregate root's refresh reaches more than the user root's.
+            Some(ScanTarget::All)
+                if self.scanner.is_some()
+                    && BaseItemKind::from_stored_type_name(&item.type_)
+                        == Some(BaseItemKind::AggregateFolder) =>
+            {
+                self.spawn_scan(ScanRequest {
+                    aggregate: true,
+                    ..ScanRequest::folder_refresh(ScanTarget::All, options.clone())
+                });
+                Ok(())
+            }
             Some(target) => self.queue_refresh_scan(target, options).await,
             None => self.queue_provider_refresh(item, options).await,
         }
@@ -3690,7 +3718,7 @@ impl LibraryManager for FerrofinLibraryManager {
         item: &BaseItemEntity,
         options: &MetadataRefreshOptions,
     ) -> Result<bool, ServiceError> {
-        if let Some(target) = self.identify_target(item).await? {
+        if let Some(target) = item_refresh::identify_target(item)? {
             return self.run_refresh_scan(target, options).await;
         }
         self.providers()?
@@ -5483,6 +5511,7 @@ mod tests {
             trigger: ScanTrigger::Api,
             passes: ScanPasses::Library,
             priority: false,
+            aggregate: false,
         }
     }
 
@@ -5588,6 +5617,42 @@ mod tests {
             false,
         );
         assert_eq!(queue.pending.len(), 2);
+    }
+
+    /// gl-595: the `AggregateFolder`'s refresh does more than the user
+    /// root's (its own image, its `PlaylistsFolder`'s playlists), so it takes
+    /// a queued user-root refresh's place, or takes a later one in, while a
+    /// queued user-root refresh or library validation never takes it in.
+    #[test]
+    fn only_an_aggregate_refresh_covers_an_aggregate_refresh() {
+        let aggregate = || ScanRequest {
+            aggregate: true,
+            ..ScanRequest::folder_refresh(ScanTarget::All, MetadataRefreshOptions::default())
+        };
+        let user_root =
+            || ScanRequest::folder_refresh(ScanTarget::All, MetadataRefreshOptions::default());
+        for (first, second) in [(user_root(), aggregate()), (aggregate(), user_root())] {
+            let mut queue = ScanQueue::default();
+            queue.enqueue(first, true);
+            queue.enqueue(second, true);
+            assert_eq!(queue.pending.len(), 1);
+            assert!(
+                queue.pending[0].request.aggregate,
+                "the aggregate refresh runs"
+            );
+            assert_eq!(queue.pending[0].waiters.tickets.len(), 2);
+        }
+        let mut queue = ScanQueue::default();
+        queue.enqueue(
+            request(ScanTarget::All, MetadataRefreshOptions::default()),
+            false,
+        );
+        queue.enqueue(aggregate(), false);
+        assert_eq!(
+            queue.pending.len(),
+            2,
+            "library validation covers no aggregate refresh"
+        );
     }
 
     #[test]
@@ -7034,11 +7099,17 @@ mod tests {
         assert!(mgr.get_item_by_id(id).await.expect("read").is_none());
     }
 
-    /// gl-1577: a refresh holds its item from loading the row to its last
+    /// gl-1577: a refresh holds its item from its start to its last save
+    /// (`ProviderManager::lock_item_refresh`), and an edit around its read and
     /// save (`ProviderManager::lock_item_metadata`). A delete made meanwhile
-    /// waits for it, so the refresh cannot save the deleted item back.
+    /// waits for either, so neither saves the deleted item back.
+    #[rstest::rstest]
+    #[case::refresh(true)]
+    #[case::edit(false)]
     #[tokio::test]
-    async fn delete_item_waits_for_a_running_refresh_of_the_item() {
+    async fn delete_item_waits_for_a_running_refresh_or_edit_of_the_item(
+        #[case] refresh_lock: bool,
+    ) {
         use ferrofin_traits::providers::ProviderManager as _;
         let db = test_db().await;
         let id = Uuid::from_u128(0x1577);
@@ -7046,20 +7117,24 @@ mod tests {
         let providers = Arc::new(ferrofin_providers::LocalProviderManager::default());
         let mgr = Arc::new(manager(&db).with_providers(providers.clone()));
 
-        // The refresh loads the row, the delete is made while it runs…
-        let refresh = providers.lock_item_metadata(id).await;
+        // The writer loads the row, the delete is made while it runs…
+        let writer = if refresh_lock {
+            providers.lock_item_refresh(id).await
+        } else {
+            providers.lock_item_metadata(id).await
+        };
         let loaded = mgr.get_item_by_id(id).await.expect("read").expect("row");
         let mut delete = tokio::spawn({
             let mgr = Arc::clone(&mgr);
             async move { mgr.delete_item(id, &DeleteOptions::default()).await }
         });
         let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete).await;
-        // …then the refresh saves the row it loaded and lets go.
+        // …then the writer saves the row it loaded and lets go.
         FerrofinItemPersistenceService::new(db.clone())
             .save_items(std::slice::from_ref(&loaded))
             .await
-            .expect("the refresh's save");
-        drop(refresh);
+            .expect("the writer's save");
+        drop(writer);
         let waited = early.is_err();
         match early {
             Ok(joined) => joined,
@@ -7069,9 +7144,9 @@ mod tests {
         .expect("delete");
         assert!(
             mgr.get_item_by_id(id).await.expect("read").is_none(),
-            "the refresh's save brought the deleted item back"
+            "the writer's save brought the deleted item back"
         );
-        assert!(waited, "the delete ran while the refresh held the item");
+        assert!(waited, "the delete ran while the writer held the item");
     }
 
     #[tokio::test]

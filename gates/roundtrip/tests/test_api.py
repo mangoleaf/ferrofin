@@ -1,6 +1,7 @@
 """api.Server.settle against a stub whose scheduled tasks run for a while: it waits for two idle polls in a row,
 and gives up with a reason once its time is out. api.Server.refresh_playlists against the fake server: it waits until
-each playlist's DateLastRefreshed moved, and gives up with a reason once its time is out."""
+each playlist's DateLastRefreshed moved, and gives up with a reason once its time is out. api.Server.refresh_libraries
+the same, each library's folder row then waited for until every library reads Idle."""
 
 from contextlib import closing
 import shutil
@@ -58,7 +59,7 @@ class Settle(unittest.TestCase):
         self.assertGreater(tasks.polls, 1)   # it waited, not gave up at the first look
 
 
-class RefreshPlaylists(unittest.TestCase):
+class Served(unittest.TestCase):
     def server(self, stub, data):
         httpd = server(stub)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -71,6 +72,8 @@ class RefreshPlaylists(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         return copy(tmp / "copy")
 
+
+class RefreshPlaylists(Served):
     def test_each_playlist_is_refreshed_in_full_and_waited_for(self):
         data = self.copy()
         stub = Stub(db=api.database(data))
@@ -103,6 +106,68 @@ class RefreshPlaylists(unittest.TestCase):
             db.commit()
         with self.assertRaisesRegex(api.CheckError, "holds no playlist to refresh"):
             self.server(Stub(), data).refresh_playlists(api.database(data), timeout=1, interval=0.01)
+
+
+class Busy(Stub):
+    """A server whose libraries never stop refreshing."""
+
+    def get(self, path, query):
+        status, body = super().get(path, query)
+        if path == "/Library/VirtualFolders":
+            body = [{**folder, "RefreshStatus": "Active"} for folder in body]
+        return status, body
+
+
+class Shallow(Stub):
+    """A server whose library refresh stamps the libraries' folder rows and nothing under them."""
+
+    def refreshed(self, key, library=False):
+        super().refreshed(key)
+
+
+class RefreshLibraries(Served):
+    LIBRARIES = ("1" * 32, "2" * 32)
+
+    def test_each_library_is_refreshed_in_full_and_waited_for(self):
+        data = self.copy()
+        stub = Stub(db=api.database(data))
+        started = time.monotonic()
+        self.server(stub, data).refresh_libraries(api.database(data), timeout=10, interval=0.01)
+        for key in self.LIBRARIES:
+            self.assertIn(("POST", f"/Items/{key}/Refresh"), stub.calls)
+        # its folder's stamp, then its children: the wait ends only once every library reads Idle again
+        self.assertGreaterEqual(time.monotonic() - started, 2 * REFRESH_SECONDS)
+
+    def test_a_refresh_that_never_lands_is_a_reason(self):
+        data = self.copy()
+        with self.assertRaisesRegex(api.CheckError, "2 of 2 libraries were not refreshed after 0 s"):
+            self.server(Stub(), data).refresh_libraries(api.database(data), timeout=0.05, interval=0.01)
+
+    def test_a_library_that_never_stops_refreshing_is_a_reason(self):
+        data = self.copy()
+        with self.assertRaisesRegex(api.CheckError, "2 of 2 libraries were still refreshing after 1 s"):
+            # past the stamps' REFRESH_SECONDS
+            self.server(Busy(db=api.database(data)), data).refresh_libraries(api.database(data), timeout=1,
+                                                                              interval=0.01)
+
+    def test_a_refresh_that_reaches_no_item_is_a_reason(self):
+        data = self.copy()
+        with self.assertRaisesRegex(api.CheckError, "the libraries' refresh stamped no item but their folders after 1 s"):
+            self.server(Shallow(db=api.database(data)), data).refresh_libraries(api.database(data), timeout=1,
+                                                                                interval=0.01)
+
+    def test_no_library_or_one_with_no_folder_row_is_a_reason_not_a_pass(self):
+        data = self.copy()
+        stub = Stub(db=api.database(data))
+        with closing(sqlite3.connect(api.database(data))) as db:
+            db.execute("DELETE FROM BaseItems WHERE Type = ?", (api.LIBRARY,))
+            db.commit()
+        with self.assertRaisesRegex(api.CheckError, "2 of 2 libraries have no folder row in the copy's database"):
+            self.server(stub, data).refresh_libraries(api.database(data), timeout=1, interval=0.01)
+        stub.libraries = []
+        with self.assertRaisesRegex(api.CheckError, "the copy has no library to refresh"):
+            self.server(stub, data).refresh_libraries(api.database(data), timeout=1, interval=0.01)
+        self.assertNotIn("POST", [method for method, _ in stub.calls])   # nothing refreshed on the way
 
 
 class Send(unittest.TestCase):

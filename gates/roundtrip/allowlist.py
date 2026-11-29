@@ -12,6 +12,8 @@ window with the one taken at its start:
     stop       to Jellyfin stopped: after the scan, the gate's answers again; on the scale route, all it did after
                its start
     restart    to Jellyfin started a second time and its startup tasks finished
+    refresh    from after its answers there to a full metadata refresh of every library completed (api.py
+               refresh-libraries): Jellyfin's own save of every item
 
 Every row a window added, removed or changed must be explained by an entry, or the window's check fails and
 names it. An entry is a Rule: its name, the windows it applies in, the table, the change (added, removed or changed), for
@@ -48,20 +50,36 @@ import json
 import re
 import sqlite3
 import sys
+import uuid
 
-WINDOWS = ("start", "capture", "scan", "stop", "restart")
+WINDOWS = ("start", "capture", "scan", "stop", "restart", "refresh")
 CHANGES = ("added", "removed", "changed")
 KINDS = ("timestamp", "session", "gate", "checked", "jellyfin-alone", "allowlisted")
 #: The windows the gate's own requests run in: its playlist refresh, answers, Live TV check and probes, and its
 #: answers again after the scan.
 GATE_WINDOWS = ("capture", "stop")
-#: The windows of Jellyfin's first start, when it saves and refreshes items; a second start must touch none.
-FIRST_RUN = ("start", "capture", "scan", "stop")
+#: The windows in which Jellyfin saves and refreshes items: its first start's and the full refresh; its second start
+#: itself must touch none.
+SAVES = ("start", "capture", "scan", "stop", "refresh")
 #: What `where` may name beside a table's own columns, in a table with an ItemId: the BaseItems Type of the row's item
 #: (None, matching no pattern but one that takes it, when no copy holds that item).
 ITEM_TYPE = "ItemType"
 #: A playlist's stored type, as a pattern.
 PLAYLIST = re.escape("MediaBrowser.Controller.Playlists.Playlist")
+#: The namespace of the other stored types, and a video's (a movie, an episode, or an extra or part), as patterns.
+ENTITIES = re.escape("MediaBrowser.Controller.Entities")
+VIDEO = rf"{ENTITIES}\.(Movies\.Movie|TV\.Episode|Video)"
+#: The ids messy.py gives the people rows it seeds whose names differ from another's only in case (case_duplicates,
+#: gates/adoption/synthetic_fixture.py seed_id), as a pattern of any spelling: with dashes or without, in any case.
+MESSY_PEOPLE = "(?i)" + "|".join(
+    str(uuid.uuid5(uuid.NAMESPACE_URL, f"ferrofin:adoption:synthetic:messy-case-people-{label}")).replace("-", "-?")
+    for label in ("ascii", "unicode-capital", "unicode-small"))
+#: The id Jellyfin derives from the path of the fixtures' "Synthetic linked collection", the box set seeded with legacy
+#: members (gates/adoption/synthetic_fixture.py seed_database, step 4), as a pattern of any spelling.
+SEEDED_BOX_SET = "(?i)341eef04-?c18a-?3a5e-?8c6f-?e7cb338ec67d"
+#: The run every refresh window's jellyfin-alone entry rests on (README.md, "Controls").
+ALONE = ("Jellyfin 12.4 alone (README.md's \"Jellyfin alone\" control, on a copy of every route's fixture but the scale "
+         "one's, 12.4-fresh standing for the native and Debian-layout routes)")
 
 
 @dataclass(frozen=True)
@@ -119,19 +137,19 @@ def json_object(raw):
 
 
 RULES = (
-    Rule("saved", FIRST_RUN, "BaseItems", "changed", "timestamp", columns=("DateLastSaved",),
+    Rule("saved", SAVES, "BaseItems", "changed", "timestamp", columns=("DateLastSaved",),
          cause="LibraryManager.UpdateItemsAsync stamps DateLastSaved on every save, whatever changed "
                "(Emby.Server.Implementations/Library/LibraryManager.cs:2667,2671), as ProviderManager.SaveMetadataAsync "
                "does after a metadata saver wrote (MediaBrowser.Providers/Manager/ProviderManager.cs:833,849). It covers "
                "guide programmes too, where the owner accepted that Jellyfin saves every one on each guide refresh "
                "and Ferrofin only a changed one (gl-1628)"),
-    Rule("saved-in-data", FIRST_RUN, "BaseItems", "changed", "timestamp", columns=("Data",), keys=("DateLastSaved",),
+    Rule("saved-in-data", SAVES, "BaseItems", "changed", "timestamp", columns=("Data",), keys=("DateLastSaved",),
          cause="Data is the whole item serialized (Jellyfin.Server.Implementations/Item/BaseItemMapper.cs:268), its "
                "DateLastSaved with it, which every save stamps as above"),
-    Rule("refreshed", FIRST_RUN, "BaseItems", "changed", "timestamp", columns=("DateLastRefreshed",),
+    Rule("refreshed", SAVES, "BaseItems", "changed", "timestamp", columns=("DateLastRefreshed",),
          cause="MetadataService.RefreshMetadata stamps DateLastRefreshed on every refresh whose providers ran "
                "(MediaBrowser.Providers/Manager/MetadataService.cs:223)"),
-    Rule("image-id", FIRST_RUN, "BaseItemImageInfos", "changed", "timestamp", columns=("Id",),
+    Rule("image-id", SAVES, "BaseItemImageInfos", "changed", "timestamp", columns=("Id",),
          cause="every save of an item gives each of its image rows a new Id (Jellyfin.Server.Implementations/Item/"
                "BaseItemMapper.cs:455, MapImageToEntity); checks_db.py pairs the rows by item, type and path"),
     Rule("gate-sign-in", GATE_WINDOWS, "Users", "changed", "gate", columns=("LastLoginDate", "LastActivityDate", "RowVersion"),
@@ -184,7 +202,109 @@ RULES = (
                "playlists with a runtime that is not that sum, which Ferrofin kept: Jellyfin 12.4 alone changes the "
                "same two rows the same way on the 10.11.8 and 12.4-from-123 fixtures. Every other playlist's runtime "
                "is judged, the ones Ferrofin made or emptied among them"),
-    Rule("blurhash", ("capture", "scan"), "BaseItemImageInfos", "changed", "allowlisted", columns=("Blurhash",),
+    Rule("library-collage", ("refresh",), "BaseItemImageInfos", "changed", "jellyfin-alone", columns=("DateModified",),
+         where=((ITEM_TYPE, rf"{ENTITIES}\.(CollectionFolder|PhotoAlbum)"), ("ImageType", "0")),
+         cause="a full refresh runs the dynamic image providers among its metadata providers, so a library's and a "
+               "photo album's collage is drawn again whatever drew it, as long as the image is a file in its own "
+               "metadata folder (Emby.Server.Implementations/Images/CollectionFolderImageProvider.cs, "
+               "PhotoAlbumImageProvider.cs, BaseDynamicImageProvider.cs:26, 79-123), and the row is dated by the new "
+               f"file (Emby.Server.Implementations/Library/LibraryManager.cs:2641-2644): {ALONE} does the same to "
+               "every library and photo album on each fixture"),
+    Rule("probe-bitrate", ("refresh",), "BaseItems", "changed", "jellyfin-alone", columns=("TotalBitrate",),
+         # from 100000 up: the old releases' 192000 audio estimate in the sum; 12.4's own values are far below
+         where=(("Type", VIDEO), ("TotalBitrate", "[1-9][0-9]{5,}")), becomes="[1-9][0-9]*",
+         cause="a full refresh probes every video again and stores its bitrate as Jellyfin 12.4's probe gives it "
+               "(MediaBrowser.Providers/MediaInfo/FFProbeVideoInfo.cs:204; MediaBrowser.MediaEncoding/Probing/"
+               "ProbeResultNormalizer.cs:253-289), where the releases that built the fixtures stored the streams' "
+               f"sum with an audio estimate (192825 against 825 on the template file): {ALONE} changes the same rows "
+               "the same way on each fixture but the fresh install, whose first scan stored 12.4's value"),
+    *(Rule(f"probe-{name}-streams", ("refresh",), "MediaStreamInfos", "changed", "jellyfin-alone", columns=columns,
+           becomes="None", where=((ITEM_TYPE, rf"{VIDEO}|{ENTITIES}\.Audio\.Audio"), ("StreamType", stream_type)),
+           cause="the same probe saves each stream as Jellyfin 12.4 maps it (Jellyfin.Server.Implementations/Item/"
+                 "MediaStreamRepository.cs:194-240), NULL where its probe gives nothing: a video stream's bitrate, "
+                 "which it does not estimate (ProbeResultNormalizer.cs:261-284), and an HDR stream's colour primaries "
+                 "and transfer; an audio or subtitle stream's size, level and AVC flag; where the fixtures' releases "
+                 f"stored 0 or a value. A 12.4 fresh install stores the same NULLs from its first scan, and {ALONE} "
+                 "changes the same rows the same way on each other fixture")
+      for name, stream_type, columns in (("video", "1", ("BitRate", "ColorPrimaries", "ColorTransfer", "IsAvc")),
+                                         ("other", "[02]", ("Height", "IsAvc", "Level", "Width")))),
+    Rule("extra-from-owner", ("refresh",), "BaseItems", "changed", "jellyfin-alone",
+         columns=("CommunityRating", "Genres", "InheritedParentalRatingSubValue", "InheritedParentalRatingValue",
+                  "OfficialRating", "Overview"),
+         where=(("ExtraType", "[0-9]+"), ("OfficialRating", "None"), ("CustomRating", "None"),
+                ("InheritedParentalRatingValue", "None"), ("InheritedParentalRatingSubValue", "None")),
+         cause="a full refresh of a video refreshes its extras and copies its title metadata onto each "
+               "(MediaBrowser.Controller/Entities/BaseItem.cs:1690-1706, 2829-2896), which then scores the extra's "
+               "parental rating from it (2968-2995); no scan of the fixtures did, as upstream copies before the "
+               "owner's own metadata is read (the order gl-1595 records), and Ferrofin kept the extra as it was. "
+               f"{ALONE} fills the same extra the same way on each fixture (on 10.11.11-messy already at its scan, "
+               "whose messy extras change the owner's set). An extra with a rating or a score of its own is judged"),
+    Rule("extra-genres", ("refresh",), "ItemValuesMap", "added", "jellyfin-alone",
+         where=((ITEM_TYPE, rf"{ENTITIES}\.Video"),),
+         cause=f"the genres that copy gives an extra (extra-from-owner): {ALONE} adds the same rows (on "
+               "10.11.11-messy at its scan)"),
+    Rule("season-premiere", ("refresh",), "BaseItems", "changed", "jellyfin-alone", columns=("PremiereDate", "ProductionYear"),
+         where=(("Type", rf"{ENTITIES}\.TV\.Season"), ("PremiereDate", "None")),
+         cause="a full refresh of a season dates it by its episodes' earliest premiere (MediaBrowser.Providers/Manager/"
+               "MetadataService.cs:413-415, 462-466, 543-579; MediaBrowser.Providers/TV/SeasonMetadataService.cs:46), "
+               f"which no scan of an unchanged season does: {ALONE} dates the same seasons the same way on each fixture"),
+    Rule("artist-genres", ("refresh",), "BaseItems", "changed", "jellyfin-alone", columns=("Genres",),
+         where=(("Type", rf"{ENTITIES}\.Audio\.MusicArtist"), ("Genres", "")),
+         cause="a full refresh of an artist takes its genres from its albums (MediaBrowser.Providers/Manager/"
+               "MetadataService.cs:413-415, 467-470, 581-610; MediaBrowser.Providers/Music/ArtistMetadataService.cs:43), "
+               f"which no scan of an unchanged artist does: {ALONE} gives the same artists the same genres on each "
+               "fixture"),
+    Rule("artist-genre-links", ("refresh",), "ItemValuesMap", "added", "jellyfin-alone",
+         where=((ITEM_TYPE, rf"{ENTITIES}\.Audio\.MusicArtist"),),
+         cause=f"the genres that gives an artist (artist-genres): {ALONE} adds the same rows on each fixture"),
+    Rule("book-overview", ("refresh",), "BaseItems", "changed", "jellyfin-alone", columns=("Overview",),
+         where=(("Type", rf"{ENTITIES}\.Book"), ("Overview", "None")),
+         cause="a full refresh runs a book's OPF reader whatever the file's time (MediaBrowser.Providers/Books/"
+               "OpenPackagingFormat/OpfProvider.cs:17, an item change monitor no scan of an unchanged file runs), "
+               "which the releases that built the fixtures did not have: the book's description and its author. "
+               f"{ALONE} reads the same book the same way on each fixture but the fresh install, whose first scan "
+               "read it"),
+    Rule("book-author", ("refresh",), "BaseItems", "added", "jellyfin-alone",
+         where=(("Type", rf"{ENTITIES}\.Person"), ("Name", "Synthetic Author")),
+         cause=f"the author that reader names, a person of its own (book-overview): {ALONE} adds the same person"),
+    Rule("book-author-name", ("refresh",), "Peoples", "added", "jellyfin-alone",
+         where=(("Name", "Synthetic Author"), ("PersonType", "Author")),
+         cause=f"the same author's name (book-overview): {ALONE} adds the same row"),
+    Rule("book-author-link", ("refresh",), "PeopleBaseItemMap", "added", "jellyfin-alone",
+         where=((ITEM_TYPE, rf"{ENTITIES}\.Book"),),
+         cause=f"the same author linked to the book (book-overview): {ALONE} adds the same row"),
+    Rule("track-people", ("refresh",), "PeopleBaseItemMap", "added", "jellyfin-alone",
+         where=((ITEM_TYPE, rf"{ENTITIES}\.Audio\.Audio"),),
+         cause="a full refresh probes every track again and saves its artists and album artists as its people "
+               "(MediaBrowser.Providers/MediaInfo/AudioFileProber.cs:205-341), which the releases that built the "
+               f"fixtures did not: {ALONE} links the same people to the same tracks on each fixture but the fresh "
+               "install, whose first scan linked them"),
+    Rule("folder-ancestors", ("refresh",), "AncestorIds", "added", "jellyfin-alone",
+         where=((ITEM_TYPE, rf"{ENTITIES}\.Folder"),),
+         cause="a full refresh of a library refreshes and saves each of its folders (MediaBrowser.Providers/Manager/"
+               "ProviderManager.cs:1249-1257), whose ancestors include the library itself (MediaBrowser.Controller/"
+               f"Entities/BaseItem.cs:2943-2946), and no scan saves an unchanged folder: {ALONE} adds the same rows "
+               "on each fixture"),
+    Rule("messy-people-links", ("refresh",), "PeopleBaseItemMap", "removed", "jellyfin-alone",
+         where=(("PeopleId", MESSY_PEOPLE),),
+         cause="the messy fixtures link a movie to people rows whose names differ from another's only in case, a "
+               "shape no API makes (gates/adoption/messy.py case_duplicates); a full refresh of the movie saves its "
+               "people as its NFO names them (MediaBrowser.Providers/Manager/MetadataService.cs:320-325; "
+               "Jellyfin.Server.Implementations/Item/PeopleRepository.cs:112-248), which drops the seeded link: "
+               f"{ALONE} drops the same links on both messy fixtures"),
+    Rule("messy-people", ("refresh",), "Peoples", "removed", "jellyfin-alone", where=(("Id", MESSY_PEOPLE),),
+         cause="the same seeded person, once no item names it (messy-people-links), is deleted with its last link "
+               f"(Jellyfin.Server.Implementations/Item/PeopleRepository.cs:248, 263-275): {ALONE} deletes the same "
+               "rows on both messy fixtures"),
+    *(Rule(f"box-set-links-{change}", ("refresh",), "LinkedChildren", change, "jellyfin-alone",
+           columns=("ChildId",) if change == "changed" else (),
+           where=(("ParentId", SEEDED_BOX_SET), ("ChildType", "0")),
+           cause="a full refresh saves a box set again, and its members are written anew, numbered from 0 in their "
+                 "order (Jellyfin.Server.Implementations/Item/ItemPersistenceService.cs:560-647), which closes the "
+                 "gaps the fixtures' legacy entries left in their seeded box set (SEEDED_BOX_SET): "
+                 f"{ALONE} renumbers the same box set's members the same way on each fixture but the fresh install")
+      for change in CHANGES),
+    Rule("blurhash", ("capture", "scan", "refresh"), "BaseItemImageInfos", "changed", "allowlisted", columns=("Blurhash",),
          where=(("Blurhash", r"b'.+'"),), becomes=r"b'.+'",   # a hash on both sides: none filled in or lost
          cause="a Jellyfin save that measures an image again "
                "(Emby.Server.Implementations/Library/LibraryManager.cs:2556-2562, 2802) stores its own BlurHash of the "

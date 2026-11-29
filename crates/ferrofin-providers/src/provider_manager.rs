@@ -243,7 +243,7 @@ impl RemoteSearchProvider for TmdbSearchProvider {
                     if self.kind == TmdbKind::Series {
                         result
                             .provider_ids
-                            .get_or_insert_with(HashMap::new)
+                            .get_or_insert_with(indexmap::IndexMap::new)
                             .insert(key.to_owned(), external.to_owned());
                     }
                     result
@@ -280,7 +280,7 @@ impl TmdbSearchProvider {
             premiere_date: hit.premiere_date.as_deref().and_then(parse_ymd),
             image_url: hit.poster_url,
             overview: hit.overview,
-            provider_ids: Some(HashMap::from([(
+            provider_ids: Some(indexmap::IndexMap::from([(
                 "Tmdb".to_owned(),
                 hit.tmdb_id.to_string(),
             )])),
@@ -294,7 +294,7 @@ impl TmdbSearchProvider {
     /// TMDB knows it; the series mapper adds the TVDB id too. Both set
     /// `ProductionYear` from the release / first air date.
     fn pinned_result(&self, tmdb_id: i64, details: TmdbDetails) -> RemoteSearchResult {
-        let mut provider_ids = HashMap::from([("Tmdb".to_owned(), tmdb_id.to_string())]);
+        let mut provider_ids = indexmap::IndexMap::from([("Tmdb".to_owned(), tmdb_id.to_string())]);
         // `TrySetProviderId` — only when TMDB actually has the id.
         if let Some(imdb) = details.imdb_id.filter(|v| !v.is_empty()) {
             provider_ids.insert("Imdb".to_owned(), imdb);
@@ -390,8 +390,7 @@ impl RemoteSearchProvider for TvdbSearchProvider {
             let Some(details) = self.tvdb.series_details(id, "usa").await else {
                 return Ok(Vec::new());
             };
-            let mut provider_ids =
-                std::collections::HashMap::from([("Tvdb".to_owned(), id.to_string())]);
+            let mut provider_ids = indexmap::IndexMap::from([("Tvdb".to_owned(), id.to_string())]);
             for (key, value) in [
                 ("Imdb", details.imdb_id),
                 ("Tmdb", details.tmdb_id),
@@ -436,7 +435,7 @@ impl RemoteSearchProvider for TvdbSearchProvider {
                 production_year: hit.year,
                 image_url: hit.image_url,
                 overview: hit.overview,
-                provider_ids: Some(std::collections::HashMap::from([(
+                provider_ids: Some(indexmap::IndexMap::from([(
                     "Tvdb".to_owned(),
                     hit.tvdb_id.to_string(),
                 )])),
@@ -509,7 +508,7 @@ impl RemoteSearchProvider for TmdbBoxSetSearchProvider {
                 name: Some(collection.name),
                 // `GetPosterUrl(collection.PosterPath)` — TMDB's own pick only.
                 image_url: collection.poster_url,
-                provider_ids: Some(HashMap::from([(
+                provider_ids: Some(indexmap::IndexMap::from([(
                     "Tmdb".to_owned(),
                     collection.tmdb_id.to_string(),
                 )])),
@@ -537,7 +536,7 @@ impl RemoteSearchProvider for TmdbBoxSetSearchProvider {
                 // box set itself — `TmdbCollection` is the key a *movie* uses
                 // to point at its collection, and is not read back for a
                 // BoxSet by the links table or the image path.
-                provider_ids: Some(std::collections::HashMap::from([(
+                provider_ids: Some(indexmap::IndexMap::from([(
                     "Tmdb".to_owned(),
                     hit.tmdb_id.to_string(),
                 )])),
@@ -663,7 +662,7 @@ impl RemoteSearchProvider for OmdbSearchProvider {
                 provider_ids: hit
                     .imdb_id
                     .clone()
-                    .map(|id| std::collections::HashMap::from([("Imdb".to_owned(), id)])),
+                    .map(|id| indexmap::IndexMap::from([("Imdb".to_owned(), id)])),
                 name: hit.title,
                 // `ResultToMetadataResult` echoes the caller's index numbers
                 // back on every row (the Identify dialog carries an episode's
@@ -826,11 +825,11 @@ fn release_search_result(hit: crate::musicbrainz::ReleaseHit) -> RemoteSearchRes
             name: credit.name,
             provider_ids: credit
                 .artist_id
-                .map(|id| HashMap::from([("MusicBrainzArtist".to_owned(), id)])),
+                .map(|id| indexmap::IndexMap::from([("MusicBrainzArtist".to_owned(), id)])),
             ..RemoteSearchResult::default()
         })
         .collect();
-    let mut provider_ids = HashMap::from([("MusicBrainzAlbum".to_owned(), hit.id)]);
+    let mut provider_ids = indexmap::IndexMap::from([("MusicBrainzAlbum".to_owned(), hit.id)]);
     if let Some(rg) = hit.release_group_id {
         provider_ids.insert("MusicBrainzReleaseGroup".to_owned(), rg);
     }
@@ -865,7 +864,10 @@ fn artist_search_result(hit: crate::musicbrainz::ArtistHit) -> RemoteSearchResul
             .nearest()
             .and_then(crate::musicbrainz::PartialDate::to_utc),
         search_provider_name: Some(MUSICBRAINZ_PROVIDER_NAME.to_owned()),
-        provider_ids: Some(HashMap::from([("MusicBrainzArtist".to_owned(), hit.id)])),
+        provider_ids: Some(indexmap::IndexMap::from([(
+            "MusicBrainzArtist".to_owned(),
+            hit.id,
+        )])),
         ..RemoteSearchResult::default()
     }
 }
@@ -1162,7 +1164,8 @@ impl RemoteSearchProvider for TmdbPersonSearchProvider {
             .and_then(parse_numeric_provider_id)
             && let Some(person) = self.tmdb.person_lookup(tmdb_id, language.as_deref()).await
         {
-            let mut provider_ids = HashMap::from([("Tmdb".to_owned(), person.tmdb_id.to_string())]);
+            let mut provider_ids =
+                indexmap::IndexMap::from([("Tmdb".to_owned(), person.tmdb_id.to_string())]);
             // `TrySetProviderId(Imdb, …)` — only when TMDB knows it.
             if let Some(imdb) = person.imdb_id {
                 provider_ids.insert("Imdb".to_owned(), imdb);
@@ -1187,7 +1190,7 @@ impl RemoteSearchProvider for TmdbPersonSearchProvider {
             .map(|person| RemoteSearchResult {
                 name: person.name,
                 image_url: person.profile_url,
-                provider_ids: Some(HashMap::from([(
+                provider_ids: Some(indexmap::IndexMap::from([(
                     "Tmdb".to_owned(),
                     person.tmdb_id.to_string(),
                 )])),
@@ -1266,6 +1269,11 @@ pub struct LocalProviderManager {
     /// Per-item locks on a row's read-modify-write, shared by every clone
     /// ([`ProviderManager::lock_item_metadata`]).
     item_metadata_locks: Arc<ferrofin_util::keyed_locks::KeyedLocks>,
+    /// Per-item locks a single-item refresh holds throughout, so two
+    /// refreshes of one item (the queue's and an Identify's) never read and
+    /// save its images over each other, and a delete waits for a running one
+    /// ([`ProviderManager::lock_item_refresh`]); an edit never takes them.
+    item_refresh_locks: Arc<ferrofin_util::keyed_locks::KeyedLocks>,
     nfo_saver: Option<Arc<crate::nfo_save::NfoSaver>>,
     /// A box set's `collection.xml` and a playlist folder's `playlist.xml`
     /// saver (`BoxSetXmlSaver`, `PlaylistXmlSaver`); with it their refresh
@@ -1452,6 +1460,7 @@ impl std::fmt::Debug for LocalProviderManager {
                     .map_or(0, |queue| queue.items.len()),
             )
             .field("locked_items", &self.item_metadata_locks.len())
+            .field("refreshing_items", &self.item_refresh_locks.len())
             .field("external_id_infos", &self.external_id_infos)
             .field("has_virtual_folders", &self.virtual_folders.is_some())
             .field(
@@ -1572,6 +1581,7 @@ impl LocalProviderManager {
         Self {
             refresh_queue: Arc::default(),
             item_metadata_locks: Arc::default(),
+            item_refresh_locks: Arc::default(),
             nfo_saver: None,
             container_xml: None,
             image_saver: None,
@@ -2458,7 +2468,8 @@ impl LocalProviderManager {
     /// SeriesProviderIds`): the series row's, or — identifying — the chosen
     /// result's (`ApplySearchResult`, `:272-293`). TheMovieDb's needs the
     /// series' `Tmdb` id and never searches (`TmdbSeasonProvider.cs:49-56`).
-    /// TheTVDB's needs the series' `Tvdb` id.
+    /// TheTVDB's needs the series' `Tvdb` id when the season has none of
+    /// its own (below).
     /// Neither provider declares an `IHasOrder`, so the library's saved
     /// order ranks them and registration — TheTVDB first, a plugin in
     /// Jellyfin, whose plugins register before the server's providers
@@ -2466,9 +2477,10 @@ impl LocalProviderManager {
     /// identifying runs the chosen result's provider first (`:876-882`).
     /// Neither names a `ResultLanguage` here, so the fold's language
     /// fallback (`:977-999`) never applies to a season: its request carries
-    /// the resolved metadata language. The ids an answer brings
-    /// are not looked up by: TheTVDB reads the season's id from its series,
-    /// as the plugin at `5c4592f` does under an automated refresh (see
+    /// the resolved metadata language. The lookup's own ids are the
+    /// season's, with the ids each answer gathers added (`MergeNewData`,
+    /// `:1004`), and TheTVDB looks the season up by its `Tvdb` id among them
+    /// first, through its series only without one (plugin `v24`, see
     /// [`crate::season::tvdb_season`]).
     ///
     /// [`BUILT_IN_METADATA_FETCHERS`]: crate::library_options::BUILT_IN_METADATA_FETCHERS
@@ -2478,6 +2490,7 @@ impl LocalProviderManager {
         let SeasonRefresh {
             row,
             series_ids,
+            own_ids,
             season_number,
             library,
             prefer,
@@ -2513,6 +2526,7 @@ impl LocalProviderManager {
             }
             _ => None,
         };
+        let mut lookup: Vec<(String, String)> = own_ids.to_vec();
         let mut fetched = Fetched::default();
         let mut temp = MetadataResult::of(BaseItemEntity::default());
         let mut answered = false;
@@ -2527,23 +2541,8 @@ impl LocalProviderManager {
                     _ => None,
                 }
             } else {
-                match (self.tvdb.as_ref(), id_of("Tvdb")) {
-                    (Some(client), Some(series)) => {
-                        let language = self.preferred_metadata_language(row).await;
-                        let three_letter = self.three_letter_language_names(&language);
-                        let display_order = self.series_display_order_of(row).await;
-                        crate::season::tvdb_season(
-                            client,
-                            series,
-                            crate::tvdb::season_lookup_order(&display_order),
-                            season_number,
-                            &language,
-                            &three_letter,
-                        )
-                        .await
-                    }
-                    _ => None,
-                }
+                self.tvdb_season(row, (&lookup, id_of("Tvdb")), season_number)
+                    .await
             };
             let Some(answer) = answer else { continue };
             merge_data(
@@ -2554,6 +2553,7 @@ impl LocalProviderManager {
                 false,
             );
             temp.provider_ids = merge_provider_ids(&answer.provider_ids, &temp.provider_ids, false);
+            lookup = merge_provider_ids(&temp.provider_ids, &lookup, false);
             fetched.credits.push(answer.people);
             answered = true;
         }
@@ -2562,6 +2562,40 @@ impl LocalProviderManager {
             fetched.provider_ids = temp.provider_ids;
         }
         fetched
+    }
+
+    /// `TvdbSeasonProvider`'s answer for a path-less season (plugin `v24`):
+    /// by its own `Tvdb` id among the lookup's `ids` when it is not 0
+    /// (`228f7b3`), else season `season_number` of the series known as
+    /// `series_tvdb_id`, in the series' display order.
+    async fn tvdb_season(
+        &self,
+        row: &BaseItemEntity,
+        (ids, series_tvdb_id): (&[(String, String)], Option<i64>),
+        season_number: i32,
+    ) -> Option<crate::metadata_merge::MetadataResult> {
+        let client = self.tvdb.as_ref()?;
+        let own_id = crate::tvdb::own_tvdb_id(ids)?;
+        if own_id == 0 && series_tvdb_id.is_none() {
+            return None;
+        }
+        let language = self.preferred_metadata_language(row).await;
+        let three_letter = self.three_letter_language_names(&language);
+        // The order only picks the season the series lists.
+        let display_order = if own_id == 0 {
+            self.series_display_order_of(row).await
+        } else {
+            String::new()
+        };
+        crate::season::tvdb_season(
+            client,
+            own_id,
+            series_tvdb_id.map(|series| (series, crate::tvdb::season_lookup_order(&display_order))),
+            Some(season_number),
+            &language,
+            &three_letter,
+        )
+        .await
     }
 
     /// The ISO 639-2 codes the culture table lists for `language`, which a
@@ -2582,17 +2616,18 @@ impl LocalProviderManager {
     /// only TheTVDB is asked ([`answers_for_episode`]); one with a remote path,
     /// or a path outside every library, is asked of all three.
     ///
-    /// Each provider resolves by the parent series' ids alone, never by its
-    /// name: TheMovieDb by the series' `Tmdb` id (`TmdbEpisodeProvider.cs:
-    /// 92-97`, no search), OMDb by its `Imdb` id and the episode's own, TheTVDB
-    /// by its `Tvdb` id in the series' display order. An answer folds into
-    /// `temp` as the scan folds it: an answer in the preferred language with an
-    /// overview drops one an earlier answer in another language supplied (and
-    /// one in another language marks the overview it is first to supply as a
-    /// fallback), the fields fill only where `temp` is empty, and the ids it
-    /// gathered join the lookup the providers after it resolve by (OMDb finds
-    /// the episode's own `Imdb` id there). Each answer's credits are kept to be
-    /// folded as the scan folds them.
+    /// Each provider resolves by ids, never by its name: TheMovieDb by the
+    /// series' `Tmdb` id (`TmdbEpisodeProvider.cs:92-97`, no search), OMDb by
+    /// its `Imdb` id and the episode's own, TheTVDB by the episode's own `Tvdb`
+    /// id when the lookup has one (plugin `v24`), else by the series' `Tvdb` id
+    /// in the series' display order. An answer folds into `temp` as the scan
+    /// folds it: an answer in the preferred language with an overview drops
+    /// one an earlier answer in another language supplied (and one in another
+    /// language marks the overview it is first to supply as a fallback), the
+    /// fields fill only where `temp` is empty, and the ids it gathered join the
+    /// lookup the providers after it resolve by (OMDb finds the episode's own
+    /// `Imdb` id there, TheTVDB its `Tvdb` id). Each answer's credits are kept
+    /// to be folded as the scan folds them.
     async fn fetch_episode_providers(&self, episode: EpisodeRefresh<'_>) -> Fetched {
         use crate::library_options::metadata_fetcher_rank;
         use crate::metadata_merge::{MetadataResult, merge_data, merge_provider_ids};
@@ -2650,13 +2685,13 @@ impl LocalProviderManager {
                 )
                 .await
             } else {
-                match series_id_of("Tvdb") {
-                    Some(series) => {
-                        self.tvdb_episode(row, series, (season_number, episode_number), &language)
-                            .await
-                    }
-                    None => None,
-                }
+                self.tvdb_episode(
+                    row,
+                    (&lookup, series_id_of("Tvdb")),
+                    (season_number, episode_number),
+                    &language,
+                )
+                .await
             };
             let Some(answer) = answer else { continue };
             let has_overview = answer
@@ -2735,24 +2770,34 @@ impl LocalProviderManager {
         }
     }
 
-    /// `TvdbEpisodeProvider`'s answer: TheTVDB's record for the episode of the
-    /// series known as `series_tvdb_id`, numbered in the series' display order
-    /// and localized into `language`.
+    /// `TvdbEpisodeProvider`'s answer (plugin `v24`): TheTVDB's record for the
+    /// episode by its own `Tvdb` id among the lookup's `ids` when it is not 0
+    /// (`228f7b3`), else for the episode of the series known as
+    /// `series_tvdb_id`, numbered in the series' display order; localized
+    /// into `language`.
     async fn tvdb_episode(
         &self,
         row: &BaseItemEntity,
-        series_tvdb_id: i64,
+        (ids, series_tvdb_id): (&[(String, String)], Option<i64>),
         (season_number, episode_number): (i32, i32),
         language: &str,
     ) -> Option<crate::episode::EpisodeAnswer> {
         let client = self.tvdb.as_ref()?;
+        let own_id = crate::tvdb::own_tvdb_id(ids)?;
+        if own_id == 0 && series_tvdb_id.is_none() {
+            return None;
+        }
         let three_letter = self.three_letter_language_names(language);
         let display_order = self.series_display_order_of(row).await;
-        let (season_type, season, number) =
-            crate::tvdb::episode_lookup(&display_order, Some(season_number), episode_number);
-        let mut record = client
-            .episode_by_number(series_tvdb_id, season_type, season, number)
-            .await?;
+        let mut record = if own_id == 0 {
+            let (season_type, season, number) =
+                crate::tvdb::episode_lookup(&display_order, Some(season_number), episode_number);
+            client
+                .episode_by_number(series_tvdb_id?, season_type, season, number)
+                .await?
+        } else {
+            client.episode_details(own_id).await?
+        };
         record.localize(language, &three_letter);
         Some(crate::episode::tvdb_answer(
             &record,
@@ -2904,16 +2949,21 @@ impl LocalProviderManager {
         item_id: Uuid,
         options: &MetadataRefreshOptions,
         identified: bool,
+        replay: Option<RefreshReplay>,
     ) -> Result<ItemUpdateType, ServiceError> {
         use crate::metadata_merge::{
             MetadataResult, RefreshAnswers, RefreshMerge, supports_people,
         };
-        // Held from the id write and the load below to the last save, so an
-        // edit made meanwhile waits and then applies to the saved row. It
-        // spans the remote fetches too, so the edit waits for them, minutes at
-        // worst under `rate_limit.rs`'s timeouts and retries; gl-1961 has the
-        // re-read-under-the-lock shape that would end that wait.
-        let _metadata = self.lock_item_metadata(item_id).await;
+        // The item's metadata lock. A first pass takes it only after its
+        // fetches, to read the row again before it saves, so an edit never
+        // waits for a provider; a pass merging onto a changed row fetches
+        // nothing and holds it throughout. The first pass holds the item's
+        // refresh lock throughout, for itself and its replay.
+        let (_refresh, replay_lock) = if replay.is_some() {
+            (None, Some(self.lock_item_metadata(item_id).await))
+        } else {
+            (Some(self.lock_item_refresh(item_id).await), None)
+        };
         // "Identify → Apply": the chosen result's ids become the item's, and
         // they are persisted BEFORE anything else — including every gate and
         // early return below. C# does this in the CONTROLLER, outside the
@@ -2922,7 +2972,9 @@ impl LocalProviderManager {
         // (`ItemLookupController.ApplySearchCriteria`). Its `SaveInternal`
         // then always writes, because `ReplaceAllMetadata` is set. So Apply on
         // a LOCKED item, or in a library with every metadata downloader
-        // unticked, still records the ids the user chose.
+        // unticked, still records the ids the user chose. A pass merging onto
+        // a changed row writes them no second time: an edit may have changed
+        // them since.
         let chosen_ids = crate::metadata_merge::set_provider_ids(
             options
                 .search_result
@@ -2932,7 +2984,7 @@ impl LocalProviderManager {
                 .flatten()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-        let identified = identified && options.search_result.is_some();
+        let identified = identified && options.search_result.is_some() && replay.is_none();
         if identified && let Some(store) = &self.image_store {
             store.replace_provider_ids(item_id, &chosen_ids).await?;
         }
@@ -2950,9 +3002,14 @@ impl LocalProviderManager {
         // refreshOptions.ReplaceAllImages) ImageProvider.RemoveImages(item)`
         // (`MetadataService.cs:112-118`): before every provider, whatever the
         // lock or the modes.
-        let removed_images = options.remove_old_metadata
-            && options.replace_all_images
-            && self.remove_own_images(item_id, &stored).await?;
+        let removed_images = match &replay {
+            Some(replay) => replay.removed_images,
+            None => {
+                options.remove_old_metadata
+                    && options.replace_all_images
+                    && self.remove_own_images(item_id, &stored).await?
+            }
+        };
         // The item's `LockedFields`: the merge leaves them as stored.
         let locked_fields = self.stored_locked_fields(item_id).await;
         let stored_ids = if identified {
@@ -2983,7 +3040,9 @@ impl LocalProviderManager {
         // A failed validation is logged and the refresh goes on without the
         // remote image providers, unstamped (`localImagesFailed`,
         // `MetadataService.cs:127-143,195-198`).
-        let (local_images, local_images_failed) = if saves_local_and_replaces {
+        let (local_images, local_images_failed) = if let Some(replay) = &replay {
+            replay.local_images
+        } else if saves_local_and_replaces {
             (false, false)
         } else {
             match self.validate_virtual_season_images(item_id, &stored).await {
@@ -3060,7 +3119,7 @@ impl LocalProviderManager {
             .and_then(|r| r.name.as_deref())
             .map(str::trim)
             .filter(|n| !n.is_empty());
-        let target = if fetch.metadata {
+        let target = if fetch.metadata && replay.is_none() {
             self.resolve_refresh_target(items, &stored).await?
         } else {
             None
@@ -3082,7 +3141,7 @@ impl LocalProviderManager {
         // The fetch, with its provider failures counted: a provider that
         // failed keeps the refresh from being stamped, one that found nothing
         // does not (owner decision D1, `RefreshResult.Failures`).
-        let (fetched, mut failures) = match target {
+        let (fetched, failures) = match target {
             Some(RefreshTarget::Season {
                 series_id,
                 season_number,
@@ -3090,15 +3149,18 @@ impl LocalProviderManager {
             }) => {
                 // `ApplySearchResult` (`MetadataService.cs:272-293`): an
                 // identified season looks up by the chosen result's ids as
-                // its SERIES' ids.
-                let series_ids = match (&options.search_result, series_id) {
-                    (Some(_), _) => chosen_ids.clone(),
-                    (None, Some(series)) => self.stored_provider_ids(series).await,
-                    (None, None) => Vec::new(),
+                // its SERIES' ids and has none of its own.
+                let (series_ids, own_ids) = match (&options.search_result, series_id) {
+                    (Some(_), _) => (chosen_ids.clone(), Vec::new()),
+                    (None, Some(series)) => {
+                        (self.stored_provider_ids(series).await, stored_ids.clone())
+                    }
+                    (None, None) => (Vec::new(), stored_ids.clone()),
                 };
                 let season = SeasonRefresh {
                     row: &stored,
                     series_ids: &series_ids,
+                    own_ids: &own_ids,
                     season_number,
                     library: library.as_ref(),
                     prefer: options
@@ -3168,8 +3230,13 @@ impl LocalProviderManager {
             },
             None => (None, 0),
         };
-        failures += u32::from(local_images_failed);
-        let fetched = fetched.unwrap_or_default();
+        // A pass merging onto a changed row takes the first pass's answers.
+        let (fetched, fetch_failures) = match &replay {
+            Some(replay) => (replay.fetched.clone(), replay.fetch_failures),
+            None => (fetched.unwrap_or_default(), failures),
+        };
+        let answers = replay.is_none().then(|| fetched.clone());
+        let mut failures = fetch_failures + u32::from(local_images_failed);
         // A box set or playlist (`EnableUpdatingOfficialRatingFromChildren`)
         // scores its members' ratings (`UpdateOfficialRating`) against its
         // `GetPreferredMetadataCountryCode()`.
@@ -3397,7 +3464,8 @@ impl LocalProviderManager {
         // (`runAllProviders`) or when its `HasChanged` gate opens.
         let generated = match &self.generated_images {
             Some(provider)
-                if !stored.is_locked
+                if replay.is_none()
+                    && !stored.is_locked
                     && options.metadata_refresh_mode != MetadataRefreshMode::None =>
             {
                 match provider
@@ -3415,7 +3483,7 @@ impl LocalProviderManager {
             }
             _ => false,
         };
-        let image_saved = if fetch.images && self.image_store.is_some() {
+        let image_saved = if replay.is_none() && fetch.images && self.image_store.is_some() {
             let (saved, image_failures) = Box::pin(crate::rate_limit::count_request_failures(
                 self.refresh_ordered_images(
                     item_id,
@@ -3433,6 +3501,47 @@ impl LocalProviderManager {
             saved?
         } else {
             false
+        };
+        // Upstream merges onto the cached item, which an edit made during the
+        // fetches above has already changed, and saves that. Here the row is
+        // read again under the lock, which is then held to the last save: if
+        // an edit (or the cascade of one, or any other writer) changed the
+        // row, its `LockedFields` or its ids since it was read, the pass runs
+        // again from that row with these answers, fetching nothing. A row
+        // deleted meanwhile is not saved back.
+        let _metadata = if let Some(held) = replay_lock {
+            held
+        } else {
+            let held = self.lock_item_metadata(item_id).await;
+            let Some(current) = items.retrieve_item(item_id).await? else {
+                return Err(ServiceError::not_found(format!("item {item_id}")));
+            };
+            if current != stored
+                || self.stored_locked_fields(item_id).await != locked_fields
+                || !same_pairs(&self.stored_provider_ids(item_id).await, &stored_ids)
+            {
+                drop(held);
+                tracing::debug!(%item_id, "item changed during its refresh: merging onto the changed row");
+                let replay = RefreshReplay {
+                    fetched: answers.unwrap_or_default(),
+                    fetch_failures,
+                    removed_images,
+                    local_images: (local_images, local_images_failed),
+                    generated,
+                    image_saved,
+                    failures,
+                };
+                return Box::pin(self.refresh_item(item_id, options, identified, Some(replay)))
+                    .await;
+            }
+            held
+        };
+        let (generated, image_saved) = match &replay {
+            Some(replay) => {
+                failures = replay.failures;
+                (replay.generated, replay.image_saved)
+            }
+            None => (generated, image_saved),
         };
         // `EpisodeMetadataService.BeforeSaveInternal`'s range guard, on the
         // path-less episodes this refresh saves (an adopted row can carry an
@@ -3583,6 +3692,7 @@ impl LocalProviderManager {
                     changed: request.options.replace_all_metadata
                         || request.options.metadata_refresh_mode
                             == MetadataRefreshMode::FullRefresh,
+                    titled: Vec::new(),
                 }])
                 .await
         {
@@ -4329,7 +4439,7 @@ const NO_FILE: FileFacts = FileFacts {
 /// What a provider arm of the single-item refresh returned: upstream's
 /// `MetadataResult` of a remote provider (the item fields it sets and its ids,
 /// `None` when metadata was not asked for or it had nothing).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Fetched {
     /// The provider result's row: only the fields the provider sets.
     item: Option<BaseItemEntity>,
@@ -4341,6 +4451,36 @@ struct Fetched {
     credits: Vec<Option<Vec<ferrofin_db::entities::base_items::PeopleEntity>>>,
 }
 
+/// What a single-item refresh did before it read its row again and found it
+/// changed ([`LocalProviderManager::refresh_item`]). The pass that merges onto
+/// the changed row reuses it, so no provider runs twice and no image is
+/// removed, validated or written twice.
+struct RefreshReplay {
+    /// The metadata providers' answers.
+    fetched: Fetched,
+    /// Their failures.
+    fetch_failures: u32,
+    /// Whether `RemoveOldMetadata` removed the item's images.
+    removed_images: bool,
+    /// The local image validation: saved, failed.
+    local_images: (bool, bool),
+    /// Whether the generated image was saved.
+    generated: bool,
+    /// Whether the image providers saved an image.
+    image_saved: bool,
+    /// Every failure the pass counted, the image providers' included.
+    failures: u32,
+}
+
+/// Whether two id sets hold the same pairs, in any order.
+fn same_pairs(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort();
+    b.sort();
+    a == b
+}
+
 /// What [`LocalProviderManager::fetch_season_providers`] looks a season up
 /// by.
 struct SeasonRefresh<'a> {
@@ -4348,6 +4488,8 @@ struct SeasonRefresh<'a> {
     row: &'a BaseItemEntity,
     /// The series' ids the providers resolve by (`SeriesProviderIds`).
     series_ids: &'a [(String, String)],
+    /// The season's own ids (the lookup info's `ProviderIds`).
+    own_ids: &'a [(String, String)],
     /// The season's number.
     season_number: i32,
     /// The owning library's options (its fetcher checkboxes and order).
@@ -4880,32 +5022,36 @@ impl LocalProviderManager {
                 None => Vec::new(),
             }
         } else {
-            let Some(series) = self.parent_series_of(entity).await else {
+            // `TvdbSeasonImageProvider` and `TvdbEpisodeImageProvider` (plugin
+            // `v24`, `228f7b3`): the item's own `Tvdb` id first, the series'
+            // id and the item's numbers only without one.
+            let Some(own_id) = crate::tvdb::own_tvdb_id(ids) else {
                 return Vec::new();
             };
-            let Ok(id) = Uuid::parse_str(&series.id) else {
-                return Vec::new();
+            let series = self.parent_series_of(entity).await;
+            let series_id = match series.as_ref().map(|series| Uuid::parse_str(&series.id)) {
+                Some(Ok(id)) => id_of(&self.stored_provider_ids(id).await),
+                _ => None,
             };
-            let Some(series_id) = id_of(&self.stored_provider_ids(id).await) else {
+            let number = entity.index_number.and_then(|n| i32::try_from(n).ok());
+            if own_id == 0 && (series_id.is_none() || number.is_none()) {
                 return Vec::new();
-            };
-            let order = crate::tvdb::display_order_of(series.data.as_deref());
+            }
+            let order =
+                crate::tvdb::display_order_of(series.as_ref().and_then(|s| s.data.as_deref()));
             let order = if order.is_empty() {
                 crate::tvdb::DEFAULT_SEASON_TYPE
             } else {
                 order.as_str()
             };
             if source == RemoteImageSource::TvdbSeason {
-                match entity
-                    .index_number
-                    .and_then(|number| i32::try_from(number).ok())
-                {
-                    Some(number) => client.season_images(series_id, order, number).await,
-                    None => Vec::new(),
-                }
+                // `IndexNumber ?? 0` for a season looked up by its own id.
+                client
+                    .season_images(own_id, series_id, order, number.unwrap_or(0))
+                    .await
             } else {
-                let details =
-                    if let Some(number) = entity.index_number.and_then(|n| i32::try_from(n).ok()) {
+                let details = match (own_id, series_id, number) {
+                    (0, Some(series_id), Some(number)) => {
                         let season = entity
                             .parent_index_number
                             .and_then(|n| i32::try_from(n).ok())
@@ -4914,9 +5060,10 @@ impl LocalProviderManager {
                         client
                             .episode_by_number(series_id, order, season, number)
                             .await
-                    } else {
-                        None
-                    };
+                    }
+                    (0, ..) => None,
+                    (own, ..) => client.episode_details(own).await,
+                };
                 details
                     .and_then(|details| details.image_url)
                     .filter(|url| !url.is_empty())
@@ -5374,17 +5521,18 @@ fn refresh_target_of(
     let series_id = Uuid::parse_str(&series.id).ok();
     let number = |v: Option<i64>| v.and_then(|n| i32::try_from(n).ok());
     if kind == "Season" {
-        // The season providers resolve by the series' ids alone, never by
-        // its name (`TmdbSeasonProvider.cs:49-56`, `TvdbSeasonProvider.cs:
-        // 55-62`).
+        // The season providers resolve by ids, never by the series' name
+        // (`TmdbSeasonProvider.cs:49-56`, `TvdbSeasonProvider.cs:55-62`):
+        // the series', and TheTVDB's by the season's own `Tvdb` id first.
         return Some(RefreshTarget::Season {
             series_id,
             season_number: number(entity.index_number)?,
         });
     }
     // Episode: `parent_index_number` is the season, `index_number` the
-    // episode within it. The episode providers resolve by the series' ids
-    // alone, never by its name.
+    // episode within it. The episode providers resolve by ids, never by the
+    // series' name: the series', and TheTVDB's by the episode's own `Tvdb`
+    // id first.
     Some(RefreshTarget::Episode {
         series_id,
         season_number: number(entity.parent_index_number)?,
@@ -5743,7 +5891,7 @@ impl ProviderManager for LocalProviderManager {
         // result was chosen for.
         Box::pin(crate::rate_limit::for_item(
             item_id,
-            self.refresh_item(item_id, options, true),
+            self.refresh_item(item_id, options, true, None),
         ))
         .await
         .map(|_| ())
@@ -5761,13 +5909,20 @@ impl ProviderManager for LocalProviderManager {
         // Identify's result in `options` is its series'.
         Box::pin(crate::rate_limit::for_item(
             item_id,
-            self.refresh_item(item_id, options, false),
+            self.refresh_item(item_id, options, false, None),
         ))
         .await
     }
 
     async fn lock_item_metadata(&self, item_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
         self.item_metadata_locks
+            .get(&item_id.to_string())
+            .lock_owned()
+            .await
+    }
+
+    async fn lock_item_refresh(&self, item_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        self.item_refresh_locks
             .get(&item_id.to_string())
             .lock_owned()
             .await
@@ -6412,7 +6567,7 @@ mod tests {
     }
 
     fn result_with(name: &str, ids: &[(&str, &str)], image: Option<&str>) -> RemoteSearchResult {
-        let mut map = HashMap::new();
+        let mut map = indexmap::IndexMap::new();
         for (k, v) in ids {
             map.insert((*k).to_owned(), (*v).to_owned());
         }
@@ -7140,7 +7295,7 @@ mod tests {
             [
                 RemoteSearchResult {
                     name: Some("Miles Davis".to_owned()),
-                    provider_ids: Some(HashMap::from([
+                    provider_ids: Some(indexmap::IndexMap::from([
                         ("AudioDbArtist".to_owned(), "113159".to_owned()),
                         (
                             "MusicBrainzArtist".to_owned(),
@@ -7155,7 +7310,7 @@ mod tests {
                 },
                 RemoteSearchResult {
                     name: Some("Miles Davis Quintet".to_owned()),
-                    provider_ids: Some(HashMap::new()),
+                    provider_ids: Some(indexmap::IndexMap::new()),
                     search_provider_name: Some("TheAudioDB".to_owned()),
                     overview: Some(String::new()),
                     ..RemoteSearchResult::default()
@@ -9502,6 +9657,7 @@ mod tests {
                     owner: item_id,
                     found: None,
                     changed,
+                    titled: Vec::new(),
                 }]
             );
         }
@@ -9923,7 +10079,10 @@ mod tests {
 
         let chosen = RemoteSearchResult {
             name: Some("The Matrix Collection".to_owned()),
-            provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "2344".to_owned())])),
+            provider_ids: Some(indexmap::IndexMap::from([(
+                "Tmdb".to_owned(),
+                "2344".to_owned(),
+            )])),
             ..RemoteSearchResult::default()
         };
         mgr.refresh_full_item(
@@ -11312,6 +11471,8 @@ mod tests {
         while mgr.refresh_queue.lock().unwrap().processing {
             tokio::task::yield_now().await;
         }
+        // The first refresh read its row again before its save.
+        while rx.try_recv().is_ok() {}
         mgr.queue_refresh(ids[1], &options, RefreshPriority::Low)
             .await
             .unwrap();
@@ -13757,7 +13918,10 @@ mod tests {
             replace_all_metadata: true,
             search_result: Some(RemoteSearchResult {
                 name: Some("The Matrix Collection".to_owned()),
-                provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "2344".to_owned())])),
+                provider_ids: Some(indexmap::IndexMap::from([(
+                    "Tmdb".to_owned(),
+                    "2344".to_owned(),
+                )])),
                 ..RemoteSearchResult::default()
             }),
             remove_old_metadata: true,
@@ -13833,7 +13997,10 @@ mod tests {
             search_result: Some(RemoteSearchResult {
                 name: Some("Inception".to_owned()),
                 production_year: Some(2010),
-                provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "27205".to_owned())])),
+                provider_ids: Some(indexmap::IndexMap::from([(
+                    "Tmdb".to_owned(),
+                    "27205".to_owned(),
+                )])),
                 ..RemoteSearchResult::default()
             }),
             remove_old_metadata: true,
@@ -13899,7 +14066,10 @@ mod tests {
         let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::clone(&store));
         let options = MetadataRefreshOptions {
             search_result: Some(RemoteSearchResult {
-                provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "2344".to_owned())])),
+                provider_ids: Some(indexmap::IndexMap::from([(
+                    "Tmdb".to_owned(),
+                    "2344".to_owned(),
+                )])),
                 ..RemoteSearchResult::default()
             }),
             remove_old_metadata: true,
@@ -14250,8 +14420,9 @@ mod tests {
         }
     }
 
-    /// A refresh holds the item's metadata lock from its load to its save, so
-    /// an edit waits for it and lands on the saved row instead of under it
+    /// A refresh holds the item's metadata lock from its re-read after its
+    /// fetches to its save, so an edit waits for that save and lands on the
+    /// saved row instead of under it
     /// (gl-1852: a box set's edited Overview was lost to the refresh a
     /// membership change had queued).
     #[tokio::test]
@@ -14294,6 +14465,61 @@ mod tests {
             saved_before_the_edit > 0,
             "the edit took the lock while the refresh was still saving"
         );
+    }
+
+    /// Two refreshes of one item run one after the other (its refresh lock),
+    /// so neither reads and saves the item's images over the other's, while
+    /// an edit, which takes only the metadata lock, waits for neither's
+    /// fetches (gl-1961).
+    #[tokio::test]
+    async fn a_refresh_waits_for_another_refresh_of_its_item_but_an_edit_does_not() {
+        let item_id = Uuid::new_v4();
+        let mut stored = row("Movies.BoxSet", "Saga");
+        stored.id = item_id.to_string();
+        stored.date_last_refreshed = Some(chrono::Utc::now());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = Arc::new(RecordingStore::default());
+        let mgr = LocalProviderManager::default()
+            .with_remote_images(
+                Arc::new(crate::tmdb::TmdbClient::new()),
+                Arc::new(FakeItems {
+                    rows: HashMap::from([(item_id, stored)]),
+                    seen: tx,
+                }),
+            )
+            .with_image_store(Arc::clone(&store) as _, std::env::temp_dir())
+            .with_linked_children(Arc::new(Members(Vec::new())));
+        // Another refresh of the item is running.
+        let running = mgr
+            .item_refresh_locks
+            .get(&item_id.to_string())
+            .lock_owned()
+            .await;
+        let refresh = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.refresh_full_item(item_id, &force_save()).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            store.saved.lock().expect("lock").is_empty(),
+            "the refresh ran beside the other one"
+        );
+        let edit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mgr.lock_item_metadata(item_id),
+        )
+        .await;
+        assert!(edit.is_ok(), "an edit waited for a refresh's lock");
+        drop(edit);
+        drop(running);
+        tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("the refresh ran once the other was done")
+            .expect("join")
+            .expect("refresh succeeds");
+        assert!(!store.saved.lock().expect("lock").is_empty());
     }
 
     /// `is_processing_refresh_queue` (`_isProcessingRefreshQueue`) reads true
@@ -15510,20 +15736,23 @@ mod tests {
     /// field (here the overview and the season's Tvdb id), a later one fills
     /// what is still empty (TMDB's air date and cast after TVDB's), and the
     /// credits TheMovieDb answers with are saved (`SaveItemAsync` →
-    /// `UpdatePeopleAsync`). Both providers resolve by the series' ids. With
+    /// `UpdatePeopleAsync`). Both providers resolve by the series' ids, but
+    /// TheTVDB by the season's own `Tvdb` id first, which TheMovieDb's answer
+    /// carries when it ran first (`MergeNewData`; plugin `v24`). With
     /// no saved order (an empty `order` here: no `TypeOptions` at all),
     /// registration breaks the tie of two providers that declare no
     /// `IHasOrder`: TheTVDB first, as the TVDB plugin registers before the
     /// server's providers in Jellyfin.
     #[rstest::rstest]
-    #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB], "TMDB season.", "364731")]
-    #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB], "TVDB season.", "77")]
-    #[case::no_saved_order(&[], "TVDB season.", "77")]
+    #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB], "TMDB season.", "364731", "/tvdb/seasons/364731/extended")]
+    #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB], "TVDB season.", "77", "/tvdb/seasons/77/extended")]
+    #[case::no_saved_order(&[], "TVDB season.", "77", "/tvdb/seasons/77/extended")]
     #[tokio::test]
     async fn a_virtual_season_runs_every_season_provider_in_the_librarys_order(
         #[case] order: &[&str],
         #[case] overview: &str,
         #[case] tvdb_id: &str,
+        #[case] tvdb_record: &str,
     ) {
         let (base, log) = spawn_season_providers(false);
         let options = if order.is_empty() {
@@ -15570,12 +15799,7 @@ mod tests {
             1,
             "{asked:?}"
         );
-        assert!(
-            asked
-                .iter()
-                .any(|l| l.contains("/tvdb/seasons/77/extended")),
-            "{asked:?}"
-        );
+        assert!(asked.iter().any(|l| l.contains(tvdb_record)), "{asked:?}");
         assert!(
             !asked.iter().any(|l| l.contains("/search")),
             "the series' ids, never a search: {asked:?}"
@@ -15930,6 +16154,94 @@ mod tests {
         assert!(season.people.written.lock().expect("lock").is_empty());
     }
 
+    /// A path-less season with a TheTVDB id of its own is fetched by it, its
+    /// series not asked (plugin `v24`, `228f7b3`); one whose id
+    /// `Convert.ToInt32` cannot read asks TheTVDB nothing and is a failure,
+    /// so its refresh is not stamped.
+    #[rstest::rstest]
+    #[case::own_id("77", true)]
+    #[case::unreadable_id("x77", false)]
+    #[tokio::test]
+    async fn a_virtual_season_with_its_own_tvdb_id_is_fetched_by_it(
+        #[case] own_id: &str,
+        #[case] answers: bool,
+    ) {
+        let (base, log) = spawn_season_providers(false);
+        let season = VirtualSeason::new(
+            &base,
+            &[("Tvdb", "121361")],
+            season_fetchers(&[crate::library_options::fetcher_names::TVDB]),
+            |_| {},
+        );
+        season.store.stored_ids.lock().expect("lock").insert(
+            season.season_id,
+            vec![("Tvdb".to_owned(), own_id.to_owned())],
+        );
+        season
+            .mgr
+            .refresh_full_item(season.season_id, &search_missing())
+            .await
+            .expect("refresh");
+        let asked = log.lock().expect("log").clone();
+        assert!(!asked.iter().any(|l| l.contains("/series/")), "{asked:?}");
+        let row = season.saved();
+        if answers {
+            let row = row.expect("a full refresh saves");
+            assert_eq!(row.overview.as_deref(), Some("TVDB season."));
+            assert!(row.date_last_refreshed.is_some());
+        } else {
+            assert!(!asked.iter().any(|l| l.contains("/seasons/")), "{asked:?}");
+            assert_eq!(row.as_ref().and_then(|r| r.overview.as_deref()), None);
+            assert_eq!(
+                row.and_then(|r| r.date_last_refreshed),
+                None,
+                "a failure is not stamped"
+            );
+        }
+    }
+
+    /// Identify clears a path-less season's own ids (`ApplySearchResult`,
+    /// `MetadataService.cs:282-283`): TheTVDB looks it up through the chosen
+    /// series, never by a stored id or the chosen series' id as its own.
+    #[tokio::test]
+    async fn an_identified_virtual_season_reaches_tvdb_through_the_chosen_series() {
+        let (base, log) = spawn_season_providers(false);
+        let season = VirtualSeason::new(
+            &base,
+            &[],
+            season_fetchers(&[crate::library_options::fetcher_names::TVDB]),
+            |_| {},
+        );
+        season
+            .store
+            .stored_ids
+            .lock()
+            .expect("lock")
+            .insert(season.season_id, vec![("Tvdb".to_owned(), "99".to_owned())]);
+        season
+            .mgr
+            .refresh_full_item(season.season_id, &identify_series(&[("Tvdb", "121361")]))
+            .await
+            .expect("refresh");
+        let asked = log.lock().expect("log").clone();
+        assert!(
+            asked
+                .iter()
+                .any(|l| l.contains("/tvdb/series/121361/extended")),
+            "{asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|l| l.contains("/tvdb/seasons/99/") || l.contains("/tvdb/seasons/121361/")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            season.saved().and_then(|row| row.overview).as_deref(),
+            Some("TVDB season.")
+        );
+    }
+
     // ── an episode with no file of its own: its episode providers ──────────
 
     /// TheMovieDb's season listing with episode 2, and the episode's own
@@ -16179,16 +16491,69 @@ mod tests {
         assert!(row.date_last_refreshed.is_some());
     }
 
+    /// A missing episode with a TheTVDB id of its own is fetched by it, its
+    /// series' episode listing not asked (plugin `v24`, `228f7b3`); one whose
+    /// id `Convert.ToInt32` cannot read asks TheTVDB nothing and is a
+    /// failure, so its refresh is not stamped.
+    #[rstest::rstest]
+    #[case::own_id("5002", true)]
+    #[case::unreadable_id("x5002", false)]
+    #[tokio::test]
+    async fn a_missing_episode_with_its_own_tvdb_id_is_fetched_by_it(
+        #[case] own_id: &str,
+        #[case] answers: bool,
+    ) {
+        let (base, log) = spawn_episode_providers(false);
+        let episode = VirtualEpisode::new(
+            &base,
+            &[("Tvdb", "121361")],
+            ferrofin_model::configuration::LibraryOptions::default(),
+            |_| {},
+        );
+        episode.store.stored_ids.lock().expect("lock").insert(
+            episode.episode_id,
+            vec![("Tvdb".to_owned(), own_id.to_owned())],
+        );
+        episode
+            .mgr
+            .refresh_full_item(episode.episode_id, &search_missing())
+            .await
+            .expect("refresh");
+        let asked = log.lock().expect("log").clone();
+        assert!(!asked.iter().any(|l| l.contains("/series/")), "{asked:?}");
+        let row = episode.saved();
+        if answers {
+            assert!(
+                asked
+                    .iter()
+                    .any(|l| l.contains("/tvdb/episodes/5002/extended")),
+                "{asked:?}"
+            );
+            let row = row.expect("a full refresh saves");
+            assert_eq!(row.name.as_deref(), Some("TVDB Episode"));
+            assert!(row.date_last_refreshed.is_some());
+        } else {
+            assert!(!asked.iter().any(|l| l.contains("/tvdb/")), "{asked:?}");
+            assert_eq!(
+                row.and_then(|r| r.date_last_refreshed),
+                None,
+                "a failure is not stamped"
+            );
+        }
+    }
+
     /// An episode with no file of its own that is no missing episode (a
     /// remote path) refreshes through every episode provider the library
     /// ticks, in its fetcher order, as the scan's episode does: the first
     /// answer wins a field (title, synopsis, air date), a later one fills what
     /// is still empty (OMDb's rating), the ids all gather on the row, and each
     /// credited provider's credits are folded. Every provider resolves by the
-    /// series' ids — never a search.
+    /// series' ids — never a search — but TheTVDB by the episode's own `Tvdb`
+    /// id first, which TheMovieDb's answer carries when it ran first
+    /// (`MergeNewData`; plugin `v24`).
     #[rstest::rstest]
-    #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::OMDB], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002")]
-    #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::OMDB], "TVDB Episode", "TVDB synopsis.", "2011-04-23", "tt0005002")]
+    #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::OMDB], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002", "/tvdb/episodes/5002/extended")]
+    #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::OMDB], "TVDB Episode", "TVDB synopsis.", "2011-04-23", "tt0005002", "/tvdb/series/121361/episodes/official")]
     #[tokio::test]
     async fn a_remote_episode_runs_every_episode_provider_in_the_librarys_order(
         #[case] order: &[&str],
@@ -16196,6 +16561,7 @@ mod tests {
         #[case] overview: &str,
         #[case] premiere: &str,
         #[case] imdb: &str,
+        #[case] tvdb_request: &str,
     ) {
         let (base, log) = spawn_episode_providers(false);
         let episode = VirtualEpisode::new(
@@ -16239,11 +16605,7 @@ mod tests {
             );
         }
         let asked = log.lock().expect("log").clone();
-        for expected in [
-            "/tmdb/tv/1399/season/1/episode/2",
-            "/tvdb/series/121361/episodes/official",
-            "/omdb/",
-        ] {
+        for expected in ["/tmdb/tv/1399/season/1/episode/2", tvdb_request, "/omdb/"] {
             assert!(
                 asked.iter().any(|l| l.contains(expected)),
                 "{expected}: {asked:?}"
@@ -16851,7 +17213,10 @@ mod tests {
                 image_refresh_mode: MetadataRefreshMode::FullRefresh,
                 replace_all_images: true,
                 search_result: identified_by.map(|name| RemoteSearchResult {
-                    provider_ids: Some(HashMap::from([("Tmdb".to_owned(), "603".to_owned())])),
+                    provider_ids: Some(indexmap::IndexMap::from([(
+                        "Tmdb".to_owned(),
+                        "603".to_owned(),
+                    )])),
                     search_provider_name: Some(name.to_owned()),
                     ..Default::default()
                 }),
@@ -17073,15 +17438,35 @@ mod tests {
         assert_eq!(kept.original_language.as_deref(), value);
     }
 
+    /// TheTVDB's artwork without metadata refresh: a series by its id, a
+    /// season and an episode through the series and their numbers, and (plugin
+    /// `v24`, `228f7b3`) a season or an episode with a TheTVDB id of its own
+    /// by that id — the episode's still without the series' listing, the
+    /// season's own art, the official season's when it has none — and none
+    /// for an own id `Convert.ToInt32` cannot read.
+    #[rstest::rstest]
+    #[case::through_the_series(None, None, "season.jpg", Some("episode.jpg"))]
+    #[case::by_their_own_ids(Some("61"), Some("999"), "own-season.jpg", Some("own-episode.jpg"))]
+    #[case::own_season_without_art(Some("62"), None, "official.jpg", Some("episode.jpg"))]
+    #[case::unreadable_episode_id(None, Some("x999"), "season.jpg", None)]
     #[tokio::test]
-    async fn tvdb_images_resolve_series_season_and_episode_with_disabled_metadata() {
+    async fn tvdb_images_resolve_series_season_and_episode_with_disabled_metadata(
+        #[case] season_own: Option<&str>,
+        #[case] episode_own: Option<&str>,
+        #[case] season_url: &str,
+        #[case] episode_url: Option<&str>,
+    ) {
         let server = crate::mock_http::MockServer::start(vec![
             ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
             ("/artwork/types", r#"{"data":[{"id":7,"name":"Poster","recordType":"season"}]}"#.to_owned()),
-            ("/series/5/extended", r#"{"data":{"id":5,"seasons":[{"id":51,"number":1,"type":{"type":"dvd"}}],"artworks":[{"type":2,"image":"series.jpg","language":"eng"}]}}"#.to_owned()),
+            ("/series/5/extended", r#"{"data":{"id":5,"seasons":[{"id":51,"number":1,"type":{"type":"dvd"}},{"id":52,"number":1,"type":{"type":"official"}}],"artworks":[{"type":2,"image":"series.jpg","language":"eng"}]}}"#.to_owned()),
             ("/seasons/51/extended", r#"{"data":{"artwork":[{"type":7,"image":"season.jpg","language":"fre"}]}}"#.to_owned()),
+            ("/seasons/52/extended", r#"{"data":{"artwork":[{"type":7,"image":"official.jpg","language":"fre"}]}}"#.to_owned()),
+            ("/seasons/61/extended", r#"{"data":{"artwork":[{"type":7,"image":"own-season.jpg","language":"fre"}]}}"#.to_owned()),
+            ("/seasons/62/extended", r#"{"data":{"artwork":[]}}"#.to_owned()),
             ("/series/5/episodes/dvd", r#"{"data":{"episodes":[{"id":9,"seasonNumber":1,"number":2}]}}"#.to_owned()),
             ("/episodes/9/extended", r#"{"data":{"id":9,"image":"episode.jpg"}}"#.to_owned()),
+            ("/episodes/999/extended", r#"{"data":{"id":999,"image":"own-episode.jpg"}}"#.to_owned()),
         ]).await;
         let series_id = Uuid::new_v4();
         let season_id = Uuid::new_v4();
@@ -17104,10 +17489,20 @@ mod tests {
         }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let store = Arc::new(RecordingStore::default());
-        store.stored_ids.lock().unwrap().extend([
-            (series_id, vec![("Tvdb".to_owned(), "5".to_owned())]),
-            (episode_id, vec![("Tvdb".to_owned(), "999".to_owned())]),
-        ]);
+        store
+            .stored_ids
+            .lock()
+            .unwrap()
+            .insert(series_id, vec![("Tvdb".to_owned(), "5".to_owned())]);
+        for (id, own) in [(season_id, season_own), (episode_id, episode_own)] {
+            if let Some(own) = own {
+                store
+                    .stored_ids
+                    .lock()
+                    .unwrap()
+                    .insert(id, vec![("Tvdb".to_owned(), own.to_owned())]);
+            }
+        }
         let mut mgr = LocalProviderManager::default()
             .with_tvdb(Arc::new(
                 crate::tvdb::TvdbClient::new().with_base_url(&server.base_url),
@@ -17137,9 +17532,9 @@ mod tests {
             seen: tx,
         }));
         for (id, url, language) in [
-            (series_id, "series.jpg", Some("en")),
-            (season_id, "season.jpg", Some("fr")),
-            (episode_id, "episode.jpg", None),
+            (series_id, Some("series.jpg"), Some("en")),
+            (season_id, Some(season_url), Some("fr")),
+            (episode_id, episode_url, None),
         ] {
             let providers = mgr.get_remote_image_provider_info(id).await.unwrap();
             assert_eq!(providers.len(), 1);
@@ -17154,6 +17549,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let Some(url) = url else {
+                assert!(images.is_empty(), "{id}: {images:?}");
+                continue;
+            };
             assert_eq!(images.len(), 1, "{id}: {images:?}");
             assert_eq!(images[0].url.as_deref(), Some(url));
             assert_eq!(images[0].language.as_deref(), language);
@@ -17262,13 +17661,18 @@ mod tests {
         .await
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while store.culture_reads.lock().unwrap().len() < 2 {
+            while store.culture_reads.lock().unwrap().len() < 2
+                || mgr.is_processing_refresh_queue().await
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(*store.culture_reads.lock().unwrap(), ["sv", "sv"]);
+        // Each read records the culture before and after an await; the
+        // refresh reads the ids at its start and again before its save.
+        let reads = store.culture_reads.lock().unwrap().clone();
+        assert!(reads.iter().all(|culture| culture == "sv"), "{reads:?}");
     }
 
     #[tokio::test]

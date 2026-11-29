@@ -20,6 +20,9 @@
 //! episodes, an album's onto its tracks (each child's own `LockedFields`
 //! honoured, and a changed rating only onto the children that followed the
 //! old one), and a change of `LockData` onto every descendant of a folder.
+//! The item, and then each child, is read and saved under its metadata lock,
+//! so a refresh saving it at the same time neither loses the edit nor has its
+//! own save lost.
 //!
 //! The item's people (`request.People`) are written first, through
 //! [`LibraryManager::update_people`](ferrofin_traits::library::LibraryManager::update_people),
@@ -50,15 +53,16 @@ use crate::state::AppState;
 
 /// `POST /Items/{itemId}` — applies an edited item and persists it.
 ///
-/// Port of `ItemUpdateController.UpdateItem` (scalar/collection subset). A
-/// missing item is a `404`; on success the row is saved and the handler returns
-/// `204`.
+/// Port of `ItemUpdateController.UpdateItem`. A nil id is a `400`
+/// (`GetItemById(Guid.Empty)` throws `ArgumentException`), a missing item a
+/// `404`; on success the row is saved and the handler returns `204`.
 #[utoipa::path(
     post,
     path = "/Items/{itemId}",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
         (status = 204, description = "Item updated"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -69,10 +73,14 @@ pub(crate) async fn update_item(
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     JsonBody(request): JsonBody<Box<UpdateItemRequest>>,
 ) -> Result<StatusCode, ApiError> {
+    if item_id.is_nil() {
+        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+    }
     // Upstream edits the cached item a running refresh also holds, so that
     // refresh's save carries the edit. Here each loads its own row: wait out
-    // the provider manager's refresh of this item and the library scan's save
-    // of it, and keep them out until the edit is written.
+    // the save of the provider manager's refresh of this item (never its
+    // fetches) and the library scan's save of it, and keep them out until the
+    // edit is written.
     let metadata = state.providers.lock_item_metadata(item_id).await;
     let mut item = state
         .library
@@ -82,20 +90,22 @@ pub(crate) async fn update_item(
     // `var isLockedChanged = item.IsLocked != (request.LockData ?? false)`.
     let lock_changed = item.is_locked != request.lock_data.unwrap_or(false);
     let current_tags = split_list(item.tags.as_deref());
-    // `displayOrderChanged`: only a series, compared case-insensitively with
-    // null as empty (`ItemUpdateController.cs:83-86`).
+    // `displayOrderChanged`: only a series, compared `OrdinalIgnoreCase` with
+    // null as empty (`ItemUpdateController.cs:86-90`).
     let is_series = BaseItemKind::from_stored_type_name(&item.type_) == Some(BaseItemKind::Series);
     let series_display_order_changed = is_series
-        && !stored_display_order(&item)
-            .unwrap_or_default()
-            .eq_ignore_ascii_case(request.display_order.as_deref().unwrap_or_default());
-    // `previousOfficialRating` / `previousCustomRating` (v12.2
+        && !equals_ordinal_ignore_case(
+            stored_display_order(&item).as_deref().unwrap_or_default(),
+            request.display_order.as_deref().unwrap_or_default(),
+        );
+    // `previousOfficialRating` / `previousCustomRating` (v12.4
     // `ItemUpdateController.cs:295-296`): the cascade moves only the children
     // that followed the item's rating before the edit.
     let previous_ratings = Ratings::of(&item);
     // A series' `Status` must parse (`GetSeriesStatus`, only in the series
     // branch), checked before anything is written. Upstream's throw comes
-    // after `UpdatePeople`, leaving the people written; here nothing is.
+    // after `UpdatePeople` and the series' cascade, leaving the cast, the
+    // seasons and the episodes written; here nothing is.
     if is_series {
         parse_series_status(request.status.as_deref()).map_err(ApiError::BadRequest)?;
     }
@@ -106,7 +116,7 @@ pub(crate) async fn update_item(
         state.library.update_people(&item, &people).await?;
     }
     // `item.IsLocked = request.LockData ?? false` (`ItemUpdateController.cs:
-    // 418`) — exactly, inside `apply_update`. Editing a field never locks the
+    // 422`) — exactly, inside `apply_update`. Editing a field never locks the
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
     apply_update(&mut item, &request, &*state.localization);
@@ -118,16 +128,10 @@ pub(crate) async fn update_item(
     // second write rather than a column on the row. C# `SetProviderIds` ASSIGNS
     // the dictionary, which is why this replaces the set instead of merging into
     // it; the manager drops, trims and renames the pairs as `TrySetProviderId` does.
-    if let Some(ids) = &request.provider_ids {
-        let mut pairs: Vec<(String, String)> =
-            ids.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        // A HashMap has no order; sort so the write (and its test) is deterministic.
-        // Of two keys differing only in case, the later in this byte order wins,
-        // where C# keeps the later in the JSON.
-        pairs.sort();
+    if let Some(ProviderIdPairs(pairs)) = &request.provider_ids {
         state
             .library
-            .update_item_provider_ids(item_id, &pairs)
+            .update_item_provider_ids(item_id, pairs)
             .await?;
     }
     // `if (request.LockedFields is not null) item.LockedFields =
@@ -139,13 +143,33 @@ pub(crate) async fn update_item(
             .update_item_locked_fields(item_id, fields)
             .await?;
     }
-    // The item's own writes are done. TODO(gl-1961): the cascade rewrites
-    // whole child rows with no lock of theirs.
+    // The item's own writes are done; the cascade takes each child's lock.
     drop(metadata);
     cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
+    // `item.UpdateToRepositoryAsync(MetadataEdit)` (`ItemUpdateController.cs:
+    // 107-109`): the savers, then `UpdateImagesAsync` measures every image and
+    // drops one whose file is gone, and a video's local versions take the
+    // measured rows.
+    state
+        .providers
+        .update_to_repository(
+            item_id,
+            ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
+        )
+        .await?;
+    // `if (isLockedChanged && item.IsFolder)`: every descendant takes the
+    // new lock (`:111-120`).
+    if lock_changed && item.is_folder {
+        for child in recursive_children(&state, item_id).await? {
+            if let Ok(id) = Uuid::parse_str(&child.id) {
+                rewrite_child(&state, id, |child, _| child.is_locked = item.is_locked).await?;
+            }
+        }
+    }
     // `if (displayOrderChanged) QueueRefresh(series, FullRefresh/FullRefresh,
-    // ReplaceAllMetadata, High)` (`:120-132`): the episodes are renumbered under
-    // the new order.
+    // ReplaceAllMetadata, High)` (`:122-133`): the episodes are renumbered under
+    // the new order. Last, as upstream queues it: the refresh reads the files
+    // the savers wrote and finds the episodes already locked.
     if series_display_order_changed {
         let options = MetadataRefreshOptions {
             metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
@@ -155,36 +179,6 @@ pub(crate) async fn update_item(
         };
         state.library.queue_item_refresh(&item, &options).await?;
     }
-    // `if (isLockedChanged && item.IsFolder)`: every descendant takes the
-    // new lock (`ItemUpdateController.cs:104-113`).
-    if lock_changed && item.is_folder {
-        let mut descendants = recursive_children(&state, item_id).await?;
-        for child in &mut descendants {
-            child.is_locked = item.is_locked;
-        }
-        state.library.update_items(&descendants, None).await?;
-        for child in &descendants {
-            if let Ok(id) = Uuid::parse_str(&child.id) {
-                state
-                    .providers
-                    .update_to_repository(
-                        id,
-                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
-                    )
-                    .await?;
-            }
-        }
-    }
-    // `item.UpdateToRepositoryAsync(MetadataEdit)`: the savers, then
-    // `UpdateImagesAsync` measures every image and drops one whose file is
-    // gone, and a video's local versions take the measured rows.
-    state
-        .providers
-        .update_to_repository(
-            item_id,
-            ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
-        )
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -264,13 +258,10 @@ pub(crate) struct UpdateItemRequest {
     /// when blank or invalid for its provider (`ItemUpdateController.UpdateItem`,
     /// v12.4 lines 435-438).
     ///
-    /// An ABSENT key leaves the stored ids alone. The vendored contract types
-    /// `BaseItemDto.ProviderIds` as `nullable: true`, so a body without it is a
-    /// legal request; upstream's own model binder happens to reject one with a
-    /// 400 because its C# dictionary is non-nullable, and copying that quirk
-    /// would reject bodies Ferrofin's contract accepts.
+    /// An ABSENT or null key leaves the stored ids alone
+    /// (`if (request.ProviderIds is not null)`).
     #[serde(default)]
-    provider_ids: Option<std::collections::HashMap<String, String>>,
+    provider_ids: Option<ProviderIdPairs>,
     /// `IHasDisplayOrder.DisplayOrder` — a series' episode ordering, a box
     /// set's member ordering — assigned as sent, a null clearing it.
     #[serde(default)]
@@ -310,6 +301,36 @@ pub(crate) struct UpdateItemRequest {
     /// A series' `RunTimeTicks` (a file's comes from its probe).
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     run_time_ticks: Option<i64>,
+}
+
+/// `BaseItemDto.ProviderIds` as C# binds its `Dictionary<string, string>`:
+/// the pairs in document order, which decides the value `SetProviderIds`
+/// keeps of two spellings of one name (the later), and a null value left out,
+/// as `TrySetProviderId` skips it.
+#[derive(Debug)]
+pub(crate) struct ProviderIdPairs(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for ProviderIdPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Pairs;
+        impl<'de> serde::de::Visitor<'de> for Pairs {
+            type Value = ProviderIdPairs;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object of provider ids")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ProviderIdPairs, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, Option<String>>()? {
+                    pairs.extend(value.map(|value| (name, value)));
+                }
+                Ok(ProviderIdPairs(pairs))
+            }
+        }
+        deserializer.deserialize_map(Pairs)
+    }
 }
 
 /// One `BaseItemPerson` of the request: what `UpdateItem` keeps of it
@@ -352,16 +373,18 @@ impl PersonRequest {
     }
 }
 
-/// `GetSeriesStatus`: null or empty is no status, else a member name
-/// ignoring case or its number, 0–2 only (`Enum.Parse<SeriesStatus>(…,
-/// true)` also takes any integer and comma lists, meaningless here).
+/// `GetSeriesStatus`: null or `""` is no status (`string.IsNullOrEmpty`),
+/// else a member name ignoring case and surrounding whitespace, or its
+/// number, 0–2 only (`Enum.Parse<SeriesStatus>(…, true)` also takes any
+/// integer and comma lists, meaningless here).
 ///
 /// # Errors
 ///
-/// Any other value. Upstream's `Enum.Parse` throws there and the request
-/// ends in a 500; the handler answers 400 instead.
+/// Any other value. For a name that is no member, or a value that is
+/// whitespace alone, upstream's `Enum.Parse` throws `ArgumentException`,
+/// which `ExceptionMiddleware` answers 400, as the handler does.
 fn parse_series_status(value: Option<&str>) -> Result<Option<SeriesStatus>, String> {
-    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(value) = value.filter(|value| !value.is_empty()).map(str::trim) else {
         return Ok(None);
     };
     [
@@ -563,7 +586,7 @@ fn apply_kind_fields(item: &mut BaseItemEntity, request: &UpdateItemRequest) {
     // subclasses, kept in `Data` beside the disc format.
     if super::videos::is_video(item) {
         set_data_string(item, "AspectRatio", request.aspect_ratio.as_deref());
-        // `video.Video3DFormat = request.Video3DFormat` (`:434-437`).
+        // `video.Video3DFormat = request.Video3DFormat` (`:440-443`).
         set_data_value(
             item,
             "Video3DFormat",
@@ -589,8 +612,8 @@ fn apply_kind_fields(item: &mut BaseItemEntity, request: &UpdateItemRequest) {
             }
         }
         // "Only allow this for series. Runtimes for media comes from
-        // ffprobe" (`:423-427`); then `series.Status`, and the air days and
-        // time when the days are sent (`:465-473`).
+        // ffprobe" (`:429-433`); then `series.Status`, and the air days and
+        // time when the days are sent (`:469-477`).
         Some(BaseItemKind::Series) => {
             item.run_time_ticks = request.run_time_ticks;
             set_data_value(
@@ -805,7 +828,7 @@ impl Ratings {
     }
 }
 
-/// `GetPropagatedRating` (v12.2 `ItemUpdateController.cs:489`): when the
+/// `GetPropagatedRating` (v12.4 `ItemUpdateController.cs:489`): when the
 /// parent's rating moved from `previous` to `new` (ordinal-ignore-case, null
 /// as empty), a child with no rating or with `previous` follows it to `new`;
 /// a child with a rating of its own, or any child when the parent's rating
@@ -825,7 +848,7 @@ fn propagate_rating(child: &mut Option<String>, previous: Option<&str>, new: Opt
 
 /// The rating and tag half of the cascade on one child, as its parent's
 /// ratings moved from `previous` to `new`, skipping a field in the child's
-/// own `LockedFields` (v12.2 `ItemUpdateController.cs:317-402`):
+/// own `LockedFields` (v12.4 `ItemUpdateController.cs:317-402`):
 /// `OfficialRating` unless locked, `CustomRating` always, the tag edit
 /// unless `Tags` is locked.
 fn cascade_onto(
@@ -852,16 +875,15 @@ fn cascade_onto(
     }
 }
 
-/// Port of the child walks in `ItemUpdateController.UpdateItem` (v12.2
-/// `ItemUpdateController.cs:317-402`, but for the season walk's `SeasonName`
-/// — see the module TODO): a `Series` passes its name, rating and tag edits
-/// to its seasons, and its name and tag edits to their episodes, which take
-/// their season's own rating change; a `Season` its rating and tags to its
-/// episodes, a `MusicAlbum` its rating and tags to its children.
+/// Port of the child walks in `ItemUpdateController.UpdateItem` (v12.4
+/// `ItemUpdateController.cs:317-402`): a `Series` passes its name, rating and
+/// tag edits to its seasons, and its name and tag edits to their episodes,
+/// which take their season's own rating change; a `Season` its rating and tags
+/// to its episodes, a `MusicAlbum` its rating and tags to its children.
 /// A rating reaches only the children that followed the item's `previous`
 /// one ([`propagate_rating`]). Each child's `LockedFields` shields its
 /// `OfficialRating` and `Tags`; `SeriesName` and `CustomRating` are never
-/// lock-checked.
+/// lock-checked. Each child is saved on its own ([`rewrite_child`]).
 async fn cascade_to_children(
     state: &AppState,
     item: &BaseItemEntity,
@@ -883,81 +905,92 @@ async fn cascade_to_children(
     // `request.OfficialRating = string.IsNullOrWhiteSpace(...) ? null : ...`
     // — the same values the item itself took.
     let new = Ratings::of(item);
-    // A series' seasons, each with its episodes; a season's or album's
-    // children sit directly under the item.
-    let (mut seasons, mut groups) = if kind == Some(BaseItemKind::Series) {
-        let seasons = children_of(state, item_id, Some(BaseItemKind::Season)).await?;
-        let mut episodes = Vec::with_capacity(seasons.len());
-        for season in &seasons {
-            episodes.push(match Uuid::parse_str(&season.id) {
-                Ok(season_id) => season_episodes_of(state, season_id).await?,
-                Err(_) => Vec::new(),
-            });
-        }
-        (seasons, episodes)
-    } else if kind == Some(BaseItemKind::Season) {
-        (Vec::new(), vec![season_episodes_of(state, item_id).await?])
-    } else {
-        (Vec::new(), vec![children_of(state, item_id, None).await?])
-    };
-    let ids: Vec<Uuid> = seasons
-        .iter()
-        .chain(groups.iter().flatten())
-        .filter_map(|c| Uuid::parse_str(&c.id).ok())
-        .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let locks = state.library.get_locked_fields_batch(&ids).await?;
-    let locked = |child: &BaseItemEntity| {
-        Uuid::parse_str(&child.id)
-            .ok()
-            .and_then(|id| locks.get(&id))
-            .map_or(&[][..], Vec::as_slice)
+    let ids = |children: Vec<BaseItemEntity>| {
+        children
+            .into_iter()
+            .filter_map(|child| Uuid::parse_str(&child.id).ok())
     };
     if kind == Some(BaseItemKind::Series) {
-        for (season, episodes) in seasons.iter_mut().zip(&mut groups) {
-            // `season.SeriesName = rseries.Name`.
-            season.series_name.clone_from(&item.name);
-            let season_previous = Ratings::of(season);
-            let season_locked = locked(season);
-            cascade_onto(season, season_locked, previous, &new, &tags);
+        for season_id in ids(children_of(state, item_id, Some(BaseItemKind::Season)).await?) {
             // Episodes follow the season's own change, so a season whose
             // rating stayed (its own, or locked) leaves theirs alone.
-            let season_new = Ratings::of(season);
-            for episode in episodes {
-                episode.series_name.clone_from(&item.name);
-                let episode_locked = locked(episode);
-                cascade_onto(
-                    episode,
-                    episode_locked,
-                    &season_previous,
-                    &season_new,
-                    &tags,
-                );
+            let mut season_change = None;
+            rewrite_child(state, season_id, |season, locked| {
+                // `season.SeriesName = rseries.Name`.
+                season.series_name.clone_from(&item.name);
+                let season_previous = Ratings::of(season);
+                cascade_onto(season, locked, previous, &new, &tags);
+                season_change = Some((season_previous, Ratings::of(season)));
+            })
+            .await?;
+            let Some((season_previous, season_new)) = season_change else {
+                continue;
+            };
+            for episode_id in ids(season_episodes_of(state, season_id).await?) {
+                rewrite_child(state, episode_id, |episode, locked| {
+                    episode.series_name.clone_from(&item.name);
+                    cascade_onto(episode, locked, &season_previous, &season_new, &tags);
+                })
+                .await?;
             }
         }
+        return Ok(());
+    }
+    // A season's or album's children sit directly under the item.
+    let children = if kind == Some(BaseItemKind::Season) {
+        season_episodes_of(state, item_id).await?
     } else {
-        for child in groups.iter_mut().flatten() {
-            // `ep.SeasonName = season.Name` (v12.2 `ItemUpdateController.cs:365`).
+        children_of(state, item_id, None).await?
+    };
+    for child_id in ids(children) {
+        rewrite_child(state, child_id, |child, locked| {
+            // `ep.SeasonName = season.Name` (v12.4 `ItemUpdateController.cs:365`).
             if kind == Some(BaseItemKind::Season) {
                 child.season_name.clone_from(&item.name);
             }
-            let child_locked = locked(child);
-            cascade_onto(child, child_locked, previous, &new, &tags);
-        }
+            cascade_onto(child, locked, previous, &new, &tags);
+        })
+        .await?;
     }
-    let children: Vec<BaseItemEntity> = seasons
-        .into_iter()
-        .chain(groups.into_iter().flatten())
-        .collect();
-    state.library.update_items(&children, None).await?;
-    for id in ids {
-        state
-            .providers
-            .update_to_repository(id, ferrofin_traits::providers::ItemUpdateType::MetadataEdit)
-            .await?;
-    }
+    Ok(())
+}
+
+/// One child's share of an edit's cascade, as upstream's loop sets the child
+/// and calls `child.UpdateToRepositoryAsync(MetadataEdit)`: `apply` changes
+/// the child's row, given its `LockedFields`, and the row is saved.
+///
+/// Upstream's child is the cached instance a running refresh of it also
+/// holds, so neither write is lost. Here the row is read again and saved
+/// under the child's metadata lock
+/// ([`ProviderManager::lock_item_metadata`](ferrofin_traits::providers::ProviderManager::lock_item_metadata)),
+/// which that refresh and the scan's save hold too. One lock at a time, so
+/// two cascades never wait on each other. A child deleted since it was
+/// listed is passed over, and `apply` is not called.
+async fn rewrite_child(
+    state: &AppState,
+    id: Uuid,
+    apply: impl FnOnce(&mut BaseItemEntity, &[MetadataField]),
+) -> Result<(), ApiError> {
+    let metadata = state.providers.lock_item_metadata(id).await;
+    let Some(mut child) = state.library.get_item_by_id(id).await? else {
+        return Ok(());
+    };
+    let locked = state
+        .library
+        .get_locked_fields_batch(&[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    apply(&mut child, &locked);
+    state
+        .library
+        .update_items(std::slice::from_ref(&child), None)
+        .await?;
+    drop(metadata);
+    state
+        .providers
+        .update_to_repository(id, ferrofin_traits::providers::ItemUpdateType::MetadataEdit)
+        .await?;
     Ok(())
 }
 
@@ -1331,12 +1364,31 @@ crate::query::query_parameters! {
 #[cfg(test)]
 mod tests {
     use super::{
-        TagEdit, UpdateItemRequest, distinct_ordinal_ignore_case, non_blank, propagate_rating,
-        split_list, trimmed_distinct,
+        TagEdit, UpdateItemRequest, distinct_ordinal_ignore_case, non_blank, parse_series_status,
+        propagate_rating, split_list, trimmed_distinct,
     };
+    use ferrofin_model::entities::SeriesStatus;
     use rstest::rstest;
 
-    /// `ItemUpdateController.UpdateItem` (v12.2 :417-420): a video
+    /// `GetSeriesStatus` (v12.4 `ItemUpdateController.cs:501-509`): only null
+    /// or `""` is no status (`string.IsNullOrEmpty`); anything else goes to
+    /// `Enum.Parse<SeriesStatus>(value, true)`, which trims, so whitespace
+    /// alone is no member and throws.
+    #[rstest]
+    #[case::null(None, Ok(None))]
+    #[case::empty(Some(""), Ok(None))]
+    #[case::padded_name(Some(" ended "), Ok(Some(SeriesStatus::Ended)))]
+    #[case::number(Some("2"), Ok(Some(SeriesStatus::Unreleased)))]
+    #[case::whitespace(Some("  "), Err(()))]
+    #[case::unknown(Some("Cancelled"), Err(()))]
+    fn a_series_status_parses_as_get_series_status_does(
+        #[case] value: Option<&str>,
+        #[case] expected: Result<Option<SeriesStatus>, ()>,
+    ) {
+        assert_eq!(parse_series_status(value).map_err(|_| ()), expected);
+    }
+
+    /// `ItemUpdateController.UpdateItem` (v12.4 :417-420): a video
     /// (`IHasAspectRatio`) takes the request's `AspectRatio`, a null clearing
     /// it, and keeps the rest of its `Data`; any other kind ignores it.
     #[test]

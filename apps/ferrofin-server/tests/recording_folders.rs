@@ -4,11 +4,12 @@
 //! over the real composition root and a data directory that survives a restart.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_model::tasks::{TaskCompletionStatus, TaskState};
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ use tower::ServiceExt as _;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "recording-folders-pw";
+/// How long [`library_scanned_since`] waits for a scan to end.
+const SCAN_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Boots the real server over `root`.
 async fn boot(root: &Path) -> WiredApp {
@@ -183,6 +186,44 @@ fn media_locations(wired: &WiredApp) -> Value {
     saved["MediaLocationsCreated"].clone()
 }
 
+/// Waits for the end of the "Scan Media Library" run that a `livetv` save
+/// after `since` queues when it adds a recording library
+/// (`AddVirtualFolder(…, refreshLibrary: true)` in `CreateRecordingFolders`):
+/// the task is idle after a completed run that started later. A file written
+/// into the folder before that run ends may be scanned by it.
+///
+/// # Panics
+///
+/// When that run did not complete, or none ended within a minute.
+async fn library_scanned_since(wired: &WiredApp, since: chrono::DateTime<chrono::Utc>) {
+    let id = ferrofin_traits::tasks::task_id_for_key("RefreshLibrary");
+    let deadline = Instant::now() + SCAN_DEADLINE;
+    loop {
+        let task = wired
+            .state
+            .tasks
+            .get_task(&id)
+            .await
+            .expect("tasks")
+            .expect("the Scan Media Library task");
+        let run = task
+            .last_execution_result
+            .filter(|run| run.start_time_utc >= since);
+        if task.state == TaskState::Idle
+            && let Some(run) = run
+        {
+            assert_eq!(run.status, TaskCompletionStatus::Completed, "{run:?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no library scan ended: the task is {:?}",
+            task.state
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_livetv_save_makes_the_libraries_and_nothing_adds_them_twice() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -294,7 +335,10 @@ async fn a_recording_is_its_library_item() {
     let router = ferrofin_api::create_router(wired.state.clone());
     let token = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
     let dvr = made(temp.path(), "dvr");
+    let since = chrono::Utc::now();
     save_live_tv(&router, &token, &json!({ "RecordingPath": dvr })).await;
+    // The save scans the library it adds; the recording comes after that scan.
+    library_scanned_since(&wired, since).await;
     let file = temp.path().join("dvr/Evening Movie/Evening Movie.ts");
     std::fs::create_dir_all(file.parent().expect("a folder")).expect("dir");
     std::fs::write(&file, b"recorded").expect("file");

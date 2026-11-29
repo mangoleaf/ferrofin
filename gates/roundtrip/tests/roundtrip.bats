@@ -356,7 +356,8 @@ EOS
   # no scan, no usage stage and nothing compared: the clones would measure the fixture
   [ ! -e "$TMP/w/10.11.11-scale/oracle.txt" ]
   [ ! -e "$TMP/w/10.11.11-scale/answers.txt" ]
-  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers")))' "$TMP/w/results.jsonl"
+  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers|refresh")))' "$TMP/w/results.jsonl"
+  [ ! -e "$TMP/w/10.11.11-scale/rows-refresh.txt" ]   # nor a full refresh
   # a failed export: what did not run says so
   FAKE_EXPORT=fails run run_gate "$TMP/w2" --only 10.11.11-scale
   [ "$status" -eq 1 ]
@@ -372,8 +373,8 @@ EOS
   for route in 10.11.8 12.4-from-123; do
     checks=$(jq -r --arg r "$route" 'select(.event == "check" and .fixture == $r) | "\(.stage)|\(.check)|\(.verdict)"' \
       "$TMP/w/results.jsonl")
-    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 37 ]
-    [ "$(grep -c . <<<"$checks")" -eq 37 ]
+    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 39 ]
+    [ "$(grep -c . <<<"$checks")" -eq 39 ]
     grep -qx "Export|the export completes|PASS" <<<"$checks"
     grep -qx "Ferrofin|Live TV: a tuner, a guide, a timer, a series timer and a favourite channel|PASS" <<<"$checks"
     grep -qx "Jellyfin|Live TV: timers, a favourite channel and the guide equal Ferrofin's before and after its first guide refresh|PASS" <<<"$checks"
@@ -392,9 +393,13 @@ EOS
     grep -qx "Jellyfin again|it ran no migration|PASS" <<<"$checks"
     grep -qx "Jellyfin again|every row its start changed is explained|PASS" <<<"$checks"
     grep -qx "Jellyfin again|answers equal Ferrofin's before the stop|PASS" <<<"$checks"
-    # each window's rows: the playlist refresh moved one stamp, which an entry explains; nothing else changed
+    grep -qx "Jellyfin again|every library's full metadata refresh completes|PASS" <<<"$checks"
+    grep -qx "Jellyfin again|every row its full refresh changed is explained|PASS" <<<"$checks"
+    # each window's rows: the playlist refresh moved one stamp, and the full refresh each library's (the copy's and the
+    # one the usage stage added) and the items', which an entry explains; nothing else changed
     grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 1' "$TMP/w/$route/rows-capture.txt"
-    for window in start scan stop restart; do grep -qx 'unexplained (0):' "$TMP/w/$route/rows-$window.txt"; done
+    grep -qx '  BaseItems changed DateLastRefreshed: timestamp:refreshed 4' "$TMP/w/$route/rows-refresh.txt"
+    for window in start scan stop restart refresh; do grep -qx 'unexplained (0):' "$TMP/w/$route/rows-$window.txt"; done
     [ -f "$TMP/w/$route/rows-scan.txt.jsonl.gz" ]
     [ ! -e "$TMP/w/$route/db" ]   # a passing route keeps no snapshot
   done
@@ -496,6 +501,22 @@ EOS
   [ "$(started rt-cut- | wc -l)" -eq 2 ]
 }
 
+@test "run.sh: a run stopped while docker creates the export's container removes it once created" {
+  # FAKE_RUN_DELAY: the stop lands before the export's id is in its cidfile; the client goes on and writes it
+  FAKE_EXPORT=hangs FAKE_RUN_DELAY=1 ROUNDTRIP_SCAN_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test \
+    --jellyfin-image jellyfin/jellyfin:test --fixtures "$TMP/fixtures" --work "$TMP/w" --run-id early \
+    --only 12.4-from-123 > out.txt 2>&1 &
+  pid=$!
+  for _ in $(seq 150); do grep -qs -- '--name rt-early-12.4-from-123-export ' state/calls && break; sleep 0.2; done
+  grep -q -- '--name rt-early-12.4-from-123-export ' state/calls
+  kill -TERM "$pid"
+  start=$SECONDS; status=0; wait "$pid" || status=$?
+  [ "$status" -eq 143 ]
+  [ $((SECONDS - start)) -lt 10 ]   # the create, not the 120 s the export may take
+  [ "$(started rt-early-)" = "$(removed rt-early-)" ]
+  [ "$(started rt-early- | wc -l)" -eq 2 ]
+}
+
 @test "run.sh: a route whose first-start log is missing fails before anything starts" {
   rm fixtures/jellyfin-12.4-from-10.server.log
   run run_gate "$TMP/w" --only 10.11.8
@@ -592,6 +613,17 @@ Jellyfin|its scan kept every item, and the item counts by type" ]
   [ -f "$TMP/w/12.4-from-123/db/scanned.db" ]
 }
 
+@test "run.sh: a full refresh that scores an item's parental rating again fails its row diff, naming the score" {
+  FAKE_JELLYFIN=rerates run run_gate "$TMP/w" --only 12.4-from-123
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  12.4-from-123  2 row(s) the refresh changed that no allowlist entry explains: BaseItems 2 changed (rows-refresh.txt)"* ]]
+  [ "$(failed "$TMP/w")" = "Jellyfin again|every row its full refresh changed is explained" ]
+  [ "$(grep -c '^      InheritedParentalRatingValue: null -> 18$' "$TMP/w/12.4-from-123/rows-refresh.txt")" -eq 2 ]
+  run ! grep -q '^      DateLastRefreshed:' "$TMP/w/12.4-from-123/rows-refresh.txt"   # its stamp explained, the score alone named
+  [ -f "$TMP/w/12.4-from-123/db/answered.db" ]
+  [ -f "$TMP/w/12.4-from-123/db/refreshed.db" ]
+}
+
 @test "run.sh: a Jellyfin killed at its stop, logging an error after its startup or migrating again fails, named" {
   FAKE_JELLYFIN=killed run run_gate "$TMP/w1" --only 12.4-from-123
   [ "$status" -eq 1 ]
@@ -651,12 +683,13 @@ Jellyfin|answers equal Ferrofin's before the stop" ]
 }
 
 @test "run.sh: a run stopped mid-stage removes the containers it started and its tag" {
-  # run.sh itself in the background, not run_gate: $! must be the gate's shell, not a bats subshell
-  FAKE_JELLYFIN=hang ROUNDTRIP_READY_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
+  # run.sh itself in the background, not run_gate: $! must be the gate's shell, not a bats subshell.
+  # FAKE_RUN_DELAY: the stop lands while docker creates the Jellyfin container, before its id is in the cidfile
+  FAKE_JELLYFIN=hang FAKE_RUN_DELAY=1 ROUNDTRIP_READY_TIMEOUT=120 "$ROUNDTRIP/run.sh" --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
     --fixtures "$TMP/fixtures" --work "$TMP/w" --run-id stopped --only 12.4-from-123 > out.txt 2>&1 &
   pid=$!
   for _ in $(seq 150); do grep -qs -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls && break; sleep 0.2; done
-  grep -q -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls   # it is waiting on a Jellyfin that never comes up
+  grep -q -- '--name rt-stopped-12.4-from-123-jellyfin ' state/calls   # docker is creating it (or it never answers)
   kill -TERM "$pid"
   status=0; wait "$pid" || status=$?
   [ "$status" -eq 143 ]

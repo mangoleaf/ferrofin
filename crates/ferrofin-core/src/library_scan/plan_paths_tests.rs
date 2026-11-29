@@ -136,6 +136,9 @@ const MOVIES: &[&str] = &[
     "Sound of Music/trailers/Sound of Music Trailer.mkv",
     // Named after the set's title and year: its trailer.
     "Sound of Music/Sound of Music (1965)-trailer.mkv",
+    // So is one in the set folder's extras folder, which the set's own
+    // refresh (at its first disc) reads.
+    "Sound of Music/trailers/Sound of Music (1965).mkv",
     "Collections/Alien/Aliens (1986).mkv",
     "Collections/Alien/Alien 3 (1992).mkv",
     "Soundtrack/score.mp3",
@@ -568,6 +571,162 @@ async fn plan_paths_matches_the_filtered_full_plan() {
     assert_eq!(
         canon(scanner.plan_paths(&folders, PlanScope::paths(&albums, Some(&artist)))),
         canon(filtered(&full, &albums, Some(&artist))),
+    );
+}
+
+/// `GetOwnedVersionIds` of `item` in the full plan `full` when it is a
+/// primary the walk searched extras for (an owner it registered, or one it
+/// gave an extra): `item` and its local versions. Empty otherwise.
+fn extras_group(full: &super::PlanOutput, item: &Planned) -> std::collections::HashSet<Uuid> {
+    let id = item.entity.id.as_str();
+    let owns_extras = full.owner_paths.contains_key(&item.id)
+        || full
+            .items
+            .iter()
+            .any(|p| p.entity.extra_type.is_some() && p.entity.owner_id.as_deref() == Some(id));
+    if !owns_extras || item.entity.owner_id.is_some() {
+        return std::collections::HashSet::new();
+    }
+    full.items
+        .iter()
+        .filter(|p| {
+            p.id == item.id
+                || (p.entity.extra_type.is_none()
+                    && p.entity.primary_version_id.as_deref() == Some(id))
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
+/// An item's own refresh ([`PlanScope::extras`], `RefreshExtras`): planning
+/// one video's path plans what the filtered full plan holds for it plus the
+/// extras the full plan gives it and its local versions — beside it, in its
+/// folder's extras folders, a disc rip's or a multi-disc set's — and records
+/// those owners as found whole. A version or a part at the path, a video the
+/// full plan gives no extras folder (at the library's top, in a mixed
+/// folder, in a photo album), and every other path find none.
+#[tokio::test]
+async fn an_items_plan_finds_again_the_extras_the_full_plan_gives_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folders = fixture(tmp.path());
+    let scanner = scanner(tmp.path(), Arc::new(CountingFs::default())).await;
+    let full = scanner.plan_in(
+        &folders,
+        &folders,
+        PlanScope::ALL,
+        super::DateAdded::default(),
+        None,
+        None,
+    );
+    assert!(
+        full.refound.is_empty(),
+        "a library scan finds no extras again"
+    );
+    let mut refinding: Vec<String> = Vec::new();
+    for item in full.items.iter().filter(|p| {
+        p.entity.extra_type.is_none() && p.entity.media_type.as_deref() == Some("Video")
+    }) {
+        let path = item.entity.path.clone().expect("a video has a path");
+        let roots = std::slice::from_ref(&path);
+        let group = extras_group(&full, item);
+        let kept: std::collections::HashSet<Uuid> = filtered(&full.items, roots, None)
+            .iter()
+            .map(|p| p.id)
+            .chain(
+                full.items
+                    .iter()
+                    .filter(|p| p.entity.extra_type.is_some())
+                    .filter(|p| {
+                        p.entity
+                            .owner_id
+                            .as_deref()
+                            .and_then(|owner| Uuid::parse_str(owner).ok())
+                            .is_some_and(|owner| group.contains(&owner))
+                    })
+                    .map(|p| p.id),
+            )
+            .collect();
+        let expected: Vec<Planned> = full
+            .items
+            .iter()
+            .filter(|p| kept.contains(&p.id))
+            .map(|p| Planned {
+                id: p.id,
+                entity: p.entity.clone(),
+                ancestors: p.ancestors.clone(),
+                generated_names: p.generated_names.clone(),
+            })
+            .collect();
+        let scope = PlanScope {
+            extras: true,
+            ..PlanScope::paths(roots, None)
+        };
+        let affected = super::affected_libraries(&folders, roots, None);
+        let scoped = scanner.plan_in(
+            &affected,
+            &folders,
+            scope,
+            super::DateAdded::default(),
+            None,
+            None,
+        );
+        assert_eq!(scoped.refound, group, "the owners {path} finds extras for");
+        assert_eq!(
+            canon(scoped.items),
+            canon(expected),
+            "{path}'s refresh differs from the filtered full plan and its extras"
+        );
+        if !group.is_empty() {
+            refinding.push(path);
+        }
+    }
+    // The arm is exercised for each owner shape: a movie in its own folder,
+    // a DVD and a Blu-ray rip, a rip with a sibling trailer, a multi-disc set.
+    let root = tmp.path().to_string_lossy().into_owned();
+    for owner in [
+        "movies/Heat (1995)/Heat (1995).mkv",
+        "movies/Blade Runner (1982)",
+        "movies/Dune (2021)",
+        "movies/Jaws (1975)",
+        "movies/Sound of Music/Sound of Music (1965) (Disc 01)",
+    ] {
+        let owner = format!("{root}/{owner}");
+        assert!(
+            refinding.contains(&owner),
+            "{owner} finds no extras: {refinding:?}"
+        );
+    }
+}
+
+/// A multi-disc set's own refresh, at its first disc folder, reads the
+/// extras folder of the set's folder ([`PlanCtx::refinds_extras_in`]).
+#[tokio::test]
+async fn a_multi_disc_sets_refresh_reads_its_folders_extras_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folders = fixture(tmp.path());
+    let scanner = scanner(tmp.path(), Arc::new(CountingFs::default())).await;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let set = format!("{root}/movies/Sound of Music/Sound of Music (1965) (Disc 01)");
+    let trailer = format!("{root}/movies/Sound of Music/trailers/Sound of Music (1965).mkv");
+    let roots = std::slice::from_ref(&set);
+    let scoped = scanner.plan_in(
+        &super::affected_libraries(&folders, roots, None),
+        &folders,
+        PlanScope {
+            extras: true,
+            ..PlanScope::paths(roots, None)
+        },
+        super::DateAdded::default(),
+        None,
+        None,
+    );
+    assert!(
+        scoped
+            .items
+            .iter()
+            .any(|p| p.entity.path.as_deref() == Some(trailer.as_str())
+                && p.entity.extra_type.is_some()),
+        "the set's refresh plans its extras folder's trailer"
     );
 }
 
@@ -1077,4 +1236,114 @@ async fn a_dot_ignore_edited_during_a_pass_decides_the_listings_after_it() {
             .all(|p| p.entity.path.as_deref() != Some(heat.as_str())),
         "{heat} planned"
     );
+}
+
+/// gl-1770: the library an item no library location covers is planned in
+/// (`outside_library`): the folder under the root its parents lead to, with
+/// default options and the walk of the nearest typed kind among it and its
+/// parents, and none for a row whose parents reach no folder under the
+/// root, or whose path holds a listed location.
+#[test]
+fn an_item_outside_every_library_is_planned_under_its_folder_under_the_root() {
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::persistence::ItemPathRow;
+
+    let entity = |id: u128, kind: BaseItemKind, path: Option<&str>| BaseItemEntity {
+        id: guid_to_db(Uuid::from_u128(id)),
+        type_: crate::item_type_lookup::stored_type_name(kind)
+            .expect("type")
+            .to_owned(),
+        path: path.map(str::to_owned),
+        ..BaseItemEntity::default()
+    };
+    let at = |id: u128, kind: BaseItemKind, path: &str| ItemPathRow {
+        id: Uuid::from_u128(id),
+        item_type: crate::item_type_lookup::stored_type_name(kind)
+            .expect("type")
+            .to_owned(),
+        path: Some(path.to_owned()),
+        parent_id: None,
+        extra_type: None,
+    };
+    let root = entity(0xA, BaseItemKind::AggregateFolder, None);
+    let location = entity(0x1, BaseItemKind::Folder, Some("/old"));
+    let series = entity(0x2, BaseItemKind::Series, Some("/old/Show"));
+    let season = entity(0x3, BaseItemKind::Season, Some("/old/Show/S1"));
+    let episode = at(0x4, BaseItemKind::Episode, "/old/Show/S1/e1.mkv");
+    let chain = [season.clone(), series, location, root.clone()];
+
+    let library = super::outside_library(&episode, &chain, &[]).expect("planned");
+    assert_eq!(library.locations, vec!["/old".to_owned()]);
+    assert_eq!(library.item_id, Some(guid_to_db(Uuid::from_u128(0x1))));
+    assert_eq!(
+        library.collection_type,
+        Some(CollectionTypeOptions::tvshows)
+    );
+    assert_eq!(
+        library.library_options,
+        Some(ferrofin_model::configuration::LibraryOptions::default())
+    );
+
+    // The folder under the root refreshes in itself.
+    let own = at(0x1, BaseItemKind::Folder, "/old");
+    let library = super::outside_library(&own, std::slice::from_ref(&root), &[]).expect("planned");
+    assert_eq!(library.locations, vec!["/old".to_owned()]);
+    assert_eq!(library.collection_type, None);
+
+    // Parents that reach no folder under the root, or a library location
+    // under the item's path, plan nothing.
+    assert!(super::outside_library(&episode, std::slice::from_ref(&season), &[]).is_none());
+    let collection = entity(0x8, BaseItemKind::CollectionFolder, Some("/old"));
+    assert!(super::outside_library(&episode, &[season, collection, root.clone()], &[]).is_none());
+    let listed = VirtualFolderInfo {
+        locations: vec!["/old/Inner".to_owned()],
+        ..VirtualFolderInfo::default()
+    };
+    assert!(super::outside_library(&own, &[root], &[listed]).is_none());
+}
+
+/// gl-1770: the walk a refresh outside every library plans a plain folder
+/// with, from what is stored under it (`stored_walk_type`, over
+/// `walk_type`): the one type its items name, else untyped; an extra
+/// follows its owner.
+#[rstest::rstest]
+#[case(&["Series", "Season", "Episode"], Some(CollectionTypeOptions::tvshows))]
+#[case(&["MusicArtist", "MusicAlbum", "Audio"], Some(CollectionTypeOptions::music))]
+#[case(&["Book", "AudioBook"], Some(CollectionTypeOptions::books))]
+#[case(&["MusicVideo"], Some(CollectionTypeOptions::musicvideos))]
+#[case(&["Video", "Photo", "PhotoAlbum"], Some(CollectionTypeOptions::homevideos))]
+#[case(&["Movie", "Folder"], Some(CollectionTypeOptions::movies))]
+#[case(&["Movie", "Series", "Episode"], None)]
+#[case(&["Folder"], None)]
+#[case(&[], None)]
+fn the_walk_outside_every_library_keeps_stored_kinds(
+    #[case] kinds: &[&str],
+    #[case] expected: Option<CollectionTypeOptions>,
+) {
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::persistence::ItemPathRow;
+    let rows: Vec<ItemPathRow> = kinds
+        .iter()
+        .map(|name| {
+            let kind: BaseItemKind = serde_json::from_value(serde_json::json!(name)).expect("kind");
+            ItemPathRow {
+                id: Uuid::nil(),
+                item_type: crate::item_type_lookup::stored_type_name(kind)
+                    .expect("type")
+                    .to_owned(),
+                path: None,
+                parent_id: None,
+                extra_type: None,
+            }
+        })
+        .collect();
+    assert_eq!(super::stored_walk_type(&rows), expected, "{kinds:?}");
+    if let Some(first) = rows.first() {
+        let extra = ItemPathRow {
+            extra_type: Some(1),
+            ..first.clone()
+        };
+        assert_eq!(super::stored_walk_type(&[extra]), None, "an extra");
+    }
 }
