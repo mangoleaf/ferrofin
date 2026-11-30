@@ -90,7 +90,12 @@ async fn get_devices(
     Query(query): Query<GetDevicesQuery>,
 ) -> Result<Json<QueryResult<DeviceInfoDto>>, ApiError> {
     let user_id = effective_user_id(&state, &auth, query.user_id).await?;
-    let devices = state.devices.get_devices_for_user(Some(user_id)).await?;
+    // A userless API key resolves to the nil id: no filter, as upstream's
+    // `GetDevicesForUser` does for `Guid.Empty`.
+    let devices = state
+        .devices
+        .get_devices_for_user(Some(user_id).filter(|id| !id.is_nil()))
+        .await?;
     Ok(Json(devices))
 }
 
