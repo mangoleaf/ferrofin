@@ -196,6 +196,11 @@ impl Guest for HelloPlugin {
     fn on_event(event_name: String, _event_json: String) {
         EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
         host::log(LogLevel::Debug, &format!("saw event {event_name}"));
+        // What `get-config` answers inside an event, which the end-to-end
+        // test reads back.
+        if let Err(err) = host::set_state("event-config", Some(host::get_config().as_bytes())) {
+            host::log(LogLevel::Warn, &format!("set-state failed: {err}"));
+        }
     }
 
     fn remote_images(item: ItemSummary) -> Result<Vec<ImageCandidate>, String> {
