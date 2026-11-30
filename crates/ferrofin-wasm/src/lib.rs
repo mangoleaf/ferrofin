@@ -314,17 +314,18 @@ pub struct LoadedPlugin {
     /// grant supersedes declared egress, exactly as in `http-fetch`).
     private_http_allowed: bool,
     runtime: RuntimeHandle,
-    /// Short-lived enabled-flag snapshot for the event fan-out. Events fire
-    /// often (`PlaybackProgress` per session per tick); without this each one
-    /// would spawn a task and read the plugin manager just to decide whether
-    /// to deliver. The TTL only delays a dashboard toggle taking effect on
-    /// event delivery — never correctness (events are droppable hints).
-    enabled_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    /// Short-lived snapshot of the enabled flag and configuration for the
+    /// event fan-out. Events fire often (`PlaybackProgress` per session per
+    /// tick); without this each one would spawn a task and read the plugin
+    /// manager just to decide whether to deliver. The TTL only delays a
+    /// dashboard change taking effect on event delivery — never correctness
+    /// (events are droppable hints).
+    event_cache: std::sync::Mutex<Option<(std::time::Instant, bool, String)>>,
 }
 
-/// How long the event fan-out trusts a cached enabled flag before refreshing
+/// How long the event fan-out trusts a cached snapshot before refreshing
 /// — the same seconds-scale window as the metadata gate cache.
-const EVENT_ENABLED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoadedPlugin {
     /// Drives `run-task` directly with an empty config snapshot, bypassing
@@ -353,21 +354,21 @@ impl LoadedPlugin {
             .map_err(|err| err.to_string())
     }
 
-    /// The cached enabled flag if it is still fresh, else `None` (caller must
-    /// refresh from the plugin manager).
-    fn cached_enabled(&self) -> Option<bool> {
-        self.enabled_cache
+    /// The cached enabled flag and configuration if still fresh, else `None`
+    /// (caller must refresh from the plugin manager).
+    fn cached_event_state(&self) -> Option<(bool, String)> {
+        self.event_cache
             .lock()
-            .expect("enabled cache lock poisoned")
-            .and_then(|(at, enabled)| (at.elapsed() < EVENT_ENABLED_CACHE_TTL).then_some(enabled))
+            .expect("event cache lock poisoned")
+            .as_ref()
+            .filter(|(at, _, _)| at.elapsed() < EVENT_CACHE_TTL)
+            .map(|(_, enabled, config)| (*enabled, config.clone()))
     }
 
-    /// Records a freshly-read enabled flag.
-    fn store_enabled(&self, enabled: bool) {
-        *self
-            .enabled_cache
-            .lock()
-            .expect("enabled cache lock poisoned") = Some((std::time::Instant::now(), enabled));
+    /// Records a freshly-read enabled flag and configuration.
+    fn store_event_state(&self, enabled: bool, config: &str) {
+        *self.event_cache.lock().expect("event cache lock poisoned") =
+            Some((std::time::Instant::now(), enabled, config.to_owned()));
     }
 }
 
@@ -689,17 +690,18 @@ impl WasmPluginHost {
                         if plugin.runtime.is_dead() {
                             return consumer_done();
                         }
-                        // Fast path: a fresh enabled flag needs no manager read
+                        // Fast path: a fresh snapshot needs no manager read
                         // and no spawn — deliver (or skip) synchronously. This
                         // is what most events hit.
-                        if let Some(enabled) = plugin.cached_enabled() {
+                        if let Some((enabled, config)) = plugin.cached_event_state() {
                             if enabled {
-                                plugin.runtime.deliver_event(event_name, payload);
+                                plugin.runtime.deliver_event(event_name, payload, config);
                             }
                             return consumer_done();
                         }
-                        // Slow path (once per TTL): refresh the flag off-thread
-                        // (the manager call is async), cache it, then deliver.
+                        // Slow path (once per TTL): refresh the snapshot
+                        // off-thread (the manager calls are async), cache it,
+                        // then deliver.
                         let plugin = Arc::clone(&plugin);
                         let plugin_manager = Arc::clone(&plugin_manager);
                         let payload = payload.to_owned();
@@ -708,9 +710,20 @@ impl WasmPluginHost {
                                 plugin_manager.get_plugin(plugin.descriptor.id).await,
                                 Ok(Some(descriptor)) if descriptor.enabled
                             );
-                            plugin.store_enabled(enabled);
+                            let config = if enabled {
+                                plugin_manager
+                                    .get_plugin_configuration(plugin.descriptor.id)
+                                    .await
+                                    .map_or_else(
+                                        |_| String::from("{}"),
+                                        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+                                    )
+                            } else {
+                                String::from("{}")
+                            };
+                            plugin.store_event_state(enabled, &config);
                             if enabled {
-                                plugin.runtime.deliver_event(event_name, &payload);
+                                plugin.runtime.deliver_event(event_name, &payload, config);
                             }
                         });
                         // Plugin delivery is best-effort and must never hold up
@@ -1109,7 +1122,7 @@ fn load_one(
         egress,
         private_http_allowed,
         runtime,
-        enabled_cache: std::sync::Mutex::new(None),
+        event_cache: std::sync::Mutex::new(None),
     })
 }
 

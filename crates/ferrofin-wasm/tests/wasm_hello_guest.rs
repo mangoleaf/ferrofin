@@ -136,6 +136,27 @@ async fn real_guest_loads_runs_and_reports_rss() {
         .await
         .unwrap();
 
+    // `on-event` must see the saved configuration. Checked before any task
+    // runs: another call would leave its own snapshot in the instance.
+    let mut event_config = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        event_config = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                ferrofin_wasm::capabilities::get_state(Some(&entry.unwrap().path()), "event-config")
+            })
+            .map(|value| String::from_utf8_lossy(&value).into_owned())
+            .collect();
+        if !event_config.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        event_config.contains("Integration says hi"),
+        "on-event saw config {event_config:?}"
+    );
+
     let tasks = host.scheduled_tasks(&manager);
     let progress = ferrofin_core::TaskProgress::default();
     tasks[0]
