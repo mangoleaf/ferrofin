@@ -2987,7 +2987,7 @@ fn append_by_name_filters(
 ) {
     append_predicates(qb, outer);
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        crate::translate_query::push_search_term(qb, term);
+        crate::translate_query::push_search_term(qb, term, false);
     }
     append_name_ranges(qb, filter);
 }
@@ -9335,6 +9335,73 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, expected);
+    }
+
+    /// v12.4 `SqlSearchProvider`: a searched browse also matches `SortName`,
+    /// the term put through the same derivation. `SortName` drops `-` and `'`,
+    /// so a title is found typed as one word. The stored values are the ones a
+    /// stock Jellyfin 12.4 writes for these titles.
+    #[rstest::rstest]
+    #[case("spiderman", 1)]
+    #[case("Spider-Man", 1)]
+    #[case("spider man", 1)]
+    #[case("lile", 1)]
+    #[case("lîle", 1)]
+    #[case("spidermanbrand", 0)]
+    // The provider trims the term for `OriginalTitle` too: "Lawless", next to
+    // "l ile aux chiens".
+    #[case("le ", 2)]
+    #[tokio::test]
+    async fn a_searched_browse_matches_the_sort_name(#[case] term: &str, #[case] found: usize) {
+        let db = test_db().await;
+        for (id, name, sort_name, clean_name) in [
+            (
+                0x5B1,
+                "Spider-Man: Brand New Day",
+                "spiderman: brand new day",
+                "spider man brand new day",
+            ),
+            (
+                0x5B2,
+                "L'Île aux chiens",
+                "lile aux chiens",
+                "l ile aux chiens",
+            ),
+            (
+                0x5B3,
+                "Des hommes sans loi",
+                "des hommes sans loi",
+                "des hommes sans loi",
+            ),
+        ] {
+            seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
+            sqlx::query(
+                r#"UPDATE "BaseItems" SET "SortName" = ?1, "CleanName" = ?2 WHERE "Name" = ?3"#,
+            )
+            .bind(sort_name)
+            .bind(clean_name)
+            .bind(name)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        }
+
+        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
+            .bind("Des hommes sans loi")
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        let rows = repo(&db)
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                include_item_types: vec![BaseItemKind::Movie],
+                recursive: true,
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        assert_eq!(rows.len(), found, "searching {term:?}");
     }
 
     /// `NameStartsWith` on a by-name list is v12.2 `ApplyNameFilters`, the

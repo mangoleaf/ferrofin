@@ -33,7 +33,8 @@
 //! identity binds use [`guid_to_db`] and datetime binds use [`datetime_to_db`]
 //! — byte-identical to Jellyfin-written rows under SQLite `BINARY` collation.
 
-use ferrofin_util::string_extensions::lower_invariant;
+use ferrofin_util::sort_name::create_sort_name;
+use ferrofin_util::string_extensions::{lower_invariant, remove_diacritics};
 
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
@@ -931,7 +932,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        push_search_term(qb, term);
+        push_search_term(qb, term, true);
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1730,12 +1731,26 @@ fn append_name_predicates(
 /// (both sides lower-cased). The `OriginalTitle` side lower-cases both sides
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
-pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str) {
+///
+/// `item_search` is v12.4's `SqlSearchProvider`, which an item search goes
+/// through and a by-name list does not: the term is trimmed, and `SortName`
+/// also matches, the term put through the same derivation. It drops `-` and
+/// `'`, so "spiderman" finds "Spider-Man". Unlike upstream, `OriginalTitle`
+/// keeps the term's diacritics, so "élodie" still finds "Élodie".
+pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, item_search: bool) {
+    let raw = if item_search { term.trim() } else { term };
     qb.push(r#" AND (bi."CleanName" LIKE "#)
         .push_bind(format!("%{}%", get_clean_value(term)))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-        .push_bind(format!("%{}%", lower_invariant(term)))
-        .push("))");
+        .push_bind(format!("%{}%", lower_invariant(raw)))
+        .push(")");
+    // A term that cleans to nothing already matches every row above.
+    let shape = create_sort_name(&remove_diacritics(raw));
+    if item_search && !shape.trim().is_empty() {
+        qb.push(r#" OR bi."SortName" LIKE "#)
+            .push_bind(format!("%{shape}%"));
+    }
+    qb.push(")");
 }
 
 /// The three letter-range filters run on the substituted BoxSet row in a
