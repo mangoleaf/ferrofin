@@ -31,5 +31,5 @@ pub use encoding_utils::{
 pub use media_encoder::{MediaEncoderConfig, MediaEncoderImpl};
 pub use tokio_transcoder::TokioTranscoder;
 pub use transcoder::{ProcessOutput, Transcoder};
-pub use trickplay_extractor::TrickplayFrameExtractorImpl;
+pub use trickplay_extractor::{DeviceCapabilities, TrickplayFrameExtractorImpl};
 pub use version::FfmpegVersion;
