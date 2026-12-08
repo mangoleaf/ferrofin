@@ -587,6 +587,16 @@ fn day_of_week_contains(
     }
 }
 
+/// Whether the setup window is closed, judged from a configuration read.
+///
+/// Fail-closed: if the configuration cannot be read, setup counts as complete,
+/// so the anonymous setup routes stay shut rather than opening on an error.
+fn startup_wizard_completed<E>(
+    read: Result<std::sync::Arc<ferrofin_model::configuration::ServerConfiguration>, E>,
+) -> bool {
+    read.map_or(true, |c| c.is_startup_wizard_completed)
+}
+
 /// Extractor for handlers behind Jellyfin's `FirstTimeSetupOrDefault` policy.
 ///
 /// Port of `FirstTimeSetupHandler`: while the startup wizard is **not** complete
@@ -606,13 +616,8 @@ impl FromRequestParts<AppState> for FirstTimeSetupOrAuth {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         // Wizard incomplete → allow anonymous (still surface a token if one is
-        // present, but never reject). Treat a config read error as "not complete"
-        // so a fresh install can never lock itself out of its own setup wizard.
-        let wizard_complete = state
-            .config
-            .configuration()
-            .await
-            .is_ok_and(|c| c.is_startup_wizard_completed);
+        // present, but never reject). A config read error counts as complete.
+        let wizard_complete = startup_wizard_completed(state.config.configuration().await);
         if !wizard_complete {
             let ctx = auth_request_context(&parts.headers, parts.uri.query(), None);
             let info = state.auth_service().authenticate(&ctx).await.ok();
@@ -655,14 +660,8 @@ impl FromRequestParts<AppState> for FirstTimeSetupOrElevated {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        // A config read error reads as "not complete", exactly as in
-        // `FirstTimeSetupOrAuth`: a fresh install must never be able to lock
-        // itself out of its own setup wizard.
-        let wizard_complete = state
-            .config
-            .configuration()
-            .await
-            .is_ok_and(|c| c.is_startup_wizard_completed);
+        // A config read error counts as complete, as in `FirstTimeSetupOrAuth`.
+        let wizard_complete = startup_wizard_completed(state.config.configuration().await);
         if !wizard_complete {
             let ctx = auth_request_context(&parts.headers, parts.uri.query(), None);
             let info = state.auth_service().authenticate(&ctx).await.ok();
@@ -753,8 +752,83 @@ impl FromRequestParts<AppState> for RequireCollectionManagement {
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_request_context, request_context};
+    use super::{auth_request_context, request_context, startup_wizard_completed};
     use axum::http::{HeaderMap, header};
+
+    /// A configuration manager whose read always fails.
+    struct UnreadableConfig;
+
+    #[async_trait::async_trait]
+    impl ferrofin_traits::configuration::ServerConfigurationManager for UnreadableConfig {
+        fn application_paths(
+            &self,
+        ) -> std::sync::Arc<dyn ferrofin_traits::system::ServerApplicationPaths> {
+            std::sync::Arc::new(crate::test_support::FakePaths)
+        }
+        async fn configuration(
+            &self,
+        ) -> Result<
+            std::sync::Arc<ferrofin_model::configuration::ServerConfiguration>,
+            ferrofin_traits::error::ServiceError,
+        > {
+            Err(ferrofin_traits::error::ServiceError::backend("unreadable"))
+        }
+        async fn update_configuration(
+            &self,
+            _configuration: &ferrofin_model::configuration::ServerConfiguration,
+        ) -> Result<(), ferrofin_traits::error::ServiceError> {
+            unimplemented!("not used")
+        }
+        async fn get_branding(
+            &self,
+        ) -> Result<ferrofin_model::branding::BrandingOptions, ferrofin_traits::error::ServiceError>
+        {
+            unimplemented!("not used")
+        }
+        async fn update_branding(
+            &self,
+            _branding: &ferrofin_model::branding::BrandingOptions,
+        ) -> Result<(), ferrofin_traits::error::ServiceError> {
+            unimplemented!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn both_setup_policies_refuse_anonymous_requests_when_the_configuration_is_unreadable() {
+        use super::{FirstTimeSetupOrAuth, FirstTimeSetupOrElevated};
+        use axum::extract::FromRequestParts as _;
+        let state = crate::test_support::fake_state_with(
+            std::sync::Arc::new(crate::test_support::FakeAuthService),
+            std::sync::Arc::new(UnreadableConfig),
+        );
+        let parts = || {
+            axum::http::Request::builder()
+                .uri("/Startup/Configuration")
+                .body(())
+                .expect("request")
+                .into_parts()
+                .0
+        };
+        let or_auth = FirstTimeSetupOrAuth::from_request_parts(&mut parts(), &state).await;
+        assert!(or_auth.is_err(), "FirstTimeSetupOrAuth must refuse");
+        let or_elevated = FirstTimeSetupOrElevated::from_request_parts(&mut parts(), &state).await;
+        assert!(or_elevated.is_err(), "FirstTimeSetupOrElevated must refuse");
+    }
+
+    #[test]
+    fn setup_window_check_fails_closed_on_a_read_error() {
+        use ferrofin_model::configuration::ServerConfiguration;
+        use std::sync::Arc;
+        assert!(startup_wizard_completed::<()>(Err(())));
+        assert!(!startup_wizard_completed::<()>(Ok(Arc::new(
+            ServerConfiguration::default()
+        ))));
+        let done = ServerConfiguration {
+            is_startup_wizard_completed: true,
+            ..ServerConfiguration::default()
+        };
+        assert!(startup_wizard_completed::<()>(Ok(Arc::new(done))));
+    }
 
     #[test]
     fn access_schedule_preserves_fractional_second_boundaries() {
