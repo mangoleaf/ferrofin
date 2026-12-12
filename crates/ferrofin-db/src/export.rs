@@ -60,7 +60,7 @@ pub use earlier_art::ArtRelocation;
 pub use history::HistoryRewrite;
 pub use layout::{DOCKER, Layout, LeftOut, SourceDirs};
 pub use paths::PathRewrite;
-pub use refusal::Preflight;
+pub use refusal::{Preflight, START_FIRST};
 pub use report::{first_start_effects, recorded_as_applied, table_note};
 
 mod carried;

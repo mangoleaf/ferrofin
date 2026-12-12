@@ -1545,6 +1545,28 @@ async fn a_hidden_source_that_could_be_direct_played_stays_direct_streamable() {
     assert_eq!(source["SupportsDirectStream"], true, "{source}");
 }
 
+/// An RTSP channel's URL is hidden the same way, but the relay is no way to
+/// play it: `/Videos/{id}/stream` with `Static=true` refuses every protocol
+/// but HTTP and a file with a `400`. Taking direct play does not make it
+/// direct streamable in exchange, so no direct stream that cannot start is
+/// offered.
+#[tokio::test]
+async fn a_hidden_rtsp_source_is_not_made_direct_streamable() {
+    let item_id = Uuid::from_u128(0xABCD);
+    let url = "rtsp://cam:secret@192.168.1.30/stream";
+    let channel = MediaSourceInfo {
+        protocol: ferrofin_model::media_info::MediaProtocol::Rtsp,
+        supports_direct_stream: false,
+        ..tuner_source(url)
+    };
+    let json = post_versions(item_id, versioned(vec![channel]), &serde_json::json!({})).await;
+    let source = &json["MediaSources"][0];
+    assert_eq!(source["Path"], "", "{source}");
+    assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+    assert_eq!(source["SupportsDirectStream"], false, "{source}");
+    assert_eq!(source["SupportsTranscoding"], true, "{source}");
+}
+
 /// The `GET` form answers as the `POST` form does.
 #[tokio::test]
 async fn the_get_form_of_playback_info_hides_a_tuner_url() {
