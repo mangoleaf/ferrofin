@@ -279,9 +279,10 @@ pub(crate) fn url_host(url: &str) -> Option<&str> {
 /// host is off the local network (`!IsInLocalNetwork(uri.Host)`, and remote
 /// when the URL has no host), which the caller decides.
 ///
-/// An HTTP source is marked [`path_is_private`](MediaSourceInfo::path_is_private)
-/// wherever its host is, a deliberate divergence: whether a provider's URL
-/// holds credentials cannot be told from the URL.
+/// A source on any remote protocol (HTTP, RTSP, RTP, UDP) is marked
+/// [`path_is_private`](MediaSourceInfo::path_is_private) wherever its host is,
+/// a deliberate divergence: whether a provider's or a camera's URL holds
+/// credentials cannot be told from the URL.
 #[must_use]
 pub fn create_media_source_info(
     path: &str,
@@ -310,7 +311,7 @@ pub fn create_media_source_info(
 
     let mut source = MediaSourceInfo {
         path: Some(path.to_owned()),
-        path_is_private: protocol == MediaProtocol::Http,
+        path_is_private: protocol != MediaProtocol::File,
         protocol,
         media_streams: vec![
             MediaStream {
@@ -782,31 +783,30 @@ pub(crate) mod tests {
         assert!(!is_manifest_path("http://tuner/live.mkv"));
     }
 
-    /// Every HTTP source is private wherever its host is: a LAN address is no
-    /// sign that a URL holds no credentials. The cases cover every scheme
+    /// Every source is private, whatever its protocol and wherever its host
+    /// is: a LAN address is no sign that a URL holds no credentials, and an
+    /// `rtsp://user:pass@host/stream` carries them as plainly as an HTTP one.
+    /// The cases cover every scheme
     /// [`is_valid_channel_url`](crate::m3u::is_valid_channel_url) lets a
-    /// channel play from, the only paths that reach this function, and the
-    /// tuner User-Agent goes with the same sources.
+    /// channel play from, the only paths that reach this function. The tuner
+    /// User-Agent goes with the HTTP sources only.
     #[rstest::rstest]
     #[case("http://iptv.example/live/user/pass/1.ts", false, true)]
     #[case("https://iptv.example/live/user/pass/1.ts", false, true)]
     #[case("http://192.168.1.20:5004/auto/v1", true, true)]
     #[case("HTTP://iptv.example/live/1.ts", false, true)]
-    #[case("rtsp://192.168.1.20/stream", true, false)]
+    #[case("rtsp://user:pass@192.168.1.20/stream", true, false)]
+    #[case("rtsp://cam.example/stream", false, false)]
     #[case("rtp://239.0.0.1:5000", true, false)]
     #[case("udp://239.0.0.1:1234", true, false)]
-    fn an_http_source_is_private(
-        #[case] path: &str,
-        #[case] is_local: bool,
-        #[case] private: bool,
-    ) {
+    fn a_remote_source_is_private(#[case] path: &str, #[case] is_local: bool, #[case] http: bool) {
         assert!(crate::m3u::is_valid_channel_url(path), "{path}");
         let tuner = TunerHostInfo::default();
         let source = create_media_source_info(path, &tuner, !is_local);
-        assert_eq!(source.path_is_private, private);
+        assert!(source.path_is_private, "{path}");
         assert_eq!(
             source.required_http_headers.contains_key("User-Agent"),
-            private
+            http
         );
     }
 
