@@ -45,13 +45,17 @@ const AUTHORIZE: &str = "https://id.example.org/authorize?state=s1";
 /// caller.
 type Confirmed = (Option<Secret>, Option<String>, Option<Secret>, IpAddr);
 
-/// An [`SsoManager`] fake: enabled or not, refusing a save with `refusal`
-/// when set, answering a discovery test with `discovery_error` when set,
-/// naming the flow cookie as on an `https` public URL with `host_only`,
-/// pacing every request with `paced`, and keeping what it was given.
+/// An [`SsoManager`] fake: enabled or not, holding no provider with
+/// `no_provider`, refusing a save with `refusal` when set, answering a
+/// discovery test with `discovery_error` when set, naming the flow cookie as
+/// on an `https` public URL with `host_only`, pacing every request with
+/// `paced`, and keeping what it was given.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // one switch per state the routes are tested in
 struct FakeSso {
     enabled: bool,
+    /// Holds no provider, enabled or not.
+    no_provider: bool,
     host_only: bool,
     paced: bool,
     /// Each request counted against the pace: its route and caller.
@@ -77,6 +81,15 @@ impl FakeSso {
     fn new(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             enabled,
+            ..Self::default()
+        })
+    }
+
+    /// Enabled, with no provider configured.
+    fn without_providers() -> Arc<Self> {
+        Arc::new(Self {
+            enabled: true,
+            no_provider: true,
             ..Self::default()
         })
     }
@@ -185,6 +198,14 @@ impl SsoManager for FakeSso {
                 "the Single Sign-On plugin is disabled",
             ))
         }
+    }
+
+    async fn ensure_configured(&self) -> Result<(), ServiceError> {
+        self.ensure_enabled().await?;
+        if self.no_provider {
+            return Err(ServiceError::not_found("no OIDC provider is configured"));
+        }
+        Ok(())
     }
 
     async fn flow_cookie_name(&self) -> Result<&'static str, ServiceError> {
@@ -1736,6 +1757,62 @@ async fn the_link_routes_answer_not_found_while_disabled() {
             let (status, _) = send(state, request(method, path, body, token)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
         }
+    }
+}
+
+/// With the plugin enabled and no provider configured, every route but the
+/// settings ones answers `404` to every caller before it looks at the
+/// credentials, the body or the pace, as with the plugin disabled (B1); the
+/// settings routes answer, so an administrator can add the first provider.
+#[tokio::test]
+async fn only_the_settings_routes_answer_while_no_provider_is_configured() {
+    let mut requests: Vec<(&str, &str, &str)> = vec![
+        ("GET", "/sso/oidc/pocket/start", ""),
+        ("GET", "/sso/oidc/pocket/start?quickConnect", ""),
+        ("GET", "/sso/oidc/pocket/callback?state=s1&code=c1", ""),
+        ("POST", "/sso/oidc/exchange", r#"{"Code":"x1"}"#),
+        ("GET", "/sso/quickconnect", ""),
+        ("POST", "/sso/quickconnect", "confirmation=c1&code=123456"),
+        ("GET", "/sso/link", ""),
+    ];
+    requests.extend(
+        OWN_REQUESTS
+            .iter()
+            .map(|&(method, path)| (method, path, "")),
+    );
+    for (method, path, body) in requests {
+        for (state, token, fake) in [
+            {
+                let fake = FakeSso::without_providers();
+                (as_admin(fake.clone()), true, fake)
+            },
+            {
+                let fake = FakeSso::without_providers();
+                (as_user(fake.clone()), true, fake)
+            },
+            {
+                let fake = FakeSso::without_providers();
+                (fake_state().with_sso(fake.clone()), false, fake)
+            },
+        ] {
+            let (status, _) = send(state, request(method, path, body, token)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert!(fake.untouched(), "{method} {path}");
+            assert!(
+                fake.paces.lock().expect("paces").is_empty(),
+                "{method} {path}"
+            );
+        }
+    }
+    let mut settings: Vec<(&str, &str, &str)> = PAGE_REQUESTS.to_vec();
+    settings.extend(ADMIN_REQUESTS);
+    for (method, path, body) in settings {
+        let (status, _) = send(
+            as_admin(FakeSso::without_providers()),
+            request(method, path, body, true),
+        )
+        .await;
+        assert!(status.is_success(), "{method} {path}: {status}");
     }
 }
 

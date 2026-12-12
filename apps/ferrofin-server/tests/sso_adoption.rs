@@ -363,7 +363,8 @@ async fn the_community_plugins_accounts_fail_closed_and_local_ones_sign_in() {
     }
 
     // And the plugin is off: its anonymous exchange is not there; enabled,
-    // the same request is refused as an unknown code.
+    // it is not there either until a provider is configured (B1); then the
+    // same request is refused as an unknown code.
     let exchange = || {
         Request::builder()
             .method("POST")
@@ -375,6 +376,15 @@ async fn the_community_plugins_accounts_fail_closed_and_local_ones_sign_in() {
     let off = router.clone().oneshot(exchange()).await.expect("response");
     assert_eq!(off.status(), StatusCode::NOT_FOUND);
     plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    let no_provider = router.clone().oneshot(exchange()).await.expect("response");
+    assert_eq!(no_provider.status(), StatusCode::NOT_FOUND);
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            br#"{"Providers":[{"Key":"lan","Name":"LAN","Issuer":"https://id.lan","ClientId":"a","Enabled":false}]}"#.to_vec(),
+        )
+        .await
+        .expect("store a provider");
     let on = router.oneshot(exchange()).await.expect("response");
     assert_eq!(on.status(), StatusCode::BAD_REQUEST);
 }

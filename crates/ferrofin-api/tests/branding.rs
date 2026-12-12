@@ -701,6 +701,9 @@ impl SsoManager for LoginButtons {
     async fn ensure_enabled(&self) -> Result<(), ServiceError> {
         Err(unused())
     }
+    async fn ensure_configured(&self) -> Result<(), ServiceError> {
+        Err(unused())
+    }
     async fn flow_cookie_name(&self) -> Result<&'static str, ServiceError> {
         Err(unused())
     }

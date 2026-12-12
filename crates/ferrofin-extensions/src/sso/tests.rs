@@ -668,6 +668,59 @@ async fn a_secret_left_without_its_provider_is_not_inherited() {
     assert!(private.contains("other-secret"), "{private}");
 }
 
+/// The routes but the settings ones wait for a provider (B1): none stored,
+/// or only one the routes refuse, is not found; one they accept counts
+/// whether it is enabled or not, so a link at a disabled provider can still
+/// be listed and removed.
+#[tokio::test]
+async fn a_provider_is_configured_once_one_is_stored_enabled_or_not() {
+    let (sso, plugins, _dir) = service(true, None).await;
+    assert!(matches!(
+        sso.ensure_configured().await,
+        Err(ServiceError::NotFound(_))
+    ));
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::json!({"Providers": [{"Key": "Not A Key", "Issuer": 7}]})
+                .to_string()
+                .into_bytes(),
+        )
+        .await
+        .expect("store a provider the routes refuse");
+    assert!(matches!(
+        sso.ensure_configured().await,
+        Err(ServiceError::NotFound(_))
+    ));
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::json!({"Providers": [{
+                "Key": "lan", "Name": "LAN", "Issuer": "https://id.lan", "ClientId": "a",
+                "Enabled": false
+            }]})
+            .to_string()
+            .into_bytes(),
+        )
+        .await
+        .expect("store a disabled provider");
+    sso.ensure_configured().await.expect("configured");
+    let (off, plugins, _dir) = service(false, None).await;
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::json!({"Providers": [{"Key": "lan"}]})
+                .to_string()
+                .into_bytes(),
+        )
+        .await
+        .expect("store a provider");
+    assert!(matches!(
+        off.ensure_configured().await,
+        Err(ServiceError::NotFound(_))
+    ));
+}
+
 /// A client secret posted to the generic configuration route is dropped
 /// before the document is stored, whatever its spelling, so neither
 /// `config.json` nor `GET /Plugins/{id}/Configuration` holds it (D16).

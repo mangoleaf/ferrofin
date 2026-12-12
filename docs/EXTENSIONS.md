@@ -195,7 +195,8 @@ It ports no plugin: it has its own id (`67a29a1d-e02b-4aaa-bba0-4b2275e765d0`) a
 is not the community SSO-Auth plugin, whose settings and links are not imported. Its
 authentication provider (`Ferrofin.SingleSignOn.SsoAuthenticationProvider`) refuses every
 password, and its refusals never count toward lockout. Its routes are in
-`handlers::PLUGIN_ROUTES` and answer `404` while the plugin is off: the provider settings
+`handlers::PLUGIN_ROUTES` and answer `404` while the plugin is off, and all but the provider
+settings and `/sso/admin/links` also while it holds no usable provider: the provider settings
 (`/sso/admin/oidc/providers`, `/sso/admin/oidc/providers/{provider}`), the sign-in
 (`/sso/oidc/{provider}/start`, `/sso/oidc/{provider}/callback`, `/sso/oidc/exchange`), Quick
 Connect approval (`/sso/quickconnect`), and linking (`/sso/link`, `/sso/links`,

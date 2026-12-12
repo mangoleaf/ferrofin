@@ -122,7 +122,8 @@ impl std::fmt::Debug for OidcCallback {
 /// The Single Sign-On plugin's operations.
 ///
 /// Every method but [`pace_oidc`](Self::pace_oidc), which a route calls
-/// once [`ensure_enabled`](Self::ensure_enabled) has passed, self-gates on
+/// once [`ensure_enabled`](Self::ensure_enabled) or
+/// [`ensure_configured`](Self::ensure_configured) has passed, self-gates on
 /// the plugin's enabled flag, reporting [`ServiceError::NotFound`] while it
 /// is disabled, so a disabled plugin's routes answer as if they did not
 /// exist (B1).
@@ -132,6 +133,15 @@ pub trait SsoManager: Send + Sync {
     /// [`ServiceError::NotFound`] otherwise, so a route can answer `404`
     /// before it looks at the caller or the request body.
     async fn ensure_enabled(&self) -> Result<(), ServiceError>;
+
+    /// Succeeds while the plugin is enabled and holds a provider the routes
+    /// accept, enabled or not, and is [`ServiceError::NotFound`] otherwise:
+    /// until a provider is configured, every route but the provider settings
+    /// and the admin's link routes, through which an administrator adds the
+    /// first provider, answers `404` before it looks at the caller or the
+    /// request (B1). It reads the configuration, so one that does not read is
+    /// an error.
+    async fn ensure_configured(&self) -> Result<(), ServiceError>;
 
     /// The name of the flow cookie, which the routes read the browser's
     /// under: [`OIDC_HOST_FLOW_COOKIE`] while the public URL is `https`, else
@@ -146,11 +156,12 @@ pub trait SsoManager: Send + Sync {
     /// itself, an IPv6 address by its /64, and an IPv4-mapped IPv6 address
     /// as its IPv4 address. Starts and one-time values are paced apart.
     ///
-    /// A route calls it once [`ensure_enabled`](Self::ensure_enabled) has
-    /// passed and before it reads the flow cookie, the configuration or
-    /// anything of the request beyond what its extractors took, so a paced
-    /// request costs no configuration read, creates no pending flow, spends
-    /// no one-time value and sends nothing to the identity provider.
+    /// A route calls it once [`ensure_configured`](Self::ensure_configured)
+    /// has passed (which reads the configuration once) and before it reads
+    /// the flow cookie, the configuration again or anything of the request
+    /// beyond what its extractors took, so a paced request creates no pending
+    /// flow, spends no one-time value and sends nothing to the identity
+    /// provider.
     fn pace_oidc(&self, route: OidcPacedRoute, client: IpAddr) -> Option<SsoReply>;
 
     /// The stored OIDC providers, each with whether a client secret is stored
