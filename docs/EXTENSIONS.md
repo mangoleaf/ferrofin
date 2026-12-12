@@ -31,6 +31,8 @@ pub trait Extension: Send + Sync {
     fn descriptor(&self) -> PluginDescriptor;              // name, version, description
     fn default_config(&self) -> Vec<u8>;                   // seed config on first run
     fn config_pages(&self) -> Vec<PluginConfigPage> { … }  // its settings page(s)
+    fn config_save(&self)
+        -> Option<fn(&mut Map<String, Value>)> { … }       // cleans a posted config before it is stored
     fn media_segment_providers(&self, cx: &ExtensionContext)
         -> Vec<Arc<dyn MediaSegmentProvider>> { … }        // intro/credit producers
     fn auth_providers(&self, cx: &ExtensionContext)
@@ -68,7 +70,11 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
   extension, follows it too: disabled, its subtitle provider is gone from searches,
   downloads, its login check and the library options' subtitle fetchers, as Jellyfin's
-  unloaded plugin is.
+  unloaded plugin is. After an enable that turns a plugin on (LDAP-Auth's adoption import at the
+  first boot on an adopted database is one), `GET /Plugins` reports it as `Restart` until the
+  next start, although it already runs: jellyfin-web's plugin page shows its switch on
+  after an enable only for that status, as Jellyfin reports it, and greys the switch out until
+  the restart. A disable reports `Disabled` at once.
 - **Vendored settings pages.** The upstream plugin's HTML settings page is committed into
   `crates/ferrofin-extensions/assets/<name>/` at build time, so normal builds are hermetic
   (no network fetch). Refresh with `FERROFIN_REFRESH_PLUGIN_ASSETS=1 cargo build -p ferrofin-extensions`.

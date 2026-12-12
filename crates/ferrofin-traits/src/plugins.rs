@@ -126,6 +126,9 @@ pub struct RegisteredPlugin {
     /// others (C# get-only properties, which `GET /Plugins/{id}/Configuration`
     /// serializes and a save ignores) to every read of its configuration.
     pub config_view: Option<fn(&mut serde_json::Map<String, serde_json::Value>)>,
+    /// Removes what the plugin's configuration must never hold from a document
+    /// posted to `POST /Plugins/{id}/Configuration`, before it is stored.
+    pub config_save: Option<fn(&mut serde_json::Map<String, serde_json::Value>)>,
 }
 
 /// One dashboard page (or page resource) a plugin ships. Mirrors the C#
@@ -169,6 +172,7 @@ impl RegisteredPlugin {
             config_pages: Vec::new(),
             artifact: None,
             config_view: None,
+            config_save: None,
         }
     }
 
@@ -209,6 +213,16 @@ impl RegisteredPlugin {
         self
     }
 
+    /// Sets [`Self::config_save`].
+    #[must_use]
+    pub fn with_config_save(
+        mut self,
+        save: fn(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Self {
+        self.config_save = Some(save);
+        self
+    }
+
     /// Appends a dashboard page/resource. Call once per page; the first call
     /// registers the plugin's main settings page.
     #[must_use]
@@ -238,6 +252,13 @@ pub trait PluginManager: Send + Sync {
 
     /// Disables the plugin with the given id (persisted across restarts).
     async fn disable_plugin(&self, id: Uuid) -> Result<(), ServiceError>;
+
+    /// Whether `GET /Plugins` reports the plugin as `Restart`: an enable
+    /// turned it on since the start. In memory only, as upstream's
+    /// `LocalPlugin.RestartRequired`. The default reports none.
+    fn restart_required(&self, _id: Uuid) -> bool {
+        false
+    }
 
     /// Removes the plugin with the given id.
     ///

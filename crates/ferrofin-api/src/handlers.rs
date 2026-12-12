@@ -3731,6 +3731,45 @@ macro_rules! plugins_version_gate {
     };
 }
 
+/// How a server configuration save prepares the metadata and cache folders
+/// (`POST /System/Configuration`, `POST /Startup/Complete`).
+const SERVER_CONFIGURATION_FOLDERS: &str = "The metadata and cache folders are prepared \
+     (created, the cache folder with its .jellyfin-cache marker and CACHEDIR.TAG) before \
+     system.json is written, so one that cannot be, or a cache folder holding another kind's \
+     .jellyfin-* marker, fails the save with a 500 and nothing is saved; upstream writes \
+     system.xml first and then throws in UpdateMetadataPath or UpdateCachePath, so its 500 \
+     answers a save that stays, and the ConfigurationUpdated subscribers never run for it. \
+     Jellyfin bug not ported.";
+
+/// The default cache folder a server configuration save leaves alone.
+const SERVER_CONFIGURATION_DEFAULT_CACHE: &str = "With CachePath empty, the cache folder in \
+     use is not prepared again, so a .jellyfin-cache marker or CACHEDIR.TAG deleted from it \
+     comes back only at a restart; upstream's UpdateCachePath prepares it after every save. \
+     Fix path: gl-2057.";
+
+/// How a server configuration save handles `IsPortAuthorized` while the saved
+/// ports differ from the ports served.
+const SERVER_CONFIGURATION_PORT_AUTHORIZED: &str = "While the saved ports differ from the \
+     ports served, IsPortAuthorized is stored false in the same write whatever the document \
+     says, where upstream saves it as it is and its ConfigurationUpdated handler \
+     (ApplicationHost.OnConfigurationUpdated) clears it in a second save and flags a restart. \
+     This save flags none itself: the network save that changed the ports did, and a raised \
+     restart flag stays raised.";
+
+/// When a server configuration save's listeners run.
+const SERVER_CONFIGURATION_LISTENERS_FIRST: &str = "The counterparts of the \
+     ConfigurationUpdated subscribers run before the save answers, where upstream queues its \
+     subscribers (EventHelper.QueueEventIfNotNull's Task.Run), so a restart one of them flags \
+     is already pending when the 204 arrives.";
+
+/// The restart a server configuration save flags for settings read once.
+const SERVER_CONFIGURATION_RESTART_PENDING: &str = "A save that leaves \
+     ParallelImageEncodingLimit other than the value the server started with, or leaves \
+     CachePath empty while the cache in use is not the one the server started with, marks a \
+     restart pending (HasPendingRestart), as neither applies until one; upstream flags none, \
+     so the old limit and the old cache folder stay in use with nothing to say so. Jellyfin \
+     bug not ported.";
+
 /// How the elevated `PluginsController` rows' error bodies differ.
 const PLUGINS_ERROR_BODIES: &str = "The 401 (no or bad token), 403 (not an administrator) \
      and 404 bodies and the 400 for a pluginId that is no Guid are Ferrofin's error shape, \
@@ -3768,21 +3807,27 @@ const PLUGINS_CONFIGURATION_STORAGE: &str = "The configuration is stored as JSON
      and export-jellyfin writes it (gl-1556).";
 
 /// What the two toggle rows answer that upstream reports as Restart.
-const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle is reported at once, GET /Plugins answering \
-     Active or Disabled, and a WASM plugin's or compiled-in extension's tasks, events, lookups \
-     and pages, and OpenSubtitles' subtitle provider (its searches, downloads and place in the \
-     subtitle fetchers and an item's provider list), follow it at once. Upstream's \
-     ProcessAlternative sets RestartRequired, so the plugin keeps running as it was until the \
-     restart and GET /Plugins reports Restart, and enabling one installed version supersedes \
-     another. Fix path: gl-729.";
+const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle takes effect at once: a WASM plugin's or \
+     compiled-in extension's tasks, events, lookups and pages, and OpenSubtitles' subtitle \
+     provider (its searches, downloads and place in the subtitle fetchers and an item's \
+     provider list), follow it at once. GET /Plugins answers Restart after an enable that turned \
+     the plugin on, until the next start, since jellyfin-web's plugin page shows its switch on \
+     after an enable only for Restart (gl-2069); LDAP-Auth's adoption import, which enables the \
+     plugin at the boot, counts as one. A disable reports Disabled, and an enable that changes \
+     nothing leaves the status as it was. Upstream's ProcessAlternative sets RestartRequired \
+     after every toggle, an unchanged one included, so the plugin keeps running as it was until \
+     the restart and GET /Plugins reports Restart, and enabling one installed version \
+     supersedes another. Fix path: gl-729.";
 
 /// The toggle rows on an in-tree provider.
 const PLUGINS_TOGGLE_IN_TREE: &str = "A toggle that changes an in-tree provider's status \
      (TMDb, OMDb, MusicBrainz, AudioDB, Studio Images) answers 204 and keeps the state across \
      restarts. Upstream sets the status in memory, then SaveManifest writes meta.json under \
      the provider's DLL path, whose DirectoryNotFoundException ExceptionMiddleware answers 404, \
-     and a restart reverts it (gl-840); one that leaves the status as it is answers 204 there \
-     and reports Restart, as the toggle divergence above says. Jellyfin bug not ported.";
+     and a restart reverts it (gl-840), with RestartRequired never set, so GET /Plugins reports \
+     the new status there, where an enable that turns one on reports Restart here; one that \
+     leaves the status as it is answers 204 there and reports Restart, as the toggle divergence \
+     above says. Jellyfin bug not ported.";
 
 /// The two uninstall rows on a compiled-in plugin.
 const PLUGINS_UNINSTALL_COMPILED_IN: &str = "A compiled-in plugin other than the in-tree \
@@ -6054,6 +6099,73 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "post",
+        path: "/System/Configuration",
+        upstream_file: "Jellyfin.Api/Controllers/ConfigurationController.cs",
+        upstream_method: "UpdateConfiguration",
+        ferrofin: "handlers/config.rs update_configuration (RequireAdminWithDefault: the \
+               controller's [Authorize] and the action's RequiresElevation; \
+               JsonBody<ServerConfiguration>, [FromBody, Required], member names matched \
+               ignoring case, an empty or null body a 400) → on handlers.rs run_detached's \
+               task, so the synchronous action's save finishes for a client that hangs up → \
+               ferrofin-core configuration_manager.rs update_configuration \
+               (ReplaceConfiguration, under the save lock until the listeners have run) → \
+               commit (a stored IsStartupWizardCompleted = true kept; IsPortAuthorized stored \
+               false while the saved ports differ from those served; prepare_metadata_path: \
+               ValidateMetadataPath's 404 for a changed MetadataPath that is not a directory, \
+               then UpdateMetadataPath's CreateDirectory; the same for a changed CachePath, \
+               ValidateCachePath, then UpdateCachePath's CreateAndCheckMarker and \
+               CreateCacheDirTag in prepare_cache_path; the atomic write of system.json, \
+               upstream's system.xml; the live document swapped, with publish_key_policies, \
+               set_cache_path and set_internal_metadata_path) → the listeners, for \
+               ConfigurationUpdated's subscribers: ApplicationHost.OnConfigurationUpdated \
+               (ferrofin-server tls.rs CertificatePathCheck for ValidateSslCertificate; commit's \
+               IsPortAuthorized for the port check), LibraryManager.ConfigurationUpdated and \
+               RecordConfigurationValues (ferrofin-server lib.rs wizard_change_scan_listener, \
+               registered by serve_once after ensure_startup_wizard_integrity, which queues \
+               queue_library_scan on its own task when IsStartupWizardCompleted changes: a \
+               RefreshLibrary task run through FerrofinTaskManager::queue_library_change, \
+               QueueLibraryScan's QueueScheduledTask), \
+               LocalizationManager.OnConfigurationUpdated (none needed: \
+               localization_manager.rs reads UICulture on each call) and \
+               ProviderManager.OnConfigurationUpdated (none needed: there is no provider-list \
+               cache to clear, MetadataOptions are read on each call); ConfigurationUpdating \
+               has no subscriber at v12.4 → 204",
+        date: "2026-12-12",
+        divergences: &[
+            "A stored IsStartupWizardCompleted = true is kept whatever the body says, read \
+         under the save lock so a save that raced the completion cannot clear it either: no \
+         save re-opens the anonymous first-time-setup routes of a server that is set up, and \
+         none queues the library scan upstream's LibraryManager.ConfigurationUpdated queues \
+         when a save clears the flag. Upstream's ReplaceConfiguration stores the posted value (owner \
+         decision 2026-12-12).",
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_DEFAULT_CACHE,
+            "An omitted member binds to its type's zero value (false, 0, empty), not to its C# \
+         initializer (QuickConnectAvailable and EnableCaseSensitiveItemIds true, MinResumePct \
+         5, MaxResumePct 90, LogFileRetentionDays 3, …), and a nested object (in \
+         TrickplayOptions, MetadataOptions, PathSubstitution, RepositoryInfo) that omits a \
+         member that is not optional is a 400 where upstream fills in its initializer. Fix \
+         path: gl-2056.",
+            "A null list in MetadataOptions is a 400, as a null in any other reference member is \
+         in both (upstream's implicit [Required] on its non-nullable members); upstream's \
+         MetadataOptions is #nullable disable, so it stores the null and later throws in \
+         EnumerableExtensions.Contains (ProviderManager, LibraryController). Jellyfin bug not \
+         ported.",
+            SERVER_CONFIGURATION_RESTART_PENDING,
+            "A saved empty UICulture localizes the work no request started in en-US at once, as \
+         upstream's startup does; upstream's LocalizationManager.OnConfigurationUpdated skips \
+         an empty value, so that work keeps the culture saved before until a restart. \
+         Jellyfin bug not ported.",
+            "The 401 (no or bad token), 403 (not an administrator, or a remote caller without \
+         remote access), 404 and 500 bodies are Ferrofin's error shape, where upstream \
+         sends an empty 401 and 403 and its exception middleware's text/plain \"Error processing request.\". Fix path: gl-666.",
+        ],
+        refs: &["task-queue"],
+    },
+    Verified {
         method: "get",
         path: "/System/Configuration/{key}",
         upstream_file: "Jellyfin.Api/Controllers/ConfigurationController.cs",
@@ -6174,10 +6286,7 @@ pub const VERIFIED: &[Verified] = &[
             "When a network save changes a port served, IsPortAuthorized is cleared and saved, \
          as OnConfigurationUpdated does, but on a task of its own (a configuration listener \
          may not save), so it may still read true for a moment after the save answers; \
-         upstream's NamedConfigurationUpdated handler saves it before. While the ports \
-         differ, a later server configuration save (POST /System/Configuration, which has \
-         no row) stores it false in the same write, where upstream saves the posted value \
-         and its ConfigurationUpdated handler clears it in a second save.",
+         upstream's NamedConfigurationUpdated handler saves it before.",
             "An unparsable PublishedServerUriBySubnet entry is logged with its URL cut to \
          scheme, host and port (docs/conventions/LOGGING.md rule 5), where upstream logs the \
          entry whole.",
@@ -9095,6 +9204,46 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "post",
+        path: "/Startup/Complete",
+        upstream_file: "Jellyfin.Api/Controllers/StartupController.cs",
+        upstream_method: "CompleteWizard",
+        ferrofin: "handlers/startup.rs complete_wizard (FirstTimeSetupOrElevated, the \
+               controller's [Authorize]: anyone while the wizard is not complete; once it is, \
+               an administrator or an API key) → on handlers.rs run_detached's task, so the \
+               synchronous action's save finishes for a client that hangs up → ferrofin-core \
+               configuration_manager.rs complete_startup_wizard \
+               (Configuration.IsStartupWizardCompleted = true, on the document read under the \
+               save lock) → commit (SaveConfiguration: the folders and the write as POST \
+               /System/Configuration's row traces them, MetadataPath and CachePath validated \
+               only when changed, which they are not here, as SaveConfiguration validates \
+               neither) → that row's listeners, among them lib.rs wizard_change_scan_listener, \
+               whose QueueLibraryScan scans the libraries the web wizard added without a \
+               refresh → 204. The boot's ensure_startup_wizard_integrity completes the wizard \
+               before the listener is registered, so its change scans nothing; upstream's \
+               queued handler for it races TaskManager.AddTasks, logging that \
+               QueueScheduledTask found no task when it runs first and scanning when it runs \
+               after",
+        date: "2026-12-12",
+        divergences: &[
+            "The flag is set on the document read under the save lock, so a server \
+         configuration save that lands while the completion waits is kept with it; upstream's \
+         CompleteWizard sets the flag on the live document and then saves whatever document \
+         is live, so a ReplaceConfiguration between its two statements is stored without the \
+         flag. Jellyfin bug not ported.",
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_DEFAULT_CACHE,
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_RESTART_PENDING,
+            "Once the wizard is complete, the 401 (no or bad token) and 403 (not an \
+         administrator) bodies, and the 500 of a save that fails, are Ferrofin's error shape, \
+         where upstream sends an empty 401 and 403 and its exception middleware's text/plain \
+         \"Error processing request.\". Fix path: gl-666.",
+        ],
+        refs: &["task-queue"],
+    },
+    Verified {
         method: "get",
         path: "/Videos/{itemId}/hls/{playlistId}/{segmentId}",
         upstream_file: "Jellyfin.Api/Controllers/HlsSegmentController.cs",
@@ -9210,15 +9359,16 @@ pub const VERIFIED: &[Verified] = &[
              rest as for a plugin outside the server's directory, ConfigurationFileName, \
              BasePlugin<T>'s and the in-tree providers' overrides such as \
              Jellyfin.Plugin.Tmdb.xml, HasImage, a WASM plugin's stored repository image, and \
-             Status)"
+             Status: Restart while restart_required, RestartRequired, else Active or Disabled)"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
-            "Status is only Active or Disabled, and only the plugins loaded at the boot are \
-             listed. Upstream also lists a plugin installed or updated since the boot as an \
-             entry of its own reported Restart (RestartRequired), a plugin that failed to load \
-             as Malfunctioned or NotSupported and a replaced version as Superseded, and \
-             reports Restart after a toggle (ProcessAlternative). It also persists \
+            "Status is Active, Disabled, or Restart after an enable that turned the plugin on \
+             since the boot, and only the plugins loaded at the boot are listed. Upstream also \
+             lists a plugin installed or updated since the boot as an entry of its own reported \
+             Restart (RestartRequired), a plugin that failed to load as Malfunctioned or \
+             NotSupported and a replaced version as Superseded, and reports Restart after every \
+             toggle (ProcessAlternative), a disable included. It also persists \
              Malfunctioned and NotSupported, so a plugin that failed once stays unloaded until \
              it is enabled again, where Ferrofin tries the file at every boot and lists it \
              Active once it loads. Fix path: gl-729.",
@@ -9293,11 +9443,13 @@ pub const VERIFIED: &[Verified] = &[
              default, a number or a bool read into a string field as its text \
              (JsonStringConverter), a string holding a number into a number field \
              (AllowReadingFromString), and a nested object's members and a list's elements \
-             bound against the default's) → \
+             bound against the default's) → the plugin's config_save, where a compiled-in \
+             extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
+             plugin never stores in its configuration, D16) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
              the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
@@ -9343,9 +9495,10 @@ pub const VERIFIED: &[Verified] = &[
             plugins_version_gate!(),
             ") → ferrofin-core plugin_manager.rs enable_plugin → set_enabled (the enabled \
              override persisted to state.json, ChangePluginState(plugin, Active)'s manifest \
-             save; a 404 for a plugin uninstalled since the boot) → 204"
+             save; restart_required set when it turned the plugin on, ProcessAlternative's \
+             memory-only RestartRequired; a 404 for a plugin uninstalled since the boot) → 204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
@@ -9366,9 +9519,10 @@ pub const VERIFIED: &[Verified] = &[
             plugins_version_gate!(),
             ") → ferrofin-core plugin_manager.rs disable_plugin → set_enabled (the enabled \
              override persisted to state.json, ChangePluginState(plugin, Disabled)'s manifest \
-             save; a 404 for a plugin uninstalled since the boot) → 204"
+             save; restart_required cleared; a 404 for a plugin uninstalled since the boot) → \
+             204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,

@@ -180,11 +180,12 @@ fn not_a_version(version: &str) -> Response {
 
 /// Projects a manager [`PluginDescriptor`] into the `PluginInfo` wire DTO.
 ///
-/// The `enabled` flag becomes `Active`/`Disabled`, the only two states the
-/// manager tracks. TODO(gl-729): report `Restart` for a plugin whose update
-/// is staged and `Malfunctioned` for a WASM plugin the loader skipped, as
-/// upstream's `PluginManager` does.
-fn to_plugin_info(d: PluginDescriptor) -> PluginInfo {
+/// `LocalPlugin.GetPluginInfo`'s status: `Restart` while `restart_required`
+/// (an enable turned the plugin on since the start), else the `enabled` flag
+/// as `Active`/`Disabled`. TODO(gl-729): report `Restart` for a plugin whose
+/// update is staged and `Malfunctioned` for a WASM plugin the loader skipped,
+/// as upstream's `PluginManager` does.
+fn to_plugin_info(d: PluginDescriptor, restart_required: bool) -> PluginInfo {
     PluginInfo {
         name: d.name,
         version: d.version,
@@ -193,7 +194,9 @@ fn to_plugin_info(d: PluginDescriptor) -> PluginInfo {
         id: d.id,
         can_uninstall: d.can_uninstall,
         has_image: d.has_image,
-        status: if d.enabled {
+        status: if restart_required {
+            PluginStatus::Restart
+        } else if d.enabled {
             PluginStatus::Active
         } else {
             PluginStatus::Disabled
@@ -230,7 +233,15 @@ async fn get_plugins(
             .as_ref()
             .map_or_else(|| a.name.cmp(&b.name), |c| c.compare(&a.name, &b.name))
     });
-    Ok(Json(plugins.into_iter().map(to_plugin_info).collect()))
+    Ok(Json(
+        plugins
+            .into_iter()
+            .map(|d| {
+                let restart_required = state.plugins.restart_required(d.id);
+                to_plugin_info(d, restart_required)
+            })
+            .collect(),
+    ))
 }
 
 /// `GET /Plugins/{pluginId}/Configuration` — a plugin's stored configuration.
@@ -562,6 +573,8 @@ async fn get_plugin_manifest(
         d.id,
         d.name,
         d.version,
+        // The saved status, never `Restart`: upstream returns `plugin.Manifest`,
+        // and only `LocalPlugin.GetPluginInfo` applies `RestartRequired`.
         if d.enabled {
             PluginStatus::Active
         } else {

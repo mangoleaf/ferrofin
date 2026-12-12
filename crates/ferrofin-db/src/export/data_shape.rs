@@ -65,8 +65,8 @@ enum Source {
     /// `LibraryManager.CreateRootFolder` adds at every start, serialised as a
     /// `BaseItem`.
     VirtualChildren,
-    /// A movie's `TmdbCollectionName`, which Ferrofin keeps as
-    /// `CollectionName`, the name of the `[JsonIgnore]` property over it.
+    /// A movie's `TmdbCollectionName`, or the `CollectionName` (the name of
+    /// the `[JsonIgnore]` property over it) earlier Ferrofin releases stored.
     CollectionName,
 }
 
@@ -642,7 +642,7 @@ fn write_property(
         }
         Source::CollectionName => {
             let name_stored = data
-                .get("CollectionName")
+                .get(crate::item_data::LEGACY_COLLECTION_NAME)
                 .filter(|value| !value.is_null())
                 .or(stored);
             write_stored(out, name, Shape::Value, name_stored);

@@ -47,8 +47,8 @@ use crate::item_type_lookup::stored_type_name;
 
 // The readers live in `ferrofin-db`, so the crates beside core share them.
 pub use ferrofin_db::item_data::{
-    VideoFormat, is_disc_folder, parse_data, read_data_f64, read_data_i32, read_data_string,
-    video_format,
+    TMDB_COLLECTION_NAME, VideoFormat, is_disc_folder, parse_data, read_collection_name,
+    read_data_f64, read_data_i32, read_data_string, video_format,
 };
 
 /// One entry of the `LinkedChildren` array (C# `LinkedChild`).

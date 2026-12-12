@@ -313,7 +313,8 @@ jobs:
         include:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu, cross: true }
-          - { os: macos-latest,   target: aarch64-apple-darwin,     experimental: true }
+          - { os: macos-latest,   target: aarch64-apple-darwin,     experimental: true, deployment_target: "11.0" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin,      experimental: true, deployment_target: "10.12" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   experimental: true }
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
@@ -362,6 +363,8 @@ jobs:
         run: |
           choco install nasm --no-progress -y
           echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - if: matrix.target == 'x86_64-apple-darwin'
+        run: brew install nasm
       # Linux builds use zig as the C toolchain, linked against GLIBC_FLOOR (the
       # aarch64 cross-build also needs it for the C in bundled SQLite and aws-lc-sys).
       # Before each build, scripts/libjpeg-turbo.sh builds the libjpeg-turbo the binary
@@ -377,10 +380,11 @@ jobs:
       - if: ${{ !contains(matrix.target, 'linux') }}
         shell: bash # the script is bash; Windows' default shell is PowerShell
         run: |
-          # cmake reads the variable: the library is built for the oldest macOS that Rust's
-          # aarch64-apple-darwin target runs on, not for the runner's own. Nothing reads it on
-          # Windows, and the cargo build below does not get it.
-          MACOSX_DEPLOYMENT_TARGET=11.0 scripts/libjpeg-turbo.sh
+          # cmake reads the variable: the library is built for the oldest macOS that Rust's target
+          # runs on (`rustc --print deployment-target`: 11.0 for aarch64, 10.12 for x86_64), which
+          # each macOS row's deployment_target carries, not for the runner's own. Nothing reads it
+          # on Windows, and the cargo build below does not get it.
+          MACOSX_DEPLOYMENT_TARGET=${{ matrix.deployment_target }} scripts/libjpeg-turbo.sh
           cargo auditable build --locked --release -p ferrofin-server --target ${{ matrix.target }}
       # What ships must link the pinned libjpeg-turbo, whatever the runner offered.
       - name: check the linked libjpeg-turbo
