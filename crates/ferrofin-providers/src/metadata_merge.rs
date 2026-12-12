@@ -35,6 +35,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
+use ferrofin_db::item_data::{LEGACY_COLLECTION_NAME, TMDB_COLLECTION_NAME};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::MetadataField;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
@@ -916,11 +917,24 @@ const DATA_RULES: &[(&str, DataRule)] = &[
     ("AirsAfterSeasonNumber", DataRule::Plain),
     ("AirsBeforeEpisodeNumber", DataRule::Plain),
     ("IndexNumberEnd", DataRule::Plain),
-    // `MovieMetadataService.MergeData`.
-    ("CollectionName", DataRule::Plain),
+    // `MovieMetadataService.MergeData` (`CollectionName`, the `[JsonIgnore]`
+    // property over it; [`fold_legacy_collection_name`]).
+    (TMDB_COLLECTION_NAME, DataRule::Plain),
     // `TrailerMetadataService.MergeData`.
     ("TrailerTypes", DataRule::Plain),
 ];
+
+/// Moves the collection name an earlier Ferrofin release stored under
+/// `CollectionName` to Jellyfin's `TmdbCollectionName`, over a value there
+/// (the later one, [`ferrofin_db::item_data::read_collection_name`]), so the
+/// merge sees one property and a row it writes keeps Jellyfin's key alone.
+fn fold_legacy_collection_name(data: &mut Map<String, Value>) {
+    if let Some(name) = data.remove(LEGACY_COLLECTION_NAME)
+        && name.as_str().is_some_and(|name| !name.is_empty())
+    {
+        data.insert(TMDB_COLLECTION_NAME.to_owned(), name);
+    }
+}
 
 /// Whether a blob value is "empty" for the fill rules: absent, `null`, `""`
 /// or `[]`.
@@ -952,8 +966,10 @@ fn union_trailers(target: &Value, source: Option<&Value>) -> Value {
 /// (byte for byte) when no key changes, so an unchanged row is not
 /// reserialized.
 fn merge_data_blob(source: Option<&str>, target: Option<&str>, replace: bool) -> Option<String> {
-    let src = parse_data(source);
+    let mut src = parse_data(source);
+    fold_legacy_collection_name(&mut src);
     let mut out = parse_data(target);
+    fold_legacy_collection_name(&mut out);
     let before = out.clone();
     for (key, rule) in DATA_RULES {
         let incoming = src.get(*key);

@@ -26,6 +26,26 @@ pub fn read_data_string(data: &Map<String, Value>, key: &str) -> Option<String> 
     data.get(key)?.as_str().map(str::to_owned)
 }
 
+/// The key Jellyfin serialises a movie's TMDb collection name under
+/// (`Movie.TmdbCollectionName`; `Movie.CollectionName` is the `[JsonIgnore]`
+/// property over it, `Movie.cs:39-46`), and the one Ferrofin writes.
+pub const TMDB_COLLECTION_NAME: &str = "TmdbCollectionName";
+
+/// The key earlier Ferrofin releases stored a movie's TMDb collection name
+/// under, which no writer uses any more.
+pub const LEGACY_COLLECTION_NAME: &str = "CollectionName";
+
+/// A movie's TMDb collection name, empty as none. The legacy
+/// `CollectionName` is read first: a row holding both keys was adopted from
+/// Jellyfin and then refreshed by an earlier Ferrofin release, so that one
+/// is the later.
+#[must_use]
+pub fn read_collection_name(data: &Map<String, Value>) -> Option<&str> {
+    [LEGACY_COLLECTION_NAME, TMDB_COLLECTION_NAME]
+        .into_iter()
+        .find_map(|key| data.get(key)?.as_str().filter(|name| !name.is_empty()))
+}
+
 /// Reads one `Data` field as an `f64` (accepting the JSON number form).
 #[must_use]
 pub fn read_data_f64(data: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -178,6 +198,18 @@ mod tests {
         assert_eq!(read_data_i32(&data, "Big"), None, "out of i32 range");
         assert_eq!(read_data_i32(&data, "Text"), None, "a string is no number");
         assert_eq!(read_data_string(&data, "Missing"), None);
+    }
+
+    #[rstest]
+    #[case(r#"{"TmdbCollectionName":"Saga"}"#, Some("Saga"))]
+    #[case(r#"{"CollectionName":"Saga"}"#, Some("Saga"))]
+    #[case(r#"{"TmdbCollectionName":"Old","CollectionName":"New"}"#, Some("New"))]
+    #[case(r#"{"TmdbCollectionName":"Old","CollectionName":null}"#, Some("Old"))]
+    #[case(r#"{"TmdbCollectionName":"","CollectionName":""}"#, None)]
+    #[case(r#"{"TmdbCollectionName":"Saga","CollectionName":5}"#, Some("Saga"))]
+    #[case(r#"{"Name":"Saga"}"#, None)]
+    fn the_collection_name_reads_either_key(#[case] data: &str, #[case] name: Option<&str>) {
+        assert_eq!(read_collection_name(&parse_data(Some(data))), name);
     }
 
     #[rstest]
