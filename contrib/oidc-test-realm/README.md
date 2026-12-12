@@ -95,7 +95,8 @@ Then replace the published values, in the realm `ferrofin-test`:
    session opens, and the activity log has the failed sign-in.
 7. With the provider's "Create accounts at first sign-in" off, a realm user with no account is
    refused, and no account appears. A local account named like a realm user makes that user's
-   sign-in refused, and the local account is left as it was.
+   sign-in refused, and the local account is left as it was. Each refusal, and each refused
+   callback of step 5, is in the activity log as a failed login attempt.
 8. With the provider's "Sync profile pictures" on, a user's picture follows the `picture` claim,
    which Keycloak's built-in `profile` scope fills from a user attribute named `picture`. Keycloak
    keeps only the attributes the realm's user profile declares, and this realm declares none

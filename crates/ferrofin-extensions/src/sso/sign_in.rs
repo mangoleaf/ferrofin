@@ -35,9 +35,14 @@
 //! looked up or created.
 //!
 //! A refusal is one page for the browser and one `warn` line naming the
-//! provider and a reason code: never the code, a token, the verifier, the
-//! cookie or a claim (B15). A failed check's page says nothing of why; a
-//! refusal about the account says what to ask an administrator.
+//! provider and a reason code. A sign-in's or Quick Connect sign-in's
+//! refusal, and any callback's that fails its checks, also writes the
+//! `AuthenticationFailed` activity entry a refused password sign-in writes,
+//! from the caller's address; a verified link flow's does not. The log line
+//! never holds the code, a token, the verifier, the cookie or a claim (B15);
+//! the entry holds one claim, the username a verified identity offered, else
+//! the provider's name. A failed check's page says nothing of why; a refusal
+//! about the account says what to ask an administrator.
 //!
 //! One cookie name serves every flow ([`flow_cookie_name`]: `__Host-`
 //! prefixed on an `https` public URL), so a browser holds one sign-in at a
@@ -433,6 +438,7 @@ impl SsoService {
     pub(super) async fn finish_sign_in(
         &self,
         key: &str,
+        client: IpAddr,
         callback: OidcCallback,
     ) -> Result<SsoReply, ServiceError> {
         self.ensure_enabled().await?;
@@ -441,33 +447,44 @@ impl SsoService {
         let public_url = self.public_url(&config).ok().flatten();
         // What the verified identity is for decides how the flow ends: each
         // purpose but a sign-in has its own arm, ending on its own page with
-        // no session.
-        let mut reply = match self.verify_callback(&provider, callback).await {
+        // no session. A refused sign-in is named by the name the identity
+        // offered, else by the provider: a callback that fails its checks
+        // has no identity.
+        let (refusal, name) = match self.verify_callback(&provider, callback).await {
             Ok((FlowPurpose::SignIn, identity, cookie)) => {
                 tracing::info!(oidc_provider = %key, "OIDC sign-in verified");
+                let name = identity.username.clone();
                 match self.sign_in_verified(&provider, identity, &cookie).await? {
                     // Keeps the cookie, the code's binding: the exchange
                     // clears it.
                     Ok(code) => return Ok(completion_page(&code, &cookie, public_url.as_deref())),
-                    Err(refusal) => refusal.refused(key),
+                    Err(refusal) => (refusal, name),
                 }
             }
             Ok((FlowPurpose::Link { user_id, session }, identity, _)) => {
-                self.link_verified(&provider, user_id, &session, identity)
-                    .await?
+                let mut reply = self
+                    .link_verified(&provider, user_id, &session, identity)
+                    .await?;
+                reply.set_cookies = cleared_flow_cookie(public_url.as_deref());
+                return Ok(reply);
             }
             Ok((FlowPurpose::QuickConnect, identity, cookie)) => {
+                let name = identity.username.clone();
                 match self
                     .quick_connect_verified(&provider, identity, &cookie, public_url.as_deref())
                     .await?
                 {
                     // Keeps the cookie, the confirmation's binding.
                     Ok(confirmation) => return Ok(confirmation),
-                    Err(refusal) => refusal.refused(key),
+                    Err(refusal) => (refusal, name),
                 }
             }
-            Err(refusal) => refusal.refused(key),
+            Err(refusal) => (refusal, None),
         };
+        let name = name.as_deref().filter(|name| !name.trim().is_empty());
+        self.failed_sign_in(name.unwrap_or(&provider.name), &client.to_string())
+            .await;
+        let mut reply = refusal.refused(key);
         reply.set_cookies = cleared_flow_cookie(public_url.as_deref());
         Ok(reply)
     }

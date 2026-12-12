@@ -221,19 +221,22 @@ pub trait SsoManager: Send + Sync {
     async fn start_oidc_sign_in(&self, key: &str, client: IpAddr)
     -> Result<SsoReply, ServiceError>;
 
-    /// Finishes the sign-in `callback` names, at the provider `key`. When
-    /// every check passes, the verified identity's account is the one linked
-    /// to its issuer and subject, else one created and linked when the
-    /// provider creates accounts, and the answer is the completion page: it
-    /// carries a one-time exchange code for that account, bound to the
-    /// flow cookie, which it keeps for the exchange, and its script
-    /// swaps the code at [`exchange_oidc_sign_in`](Self::exchange_oidc_sign_in)
-    /// and opens jellyfin-web signed in. A sign-in started with
+    /// Finishes the sign-in `callback` names, at the provider `key`, for the
+    /// browser at `client`. When every check passes, the verified identity's
+    /// account is the one linked to its issuer and subject, else one created
+    /// and linked when the provider creates accounts, and the answer is the
+    /// completion page: it carries a one-time exchange code for that account,
+    /// bound to the flow cookie, which it keeps for the exchange, and its
+    /// script swaps the code at
+    /// [`exchange_oidc_sign_in`](Self::exchange_oidc_sign_in) and opens
+    /// jellyfin-web signed in. A sign-in started with
     /// [`start_oidc_quick_connect`](Self::start_oidc_quick_connect) answers
     /// its confirmation page instead. With no account, a `403` page says
     /// what to ask an administrator; a failed check is the refusal page; both
-    /// clear the cookie. Either way the pending sign-in is used up. A link
-    /// flow's callback ends on its own page instead
+    /// clear the cookie. Either way the pending sign-in is used up, and a
+    /// refusal writes the `AuthenticationFailed` activity entry a refused
+    /// password sign-in does, from `client`. A link flow's verified callback
+    /// ends on its own page instead, with no entry
     /// ([`start_oidc_link`](Self::start_oidc_link)).
     ///
     /// [`ServiceError::NotFound`] as for
@@ -243,6 +246,7 @@ pub trait SsoManager: Send + Sync {
     async fn finish_oidc_sign_in(
         &self,
         key: &str,
+        client: IpAddr,
         callback: OidcCallback,
     ) -> Result<SsoReply, ServiceError>;
 

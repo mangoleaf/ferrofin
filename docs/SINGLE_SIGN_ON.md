@@ -175,8 +175,13 @@ never by name.
   Its authentication provider is **Single Sign-On**
   (`Ferrofin.SingleSignOn.SsoAuthenticationProvider`).
 - **The account rules of a password sign-in apply**: a disabled account, remote access, the
-  parental schedule, device access and the session limit refuse a sign-in with the reason. A
-  refused sign-in is in the activity log, and the sign-in page says why.
+  parental schedule, device access and the session limit refuse a sign-in with the reason, which
+  the sign-in page says.
+- **Every refused sign-in is in the activity log** (Dashboard → Activity) as a failed login
+  attempt, the entry a refused password sign-in writes: named by the user's name at the identity
+  provider (the username claim), or by the provider when its answer fails a check or has no
+  username, with the address it came from. After the callback, any refusal but the account rules'
+  (a used or expired code, for one) is in the server log only.
 
 **Passwords.** An account Single Sign-On created has a password no one knows: when it creates
 the account, Ferrofin stores the hash of a random secret and throws the secret away. Every

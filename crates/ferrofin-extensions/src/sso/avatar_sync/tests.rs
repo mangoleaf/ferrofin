@@ -17,7 +17,7 @@ use super::*;
 use crate::ldap_auth::provider::profile_image::FakeImages;
 use crate::profile_images::avatar_hash;
 use crate::sso::fake_idp::{FakeResponse, SUBJECT, USERINFO_PATH, USERNAME};
-use crate::sso::sign_in::tests::{Harness, PUBLIC_URL};
+use crate::sso::sign_in::tests::{CLIENT, Harness, PUBLIC_URL};
 
 /// A JPEG's first bytes, which an image sniffer takes for one.
 const JPEG: &[u8] = &[
@@ -522,7 +522,7 @@ async fn a_link_flow_never_asks_userinfo_for_the_picture() {
     let callback = harness.callback(&started).await;
     let page = harness
         .sso
-        .finish_oidc_sign_in("fake", callback)
+        .finish_oidc_sign_in("fake", CLIENT, callback)
         .await
         .expect("an answer");
     assert_eq!(page.status, 200, "{}", page.html);

@@ -355,7 +355,8 @@ async fn finish_oidc_sign_in(
     parts: Parts,
 ) -> Result<Response, ApiError> {
     let sso = configured_service(&state).await?;
-    if let Some(page) = sso.pace_oidc(OidcPacedRoute::Callback, state.client_address(&parts)) {
+    let client = state.client_address(&parts);
+    if let Some(page) = sso.pace_oidc(OidcPacedRoute::Callback, client) {
         return browser_reply(page);
     }
     let provider = sign_in_provider(provider)?;
@@ -383,7 +384,7 @@ async fn finish_oidc_sign_in(
         error: once("error"),
         flow_cookie: flow_cookie(sso.as_ref(), &parts.headers).await?,
     };
-    browser_reply(sso.finish_oidc_sign_in(&provider, callback).await?)
+    browser_reply(sso.finish_oidc_sign_in(&provider, client, callback).await?)
 }
 
 /// `POST /sso/oidc/exchange` — swaps the one-time code of a completion page

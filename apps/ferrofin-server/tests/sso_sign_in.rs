@@ -4,14 +4,16 @@
 //! authorization endpoint, the callback with the flow cookie start set, then
 //! the completion page's `POST /sso/oidc/exchange`. It ends with a token that
 //! opens an authenticated route; the same code again, and the callback
-//! without the cookie, are refused. Each account rule of a password sign-in
-//! refuses the exchange and writes the activity log, and that account refuses
-//! every password at `POST /Users/AuthenticateByName` without its lockout
-//! counter moving. It still does after a save of its user page gives it the
-//! default provider (the plugin disabled, every extension off, or an admin's
-//! choice), until an admin sets it a password. One address is paced (D23):
-//! past ten starts or thirty one-time values in a minute it gets a `429`
-//! page, and its own first sign-in is not pushed out.
+//! without the cookie, are refused, and the refused callback writes a
+//! failed-login entry from the caller's address. Each account rule of a
+//! password sign-in refuses the exchange and writes the activity log, and
+//! that account refuses every password at `POST /Users/AuthenticateByName`
+//! without its lockout counter moving. It still does after a save of its
+//! user page gives it the default provider (the plugin disabled, every
+//! extension off, or an admin's choice), until an admin sets it a password.
+//! One address is paced (D23): past ten starts or thirty one-time values in
+//! a minute it gets a `429` page, and its own first sign-in is not pushed
+//! out.
 
 #[path = "support/sso.rs"]
 mod sso;
@@ -250,10 +252,29 @@ async fn a_browser_signs_in_through_the_router_once_and_only_with_its_cookie() {
     assert_eq!(replayed.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text(replayed).await, "Sign-in failed. Try again.");
 
-    // Finished in another browser, without the cookie: no page, no code.
+    // Finished in another browser, without the cookie: no page, no code,
+    // and the failed sign-in in the activity log, from that browser.
     let (callback, _) = signed_in_at(&server, &fake).await;
-    let elsewhere = server.get(&callback, None).await;
+    let elsewhere = server
+        .send(
+            Request::builder()
+                .uri(&callback)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                    50_000,
+                )))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
     assert_eq!(elsewhere.status(), StatusCode::BAD_REQUEST);
+    let log = activity(&server).await;
+    assert_eq!(log[0].type_, "AuthenticationFailed", "{log:?}");
+    assert_eq!(log[0].name, "Failed login attempt from Fake");
+    assert_eq!(
+        log[0].short_overview.as_deref(),
+        Some("IP address: 198.51.100.9")
+    );
     // And a code posted without its cookie is refused.
     let (callback, cookie) = signed_in_at(&server, &fake).await;
     let code = exchange_code(&text(server.get(&callback, Some(&cookie)).await).await);
