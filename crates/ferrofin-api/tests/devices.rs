@@ -423,10 +423,13 @@ async fn get_devices_treats_an_all_zero_or_empty_user_id_as_absent() {
 }
 
 #[tokio::test]
-async fn get_devices_with_a_userless_api_key_lists_every_device() {
+async fn get_devices_hands_a_userless_api_key_to_the_manager_as_the_nil_id() {
     // An API key has no user: `RequestHelpers.GetUserId` yields `Guid.Empty`,
-    // and `DeviceManager.GetDevicesForUser` filters on nothing for it. Looking
-    // that id up instead answered `404` where Jellyfin lists every device.
+    // and `DeviceManager.GetDevicesForUser` filters on nothing for it. That
+    // check lives in the manager, where upstream has it (`device_manager.rs`
+    // reads the nil id as no user; `elevation.rs` `an_api_key_lists_every_device`
+    // runs it end to end), so the handler passes the nil caller through, not a
+    // 400 or a 404.
     let devices = Arc::new(StubDevices {
         known: vec![device("dev-1")],
         ..Default::default()
@@ -443,7 +446,10 @@ async fn get_devices_with_a_userless_api_key_lists_every_device() {
     );
     let (status, _) = call(app, "GET", "/Devices").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(devices.for_user.lock().unwrap().as_slice(), [None]);
+    assert_eq!(
+        devices.for_user.lock().unwrap().as_slice(),
+        [Some(Uuid::nil())]
+    );
 }
 
 #[tokio::test]
