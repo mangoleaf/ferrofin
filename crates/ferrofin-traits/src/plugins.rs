@@ -239,6 +239,13 @@ pub trait PluginManager: Send + Sync {
     /// Disables the plugin with the given id (persisted across restarts).
     async fn disable_plugin(&self, id: Uuid) -> Result<(), ServiceError>;
 
+    /// Whether `GET /Plugins` reports the plugin as `Restart`: an enable
+    /// turned it on since the start. In memory only, as upstream's
+    /// `LocalPlugin.RestartRequired`. The default reports none.
+    fn restart_required(&self, _id: Uuid) -> bool {
+        false
+    }
+
     /// Removes the plugin with the given id.
     ///
     /// Tier-1 plugins are compiled in and cannot be removed at runtime; the real
