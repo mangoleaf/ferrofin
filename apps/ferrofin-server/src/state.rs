@@ -1372,6 +1372,12 @@ pub async fn build_app_state(
             .with_image_processor(Arc::clone(&image_processor))
             .with_metadata_root(metadata_root.clone()),
     );
+    // One VAAPI device probe for trickplay and playback, as upstream keeps one
+    // set of device flags: each prober caches its own answers per render node.
+    let vaapi_prober = Arc::new(crate::vaapi_probe::VaapiProber::new(
+        ffmpeg.ffmpeg.clone(),
+        ffmpeg.capabilities.clone(),
+    ));
     // Kept concrete so the "Migrate Trickplay Image Location" task can call the
     // inherent `move_generated_library_trickplay_data` helper.
     let trickplay_impl = Arc::new(
@@ -1401,12 +1407,7 @@ pub async fn build_app_state(
                     Arc::clone(&config_trait),
                 )
                 // The VAAPI driver and Vulkan interop, as playback probes them.
-                .with_device_capabilities(Arc::new(
-                    crate::vaapi_probe::VaapiProber::new(
-                        ffmpeg.ffmpeg.clone(),
-                        ffmpeg.capabilities.clone(),
-                    ),
-                )),
+                .with_device_capabilities(Arc::clone(&vaapi_prober) as _),
             ),
             Arc::clone(&image_encoder) as _,
         )
@@ -3370,6 +3371,7 @@ pub async fn build_app_state(
         crate::media_encoding::MediaEncodingExtras {
             // Transcode logs resolve item/series/library names through the library.
             library: Some(me_library),
+            vaapi_prober: Some(vaapi_prober),
             virtual_folders: Some(Arc::clone(&virtual_folders)),
             trickplay: Some(me_trickplay),
             sessions: Some(me_sessions),

@@ -1730,10 +1730,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetVideoProcessingFilterParam, GetSwVidFilterChain, IsSwTonemapAvailable, \
                    the software fallbacks of GetNvidiaVidFilterChain, GetVaapiVidFilterChain and \
                    GetIntelVidFilterChain, and GetInputArgument, GetInputVideoHwaccelArgs and \
-                   GetMjpegEncoder as the trickplay job calls them. The vendor filter chains \
+                   GetMjpegEncoder as the trickplay job calls them. The VAAPI device's driver and \
+                   Vulkan interop those read come from the device probe the transcode planner \
+                   shares (apps/ferrofin-server vaapi_probe.rs VaapiProber, through \
+                   DeviceCapabilities and device_caps), compared with the VAAPI vendor block of \
+                   MediaEncoder.SetFFmpegPath. The vendor filter chains \
                    themselves are the transcode ports in encoding_helper/hw and are not part of \
                    this row",
-        date: "2026-11-03",
+        date: "2026-12-12",
         divergences: &[
             "The fps= sampler is emitted for every stream, where upstream's GetFramerateParam \
              emits none for a stream ffprobe read no frame rate for, or one whose rate is not \
@@ -1805,6 +1809,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              on, where upstream's GetFFmpegVersionInternal reads every such build as 4.4 and \
              passes -vsync, which ffmpeg 9 rejects, so no frame is made. Jellyfin bug not \
              ported (gl-1796).",
+            "The VAAPI device is probed when a job first uses it and cached per render node, \
+             where upstream's SetFFmpegPath probes it once at startup, so a device path changed \
+             from the dashboard takes effect without a restart (vaapi_probe.rs).",
         ],
     },
     VerifiedSubsystem {

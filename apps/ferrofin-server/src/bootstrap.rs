@@ -654,10 +654,10 @@ fn spawn_pool_sampler(db: &Database) {
 ///   the configuration manager is not built until `build_app_state` — and it is
 ///   mutable at runtime from the dashboard, so a value captured here could go
 ///   stale. [`crate::vaapi_probe`] therefore probes them lazily, once per
-///   device path, at the point of first VAAPI use, and the planner reads the
-///   result for each VAAPI job (`VaapiProber::capabilities`), so
-///   `is_vaapi_device_*` and `vaapi_vulkan_*` describe the configured device
-///   there.
+///   device path, at the point of first VAAPI use, and the playback planner and
+///   the trickplay extractor share one prober and read its result for each
+///   VAAPI job (`VaapiProber::capabilities`), so `is_vaapi_device_*` and
+///   `vaapi_vulkan_*` describe the configured device there.
 /// - The VideoToolbox AV1-decode probe is not an ffmpeg spawn at all: upstream
 ///   asks macOS directly through Objective-C. VideoToolbox is not a supported
 ///   accelerator (owner decision 2026-08-26), so no job reads it.

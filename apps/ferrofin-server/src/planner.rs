@@ -166,10 +166,10 @@ pub struct FerrofinStreamStatePlanner {
     subtitles: Arc<dyn SubtitleEncoder>,
     /// Resolves the VAAPI device's driver and Vulkan interop on first use.
     ///
-    /// Built here rather than injected because everything it needs — the
-    /// ffmpeg path and the boot capabilities — is already held, and it is
-    /// pure cache in front of a probe.
-    vaapi_prober: crate::vaapi_probe::VaapiProber,
+    /// The composition root shares one with the trickplay extractor
+    /// ([`Self::with_vaapi_prober`]), so a render node is probed once; `new`
+    /// builds its own from the ffmpeg path and boot capabilities it holds.
+    vaapi_prober: Arc<crate::vaapi_probe::VaapiProber>,
     /// Resolves item/series/library display names for a starting job (see
     /// `display_names`) so transcode logs name what they play.
     /// Optional: `None` (the composition unit test) leaves the names empty —
@@ -211,10 +211,10 @@ impl FerrofinStreamStatePlanner {
         subtitles: Arc<dyn SubtitleEncoder>,
     ) -> Self {
         Self {
-            vaapi_prober: crate::vaapi_probe::VaapiProber::new(
+            vaapi_prober: Arc::new(crate::vaapi_probe::VaapiProber::new(
                 std::path::PathBuf::from(encoder.encoder_path()),
                 encoding_helper.capabilities().clone(),
-            ),
+            )),
             media_sources,
             encoder,
             encoding_helper,
@@ -269,6 +269,14 @@ impl FerrofinStreamStatePlanner {
         library: Arc<dyn ferrofin_traits::library::LibraryManager>,
     ) -> Self {
         self.library = Some(library);
+        self
+    }
+
+    /// Uses `prober` for the VAAPI device, the one the trickplay extractor
+    /// shares, instead of the planner's own.
+    #[must_use]
+    pub fn with_vaapi_prober(mut self, prober: Arc<crate::vaapi_probe::VaapiProber>) -> Self {
+        self.vaapi_prober = prober;
         self
     }
 
