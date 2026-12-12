@@ -269,7 +269,8 @@ pub struct TmdbImage {
     pub community_rating: Option<f64>,
     /// The vote count backing the rating.
     pub vote_count: Option<i32>,
-    /// The ISO-639-1 language of the image, if tagged.
+    /// The ISO-639-1 language of the image, if tagged. TheMovieDb's own
+    /// candidates always carry one, `""` when untagged (`GetImageLanguage`).
     pub language: Option<String>,
 }
 
@@ -380,6 +381,108 @@ pub struct EpisodeDetails {
     pub vote_average: Option<f32>,
 }
 
+/// The TMDb episode group type (TMDbLib's `TvGroupType`) a series'
+/// `DisplayOrder` names, as `TmdbClientManager.GetSeriesGroupAsync` matches it
+/// (`TmdbClientManager.cs:184-192`, compared ordinally): `None` for an order TMDb has no
+/// group for (aired, blank, or one of TheTVDB's own), which is looked up as it
+/// is numbered.
+#[must_use]
+pub fn episode_group_type(display_order: &str) -> Option<u8> {
+    match display_order {
+        "originalAirDate" => Some(1),
+        "absolute" => Some(2),
+        "dvd" => Some(3),
+        "digital" => Some(4),
+        "storyArc" => Some(5),
+        "production" => Some(6),
+        "tv" => Some(7),
+        _ => None,
+    }
+}
+
+/// One of a series' episode groups (`/tv/episode_group/{id}`, TMDbLib's
+/// `TvGroupCollection`): TMDb's seasons of an order other than the aired one,
+/// which `TmdbClientManager.GetEpisodeAsync` maps an episode's numbers through
+/// (`TmdbClientManager.cs:286-297`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct EpisodeGroup {
+    groups: Option<Vec<EpisodeGroupSeason>>,
+}
+
+/// A season of an [`EpisodeGroup`] (TMDbLib's `TvGroup`); its order is 0 when
+/// TMDb leaves it out.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct EpisodeGroupSeason {
+    #[serde(default)]
+    order: i32,
+    episodes: Option<Vec<EpisodeGroupEpisode>>,
+}
+
+/// An episode of an [`EpisodeGroupSeason`] (TMDbLib's `TvGroupEpisode`): its
+/// place in the group (from 0) and its aired numbers, each 0 when TMDb leaves
+/// it out, as Newtonsoft leaves an `int`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct EpisodeGroupEpisode {
+    #[serde(default)]
+    order: i64,
+    #[serde(default)]
+    season_number: i32,
+    #[serde(default)]
+    episode_number: i32,
+}
+
+impl EpisodeGroup {
+    /// The aired season and episode numbers of each episode of season
+    /// `season` in this order numbered in `numbers`, by that number:
+    /// `GetEpisodeAsync` takes the first season whose `Order` is `season`,
+    /// then the first episode whose `Order` is the number less one ("Episode
+    /// order starts at 0"). A number it does not list keeps its own numbers.
+    #[must_use]
+    pub fn aired_numbers_in(
+        &self,
+        season: i32,
+        numbers: std::ops::RangeInclusive<i32>,
+    ) -> std::collections::BTreeMap<i32, (i32, i32)> {
+        let mut aired = std::collections::BTreeMap::new();
+        let episodes = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|group| group.order == season)
+            .and_then(|group| group.episodes.as_deref())
+            .unwrap_or_default();
+        for episode in episodes {
+            if let Some(number) = episode
+                .order
+                .checked_add(1)
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|n| numbers.contains(n))
+            {
+                aired
+                    .entry(number)
+                    .or_insert((episode.season_number, episode.episode_number));
+            }
+        }
+        aired
+    }
+
+    /// [`aired_numbers_in`](Self::aired_numbers_in) for one episode: `None`
+    /// when this order does not list it.
+    #[must_use]
+    pub fn aired_numbers(&self, season: i32, episode: i32) -> Option<(i32, i32)> {
+        self.aired_numbers_in(season, episode..=episode)
+            .remove(&episode)
+    }
+
+    /// What keeping the group weighs under `TmdbClientManager.CacheSizeLimit`:
+    /// `EstimateSize`'s `TvGroupCollection` arm, one plus its seasons
+    /// (`TmdbClientManager.cs:814`).
+    #[must_use]
+    pub fn estimate_size(&self) -> u64 {
+        u64::try_from(1 + self.groups.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX)
+    }
+}
+
 /// Full title metadata from `/movie|tv/{id}` (the detail-page fields).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TmdbDetails {
@@ -475,21 +578,47 @@ pub struct TmdbPerson {
 /// TMDB's person id (which keys the biography/headshot enrichment) and each
 /// credit's `SortOrder`.
 ///
+/// Every TMDB provider adds each credit through `MetadataResult.AddPerson`
+/// (`TmdbMovieProvider.cs:312,359`, `TmdbSeriesProvider.cs:240`,
+/// `TmdbSeasonProvider.cs:112,153`, `TmdbEpisodeProvider.cs:242,273,314`), so
+/// the credits are folded in order through [`add_person`]'s merge rules: a
+/// guest star with a cast entry's name and role is one credit, and so is a
+/// roleless credit beside the person's credit of the same kind.
+///
 /// [`PeopleEntity`]: ferrofin_db::entities::base_items::PeopleEntity
+/// [`add_person`]: crate::container_types::add_person
 #[must_use]
 pub fn people_entities(
     people: &[TmdbPerson],
 ) -> Vec<ferrofin_db::entities::base_items::PeopleEntity> {
-    people
-        .iter()
+    use crate::container_types::{PersonInfo, add_person};
+    const TMDB: &str = "Tmdb";
+    let mut merged = Vec::with_capacity(people.len());
+    for p in people {
+        let mut person = PersonInfo {
+            name: p.name.clone(),
+            role: p.role.clone(),
+            type_: ferrofin_model::data::PersonKind::from_stored(&p.person_type),
+            sort_order: p.sort_order,
+            image_url: p.profile_url.clone(),
+            ..PersonInfo::default()
+        };
+        // `if (actor.Id > 0) personInfo.SetProviderId(Tmdb, …)`.
+        if p.tmdb_id > 0 {
+            person.set_provider_id(TMDB, &p.tmdb_id.to_string());
+        }
+        add_person(&mut merged, person);
+    }
+    merged
+        .into_iter()
         .map(|p| ferrofin_db::entities::base_items::PeopleEntity {
             id: ferrofin_db::store::guid_to_db(uuid::Uuid::new_v4()),
-            name: p.name.clone(),
-            person_type: Some(p.person_type.clone()),
-            role: p.role.clone(),
-            primary_image_url: p.profile_url.clone(),
-            provider_id: Some(p.tmdb_id),
+            person_type: Some(p.type_.json_name().into_owned()),
+            provider_id: p.provider_ids.get(TMDB).and_then(|id| id.parse().ok()),
             sort_order: p.sort_order.map(i64::from),
+            name: p.name,
+            role: p.role,
+            primary_image_url: p.image_url,
         })
         .collect()
 }
@@ -540,8 +669,7 @@ pub struct TmdbTrailer {
 /// filter, ignoring case).
 fn youtube_trailers(videos: Option<VideosResults>) -> Vec<TmdbTrailer> {
     videos
-        .map(|v| v.results)
-        .unwrap_or_default()
+        .map_or_default(|v| v.results)
         .into_iter()
         .filter(|v| {
             v.site
@@ -985,7 +1113,7 @@ fn series_people(
     created_by: Option<Vec<CreatedByEntry>>,
     cfg: &crate::plugin_config::TmdbConfig,
 ) -> Vec<TmdbPerson> {
-    let aggregate = aggregate.map(|a| a.cast).unwrap_or_default();
+    let aggregate = aggregate.map_or_default(|a| a.cast);
     let (cast, crew) = credits.map_or_else(Default::default, |c| (c.cast, c.crew));
     let mut people = if aggregate.is_empty() {
         map_cast(cast, cfg)
@@ -1088,11 +1216,7 @@ fn map_cast(cast: Vec<CastEntry>, cfg: &crate::plugin_config::TmdbConfig) -> Vec
                 entry.id,
                 entry.profile_path.as_deref(),
                 entry.order,
-                entry
-                    .character
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default(),
+                entry.character.as_deref().map_or_default(str::trim),
                 cfg,
             )
         })
@@ -1281,28 +1405,32 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// Port of `TmdbUtils.GetImageLanguage`: the region (`iso_3166_1`) is appended
 /// only when it contradicts the requested region, so a `pt-PT` image for a
 /// `pt-BR` request returns `"pt-PT"` while an `en-US` image for an `en-US`
-/// request returns the plain request code.
+/// request returns the plain request code. An untagged image (TMDb's `xx`)
+/// is `""`, `string.Empty`, which the API answers as `"Language": ""`.
 fn get_image_language(
     image_language: Option<&str>,
     image_region: Option<&str>,
     request_language: Option<&str>,
-) -> Option<String> {
-    let lang = image_language.filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("xx"))?;
+) -> String {
+    let Some(lang) = image_language.filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("xx"))
+    else {
+        return String::new();
+    };
 
     let Some(request) = request_language.filter(|r| !r.is_empty()) else {
-        return Some(lang.to_owned());
+        return lang.to_owned();
     };
 
     let parts: Vec<&str> = request.split('-').collect();
     if parts.len() != 2 || !parts[0].eq_ignore_ascii_case(lang) {
-        return Some(lang.to_owned());
+        return lang.to_owned();
     }
 
     match image_region.filter(|r| !r.is_empty()) {
         Some(region) if !region.eq_ignore_ascii_case(parts[1]) => {
-            Some(format!("{}-{}", lang, region.to_uppercase()))
+            format!("{}-{}", lang, region.to_uppercase())
         }
-        _ => Some(request.to_owned()),
+        _ => request.to_owned(),
     }
 }
 
@@ -1487,6 +1615,45 @@ pub struct TmdbClient {
     image_root: Option<String>,
     /// The last `/person/{id}` response ([`person_response`](Self::person_response)).
     last_person: std::sync::Mutex<Option<CachedPerson>>,
+    /// The image part of TMDb's `/configuration` (`TMDbClient.Config`), kept
+    /// for the process once a fetch answered; a failed fetch is tried again
+    /// by the next caller, as `HasConfig` is set only by a fetch that answered
+    /// ([`client_image_configuration`](Self::client_image_configuration)).
+    client_config: tokio::sync::OnceCell<Option<ferrofin_model::dto::ConfigImageTypes>>,
+}
+
+/// TMDb's `/configuration` response (`TMDbLib.Objects.General.TMDbConfig`):
+/// only its images are read.
+#[derive(Debug, Deserialize)]
+struct ClientConfigResponse {
+    images: Option<ClientImagesResponse>,
+}
+
+/// The `images` member of TMDb's `/configuration`
+/// (`TMDbLib.Objects.General.ConfigImageTypes`, in TMDb's snake case).
+#[derive(Debug, Deserialize)]
+struct ClientImagesResponse {
+    base_url: Option<String>,
+    secure_base_url: Option<String>,
+    backdrop_sizes: Option<Vec<String>>,
+    logo_sizes: Option<Vec<String>>,
+    poster_sizes: Option<Vec<String>>,
+    profile_sizes: Option<Vec<String>>,
+    still_sizes: Option<Vec<String>>,
+}
+
+impl From<ClientImagesResponse> for ferrofin_model::dto::ConfigImageTypes {
+    fn from(images: ClientImagesResponse) -> Self {
+        Self {
+            backdrop_sizes: images.backdrop_sizes,
+            base_url: images.base_url,
+            logo_sizes: images.logo_sizes,
+            poster_sizes: images.poster_sizes,
+            profile_sizes: images.profile_sizes,
+            secure_base_url: images.secure_base_url,
+            still_sizes: images.still_sizes,
+        }
+    }
 }
 
 /// A `/person/{id}` response as [`TmdbClient::person_response`] keeps it.
@@ -1566,6 +1733,7 @@ impl TmdbClient {
             plugin: crate::plugin_config::ConfigSource::new(),
             image_root: None,
             last_person: std::sync::Mutex::default(),
+            client_config: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -1583,11 +1751,67 @@ impl TmdbClient {
     /// Read per call, the way `Plugin.Instance.Configuration` is: an admin
     /// saving the settings page changes the next lookup, with no restart. The
     /// read is a few hundred bytes off disk in front of a TMDB round trip.
+    ///
+    /// Once TMDb's client configuration was fetched, a configured image size
+    /// it does not list reads as the last size it lists
+    /// ([`keep_listed_sizes`](crate::plugin_config::TmdbConfig::keep_listed_sizes)):
+    /// upstream's `ValidatePreferences` resets it in the plugin's in-memory
+    /// configuration at that fetch.
     pub(crate) async fn settings(&self) -> crate::plugin_config::TmdbConfig {
         let mut cfg: crate::plugin_config::TmdbConfig =
             self.plugin.load(crate::builtin_plugins::TMDB.id).await;
         cfg.image_root.clone_from(&self.image_root);
+        if let Some(Some(images)) = self.client_config.get() {
+            cfg.keep_listed_sizes(images);
+        }
         cfg
+    }
+
+    /// `TmdbClientManager.GetClientConfiguration().Images`: the image part of
+    /// TMDb's client configuration, fetched from `/configuration` by the first
+    /// call and kept for the process (`EnsureClientConfigAsync`). `None` when
+    /// TMDb's configuration has no images.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError`](ferrofin_traits::error::ServiceError) when TMDb answers
+    /// with no configuration: the request failed, its status was not a success,
+    /// or its body did not decode (`TMDbClient.GetConfigAsync`'s "Unable to
+    /// retrieve configuration"). The next call asks again.
+    pub async fn client_image_configuration(
+        &self,
+    ) -> Result<Option<ferrofin_model::dto::ConfigImageTypes>, ferrofin_traits::error::ServiceError>
+    {
+        self.client_config
+            .get_or_try_init(|| self.fetch_client_configuration())
+            .await
+            .cloned()
+    }
+
+    /// One `/configuration` request ([`client_image_configuration`](Self::client_image_configuration)).
+    async fn fetch_client_configuration(
+        &self,
+    ) -> Result<Option<ferrofin_model::dto::ConfigImageTypes>, ferrofin_traits::error::ServiceError>
+    {
+        let failed = |why: &dyn std::fmt::Display| {
+            ferrofin_traits::error::ServiceError::backend(format!(
+                "could not retrieve TheMovieDb's configuration: {why}"
+            ))
+        };
+        let cfg: crate::plugin_config::TmdbConfig =
+            self.plugin.load(crate::builtin_plugins::TMDB.id).await;
+        let resp = self
+            .http
+            .get(format!("{}/configuration", self.base_url))
+            .query(&[("api_key", cfg.api_key(self.api_key.expose_secret()))])
+            .send_limited(&self.limiter)
+            .await
+            .map_err(|err| failed(&err))?;
+        if !resp.status().is_success() {
+            return Err(failed(&resp.status()));
+        }
+        let config: ClientConfigResponse = resp.counted_json().await.map_err(|err| failed(&err))?;
+        Ok(config.images.map(Into::into))
     }
 
     /// The TMDb settings page's `ImportSeasonName`: whether
@@ -1835,11 +2059,11 @@ impl TmdbClient {
                     height: image.height.filter(|_| original),
                     community_rating: image.vote_average,
                     vote_count: image.vote_count,
-                    language: get_image_language(
+                    language: Some(get_image_language(
                         image.iso_639_1.as_deref(),
                         image.iso_3166_1.as_deref(),
                         request_language,
-                    ),
+                    )),
                 })
             })
         };
@@ -2026,7 +2250,7 @@ impl TmdbClient {
                 );
                 // A backdrop with a language carries text — C#
                 // `ConvertToRemoteImageInfo` returns those as `Thumb`.
-                let image_type = if image_type == ImageType::Backdrop && language.is_some() {
+                let image_type = if image_type == ImageType::Backdrop && !language.is_empty() {
                     ImageType::Thumb
                 } else {
                     image_type
@@ -2039,7 +2263,7 @@ impl TmdbClient {
                     height: e.height.filter(|_| original),
                     community_rating: e.vote_average,
                     vote_count: e.vote_count,
-                    language,
+                    language: Some(language),
                 })
             })
         };
@@ -2153,11 +2377,11 @@ impl TmdbClient {
                     height: e.height.filter(|_| original),
                     community_rating: e.vote_average,
                     vote_count: e.vote_count,
-                    language: get_image_language(
+                    language: Some(get_image_language(
                         e.iso_639_1.as_deref(),
                         e.iso_3166_1.as_deref(),
                         request_language,
-                    ),
+                    )),
                 })
             })
             .collect()
@@ -2237,6 +2461,101 @@ impl TmdbClient {
                 .collect(),
             people: response.credits.map(|c| episode_people_from(c, &cfg)),
         })
+    }
+
+    /// `TmdbClientManager.GetSeriesGroupAsync` (`TmdbClientManager.cs:182-226`):
+    /// the episode group of series `tmdb_id` in its display order
+    /// `display_order`, the first TMDb lists of the type the order names
+    /// ([`episode_group_type`]), in `language`. An order that names no type
+    /// asks nothing.
+    ///
+    /// Upstream reads the series' groups off its `/tv/{id}` response, which
+    /// `GetSeriesAsync` asks with `episode_groups` appended; this asks
+    /// `/tv/{id}/episode_groups`, the same list, alone.
+    ///
+    /// `Ok(None)` when the order names no type, TMDb lists no group of it, or
+    /// either request is a 404 (TMDbLib's null): the episode keeps its own
+    /// numbers.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError`](ferrofin_traits::error::ServiceError) when a request
+    /// failed otherwise or its body did not decode, counted into the caller's
+    /// [`count_request_failures`](crate::rate_limit::count_request_failures)
+    /// scope: TMDbLib throws out of `GetEpisodeAsync` there, so the episode
+    /// gets no answer.
+    pub async fn episode_group(
+        &self,
+        tmdb_id: i64,
+        display_order: &str,
+        language: Option<&str>,
+    ) -> Result<Option<EpisodeGroup>, ferrofin_traits::error::ServiceError> {
+        #[derive(Deserialize)]
+        struct Groups {
+            results: Option<Vec<Listed>>,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            id: Option<String>,
+            #[serde(rename = "type")]
+            kind: Option<u8>,
+        }
+        let Some(kind) = episode_group_type(display_order) else {
+            return Ok(None);
+        };
+        let Some(groups) = self
+            .episode_group_get::<Groups>(
+                format!("{}/tv/{tmdb_id}/episode_groups", self.base_url),
+                language,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(id) = groups
+            .results
+            .into_iter()
+            .flatten()
+            .find(|group| group.kind == Some(kind))
+            .and_then(|group| group.id)
+        else {
+            return Ok(None);
+        };
+        // TMDb's own id, kept to one path segment.
+        let mut url = reqwest::Url::parse(&format!("{}/tv/episode_group", self.base_url))
+            .map_err(|_| episode_group_failed())?;
+        url.path_segments_mut()
+            .map_err(|()| episode_group_failed())?
+            .push(&id);
+        self.episode_group_get(url, language).await
+    }
+
+    /// One request of [`episode_group`](Self::episode_group): its body, or
+    /// `None` for a 404.
+    async fn episode_group_get<T: serde::de::DeserializeOwned>(
+        &self,
+        url: impl reqwest::IntoUrl,
+        language: Option<&str>,
+    ) -> Result<Option<T>, ferrofin_traits::error::ServiceError> {
+        let cfg = self.settings().await;
+        let req = self
+            .http
+            .get(url)
+            .query(&[("api_key", cfg.api_key(self.api_key.expose_secret()))]);
+        let resp = with_language(req, language)
+            .send_limited(&self.limiter)
+            .await
+            .map_err(|_| episode_group_failed())?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(episode_group_failed());
+        }
+        resp.counted_json()
+            .await
+            .map(Some)
+            .map_err(|_| episode_group_failed())
     }
 
     /// Resolves a TMDB id from an external id (`/find/{id}?external_source=`)
@@ -2592,11 +2911,11 @@ impl TmdbClient {
                     height: image.height.filter(|_| original),
                     community_rating: image.vote_average,
                     vote_count: image.vote_count,
-                    language: get_image_language(
+                    language: Some(get_image_language(
                         image.iso_639_1.as_deref(),
                         image.iso_3166_1.as_deref(),
                         request_language,
-                    ),
+                    )),
                 })
             })
             .collect()
@@ -2810,34 +3129,289 @@ fn year_from(date: Option<&str>) -> Option<i32> {
     date?.get(0..4)?.parse().ok()
 }
 
+/// A failed [`TmdbClient::episode_group`] request; the failure itself is
+/// already counted, and its URL carries the API key, so it names neither.
+fn episode_group_failed() -> ferrofin_traits::error::ServiceError {
+    ferrofin_traits::error::ServiceError::backend("TheMovieDb's episode group request failed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// TMDb's `/configuration`, as it answers it (abridged), with a poster size
+    /// no fixed list had.
+    const CLIENT_CONFIG: &str = r#"{"images": {
+        "base_url": "http://image.tmdb.org/t/p/",
+        "secure_base_url": "https://image.tmdb.org/t/p/",
+        "backdrop_sizes": ["w300", "w780", "w1280", "original"],
+        "logo_sizes": ["w45", "w92", "original"],
+        "poster_sizes": ["w92", "w2000", "original"],
+        "profile_sizes": ["w45", "h632", "original"],
+        "still_sizes": ["w92", "original"]
+    }, "change_keys": ["adult"]}"#;
+
+    /// A `200` with `body` as JSON, as [`MockServer::start_raw`] serves it.
+    ///
+    /// [`MockServer::start_raw`]: crate::mock_http::MockServer::start_raw
+    fn json_ok(body: &str) -> Vec<u8> {
+        crate::mock_http::MockServer::raw_ok("Content-Type: application/json\r\n", body.as_bytes())
+    }
+
+    /// `GetClientConfiguration`: the first call fetches `/configuration` and
+    /// the answer is kept for the process (`HasConfig`), mapped field by field.
+    #[tokio::test]
+    async fn the_client_configuration_is_fetched_once_and_kept() {
+        let server = crate::mock_http::MockServer::start_raw(vec![json_ok(CLIENT_CONFIG)]).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+
+        let images = client
+            .client_image_configuration()
+            .await
+            .expect("configuration")
+            .expect("images");
+        assert_eq!(
+            images.secure_base_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/")
+        );
+        assert_eq!(
+            images.base_url.as_deref(),
+            Some("http://image.tmdb.org/t/p/")
+        );
+        assert_eq!(
+            images.poster_sizes.as_deref(),
+            Some(["w92".to_owned(), "w2000".to_owned(), "original".to_owned()].as_slice())
+        );
+        assert_eq!(images.still_sizes.as_deref().map(<[String]>::len), Some(2));
+        let again = client.client_image_configuration().await.expect("kept");
+        assert_eq!(again, Some(images));
+        assert_eq!(server.requests(), 1);
+        assert!(
+            server.heads()[0].starts_with("get /configuration?"),
+            "{:?}",
+            server.heads()
+        );
+    }
+
+    /// A configuration TMDb answers without images is kept too: `Images` is
+    /// null and nothing is asked again.
+    #[tokio::test]
+    async fn a_configuration_without_images_is_kept_as_none() {
+        let server = crate::mock_http::MockServer::start_raw(vec![json_ok("{}")]).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+
+        assert_eq!(
+            client.client_image_configuration().await.expect("answered"),
+            None
+        );
+        assert_eq!(
+            client.client_image_configuration().await.expect("kept"),
+            None
+        );
+        assert_eq!(server.requests(), 1);
+    }
+
+    /// A fetch TMDb does not answer with a configuration fails
+    /// (`GetConfigAsync`'s "Unable to retrieve configuration"): an error
+    /// status or a body that does not decode. It is not kept: the next call
+    /// asks again.
     #[rstest::rstest]
-    #[case(Some("pt"), Some("BR"), Some("pt-BR"), Some("pt-BR"))]
-    #[case(Some("pt"), Some("PT"), Some("pt-BR"), Some("pt-PT"))]
-    #[case(Some("en"), Some("GB"), Some("en-US"), Some("en-GB"))]
-    #[case(Some("en"), Some("US"), Some("en-US"), Some("en-US"))]
-    #[case(Some("en"), None, Some("en-US"), Some("en-US"))]
-    #[case(Some("en"), Some("US"), Some("en"), Some("en"))]
-    #[case(Some("pt"), Some("PT"), Some("pt"), Some("pt"))]
-    #[case(Some("en"), Some("US"), Some("pt-BR"), Some("en"))]
-    #[case(Some("de"), Some("DE"), Some("en-US"), Some("de"))]
-    #[case(Some("xx"), Some("US"), Some("en-US"), None)]
-    #[case(Some(""), Some("US"), Some("en-US"), None)]
-    #[case(None, None, Some("en-US"), None)]
-    #[case(Some("en"), None, None, Some("en"))]
+    #[case::status(crate::mock_http::MockServer::raw_status("404 Not Found"))]
+    #[case::body(json_ok("not json"))]
+    #[tokio::test]
+    async fn a_failed_client_configuration_fetch_is_tried_again(#[case] failure: Vec<u8>) {
+        let server =
+            crate::mock_http::MockServer::start_raw(vec![failure, json_ok(CLIENT_CONFIG)]).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+
+        assert!(client.client_image_configuration().await.is_err());
+        assert!(
+            client
+                .client_image_configuration()
+                .await
+                .expect("answered")
+                .is_some()
+        );
+        assert_eq!(server.requests(), 2);
+    }
+
+    /// `ValidatePreferences`: once the configuration is fetched, a configured
+    /// size TMDb does not list reads as the last one it lists; a listed one and
+    /// an unset one stay. Before the fetch the configured sizes stand.
+    #[tokio::test]
+    async fn a_size_tmdb_does_not_list_reads_as_its_last_size_once_fetched() {
+        let server = crate::mock_http::MockServer::start_raw(vec![json_ok(CLIENT_CONFIG)]).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+        client.attach_plugin_manager(crate::plugin_config::tests_support::manager_with(
+            crate::builtin_plugins::TMDB.id,
+            br#"{"PosterSize": "w500", "BackdropSize": "w780"}"#.to_vec(),
+        ));
+
+        let before = client.settings().await;
+        assert_eq!(before.poster_size.as_deref(), Some("w500"));
+        client
+            .client_image_configuration()
+            .await
+            .expect("configuration");
+        let after = client.settings().await;
+        assert_eq!(
+            after.poster_size.as_deref(),
+            Some("original"),
+            "w500 is not listed"
+        );
+        assert_eq!(after.backdrop_size.as_deref(), Some("w780"), "listed");
+        assert_eq!(after.logo_size, None, "unset");
+    }
+
+    #[rstest::rstest]
+    #[case(Some("pt"), Some("BR"), Some("pt-BR"), "pt-BR")]
+    #[case(Some("pt"), Some("PT"), Some("pt-BR"), "pt-PT")]
+    #[case(Some("en"), Some("GB"), Some("en-US"), "en-GB")]
+    #[case(Some("en"), Some("US"), Some("en-US"), "en-US")]
+    #[case(Some("en"), None, Some("en-US"), "en-US")]
+    #[case(Some("en"), Some("US"), Some("en"), "en")]
+    #[case(Some("pt"), Some("PT"), Some("pt"), "pt")]
+    #[case(Some("en"), Some("US"), Some("pt-BR"), "en")]
+    #[case(Some("de"), Some("DE"), Some("en-US"), "de")]
+    #[case(Some("xx"), Some("US"), Some("en-US"), "")]
+    #[case(Some(""), Some("US"), Some("en-US"), "")]
+    #[case(None, None, Some("en-US"), "")]
+    #[case(Some("en"), None, None, "en")]
     fn image_language_region(
         #[case] image_language: Option<&str>,
         #[case] image_region: Option<&str>,
         #[case] request_language: Option<&str>,
-        #[case] expected: Option<&str>,
+        #[case] expected: &str,
     ) {
         assert_eq!(
             get_image_language(image_language, image_region, request_language),
-            expected.map(str::to_owned),
+            expected,
         );
+    }
+
+    /// `GetSeriesGroupAsync`'s table (`TmdbClientManager.cs:184-192`):
+    /// TMDbLib's `TvGroupType` values, matched ordinally; any other order
+    /// has no group.
+    #[rstest::rstest]
+    #[case("originalAirDate", Some(1))]
+    #[case("absolute", Some(2))]
+    #[case("dvd", Some(3))]
+    #[case("digital", Some(4))]
+    #[case("storyArc", Some(5))]
+    #[case("production", Some(6))]
+    #[case("tv", Some(7))]
+    #[case("Absolute", None)]
+    #[case("aired", None)]
+    #[case("alternate", None)]
+    #[case("", None)]
+    fn a_display_order_names_its_episode_group_type(
+        #[case] order: &str,
+        #[case] expected: Option<u8>,
+    ) {
+        assert_eq!(episode_group_type(order), expected);
+    }
+
+    /// `GetSeriesGroupAsync` takes the first group of the order's type the
+    /// series lists and fetches it in the lookup's language; an order with no
+    /// type asks nothing, and one TMDb lists no group of asks for no group.
+    #[tokio::test]
+    async fn an_episode_group_is_the_first_of_its_type_the_series_lists() {
+        let server = crate::mock_http::MockServer::start(vec![
+            (
+                "/tv/1399/episode_groups",
+                r#"{"results": [{"id": "dvd1", "type": 3}, {"id": "abs1", "type": 2},
+                    {"id": "abs2", "type": 2}]}"#
+                    .to_owned(),
+            ),
+            (
+                "/tv/episode_group/abs1",
+                r#"{"groups": [{"order": 1, "episodes": [
+                    {"order": 4, "season_number": 2, "episode_number": 1}]}]}"#
+                    .to_owned(),
+            ),
+        ])
+        .await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+
+        let group = client
+            .episode_group(1399, "absolute", Some("de-DE"))
+            .await
+            .expect("answered")
+            .expect("a group");
+        assert_eq!(group.aired_numbers(1, 5), Some((2, 1)));
+        assert_eq!(group.estimate_size(), 2);
+        assert_eq!(
+            server.query_values("/tv/episode_group/abs1", "language"),
+            ["de-DE"]
+        );
+        assert_eq!(
+            server.query_values("/tv/episode_group/abs2", "api_key"),
+            Vec::<String>::new(),
+            "only the first group of the type is asked"
+        );
+        assert_eq!(
+            client
+                .episode_group(1399, "storyArc", None)
+                .await
+                .expect("answered"),
+            None,
+            "no story-arc group"
+        );
+        assert_eq!(
+            client
+                .episode_group(1399, "aired", None)
+                .await
+                .expect("answered"),
+            None
+        );
+        assert_eq!(
+            server
+                .query_values("/tv/1399/episode_groups", "api_key")
+                .len(),
+            2,
+            "the aired order asks nothing"
+        );
+    }
+
+    /// A 404 for the list or the group is TMDbLib's null: no group, no
+    /// failure. Any other failed request fails the lookup and is counted:
+    /// TMDbLib throws out of `GetEpisodeAsync`.
+    #[rstest::rstest]
+    #[case::no_list(vec![crate::mock_http::MockServer::raw_status("404 Not Found")], false, 0)]
+    #[case::no_group(
+        vec![
+            json_ok(r#"{"results": [{"id": "abs1", "type": 2}]}"#),
+            crate::mock_http::MockServer::raw_status("404 Not Found"),
+        ],
+        false,
+        0
+    )]
+    #[case::refused(vec![crate::mock_http::MockServer::raw_status("401 Unauthorized")], true, 1)]
+    #[case::undecodable(
+        vec![
+            json_ok(r#"{"results": [{"id": "abs1", "type": 2}]}"#),
+            json_ok(r#"{"groups": "not a list"}"#),
+        ],
+        true,
+        1
+    )]
+    #[tokio::test]
+    async fn a_missing_group_is_none_and_a_failed_request_an_error(
+        #[case] responses: Vec<Vec<u8>>,
+        #[case] fails: bool,
+        #[case] failures: u32,
+    ) {
+        let server = crate::mock_http::MockServer::start_raw(responses).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+        let (group, counted) =
+            crate::rate_limit::count_request_failures(client.episode_group(1399, "absolute", None))
+                .await;
+        if fails {
+            assert!(group.is_err());
+        } else {
+            assert_eq!(group.expect("answered"), None);
+        }
+        assert_eq!(counted, failures);
     }
 
     /// A `200` whose body does not decode is a provider failure, not a
@@ -4076,6 +4650,108 @@ mod tests {
                 .is_some_and(|u| u.ends_with("/r1.jpg"))
         );
         assert_eq!(people[1].profile_url, None);
+    }
+
+    /// Every TMDB credit goes through `MetadataResult.AddPerson`
+    /// (`TmdbEpisodeProvider.cs:242,273,314`), so `PeopleHelper.AddPerson`'s
+    /// rules merge them: a guest star with a cast entry's name and role
+    /// promotes it, a roleless credit merges into the person's credit of the
+    /// same kind, and a credit with a role fills a roleless one. A second
+    /// character stays a credit of its own, a name is trimmed and a blank one
+    /// dropped (`Name = x.Name.Trim()`, `IsNullOrWhiteSpace`), and a merge
+    /// keeps the headshot, sort order and TMDB id it has when the newer credit
+    /// brings none (an id of 0 is none: `if (actor.Id > 0)`).
+    #[test]
+    fn people_entities_merge_credits_as_add_person_does() {
+        let person =
+            |id: i64, name: &str, kind: &str, role: Option<&str>, order: Option<i32>| TmdbPerson {
+                tmdb_id: id,
+                name: name.to_owned(),
+                person_type: kind.to_owned(),
+                role: role.map(str::to_owned),
+                sort_order: order,
+                profile_url: None,
+            };
+        let mut first = person(1, "Both Lists", "Actor", Some("Mayor"), Some(0));
+        first.profile_url = Some("https://image.tmdb.org/t/p/original/a.jpg".to_owned());
+        let rows = people_entities(&[
+            first,
+            person(2, "Roleless Later", "Actor", Some("Clerk"), Some(1)),
+            person(3, "Role Filled", "Actor", None, Some(2)),
+            person(5, "Two Parts", "Actor", Some("Twin A"), Some(3)),
+            person(5, "Two Parts", "Actor", Some("Twin B"), Some(4)),
+            person(6, "  Padded  ", "Actor", Some("Guard"), Some(5)),
+            person(7, "   ", "Actor", Some("Nobody"), Some(6)),
+            person(1, "both lists", "GuestStar", Some("mayor"), Some(510)),
+            person(2, "Roleless Later", "Actor", None, Some(511)),
+            person(3, "Role Filled", "Actor", Some("Barber"), Some(512)),
+            person(4, "Ep Director", "Director", Some("Director"), None),
+            person(0, "BOTH LISTS", "GuestStar", Some("Mayor"), None),
+            person(0, "No Id", "Actor", Some("Extra"), Some(7)),
+        ]);
+        let got: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}|{}|{}|{:?}|{:?}",
+                    r.name,
+                    r.person_type.as_deref().unwrap_or_default(),
+                    r.role.as_deref().unwrap_or_default(),
+                    r.sort_order,
+                    r.provider_id,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "Both Lists|GuestStar|Mayor|Some(510)|Some(1)",
+                "Roleless Later|Actor|Clerk|Some(511)|Some(2)",
+                "Role Filled|Actor|Barber|Some(512)|Some(3)",
+                "Two Parts|Actor|Twin A|Some(3)|Some(5)",
+                "Two Parts|Actor|Twin B|Some(4)|Some(5)",
+                "Padded|Actor|Guard|Some(5)|Some(6)",
+                "Ep Director|Director|Director|None|Some(4)",
+                "No Id|Actor|Extra|Some(7)|None",
+            ]
+        );
+        assert_eq!(
+            rows[0].primary_image_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/original/a.jpg")
+        );
+    }
+
+    /// An episode whose TMDB credits list one person in both its cast and its
+    /// guest stars, with the same character, keeps one `GuestStar` credit, as
+    /// Jellyfin stores it.
+    #[tokio::test]
+    async fn episode_cast_member_also_a_guest_star_is_one_credit() {
+        use crate::mock_http::MockServer;
+        let body = r#"{
+          "cast": [{"id": 1, "name": "Twice Billed", "character": "Mayor", "order": 0}],
+          "guest_stars": [{"id": 1, "name": "Twice Billed", "character": "Mayor", "order": 510}],
+          "crew": []
+        }"#;
+        let server =
+            MockServer::start(vec![("/episode/", format!(r#"{{"credits":{body}}}"#))]).await;
+        let client = TmdbClient::new().with_base_url(&server.base_url);
+        let people = client
+            .episode_extras_for_language(1399, 1, 1, None)
+            .await
+            .and_then(|extras| extras.people)
+            .expect("credits fetched");
+        let rows: Vec<_> = people_entities(&people)
+            .into_iter()
+            .map(|r| (r.name, r.person_type, r.role))
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                "Twice Billed".to_owned(),
+                Some("GuestStar".to_owned()),
+                Some("Mayor".to_owned())
+            )]
+        );
     }
 
     /// `TmdbUtils.MapCrewToPersonType` (v12.4) keys on the department AND

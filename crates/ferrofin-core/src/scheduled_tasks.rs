@@ -76,7 +76,9 @@ const SHUTDOWN_RUN_WAIT: Duration = Duration::from_secs(2);
 /// upstream's shutdown wait ([`SHUTDOWN_RUN_WAIT`]); whether it becomes a
 /// setting is the owner's call (gl-1710). Fix path for the limit itself:
 /// every body checks [`TaskProgress::stop_requested`] between its items
-/// (gl-1709).
+/// (gl-2005) and hands its token to each item's work (gl-2006: the
+/// Keyframe Extractor, the five library bodies, Update Plugins, Migrate
+/// Trickplay Image Location and the guide refresh's writes).
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// How long after startup an interval task that has **never completed** first
@@ -254,6 +256,63 @@ impl Registration {
     }
 }
 
+/// A run's length as `TaskCompletedLogger.ToUserFriendlyString` words it, in
+/// English whatever the culture ("1 hour and 2 minutes"): years of 365 days,
+/// months of 30, then days, hours, minutes and seconds, each only when at
+/// least 1, the seconds also when nothing else is.
+fn user_friendly_duration(span: chrono::TimeDelta) -> String {
+    const DAYS_IN_YEAR: i64 = 365;
+    const DAYS_IN_MONTH: i64 = 30;
+    let mut values = Vec::new();
+    let mut days = span.num_days();
+    if days >= DAYS_IN_YEAR {
+        values.push(value_string(days / DAYS_IN_YEAR, "year"));
+        days %= DAYS_IN_YEAR;
+    }
+    if days >= DAYS_IN_MONTH {
+        values.push(value_string(days / DAYS_IN_MONTH, "month"));
+        days %= DAYS_IN_MONTH;
+    }
+    if days >= 1 {
+        values.push(value_string(days, "day"));
+    }
+    // `TimeSpan.Hours`, `.Minutes`, `.Seconds`: truncated toward zero.
+    let hours = span.num_hours() % 24;
+    if hours >= 1 {
+        values.push(value_string(hours, "hour"));
+    }
+    let minutes = span.num_minutes() % 60;
+    if minutes >= 1 {
+        values.push(value_string(minutes, "minute"));
+    }
+    let seconds = span.num_seconds() % 60;
+    if seconds >= 1 || values.is_empty() {
+        values.push(value_string(seconds, "second"));
+    }
+    let last = values.len() - 1;
+    let mut out = String::new();
+    for (i, value) in values.iter().enumerate() {
+        if !out.is_empty() {
+            out.push_str(if i == last { " and " } else { ", " });
+        }
+        out.push_str(value);
+    }
+    out
+}
+
+/// `TaskCompletedLogger.CreateValueString`: `{0:#,##0} {1}`, the unit plural
+/// unless the value is 1.
+///
+/// shortcut: no thousands separator, which only a run of 1,000 years would
+/// show.
+fn value_string(value: i64, unit: &str) -> String {
+    if value == 1 {
+        format!("{value} {unit}")
+    } else {
+        format!("{value} {unit}s")
+    }
+}
+
 /// A task's `text` as it is shown: a core task's localization key in the
 /// ambient UI culture (upstream's `GetLocalizedString(key)`, which falls back
 /// to the server culture, then `en-US`, then the key), any other task's string
@@ -349,7 +408,8 @@ pub struct FerrofinTaskManager {
     localization: Arc<Mutex<Option<Arc<dyn ferrofin_traits::localization::LocalizationManager>>>>,
     /// Set by [`shutdown`](Self::shutdown): no run starts after it, and the
     /// scheduler fires nothing (upstream's disposed worker, its triggers
-    /// disposed). Written and read under the `tasks` lock.
+    /// disposed). Written and read under the `tasks` lock; the queue's drain
+    /// also reads it, where `claim` refusing is the guarantee.
     shut_down: Arc<AtomicBool>,
 }
 
@@ -528,6 +588,22 @@ fn unusable_trigger(trigger: &TaskTriggerInfo) -> bool {
     matches!(trigger.type_, TaskTriggerInfoType::Unrecognized(_))
         || (trigger.type_ == TaskTriggerInfoType::WeeklyTrigger
             && matches!(trigger.day_of_week, Some(DayOfWeek::Unrecognized(_))))
+}
+
+/// A trigger without the field its type needs, for which `GetTrigger` also
+/// throws an `ArgumentException`: a daily or weekly trigger with no
+/// `TimeOfDayTicks`, a weekly one with no `DayOfWeek`, an interval one with no
+/// `IntervalTicks`. Refused when saved; an adopted file's is kept and never
+/// fires (`ADOPTED_TRIGGER_FILE_DIVERGENCE` in the API's parity record).
+fn incomplete_trigger(trigger: &TaskTriggerInfo) -> bool {
+    match trigger.type_ {
+        TaskTriggerInfoType::DailyTrigger => trigger.time_of_day_ticks.is_none(),
+        TaskTriggerInfoType::WeeklyTrigger => {
+            trigger.time_of_day_ticks.is_none() || trigger.day_of_week.is_none()
+        }
+        TaskTriggerInfoType::IntervalTrigger => trigger.interval_ticks.is_none(),
+        TaskTriggerInfoType::StartupTrigger | TaskTriggerInfoType::Unrecognized(_) => false,
+    }
 }
 
 impl FerrofinTaskManager {
@@ -888,7 +964,9 @@ impl FerrofinTaskManager {
 
     /// Writes the `TaskFailed` activity entry for a failed run (best-effort,
     /// spawned — recording never blocks on the write). Only `Failed` outcomes
-    /// are logged, matching upstream's `TaskCompletedLogger`.
+    /// are logged, matching upstream's `TaskCompletedLogger`, whose text is in
+    /// the server UI culture: the task's name, the run's length, and the error
+    /// with its details on the next line.
     fn log_failed_task(&self, result: &TaskResult) {
         if result.status != TaskCompletionStatus::Failed {
             return;
@@ -896,11 +974,25 @@ impl FerrofinTaskManager {
         let Some(activity) = lock(&self.activity).clone() else {
             return;
         };
+        let localization = self.localizer();
+        let running_time = user_friendly_duration(result.end_time_utc - result.start_time_utc);
+        // `string.Join(Environment.NewLine, vals)` of the non-empty messages.
+        let overview = [&result.error_message, &result.long_error_message]
+            .into_iter()
+            .filter_map(|message| message.as_deref().filter(|m| !m.is_empty()))
+            .collect::<Vec<_>>()
+            .join("\n");
         let entry = ferrofin_traits::activity::ActivityLogCreate {
-            name: format!("{} failed", result.name.clone().unwrap_or_default()),
+            name: localization.format_server_localized(
+                "ScheduledTaskFailedWithName",
+                &[result.name.as_deref().unwrap_or_default()],
+            ),
             type_: "TaskFailed".to_owned(),
             severity: ferrofin_model::activity::LogLevel::Error,
-            overview: result.error_message.clone(),
+            overview: Some(overview),
+            short_overview: Some(
+                localization.format_server_localized("LabelRunningTimeValue", &[&running_time]),
+            ),
             ..Default::default()
         };
         let task = result.key.clone().unwrap_or_default();
@@ -987,23 +1079,44 @@ impl FerrofinTaskManager {
     }
 
     /// `TaskManager.ExecuteQueuedTasks`, run where a run completes: takes every
-    /// remembered request, keeps the first for each task, and starts those
-    /// tasks that are idle. It runs in the completing worker's context, so a
+    /// remembered request, keeps the first for each task (a later request
+    /// from another trigger takes a library change's place), and starts
+    /// those tasks that are idle. It runs in the completing worker's context, so a
     /// started run inherits that worker's culture scope like upstream's.
+    ///
+    /// A request for a task that is still busy stays queued for the end of
+    /// the run holding it, which drains again. Upstream drops it, which loses
+    /// it whenever this drain is not that run's: another task's run ended, or
+    /// a newer run took the task between the finished run going Idle and this
+    /// drain (a Live TV write's guide refresh, a library change's scan).
     fn drain_busy_queue(&self) {
         let mut queue = lock(&self.busy_queue);
+        // Nothing starts after a shutdown; dropped here, its refusals stay out of the log.
+        if self.shut_down.load(Ordering::Acquire) {
+            queue.clear();
+            return;
+        }
         let mut requests: Vec<QueuedRun> = Vec::new();
         while let Some(request) = queue.pop_front() {
-            if requests.iter().all(|(key, ..)| *key != request.0) {
-                requests.push(request);
+            match requests.iter_mut().find(|(key, ..)| *key == request.0) {
+                None => requests.push(request),
+                // A library change's run scans only what library changes
+                // asked for, so it never stands in for another trigger's run,
+                // which scans every library and takes those changes with it.
+                Some(kept) if kept.1 == LIBRARY_CHANGE_TRIGGER => *kept = request,
+                Some(_) => {}
             }
         }
         for (key, trigger, max_runtime_ticks) in requests {
-            let idle = lock(&self.tasks)
-                .get(&key)
-                .is_some_and(|reg| reg.state == TaskState::Idle);
-            if idle && let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
-                tracing::warn!(task = key, %error, "queued task failed to start");
+            let state = lock(&self.tasks).get(&key).map(|reg| reg.state);
+            match state {
+                Some(TaskState::Idle) => {
+                    if let Err(error) = self.queue_with_trigger(&key, trigger, max_runtime_ticks) {
+                        tracing::warn!(task = key, %error, "queued task failed to start");
+                    }
+                }
+                Some(_) => queue.push_back((key, trigger, max_runtime_ticks)),
+                None => {}
             }
         }
     }
@@ -1033,9 +1146,10 @@ impl FerrofinTaskManager {
     /// Starts the named task in the background, returning as soon as it is
     /// [`Running`](TaskState::Running).
     ///
-    /// Port of `TaskManager.QueueScheduledTask` (the `StartTask` HTTP path and
-    /// the scheduler's trigger path): the caller gets an immediate answer while
-    /// the task runs to completion on a spawned tokio task — so the dashboard
+    /// Port of `TaskManager.Execute`, the `StartTask` HTTP path's: it starts an
+    /// idle task and refuses a running one (the scheduler's trigger path
+    /// queues behind a running task instead). The caller gets an immediate
+    /// answer while the task runs to completion on a spawned tokio task — so the dashboard
     /// sees the `Running` state (and live progress) for the task's real
     /// duration. Failures are recorded on the task's last result (they have no
     /// caller to propagate to).
@@ -1050,8 +1164,20 @@ impl FerrofinTaskManager {
         self.queue_with_trigger(key, "api", None)
     }
 
+    /// `LibraryManager.QueueLibraryScan`: queues the "Scan Media Library"
+    /// task for a library change, which starts it now or, while it runs,
+    /// once that run ends. The run scans what the library changes asked for
+    /// ([`RefreshLibraryTask`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`queue`](Self::queue), except that a running task queues the run.
+    pub(crate) fn queue_library_change(&self) -> Result<(), ServiceError> {
+        self.queue_scheduled(RefreshLibraryTask::KEY, LIBRARY_CHANGE_TRIGGER, None)
+    }
+
     /// [`queue`](Self::queue) with an explicit `trigger` tag recorded on the
-    /// run's root span (`api` / `schedule` / `startup`).
+    /// run's root span (`api` / `schedule` / `startup` / `library_change`).
     ///
     /// The run gets its **own** root span (never parented under a request — a
     /// background unit of work per RULES_LOGGING); `.instrument()` makes the
@@ -1070,6 +1196,7 @@ impl FerrofinTaskManager {
         let key_owned = key.to_owned();
         let start = Utc::now();
         let span = tracing::info_span!(
+            parent: None,
             "scheduled_task",
             task = %key_owned,
             trigger,
@@ -1128,7 +1255,8 @@ impl FerrofinTaskManager {
             .get_mut(key)
             .ok_or_else(|| ServiceError::not_found(format!("scheduled task {key}")))?;
         // A run that is stopping still holds the task (upstream's
-        // `CurrentCancellationTokenSource` is set until it returns).
+        // `CurrentCancellationTokenSource` is set until it returns). This is
+        // `claim`'s only `InvalidInput`: `start_task` answers it as success.
         if reg.state != TaskState::Idle {
             return Err(ServiceError::invalid_input(format!(
                 "scheduled task {key} is already running"
@@ -1252,7 +1380,8 @@ impl FerrofinTaskManager {
                 .collect()
         };
         // `claim` refusing is the guarantee; clearing the queue (and the
-        // sweep's early return) keeps those refusals out of the log.
+        // sweep's and the drain's early returns) keeps those refusals out of
+        // the log.
         lock(&self.busy_queue).clear();
         // Every run is cancelled before any is waited on, so the runs stop
         // together rather than one wait after another. The token goes after
@@ -1326,15 +1455,25 @@ impl FerrofinTaskManager {
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError::NotFound`] if no task has that key.
+    /// Returns [`ServiceError::NotFound`] if no task has that key,
+    /// [`ServiceError::InvalidInput`] if a trigger is one upstream's
+    /// `GetTrigger` cannot build (nothing is saved), or
+    /// [`ServiceError::Backend`] if the save fails.
     pub fn set_triggers(
         &self,
         key: &str,
         triggers: &[TaskTriggerInfo],
     ) -> Result<(), ServiceError> {
-        if triggers.iter().any(unusable_trigger) {
-            return Err(ServiceError::backend(
-                "unrecognized task trigger type or weekday",
+        // `GetTrigger`'s `ArgumentException`, a 400 through upstream's
+        // `ExceptionMiddleware`. Upstream saves the list first, so the file
+        // it rejects is what it loads next; nothing is saved here.
+        if triggers
+            .iter()
+            .any(|trigger| unusable_trigger(trigger) || incomplete_trigger(trigger))
+        {
+            return Err(ServiceError::invalid_input(
+                "a trigger has no type a task trigger can be built from, or lacks the time, \
+                 weekday or interval its type needs",
             ));
         }
         if !lock(&self.tasks).contains_key(key) {
@@ -1739,17 +1878,26 @@ fn wall_clock_occurrence<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> DateTim
     }
 }
 
+/// The trigger tag of a "Scan Media Library" run a library change queued
+/// ([`FerrofinTaskManager::queue_library_change`]).
+pub(crate) const LIBRARY_CHANGE_TRIGGER: &str = "library_change";
+
 /// The "Scan Media Library" task — port of `RefreshMediaLibraryTask`.
 ///
-/// Its [`execute`](ScheduledTask::execute) runs the same library scan as
-/// `POST /Library/Refresh` (`LibraryManager::queue_library_scan`). The `Key` is
-/// Jellyfin's well-known `"RefreshLibrary"`, so jellyfin-web's dashboard "Scan
-/// all libraries" button (which starts the task by that key) drives it.
+/// Its [`execute`](ScheduledTask::execute) scans every library, as
+/// `POST /Library/Refresh` does through it, except in a run a library change
+/// queued (`LibraryManager::queue_library_scan` and `_scoped`), which scans
+/// what the changes asked for. The `Key` is Jellyfin's well-known
+/// `"RefreshLibrary"`, so jellyfin-web's dashboard "Scan all libraries"
+/// button (which starts the task by that key) drives it.
 pub struct RefreshLibraryTask {
     library: Arc<dyn ferrofin_traits::library::LibraryManager>,
 }
 
 impl RefreshLibraryTask {
+    /// The task's key, Jellyfin's `RefreshLibrary`.
+    pub const KEY: &str = "RefreshLibrary";
+
     /// Builds the task over the library-manager seam it scans through.
     #[must_use]
     pub fn new(library: Arc<dyn ferrofin_traits::library::LibraryManager>) -> Self {
@@ -1762,7 +1910,7 @@ impl RefreshLibraryTask {
 #[async_trait]
 impl ScheduledTask for RefreshLibraryTask {
     fn key(&self) -> &str {
-        "RefreshLibrary"
+        Self::KEY
     }
     fn name(&self) -> &str {
         "TaskRefreshLibrary"
@@ -1800,19 +1948,30 @@ impl ScheduledTask for RefreshLibraryTask {
         // progress, until the scan's first report.
         progress.report(0.0);
         let sink = progress.clone();
-        let trigger = ferrofin_traits::library::ScanTrigger::from_task_trigger(progress.trigger());
+        let report: ferrofin_traits::library::ScanProgressSink =
+            Arc::new(move |percent| sink.report(percent));
+        // A library change's run scans what the changes asked for: one new
+        // library alone, or every library.
+        let scan = if progress.trigger() == LIBRARY_CHANGE_TRIGGER {
+            self.library.run_requested_library_scans(Some(report))
+        } else {
+            let trigger =
+                ferrofin_traits::library::ScanTrigger::from_task_trigger(progress.trigger());
+            self.library.run_library_scan(trigger, Some(report))
+        };
         // A stop withdraws the run's wait, and a scan nobody else waits for
-        // stops at its next item. The run ends before that item does, which
-        // upstream's waits for (fix path: gl-1709); the scan queue starts the
+        // stops at its next item. The run waits for that scan to end, so it
+        // stays Cancelling until then, as upstream's does until
+        // `ValidateMediaLibraryInternal` returns; the scan queue starts the
         // next scan after it.
         let finished = progress
             .cancel_token()
-            .unless_cancelled(
-                self.library
-                    .run_library_scan(trigger, Some(Arc::new(move |percent| sink.report(percent)))),
-            )
+            .unless_cancelled(scan)
             .await
             .transpose()?;
+        if finished.is_none() {
+            self.library.stopped_scan_ended().await;
+        }
         // Stopped by the task's own stop, by the library manager's own
         // shutdown or refused (already shut down): cancelled, not completed.
         // A host shutdown never gets here: the task registry's `shutdown`
@@ -1880,9 +2039,16 @@ impl ferrofin_traits::tasks::TaskManager for FerrofinTaskManager {
     }
 
     async fn start_task(&self, task_id: &str) -> Result<(), ServiceError> {
-        // The HTTP path queues (C# QueueScheduledTask): the request returns as
-        // soon as the task is Running; the dashboard tracks state from there.
-        self.queue(&self.resolve_id(task_id)?)
+        // `TaskManager.Execute`, not `QueueScheduledTask`: the run starts now
+        // and the request returns as soon as the task is Running; the
+        // dashboard tracks state from there. Nothing waits behind a running
+        // task. A task already running or stopping keeps its run: upstream's
+        // `Execute` starts one whose `ExecuteInternal` throws
+        // `InvalidOperationException` unobserved, and `StartTask` answers 204.
+        match self.queue(&self.resolve_id(task_id)?) {
+            Err(ServiceError::InvalidInput(_)) => Ok(()),
+            other => other,
+        }
     }
 
     async fn cancel_task(&self, task_id: &str) -> Result<(), ServiceError> {
@@ -2089,6 +2255,10 @@ mod tests {
         }
         assert_eq!(*seen.lock().unwrap(), vec!["", "api"]);
         assert_eq!(ScanTrigger::from_task_trigger("api"), ScanTrigger::Api);
+        assert_eq!(
+            ScanTrigger::from_task_trigger(crate::scheduled_tasks::LIBRARY_CHANGE_TRIGGER),
+            ScanTrigger::Api
+        );
         assert_eq!(
             ScanTrigger::from_task_trigger("startup"),
             ScanTrigger::Startup
@@ -2454,6 +2624,68 @@ mod tests {
         }
     }
 
+    /// `TaskCompletedLogger`'s entry is in the server UI culture: the name is
+    /// `ScheduledTaskFailedWithName`, the short overview `LabelRunningTimeValue`
+    /// over the run's length in English words, and the overview the error and
+    /// its details (`LongErrorMessage`) on two lines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_runs_entry_is_in_the_server_culture_with_its_running_time_and_details() {
+        let mgr = FerrofinTaskManager::new();
+        let activity = Arc::new(RecordingActivity::default());
+        mgr.set_activity_manager(activity.clone());
+        mgr.set_localization_manager(Arc::new(
+            crate::localization_manager::LocalizationManager::new("US").with_ui_culture("de"),
+        ));
+        mgr.register(Arc::new(ChainedFailureTask));
+
+        mgr.run_now("chained").await.expect_err("the body fails");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let entry = loop {
+            if let Some(entry) = crate::scheduled_tasks::lock(&activity.entries).first() {
+                break entry.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TaskFailed entry never written"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(entry.name, "Chained Task ist fehlgeschlagen");
+        assert_eq!(
+            entry.overview.as_deref(),
+            Some(
+                "guide refresh failed\ncould not read the guide\n\
+                 connection refused: https://guide.example"
+            )
+        );
+        let short = entry.short_overview.expect("running time");
+        assert!(
+            short == "Laufzeit: 0 seconds" || short == "Laufzeit: 1 second",
+            "{short}"
+        );
+    }
+
+    /// `TaskCompletedLogger.ToUserFriendlyString`, worked through its C# for
+    /// each case (Jellyfin ships no test of it).
+    #[rstest::rstest]
+    #[case::nothing(0, "0 seconds")]
+    #[case::one_second(1, "1 second")]
+    #[case::seconds(59, "59 seconds")]
+    #[case::a_minute_and_a_second(61, "1 minute and 1 second")]
+    #[case::an_hour_alone(3_600, "1 hour")]
+    #[case::three_parts(3_661, "1 hour, 1 minute and 1 second")]
+    #[case::two_hours_no_seconds(7_320, "2 hours and 2 minutes")]
+    #[case::a_day(86_400, "1 day")]
+    #[case::months_of_thirty_days(86_400 * 61, "2 months and 1 day")]
+    #[case::years_of_365_days(86_400 * 400 + 7_200, "1 year, 1 month, 5 days and 2 hours")]
+    #[case::a_clock_set_back(-5, "-5 seconds")]
+    fn a_runs_length_is_worded_as_upstream_words_it(#[case] seconds: i64, #[case] expected: &str) {
+        assert_eq!(
+            super::user_friendly_duration(chrono::TimeDelta::seconds(seconds)),
+            expected
+        );
+    }
+
     /// A task whose body panics, after waiting for its gate when it has one.
     struct PanickingTask {
         runs: Arc<AtomicU32>,
@@ -2737,6 +2969,25 @@ mod tests {
         (mgr, runs, gate)
     }
 
+    /// gl-2018: `StartTask` on a running task answers 204 and starts nothing,
+    /// as upstream's `Execute` starts a run that throws out of sight.
+    #[tokio::test]
+    async fn starting_a_running_task_succeeds_and_keeps_its_one_run() {
+        use ferrofin_traits::tasks::TaskManager as _;
+
+        let (mgr, runs, gate) = counted_gated();
+        let id = mgr.get("counted-gated").unwrap().id.expect("id");
+        mgr.start_task(&id).await.expect("started");
+        wait_for_runs(&runs, 1).await;
+        mgr.start_task(&id)
+            .await
+            .expect("already running is not an error");
+        gate.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "no second run");
+        assert_eq!(mgr.get("counted-gated").unwrap().state, TaskState::Idle);
+    }
+
     /// `TaskManager.QueueScheduledTask`: a request for a busy task is
     /// remembered, coalesced per task, and started when the run completes.
     #[tokio::test]
@@ -2744,7 +2995,8 @@ mod tests {
         let (mgr, runs, gate) = counted_gated();
         mgr.queue("counted-gated").expect("started");
         wait_for_runs(&runs, 1).await;
-        // The explicit (StartTask) path still refuses a running task.
+        // `queue` still refuses a running task; `start_task` answers that
+        // refusal as success.
         assert!(matches!(
             mgr.queue("counted-gated"),
             Err(ServiceError::InvalidInput(_))
@@ -2791,6 +3043,27 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1, "nothing starts beside it");
         wait_for_runs(&runs, 2).await;
         assert_eq!(mgr.get("counted-gated").unwrap().state, TaskState::Running);
+        gate.notify_one();
+    }
+
+    /// A busy task's request waits for that task's own run to end: another
+    /// task's run ending first drains the queue without dropping it.
+    #[tokio::test]
+    async fn a_busy_tasks_request_outlasts_another_tasks_run_ending() {
+        let (mgr, runs, gate) = counted_gated();
+        mgr.register(Arc::new(CountingTask {
+            runs: Arc::new(AtomicU32::new(0)),
+            fail: false,
+            hidden: false,
+        }));
+        mgr.queue("counted-gated").expect("started");
+        wait_for_runs(&runs, 1).await;
+        mgr.queue_scheduled("counted-gated", "schedule", None)
+            .expect("queued");
+        mgr.run_now("counting").await.expect("the other task's run");
+
+        gate.notify_one();
+        wait_for_runs(&runs, 2).await;
         gate.notify_one();
     }
 
@@ -2883,7 +3156,9 @@ mod tests {
             fail: false,
             hidden: false,
         }));
-        mgr.queue("counting").expect("queued");
+        // Queued from inside a request (`POST /ScheduledTasks/Running/{id}`,
+        // a library change), the run is still a trace of its own.
+        tracing::info_span!("request").in_scope(|| mgr.queue("counting").expect("queued"));
 
         // Drive the spawned run to completion so its span closes and exports.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2909,6 +3184,11 @@ mod tests {
         assert_eq!(attrs.get("task").map(String::as_str), Some("counting"));
         assert_eq!(attrs.get("trigger").map(String::as_str), Some("api"));
         assert_eq!(attrs.get("outcome").map(String::as_str), Some("completed"));
+        assert_eq!(
+            span.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID,
+            "a root span, never the request's child"
+        );
     }
 
     /// `ScheduledTaskWorker.Cancel` only asks: the task reads `Cancelling`
@@ -3426,16 +3706,63 @@ mod tests {
             },
             TaskTriggerInfo {
                 type_: TaskTriggerInfoType::WeeklyTrigger,
+                time_of_day_ticks: Some(0),
                 day_of_week: Some(ferrofin_model::dto::DayOfWeek::Unrecognized(99)),
                 ..TaskTriggerInfo::default()
             },
+            // gl-2018: `GetTrigger`'s other `ArgumentException`s, the fields
+            // each trigger type needs.
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::DailyTrigger,
+                ..TaskTriggerInfo::default()
+            },
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::WeeklyTrigger,
+                day_of_week: Some(ferrofin_model::dto::DayOfWeek::Monday),
+                ..TaskTriggerInfo::default()
+            },
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::WeeklyTrigger,
+                time_of_day_ticks: Some(0),
+                ..TaskTriggerInfo::default()
+            },
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::IntervalTrigger,
+                ..TaskTriggerInfo::default()
+            },
         ] {
-            assert!(mgr2.set_triggers("counting", &[trigger]).is_err());
+            // An `ArgumentException`: a 400 upstream, not a server error.
+            assert!(matches!(
+                mgr2.set_triggers("counting", &[trigger]),
+                Err(ServiceError::InvalidInput(_))
+            ));
             assert_eq!(
                 mgr2.get("counting").expect("info").triggers[0].interval_ticks,
                 Some(42)
             );
         }
+
+        // What jellyfin-web's trigger dialog saves is accepted.
+        let complete = [
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::DailyTrigger,
+                time_of_day_ticks: Some(36_000_000_000),
+                ..TaskTriggerInfo::default()
+            },
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::WeeklyTrigger,
+                time_of_day_ticks: Some(0),
+                day_of_week: Some(ferrofin_model::dto::DayOfWeek::Sunday),
+                ..TaskTriggerInfo::default()
+            },
+            TaskTriggerInfo {
+                type_: TaskTriggerInfoType::StartupTrigger,
+                ..TaskTriggerInfo::default()
+            },
+        ];
+        mgr2.set_triggers("counting", &complete)
+            .expect("complete triggers");
+        assert_eq!(mgr2.get("counting").expect("info").triggers.len(), 3);
 
         // A missing task is NotFound.
         assert!(matches!(

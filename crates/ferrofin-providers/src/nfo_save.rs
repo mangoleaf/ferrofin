@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::container_types::{MetadataResult, PersonInfo};
 use crate::xbmc::{
-    config::NfoConfiguration,
+    config::{NfoConfiguration, NfoConfigurationFile},
     item::{NfoBaseItem, NfoItemKind},
     saver,
 };
@@ -42,6 +42,16 @@ fn person_kind(person: &PeopleEntity) -> ferrofin_model::data::PersonKind {
 }
 
 type SaveLocks = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The saved `xbmcmetadata` options' file, `{config}/xbmcmetadata.json`.
+fn options_path(configuration: &dyn ServerConfigurationManager) -> PathBuf {
+    PathBuf::from(
+        configuration
+            .application_paths()
+            .configuration_directory_path(),
+    )
+    .join("xbmcmetadata.json")
+}
 
 /// Whether the Nfo saver is enabled for `row` at `MetadataEdit`: upstream's
 /// `isSavingMetadata` (`ProviderManager.GetMetadataSavers(item,
@@ -87,6 +97,9 @@ pub struct NfoSaver {
     /// Brackets the files written beside the media (`ILibraryMonitor`).
     /// `None` in unit tests.
     self_writes: Option<Arc<dyn SelfWriteGuard>>,
+    /// The saved `xbmcmetadata` options as `GetNfoConfiguration()` reads
+    /// them, without an await, for the user-data consumer's selection check.
+    selection: NfoConfigurationFile,
 }
 
 impl NfoSaver {
@@ -101,6 +114,7 @@ impl NfoSaver {
         configuration: Arc<dyn ServerConfigurationManager>,
     ) -> Self {
         Self {
+            selection: NfoConfigurationFile::new(options_path(configuration.as_ref())),
             items,
             persistence,
             people,
@@ -153,14 +167,29 @@ impl NfoSaver {
         let Some(row) = self.items.retrieve_item(item_id).await? else {
             return Ok(());
         };
-        let Some(path) = policy::save_path(&row) else {
+        self.save_read(item_id, &row, update).await
+    }
+
+    /// [`save`](Self::save) for an item whose row the caller has just read
+    /// (`read`), so the savers of one save share that read. It only gates:
+    /// the row is read again under the file's lock, and that one is written.
+    ///
+    /// # Errors
+    /// As [`save`](Self::save).
+    pub async fn save_read(
+        &self,
+        item_id: Uuid,
+        read: &BaseItemEntity,
+        update: ItemUpdateType,
+    ) -> Result<(), ServiceError> {
+        let Some(path) = policy::save_path(read) else {
             return Ok(());
         };
         // `IsSaverEnabledForItem` asks the saver first (`saver.IsEnabledFor(
         // item, updateType)`, `ProviderManager.cs:868`), and no option makes it
         // write what the update type refuses: a scan's `MetadataImport` of
         // anything but a season with its `season.nfo`.
-        if policy::kind(&row).is_some_and(|kind| policy::update_refused(kind, update, &path)) {
+        if policy::kind(read).is_some_and(|kind| policy::update_refused(kind, update, &path)) {
             return Ok(());
         }
         let lock = {
@@ -298,12 +327,7 @@ impl NfoSaver {
     }
 
     async fn options(&self) -> Result<XbmcMetadataOptions, ServiceError> {
-        let path = PathBuf::from(
-            self.configuration
-                .application_paths()
-                .user_configuration_directory_path(),
-        )
-        .join("named/xbmcmetadata.json");
+        let path = options_path(self.configuration.as_ref());
         match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| ServiceError::backend(format!("read NFO options: {error}"))),
@@ -337,12 +361,7 @@ impl NfoSaver {
             .await?
             .remove(&id)
             .unwrap_or_default();
-        let credits = self
-            .people
-            .get_people_batch(&[id])
-            .await?
-            .remove(&id)
-            .unwrap_or_default();
+        let credits = crate::metadata_merge::stored_people(self.people.as_ref(), id, row).await?;
         let actor_images = if save_images {
             self.actor_primary_images(&credits).await?
         } else {
@@ -549,8 +568,12 @@ impl ferrofin_traits::library::UserDataSaveListener for NfoSaver {
         ) {
             return Ok(());
         }
-        let options = self.options().await?;
-        if options
+        // Read before the first await, as upstream's handler reads
+        // `GetNfoConfiguration().UserId`: `notify_saved` runs the rest in a
+        // detached task, by when the selection may have changed.
+        if self
+            .selection
+            .current()
             .user_id
             .as_deref()
             .is_none_or(|selected| selected.trim().is_empty())

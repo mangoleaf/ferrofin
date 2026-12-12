@@ -408,7 +408,7 @@ fn answer(target: &str) -> Option<String> {
         let episode = |n: u32| {
             format!(
                 r#"{{"id": {n}, "episode_number": {n}, "season_number": 1, "name": "{title} episode {n}",
-                    "overview": "Episode {n} of {title}.", "air_date": "2010-01-0{n}", "vote_average": 7.5, "credits": {{"cast":[],"crew":[]}}, "external_ids": {{"imdb_id":"tt900{n}","tvdb_id":900{n}}}, "videos": {{"results":[]}}}}"#
+                    "overview": "Episode {n} of {title}.", "air_date": "2010-01-0{n}", "vote_average": 7.5, "credits": {{"cast":[],"crew":[]}}, "external_ids": {{"imdb_id":"tt900{n}","tvdb_id":300{n}}}, "videos": {{"results":[]}}}}"#
             )
         };
         let external_ids = if *title == "Harbor" {
@@ -472,13 +472,6 @@ fn tvdb(rest: &str) -> Option<String> {
             r#"{{"data":{{"id":{HARBOR_TVDB},"name":"Harbor","overview":"TVDB's Harbor.",
                 "characters":[{{"personName":"Tess Tvdb","peopleType":"Actor","name":"Keeper"}}]}}}}"#
         ));
-    }
-    if rest == format!("series/{HARBOR_TVDB}/episodes/official") {
-        return Some(
-            r#"{"data":{"episodes":[{"id":3001,"seasonNumber":1,"number":1},
-                {"id":3002,"seasonNumber":1,"number":2}]}}"#
-                .to_owned(),
-        );
     }
     let n = rest
         .strip_prefix("episodes/300")?
@@ -621,9 +614,7 @@ esac
 
 /// The lines of a stub's call log (none before its first call).
 fn lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|s| s.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).map_or_default(|s| s.lines().map(str::to_owned).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -897,7 +888,7 @@ impl Writes {
 
     /// How an item is named in the write log: its path under the media root
     /// (`live/Lantern/Season 01`), which tells two "Season 1" rows apart, or
-    /// `Type:Name` for an item outside it (a person, a genre, a year).
+    /// `Type:Name` for an item outside it (a person, a genre).
     fn key(&self, path: Option<&str>, name: Option<&str>, kind: Option<&str>) -> String {
         let root = format!("{}/", self.media.display());
         match path.and_then(|p| p.strip_prefix(&root)) {
@@ -937,12 +928,13 @@ impl Writes {
     }
 
     /// Moves the `BaseItems` row named `name`'s `DateLastSaved` ten minutes
-    /// into the past (in the server's own `datetime_to_db` format).
+    /// into the past, to a whole second, written as the server's own
+    /// `datetime_to_db` writes one (no fraction).
     async fn backdate_last_saved(&self, name: &str) {
         self.assert_quiet("before the backdate").await;
         let done = sqlx::query(
             r#"UPDATE "BaseItems"
-               SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes') || '.0000000'
+               SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes')
                WHERE "Name" = ?1"#,
         )
         .bind(name)
@@ -1897,8 +1889,10 @@ async fn rows(h: &Harness) {
     // Every provider the Shows library ticks runs, one after the other
     // (`ExecuteRemoteProviders`): TheTVDB after TheMovieDb, for Harbor and
     // each of its episodes. It resolves Harbor by the TVDB id TMDB's answer
-    // carried, never by a search (`MergeNewData`); the Live library, TMDB
-    // only, never reaches it.
+    // carried, and each episode by the Tvdb id TMDB's episode answer carried
+    // (`MergeNewData`; plugin `v24` takes the lookup's own id first, the
+    // series' listing only without one), never by a search; the Live
+    // library, TMDB only, never reaches it.
     let the_tvdb = of(&first.requests, "tvdb");
     assert!(
         the_tvdb
@@ -1915,6 +1909,10 @@ async fn rows(h: &Harness) {
     assert!(
         the_tvdb.iter().all(|r| !r.contains("/tvdb/search")),
         "row 1: TVDB looked Harbor up by the id TMDB found {the_tvdb:?}"
+    );
+    assert!(
+        the_tvdb.iter().all(|r| !r.contains("/episodes/official")),
+        "row 1: TVDB fetched each episode by the id TMDB found {the_tvdb:?}"
     );
     // Alpha's artwork and its cast member: the person refreshed from TMDb,
     // and both images downloaded.
@@ -2770,15 +2768,25 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
     assert_eq!(std::fs::read(&french).unwrap(), b"existing French subtitle");
     let id = h.id(&movie).await;
     let streams = h.get(&format!("/Items/{id}?Fields=MediaStreams")).await;
-    assert_eq!(
-        streams["MediaStreams"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|s| s["Type"] == "Subtitle")
-            .count(),
-        2
-    );
+    // The download joins the probe's streams as the probe orders them, the
+    // external subtitles first (`AddExternalSubtitlesAsync`'s rescan, gl-1641).
+    let mut subtitles: Vec<_> = streams["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Subtitle")
+        .map(|s| s["Index"].as_i64().unwrap())
+        .collect();
+    subtitles.sort_unstable();
+    assert_eq!(subtitles, [0, 1], "{streams}");
+    let video: Vec<_> = streams["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Video")
+        .map(|s| s["Index"].as_i64().unwrap())
+        .collect();
+    assert_eq!(video, [2], "{streams}");
 
     for mode in ["Default", "FullRefresh"] {
         let mark = h.mark().await;
@@ -3177,7 +3185,7 @@ fn assert_full_pass(seen: &Seen, movies: f64, keys: &[String], row: &str) {
             && written
                 .iter()
                 .all(|w| w == "movies" || w.starts_with("movies/") || w.contains(':')),
-        "row {row}: the three movies, the location (and their people, genres, years) {written:?}"
+        "row {row}: the three movies, the location (and their people, genres) {written:?}"
     );
 }
 

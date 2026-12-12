@@ -799,8 +799,6 @@ pub(crate) async fn get_items(
         return Ok(Json(empty_page(&internal)));
     }
 
-    let mut result = state.library.query_items(&internal).await?;
-    sort_items_by_request(&internal, &mut result.items);
     // The requested `Fields` plus the four image/user-data toggles (an
     // `EnableImageTypes=Primary,Backdrop` browse must not answer with a
     // `Logo` tag, and `ImageTypeLimit=1` caps the backdrops).
@@ -814,6 +812,11 @@ pub(crate) async fn get_items(
     {
         options.fields.push(ItemFields::Tags);
     }
+    if let Some(next_up) = next_up_view_result(&state, &internal, &options).await? {
+        return Ok(Json(next_up));
+    }
+    let mut result = state.library.query_items(&internal).await?;
+    sort_items_by_request(&internal, &mut result.items);
     // A playlist's or box set's own listing is its linked children
     // (`Folder.GetItemsInternal` → `GetChildren` → `GetLinkedChildren(user)`),
     // which upstream resolves with every field loaded; a recursive listing is
@@ -845,6 +848,88 @@ pub(crate) async fn get_items(
         Some(result.start_index),
         Some(result.total_record_count),
         dtos,
+    )))
+}
+
+/// `UserViewBuilder.GetTvNextUp` (`UserViewBuilder.cs:345-361`, v12.4): a TV
+/// view's Next Up sub-view lists the user's next-up queue under the folder the
+/// view stands for (`UserView.GetItemsInternal`'s display parent, else its
+/// parent, when it is a folder; else the view), through
+/// `TVSeriesManager.GetNextUp` with `NextUpQuery`'s own defaults (no date
+/// cutoff, no resumable or rewatched episodes) and the request's paging. With
+/// no user upstream's `NextUpQuery.User` is null and the request fails with a
+/// 400. `None` for any other browse.
+///
+/// It is answered here rather than by the library manager's builder because
+/// the next-up queue comes back as DTOs ([`TvSeriesManager`](ferrofin_traits::tv::TvSeriesManager)).
+async fn next_up_view_result(
+    state: &AppState,
+    internal: &InternalItemsQuery,
+    options: &DtoOptions,
+) -> Result<Option<QueryResult<BaseItemDto>>, ApiError> {
+    use ferrofin_model::data::CollectionType;
+    if internal.parent_type != Some(BaseItemKind::UserView) || !internal.item_ids.is_empty() {
+        return Ok(None);
+    }
+    let Some(view) = internal.known_parent_row() else {
+        return Ok(None);
+    };
+    if CollectionType::from_item_data(view.data.as_deref(), "ViewType")
+        != Some(CollectionType::Tvnextup)
+    {
+        return Ok(None);
+    }
+    let Some(user) = internal.user.as_ref() else {
+        return Err(ApiError::BadRequest("Error processing request.".to_owned()));
+    };
+    let user_id = user_uuid(user)?;
+    let shown = view
+        .data
+        .as_deref()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .and_then(|data| {
+            data.get("DisplayParentId")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .filter(|id| !id.is_nil())
+        .or_else(|| {
+            view.parent_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .filter(|id| !id.is_nil())
+        });
+    let parent_id = match shown {
+        Some(id)
+            if state
+                .library
+                .get_item_by_id(id)
+                .await?
+                .is_some_and(|row| row.is_folder) =>
+        {
+            id
+        }
+        _ => internal.parent_id,
+    };
+    let next_up = state
+        .tv_series
+        .get_next_up(
+            &ferrofin_traits::tv::NextUpQuery {
+                user_id,
+                parent_id: Some(parent_id),
+                start_index: internal.start_index,
+                limit: internal.limit,
+                enable_image_types: options.image_types.clone(),
+                enable_total_record_count: true,
+                ..ferrofin_traits::tv::NextUpQuery::default()
+            },
+            options,
+        )
+        .await?;
+    Ok(Some(QueryResult::new(
+        Some(internal.start_index.unwrap_or(0)),
+        Some(next_up.total_record_count),
+        next_up.items,
     )))
 }
 
@@ -885,18 +970,26 @@ async fn whitelists_tags(
 /// the plain `parentId=<view>` browse jellyfin-web sends and the
 /// `IncludeItemTypes=Playlist` one), not only the playlists the folder holds.
 /// So the listing is re-rooted at the user root, as the typed browse is
-/// ([`redirect_container_browse`]). With no user (an API key without
-/// `userId`, [`resolve_user_or_api_key`]) upstream lists the folder's own
-/// children only, and so does this.
+/// ([`redirect_container_browse`]).
+///
+/// With no user (an API key without `userId`, [`resolve_user_or_api_key`]),
+/// `PlaylistsFolder.GetItemsInternal` (v12.4 PlaylistsFolder.cs:37-43) turns
+/// the listing into the folder's own children by `ParentId`, whatever their
+/// `AncestorIds` rows, and still only its playlists. A browse typed exactly
+/// `[Playlist]` never reaches the folder: the controller's
+/// `linkedChildAncestorIds` block re-roots it to the user root first (the
+/// folder's collection type is the target's own), so it lists every playlist.
 fn list_playlists_folder_as_playlists(internal: &mut InternalItemsQuery) {
     if matches!(
         internal.parent_type,
         Some(BaseItemKind::PlaylistsFolder | BaseItemKind::ManualPlaylistsFolder)
     ) {
-        internal.recursive = true;
+        let at_user_root =
+            internal.user.is_some() || internal.include_item_types == [BaseItemKind::Playlist];
+        internal.recursive = at_user_root;
         internal.include_item_types = vec![BaseItemKind::Playlist];
         internal.user_root_children = false;
-        if internal.user.is_some() {
+        if at_user_root {
             reroot_to_user_root(internal);
         }
     }
@@ -2321,9 +2414,10 @@ mod tests {
         assert!(!answer(UserPolicy::default(), api_key, other).await);
     }
 
-    /// A browse under either spelling of the playlists folder becomes a
+    /// A user's browse under either spelling of the playlists folder becomes a
     /// recursive `[Playlist]` listing from the user root (so it is
-    /// post-filtered per user); any other parent is left as asked.
+    /// post-filtered per user); one with no user lists the folder's own
+    /// playlists; any other parent is left as asked.
     #[test]
     fn a_playlists_folder_browse_lists_its_playlists_recursively() {
         for (parent, rewritten) in [
@@ -2353,14 +2447,40 @@ mod tests {
                 (rewritten, rewritten, !rewritten, rewritten),
                 "{parent:?}"
             );
-            // With no user the folder keeps its own playlists only.
+            // With no user the folder lists its own children, not recursively:
+            // `PlaylistsFolder.GetItemsInternal`'s no-user arm.
             let mut anonymous = InternalItemsQuery {
                 parent_id,
                 parent_type: parent,
+                include_item_types: vec![BaseItemKind::Audio],
+                user_root_children: true,
                 ..InternalItemsQuery::default()
             };
             list_playlists_folder_as_playlists(&mut anonymous);
-            assert_eq!(anonymous.parent_id, parent_id, "{parent:?}");
+            assert_eq!(
+                (
+                    anonymous.parent_id,
+                    anonymous.recursive,
+                    anonymous.include_item_types == [BaseItemKind::Playlist],
+                    anonymous.user_root_children,
+                ),
+                (parent_id, false, rewritten, !rewritten),
+                "{parent:?}"
+            );
+            // A browse typed exactly `[Playlist]` is the controller's re-root:
+            // every playlist, from the user root, with or without a user.
+            let mut typed = InternalItemsQuery {
+                parent_id,
+                parent_type: parent,
+                include_item_types: vec![BaseItemKind::Playlist],
+                ..InternalItemsQuery::default()
+            };
+            list_playlists_folder_as_playlists(&mut typed);
+            assert_eq!(
+                (typed.recursive, typed.parent_id.is_nil()),
+                (rewritten, rewritten),
+                "{parent:?}"
+            );
         }
     }
 
