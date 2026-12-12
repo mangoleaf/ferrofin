@@ -12,9 +12,15 @@ for 1.4.0 and earlier predate this format, and 1.4.1's notes sit in the 1.4.0 se
 
 Ferrofin's own database upgrades in place: start the new version against the same data directory
 and its migrations run on boot. Back up the data directory before a major-version upgrade. If you
-skip releases, read the section of every release you skip. Adopting a Jellyfin database is
-one-way: going back to Jellyfin means restoring the `jellyfin.db.pre-ferrofin` copy taken at
-adoption.
+skip releases, read the section of every release you skip.
+
+Adopting a Jellyfin database migrates it in place, and Jellyfin is not guaranteed to open it
+again: never start Jellyfin on it. There are two ways back to Jellyfin, with their steps and what
+is and is not tested in [Going back to Jellyfin](INSTALL.md#going-back-to-jellyfin). One is
+`ferrofin-server export-jellyfin` (Ferrofin 1.6.0 or later): it copies a stopped data directory,
+without changing it, into a new one that Jellyfin 12.4's docker image starts on, and lists what
+it leaves behind in a loss report. The other is restoring the `jellyfin.db.pre-ferrofin` copy
+taken at adoption, which loses everything done in Ferrofin since.
 
 ### Kubernetes: stop the old pod first for heavy migrations
 
