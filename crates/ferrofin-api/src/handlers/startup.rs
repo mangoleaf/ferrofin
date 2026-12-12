@@ -78,7 +78,10 @@ struct StartupUserDto {
 
 /// `POST /Startup/Complete` — mark the startup wizard complete.
 ///
-/// Port of `StartupController.CompleteWizard`.
+/// Port of `StartupController.CompleteWizard`, on [`run_detached`]'s task, so a
+/// client that hangs up does not stop the synchronous action's save.
+///
+/// [`run_detached`]: crate::handlers::run_detached
 #[utoipa::path(
     post,
     path = "/Startup/Complete",
@@ -89,9 +92,8 @@ async fn complete_wizard(
     State(state): State<AppState>,
     FirstTimeSetupOrElevated(_): FirstTimeSetupOrElevated,
 ) -> Result<StatusCode, ApiError> {
-    let mut config = (*state.config.configuration().await?).clone();
-    config.is_startup_wizard_completed = true;
-    state.config.update_configuration(&config).await?;
+    crate::handlers::run_detached(async move { state.config.complete_startup_wizard().await })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

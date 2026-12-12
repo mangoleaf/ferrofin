@@ -250,6 +250,9 @@ pub struct WiredApp {
     /// The base URL this lifetime mounts, redirects to and advertises
     /// (`base_url::resolve`); empty for none.
     pub base_url: String,
+    /// The concrete configuration manager behind `state.config`, for the
+    /// listeners the composition root registers once the boot checks have run.
+    pub configuration: Arc<FerrofinServerConfigurationManager>,
 }
 
 /// The concrete [`LifecycleController`] for the running server.
@@ -1399,7 +1402,14 @@ pub async fn build_app_state(
                 .with_hardware(
                     Arc::new(ffmpeg.capabilities.clone()),
                     Arc::clone(&config_trait),
-                ),
+                )
+                // The VAAPI driver and Vulkan interop, as playback probes them.
+                .with_device_capabilities(Arc::new(
+                    crate::vaapi_probe::VaapiProber::new(
+                        ffmpeg.ffmpeg.clone(),
+                        ffmpeg.capabilities.clone(),
+                    ),
+                )),
             ),
             Arc::clone(&image_encoder) as _,
         )
@@ -3669,6 +3679,7 @@ pub async fn build_app_state(
         task_manager,
         https,
         base_url,
+        configuration: config_mgr,
     })
 }
 
