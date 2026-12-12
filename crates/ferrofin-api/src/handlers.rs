@@ -6107,7 +6107,12 @@ pub const VERIFIED: &[Verified] = &[
                set_cache_path and set_internal_metadata_path) → the listeners, for \
                ConfigurationUpdated's subscribers: ApplicationHost.OnConfigurationUpdated \
                (ferrofin-server tls.rs CertificatePathCheck for ValidateSslCertificate; commit's \
-               IsPortAuthorized for the port check), \
+               IsPortAuthorized for the port check), LibraryManager.ConfigurationUpdated and \
+               RecordConfigurationValues (ferrofin-server lib.rs wizard_change_scan_listener, \
+               registered by serve_once after ensure_startup_wizard_integrity, which queues \
+               queue_library_scan on its own task when IsStartupWizardCompleted changes: a \
+               RefreshLibrary task run through FerrofinTaskManager::queue_library_change, \
+               QueueLibraryScan's QueueScheduledTask), \
                LocalizationManager.OnConfigurationUpdated (none needed: \
                localization_manager.rs reads UICulture on each call) and \
                ProviderManager.OnConfigurationUpdated (none needed: there is no provider-list \
@@ -6117,12 +6122,10 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             "A stored IsStartupWizardCompleted = true is kept whatever the body says, read \
          under the save lock so a save that raced the completion cannot clear it either: no \
-         save re-opens the anonymous first-time-setup routes of a server that is set up. \
-         Upstream's ReplaceConfiguration stores the posted value (owner decision \
-         2026-12-12).",
-            "A save that changes IsStartupWizardCompleted queues no library scan, where \
-         upstream's LibraryManager.ConfigurationUpdated runs QueueLibraryScan. Fix path: \
-         gl-2053.",
+         save re-opens the anonymous first-time-setup routes of a server that is set up, and \
+         none queues the library scan upstream's LibraryManager.ConfigurationUpdated queues \
+         when a save clears the flag. Upstream's ReplaceConfiguration stores the posted value (owner \
+         decision 2026-12-12).",
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
             SERVER_CONFIGURATION_LISTENERS_FIRST,
             SERVER_CONFIGURATION_FOLDERS,
@@ -6147,7 +6150,7 @@ pub const VERIFIED: &[Verified] = &[
          remote access), 404 and 500 bodies are Ferrofin's error shape, where upstream \
          sends an empty 401 and 403 and its exception middleware's text/plain \"Error processing request.\". Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",
@@ -9201,7 +9204,13 @@ pub const VERIFIED: &[Verified] = &[
                save lock) → commit (SaveConfiguration: the folders and the write as POST \
                /System/Configuration's row traces them, MetadataPath and CachePath validated \
                only when changed, which they are not here, as SaveConfiguration validates \
-               neither) → that row's listeners → 204",
+               neither) → that row's listeners, among them lib.rs wizard_change_scan_listener, \
+               whose QueueLibraryScan scans the libraries the web wizard added without a \
+               refresh → 204. The boot's ensure_startup_wizard_integrity completes the wizard \
+               before the listener is registered, so its change scans nothing; upstream's \
+               queued handler for it races TaskManager.AddTasks, logging that \
+               QueueScheduledTask found no task when it runs first and scanning when it runs \
+               after",
         date: "2026-12-12",
         divergences: &[
             "The flag is set on the document read under the save lock, so a server \
@@ -9209,9 +9218,6 @@ pub const VERIFIED: &[Verified] = &[
          CompleteWizard sets the flag on the live document and then saves whatever document \
          is live, so a ReplaceConfiguration between its two statements is stored without the \
          flag. Jellyfin bug not ported.",
-            "Completing queues no library scan, so the libraries the web wizard added (without \
-         a refresh) wait for the scheduled scan; upstream's LibraryManager.ConfigurationUpdated \
-         runs QueueLibraryScan when the flag changes. Fix path: gl-2053.",
             SERVER_CONFIGURATION_FOLDERS,
             SERVER_CONFIGURATION_DEFAULT_CACHE,
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
@@ -9222,7 +9228,7 @@ pub const VERIFIED: &[Verified] = &[
          where upstream sends an empty 401 and 403 and its exception middleware's text/plain \
          \"Error processing request.\". Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["task-queue"],
     },
     Verified {
         method: "get",

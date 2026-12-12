@@ -5,7 +5,8 @@
 //! `/Startup/RemoteAccess`, `/Environment/*`, `/Library/VirtualFolders*`): a
 //! body that omits `IsStartupWizardCompleted` or sets it to `false` leaves it
 //! `true`, and only `POST /Startup/Complete` sets it. The wizard's own
-//! anonymous call sequence is unchanged.
+//! anonymous call sequence is unchanged, and completing it scans the libraries
+//! it added.
 //!
 //! Boots the real server over a temp data dir and talks to it over HTTP.
 
@@ -27,6 +28,9 @@ const OWNER_PASSWORD: &str = "wizard-pw";
 /// `POST /Startup/User` and every sign-in run Jellyfin's PBKDF2 in an
 /// unoptimized build (see `restart.rs`).
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long the scan `POST /Startup/Complete` queues gets to index one file.
+const SCAN_DEADLINE: Duration = Duration::from_mins(1);
 
 /// How long a server gets to stop after `POST /System/Shutdown`.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_mins(1);
@@ -259,6 +263,20 @@ impl Server {
         text.strip_suffix('}').expect("object text").to_owned()
     }
 
+    /// How many movies and videos the server has indexed.
+    async fn video_count(&self, auth: &str) -> Value {
+        let (status, items) = self
+            .call(
+                Method::GET,
+                "/Items?Recursive=true&IncludeItemTypes=Movie,Video&Limit=0",
+                Some(auth),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "GET /Items: {items}");
+        items["TotalRecordCount"].clone()
+    }
+
     async fn public_flag(&self) -> Value {
         self.call(Method::GET, "/System/Info/Public", None, None)
             .await
@@ -393,9 +411,12 @@ async fn configuration_saves_never_clear_the_flag() {
 
 /// The jellyfin-web wizard's whole call sequence works anonymously on a fresh
 /// install, and the setup calls are refused straight after, with no restart.
+/// Completing it scans the library the wizard added without a refresh, as
+/// upstream's `LibraryManager.ConfigurationUpdated` does (gl-2053).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_wizard_sequence_works_anonymously_and_then_closes() {
     let server = Server::boot().await;
+    std::fs::write(server.media.join("Wizard Film (2020).mkv"), [0u8; 1024]).expect("movie file");
     assert_eq!(server.public_flag().await, json!(false), "a fresh install");
 
     let seen = server.run_wizard().await;
@@ -448,6 +469,19 @@ async fn the_wizard_sequence_works_anonymously_and_then_closes() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(folders[0]["Name"], json!("Movies"), "{folders}");
+
+    let deadline = std::time::Instant::now() + SCAN_DEADLINE;
+    loop {
+        let count = server.video_count(&auth).await;
+        if count == json!(1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "completing the wizard did not scan its library: {count} videos indexed"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     server.shutdown(&auth).await;
 }
 
