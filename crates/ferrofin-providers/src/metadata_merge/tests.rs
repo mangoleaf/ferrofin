@@ -1354,6 +1354,85 @@ fn data_merges_key_wise() {
     );
 }
 
+/// A movie's collection name merges as one property under either key
+/// (`MovieMetadataService.MergeData`): a name an earlier release stored as
+/// `CollectionName` is kept on a fill and replaced on a replace, and a row
+/// the merge writes keeps Jellyfin's `TmdbCollectionName` alone.
+#[rstest]
+#[case(
+    r#"{"CollectionName":"Earlier"}"#,
+    false,
+    Some(r#"{"CollectionName":"Earlier"}"#)
+)]
+#[case(
+    r#"{"CollectionName":"Earlier"}"#,
+    true,
+    Some(r#"{"TmdbCollectionName":"New"}"#)
+)]
+#[case(
+    r#"{"TmdbCollectionName":"Stale","CollectionName":"Earlier"}"#,
+    false,
+    Some(r#"{"TmdbCollectionName":"Stale","CollectionName":"Earlier"}"#)
+)]
+#[case(
+    r#"{"TmdbCollectionName":"Stale","CollectionName":null}"#,
+    true,
+    Some(r#"{"TmdbCollectionName":"New"}"#)
+)]
+#[case(
+    r#"{"CollectionName":null}"#,
+    false,
+    Some(r#"{"TmdbCollectionName":"New"}"#)
+)]
+fn the_collection_name_merges_under_either_key(
+    #[case] target: &str,
+    #[case] replace: bool,
+    #[case] merged: Option<&str>,
+) {
+    let source = BaseItemEntity {
+        data: Some(r#"{"TmdbCollectionName":"New"}"#.into()),
+        ..item(BaseItemKind::Movie)
+    };
+    let mut t = MetadataResult::of(BaseItemEntity {
+        data: Some(target.into()),
+        ..item(BaseItemKind::Movie)
+    });
+    merge_data(&MetadataResult::of(source), &mut t, &[], replace, false);
+    assert_eq!(t.item.data.as_deref(), merged);
+}
+
+/// A scan's two merges (`merge_refresh`) over a row an earlier release
+/// stored with `CollectionName`: the stored name reaches the provider result
+/// under Jellyfin's key, the row is untouched when nothing else changes, and
+/// a row the merge rewrites keeps `TmdbCollectionName` alone.
+#[test]
+fn a_stored_legacy_collection_name_survives_the_scans_merges() {
+    let stored = MetadataResult::of(BaseItemEntity {
+        data: Some(r#"{"CollectionName":"Earlier","VideoType":"VideoFile"}"#.into()),
+        ..item(BaseItemKind::Movie)
+    });
+    let temp = |data: &str| {
+        MetadataResult::of(BaseItemEntity {
+            data: Some(data.into()),
+            ..item(BaseItemKind::Movie)
+        })
+    };
+    let unchanged = merge_refresh(&stored, temp("{}"), &[], RefreshMerge::DEFAULT);
+    assert_eq!(unchanged.item.data, stored.item.data);
+    let rewritten = merge_refresh(
+        &stored,
+        temp(r#"{"VideoType":"Iso"}"#),
+        &[],
+        RefreshMerge::DEFAULT,
+    );
+    assert_eq!(
+        super::parse_data(rewritten.item.data.as_deref()),
+        super::parse_data(Some(
+            r#"{"TmdbCollectionName":"Earlier","VideoType":"Iso"}"#
+        ))
+    );
+}
+
 /// A merge that changes nothing leaves the blob byte-identical (no
 /// reserialization, so key order and spacing survive).
 #[test]

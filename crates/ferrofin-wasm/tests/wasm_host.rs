@@ -905,8 +905,9 @@ fn host_caller_wat() -> String {
         .replace("(component", &format!("(component{prelude}"))
 }
 
-/// Makes `path` a FIFO no one writes to: opening it to read blocks forever,
-/// a host wait with no bound of its own.
+/// Makes `path` a FIFO no one writes to: opening it to read blocks until a
+/// writer opens it, and reading it blocks while no bytes are written, a host
+/// wait with no bound of its own.
 #[cfg(unix)]
 fn fifo(path: &std::path::Path) {
     let status = std::process::Command::new("mkfifo")
@@ -998,15 +999,30 @@ async fn a_call_stuck_in_a_host_function_is_lost_and_disables_the_plugin() {
     .unwrap()
     .unwrap();
     let plugin = Arc::clone(&host.plugins()[0]);
-    fifo(&fixture_state_file(dir.path()));
+    let state = fixture_state_file(dir.path());
+    fifo(&state);
+    let bound = std::time::Duration::from_secs(10);
 
     let started = std::time::Instant::now();
     let stuck = tokio::spawn({
         let plugin = Arc::clone(&plugin);
         async move { plugin.run_task_for_test("hold".to_owned()).await }
     });
+    // The others start only once the stuck call holds the plugin's thread:
+    // opening the FIFO to write waits for its open to read. Its read then
+    // waits for bytes no one writes, as long as this end stays open, so it
+    // is kept to the end. A plain thread, not spawn_blocking: if the call
+    // never opens it, the test fails rather than wait on the pool's shutdown.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(state));
+    });
+    let _writer = tokio::time::timeout(bound, rx)
+        .await
+        .expect("the stuck call never reached its host function")
+        .unwrap()
+        .unwrap();
     // Queued behind the stuck call; it must not wait forever either.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let queued = tokio::spawn({
         let plugin = Arc::clone(&plugin);
         async move { plugin.run_task_for_test("ok".to_owned()).await }
@@ -1029,7 +1045,6 @@ async fn a_call_stuck_in_a_host_function_is_lost_and_disables_the_plugin() {
                 .await
         }
     });
-    let bound = std::time::Duration::from_secs(10);
     let err = tokio::time::timeout(bound, stuck)
         .await
         .expect("the stuck call was never declared lost")

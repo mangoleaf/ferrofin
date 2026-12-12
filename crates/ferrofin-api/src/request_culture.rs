@@ -1,6 +1,7 @@
 //! Startup request-localization options used by the NFO current-culture comparer.
 //! Pinned Jellyfin Startup configures query, cookie and Accept-Language providers
 //! in that order; a subsequent UICulture save does not rebuild these options.
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -39,54 +40,87 @@ impl RequestCultureOptions {
         })
     }
 
-    fn match_supported(&self, names: &[String]) -> Option<String> {
+    /// The first supported culture a provider names, borrowed from the startup
+    /// catalog. Walking a name's parents allocates only when a parent exists;
+    /// an exact match — every request with a supported language — allocates
+    /// nothing at all.
+    fn match_supported(&self, names: &[String]) -> Option<&str> {
         for name in names {
-            let mut name = name.clone();
+            let mut name = Cow::Borrowed(name.as_str());
             for _ in 0..=5 {
                 if let Some(supported) = self
                     .supported
                     .iter()
                     .find(|supported| supported.eq_ignore_ascii_case(&name))
                 {
-                    return Some(supported.clone());
+                    return Some(supported.as_str());
                 }
                 let Ok(Some(parent)) = current_culture::parent_name(&name) else {
                     break;
                 };
-                name = parent;
+                name = Cow::Owned(parent);
             }
         }
         None
     }
 
-    fn select(&self, uri: &Uri, headers: &HeaderMap) -> (String, String) {
-        let query = query_cultures(uri);
-        let cookie = cookie_cultures(headers);
-        let languages = header_cultures(headers);
-        for provider in [query, cookie, languages].into_iter().flatten() {
-            let culture = self.match_supported(&provider.0);
-            let ui = self.match_supported(&provider.1);
+    /// Selects both cultures by reference: every returned string is borrowed
+    /// from `self`, so the per-request middleware owns only the two values it
+    /// hands to [`current_culture::scope_with_ui`].
+    fn select_borrowed<'a>(&'a self, uri: &Uri, headers: &HeaderMap) -> (&'a str, &'a str) {
+        for provider in [
+            query_cultures(uri),
+            cookie_cultures(headers),
+            header_cultures(headers),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (culture, ui) = match provider {
+                Candidates::Split(culture, ui) => {
+                    (self.match_supported(&culture), self.match_supported(&ui))
+                }
+                // Accept-Language offers one ordered list for both providers,
+                // as ASP.NET does: match it once, not twice.
+                Candidates::Shared(names) => {
+                    let found = self.match_supported(&names);
+                    (found, found)
+                }
+            };
             // A provider with either supported side wins; the unmatched side
             // uses the startup default instead of trying the next provider.
             if culture.is_some() || ui.is_some() {
                 return (
-                    culture.unwrap_or_else(|| self.default.clone()),
-                    ui.unwrap_or_else(|| self.default_ui.clone()),
+                    culture.unwrap_or(self.default.as_str()),
+                    ui.unwrap_or(self.default_ui.as_str()),
                 );
             }
         }
-        (self.default.clone(), self.default_ui.clone())
+        (self.default.as_str(), self.default_ui.as_str())
+    }
+
+    /// Owned form of [`Self::select_borrowed`], used by the parity tests.
+    #[cfg(test)]
+    fn select(&self, uri: &Uri, headers: &HeaderMap) -> (String, String) {
+        let (culture, ui) = self.select_borrowed(uri, headers);
+        (culture.to_owned(), ui.to_owned())
     }
 }
 
-type Candidates = (Vec<String>, Vec<String>);
+/// The culture and UI-culture candidates one provider offers. The query and
+/// cookie providers carry two lists; Accept-Language carries the same list for
+/// both, and sharing it avoids copying every name a second time per request.
+enum Candidates {
+    Split(Vec<String>, Vec<String>),
+    Shared(Vec<String>),
+}
 
 fn pair(culture: Option<String>, ui: Option<String>) -> Option<Candidates> {
     match (culture, ui) {
         (None, None) => None,
-        (Some(culture), None) => Some((vec![culture.clone()], vec![culture])),
-        (None, Some(ui)) => Some((vec![ui.clone()], vec![ui])),
-        (Some(culture), Some(ui)) => Some((vec![culture], vec![ui])),
+        (Some(culture), None) => Some(Candidates::Split(vec![culture.clone()], vec![culture])),
+        (None, Some(ui)) => Some(Candidates::Split(vec![ui.clone()], vec![ui])),
+        (Some(culture), Some(ui)) => Some(Candidates::Split(vec![culture], vec![ui])),
     }
 }
 
@@ -194,7 +228,7 @@ fn header_cultures(headers: &HeaderMap) -> Option<Candidates> {
             .then_with(|| (left.0 == "*").cmp(&(right.0 == "*")))
     });
     let names: Vec<_> = names.into_iter().map(|(name, _)| name).collect();
-    (!names.is_empty()).then(|| (names.clone(), names))
+    (!names.is_empty()).then_some(Candidates::Shared(names))
 }
 
 pub(crate) async fn request_culture_layer(
@@ -202,7 +236,11 @@ pub(crate) async fn request_culture_layer(
     request: Request,
     next: Next,
 ) -> Response {
-    let (culture, ui) = options.select(request.uri(), request.headers());
+    let (culture, ui) = options.select_borrowed(request.uri(), request.headers());
+    // `scope_with_ui` owns its cultures for the request's lifetime; the
+    // selector itself only borrows from the startup catalog.
+    let culture = culture.to_owned();
+    let ui = ui.to_owned();
     // Both `CurrentCulture` and `CurrentUICulture`, as `UseRequestLocalization`.
     let mut response =
         current_culture::scope_with_ui(culture, Some(ui.clone()), next.run(request)).await;
@@ -224,7 +262,61 @@ mod tests {
         middleware,
         routing::get,
     };
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use tower::ServiceExt;
+
+    thread_local! {
+        /// This thread's allocations (and reallocations) while it is counting,
+        /// `None` while it is not. Per thread, so tests running side by side in
+        /// one process (`cargo test`) never count each other's.
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// The system allocator, counting what the current thread allocates while
+    /// it is counting.
+    struct Counting;
+
+    impl Counting {
+        fn count() {
+            // `try_with`: the slot is gone while the thread is being torn down.
+            let _ = ALLOCATIONS.try_with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
+        }
+    }
+
+    // SAFETY: every call is forwarded unchanged to `System`; the counter is a
+    // const-initialised thread-local `Cell`, which never allocates.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::count();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            Self::count();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            Self::count();
+            // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
 
     fn options() -> RequestCultureOptions {
         RequestCultureOptions::new("en-US", vec!["en-US".into(), "sv".into(), "de-DE".into()])
@@ -485,6 +577,54 @@ mod tests {
             assert_eq!(body.as_ref(), expected.as_bytes());
         }
     }
+    /// The allocations [`RequestCultureOptions::select_borrowed`] makes on
+    /// this thread, with the strings it selected.
+    fn counted_selection(uri: &Uri, headers: &HeaderMap) -> ((String, String), usize) {
+        let options = options();
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let (culture, ui) = options.select_borrowed(uri, headers);
+        let allocations = ALLOCATIONS
+            .with(|count| count.replace(None))
+            .unwrap_or_default();
+        // The pair borrows from `options`, which is dropped on return: copy it
+        // after counting stops so the test does not return dangling references.
+        ((culture.to_owned(), ui.to_owned()), allocations)
+    }
+
+    /// A request with no culture candidates keeps both defaults by reference:
+    /// the selector itself never touches the heap. Before this change it
+    /// cloned the two defaults and each candidate's name on every request.
+    #[test]
+    fn selecting_defaults_without_candidates_allocates_nothing() {
+        let (selected, allocations) =
+            counted_selection(&"/System/Info/Public".parse().unwrap(), &HeaderMap::new());
+        assert_eq!(selected, ("en-US".to_owned(), "en-US".to_owned()));
+        assert_eq!(
+            allocations, 0,
+            "selecting the defaults made {allocations} allocations"
+        );
+    }
+
+    /// A browser's Accept-Language still owns its three parsed names and the
+    /// candidate vector, but matching and sharing the list cost nothing extra:
+    /// five allocations instead of the thirteen the cloning selector made.
+    #[test]
+    fn selecting_a_language_reuses_the_parsed_names() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::ACCEPT_LANGUAGE,
+            "en-US,en;q=0.9,sv;q=0.8".parse().unwrap(),
+        );
+        let (selected, allocations) =
+            counted_selection(&"/Items?Limit=100".parse().unwrap(), &headers);
+        assert_eq!(selected, ("en-US".to_owned(), "en-US".to_owned()));
+        assert!(
+            allocations <= 5,
+            "selecting from Accept-Language made {allocations} allocations, \
+             more than the three names and the two candidate vectors"
+        );
+    }
+
     #[test]
     fn mixed_keyword_order_selects_the_source_supported_parent() {
         let options =

@@ -38,6 +38,8 @@ struct RecordingPlugins {
     /// The file the known plugin's image is stored in, when it has one (a
     /// repository plugin's); otherwise its image is bytes it carries.
     image_file: Mutex<Option<std::path::PathBuf>>,
+    /// Whether the known plugin was turned on since the start.
+    restart_required: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingPlugins {
@@ -91,6 +93,12 @@ impl PluginManager for RecordingPlugins {
         } else {
             Err(Self::not_found(id))
         }
+    }
+    fn restart_required(&self, id: Uuid) -> bool {
+        id == known_id()
+            && self
+                .restart_required
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
     async fn remove_plugin(&self, id: Uuid) -> Result<(), ServiceError> {
         if id == known_id() {
@@ -248,6 +256,34 @@ async fn update_configuration_validates_json() {
         .await
         .expect("resp");
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+/// gl-2069: `LocalPlugin.GetPluginInfo` reports `Restart` while
+/// `RestartRequired` is set, which jellyfin-web's plugin page needs after an
+/// enable to show its switch on. The manifest keeps the saved status, as
+/// upstream's `GetPluginManifest` returns `plugin.Manifest`.
+#[tokio::test]
+async fn a_plugin_turned_on_since_the_start_is_listed_as_restart() {
+    let fake = Arc::new(RecordingPlugins::default());
+    fake.restart_required
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let list = router(fake.clone())
+        .oneshot(authed("GET", "/Plugins", Body::empty()))
+        .await
+        .expect("resp");
+    let body = body_string(list).await;
+    assert!(body.contains("\"Status\":\"Restart\""), "{body}");
+    let manifest = router(fake)
+        .oneshot(authed(
+            "POST",
+            &format!("/Plugins/{}/Manifest", known_id()),
+            Body::empty(),
+        ))
+        .await
+        .expect("resp");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&body_string(manifest).await).expect("json");
+    assert_eq!(manifest["status"], "Active");
 }
 
 #[tokio::test]

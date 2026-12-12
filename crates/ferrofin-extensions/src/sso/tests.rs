@@ -721,11 +721,12 @@ async fn a_provider_is_configured_once_one_is_stored_enabled_or_not() {
     ));
 }
 
-/// A client secret the configuration route stored in a provider document is
-/// never read, and is gone from the configuration at the next save.
+/// A client secret posted to the generic configuration route is dropped
+/// before the document is stored, whatever its spelling, so neither
+/// `config.json` nor `GET /Plugins/{id}/Configuration` holds it (D16).
 #[tokio::test]
-async fn a_secret_stored_in_the_configuration_is_ignored_and_scrubbed() {
-    let (sso, plugins, _dir) = service(true, None).await;
+async fn a_secret_posted_to_the_configuration_route_is_never_stored() {
+    let (_sso, plugins, dir) = service(true, None).await;
     plugins
         .set_plugin_configuration(
             EXTENSION_ID,
@@ -737,7 +738,39 @@ async fn a_secret_stored_in_the_configuration_is_ignored_and_scrubbed() {
             .into_bytes(),
         )
         .await
-        .expect("the generic route stores it");
+        .expect("the generic route stores the rest");
+    let file = dir
+        .path()
+        .join(EXTENSION_ID.to_string())
+        .join("config.json");
+    let file = std::fs::read_to_string(&file).expect("config.json");
+    assert!(!file.contains("pasted-secret"), "{file}");
+    let stored = configuration(&plugins).await;
+    assert!(!stored.contains("pasted-secret"), "{stored}");
+    assert!(stored.contains(r#""Key":"lan""#), "{stored}");
+    assert!(stored.contains(r#""ClientId":"a""#), "{stored}");
+}
+
+/// A client secret a configuration file holds (written before the generic
+/// route dropped it, or by hand) is never read, and is gone from the
+/// configuration at the next save.
+#[tokio::test]
+async fn a_secret_stored_in_the_configuration_is_ignored_and_scrubbed() {
+    let (sso, plugins, dir) = service(true, None).await;
+    let file = dir
+        .path()
+        .join(EXTENSION_ID.to_string())
+        .join("config.json");
+    std::fs::create_dir_all(file.parent().expect("plugin dir")).expect("plugin dir");
+    std::fs::write(
+        &file,
+        serde_json::json!({"Providers": [{
+            "Key": "lan", "Name": "LAN", "Issuer": "https://id.lan", "ClientId": "a",
+            "clientSecret": "pasted-secret", "ClientSecret": "pasted-secret"
+        }]})
+        .to_string(),
+    )
+    .expect("write config.json");
     let listed = sso.oidc_providers().await.expect("list");
     assert!(!listed.providers[0].has_client_secret);
     assert!(!format!("{listed:?}").contains("pasted-secret"));
