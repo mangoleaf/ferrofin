@@ -520,7 +520,12 @@ impl FerrofinServerConfigurationManager {
     /// Validates, persists and publishes `configuration` under `save`, the
     /// held save lock, then notifies the listeners. While the saved ports
     /// differ from the ones served, `IsPortAuthorized` is stored false
-    /// whatever `configuration` says ([`Self::set_ports_changed`]).
+    /// whatever `configuration` says ([`Self::set_ports_changed`]). A stored
+    /// `IsStartupWizardCompleted = true` is kept the same way: it is read here,
+    /// under the save lock, so a save that raced the completion cannot clear it.
+    /// Upstream's `ReplaceConfiguration` stores the posted value; keeping it is
+    /// an owner decision (2026-12-12), so that no save re-opens the anonymous
+    /// first-time-setup routes on a server that is set up.
     async fn commit(
         &self,
         save: tokio::sync::OwnedMutexGuard<()>,
@@ -529,8 +534,12 @@ impl FerrofinServerConfigurationManager {
         if self.ports_changed.load(std::sync::atomic::Ordering::SeqCst) {
             configuration.is_port_authorized = false;
         }
-        let old_metadata = self.snapshot_shared().metadata_path.clone();
-        let old_cache = self.snapshot_shared().cache_path.clone();
+        let stored = self.snapshot_shared();
+        if stored.is_startup_wizard_completed {
+            configuration.is_startup_wizard_completed = true;
+        }
+        let old_metadata = stored.metadata_path.clone();
+        let old_cache = stored.cache_path.clone();
         let json = serde_json::to_vec_pretty(&configuration)
             .map_err(|e| ServiceError::backend(format!("serialize configuration: {e}")))?;
         let replacement = Arc::new(configuration);
@@ -837,6 +846,15 @@ impl ServerConfigurationManager for FerrofinServerConfigurationManager {
         // notification. A cancelled caller must not leave disk ahead of memory.
         let save = Arc::clone(&self.write_lock).lock_owned().await;
         self.commit(save, configuration.clone()).await
+    }
+
+    async fn complete_startup_wizard(&self) -> Result<(), ServiceError> {
+        // Edit the document read under the save lock, so a save that landed
+        // after the caller's last read is kept.
+        let save = Arc::clone(&self.write_lock).lock_owned().await;
+        let mut configuration = (*self.snapshot_shared()).clone();
+        configuration.is_startup_wizard_completed = true;
+        self.commit(save, configuration).await
     }
 
     async fn get_branding(&self) -> Result<BrandingOptions, ServiceError> {
@@ -1233,9 +1251,10 @@ where
 ///
 /// Only this one flag is touched, and only in the one direction: Jellyfin's XML
 /// says the wizard was completed while our JSON says it was not. Ferrofin itself
-/// only ever sets the flag; an administrator can clear it (`POST
-/// /System/Configuration`, or by editing `system.json` to start over after the
-/// database was lost), and on an install that still has a `system.xml` saying
+/// only ever sets the flag, and no configuration save clears it once set
+/// ([`FerrofinServerConfigurationManager::commit`]); an administrator clears it
+/// by editing `system.json` with the server stopped, to start over after the
+/// database was lost, and on an install that still has a `system.xml` saying
 /// `true` this repair sets it again — which is why starting over means clearing
 /// it in both files, as [`startup_wizard_completed_files`] and the start-over
 /// refusal name them. Every other setting is left as the operator has it — a
@@ -2388,6 +2407,95 @@ mod tests {
             .await
             .expect("second load");
         assert_eq!(reloaded.snapshot().server_name, "renamed in ferrofin");
+    }
+
+    #[tokio::test]
+    async fn a_commit_keeps_the_completed_flag_stored_at_commit_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+            .await
+            .expect("load");
+        // A body prepared before completion still carries `false`.
+        let mut stale = mgr.snapshot();
+        stale.server_name = "renamed".to_owned();
+        let mut done = mgr.snapshot();
+        done.is_startup_wizard_completed = true;
+        mgr.update_configuration(&done).await.expect("complete");
+        mgr.update_configuration(&stale).await.expect("stale save");
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed);
+        assert_eq!(cfg.server_name, "renamed");
+    }
+
+    #[tokio::test]
+    async fn a_save_queued_on_the_lock_cannot_undo_a_completion_committed_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+                .await
+                .expect("load"),
+        );
+        // Hold the writer, then queue a save prepared while the flag was false.
+        let held = Arc::clone(&mgr.write_lock).lock_owned().await;
+        let mut stale = mgr.snapshot();
+        stale.server_name = "queued".to_owned();
+        assert!(!stale.is_startup_wizard_completed);
+        let queued = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.update_configuration(&stale).await })
+        };
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !queued.is_finished(),
+            "the save must be waiting on the lock"
+        );
+        // The completion commits through the held guard; then the queue drains.
+        let mut done = mgr.snapshot();
+        done.is_startup_wizard_completed = true;
+        mgr.commit(held, done).await.expect("complete");
+        queued.await.expect("join").expect("queued save");
+
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed, "kept in memory");
+        assert_eq!(cfg.server_name, "queued", "the save itself still applies");
+        let on_disk: ServerConfiguration =
+            serde_json::from_slice(&std::fs::read(&mgr.config_file).expect("read")).expect("parse");
+        assert!(on_disk.is_startup_wizard_completed, "kept on disk");
+    }
+
+    /// A completion queued on the save lock behind a save keeps that save:
+    /// it sets the flag on the document read under the lock, not on a copy
+    /// taken before it.
+    #[tokio::test]
+    async fn a_completion_queued_on_the_lock_keeps_the_save_committed_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+                .await
+                .expect("load"),
+        );
+        let held = Arc::clone(&mgr.write_lock).lock_owned().await;
+        let queued = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.complete_startup_wizard().await })
+        };
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !queued.is_finished(),
+            "the completion must be waiting on the lock"
+        );
+        let mut saved = mgr.snapshot();
+        saved.server_name = "saved first".to_owned();
+        mgr.commit(held, saved).await.expect("save");
+        queued.await.expect("join").expect("complete");
+
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed, "completed");
+        assert_eq!(cfg.server_name, "saved first", "the earlier save is kept");
     }
 
     #[tokio::test]

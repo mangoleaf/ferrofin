@@ -487,6 +487,35 @@ async fn ensure_startup_wizard_integrity(
     Ok(())
 }
 
+/// Calls `queue_scan` whenever a server configuration save changes the
+/// startup-wizard flag.
+///
+/// Port of `LibraryManager.ConfigurationUpdated` and `RecordConfigurationValues`
+/// (LibraryManager.cs:301-323): the flag is recorded, and a save whose flag
+/// differs records the new value and runs `QueueLibraryScan`. That scan is what
+/// indexes the libraries the web wizard adds (it adds them without a refresh)
+/// once `POST /Startup/Complete` sets the flag. `completed` is the flag when the
+/// listener is registered, which [`serve_once`] does after
+/// [`ensure_startup_wizard_integrity`], so the boot check's own change queues
+/// nothing. Upstream's queued handler for that change races
+/// `TaskManager.AddTasks` (ApplicationHost.cs:422-424): it logs that
+/// `QueueScheduledTask` found no task when it runs first, and scans when it
+/// runs after.
+fn wizard_change_scan_listener(
+    completed: bool,
+    queue_scan: impl Fn() + Send + Sync + 'static,
+) -> Arc<ferrofin_traits::configuration::ConfigurationListener> {
+    let recorded = std::sync::atomic::AtomicBool::new(completed);
+    Arc::new(move |update| {
+        if let ferrofin_traits::configuration::ConfigurationUpdate::Server(config) = update {
+            let saved = config.is_startup_wizard_completed;
+            if recorded.swap(saved, std::sync::atomic::Ordering::SeqCst) != saved {
+                queue_scan();
+            }
+        }
+    })
+}
+
 /// The process-lifetime half of the metrics wiring (see [`run`]).
 struct ProcessMetrics {
     handle: ferrofin_metrics::MetricsHandle,
@@ -745,6 +774,30 @@ async fn serve_once(
     ensure_startup_wizard_integrity(wired.state.users.as_ref(), wired.state.config.as_ref())
         .await
         .context("failed to verify the startup-wizard flag")?;
+    let completed = wired
+        .state
+        .config
+        .configuration()
+        .await
+        .context("failed to read the startup-wizard flag")?
+        .is_startup_wizard_completed;
+    let library = Arc::downgrade(&wired.state.library);
+    wired
+        .configuration
+        .add_configuration_listener(wizard_change_scan_listener(completed, move || {
+            let Some(library) = library.upgrade() else {
+                return;
+            };
+            // A listener may not wait, so the scan is queued on its own task.
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    if let Err(error) = library.queue_library_scan().await {
+                        tracing::warn!(%error, "could not queue the library scan for the startup wizard's change");
+                    }
+                },
+                tracing::info_span!(parent: None, "wizard_library_scan", trigger = "api"),
+            ));
+        }));
 
     boot_stage(started, "admin seeded");
     let mut router = mount_web(
@@ -1859,6 +1912,41 @@ mod tests {
     use ferrofin_traits::plugins::FileTransformationService;
     use std::sync::Arc;
     use tower::ServiceExt as _;
+
+    /// gl-2053: a save that changes the startup-wizard flag queues a library
+    /// scan, in either direction as upstream's handler does; a save that leaves
+    /// it as recorded, and a named configuration save, queue none.
+    #[test]
+    fn the_wizard_listener_queues_a_scan_only_when_the_flag_changes() {
+        use ferrofin_model::configuration::ServerConfiguration;
+        use ferrofin_traits::configuration::ConfigurationUpdate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let scans = Arc::new(AtomicUsize::new(0));
+        let listener = {
+            let scans = Arc::clone(&scans);
+            super::wizard_change_scan_listener(false, move || {
+                scans.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let save = |completed| {
+            ConfigurationUpdate::Server(Arc::new(ServerConfiguration {
+                is_startup_wizard_completed: completed,
+                ..ServerConfiguration::default()
+            }))
+        };
+        listener(&save(false));
+        assert_eq!(scans.load(Ordering::SeqCst), 0, "unchanged: no scan");
+        listener(&save(true));
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "completed: one scan");
+        listener(&save(true));
+        listener(&ConfigurationUpdate::Named {
+            key: "network".to_owned(),
+            json: "{}".into(),
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "no change since");
+        listener(&save(false));
+        assert_eq!(scans.load(Ordering::SeqCst), 2, "cleared: one more scan");
+    }
 
     /// gl-1123: only an API restart that no signal raced restarts the host and
     /// is announced as `ServerRestarting` (upstream's `ShouldRestart`); a
