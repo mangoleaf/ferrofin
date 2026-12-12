@@ -1564,20 +1564,23 @@ async fn open_live_stream(
 }
 
 /// Takes, from a caller who is not an administrator, the `Path` of every
-/// HTTP M3U tuner source and its direct play, opened or not
-/// ([`path_is_private`](MediaSourceInfo::path_is_private)). The client streams
-/// through `/Videos/{id}/stream`, which the server relays from the source it
-/// holds, or through the source's `TranscodingUrl`.
+/// M3U tuner source on a remote protocol (HTTP, RTSP, RTP, UDP) and its direct
+/// play, opened or not ([`path_is_private`](MediaSourceInfo::path_is_private)).
+/// The client streams through `/Videos/{id}/stream`, which the server relays
+/// from the HTTP source it holds, or through the source's `TranscodingUrl`.
 ///
 /// That `Path` is the tuner's upstream channel URL, and an IPTV service's
 /// usually carries the account's user name and password
-/// (`http://host/live/USER/PASS/1.ts`). Upstream hands it to every user with
+/// (`http://host/live/USER/PASS/1.ts`), as a camera's RTSP URL does
+/// (`rtsp://USER:PASS@host/stream`). Upstream hands it to every user with
 /// Live TV access; this diverges on purpose, as the `livetv` configuration
 /// blanking does. An opened source is treated alike: a stream that is not
 /// shared keeps the tuner URL. Direct play goes with the `Path` because
 /// jellyfin-web plays `Path` as it stands while `SupportsDirectPlay` is set,
-/// and a source that could be direct played stays direct streamable, or it
-/// would have no way left to play.
+/// and an HTTP source that could be direct played stays direct streamable, or
+/// it would have no way left to play. A source on any other protocol is not
+/// made direct streamable in exchange: the static stream route refuses it with
+/// a `400`.
 ///
 /// An administrator keeps both, and so does an API key
 /// ([`is_administrator_identity`](crate::auth::is_administrator_identity)).
@@ -1594,7 +1597,9 @@ async fn hide_live_source_urls(
     }
     for source in sources.iter_mut().filter(|source| source.path_is_private) {
         source.path = Some(String::new());
-        source.supports_direct_stream |= source.supports_direct_play;
+        if source.protocol == MediaProtocol::Http {
+            source.supports_direct_stream |= source.supports_direct_play;
+        }
         source.supports_direct_play = false;
     }
     Ok(())
