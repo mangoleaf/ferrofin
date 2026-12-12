@@ -23020,14 +23020,18 @@ pub(crate) fn path_is_under(path: &str, root: &str) -> bool {
 
 /// What an episode's numbers are read from: `path` below the deepest of
 /// `libraries` holding it, from the separator on (`/Show/Season 1/e.mkv`), or
-/// the whole path when none does.
+/// the whole path when none does. A library's own location reads as nothing
+/// (`""`): it is the folder a loose video in it hangs off
+/// ([`resolve_episode_path`]).
 ///
 /// ACCEPTED DIVERGENCE (Ferrofin is the more-correct side): upstream hands
 /// `EpisodeResolver` the whole path (`FillMissingEpisodeNumbersFromPath`,
 /// `LibraryManager.cs:3321`), so an unanchored expression such as "1-12
 /// episode title" (`([0-9]+)-([0-9]+)`) also matches a folder above the
 /// library: an episode under `/srv/media-v12-2/tv/Show/Bonus/` lands in
-/// season 12. The folders that hold a library name none of its episodes.
+/// season 12, and a loose `Holiday Special.mkv` read through its parent
+/// folder, a library location such as `/srv/media-1-6/tv`, in season 1 as
+/// episode 6. The folders that hold a library name none of its episodes.
 fn below_library<'p, 'l>(path: &'p str, libraries: impl IntoIterator<Item = &'l str>) -> &'p str {
     library_holding(path, libraries).map_or(path, |root| &path[root.len()..])
 }
@@ -23041,7 +23045,7 @@ fn library_locations(folders: &[VirtualFolderInfo]) -> impl Iterator<Item = &str
         .flat_map(|folder| folder.locations.iter().map(String::as_str))
 }
 
-/// The deepest of `libraries` that holds `path` below it, without a
+/// The deepest of `libraries` that is `path` or holds it below it, without a
 /// trailing slash.
 fn library_holding<'l>(
     path: &str,
@@ -23050,7 +23054,7 @@ fn library_holding<'l>(
     libraries
         .into_iter()
         .map(|root| root.trim_end_matches('/'))
-        .filter(|root| !root.is_empty() && path_is_under(path, root) && path != *root)
+        .filter(|root| !root.is_empty() && path_is_under(path, root))
         .max_by_key(|root| root.len())
 }
 
@@ -36369,6 +36373,29 @@ mod tests {
         assert_eq!(refill(false), (None, None));
     }
 
+    /// A loose video's plain folder is the library location itself, which has
+    /// nothing below it to read: the digits above the library number nothing.
+    #[test]
+    fn the_refill_reads_nothing_of_a_library_location() {
+        let mut row = stored_row(
+            "TV.Episode",
+            "/srv/media-1-6/tv/Holiday Special.mkv",
+            None,
+            None,
+        );
+        super::before_metadata_refresh(
+            &mut row,
+            true,
+            None,
+            super::EpisodeNaming {
+                library: Some("/srv/media-1-6/tv"),
+                in_folder: true,
+                ..super::EpisodeNaming::default()
+            },
+        );
+        assert_eq!((row.parent_index_number, row.index_number), (None, None));
+    }
+
     #[test]
     fn the_refill_numbers_an_episode_from_its_path() {
         let path = "/tv/Show/Season 01/Show S01E03.mkv";
@@ -45524,7 +45551,8 @@ mod tests {
     #[case("/srv/v12-2/tv/Show/Bonus/e.mkv", &["/srv/v12-2/tv"], "/Show/Bonus/e.mkv")]
     #[case("/srv/tv/Show/e.mkv", &["/srv", "/srv/tv/"], "/Show/e.mkv")]
     #[case("/srv/tv2/Show/e.mkv", &["/srv/tv"], "/srv/tv2/Show/e.mkv")]
-    #[case("/srv/tv", &["/srv/tv"], "/srv/tv")]
+    #[case("/srv/tv", &["/srv/tv"], "")]
+    #[case("/srv/media-1-6/tv", &["/srv", "/srv/media-1-6/tv/"], "")]
     #[case("/e.mkv", &["/"], "/e.mkv")]
     fn episode_numbers_are_read_below_the_library(
         #[case] path: &str,
