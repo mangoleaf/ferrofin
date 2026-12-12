@@ -5,7 +5,8 @@
 //! own (D15): it is not a port of the community SSO-Auth plugin and does not
 //! present itself as one, so it has no row in `docs/PLUGINS_UPSTREAM.md`. It
 //! is off by default, and while it is off every `/sso` route answers `404`
-//! (B1).
+//! (B1), as every route but the provider settings and the admin's link
+//! routes does while it holds no provider the routes accept.
 //!
 //! What it holds so far:
 //! - [`SsoExtension`]: the `/Plugins` entry, the plugin configuration
@@ -533,6 +534,22 @@ impl SsoManager for SsoService {
                 "the Single Sign-On plugin is disabled",
             ))
         }
+    }
+
+    async fn ensure_configured(&self) -> Result<(), ServiceError> {
+        self.ensure_enabled().await?;
+        // As `links::valid_providers` counts them: a link at a disabled
+        // provider can still be listed and removed.
+        let configured = self
+            .config()
+            .await?
+            .checked_providers()
+            .iter()
+            .any(|(_, refused)| refused.is_none());
+        if !configured {
+            return Err(ServiceError::not_found("no OIDC provider is configured"));
+        }
+        Ok(())
     }
 
     async fn flow_cookie_name(&self) -> Result<&'static str, ServiceError> {

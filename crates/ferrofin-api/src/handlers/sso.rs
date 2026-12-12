@@ -28,13 +28,16 @@
 //! The settings routes are for administrators only. While the plugin is
 //! disabled, or the extension is not wired, every route answers `404` to
 //! every caller, before it looks at the credentials, the body or the query: a
-//! server without the plugin has no such route (B1).
+//! server without the plugin has no such route (B1). So does every route but
+//! the settings ones and the admin's link routes while no provider is
+//! configured: those stay, so an administrator can add the first provider.
 //!
 //! The routes that create a pending flow or take a one-time value are paced
 //! per caller address (D23, [`SsoManager::pace_oidc`]) right after that
 //! check, before they parse the query, look at the body their extractor read,
-//! read the flow cookie or the plugin configuration, or call the plugin: a
-//! paced request answers `429` and reaches nothing else.
+//! read the flow cookie, or call the plugin: a paced request answers `429`
+//! and reaches nothing else. Only the check for a provider reads the plugin
+//! configuration before the pace, once.
 
 use std::sync::Arc;
 
@@ -58,15 +61,30 @@ use crate::state::AppState;
 
 pub(crate) mod links;
 
-/// The wired Single Sign-On service while its plugin is enabled, or the `404`
-/// a server without the plugin answers.
-async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
-    let sso = state.sso.clone().ok_or_else(|| {
+/// The wired Single Sign-On service, or the `404` a server without the
+/// plugin answers.
+fn wired_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
+    state.sso.clone().ok_or_else(|| {
         ApiError::from(ServiceError::not_found(
             "the Single Sign-On plugin is not available",
         ))
-    })?;
+    })
+}
+
+/// The wired Single Sign-On service while its plugin is enabled, or the `404`
+/// a server without the plugin answers.
+async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
+    let sso = wired_service(state)?;
     sso.ensure_enabled().await?;
+    Ok(sso)
+}
+
+/// [`enabled_service`] while the plugin also holds a provider, or the `404`
+/// a server without the plugin answers: every route but the settings ones,
+/// which add the first provider, waits for one (B1).
+async fn configured_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
+    let sso = wired_service(state)?;
+    sso.ensure_configured().await?;
     Ok(sso)
 }
 
@@ -279,7 +297,7 @@ async fn start_oidc_sign_in(
     provider: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let client = state.client_address(&parts);
     if let Some(page) = sso.pace_oidc(OidcPacedRoute::Start, client) {
         return browser_reply(page);
@@ -336,7 +354,7 @@ async fn finish_oidc_sign_in(
     provider: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     if let Some(page) = sso.pace_oidc(OidcPacedRoute::Callback, state.client_address(&parts)) {
         return browser_reply(page);
     }
@@ -388,7 +406,7 @@ async fn finish_oidc_sign_in(
         (status = 400, description = "Refused: the code is unknown, used, expired, not this browser's or a Quick Connect confirmation, its identity is no longer linked to the account, or the body does not bind"),
         (status = 403, description = "Refused: the account is disabled, outside its schedule or remote access, on a device it may not use, or at its session limit"),
         (status = 429, description = "Too many one-time values from the caller's address or IPv6 /64 this minute: a page saying so, and the code kept"),
-        (status = 404, description = "The Single Sign-On plugin is disabled or not available")
+        (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
     ),
     tag = "ferrofin"
 )]
@@ -397,7 +415,7 @@ async fn exchange_oidc_sign_in(
     parts: Parts,
     body: Result<JsonBody<OidcExchangeRequest>, ProblemDetails>,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let client = state.client_address(&parts);
     if let Some(page) = sso.pace_oidc(OidcPacedRoute::Exchange, client) {
         return browser_reply(page);
@@ -452,7 +470,7 @@ async fn exchange_oidc_sign_in(
     tag = "ferrofin"
 )]
 async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     browser_reply(sso.quick_connect_page().await?)
 }
 
@@ -469,7 +487,7 @@ async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, A
         (status = 400, description = "Refused: the confirmation is unknown, used, expired or not this browser's, its identity is no longer linked to the account, or the code is not one, or is unknown, expired or approved already"),
         (status = 403, description = "Refused: Quick Connect is turned off, or a sign-in rule refuses the account"),
         (status = 429, description = "Too many one-time values from the caller's address or IPv6 /64 this minute: a page saying so, and the confirmation kept"),
-        (status = 404, description = "The Single Sign-On plugin is disabled or not available")
+        (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
     ),
     tag = "ferrofin"
 )]
@@ -478,7 +496,7 @@ async fn confirm_quick_connect(
     parts: Parts,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let client = state.client_address(&parts);
     if let Some(page) = sso.pace_oidc(OidcPacedRoute::QuickConnectConfirmation, client) {
         return browser_reply(page);

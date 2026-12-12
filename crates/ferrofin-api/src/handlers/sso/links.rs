@@ -29,7 +29,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::sso::{OidcLinkAt, OidcPacedRoute};
 use uuid::Uuid;
 
-use super::{browser_reply, enabled_service, private_reply, sign_in_provider};
+use super::{browser_reply, configured_service, enabled_service, private_reply, sign_in_provider};
 use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
 use crate::extract::{JsonBody, ProblemDetails, Query, QueryParameters, QueryRejection};
@@ -60,12 +60,12 @@ fn caller(auth: Result<RequireAuth, ApiError>) -> Result<Uuid, ApiError> {
     path = "/sso/link",
     responses(
         (status = 200, description = "The link page, which may run its own script only"),
-        (status = 404, description = "The Single Sign-On plugin is disabled or not available")
+        (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
     ),
     tag = "ferrofin"
 )]
 async fn link_page(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     browser_reply(sso.oidc_link_page().await?)
 }
 
@@ -79,7 +79,7 @@ async fn link_page(State(state): State<AppState>) -> Result<Response, ApiError> 
         (status = 200, description = "The caller's links", body = OidcUserLinks),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "An API key, or an account the access policy refuses"),
-        (status = 404, description = "The Single Sign-On plugin is disabled or not available")
+        (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
     ),
     tag = "ferrofin"
 )]
@@ -87,7 +87,7 @@ async fn my_links(
     State(state): State<AppState>,
     auth: Result<RequireAuth, ApiError>,
 ) -> Result<Json<OidcUserLinks>, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let user = caller(auth)?;
     Ok(Json(sso.oidc_links(user).await?))
 }
@@ -124,7 +124,7 @@ async fn start_link(
     parts: Parts,
     body: Result<JsonBody<OidcLinkStartRequest>, ProblemDetails>,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let (user, session) = caller_session(auth)?;
     // Paced with the sign-in starts: it creates a pending flow in their store.
     let client = state.client_address(&parts);
@@ -168,7 +168,7 @@ async fn remove_my_link(
     auth: Result<RequireAuth, ApiError>,
     provider: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
-    let sso = enabled_service(&state).await?;
+    let sso = configured_service(&state).await?;
     let user = caller(auth)?;
     let provider = sign_in_provider(provider)?;
     sso.remove_oidc_link(user, user, OidcLinkAt::Provider(&provider))
