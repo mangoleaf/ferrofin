@@ -329,12 +329,15 @@ pub struct LoadedPlugin {
     /// tick); without this each one would spawn a task and read the plugin
     /// manager just to decide whether to deliver. The TTL only delays a
     /// dashboard change taking effect on event delivery — never correctness
-    /// (events are droppable hints).
-    event_cache: std::sync::Mutex<Option<(std::time::Instant, bool, String)>>,
+    /// (events are droppable hints). The configuration is shared, not copied,
+    /// by every event delivered in the window.
+    event_cache: std::sync::Mutex<Option<(std::time::Instant, bool, Arc<str>)>>,
 }
 
 /// How long the event fan-out trusts a cached snapshot before refreshing
-/// — the same seconds-scale window as the metadata gate cache.
+/// — the same seconds-scale window as the metadata gate cache. A saved
+/// configuration reaches `on-event` within this window plus the time the
+/// event waits in the plugin's queue (the snapshot is taken when it is queued).
 const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoadedPlugin {
@@ -366,19 +369,19 @@ impl LoadedPlugin {
 
     /// The cached enabled flag and configuration if still fresh, else `None`
     /// (caller must refresh from the plugin manager).
-    fn cached_event_state(&self) -> Option<(bool, String)> {
+    fn cached_event_state(&self) -> Option<(bool, Arc<str>)> {
         self.event_cache
             .lock()
             .expect("event cache lock poisoned")
             .as_ref()
             .filter(|(at, _, _)| at.elapsed() < EVENT_CACHE_TTL)
-            .map(|(_, enabled, config)| (*enabled, config.clone()))
+            .map(|(_, enabled, config)| (*enabled, Arc::clone(config)))
     }
 
     /// Records a freshly-read enabled flag and configuration.
-    fn store_event_state(&self, enabled: bool, config: &str) {
+    fn store_event_state(&self, enabled: bool, config: Arc<str>) {
         *self.event_cache.lock().expect("event cache lock poisoned") =
-            Some((std::time::Instant::now(), enabled, config.to_owned()));
+            Some((std::time::Instant::now(), enabled, config));
     }
 }
 
@@ -722,18 +725,18 @@ impl WasmPluginHost {
                                 plugin_manager.get_plugin(plugin.descriptor.id).await,
                                 Ok(Some(descriptor)) if descriptor.enabled
                             );
-                            let config = if enabled {
+                            let config: Arc<str> = if enabled {
                                 plugin_manager
                                     .get_plugin_configuration(plugin.descriptor.id)
                                     .await
                                     .map_or_else(
-                                        |_| String::from("{}"),
-                                        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+                                        |_| Arc::from("{}"),
+                                        |bytes| String::from_utf8_lossy(&bytes).into(),
                                     )
                             } else {
-                                String::from("{}")
+                                Arc::from("{}")
                             };
-                            plugin.store_event_state(enabled, &config);
+                            plugin.store_event_state(enabled, Arc::clone(&config));
                             if enabled {
                                 plugin.runtime.deliver_event(event_name, &payload, config);
                             }
