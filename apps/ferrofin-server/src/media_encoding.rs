@@ -80,6 +80,9 @@ pub struct MediaEncodingExtras {
     /// The `-analyzeduration` / `-probesize` transcode inputs read with; see
     /// [`crate::config::Config::ffmpeg_probe_size`].
     pub input_analysis: InputAnalysis,
+    /// The VAAPI device probe the trickplay extractor shares, so a render node
+    /// is probed once. Without it the planner builds its own.
+    pub vaapi_prober: Option<Arc<crate::vaapi_probe::VaapiProber>>,
 }
 
 /// The playlist generator's encoding options: the live configuration, as
@@ -369,6 +372,10 @@ pub fn build_media_encoding(
     };
     let planner = match extras.virtual_folders.clone() {
         Some(folders) => planner.with_virtual_folders(folders),
+        None => planner,
+    };
+    let planner = match extras.vaapi_prober {
+        Some(prober) => planner.with_vaapi_prober(prober),
         None => planner,
     };
     let transcoder = TokioSegmentTranscoder::new();
@@ -1389,6 +1396,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
     }
@@ -1436,6 +1444,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
         assert!(!job.join("0123abcd0.mp4").exists());
@@ -1761,6 +1770,7 @@ mod tests {
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
 

@@ -316,6 +316,8 @@ pub trait DeviceCapabilities: Send + Sync {
     async fn capabilities(&self, options: &EncodingOptions) -> Arc<FfmpegCapabilities>;
 }
 
+fn _assert_object_safe(_: &dyn DeviceCapabilities) {}
+
 /// The concrete trickplay frame extractor: builds the ffmpeg argument line and
 /// runs it through the [`Transcoder`] seam (a real spawn in production, a fake
 /// in unit tests).
@@ -390,7 +392,8 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
     }
 
     /// Enables the hardware path, using `caps` (the startup probe) and reading
-    /// [`EncodingOptions`] from `config` on **every** job.
+    /// [`EncodingOptions`] from `config` on **every** job. The startup probe
+    /// knows no VAAPI driver: [`Self::with_device_capabilities`] supplies it.
     ///
     /// Read per job, not captured: the encoding options are runtime-mutable
     /// from the dashboard, so an operator who switches accelerator mid-scan
@@ -420,6 +423,17 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
     pub fn with_device_capabilities(mut self, device: Arc<dyn DeviceCapabilities>) -> Self {
         self.device = Some(device);
         self
+    }
+
+    /// The capabilities a hardware job under `options` is planned with:
+    /// `device`'s when one is set, the boot ones otherwise. Only the hardware
+    /// plan reads them; the keyframe-only gate and the software tone-map read
+    /// nothing the device probe changes.
+    async fn device_caps(&self, options: &EncodingOptions) -> Arc<FfmpegCapabilities> {
+        match &self.device {
+            Some(device) => device.capabilities(options).await,
+            None => Arc::clone(&self.caps),
+        }
     }
 
     /// The encoding options to plan against, or `None` when this extractor was
@@ -1454,18 +1468,14 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
             self.encoding_options().await
         } else {
             None
-        };
-        let caps = match (&self.device, configured.as_ref()) {
-            (Some(device), Some(options)) => device.capabilities(options).await,
-            _ => Arc::clone(&self.caps),
-        };
-        let configured = configured.filter(|options| {
-            !configured_keyframe_only || supports_keyframe_only_decode(&caps, options)
+        }
+        .filter(|options| {
+            !configured_keyframe_only || supports_keyframe_only_decode(&self.caps, options)
         });
         if let Some(stream) = request.video_stream
             && let Some(options) = configured.as_ref()
             && let Some((command, env)) = accelerated_command(
-                &caps,
+                &*self.device_caps(options).await,
                 options,
                 &TrickplayJob {
                     input_path: request.input_path,
@@ -1505,7 +1515,7 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
         // A job without hardware resets `EnableTonemapping` to false, which
         // does not switch this off: `IsSwTonemapAvailable` never reads it. The
         // settings are `options`'.
-        let tonemap = SwTonemap::for_stream(&caps, &options, request.video_stream);
+        let tonemap = SwTonemap::for_stream(&self.caps, &options, request.video_stream);
         ExtractionPlan {
             command: software_command(
                 request.input_path,
@@ -2888,23 +2898,97 @@ mod tests {
         );
     }
 
+    /// A device probe answering `.0` whatever the options, as `VaapiProber`
+    /// does for a configured VAAPI device it has opened.
+    struct Probe(Arc<crate::encoding_helper::hw::FfmpegCapabilities>);
+
+    #[async_trait]
+    impl super::DeviceCapabilities for Probe {
+        async fn capabilities(
+            &self,
+            _: &EncodingOptions,
+        ) -> Arc<crate::encoding_helper::hw::FfmpegCapabilities> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    /// An AMD GPU with Vulkan DRM interop, which only the device probe knows
+    /// (the boot capabilities name no VAAPI driver), tone-maps an HDR source
+    /// on the DRM → VAAPI → Vulkan graph, as upstream's `GetInputVideoHwaccelArgs`
+    /// does for `IsVaapiDeviceAmd`. With the boot capabilities alone the vendor
+    /// is unknown, and the job opens the generic OpenCL device, which a host
+    /// with no OpenCL runtime for the GPU cannot open.
+    #[rstest::rstest]
+    #[case::probed(true)]
+    #[case::boot_only(false)]
+    #[tokio::test]
+    async fn an_amd_hdr_source_takes_the_graph_the_device_probe_reports(#[case] probed: bool) {
+        let caps = |amd: bool| {
+            Arc::new(
+                crate::encoding_helper::hw::FfmpegCapabilities::builder()
+                    .platform(crate::encoding_helper::hw::Platform::Linux)
+                    .encoders(["mjpeg_vaapi", "mjpeg"])
+                    .hwaccels(["vaapi", "drm", "vulkan", "opencl"])
+                    .filters(crate::encoder::REQUIRED_FILTERS)
+                    .all_filter_options(true)
+                    .vaapi_driver(amd, false, false)
+                    .vaapi_vulkan(amd, amd)
+                    .os_version(FfmpegVersion::new(6, 1))
+                    .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+                    .build(),
+            )
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("frames");
+        let transcoder = Arc::new(RecordingTranscoder::new(2, ""));
+        let options = EncodingOptions {
+            hardware_acceleration_type: HardwareAccelerationType::vaapi,
+            enable_hardware_encoding: true,
+            enable_tonemapping: true,
+            enable_decoding_color_depth10_hevc: true,
+            vaapi_device: Some("/dev/null".to_owned()),
+            hardware_decoding_codecs: vec!["hevc".to_owned()],
+            ..EncodingOptions::default()
+        };
+        let mut extractor =
+            TrickplayFrameExtractorImpl::new(Arc::clone(&transcoder), "ffmpeg", None)
+                .with_hardware(caps(false), Arc::new(FixedEncoding(options)));
+        if probed {
+            extractor = extractor.with_device_capabilities(Arc::new(Probe(caps(true))));
+        }
+        let stream = MediaStream {
+            index: 0,
+            width: Some(3840),
+            height: Some(2160),
+            ..hdr_stream("smpte2084")
+        };
+
+        extractor
+            .extract_trickplay_frames(&hardware_request(&stream, &out.to_string_lossy()))
+            .await
+            .expect("frames");
+
+        let args = &transcoder.recorded()[0];
+        let env = &transcoder.recorded_env()[0];
+        let no_efc = ("AMD_DEBUG".to_owned(), "noefc".to_owned());
+        if probed {
+            assert!(
+                args.contains("-init_hw_device drm=dr:")
+                    && args.contains("-init_hw_device vulkan=vk@dr"),
+                "{args}"
+            );
+            assert!(!args.contains("opencl"), "{args}");
+            assert!(env.contains(&no_efc), "{env:?}");
+        } else {
+            assert!(args.contains("-init_hw_device opencl=ocl:0.0"), "{args}");
+            assert!(!env.contains(&no_efc), "{env:?}");
+        }
+    }
+
+    /// The legacy Intel i965 driver, which only the device probe knows, is
+    /// named to libva for the job.
     #[tokio::test]
     async fn the_device_probe_decides_the_hardware_path() {
-        use super::DeviceCapabilities;
-
-        // The boot capabilities name no VAAPI driver; only the probe does.
-        struct Probe(Arc<crate::encoding_helper::hw::FfmpegCapabilities>);
-
-        #[async_trait]
-        impl DeviceCapabilities for Probe {
-            async fn capabilities(
-                &self,
-                _: &EncodingOptions,
-            ) -> Arc<crate::encoding_helper::hw::FfmpegCapabilities> {
-                Arc::clone(&self.0)
-            }
-        }
-
         let caps = |i965| {
             Arc::new(
                 crate::encoding_helper::hw::FfmpegCapabilities::builder()
