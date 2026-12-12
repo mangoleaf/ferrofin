@@ -3360,3 +3360,22 @@ pub fn required_query(
         .collect::<Vec<_>>()
         .join("&")
 }
+
+/// `router` behind the per-request culture layer the server's router runs
+/// every API request through, configured with `default` as the startup culture
+/// and `supported` as the supported cultures.
+///
+/// # Errors
+///
+/// When `default` is not a culture name.
+pub fn with_request_culture(
+    router: axum::Router,
+    default: &str,
+    supported: Vec<String>,
+) -> Result<axum::Router, ferrofin_util::current_culture::CultureError> {
+    let options = crate::request_culture::RequestCultureOptions::new(default, supported)?;
+    Ok(router.layer(axum::middleware::from_fn_with_state(
+        Arc::new(options),
+        crate::request_culture::request_culture_layer,
+    )))
+}

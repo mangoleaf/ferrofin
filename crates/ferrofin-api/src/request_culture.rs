@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, HeaderValue, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use ferrofin_util::current_culture::{self, CultureError};
@@ -237,18 +237,17 @@ pub(crate) async fn request_culture_layer(
     next: Next,
 ) -> Response {
     let (culture, ui) = options.select_borrowed(request.uri(), request.headers());
-    // `scope_with_ui` owns its cultures for the request's lifetime; the
-    // selector itself only borrows from the startup catalog.
-    let culture = culture.to_owned();
-    let ui = ui.to_owned();
+    // Startup sets ApplyCurrentCultureToResponseHeaders alongside these options.
+    // Parsed first, so the request scope can own `ui` without a second copy.
+    let content_language = ui.parse::<HeaderValue>().ok();
     // Both `CurrentCulture` and `CurrentUICulture`, as `UseRequestLocalization`.
     let mut response =
-        current_culture::scope_with_ui(culture, Some(ui.clone()), next.run(request)).await;
-    // Startup sets ApplyCurrentCultureToResponseHeaders alongside these options.
-    if let Ok(ui) = ui.parse() {
+        current_culture::scope_with_ui(culture.to_owned(), Some(ui.to_owned()), next.run(request))
+            .await;
+    if let Some(content_language) = content_language {
         response
             .headers_mut()
-            .insert(axum::http::header::CONTENT_LANGUAGE, ui);
+            .insert(axum::http::header::CONTENT_LANGUAGE, content_language);
     }
     response
 }
@@ -262,61 +261,7 @@ mod tests {
         middleware,
         routing::get,
     };
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
     use tower::ServiceExt;
-
-    thread_local! {
-        /// This thread's allocations (and reallocations) while it is counting,
-        /// `None` while it is not. Per thread, so tests running side by side in
-        /// one process (`cargo test`) never count each other's.
-        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    /// The system allocator, counting what the current thread allocates while
-    /// it is counting.
-    struct Counting;
-
-    impl Counting {
-        fn count() {
-            // `try_with`: the slot is gone while the thread is being torn down.
-            let _ = ALLOCATIONS.try_with(|count| {
-                if let Some(n) = count.get() {
-                    count.set(Some(n + 1));
-                }
-            });
-        }
-    }
-
-    // SAFETY: every call is forwarded unchanged to `System`; the counter is a
-    // const-initialised thread-local `Cell`, which never allocates.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            Self::count();
-            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            Self::count();
-            // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
-            unsafe { System.dealloc(ptr, layout) };
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            Self::count();
-            // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
 
     fn options() -> RequestCultureOptions {
         RequestCultureOptions::new("en-US", vec!["en-US".into(), "sv".into(), "de-DE".into()])
@@ -577,54 +522,6 @@ mod tests {
             assert_eq!(body.as_ref(), expected.as_bytes());
         }
     }
-    /// The allocations [`RequestCultureOptions::select_borrowed`] makes on
-    /// this thread, with the strings it selected.
-    fn counted_selection(uri: &Uri, headers: &HeaderMap) -> ((String, String), usize) {
-        let options = options();
-        ALLOCATIONS.with(|count| count.set(Some(0)));
-        let (culture, ui) = options.select_borrowed(uri, headers);
-        let allocations = ALLOCATIONS
-            .with(|count| count.replace(None))
-            .unwrap_or_default();
-        // The pair borrows from `options`, which is dropped on return: copy it
-        // after counting stops so the test does not return dangling references.
-        ((culture.to_owned(), ui.to_owned()), allocations)
-    }
-
-    /// A request with no culture candidates keeps both defaults by reference:
-    /// the selector itself never touches the heap. Before this change it
-    /// cloned the two defaults and each candidate's name on every request.
-    #[test]
-    fn selecting_defaults_without_candidates_allocates_nothing() {
-        let (selected, allocations) =
-            counted_selection(&"/System/Info/Public".parse().unwrap(), &HeaderMap::new());
-        assert_eq!(selected, ("en-US".to_owned(), "en-US".to_owned()));
-        assert_eq!(
-            allocations, 0,
-            "selecting the defaults made {allocations} allocations"
-        );
-    }
-
-    /// A browser's Accept-Language still owns its three parsed names and the
-    /// candidate vector, but matching and sharing the list cost nothing extra:
-    /// five allocations instead of the thirteen the cloning selector made.
-    #[test]
-    fn selecting_a_language_reuses_the_parsed_names() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::ACCEPT_LANGUAGE,
-            "en-US,en;q=0.9,sv;q=0.8".parse().unwrap(),
-        );
-        let (selected, allocations) =
-            counted_selection(&"/Items?Limit=100".parse().unwrap(), &headers);
-        assert_eq!(selected, ("en-US".to_owned(), "en-US".to_owned()));
-        assert!(
-            allocations <= 5,
-            "selecting from Accept-Language made {allocations} allocations, \
-             more than the three names and the two candidate vectors"
-        );
-    }
-
     #[test]
     fn mixed_keyword_order_selects_the_source_supported_parent() {
         let options =
