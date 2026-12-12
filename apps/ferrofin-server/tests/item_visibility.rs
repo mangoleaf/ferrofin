@@ -1043,21 +1043,16 @@ async fn public_user_picker_filters_authenticated_devices_after_setup() {
         StatusCode::NO_CONTENT
     );
     for setup in [false, true] {
-        let (_, mut config) =
-            call(&router, "GET", "/System/Configuration", Some(&admin), None).await;
-        config["IsStartupWizardCompleted"] = json!(setup);
-        assert_eq!(
-            call(
-                &router,
-                "POST",
-                "/System/Configuration",
-                Some(&admin),
-                Some(config)
-            )
-            .await
-            .0,
-            StatusCode::NO_CONTENT
-        );
+        if setup {
+            assert_eq!(
+                call(&router, "POST", "/Startup/Complete", Some(&admin), None)
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let (_, config) = call(&router, "GET", "/System/Configuration", Some(&admin), None).await;
+        assert_eq!(config["IsStartupWizardCompleted"], json!(setup));
         for token in [None, Some(admin.as_str())] {
             let (status, users) = call(&router, "GET", "/Users/Public", token, None).await;
             assert_eq!(status, StatusCode::OK);
