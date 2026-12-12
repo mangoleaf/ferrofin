@@ -941,7 +941,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        push_search_term(qb, term, true);
+        push_search_term(qb, term, filter.provider_search);
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1754,23 +1754,34 @@ fn append_name_predicates(
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
 ///
-/// `item_search` is v12.4's `SqlSearchProvider`, which an item search goes
-/// through and a by-name list does not: the term is trimmed, and `SortName`
-/// also matches, the term put through the same derivation. It drops `-` and
-/// `'`, so "spiderman" finds "Spider-Man". Unlike upstream, `OriginalTitle`
-/// keeps the term's diacritics, so "élodie" still finds "Élodie".
-pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, item_search: bool) {
-    let raw = if item_search { term.trim() } else { term };
+/// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
+/// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
+/// predicate instead: the term is trimmed, and `SortName` also matches the
+/// term put through `GetSortName(term, true, config)`, when that is not blank.
+/// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
+/// matches `OriginalTitle` with the term stripped of its diacritics; here the
+/// term with them matches too, so "élodie" finds an `OriginalTitle` "Élodie" as
+/// well as "Elodie" (a recorded divergence).
+pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provider_search: bool) {
+    let raw = if provider_search { term.trim() } else { term };
+    let original = lower_invariant(raw);
     qb.push(r#" AND (bi."CleanName" LIKE "#)
         .push_bind(format!("%{}%", get_clean_value(term)))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-        .push_bind(format!("%{}%", lower_invariant(raw)))
+        .push_bind(format!("%{original}%"))
         .push(")");
-    // A term that cleans to nothing already matches every row above.
-    let shape = create_sort_name(&remove_diacritics(raw));
-    if item_search && !shape.trim().is_empty() {
-        qb.push(r#" OR bi."SortName" LIKE "#)
-            .push_bind(format!("%{shape}%"));
+    if provider_search {
+        let stripped = remove_diacritics(raw);
+        let stripped_lower = lower_invariant(&stripped);
+        if stripped_lower != original {
+            qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
+                .push_bind(format!("%{stripped_lower}%"));
+        }
+        let shape = create_sort_name(&stripped);
+        if !shape.trim().is_empty() {
+            qb.push(r#" OR bi."SortName" LIKE "#)
+                .push_bind(format!("%{shape}%"));
+        }
     }
     qb.push(")");
 }
@@ -3931,13 +3942,20 @@ mod tests {
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
-    /// search page took 12 ms against 8 (gl-976).
+    /// search page took 12 ms against 8 (gl-976). jellyfin-web's search is `GET /Items`, so
+    /// it runs with `provider_search` and its `SortName` arm (gl-2065); the plan holds both ways.
+    #[rstest::rstest]
+    #[case::translate_query(false)]
+    #[case::search_provider(true)]
     #[tokio::test]
-    async fn a_search_probes_type_and_library_not_the_virtual_item_index() {
+    async fn a_search_probes_type_and_library_not_the_virtual_item_index(
+        #[case] provider_search: bool,
+    ) {
         use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             search_term: Some("crimson".to_owned()),
+            provider_search,
             is_missing: Some(false),
             recursive: true,
             include_item_types: vec![
@@ -3982,6 +4000,33 @@ mod tests {
             sql.contains(r#" AND bi."IsVirtualItem" = "#)
                 && !sql.contains(r#"+bi."IsVirtualItem""#),
             "{sql}"
+        );
+    }
+
+    /// v12.4 `SqlSearchProvider` adds its `SortName` arm only when the term's sort
+    /// shape is not blank (`IsNullOrWhiteSpace(sortNameShape)`); `TranslateQuery`'s
+    /// predicate never has one (gl-2065).
+    #[rstest::rstest]
+    #[case::provider("spiderman", true, true)]
+    #[case::translate_query("spiderman", false, false)]
+    #[case::blank_shape("-", true, false)]
+    #[case::blank_shape_after_trim(" ' ", true, false)]
+    fn the_sort_name_arm_is_the_search_providers_alone(
+        #[case] term: &str,
+        #[case] provider_search: bool,
+        #[case] arm: bool,
+    ) {
+        let filter = InternalItemsQuery {
+            search_term: Some(term.to_owned()),
+            provider_search,
+            ..InternalItemsQuery::default()
+        };
+        let sql = super::build_query(&filter, super::QueryShape::FullRows).into_sql();
+        assert_eq!(
+            sql.as_str().contains(r#"bi."SortName" LIKE"#),
+            arm,
+            "{}",
+            sql.as_str()
         );
     }
 

@@ -3142,9 +3142,10 @@ const PLAYLIST_ITEMS_SQL: &str = r#"SELECT ch.*,
 /// Appends the caller's name filters against the by-name `bi` row (C#
 /// `TranslateQuery`'s name predicates on the outer query).
 ///
-/// - `SearchTerm` is the browse's predicate
-///   ([`crate::translate_query::push_search_term`]), as v12.4 runs the same
-///   `TranslateQuery` on the outer query (gl-957).
+/// - `SearchTerm` is `TranslateQuery`'s predicate
+///   ([`crate::translate_query::push_search_term`] without `provider_search`),
+///   as v12.4 runs `TranslateQuery` on the outer query (gl-957). Only `GET
+///   /Items` and `GET /Search/Hints` search through `SqlSearchProvider`.
 /// - `NameStartsWith`, `NameStartsWithOrGreater` and `NameLessThan` are the
 ///   browse's v12.2 `ApplyNameFilters` ([`append_name_ranges`]): a literal
 ///   `SortName` prefix and full-string comparisons against the lowercased,
@@ -9570,22 +9571,30 @@ mod tests {
         assert_eq!(names, expected);
     }
 
-    /// v12.4 `SqlSearchProvider`: a searched browse also matches `SortName`,
-    /// the term put through the same derivation. `SortName` drops `-` and `'`,
-    /// so a title is found typed as one word. The stored values are the ones a
-    /// stock Jellyfin 12.4 writes for these titles.
+    /// v12.4 `SqlSearchProvider` (`GET /Items`, `GET /Search/Hints`): a search
+    /// also matches `SortName`, the term put through the same derivation.
+    /// `SortName` drops `-` and `'`, so a title is found typed as one word. The
+    /// stored values are the ones a stock Jellyfin 12.4 writes for these titles.
+    /// `TranslateQuery`'s predicate (`GetResumeItems`, by-name lists) has no
+    /// `SortName` arm and keeps the term untrimmed (gl-2065).
     #[rstest::rstest]
-    #[case("spiderman", 1)]
-    #[case("Spider-Man", 1)]
-    #[case("spider man", 1)]
-    #[case("lile", 1)]
-    #[case("lîle", 1)]
-    #[case("spidermanbrand", 0)]
+    #[case("spiderman", 1, 0)]
+    #[case("Spider-Man", 1, 1)]
+    #[case("spider man", 1, 1)]
+    #[case("lile", 1, 0)]
+    #[case("lîle", 1, 0)]
+    #[case("spidermanbrand", 0, 0)]
     // The provider trims the term for `OriginalTitle` too: "Lawless", next to
-    // "l ile aux chiens".
-    #[case("le ", 2)]
+    // "l ile aux chiens", which both find through `CleanName`.
+    #[case("le ", 2, 1)]
+    // The provider strips the term's diacritics for `OriginalTitle`.
+    #[case("lâwless", 1, 0)]
     #[tokio::test]
-    async fn a_searched_browse_matches_the_sort_name(#[case] term: &str, #[case] found: usize) {
+    async fn only_a_provider_search_matches_the_sort_name(
+        #[case] term: &str,
+        #[case] provider_found: usize,
+        #[case] translate_query_found: usize,
+    ) {
         let db = test_db().await;
         for (id, name, sort_name, clean_name) in [
             (
@@ -9616,25 +9625,32 @@ mod tests {
             .bind(name)
             .execute(db.writer())
             .await
-            .unwrap();
+            .expect("seed the stored names");
         }
 
         sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
             .bind("Des hommes sans loi")
             .execute(db.writer())
             .await
-            .unwrap();
+            .expect("seed the original title");
 
-        let rows = repo(&db)
-            .get_item_list(&InternalItemsQuery {
-                search_term: Some(term.to_owned()),
-                include_item_types: vec![BaseItemKind::Movie],
-                recursive: true,
-                ..Default::default()
-            })
-            .await
-            .expect("search");
-        assert_eq!(rows.len(), found, "searching {term:?}");
+        for (provider_search, found) in [(true, provider_found), (false, translate_query_found)] {
+            let rows = repo(&db)
+                .get_item_list(&InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    provider_search,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    recursive: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("search");
+            assert_eq!(
+                rows.len(),
+                found,
+                "searching {term:?}, provider_search {provider_search}"
+            );
+        }
     }
 
     /// `NameStartsWith` on a by-name list is v12.2 `ApplyNameFilters`, the

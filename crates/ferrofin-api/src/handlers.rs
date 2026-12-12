@@ -4058,8 +4058,12 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
      unknown names filters nothing there. Jellyfin bug not ported.",
     "A searchTerm is ranked and paged by the repository's search (relevance, then SortName), \
      not by the search providers' scores with their 3 × limit candidates paged in memory, and \
-     explicit ids are intersected with the term rather than joined to its matches. Fix path: \
-     gl-450.",
+     explicit ids are intersected with the term rather than joined to its matches. \
+     SqlSearchProvider's predicate is followed (the trimmed term and its SortName arm), but \
+     not its exclusions (virtual items, the placeholder id, alternate versions of a matched \
+     primary), nor GetItems' fallback to TranslateQuery's predicate when no provider returns \
+     a candidate. Fix path: gl-450.",
+    SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
     "An API key without a userId runs at the user root, so a non-recursive request lists every \
      trailer where upstream's parent is the root folder, whose direct children hold none; a \
      parentId naming an item that is not a folder stays the parent, where upstream answers at \
@@ -4421,7 +4425,9 @@ pub const VERIFIED: &[Verified] = &[
                    handlers/items.rs get_items, the GetItems port compared with it: \
                    resolve_user_or_api_key and effective_user_id, whitelists_tags (AllowedTags \
                    adds Tags), ItemsQuery::dto_options (AddAdditionalDtoOptions), \
-                   items_query_options, official_rating_score, resolve_name_filters, \
+                   items_query_options (provider_search: SqlSearchProvider.SearchAsync's term \
+                   predicate, ferrofin-core translate_query.rs push_search_term), \
+                   official_rating_score, resolve_name_filters, \
                    apply_media_stream_filter_rules, apply_location_types, apply_filters, \
                    check_parent_visibility (GetParentItem, IsVisible, and a UserView parent's \
                    UserViewBuilder through LibraryManager apply_user_view_builder, \
@@ -4443,7 +4449,7 @@ pub const VERIFIED: &[Verified] = &[
                    → LibraryManager query_items and DtoService get_base_item_dtos, or \
                    get_linked_children_dtos for a box set's or playlist's own non-recursive \
                    listing",
-        date: "2026-11-26",
+        date: "2026-12-12",
         divergences: TRAILERS_DIVERGENCES,
         refs: &["access-filtering", "images", "paging-sort", "user-data"],
     },
@@ -10146,6 +10152,16 @@ const SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE: &str = "`searchTerm`'s OriginalTitl
      LIKE, which folds ASCII case only, so an OriginalTitle whose non-ASCII letters differ in \
      case from the term matches here and not upstream (a Name match folds them on both, \
      through CleanName). Jellyfin bug not ported (gl-957).";
+
+/// `searchTerm`'s `OriginalTitle` arm on the search provider's path (`GET
+/// /Items`, `GET /Search/Hints`: `translate_query::push_search_term` with
+/// `provider_search`, gl-2065).
+const SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE: &str = "searchTerm's OriginalTitle arm \
+     matches the term with its diacritics as well as without them, and lower-cases both sides \
+     (Unicode); v12.4 SqlSearchProvider matches only the term stripped of its diacritics, with \
+     SQLite LIKE, which folds ASCII case only. So \"élodie\" finds an OriginalTitle \"Élodie\" \
+     here and not upstream, where the term has lost the accents the stored title keeps (both \
+     find \"Elodie\", and a Name match through CleanName). Jellyfin bug not ported (gl-2065).";
 
 /// Included in the divergence lists of the five by-name VERIFIED rows: an API
 /// key with no `userId` lists them with no user.
