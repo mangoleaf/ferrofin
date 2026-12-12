@@ -339,7 +339,9 @@ profile must declare.
   `{config_dir}/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0/private.json`, readable by the
   server's user only (`0600`). No route returns them, the plugin's
   configuration (`config.json`, which `GET /Plugins/{id}/Configuration` returns) does not hold
-  them. No log line or trace holds a secret, a code, a token or a claim set: every live test
+  them: a `ClientSecret` posted with a provider to `POST /Plugins/{id}/Configuration` is dropped
+  before the configuration is stored, and only the settings page's provider route stores a
+  secret. No log line or trace holds a secret, a code, a token or a claim set: every live test
   fails if the client secret, a password, a code, `state`, the nonce, the flow cookie, a token,
   any JWT or an identity's subject is in what the server logged at `debug`, and a by-hand pass
   searched four servers' logs and their exported traces for those and for claim names.

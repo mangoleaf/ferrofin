@@ -9286,11 +9286,13 @@ pub const VERIFIED: &[Verified] = &[
              default, a number or a bool read into a string field as its text \
              (JsonStringConverter), a string holding a number into a number field \
              (AllowReadingFromString), and a nested object's members and a list's elements \
-             bound against the default's) → \
+             bound against the default's) → the plugin's config_save, where a compiled-in \
+             extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
+             plugin never stores in its configuration, D16) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
              the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
