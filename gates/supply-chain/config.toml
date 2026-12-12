@@ -81,10 +81,6 @@ criteria = "safe-to-deploy"
 version = "1.0.104"
 criteria = "safe-to-deploy"
 
-[[exemptions.arbitrary]]
-version = "1.5.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.asn1-rs]]
 version = "0.7.2"
 criteria = "safe-to-deploy"
@@ -137,10 +133,6 @@ criteria = "safe-to-deploy"
 version = "1.0.0"
 criteria = "safe-to-deploy"
 notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single Sign-On extension's OpenID Connect client (gl-1888), and no imported audit covers 1.0.0; lifted by an imported or Ferrofin audit of 1.0.0"
-
-[[exemptions.base64]]
-version = "0.23.1"
-criteria = "safe-to-deploy"
 
 [[exemptions.base64ct]]
 version = "1.8.3"
@@ -349,9 +341,9 @@ version = "0.4.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek]]
-version = "5.0.0"
+version = "5.1.0"
 criteria = "safe-to-deploy"
-notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single Sign-On extension's OpenID Connect client (gl-1888), and no imported audit covers 5.0.0; lifted by an imported or Ferrofin audit of 5.0.0"
+notes = "2026-12-12: urgent security bump for RUSTSEC-2026-0620 (gl-2055), no imported audit covers 5.1.0 yet; lifted by an imported or Ferrofin audit of curve25519-dalek 5.1.0"
 
 [[exemptions.curve25519-dalek-derive]]
 version = "0.1.1"
@@ -419,9 +411,9 @@ criteria = "safe-to-deploy"
 notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single Sign-On extension's OpenID Connect client (gl-1888), and no imported audit covers 1.0.20; lifted by an imported or Ferrofin audit of 1.0.20"
 
 [[exemptions.ecdsa]]
-version = "0.17.0"
+version = "0.17.1"
 criteria = "safe-to-deploy"
-notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single Sign-On extension's OpenID Connect client (gl-1888), and no imported audit covers 0.17.0; lifted by an imported or Ferrofin audit of 0.17.0"
+notes = "2026-12-12: moves off the yanked 0.17.0 (gl-2055), no imported audit covers 0.17.1 yet; lifted by an imported or Ferrofin audit of ecdsa 0.17.1"
 
 [[exemptions.ed25519]]
 version = "3.0.0"
@@ -546,10 +538,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.gif]]
 version = "0.14.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.gimli]]
-version = "0.33.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.glob]]
@@ -1114,8 +1102,9 @@ version = "1.1.13"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
-version = "0.2.17"
+version = "0.2.19"
 criteria = "safe-to-deploy"
+notes = "2026-12-12: moves off the yanked 0.2.17, a starting exemption (gl-2055), no imported audit covers 0.2.19 yet; lifted by an imported or Ferrofin audit of pin-project-lite 0.2.19"
 
 [[exemptions.pkcs1]]
 version = "0.7.5"
@@ -1397,20 +1386,24 @@ version = "2.17.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
+notes = "2026-12-12: moves off the yanked 1.0.229, a starting exemption (gl-2055), no imported audit covers 1.0.230 yet; lifted by an imported or Ferrofin audit of serde 1.0.230"
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
+notes = "2026-12-12: moves off the yanked 1.0.229, a starting exemption (gl-2055), no imported audit covers 1.0.230 yet; lifted by an imported or Ferrofin audit of serde_core 1.0.230"
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
+notes = "2026-12-12: moves off the yanked 1.0.229, a starting exemption (gl-2055), no imported audit covers 1.0.230 yet; lifted by an imported or Ferrofin audit of serde_derive 1.0.230"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "safe-to-deploy"
+notes = "2026-12-12: urgent security bump for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (gl-2055), no imported audit covers 1.0.157 yet; lifted by an imported or Ferrofin audit of serde_json 1.0.157"
 
 [[exemptions.serde_path_to_error]]
 version = "0.1.20"

@@ -132,8 +132,8 @@ sqlx = { version = "0.9.0", default-features = false, features = ["sqlite", "run
 libsqlite3-sys = "0.37.0"
 
 # ── serde / errors ─────────────────────────────────────────────────
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_urlencoded = "0.7"
 # A map that keeps its insertion order on the wire: BaseItemDto.Trickplay lists
 # its media sources in GetMediaSources order (ferrofin-model).
@@ -214,7 +214,7 @@ prometheus = { version = "0.14", default-features = false }
 # so the list is the sandbox's grant (`threads`, `gc` with exceptions,
 # `component-model-async` and `stack-switching` stay off, and so do the
 # profiling, cache, coredump and pooling extras). Only WASIp2 is linked.
-wasmtime = { version = "50.0.3", default-features = false, features = [
+wasmtime = { version = "50.0.4", default-features = false, features = [
     "addr2line",
     "anyhow",
     "backtrace",
@@ -226,14 +226,14 @@ wasmtime = { version = "50.0.3", default-features = false, features = [
     "std",
 ] }
 # Locked-down empty WASI ctx (no preopens/sockets) so std guests link.
-wasmtime-wasi = { version = "50.0.3", default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "50.0.4", default-features = false, features = ["p2"] }
 wat = "1.263.0"            # dev-only in practice: inline-WAT test fixtures (no committed .wasm)
 
 # ── domain helpers ─────────────────────────────────────────────────
 uuid = { version = "1.29.2", features = ["v4", "serde"] }
 url = "2.5.9"
-# Unmaintained (RUSTSEC-2026-0543, no fixed release): gl-1860 replaces it, then drops that
-# advisory from deny.toml's ignores.
+# Unmaintained (RUSTSEC-2026-0543, no fixed release), and openidconnect 4.1 and oauth2 5.0 depend
+# on it with no chrono-free release: deny.toml ignores that advisory, and gl-1860 tracks removing it.
 chrono = { version = "0.4", features = ["serde"] }
 unicode-normalization = "0.1.26"
 rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core)
