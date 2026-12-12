@@ -96,7 +96,10 @@ The server's own address and loopback count like any other.
 
 ## Enable the plugin and add a provider
 
-1. Dashboard → Plugins → **Single Sign-On**: enable it, then open its settings.
+1. Dashboard → Plugins → **Single Sign-On**: enable it, then open its settings. The plugin
+   works at once, but its page then shows its status as **Restart** and greys out the switch
+   until the server's next restart: jellyfin-web expects a plugin to need one once it is turned
+   on, and right after an enable shows the switch as on only for that status.
 2. Fill in **Public URL**, unless the server's published URL is the address users reach the
    server at, and **Save**.
 3. **Add provider**, fill in the fields below, and **Save provider**.

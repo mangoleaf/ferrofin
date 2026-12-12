@@ -455,6 +455,9 @@ pub struct FerrofinPluginManager {
     /// construction, so these ids are skipped by every lookup instead, which
     /// also stops the host running them until the restart.
     removed: Mutex<HashSet<Uuid>>,
+    /// The plugins an enable turned on since the boot, which `GET /Plugins`
+    /// reports as `Restart`: upstream's memory-only `LocalPlugin.RestartRequired`.
+    restart_required: Mutex<HashSet<Uuid>>,
     /// The record of the items the "Plugin media analysis" pass offered to
     /// each analyzer plugin; an uninstall forgets the plugin's, as it removes
     /// the plugin's state file. `None` only at the unit-test seam.
@@ -528,6 +531,7 @@ impl FerrofinPluginManager {
             legacy_repositories_migrated: tokio::sync::OnceCell::new(),
             events: None,
             removed: Mutex::default(),
+            restart_required: Mutex::default(),
             offered_items: None,
             completed: Mutex::default(),
         }
@@ -927,13 +931,29 @@ impl FerrofinPluginManager {
         }
     }
 
-    /// Flips a plugin's enabled flag, persisting the change.
+    /// Flips a plugin's enabled flag, persisting the change, and records an
+    /// enable that turned the plugin on in `restart_required`.
     fn set_enabled(&self, id: Uuid, enabled: bool) -> Result<(), ServiceError> {
-        if self.find(id).is_none() {
+        let Some(plugin) = self.find(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
-        }
+        };
         let mut state = self.state.lock().expect("plugin state lock poisoned");
+        let was_enabled = Self::effective_enabled(&state, plugin);
         state.enabled.insert(id.to_string(), enabled);
+        // Beside the in-memory flag, which a failed save below keeps too.
+        // jellyfin-web shows the switch on after an enable only for `Restart`
+        // (gl-2069); a disable is reported as it is, `Disabled`.
+        {
+            let mut restart_required = self
+                .restart_required
+                .lock()
+                .expect("restart-required lock poisoned");
+            if enabled && !was_enabled {
+                restart_required.insert(id);
+            } else if !enabled {
+                restart_required.remove(&id);
+            }
+        }
         self.persist(&state)
     }
 
@@ -1255,6 +1275,13 @@ impl PluginManager for FerrofinPluginManager {
 
     async fn disable_plugin(&self, id: Uuid) -> Result<(), ServiceError> {
         self.set_enabled(id, false)
+    }
+
+    fn restart_required(&self, id: Uuid) -> bool {
+        self.restart_required
+            .lock()
+            .expect("restart-required lock poisoned")
+            .contains(&id)
     }
 
     async fn remove_plugin(&self, id: Uuid) -> Result<(), ServiceError> {
@@ -2605,6 +2632,59 @@ mod tests {
                 .expect("some")
                 .enabled
         );
+    }
+
+    /// gl-2069: an enable that turns a plugin on is reported as needing a
+    /// restart until the next start, which jellyfin-web's plugin page needs to
+    /// show its switch on; a disable clears it, and an enable that changes nothing leaves it.
+    #[tokio::test]
+    async fn an_enable_that_turns_a_plugin_on_needs_a_restart_until_the_next_start() {
+        let id = Uuid::from_u128(2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins = || vec![RegisteredPlugin::new(descriptor(id, "Demo", false), None)];
+        {
+            let mgr = FerrofinPluginManager::new(plugins(), dir.path().to_path_buf());
+            assert!(!mgr.restart_required(id));
+            mgr.enable_plugin(id).await.expect("enable");
+            assert!(mgr.restart_required(id));
+            assert!(
+                mgr.get_plugin(id)
+                    .await
+                    .expect("get")
+                    .expect("some")
+                    .enabled
+            );
+            mgr.disable_plugin(id).await.expect("disable");
+            assert!(!mgr.restart_required(id));
+            mgr.enable_plugin(id).await.expect("enable again");
+            assert!(mgr.restart_required(id));
+        }
+        // Memory only: the next start reports the plugin as it is.
+        let mgr = FerrofinPluginManager::new(plugins(), dir.path().to_path_buf());
+        assert!(!mgr.restart_required(id));
+        mgr.enable_plugin(id)
+            .await
+            .expect("enable an enabled plugin");
+        assert!(!mgr.restart_required(id));
+    }
+
+    /// A failed save keeps the enable in memory, and its `Restart` with it, so
+    /// a retry does not lose the status.
+    #[tokio::test]
+    async fn an_enable_whose_save_fails_still_needs_a_restart() {
+        let id = Uuid::from_u128(2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A file where the plugins directory should be fails every write.
+        let not_a_dir = dir.path().join("plugins");
+        std::fs::write(&not_a_dir, b"").expect("write");
+        let mgr = FerrofinPluginManager::new(
+            vec![RegisteredPlugin::new(descriptor(id, "Demo", false), None)],
+            not_a_dir,
+        );
+        assert!(mgr.enable_plugin(id).await.is_err());
+        assert!(mgr.restart_required(id));
+        assert!(mgr.enable_plugin(id).await.is_err());
+        assert!(mgr.restart_required(id));
     }
 
     #[tokio::test]

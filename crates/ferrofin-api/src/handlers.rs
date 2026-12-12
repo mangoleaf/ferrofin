@@ -3813,21 +3813,27 @@ const PLUGINS_CONFIGURATION_STORAGE: &str = "The configuration is stored as JSON
      and export-jellyfin writes it (gl-1556).";
 
 /// What the two toggle rows answer that upstream reports as Restart.
-const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle is reported at once, GET /Plugins answering \
-     Active or Disabled, and a WASM plugin's or compiled-in extension's tasks, events, lookups \
-     and pages, and OpenSubtitles' subtitle provider (its searches, downloads and place in the \
-     subtitle fetchers and an item's provider list), follow it at once. Upstream's \
-     ProcessAlternative sets RestartRequired, so the plugin keeps running as it was until the \
-     restart and GET /Plugins reports Restart, and enabling one installed version supersedes \
-     another. Fix path: gl-729.";
+const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle takes effect at once: a WASM plugin's or \
+     compiled-in extension's tasks, events, lookups and pages, and OpenSubtitles' subtitle \
+     provider (its searches, downloads and place in the subtitle fetchers and an item's \
+     provider list), follow it at once. GET /Plugins answers Restart after an enable that turned \
+     the plugin on, until the next start, since jellyfin-web's plugin page shows its switch on \
+     after an enable only for Restart (gl-2069); LDAP-Auth's adoption import, which enables the \
+     plugin at the boot, counts as one. A disable reports Disabled, and an enable that changes \
+     nothing leaves the status as it was. Upstream's ProcessAlternative sets RestartRequired \
+     after every toggle, an unchanged one included, so the plugin keeps running as it was until \
+     the restart and GET /Plugins reports Restart, and enabling one installed version \
+     supersedes another. Fix path: gl-729.";
 
 /// The toggle rows on an in-tree provider.
 const PLUGINS_TOGGLE_IN_TREE: &str = "A toggle that changes an in-tree provider's status \
      (TMDb, OMDb, MusicBrainz, AudioDB, Studio Images) answers 204 and keeps the state across \
      restarts. Upstream sets the status in memory, then SaveManifest writes meta.json under \
      the provider's DLL path, whose DirectoryNotFoundException ExceptionMiddleware answers 404, \
-     and a restart reverts it (gl-840); one that leaves the status as it is answers 204 there \
-     and reports Restart, as the toggle divergence above says. Jellyfin bug not ported.";
+     and a restart reverts it (gl-840), with RestartRequired never set, so GET /Plugins reports \
+     the new status there, where an enable that turns one on reports Restart here; one that \
+     leaves the status as it is answers 204 there and reports Restart, as the toggle divergence \
+     above says. Jellyfin bug not ported.";
 
 /// The two uninstall rows on a compiled-in plugin.
 const PLUGINS_UNINSTALL_COMPILED_IN: &str = "A compiled-in plugin other than the in-tree \
@@ -9359,15 +9365,16 @@ pub const VERIFIED: &[Verified] = &[
              rest as for a plugin outside the server's directory, ConfigurationFileName, \
              BasePlugin<T>'s and the in-tree providers' overrides such as \
              Jellyfin.Plugin.Tmdb.xml, HasImage, a WASM plugin's stored repository image, and \
-             Status)"
+             Status: Restart while restart_required, RestartRequired, else Active or Disabled)"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
-            "Status is only Active or Disabled, and only the plugins loaded at the boot are \
-             listed. Upstream also lists a plugin installed or updated since the boot as an \
-             entry of its own reported Restart (RestartRequired), a plugin that failed to load \
-             as Malfunctioned or NotSupported and a replaced version as Superseded, and \
-             reports Restart after a toggle (ProcessAlternative). It also persists \
+            "Status is Active, Disabled, or Restart after an enable that turned the plugin on \
+             since the boot, and only the plugins loaded at the boot are listed. Upstream also \
+             lists a plugin installed or updated since the boot as an entry of its own reported \
+             Restart (RestartRequired), a plugin that failed to load as Malfunctioned or \
+             NotSupported and a replaced version as Superseded, and reports Restart after every \
+             toggle (ProcessAlternative), a disable included. It also persists \
              Malfunctioned and NotSupported, so a plugin that failed once stays unloaded until \
              it is enabled again, where Ferrofin tries the file at every boot and lists it \
              Active once it loads. Fix path: gl-729.",
@@ -9492,9 +9499,10 @@ pub const VERIFIED: &[Verified] = &[
             plugins_version_gate!(),
             ") → ferrofin-core plugin_manager.rs enable_plugin → set_enabled (the enabled \
              override persisted to state.json, ChangePluginState(plugin, Active)'s manifest \
-             save; a 404 for a plugin uninstalled since the boot) → 204"
+             save; restart_required set when it turned the plugin on, ProcessAlternative's \
+             memory-only RestartRequired; a 404 for a plugin uninstalled since the boot) → 204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
@@ -9515,9 +9523,10 @@ pub const VERIFIED: &[Verified] = &[
             plugins_version_gate!(),
             ") → ferrofin-core plugin_manager.rs disable_plugin → set_enabled (the enabled \
              override persisted to state.json, ChangePluginState(plugin, Disabled)'s manifest \
-             save; a 404 for a plugin uninstalled since the boot) → 204"
+             save; restart_required cleared; a 404 for a plugin uninstalled since the boot) → \
+             204"
         ),
-        date: "2026-11-27",
+        date: "2026-12-12",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,

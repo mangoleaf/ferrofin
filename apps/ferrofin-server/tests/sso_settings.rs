@@ -159,6 +159,11 @@ async fn an_admin_saves_providers_with_a_secret_no_route_returns() {
     // Enabled: no restart, the page is listed and the routes answer.
     let (status, _) = send("POST", &format!("/Plugins/{plugin}/{version}/Enable"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    // Listed as Restart, which jellyfin-web needs to show its switch on (gl-2069).
+    assert_eq!(
+        sso_status(&send("GET", "/Plugins", None).await.1),
+        "Restart"
+    );
     let (_, pages) = send("GET", "/web/ConfigurationPages", None).await;
     assert!(
         pages
@@ -299,6 +304,10 @@ async fn an_admin_saves_providers_with_a_secret_no_route_returns() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        sso_status(&send("GET", "/Plugins", None).await.1),
+        "Disabled"
+    );
     let asked = fake.requests().len();
     for (method, uri) in [("GET", providers), ("PUT", keycloak), ("DELETE", keycloak)] {
         let body = (method == "PUT").then(|| provider.clone());
@@ -336,4 +345,16 @@ fn list_has_no_discovery(list: &serde_json::Value) -> bool {
     list["Providers"]
         .as_array()
         .is_some_and(|providers| providers.iter().all(|p| p.get("Discovery").is_none()))
+}
+
+/// Single Sign-On's `Status` in a `GET /Plugins` answer.
+fn sso_status(plugins: &serde_json::Value) -> String {
+    plugins
+        .as_array()
+        .expect("plugins")
+        .iter()
+        .find(|p| p["Name"] == "Single Sign-On")
+        .and_then(|p| p["Status"].as_str())
+        .unwrap_or_else(|| panic!("no Single Sign-On: {plugins}"))
+        .to_owned()
 }
