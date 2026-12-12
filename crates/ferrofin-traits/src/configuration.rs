@@ -85,11 +85,30 @@ pub trait ServerConfigurationManager: Send + Sync {
     /// existing handle keeps observing the document it was taken from.
     async fn configuration(&self) -> Result<Arc<ServerConfiguration>, ServiceError>;
 
-    /// Persists a replacement server configuration.
+    /// Persists a replacement server configuration. The production manager
+    /// keeps a stored `IsStartupWizardCompleted = true` whatever
+    /// `configuration` says.
     async fn update_configuration(
         &self,
         configuration: &ServerConfiguration,
     ) -> Result<(), ServiceError>;
+
+    /// Marks the startup wizard completed and saves (C# `CompleteWizard`:
+    /// `IsStartupWizardCompleted = true`, then `SaveConfiguration()`).
+    ///
+    /// The default implementation edits a snapshot and saves it through
+    /// [`update_configuration`](Self::update_configuration), for the managers
+    /// that keep no save lock; `FerrofinServerConfigurationManager` overrides
+    /// it to edit the document read under its lock, so no save is undone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if the configuration cannot be read or saved.
+    async fn complete_startup_wizard(&self) -> Result<(), ServiceError> {
+        let mut configuration = (*self.configuration().await?).clone();
+        configuration.is_startup_wizard_completed = true;
+        self.update_configuration(&configuration).await
+    }
 
     /// The current branding options (C# `GetConfiguration<BrandingOptions>("branding")`).
     ///
