@@ -86,7 +86,13 @@ async fn get_configuration(
 
 /// `POST /System/Configuration` — replace the server configuration.
 ///
-/// Port of `ConfigurationController.UpdateConfiguration` (elevation-gated).
+/// Port of `ConfigurationController.UpdateConfiguration` (elevation-gated),
+/// except that a stored `IsStartupWizardCompleted = true` is kept whatever the
+/// body says (the core `commit`; an owner decision recorded in the parity row).
+/// It saves on [`run_detached`]'s task, so a client that hangs up does not stop
+/// the synchronous action's save.
+///
+/// [`run_detached`]: crate::handlers::run_detached
 #[utoipa::path(
     post,
     path = "/System/Configuration",
@@ -99,7 +105,10 @@ async fn update_configuration(
     _auth: RequireAdminWithDefault,
     JsonBody(configuration): JsonBody<ServerConfiguration>,
 ) -> Result<StatusCode, ApiError> {
-    state.config.update_configuration(&configuration).await?;
+    crate::handlers::run_detached(async move {
+        state.config.update_configuration(&configuration).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
