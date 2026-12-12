@@ -27,9 +27,11 @@ use ferrofin_traits::persistence::ItemRepository;
 /// The overrides a scan reads, which a test may change between scans.
 type Overrides = Arc<Mutex<Vec<NameValuePair>>>;
 
-/// A library of `collection_type` at `{tmp}/tv` holding `files` (paths below
-/// it), under the server's root folder, read with `overrides` (folders below
-/// the library).
+/// A library of `collection_type` at `{tmp}/media-1-6/tv` holding `files`
+/// (paths below it), under the server's root folder, read with `overrides`
+/// (folders below the library). The folder above it reads as season 1
+/// episode 6 to "1-12 episode title" (`([0-9]+)-([0-9]+)`): no episode may be
+/// numbered from it, wherever the checkout lives.
 struct Library {
     _tmp: tempfile::TempDir,
     media: PathBuf,
@@ -45,7 +47,7 @@ impl Library {
         overrides: &[(&str, &str)],
     ) -> Self {
         let tmp = tempfile::tempdir().expect("tmp");
-        let media = tmp.path().join("tv");
+        let media = tmp.path().join("media-1-6").join("tv");
         std::fs::create_dir_all(&media).expect("library dir");
         for file in files {
             touch(&media, file);
