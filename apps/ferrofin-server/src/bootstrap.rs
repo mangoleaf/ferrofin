@@ -190,6 +190,33 @@ pub fn init_tracing(config: &Config) -> Option<WorkerGuard> {
     guard
 }
 
+/// Opts the whole process out of transparent huge pages (`PR_SET_THP_DISABLE`).
+///
+/// On a host whose THP mode is `always`, the kernel backs any 2 MiB stretch of
+/// heap with a whole huge page however little of it is in use, and khugepaged
+/// refills the small pages jemalloc hands back, so memory the server frees
+/// raises its resident memory instead of lowering it. On the benchmark library,
+/// after a scan, three minutes of browsing and a quarter hour idle, the server
+/// held 269 MiB of anonymous memory with huge pages and 47 MiB without. On a host whose mode is `madvise` or `never` this changes nothing
+/// by default; it also overrides an operator's `MALLOC_CONF=thp:always`. Child
+/// processes (ffmpeg, ffprobe) inherit the setting.
+///
+/// # Errors
+/// The `prctl` error: a kernel older than 3.15, or a seccomp policy that
+/// refuses the call.
+#[cfg(target_os = "linux")]
+pub(crate) fn disable_transparent_huge_pages() -> std::io::Result<()> {
+    // The kernel reads each argument as an unsigned long; flags 0 disables THP everywhere, and
+    // the remaining arguments must be 0.
+    let (disable, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    // SAFETY: PR_SET_THP_DISABLE takes integers only and reads or writes no memory of ours.
+    if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, disable, zero, zero, zero) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Lines the file log queues for its writer thread. Once the queue is full (the
 /// disk stalls), a new line is dropped, never waited for: Jellyfin's file sink
 /// sits behind Serilog's `Async` sink, whose default queue holds 10,000 events
@@ -622,7 +649,7 @@ fn spawn_pool_sampler(db: &Database) {
 ///
 /// - The VAAPI driver-name and Vulkan DRM-extension probes need the configured
 ///   render node, `EncodingOptions.vaapi_device`. That lives in the encoding
-///   configuration store (`{config_dir}/named/encoding.json`), which no one has
+///   configuration store (`{config_dir}/encoding.json`), which no one has
 ///   read at this point in boot — `discover_ffmpeg` sees only [`Config`], and
 ///   the configuration manager is not built until `build_app_state` — and it is
 ///   mutable at runtime from the dashboard, so a value captured here could go
@@ -1148,13 +1175,14 @@ fn derive_ffprobe_path(ffmpeg: &Path) -> PathBuf {
 /// (`EncoderAppPath`), which `MediaEncoder.SetFFmpegPath` prefers over `$PATH`
 /// when no command-line/environment path is given.
 ///
-/// Reads `{config}/users/named/encoding.json` (the live store); a server whose
+/// Reads `{config}/encoding.json` (the live store, which the boot has moved
+/// out of an earlier release's `users/named/` by then); a server whose
 /// configuration has not been saved by Ferrofin yet falls back to the adopted
 /// Jellyfin `{config}/encoding.xml`. A missing, unreadable or blank value is
 /// "not configured" — startup must not fail on it.
 #[must_use]
 pub fn persisted_encoder_app_path(config_dir: &Path) -> Option<String> {
-    let json = config_dir.join("users").join("named").join("encoding.json");
+    let json = config_dir.join("encoding.json");
     if let Ok(raw) = std::fs::read_to_string(&json) {
         return serde_json::from_str::<serde_json::Value>(&raw)
             .ok()?
@@ -1238,6 +1266,21 @@ async fn validate_binary(
 mod tests {
     use super::*;
     use crate::test_logs::CapturedLogs;
+
+    /// After the opt-out the kernel reports huge pages off for the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transparent_huge_pages_are_off_after_the_opt_out() {
+        disable_transparent_huge_pages().expect("prctl");
+
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        assert!(
+            status
+                .lines()
+                .any(|line| line.split_whitespace().eq(["THP_enabled:", "0"])),
+            "{status}"
+        );
+    }
 
     /// Startup runs `MakeSanityCheckOrThrow` (`Program.StartApp`): every
     /// server directory exists and carries its `.jellyfin-<kind>` marker, and
@@ -1395,7 +1438,7 @@ mod tests {
         );
         write(
             tmp.path(),
-            "users/named/encoding.json",
+            "encoding.json",
             r#"{"EncoderAppPath":" /from/json/ffmpeg ","EncoderAppPathDisplay":"/shown"}"#,
         );
         assert_eq!(
@@ -1408,7 +1451,7 @@ mod tests {
             "{}",
             "not json",
         ] {
-            write(tmp.path(), "users/named/encoding.json", unusable);
+            write(tmp.path(), "encoding.json", unusable);
             assert_eq!(persisted_encoder_app_path(tmp.path()), None, "{unusable}");
         }
     }

@@ -632,7 +632,7 @@ where
         // may own a given `{stem}{n}.ts` set: a second one started for a seek
         // re-numbers into the same files and tears the stream. So if the request
         // is only just ahead of the running job's on-disk progress, wait for it;
-        // otherwise (a real seek, or the job is gone) evict the stale job and
+        // otherwise (a real seek, or the job is gone) stop the stale job and
         // (re)start from this segment. Port of `GetDynamicSegment`'s current-index
         // restart decision.
         if let Some(handle) = self
@@ -678,10 +678,10 @@ where
                     return Ok(file);
                 }
             }
-            // A seek (or the running job died mid-wait): drop the stale job before
+            // A seek (or the running job died mid-wait): stop the stale job before
             // restarting so the two don't write the same files. Keep its produced
-            // segments (delete_files = false) — a later backward seek serves them
-            // straight from disk via the fast path — but the one its exit cut short.
+            // segments — a later backward seek serves them straight from disk
+            // via the fast path — but the one its exit cut short.
             // `DynamicHlsController` kills the old job with `closeLiveStream:
             // false` — the restart below re-opens ffmpeg on the SAME live stream,
             // so releasing the tuner here would make it read a closed source.
@@ -690,7 +690,7 @@ where
             // files it keeps until the job started below registers on its
             // output: a start that is refused or fails leaves them one.
             if !self.manager.is_superseded(&handle) {
-                self.kill_for_restart(&handle, &playlist_path, ext, start, false)
+                self.kill_for_restart(&handle, &playlist_path, ext, start)
                     .await?;
             }
         }
@@ -897,11 +897,11 @@ where
                         && init_is_complete(&init_path, &start_segment).await;
                 }
                 // A seek, or the job exited without those segments, or its
-                // init is still empty: drop it and start afresh, as a
+                // init is still empty: stop it and start afresh, as a
                 // segment request does, or every retry waits on it. A
-                // superseded job is not killed, as on the segment path.
+                // superseded job is stopped already, as on the segment path.
                 if !delivered && !self.manager.is_superseded(&handle) {
-                    self.kill_for_restart(&handle, &plan.playlist_path, ext, first, false)
+                    self.kill_for_restart(&handle, &plan.playlist_path, ext, first)
                         .await?;
                 }
             }
@@ -989,23 +989,23 @@ where
         }
     }
 
-    /// Kills the job behind `handle`, which writes `playlist_path`'s segments
+    /// Stops the job behind `handle`, which writes `playlist_path`'s segments
     /// from `job_start`, before a restart, so the two never write the same
-    /// files. It keeps the segments the job produced (`delete_files = false`),
-    /// which a later backward seek serves straight from disk, and deletes the
-    /// one its exit cut short (gl-1396). The live stream stays open
+    /// files, or before a start on another output of its play session
+    /// ([`Self::stop_play_session_jobs`]). It keeps the segments the job
+    /// produced, which a later backward seek, or a return to that output,
+    /// serves straight from disk, and deletes the one its exit cut short
+    /// (gl-1396). The job stays registered, their owner, until a job registers
+    /// on its output, so a restart that is refused, stopped by the breaker or
+    /// fails to start leaves them to a stop or the idle reaper (gl-1947;
+    /// [`TranscodeManagerImpl::supersede`]). The live stream stays open
     /// (`closeLiveStream: false`): the restart re-opens ffmpeg on it.
-    ///
-    /// `superseded` is for a job on another output than the one about to
-    /// start: it stays registered, the owner of the files it keeps
-    /// ([`TranscodeManagerImpl::supersede`]).
     async fn kill_for_restart(
         &self,
         handle: &TranscodingJobHandle,
         playlist_path: &Path,
         ext: &str,
         job_start: i32,
-        superseded: bool,
     ) -> Result<(), ServiceError> {
         // Listed just before the kill, so what its exit finalises shows.
         let (listed, extension) = (playlist_path.to_path_buf(), ext.to_owned());
@@ -1015,11 +1015,7 @@ where
                 .map_err(|error| {
                     ServiceError::backend(format!("list transcode segments: {error}"))
                 })?;
-        if superseded {
-            self.manager.supersede(handle).await;
-        } else {
-            self.manager.kill_and_remove(handle, false, false).await;
-        }
+        self.manager.supersede(handle).await;
         let (listed, extension) = (playlist_path.to_path_buf(), ext.to_owned());
         let cut_short = tokio::task::spawn_blocking(move || {
             cut_short_segment(&listed, &extension, job_start, before)
@@ -1036,7 +1032,7 @@ where
     /// it names no play session, before one starts: `GetDynamicSegment` awaits
     /// `KillTranscodingJobs(DeviceId, PlaySessionId, p => false)` before
     /// `StartFfMpeg`, so a play session runs one at a time (gl-1942). The job
-    /// on the request's own output is gone by now
+    /// on the request's own output is stopped by now
     /// ([`Self::kill_for_restart`]); what is left wrote another output, which
     /// upstream never has (gl-860). Its files are kept, as upstream's
     /// `p => false` keeps them, but for the segment its exit cut short, and
@@ -1091,7 +1087,7 @@ where
                 .flatten();
             match segments {
                 Some((ext, start)) => {
-                    self.kill_for_restart(&job, Path::new(&job.path), &ext, start, true)
+                    self.kill_for_restart(&job, Path::new(&job.path), &ext, start)
                         .await?;
                 }
                 None => self.manager.supersede(&job).await,
@@ -1392,8 +1388,7 @@ where
         }
         let ext = path
             .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
+            .map_or_default(|e| format!(".{}", e.to_string_lossy()));
         let mut file = served(&path, &ext);
         file.progress = progress;
         Ok(file)
@@ -1411,8 +1406,7 @@ where
         let output = plan.state.output_file_path.clone();
         let ext = Path::new(&output)
             .extension()
-            .map(|ext| format!(".{}", ext.to_string_lossy()))
-            .unwrap_or_default();
+            .map_or_default(|ext| format!(".{}", ext.to_string_lossy()));
         // Source GetTranscodedFile answers HEAD before starting ffmpeg.
         if request.is_head_request {
             return Ok(served(Path::new(&output), &ext));
@@ -1618,8 +1612,7 @@ fn live_playlist_text(text: &str, playlist_path: &Path, segment_container: &str)
     }
     let stem = playlist_path
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     let init_file_name = format!("{stem}-1.mp4");
     let routed_init = format!("hls/{stem}/{init_file_name}");
     text.replace(&init_file_name, &routed_init)
@@ -1630,8 +1623,7 @@ fn segment_file(playlist: &Path, index: i32, extension: &str) -> PathBuf {
     let folder = playlist.parent().unwrap_or_else(|| Path::new(""));
     let stem = playlist
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     folder.join(format!("{stem}{index}{extension}"))
 }
 
@@ -3196,6 +3188,74 @@ mod tests {
         assert_eq!(mgr.restart_failures.lock().unwrap()[key].0, 1);
     }
 
+    /// Why a restart on an output starts no job.
+    #[derive(Debug, Clone, Copy)]
+    enum NoStart {
+        /// Another playback took the only slot.
+        Refused,
+        /// The output's restart breaker is open.
+        BreakerOpen,
+        /// ffmpeg cannot be spawned.
+        SpawnFails,
+    }
+
+    /// A restart stops its output's job and keeps the segments it wrote for
+    /// the job it starts. When none starts, the stopped job stays registered:
+    /// those segments keep the owner a stop or the idle reaper deletes them
+    /// with, instead of waiting for the daily cleanup.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_restart_that_starts_no_job_leaves_the_old_one_the_owner_of_its_files(
+        #[values(StartPath::Segment, StartPath::InitSegment)] path: StartPath,
+        #[values(NoStart::Refused, NoStart::BreakerOpen, NoStart::SpawnFails)] cause: NoStart,
+    ) {
+        use ferrofin_traits::media_encoding::TranscodeManager as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Its job ends once written, as a short clip's does.
+        let mgr = manager_capped_at_one(tmp.path());
+        mgr.dynamic_segment(&req(), 0, false).await.unwrap();
+        let playlist = tmp.path().join("out.m3u8").to_string_lossy().into_owned();
+        let _reading = match cause {
+            NoStart::Refused => {
+                let held = take_the_slot(&mgr, tmp.path(), None).await;
+                mgr.manager.begin_request_guard(&held.path, held.job_type)
+            }
+            NoStart::BreakerOpen => {
+                for _ in 0..RESTART_FAILURE_LIMIT {
+                    mgr.record_restart_failure(&playlist);
+                }
+                None
+            }
+            NoStart::SpawnFails => {
+                // The fake ffmpeg cannot write a file where a directory is.
+                std::fs::remove_file(tmp.path().join("out.ts")).unwrap();
+                std::fs::create_dir(tmp.path().join("out.ts")).unwrap();
+                None
+            }
+        };
+
+        let result = if let StartPath::Segment = path {
+            // A seek past what the job wrote.
+            mgr.dynamic_segment(&req(), 10, false).await.map(drop)
+        } else {
+            // The init path restarts once the init that job wrote is gone.
+            std::fs::remove_file(tmp.path().join("out-1.ts")).unwrap();
+            start_through(&mgr, path, &req()).await
+        };
+
+        assert!(result.is_err(), "{path:?} {cause:?}: {result:?}");
+        let owner = mgr
+            .manager
+            .get_transcoding_job_by_path(&playlist, TranscodingJobType::Hls)
+            .await
+            .unwrap();
+        assert!(
+            owner.is_some(),
+            "{path:?} {cause:?}: its files lost their owner"
+        );
+    }
+
     /// The manager learns the user from the authorization and the device from
     /// the request's `DeviceId` on every start path: a user's idle job yields
     /// to that user on that device, and to nobody else.
@@ -4265,6 +4325,8 @@ mod tests {
                 job_type: TranscodingJobType::Hls,
                 device_id: Some("dev".to_owned()),
                 live_stream_id: None,
+                media_source: None,
+                user_id: None,
             });
 
             let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
@@ -4526,6 +4588,8 @@ mod tests {
             job_type: TranscodingJobType::Hls,
             device_id: Some("dev".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         });
         for id in ["play-1", "PLAY-1"] {
             let job = mgr.get_transcoding_job(id).await.unwrap();

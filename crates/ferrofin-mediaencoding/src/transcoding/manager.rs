@@ -719,14 +719,14 @@ struct RegisteredJob {
     /// The live process + cache metadata when this job was spawned via
     /// `start_ffmpeg`; `None` for registry-only jobs (lookup tests).
     running: Option<RunningJob>,
-    /// The user the job transcodes for, counted against
-    /// [`TranscodeLimits::per_user`]; `None` for a userless API key and for
-    /// registry-only jobs.
+    /// The user the job transcodes for (its handle's), counted against
+    /// [`TranscodeLimits::per_user`]; `None` for a userless API key and for a
+    /// registry-only job registered without one.
     user_id: Option<uuid::Uuid>,
     /// Whether the job re-encodes any stream, so a [`TranscodeLimits`] cap
     /// counts it ([`EncodingJobInfo::encodes_any_stream`]).
     encodes: bool,
-    /// Whether its ffmpeg was stopped for another job of its play session
+    /// Whether its ffmpeg was stopped for a later start of its play session
     /// ([`TranscodeManagerImpl::supersede`]): it stays as the owner of the
     /// files it wrote.
     superseded: bool,
@@ -1154,6 +1154,13 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// after server shutdown. A tick that panics is logged and ends alone
     /// (`survive_panic`): the next tick runs as usual. One job's panicking
     /// step ends only that step ([`Self::update_transcoding_jobs`]).
+    // No `task` field: `survive_panic` names the loop on the lines it logs.
+    #[tracing::instrument(
+        parent = None,
+        name = "transcode_controls",
+        skip_all,
+        fields(trigger = "startup")
+    )]
     pub async fn run_transcode_controls(manager: std::sync::Weak<Self>) {
         let mut failing = false;
         loop {
@@ -1190,7 +1197,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             last_activity: std::time::Instant::now(),
             handle: handle.clone(),
             running: None,
-            user_id: None,
+            user_id: handle.user_id,
             encodes: false,
             superseded: false,
         };
@@ -1198,40 +1205,47 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         handle
     }
 
-    /// [`register_job`](Self::register_job) for a starting job of `user`, past
+    /// [`register_job`](Self::register_job) for a starting job of its handle's user, past
     /// the [`TranscodeLimits`] check when it `encodes`, returning the idle job
     /// of the same device (`handle.device_id`) it replaces, if any, for the
-    /// caller to tear down.
+    /// caller to tear down, and the exited or superseded jobs of its output it
+    /// took out.
     ///
     /// The count and the insert happen under one lock, so concurrent starts
     /// cannot both pass the check. The job enters with its start as a consumer,
     /// which the caller's [`TranscodeRequestGuard`] releases: under the same
     /// lock, so a concurrent start from the same user and device cannot take
-    /// it for idle. An exited job of the same output is dropped from the
-    /// registry, with no teardown: the new job writes that output.
+    /// it for idle. An exited job of the same output is taken out of the
+    /// registry, with no teardown: the new job writes that output, and a start
+    /// whose ffmpeg never runs puts it back, the owner of that output's files.
     fn register_job_for_user(
         &self,
         handle: &TranscodingJobHandle,
-        user: Option<uuid::Uuid>,
         encodes: bool,
-    ) -> Result<Option<RegisteredJob>, TranscodeRefused> {
+    ) -> Result<(Option<RegisteredJob>, Vec<RegisteredJob>), TranscodeRefused> {
+        let user = handle.user_id;
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
         let evicted = if encodes {
             take_job_to_admit(&mut jobs, self.limits, user, handle.device_id.as_deref())?
         } else {
             None
         };
-        // An exited job of the same output (a failed start, or one whose output
-        // is gone) gives way: every lookup is by output path, so it would
-        // answer for this one. Upstream adds the new job beside it.
-        jobs.retain(|job| {
-            !(job.handle.job_type == handle.job_type
-                && job.handle.path.eq_ignore_ascii_case(&handle.path)
-                && job
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.child.has_exited()))
-        });
+        // An exited job of the same output (a failed start, one stopped for
+        // this start, or one whose output is gone) gives way: every lookup is
+        // by output path, so it would answer for this one. Upstream adds the
+        // new job beside it. A superseded one gives way too when its ffmpeg
+        // could not be stopped, as a kill removes a job whatever its stop did.
+        let replaced = jobs
+            .extract_if(.., |job| {
+                job.handle.job_type == handle.job_type
+                    && job.handle.path.eq_ignore_ascii_case(&handle.path)
+                    && (job.superseded
+                        || job
+                            .running
+                            .as_ref()
+                            .is_some_and(|running| running.child.has_exited()))
+            })
+            .collect();
         jobs.push(RegisteredJob {
             ping_timeout_ms: RegisteredJob::ping_timeout_for(handle.job_type),
             display: String::new(),
@@ -1244,7 +1258,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             encodes,
             superseded: false,
         });
-        Ok(evicted)
+        Ok((evicted, replaced))
     }
 
     /// Returns the number of currently registered jobs (test/inspection helper).
@@ -1295,7 +1309,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// the process cannot be spawned, ffmpeg exits non-zero, the job is killed
     /// before its first segment appears, or that segment does not appear within
     /// [`WAIT_FOR_FILE_TIMEOUT_MS`]. A job whose ffmpeg exited non-zero stays
-    /// registered, as upstream's does, until it is killed or reaped.
+    /// registered, as upstream's does, until it is killed or reaped. A start
+    /// whose ffmpeg never runs puts back the exited job of its output it
+    /// replaced, the owner of that output's files.
     ///
     /// # Panics
     ///
@@ -1332,6 +1348,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             job_type: state.transcoding_type,
             device_id: state.device_id.clone(),
             live_stream_id: state.base_request.live_stream_id.clone(),
+            media_source: Some(std::sync::Arc::new(state.media_source.clone())),
+            user_id,
         };
 
         // 0. Admission, ahead of everything else: a refused job leaves no
@@ -1343,7 +1361,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // reaper must not kill the job this request is waiting on. A guard, not
         // a count that stays: a start cancelled by a client disconnect drops
         // it, so its job is still reaped.
-        let evicted = self.register_job_for_user(&handle, user_id, state.encodes_any_stream())?;
+        let (evicted, mut replaced) =
+            self.register_job_for_user(&handle, state.encodes_any_stream())?;
         let _startup = TranscodeRequestGuard {
             manager: self,
             handle: handle.clone(),
@@ -1355,7 +1374,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let (log_path, directory, display) =
             prepare_transcode_output(program, state, output_path, &arguments, &log_dir)
                 .await
-                .inspect_err(|_| self.remove_job_by_path(&handle.path, handle.job_type))?;
+                .inspect_err(|_| {
+                    self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                })?;
         // Name what the job plays, so a later kill/reap log doesn't reduce to ids.
         self.set_job_display(&handle, &display);
 
@@ -1387,7 +1408,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let child = match transcoder.start_transcode(&req).await {
             Ok(child) => child,
             Err(e) => {
-                self.remove_job_by_path(&handle.path, handle.job_type);
+                self.remove_failed_start(&handle, replaced);
                 self.reporter.on_job_failed_to_start(&handle).await;
                 return Err(e.into());
             }
@@ -1411,11 +1432,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         );
 
         // 7. Wait until the target file exists OR the process exits, bounded.
-        let target = state
-            .wait_for_path
-            .clone()
-            .unwrap_or_else(|| output_path.to_path_buf());
-        self.wait_for_first_output(&handle, &target).await?;
+        let target = state.wait_for_path.as_deref().unwrap_or(output_path);
+        self.wait_for_first_output(&handle, target).await?;
 
         self.wait_for_progressive_buffer(&handle, state).await;
 
@@ -1786,13 +1804,19 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .collect()
     }
 
-    /// Stops the ffmpeg of the job behind `handle` for another job of its play
-    /// session and leaves the job registered, as one whose ffmpeg has exited.
+    /// Stops the ffmpeg of the job behind `handle` for a later start of its
+    /// play session and leaves the job registered, as one whose ffmpeg has
+    /// exited.
     ///
-    /// Upstream's `KillTranscodingJobs(.., p => false)` before a start keeps
-    /// the killed job's files for the job it starts on the same output, and
-    /// they go when that job is killed. Here the next job writes another
-    /// output (gl-860), so the stopped one keeps owning its own: its segments
+    /// Upstream's `KillTranscodingJobs(.., p => false)` before a start
+    /// removes the killed job and keeps its files for the job it starts on the
+    /// same output, and they go when that job is killed. Here the stopped job
+    /// keeps owning them. A restart on its own output leaves it registered
+    /// until the new job registers ([`Self::start_ffmpeg`] replaces it), so a
+    /// restart that starts no job leaves them an owner: a stop or the idle
+    /// reaper, a ping timeout from now, deletes them with it, where upstream
+    /// leaves them to a later job of that output or the daily cleanup. A start
+    /// on another output (gl-860) leaves it the owner of its own: its segments
     /// are served from disk, and deleted when the play session's jobs are
     /// stopped or it sits idle past its ping timeout. A job with no process
     /// yet, its start still in flight, is removed instead, files kept, as
@@ -1816,6 +1840,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     // Stop rolling deletion with the process, as a teardown does.
                     drop(running.segment_cleaner.take());
                     job.superseded = true;
+                    // Its idle countdown starts over: the reaper must not take it,
+                    // and the live stream with it, under the start it was stopped for.
+                    job.last_activity = std::time::Instant::now();
                     Some((
                         std::sync::Arc::clone(&running.child),
                         std::sync::Arc::clone(&running.controller),
@@ -1961,8 +1988,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 let stem = running
                     .playlist_path
                     .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|s| s.to_string_lossy().into_owned());
                 let deletion = delete_partial_stream_files(
                     std::sync::Arc::clone(&self.file_cleaner),
                     std::sync::Arc::downgrade(&self.jobs),
@@ -2076,6 +2102,13 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// them. The job it was tearing down is already out of the registry and
     /// is not retried; a panic while stopping its process does not reach the
     /// sweep, since `tear_down` contains it and still tells the session layer.
+    // No `task` field: `survive_panic` names the loop on the lines it logs.
+    #[tracing::instrument(
+        parent = None,
+        name = "transcode_idle_reaper",
+        skip_all,
+        fields(trigger = "startup")
+    )]
     pub async fn run_idle_reaper(manager: std::sync::Weak<Self>, interval: Duration) {
         let mut failing = false;
         loop {
@@ -2247,11 +2280,17 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
     }
 
-    /// Removes the registered job for `path`/`job_type` (no child teardown).
-    fn remove_job_by_path(&self, path: &str, job_type: TranscodingJobType) {
-        self.jobs.lock().expect("jobs lock poisoned").retain(|j| {
-            !(j.handle.job_type == job_type && j.handle.path.eq_ignore_ascii_case(path))
+    /// Removes the registered job for `handle`, whose ffmpeg never ran (no
+    /// child teardown), and puts back the exited jobs of its output it
+    /// `replaced`: they still own the files that output holds, which a stop or
+    /// the idle reaper deletes with them.
+    fn remove_failed_start(&self, handle: &TranscodingJobHandle, replaced: Vec<RegisteredJob>) {
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.retain(|j| {
+            !(j.handle.job_type == handle.job_type
+                && j.handle.path.eq_ignore_ascii_case(&handle.path))
         });
+        jobs.extend(replaced);
     }
 
     /// Attaches the live [`RunningJob`] to the registered entry for `handle`.
@@ -2496,8 +2535,7 @@ fn segment_path(playlist: &Path, index: i32, extension: &str) -> PathBuf {
     let folder = playlist.parent().unwrap_or_else(|| Path::new(""));
     let stem = playlist
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     folder.join(format!("{stem}{index}{extension}"))
 }
 
@@ -2606,6 +2644,8 @@ mod tests {
             job_type,
             device_id: Some(device.to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         }
     }
 
@@ -2906,6 +2946,11 @@ mod tests {
             errors.len() == 1 && errors[0].contains("teardown of /t/a.m3u8 failed"),
             "{errors:#?}"
         );
+        // In the loop's own root span (LOGGING.md, rule 4).
+        assert!(
+            errors[0].contains(r#" transcode_idle_reaper{trigger="startup"}: "#),
+            "{errors:#?}"
+        );
         let repeats = reaper_lines("DEBUG");
         assert!(
             repeats.len() == 1 && repeats[0].contains("teardown of /t/b.m3u8 failed"),
@@ -3000,8 +3045,7 @@ mod start_ffmpeg_tests {
             arguments: args,
             log_dir: output_path
                 .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default(),
+                .map_or_default(std::path::Path::to_path_buf),
             working_dir: None,
             user_id: None,
         }
@@ -3464,6 +3508,96 @@ mod start_ffmpeg_tests {
         assert!(!observer.has_exited(), "the retry's own job answers");
     }
 
+    /// `OnTranscodeBeginning`'s `MediaSource = state.MediaSource`: a started
+    /// job carries the source it reads and the user it is for, which
+    /// `GetTranscodingJob(playSessionId)` hands to the next stream request of
+    /// that play session.
+    #[tokio::test]
+    async fn a_started_job_carries_the_source_it_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let playlist = tmp.path().join("s").join("out.m3u8");
+        let fake = FakeSegmentTranscoder::new(FakeScript {
+            extra_files: vec!["out.m3u8".to_owned()],
+            ..FakeScript::default()
+        });
+        let m = manager();
+        let mut st = state(&playlist, Some(&playlist));
+        st.media_source.id = Some("version-b".to_owned());
+        let user = uuid::Uuid::from_u128(0x5E);
+        m.start_ffmpeg(
+            &fake,
+            StartFfMpegRequest {
+                user_id: Some(user),
+                ..ffmpeg_req(&st, &playlist, vec![])
+            },
+        )
+        .await
+        .unwrap();
+        let job = m
+            .get_transcoding_job_by_session("SESS")
+            .await
+            .unwrap()
+            .expect("the job");
+        assert_eq!(job.user_id, Some(user));
+        assert_eq!(
+            job.media_source
+                .and_then(|source| source.id.clone())
+                .as_deref(),
+            Some("version-b")
+        );
+    }
+
+    /// A start whose ffmpeg never runs, on the output of a job stopped for it,
+    /// puts that job back: it still owns the output's files, and the play
+    /// session's stop deletes them with it.
+    #[rstest::rstest]
+    #[case::its_log_cannot_be_created(true)]
+    #[case::its_ffmpeg_cannot_be_spawned(false)]
+    #[tokio::test(start_paused = true)]
+    async fn a_start_whose_ffmpeg_never_runs_leaves_the_job_it_replaced(#[case] blocked_log: bool) {
+        struct FailingSeam;
+        #[async_trait::async_trait]
+        impl crate::transcoding::segment_transcoder::SegmentTranscoder for FailingSeam {
+            async fn start_transcode(
+                &self,
+                _req: &crate::transcoding::segment_transcoder::SpawnRequest,
+            ) -> Result<Box<dyn crate::transcoding::segment_transcoder::TranscodeChild>, String>
+            {
+                Err("boom".to_owned())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager();
+        let playlist = start_in(&m, tmp.path()).await;
+        let job = m
+            .get_transcoding_job_by_path(&playlist.to_string_lossy(), TranscodingJobType::Hls)
+            .await
+            .unwrap()
+            .unwrap();
+        // Idle past its ping timeout, as a finished clip's job: the stop
+        // starts its countdown over, so no sweep takes it under the start.
+        m.jobs.lock().unwrap()[0].last_activity -= std::time::Duration::from_secs(120);
+        m.supersede(&job).await;
+        assert!(
+            m.reap_idle_jobs().await.is_empty(),
+            "reaped under its restart"
+        );
+
+        let st = state(&playlist, Some(&playlist));
+        let mut request = ffmpeg_req(&st, &playlist, vec![]);
+        if blocked_log {
+            std::fs::write(tmp.path().join("log"), b"a file, not a directory").unwrap();
+            request.log_dir = tmp.path().join("log");
+        }
+        m.start_ffmpeg(&FailingSeam, request).await.unwrap_err();
+
+        assert!(m.is_superseded(&job), "its files lost their owner");
+        m.kill_transcoding_jobs("dev", Some("sess"), true)
+            .await
+            .unwrap();
+        assert!(!playlist.exists(), "the stop left its files");
+    }
+
     #[tokio::test]
     async fn wait_for_segment_ready_when_next_segment_exists() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3818,6 +3952,8 @@ mod start_ffmpeg_tests {
             job_type: TranscodingJobType::Hls,
             device_id: None,
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         });
 
         // A blank device is none, as the binder reads it.
@@ -3827,6 +3963,8 @@ mod start_ffmpeg_tests {
             job_type: TranscodingJobType::Hls,
             device_id: Some(" ".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         });
         m.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
             play_session_id: Some("sess".to_owned()),
@@ -3834,6 +3972,8 @@ mod start_ffmpeg_tests {
             job_type: TranscodingJobType::Hls,
             device_id: Some("tv".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         });
 
         assert_eq!(m.unfinished_jobs_of(None, None).len(), 2);
@@ -3855,6 +3995,8 @@ mod start_ffmpeg_tests {
             job_type: TranscodingJobType::Hls,
             device_id: Some("dev".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         });
         assert_eq!(m.unfinished_jobs_of(Some("dev"), Some("sess")).len(), 1);
 
@@ -5373,6 +5515,11 @@ pub(super) mod throttle_tests {
             errors.len() == 1 && errors[0].contains("reading ffmpeg progress failed"),
             "{errors:#?}"
         );
+        // In the loop's own root span (LOGGING.md, rule 4).
+        assert!(
+            errors[0].contains(r#" transcode_controls{trigger="startup"}: "#),
+            "{errors:#?}"
+        );
     }
 
     /// gl-1412: a job whose step panics on every pass ends only its own step,
@@ -5785,6 +5932,8 @@ mod partial_files_tests {
             job_type,
             device_id: Some("dev1".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         };
 
         let logs = CapturedLogs::default();
@@ -5874,6 +6023,8 @@ mod partial_files_tests {
             job_type: TranscodingJobType::Progressive,
             device_id: Some("dev1".to_owned()),
             live_stream_id: None,
+            media_source: None,
+            user_id: None,
         };
         let manager = Arc::new(super::TranscodeManagerImpl::new(super::NoopSessionReporter));
         let cleaner = Arc::new(TakingCleaner {
