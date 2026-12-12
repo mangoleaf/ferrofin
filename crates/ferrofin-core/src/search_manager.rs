@@ -186,6 +186,8 @@ impl FerrofinSearchManager {
             } else {
                 Some(query.search_term.clone())
             },
+            // v12.4 SearchManager.GetSearchHintsAsync asks SqlSearchProvider.
+            provider_search: true,
             include_item_types: include,
             exclude_item_types: exclude,
             media_types,
@@ -1002,6 +1004,17 @@ mod tests {
         assert_eq!(score("The Matrix", "the"), Some(SCORE_PREFIX));
         assert_eq!(score("The Matrix", "atri"), Some(SCORE_SUBSTRING));
         assert_eq!(score("The Matrix", "zzz"), None);
+    }
+
+    /// v12.4 `GetSearchHintsAsync` takes its candidates from `SqlSearchProvider`, so a
+    /// hint search matches `SortName` too (gl-2065).
+    #[test]
+    fn hints_search_as_the_search_provider() {
+        let query = SearchQuery {
+            search_term: "spiderman".to_owned(),
+            ..Default::default()
+        };
+        assert!(FerrofinSearchManager::to_item_query(&query, None).provider_search);
     }
 
     #[tokio::test]

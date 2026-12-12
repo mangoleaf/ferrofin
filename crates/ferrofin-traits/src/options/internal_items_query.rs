@@ -521,6 +521,12 @@ pub struct InternalItemsQuery {
     // --- misc ---
     /// A free-text search term.
     pub search_term: Option<String>,
+    /// Whether `search_term` is matched as v12.4's `SqlSearchProvider` matches
+    /// it, which `GET /Items` and `GET /Search/Hints` search through: the term
+    /// trimmed, and `SortName` matched too. Otherwise it is `TranslateQuery`'s
+    /// `SearchTerm` predicate (`GetResumeItems`, the by-name lists, a plugin's
+    /// query).
+    pub provider_search: bool,
     /// A series-timer id filter.
     pub series_timer_id: Option<String>,
     /// Whether deserialization of full items is skipped (id-only results).
@@ -696,6 +702,7 @@ impl Default for InternalItemsQuery {
             min_height: None,
             min_width: None,
             search_term: None,
+            provider_search: false,
             series_timer_id: None,
             skip_deserialization: false,
             include_extras: false,

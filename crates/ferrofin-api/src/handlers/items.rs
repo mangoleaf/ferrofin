@@ -1141,6 +1141,8 @@ fn items_query_options(
         collapse_box_set_items: query.collapse_box_set_items,
         apply_folder_display_options: true,
         search_term: query.search_term.clone(),
+        // v12.4 GetItems searches through SqlSearchProvider (ItemsController.cs:358-379).
+        provider_search: true,
         include_item_types: parse_csv_enums_lenient(query.include_item_types.as_deref()),
         exclude_item_types: parse_csv_enums_lenient(query.exclude_item_types.as_deref()),
         media_types: parse_csv_enums_lenient(query.media_types.as_deref()),
@@ -2578,6 +2580,20 @@ mod tests {
             "{:?}",
             internal.subtitle_languages
         );
+    }
+
+    /// v12.4 `GetItems` searches through `SqlSearchProvider`
+    /// (ItemsController.cs:358-379), so its `searchTerm` matches `SortName` too
+    /// (gl-2065).
+    #[test]
+    fn items_query_searches_as_the_search_provider() {
+        let Query(query) =
+            Query::<ItemsQuery>::try_from_uri(&"/Items?searchTerm=spiderman".parse().expect("uri"))
+                .expect("binds");
+        let internal =
+            items_query_options(&query, Some(Arc::new(crate::test_support::sample_user())))
+                .expect("maps");
+        assert!(internal.provider_search);
     }
 
     /// The filters `TranslateQuery` already applies reach it from the URL
