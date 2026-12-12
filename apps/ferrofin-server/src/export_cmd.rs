@@ -49,6 +49,12 @@ const JELLYFIN_BACKUPS: &str = "data/backups";
 /// data directory.
 const TASK_RESULTS: &str = "task_results.json";
 
+/// The server's configuration document in its configuration directory, which
+/// Ferrofin's first start writes: a directory without it is one Ferrofin never
+/// started with. The name ferrofin-core's configuration manager writes it
+/// under (`CONFIG_FILE_NAME`).
+const SYSTEM_DOCUMENT: &str = "system.json";
+
 /// Exports `config`'s data directory into `args.out`, in the layout of
 /// Jellyfin's docker image ([`DOCKER`]), writes the loss report into it
 /// ([`LOSS_REPORT`]) and prints what it wrote and the report.
@@ -175,10 +181,29 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
 
 /// Reads Ferrofin's configuration as the files Jellyfin reads: the six
 /// configuration documents and the server id, which a directory Ferrofin never
-/// served lacks, and each library's `options.xml`, read now so a library the
-/// export cannot write is refused before anything is copied
-/// ([`library_options`] reads them again when the server ran elsewhere).
+/// served lacks (one without [`SYSTEM_DOCUMENT`] is refused, saying so), and
+/// each library's `options.xml`, read now so a library the export cannot write
+/// is refused before anything is copied ([`library_options`] reads them again
+/// when the server ran elsewhere).
 async fn read_configuration(config: &Config) -> anyhow::Result<(ConfigExport, ConfigExport)> {
+    // Refused with the reason and what to do, as the database checks refuse a
+    // release that never started, which run only once the copy is staged
+    // (gl-2052). Any other error reading it is the read's own, below.
+    let system = config.config_dir.join(SYSTEM_DOCUMENT);
+    if matches!(system.try_exists(), Ok(false)) {
+        return Err(ferrofin_db::DbError::ExportRefused {
+            reason: format!(
+                "Ferrofin never started on this data directory with this configuration \
+                 directory: {} is missing, and Ferrofin's first start writes it (a data \
+                 directory only Jellyfin ran has none). Export the data directory Ferrofin runs \
+                 on, with the server's own settings (its configuration directory among them: \
+                 FERROFIN_CONFIG_DIR or config_dir in config.toml), or {}",
+                system.display(),
+                ferrofin_db::export::START_FIRST
+            ),
+        }
+        .into());
+    }
     let documents = config_export::export_configuration(&config.config_dir)
         .context("its configuration cannot be read")?;
     let libraries = config_export::export_library_options(
@@ -577,8 +602,14 @@ fn loss_report(
         "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them.\n",
     );
     report.push_str(
-        "  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.\n",
+        "  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy",
     );
+    // Only a list above can be pointed at (gl-2052).
+    report.push_str(if configuration.not_exported.is_empty() {
+        ".\n"
+    } else {
+        ", so the settings listed above from those documents and plugins are not in the output in any form.\n"
+    });
 
     live_tv(&mut report, edits, inputs);
     plugin_lines(&mut report, &inputs.plugins);
@@ -1383,6 +1414,12 @@ mod tests {
         );
         assert!(report.contains("  _sqlx_migrations (1 row): "), "{report}");
         assert!(!report.contains("indexes"), "{report}");
+        // No setting is listed, so the report points at none (gl-2052).
+        assert!(
+            report.contains("a written plugin's config.json) are left out of the copy.\n"),
+            "{report}"
+        );
+        assert!(!report.contains("listed above"), "{report}");
 
         // An adopted database whose history leaves nothing to run.
         let edits = DatabaseEdits {
