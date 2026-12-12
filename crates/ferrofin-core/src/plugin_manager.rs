@@ -1649,7 +1649,7 @@ impl PluginManager for FerrofinPluginManager {
             Err(e) => return Err(ServiceError::backend(format!("read plugin config: {e}"))),
         };
         Ok(match plugin.config_view {
-            Some(view) => with_view(config, view),
+            Some(view) => with_hook(config, view),
             None => config,
         })
     }
@@ -1682,6 +1682,10 @@ impl PluginManager for FerrofinPluginManager {
                 let members = serde_json::from_slice::<Members>(&config)
                     .map_err(|e| ServiceError::backend(format!("read plugin config: {e}")))?;
                 let projected = project_config(&defaults, &members)?;
+                let projected = match plugin.config_save {
+                    Some(save) => with_hook(projected, save),
+                    None => projected,
+                };
                 Self::atomic_write(&self.config_path(id), &projected)?;
                 // `UpdateConfiguration` raises `ConfigurationChanged` after the
                 // save; a consumer's failure is its own.
@@ -1997,14 +2001,15 @@ impl PluginManager for FerrofinPluginManager {
     }
 }
 
-/// `config` with the members `view` computes added, when it is an object.
-fn with_view(
+/// `config` changed by `hook` (a plugin's read view or save hook), when it is
+/// an object.
+fn with_hook(
     config: Vec<u8>,
-    view: fn(&mut serde_json::Map<String, serde_json::Value>),
+    hook: fn(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Vec<u8> {
     match serde_json::from_slice::<serde_json::Value>(&config) {
         Ok(serde_json::Value::Object(mut members)) => {
-            view(&mut members);
+            hook(&mut members);
             serde_json::to_vec(&members).unwrap_or(config)
         }
         _ => config,
@@ -4414,6 +4419,31 @@ mod tests {
         assert_eq!(
             read(mgr.get_plugin_configuration(PKG_ID).await.unwrap()),
             serde_json::json!({"Size": 5, "Doubled": 10})
+        );
+    }
+
+    /// A save hook changes what a save stores; a read overlays the stored
+    /// document on the defaults as before.
+    #[tokio::test]
+    async fn a_config_save_hook_changes_what_a_save_stores() {
+        fn save(config: &mut serde_json::Map<String, serde_json::Value>) {
+            config.remove("Hidden");
+        }
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Saved", true), None)
+            .with_default_config(br#"{"Size":1,"Hidden":""}"#.to_vec())
+            .with_config_save(save);
+        let (mgr, dir) = manager(vec![plugin]);
+        let read = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        mgr.set_plugin_configuration(PKG_ID, br#"{"Size":5,"Hidden":"kept-out"}"#.to_vec())
+            .await
+            .unwrap();
+        let stored =
+            std::fs::read_to_string(dir.path().join(PKG_ID.to_string()).join("config.json"))
+                .unwrap();
+        assert!(!stored.contains("Hidden"), "{stored}");
+        assert_eq!(
+            read(mgr.get_plugin_configuration(PKG_ID).await.unwrap()),
+            serde_json::json!({"Size": 5, "Hidden": ""})
         );
     }
 

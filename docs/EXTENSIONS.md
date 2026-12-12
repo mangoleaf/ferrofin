@@ -31,6 +31,8 @@ pub trait Extension: Send + Sync {
     fn descriptor(&self) -> PluginDescriptor;              // name, version, description
     fn default_config(&self) -> Vec<u8>;                   // seed config on first run
     fn config_pages(&self) -> Vec<PluginConfigPage> { … }  // its settings page(s)
+    fn config_save(&self)
+        -> Option<fn(&mut Map<String, Value>)> { … }       // cleans a posted config before it is stored
     fn media_segment_providers(&self, cx: &ExtensionContext)
         -> Vec<Arc<dyn MediaSegmentProvider>> { … }        // intro/credit producers
     fn auth_providers(&self, cx: &ExtensionContext)

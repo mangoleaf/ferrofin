@@ -115,6 +115,12 @@ pub trait Extension: Send + Sync {
     fn config_pages(&self) -> Vec<PluginConfigPage> {
         Vec::new()
     }
+    /// Removes what the configuration must never hold from a document posted
+    /// to `POST /Plugins/{id}/Configuration`, before it is stored
+    /// ([`RegisteredPlugin::config_save`]). Defaults to none.
+    fn config_save(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
+        None
+    }
     /// Providers backed by this actual loaded extension.
     fn media_segment_providers(
         &self,
@@ -183,7 +189,10 @@ pub fn registered_plugins(extensions: &[Arc<dyn Extension>]) -> Vec<RegisteredPl
             for page in ext.config_pages() {
                 plugin = plugin.with_config_page(page);
             }
-            plugin
+            match ext.config_save() {
+                Some(save) => plugin.with_config_save(save),
+                None => plugin,
+            }
         })
         .collect()
 }

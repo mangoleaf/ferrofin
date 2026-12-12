@@ -126,6 +126,9 @@ pub struct RegisteredPlugin {
     /// others (C# get-only properties, which `GET /Plugins/{id}/Configuration`
     /// serializes and a save ignores) to every read of its configuration.
     pub config_view: Option<fn(&mut serde_json::Map<String, serde_json::Value>)>,
+    /// Removes what the plugin's configuration must never hold from a document
+    /// posted to `POST /Plugins/{id}/Configuration`, before it is stored.
+    pub config_save: Option<fn(&mut serde_json::Map<String, serde_json::Value>)>,
 }
 
 /// One dashboard page (or page resource) a plugin ships. Mirrors the C#
@@ -169,6 +172,7 @@ impl RegisteredPlugin {
             config_pages: Vec::new(),
             artifact: None,
             config_view: None,
+            config_save: None,
         }
     }
 
@@ -206,6 +210,16 @@ impl RegisteredPlugin {
         view: fn(&mut serde_json::Map<String, serde_json::Value>),
     ) -> Self {
         self.config_view = Some(view);
+        self
+    }
+
+    /// Sets [`Self::config_save`].
+    #[must_use]
+    pub fn with_config_save(
+        mut self,
+        save: fn(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Self {
+        self.config_save = Some(save);
         self
     }
 
