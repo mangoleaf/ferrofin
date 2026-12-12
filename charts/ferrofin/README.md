@@ -10,8 +10,8 @@ release to Ferrofin is near-zero churn. Two intentional differences:
 - config mounts at `/data` (Ferrofin's data dir), not `/config`.
 
 Stop Jellyfin before Ferrofin first boots on its database: adopting a database Jellyfin is
-still using is not safe, and adoption is one-way (see
-[the upgrade notes](../../docs/UPGRADING.md)).
+still using is not safe, and Jellyfin is not guaranteed to open the adopted database again (going
+back is an export: [Going back to Jellyfin](../../docs/INSTALL.md#going-back-to-jellyfin)).
 
 ## Install
 

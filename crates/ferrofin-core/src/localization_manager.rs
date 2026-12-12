@@ -847,15 +847,13 @@ fn build_parental_ratings(metadata_country_code: &str) -> Vec<ParentalRating> {
 /// drive it with a synthetic rating system. `None` means the country has no vendored
 /// table and only the back-fill applies.
 fn build_parental_ratings_from(table: Option<&RatingTable>) -> Vec<ParentalRating> {
-    let mut ratings: Vec<ParentalRating> = table
-        .map(|table| {
-            table
-                .ordered
-                .iter()
-                .map(|(name, score)| ParentalRating::new(name.clone(), Some(*score)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut ratings: Vec<ParentalRating> = table.map_or_default(|table| {
+        table
+            .ordered
+            .iter()
+            .map(|(name, score)| ParentalRating::new(name.clone(), Some(*score)))
+            .collect()
+    });
 
     let has_score = |ratings: &[ParentalRating], target: i32| {
         ratings
@@ -910,22 +908,19 @@ fn build_parental_ratings_from(table: Option<&RatingTable>) -> Vec<ParentalRatin
     ratings
 }
 
-/// An item's parental rating score — `BaseItem.GetParentalRatingScore`
-/// (`BaseItem.cs:1916-1931`) over the item's OWN ratings: its custom rating
-/// when it has one, else its official rating, scored by the localization
-/// tables against the item's own metadata country, else the server's; `None`
-/// when it has neither or the rating is unknown.
+/// The score of an item's OWN ratings: its custom rating when it has one,
+/// else its official rating, scored by the localization tables against the
+/// item's own metadata country, else the server's; `None` when it has
+/// neither or the rating is unknown.
 ///
-/// TODO(parity, gl-194): open work item: upstream reads
-/// `CustomRatingForComparison` and `OfficialRatingForComparison`, which fall
-/// back to the item's `DisplayParent` (an episode or season with no rating of
-/// its own takes its series'), and scores against
-/// `GetPreferredMetadataCountryCode()` (the item's, else its library's, else
-/// the server's country). The library scan scores that way
-/// (`ItemVisibility::update_rating_scores`); this function, which the
-/// owned-video copy (`settle_rating_score`) uses, reads only the item's own
-/// ratings and country. Un-defer path: score the owned-video copy the way the
-/// scan does, so no writer disagrees with another.
+/// This is not `BaseItem.GetParentalRatingScore` (`BaseItem.cs:1949-1964`),
+/// which takes the rating along the item's `DisplayParent` and scores it
+/// against `GetPreferredMetadataCountryCode()`, the library's country
+/// included. Every stored score follows that rule
+/// (`ItemVisibility::update_rating_scores`: the scan, a refresh, a metadata
+/// edit and the owned-video copies). This is the library scan's fallback for
+/// a rated item whose hierarchy cannot be read, and for a scanner wired
+/// without that resolver.
 #[must_use]
 pub fn parental_rating_score(
     item: &ferrofin_db::entities::base_items::BaseItemEntity,
@@ -1046,6 +1041,81 @@ mod tests {
         assert_eq!(request.1, "Standard");
         assert_eq!(request.2, ("Par défaut".to_owned(), "Standard".to_owned()));
         assert_eq!(server.get_localized_string("Default"), "Standard");
+    }
+
+    /// An activity entry's text is the server culture's template, filled
+    /// positionally, even inside a French request; a culture whose template
+    /// .NET cannot format (Cornish `LabelIpAddressValue`, where Jellyfin 12.4
+    /// throws `FormatException` and writes no entry), or one naming an argument
+    /// upstream never passes (Maltese `AuthenticationSucceededWithUserName`),
+    /// takes the en-US one.
+    #[rstest]
+    #[case::german("de", "FailedLoginAttemptWithUserName", &["bob"], "Anmeldung von bob fehlgeschlagen")]
+    #[case::french("fr", "UserOnlineFromDevice", &["bob", "TV"], "bob s'est connecté depuis TV")]
+    #[case::three_args(
+        "de",
+        "UserStartedPlayingItemWithValues",
+        &["bob", "Dune", "TV"],
+        "bob hat die Wiedergabe von Dune auf TV gestartet"
+    )]
+    #[case::english_default("", "UserCreatedWithName", &["bob"], "User bob has been created")]
+    #[case::malformed_template_takes_en_us("kw", "LabelIpAddressValue", &["1.2.3.4"], "IP address: 1.2.3.4")]
+    #[case::an_argument_upstream_never_passes(
+        "mt",
+        "AuthenticationSucceededWithUserName",
+        &["bob"],
+        "bob successfully authenticated"
+    )]
+    #[case::unknown_phrase("de", "NoSuchPhrase", &["bob"], "NoSuchPhrase")]
+    #[tokio::test]
+    async fn activity_text_is_the_server_cultures_template_filled_positionally(
+        #[case] culture: &str,
+        #[case] phrase: &str,
+        #[case] args: &[&str],
+        #[case] expected: &str,
+    ) {
+        let server = LocalizationManager::default().with_ui_culture(culture);
+        let via_trait: &dyn LocalizationManagerTrait = &server;
+        let in_a_french_request =
+            ferrofin_util::current_culture::scope_with_ui("fr".into(), Some("fr".into()), async {
+                via_trait.format_server_localized(phrase, args)
+            })
+            .await;
+        assert_eq!(in_a_french_request, expected);
+    }
+
+    /// On an en-US server each activity entry's text is what Ferrofin wrote
+    /// before it was localized, byte for byte.
+    #[rstest]
+    #[case("FailedLoginAttemptWithUserName", &["bob"], "Failed login attempt from bob")]
+    #[case("LabelIpAddressValue", &["1.2.3.4"], "IP address: 1.2.3.4")]
+    #[case("AuthenticationSucceededWithUserName", &["bob"], "bob successfully authenticated")]
+    #[case("UserOnlineFromDevice", &["bob", "TV"], "bob is online from TV")]
+    #[case("UserOfflineFromDevice", &["bob", "TV"], "bob has disconnected from TV")]
+    #[case("UserCreatedWithName", &["bob"], "User bob has been created")]
+    #[case("UserDeletedWithName", &["bob"], "User bob has been deleted")]
+    #[case("UserPasswordChangedWithName", &["bob"], "Password has been changed for user bob")]
+    #[case("UserLockedOutWithName", &["bob"], "User bob has been locked out")]
+    #[case("ScheduledTaskFailedWithName", &["Scan"], "Scan failed")]
+    #[case("UserStartedPlayingItemWithValues", &["bob", "Dune", "TV"], "bob is playing Dune on TV")]
+    #[case(
+        "UserStoppedPlayingItemWithValues",
+        &["bob", "Dune", "TV"],
+        "bob has finished playing Dune on TV"
+    )]
+    #[case(
+        "SubtitleDownloadFailureFromForItem",
+        &["Open Subtitles", "Dune"],
+        "Subtitles failed to download from Open Subtitles for Dune"
+    )]
+    fn activity_text_on_an_english_server_is_unchanged(
+        #[case] phrase: &str,
+        #[case] args: &[&str],
+        #[case] expected: &str,
+    ) {
+        let server = LocalizationManager::default();
+        let via_trait: &dyn LocalizationManagerTrait = &server;
+        assert_eq!(via_trait.format_server_localized(phrase, args), expected);
     }
 
     /// `GetLocalizedString`: the server UI culture, BCP-47 → resource mapping,
