@@ -254,8 +254,9 @@ pub enum Command {
         name: String,
         /// The event's JSON payload.
         json: String,
-        /// Fresh configuration JSON to snapshot before the call.
-        config: String,
+        /// Fresh configuration JSON to snapshot before the call, shared with
+        /// the event fan-out's cache rather than copied per event.
+        config: Arc<str>,
     },
     /// Route one HTTP request from the plugin's URL space to the guest.
     HandleRequest {
@@ -634,8 +635,9 @@ impl RuntimeHandle {
 
     /// Delivers an event without waiting. A full queue or dead plugin drops
     /// the event (debug-logged) — event delivery must never apply
-    /// back-pressure to the server.
-    pub fn deliver_event(&self, name: &str, json: &str, config: String) {
+    /// back-pressure to the server. `config` is the plugin's configuration,
+    /// which `get-config` answers during the guest's `on-event`.
+    pub fn deliver_event(&self, name: &str, json: &str, config: Arc<str>) {
         if self.is_dead() {
             return;
         }
@@ -815,7 +817,7 @@ fn run_loop(
                 }
             }
             Command::OnEvent { name, json, config } => {
-                store.data_mut().config_json = config;
+                store.data_mut().config_json = String::from(&*config);
                 spec.arm_deadline(store);
                 match instance.call_on_event(&mut *store, &name, &json) {
                     Ok(()) => false,

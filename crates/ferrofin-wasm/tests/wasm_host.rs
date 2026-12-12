@@ -611,6 +611,97 @@ async fn events_published_on_the_manager_reach_the_guest() {
     assert!(seen.contains('2'), "guest never saw both events");
 }
 
+/// The fixture with `on-event` also calling the real `get-config` import and
+/// keeping its answer. The extra `run-task` id `cfg` returns that answer as
+/// its error (empty until an event has run).
+fn config_reader_wat() -> String {
+    let prelude = r#"
+  (type $host-interface (instance
+    (type $get-config (func (result string)))
+    (export "get-config" (func (type $get-config)))
+  ))
+  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (alias export $host "get-config" (func $get-config))
+  (core module $mem
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 32768))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ret i32)
+      (local.set $ret (global.get $bump))
+      (global.set $bump (i32.add (global.get $bump) (local.get 3)))
+      (local.get $ret)))
+  (core instance $mem (instantiate $mem))
+  (core func $get-config (canon lower (func $get-config) (memory (core memory $mem "memory")) (realloc (core func $mem "realloc")) string-encoding=utf8))
+  (core instance $host-lowered (export "get-config" (func $get-config)))
+"#;
+    let imports = r#"(core module $m
+    (import "host" "get-config" (func $get-config (param i32)))"#;
+    // get-config's answer lands as (ptr, len) at 2240.
+    let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
+      (call $get-config (i32.const 2240)))";
+    let tasks = r";; 'c'fg: err(the string on-event's get-config returned)
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
+        (then
+          (i32.store (i32.const 768) (i32.const 1))
+          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+    FIXTURE_WAT
+        .replace(
+            "(memory (export \"memory\") 1)",
+            "(import \"mem\" \"memory\" (memory 1)) (export \"memory\" (memory 0))",
+        )
+        .replace("(core module $m", imports)
+        .replace(
+            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
+            on_event,
+        )
+        .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
+        )
+        .replace("(component", &format!("(component{prelude}"))
+}
+
+/// `get-config` inside `on-event` answers the plugin's saved configuration,
+/// not the `{}` the instance starts with or an earlier call's snapshot.
+#[tokio::test]
+async fn on_event_sees_the_saved_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "hello", &config_reader_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let saved: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(br#"{"k":"v"}"#.to_vec()));
+    let events = ferrofin_core::FerrofinEventManager::new();
+    host.subscribe_events(&events, &saved);
+    events.publish("PlaybackStart", "{}").await.unwrap();
+
+    // Read back through the test seam, whose own snapshot is `{}`: the
+    // scheduled-task adapter would hand the guest the saved configuration
+    // itself and hide the bug.
+    let plugin = &host.plugins()[0];
+    let mut seen = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = plugin
+            .run_task_for_test("cfg".to_owned())
+            .await
+            .unwrap_err();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, r#"{"k":"v"}"#, "get-config inside on-event");
+}
+
 /// A plugin's `LibraryChanged` is each batch of library changes the notifier
 /// publishes in process (`ItemsChanged`). The client push never crosses the
 /// bus, so a `LibraryChanged` published there reaches no plugin.
