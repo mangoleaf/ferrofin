@@ -167,6 +167,10 @@ impl FerrofinMediaSourceManager {
         let Some(path) = item.path.clone().filter(|path| !path.is_empty()) else {
             return Ok(None);
         };
+        // An active recording's own sources are `Placeholder` upstream.
+        if self.is_active_recording(&path).await? {
+            return Ok(None);
+        }
         let lacks = |wanted: MediaStreamType| {
             first
                 .media_streams
@@ -244,6 +248,8 @@ impl FerrofinMediaSourceManager {
         allow_media_probe: bool,
         enable_path_substitution: bool,
     ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
+        // A nil id is upstream's null `User`: nothing per-user is read.
+        let user_id = Some(user_id).filter(|id| !id.is_nil());
         // Playback sources build on the user's static sources, which already
         // carry the per-user stream defaults (`SetDefaultAudioAndSubtitleStreamIndices`,
         // over `MediaStreamSelector`) and the playback permissions.
@@ -252,7 +258,7 @@ impl FerrofinMediaSourceManager {
                 item_id,
                 known,
                 enable_path_substitution,
-                Some(user_id),
+                user_id,
                 user,
                 true,
             )
@@ -266,16 +272,10 @@ impl FerrofinMediaSourceManager {
         {
             probe(path).await?;
             sources = self
-                .static_sources(
-                    item_id,
-                    None,
-                    enable_path_substitution,
-                    Some(user_id),
-                    None,
-                    true,
-                )
+                .static_sources(item_id, None, enable_path_substitution, user_id, None, true)
                 .await?;
         }
+        resolve_symlink_paths(&mut sources, enable_path_substitution).await;
         // `preferredId`: the first static source's id when it is a `Guid` —
         // the queried version's own file — else the item's id
         // (`MediaSourceManager.cs:232-234`).
@@ -291,8 +291,14 @@ impl FerrofinMediaSourceManager {
     /// `GetStaticMediaSources(item, enablePathSubstitution, user)`: the trait's
     /// [`get_static_media_sources`](MediaSourceManager::get_static_media_sources), over the
     /// item's row and the user's row when the caller has read them already (`known`, `user`).
-    /// `read_timestamps` (PlaybackInfo only: nothing on the streaming, session or
-    /// DTO paths reads the value) reads each local TS/M2TS source's `Timestamp`.
+    /// `read_timestamps` (the playback sources only: the session and DTO paths
+    /// take the stored value alone) reads, from its file, the `Timestamp` of
+    /// each local TS/M2TS source whose row holds no `Timestamp` key, one no
+    /// completed probe has answered; PlaybackInfo reports it.
+    /// shortcut: the stream, subtitle and attachment routes read the playback
+    /// sources too, so they pay for one header read per such file and ignore
+    /// the value; pass the flag through if that read ever shows on slow storage.
+    #[allow(clippy::too_many_lines)] // the Live TV branches, then `GetStaticMediaSources`' steps
     async fn static_sources(
         &self,
         item_id: Uuid,
@@ -317,8 +323,7 @@ impl FerrofinMediaSourceManager {
         // `MediaSourceManager.GetPlaybackMediaSources` selects on the item's
         // type. Keying on "the row was missing" instead would have made every
         // channel report an unplayable static source the moment the rows
-        // started existing. A DVR recording has no row at all and takes the
-        // same branch.
+        // started existing.
         let is_channel = stored
             .as_ref()
             .and_then(|row| crate::item_type_lookup::kind_from_type_name(&row.type_))
@@ -331,9 +336,6 @@ impl FerrofinMediaSourceManager {
             });
         if stored.is_none() || is_channel {
             let mut sources = self.channel_media_source(item_id).await?;
-            if sources.is_empty() {
-                sources = self.recording_media_source(item_id).await?;
-            }
             if sources.is_empty() {
                 return Ok(sources);
             }
@@ -354,12 +356,29 @@ impl FerrofinMediaSourceManager {
         let Some(item) = stored else {
             return Ok(Vec::new());
         };
+        if let Some(sources) = self
+            .active_recording_sources(item, item_id, enable_path_substitution, user_id)
+            .await?
+        {
+            return Ok(sources);
+        }
         // `hasMediaSources.GetMediaSources(...)` on the item itself
         // (`BaseItem.GetMediaSources`, `BaseItem.cs:1156-1189`): every version
         // in its group, each once, its own source first — so playing an
         // alternate (or a part) by its own id defaults to that file, and a
         // version's sources list the whole group.
         let item_id = Uuid::parse_str(&item.id).unwrap_or(item_id);
+        // `item is not IHasMediaSources`: a container or a by-name item a
+        // client asked to play has no sources, and upstream refuses it with an
+        // `ArgumentException`, a 400 (`MediaSourceManager.cs:387-393`).
+        if !crate::item_type_lookup::kind_from_type_name(&item.type_)
+            .is_some_and(crate::kinds::implements_has_media_sources)
+        {
+            let type_name = item.type_.rsplit('.').next().unwrap_or_default();
+            return Err(ServiceError::invalid_input(format!(
+                "{type_name} {item_id} has no media sources and cannot be played."
+            )));
+        }
         let versions = crate::video_versions::VersionRows::load(
             &crate::video_versions::RepositoryVersionReader(self.items.as_ref()),
             &[item],
@@ -725,21 +744,63 @@ impl FerrofinMediaSourceManager {
         Ok(())
     }
 
-    /// The media sources for a DVR recording, or empty when the id is not one.
+    /// The sources of `item` while a live capture writes its file, `None`
+    /// otherwise. `Video.SourceType` is `LiveTV` then, so
+    /// `LiveTvMediaSourceProvider` serves it: the growing file, read through the
+    /// capture's stream, in place of the item's own sources (upstream makes
+    /// those `Placeholder`, which `SortMediaSources` drops), with
+    /// `GetPlaybackMediaSources`' per-user overwrite of a dynamic source.
+    async fn active_recording_sources(
+        &self,
+        item: &BaseItemEntity,
+        item_id: Uuid,
+        enable_path_substitution: bool,
+        user_id: Option<Uuid>,
+    ) -> Result<Option<Vec<MediaSourceInfo>>, ServiceError> {
+        let Some(path) = item.path.as_deref() else {
+            return Ok(None);
+        };
+        if !self.is_active_recording(path).await? {
+            return Ok(None);
+        }
+        let mut sources = self.recording_media_source(path).await?;
+        for source in &mut sources {
+            // Validate that this is actually possible.
+            if source.supports_direct_stream {
+                source.supports_direct_stream =
+                    supports_direct_stream(source.path.as_deref(), source.protocol);
+            }
+        }
+        self.apply_playback_permissions(&mut sources, item_id, item.media_type.as_deref(), user_id)
+            .await?;
+        if enable_path_substitution {
+            self.substitute_paths(&mut sources).await?;
+        }
+        Ok(Some(sources))
+    }
+
+    /// `Video.IsActiveRecording`: whether a live capture is writing `path`.
+    async fn is_active_recording(&self, path: &str) -> Result<bool, ServiceError> {
+        match &self.live_tv {
+            Some(live_tv) => live_tv.is_active_recording(path).await,
+            None => Ok(false),
+        }
+    }
+
+    /// The media source of the capture writing `path`, or empty when none is.
     ///
     /// Port of `LiveTvMediaSourceProvider.GetMediaSources`' active-recording
     /// branch → `MediaSourceManager.GetRecordingStreamMediaSources`: the Live
-    /// TV manager knows whether the capture is still running (and so whether
-    /// there is an `EncoderPath` to hand out), and the probe happens here,
-    /// where the encoder is.
+    /// TV manager knows the capture (and so the `EncoderPath` to hand out),
+    /// and the probe happens here, where the encoder is.
     async fn recording_media_source(
         &self,
-        item_id: Uuid,
+        path: &str,
     ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
         let Some(live_tv) = &self.live_tv else {
             return Ok(Vec::new());
         };
-        let mut sources = live_tv.get_recording_media_sources(item_id).await?;
+        let mut sources = live_tv.get_recording_media_sources(path).await?;
         for source in &mut sources {
             // `AddMediaInfoWithProbe(stream, false, false, ct)`: no cache key
             // and no probe delay — the file already has bytes in it.
@@ -896,6 +957,9 @@ impl FerrofinMediaSourceManager {
             video_type: format.map(|f| f.video_type),
             iso_type: format.and_then(|f| f.iso_type),
             video3d_format: format.and_then(|f| f.video3d_format),
+            // `info.Timestamp = video.Timestamp` (`BaseItem.cs:1261`).
+            timestamp: format
+                .and_then(|_| crate::item_data::stored_timestamp(item.data.as_deref())),
             default_audio_stream_index,
             e_tag: Some(source_etag(item)),
             // `BaseItem.GetVersionInfo` seeds the source bitrate from the item's
@@ -1006,9 +1070,12 @@ pub type RemoteProbe = Arc<
 ///
 /// The item-refresh lane runs inside a running scan between two of its items,
 /// never beside it, as every scan writer relies on; and an item refresh removes
-/// nothing, so a shortcut whose file is gone is left to the next scan, as
-/// upstream's single-item refresh leaves it. The library manager is held
-/// weakly: the media source manager never keeps it alive.
+/// no item, so a shortcut whose file is gone is left to the next scan, as
+/// upstream's single-item refresh leaves it. Like upstream's `RefreshMetadata`,
+/// it finds the item's extras again (`RefreshExtras`) and, this being a
+/// FullRefresh, refreshes them, removing the ones whose files are gone. The
+/// library manager is held weakly: the media source manager never keeps it
+/// alive.
 #[must_use]
 pub fn item_refresh_remote_probe(library: Weak<dyn LibraryManager>) -> RemoteProbe {
     Arc::new(move |path: String| {
@@ -1333,20 +1400,83 @@ fn estimated_video_bitrate(width: i32) -> Option<i32> {
     }
 }
 
-/// `GetVersionInfo`'s `Timestamp = video.Timestamp`: upstream's probe sets it
-/// on the in-memory item and never persists it, so PlaybackInfo reads it from
-/// each local TS/M2TS source's file. The container is the probed one
-/// (`BaseItem.Container`), as upstream's guard sees it, else the extension.
+/// `GetPlaybackMediaSources`' `ResolveSymlinkPaths`: without path substitution, a
+/// file source whose path is a link to an existing file is read from the link's
+/// final target (`FileSystemHelper.ResolveLinkTarget(path, returnFinalTarget: true)`).
+async fn resolve_symlink_paths(sources: &mut [MediaSourceInfo], enable_path_substitution: bool) {
+    if enable_path_substitution {
+        return;
+    }
+    for source in sources {
+        let Some(path) = source.path.as_deref() else {
+            continue;
+        };
+        if source.protocol != MediaProtocol::File
+            || !tokio::fs::symlink_metadata(path)
+                .await
+                .is_ok_and(|meta| meta.is_symlink())
+        {
+            continue;
+        }
+        // shortcut: canonicalize also resolves linked parent directories and `..`,
+        // which upstream's FullName keeps; only an ffmpeg input path differs, so
+        // port the link walk if a caller ever shows the path.
+        if let Ok(target) = tokio::fs::canonicalize(path).await
+            && tokio::fs::metadata(&target)
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            && let Ok(target) = target.into_os_string().into_string()
+        {
+            source.path = Some(target);
+        }
+    }
+}
+
+/// `GetVersionInfo`'s `Timestamp = video.Timestamp` for a source whose row
+/// holds no `Timestamp` key: the probe stores it in `Data`
+/// (`FFProbeVideoInfo.cs:247`, which [`FerrofinMediaSourceManager::static_source`]
+/// copies), a JSON null for a header it could not read, so a row without the
+/// key is one no completed probe has answered. The playback sources read such a
+/// local TS/M2TS source's value from its file (PlaybackInfo reports it; the
+/// stream, subtitle and attachment routes, which read them too, ignore it).
+/// The container is the probed one (`BaseItem.Container`), as upstream's
+/// guard sees it, else the extension.
+///
+/// The next library scan re-probes a row probed before the store (gl-2040,
+/// `library_scan.rs` `timestamp_unprobed`) once, and this read never reaches it
+/// again. It stays for the rows no completed probe has answered yet: not
+/// scanned since the upgrade, never probed, or their probe failed or could not
+/// run (no ffmpeg). There the header gives the value the probe would store,
+/// where reading the stored value alone would answer none.
+///
+/// TODO(parity, gl-2040): the owner's decision has PlaybackInfo read the stored
+/// value only, as `GetVersionInfo` does. That stays open while a row can lack
+/// the key with a readable header, since dropping this read would change its
+/// answer from the file's value to none; it goes once the owner accepts that
+/// answer for those rows, as upstream gives for a video it never probed.
 async fn read_source_timestamps(
     item_id: Uuid,
     group: &[(&BaseItemEntity, MediaSourceType)],
     sources: &mut [MediaSourceInfo],
 ) {
-    for source in sources {
-        let container = group
+    for source in sources
+        .iter_mut()
+        .filter(|source| source.timestamp.is_none())
+    {
+        let row = group
             .iter()
             .find(|(row, _)| row.path == source.path)
-            .and_then(|(row, _)| crate::item_data::stored_container(row.data.as_deref()))
+            .map(|(row, _)| *row);
+        // A completed probe's answer stands, a null for an unreadable header too.
+        if row.is_some_and(|row| {
+            row.data
+                .as_deref()
+                .is_some_and(|data| data.contains("\"Timestamp\""))
+        }) {
+            continue;
+        }
+        let container = row
+            .and_then(|row| crate::item_data::stored_container(row.data.as_deref()))
             .or_else(|| source.container.clone());
         if TransportStreamTimestamp::applies_to(
             source.video_type,
@@ -1362,7 +1492,8 @@ async fn read_source_timestamps(
 /// `ExtractTimestamp`'s read: `GetMpegTimestamp` over the file's first bytes.
 /// Any read failure, a file shorter than the header included (`ReadExactly`
 /// throws), leaves the timestamp null; it is logged at debug, since this runs
-/// per PlaybackInfo request and the playback itself reports a missing file.
+/// per read of the playback sources (PlaybackInfo, stream, subtitle and
+/// attachment requests) and the playback itself reports a missing file.
 async fn read_mpeg_timestamp(item_id: Uuid, path: &str) -> Option<TransportStreamTimestamp> {
     match ferrofin_util::file_helper::read_head(path).await {
         Ok(packet) => Some(TransportStreamTimestamp::from_mpeg_header(&packet)),
@@ -2650,13 +2781,13 @@ mod tests {
         crate::test_support::save_item(db, &entity).await;
     }
 
-    /// `BaseItem.GetVersionInfo` copies `Video.Timestamp`, which upstream's
-    /// probe (`ExtractTimestamp`) sets on the in-memory item and never
-    /// persists. PlaybackInfo reads it from a local TS/M2TS video's file, before
-    /// path substitution rewrites the path, judging the container by the probed
-    /// one when the item has it; a remote source (jellyfin/jellyfin#16290), a
-    /// missing file and the static sources the streaming paths read are never
-    /// given one.
+    /// `BaseItem.GetVersionInfo` copies `Video.Timestamp`, the value the probe
+    /// (`ExtractTimestamp`) stored in `Data`, onto every source (gl-2037). For a
+    /// row holding no `Timestamp` key, PlaybackInfo reads it from a local TS/M2TS video's
+    /// file, before path substitution rewrites the path, judging the container
+    /// by the probed one when the item has it; a remote source
+    /// (jellyfin/jellyfin#16290), a missing file and the static sources are
+    /// never given one that way.
     #[tokio::test]
     async fn playback_reports_a_local_m2ts_sources_transport_stream_timestamp() {
         use ferrofin_model::media_info::TransportStreamTimestamp;
@@ -2678,7 +2809,7 @@ mod tests {
             )
             .await,
         );
-        let ids: Vec<Uuid> = (0x311..0x316).map(Uuid::from_u128).collect();
+        let ids: Vec<Uuid> = (0x311..0x318).map(Uuid::from_u128).collect();
         seed_strm(&db, ids[0], &format!("{dir}/clip.m2ts"), "{}").await;
         seed_strm(&db, ids[1], &format!("{dir}/clip.mkv"), "{}").await;
         // AVCHD: the extension is `mts`, the probed container `ts`.
@@ -2718,11 +2849,40 @@ mod tests {
         for id in [ids[1], ids[3], ids[4]] {
             assert_eq!(played(id).await.timestamp, None, "{id}");
         }
-        let streamed = mgr
+        let stored = mgr
             .get_static_media_sources(ids[0], false, None)
             .await
             .expect("sources");
-        assert_eq!(streamed[0].timestamp, None);
+        assert_eq!(stored[0].timestamp, None);
+
+        // A probed row's stored value wins over the file's header, everywhere.
+        seed_strm(
+            &db,
+            ids[5],
+            &format!("{dir}/clip.m2ts"),
+            r#"{"Container":"m2ts","Timestamp":"Zero"}"#,
+        )
+        .await;
+        assert_eq!(
+            played(ids[5]).await.timestamp,
+            Some(TransportStreamTimestamp::Zero)
+        );
+        let stored = mgr
+            .get_static_media_sources(ids[5], false, None)
+            .await
+            .expect("sources");
+        assert_eq!(stored[0].timestamp, Some(TransportStreamTimestamp::Zero));
+
+        // The null a probe leaves for a header it could not read is its answer:
+        // the file, readable now, is not read per request (gl-2040).
+        seed_strm(
+            &db,
+            ids[6],
+            &format!("{dir}/clip.m2ts"),
+            r#"{"Container":"m2ts","Timestamp":null}"#,
+        )
+        .await;
+        assert_eq!(played(ids[6]).await.timestamp, None);
     }
 
     /// `GetVersionInfo`'s `Path = enablePathSubstitution ? GetMappedPath(...)`
@@ -2790,7 +2950,7 @@ mod tests {
             let mgr = &mgr;
             async move {
                 let source = mgr
-                    .get_stream_media_source(id, None, None)
+                    .get_stream_media_source(id, None, None, None)
                     .await
                     .expect("source");
                 mgr.input_container(&source).await.expect("container")
@@ -2897,6 +3057,67 @@ mod tests {
         }
     }
 
+    /// `LiveTvMediaSourceProvider`: a library video whose file a capture is
+    /// writing plays the growing file through the capture's stream, in place
+    /// of its own source, and is not refreshed for its missing streams (its
+    /// own sources are `Placeholder` upstream). Once the capture ends it plays
+    /// as any video.
+    #[tokio::test]
+    async fn a_video_being_recorded_plays_the_capture() {
+        let db = test_db().await;
+        let id = Uuid::from_u128(0x213);
+        seed_strm(&db, id, "/rec/News.ts", "{}").await;
+        let probed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probe: RemoteProbe = {
+            let probed = Arc::clone(&probed);
+            Arc::new(move |path: String| {
+                probed.lock().unwrap().push(path);
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let user = Uuid::from_u128(0x2FF);
+        let recording = manager(&db)
+            .with_remote_probe(Arc::clone(&probe))
+            .with_live_tv(Arc::new(FakeLiveTv {
+                recording: Some("/rec/News.ts".to_owned()),
+                ..FakeLiveTv::default()
+            }));
+        let sources = recording
+            .get_playback_media_sources(id, user, true, false)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0].id.as_deref(), Some("timer-1"));
+        assert!(sources[0].encoder_path.is_some() && sources[0].is_infinite_stream);
+        assert!(
+            probed.lock().unwrap().is_empty(),
+            "a growing file is not probed"
+        );
+        // `GetStreamingState` streams it from the same nil-user playback sources.
+        let streamed = recording
+            .get_stream_media_source(id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(streamed.id.as_deref(), Some("timer-1"));
+
+        let finished = manager(&db)
+            .with_remote_probe(probe)
+            .with_live_tv(Arc::new(FakeLiveTv::default()));
+        let sources = finished
+            .get_playback_media_sources(id, user, true, false)
+            .await
+            .unwrap();
+        assert_eq!(sources[0].path.as_deref(), Some("/rec/News.ts"));
+        assert!(sources[0].encoder_path.is_none());
+        assert_eq!(probed.lock().unwrap().as_slice(), ["/rec/News.ts"]);
+        let streamed = finished
+            .get_stream_media_source(id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(streamed.path.as_deref(), Some("/rec/News.ts"));
+        assert!(streamed.encoder_path.is_none());
+    }
+
     /// `GetPlaybackMediaSources`: with a probe allowed, a `.strm` — and a video
     /// with no video stream — is refreshed with the remote probe first and its
     /// sources are read again; with no probe allowed, or a source that already
@@ -2982,6 +3203,50 @@ mod tests {
         assert_eq!(probed.lock().unwrap().len(), 3, "its stream is present");
     }
 
+    /// `ResolveSymlinkPaths`: playback sources read without path substitution
+    /// follow a file link to its final target; with substitution, a link to a
+    /// directory, a dangling link or a loop, the path stays as stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn playback_without_path_substitution_reads_a_linked_file_from_its_target() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let real = tmp.path().join("real.mkv");
+        std::fs::write(&real, b"x").unwrap();
+        let linked = |name: &str, target: &std::path::Path| {
+            let link = tmp.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link.to_str().unwrap().to_owned()
+        };
+        let hop = linked("hop.mkv", &real);
+        let chain = linked("chain.mkv", std::path::Path::new(&hop));
+        let folder = linked("folder.mkv", tmp.path());
+        let dangling = linked("dangling.mkv", &tmp.path().join("gone.mkv"));
+        let looped = linked("loop-a.mkv", &tmp.path().join("loop-b.mkv"));
+        linked("loop-b.mkv", std::path::Path::new(&looped));
+        let target = std::fs::canonicalize(&real).unwrap();
+        let mgr = manager(&db);
+        let user = Uuid::from_u128(0x2FF);
+        for (n, path, resolved) in [
+            (0x221, &chain, target.to_str().unwrap()),
+            (0x222, &folder, folder.as_str()),
+            (0x223, &dangling, dangling.as_str()),
+            (0x224, &looped, looped.as_str()),
+        ] {
+            let id = Uuid::from_u128(n);
+            seed_strm(&db, id, path, "{}").await;
+            let sources = |substitute| mgr.get_playback_media_sources(id, user, false, substitute);
+            assert_eq!(
+                sources(false).await.unwrap()[0].path.as_deref(),
+                Some(resolved)
+            );
+            assert_eq!(
+                sources(true).await.unwrap()[0].path.as_deref(),
+                Some(path.as_str())
+            );
+        }
+    }
+
     /// The tuner URL every fake channel plays.
     const FAKE_TUNER_URL: &str = "http://tuner/live.ts";
 
@@ -2994,6 +3259,11 @@ mod tests {
         /// How many consumers to report still watching after each close, in
         /// order (a `false` means "not the last one").
         remaining_consumers: std::sync::Mutex<Vec<bool>>,
+        /// Sources every channel offers after its `source-1`, as a tuner
+        /// appends its profiles.
+        more_sources: Vec<MediaSourceInfo>,
+        /// The file a capture is writing, if any.
+        recording: Option<String>,
     }
 
     #[async_trait]
@@ -3128,11 +3398,35 @@ mod tests {
             // `LiveTvChannel.MediaType` for a television channel.
             Ok(Some("Video".to_owned()))
         }
+        async fn active_recording_paths(&self) -> Result<Vec<String>, ServiceError> {
+            Ok(self.recording.iter().cloned().collect())
+        }
+        async fn get_recording_media_sources(
+            &self,
+            path: &str,
+        ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
+            Ok(if self.recording.as_deref() == Some(path) {
+                vec![MediaSourceInfo {
+                    id: Some("timer-1".to_owned()),
+                    path: Some(path.to_owned()),
+                    encoder_path: Some(
+                        "http://127.0.0.1:8096/LiveTv/LiveRecordings/timer-1/stream".to_owned(),
+                    ),
+                    protocol: MediaProtocol::File,
+                    supports_direct_stream: true,
+                    supports_transcoding: true,
+                    is_infinite_stream: true,
+                    ..MediaSourceInfo::default()
+                }]
+            } else {
+                Vec::new()
+            })
+        }
         async fn get_channel_media_sources(
             &self,
             id: Uuid,
         ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
-            Ok(vec![MediaSourceInfo {
+            let mut sources = vec![MediaSourceInfo {
                 id: Some("source-1".to_owned()),
                 path: Some(FAKE_TUNER_URL.to_owned()),
                 protocol: MediaProtocol::Http,
@@ -3155,7 +3449,9 @@ mod tests {
                     },
                 ],
                 ..Default::default()
-            }])
+            }];
+            sources.extend(self.more_sources.iter().cloned());
+            Ok(sources)
         }
         async fn open_channel_stream(
             &self,
@@ -3245,23 +3541,6 @@ mod tests {
         async fn cancel_series_timer(&self, _id: &str) -> Result<(), ServiceError> {
             Ok(())
         }
-        async fn get_recordings(
-            &self,
-        ) -> Result<
-            ferrofin_model::querying::QueryResult<ferrofin_model::dto::BaseItemDto>,
-            ServiceError,
-        > {
-            Ok(ferrofin_model::querying::QueryResult::default())
-        }
-        async fn get_recording(
-            &self,
-            _id: Uuid,
-        ) -> Result<Option<ferrofin_model::dto::BaseItemDto>, ServiceError> {
-            Ok(None)
-        }
-        async fn delete_recording(&self, _id: Uuid) -> Result<(), ServiceError> {
-            Ok(())
-        }
     }
 
     /// `SortMediaSources` (v10.11.8 MediaSourceManager.cs:479-497), the last
@@ -3274,15 +3553,13 @@ mod tests {
         use ferrofin_model::entities::{MediaStreamType, Video3DFormat, VideoType};
         let src = |name: &str, width: Option<i32>| MediaSourceInfo {
             id: Some(name.to_owned()),
-            media_streams: width
-                .map(|w| {
-                    vec![ferrofin_model::entities_media::MediaStream {
-                        stream_type: MediaStreamType::Video,
-                        width: Some(w),
-                        ..Default::default()
-                    }]
-                })
-                .unwrap_or_default(),
+            media_streams: width.map_or_default(|w| {
+                vec![ferrofin_model::entities_media::MediaStream {
+                    stream_type: MediaStreamType::Video,
+                    width: Some(w),
+                    ..Default::default()
+                }]
+            }),
             ..MediaSourceInfo::default()
         };
         // The real HDHomeRun append order, and the widths GetMediaSource gives
@@ -3483,6 +3760,86 @@ mod tests {
             revoked[0].supports_transcoding,
             "video transcoding is a separate permission"
         );
+    }
+
+    /// `StreamingHelpers.GetStreamingState` with no `LiveStreamId`: the running
+    /// job's source wins, whatever `mediaSourceId` names; without one the
+    /// stream reads `GetPlaybackMediaSources(item, null, false, false)`, so a
+    /// channel's tuner profiles come widest first (`SortMediaSources`), not in
+    /// the order the tuner appended them.
+    #[tokio::test]
+    async fn a_stream_reads_the_running_jobs_source_else_the_widest_tuner_profile() {
+        let db = test_db().await;
+        let wide = MediaSourceInfo {
+            id: Some("source-uhd".to_owned()),
+            path: Some(FAKE_TUNER_URL.to_owned()),
+            protocol: MediaProtocol::Http,
+            media_streams: vec![ferrofin_model::entities_media::MediaStream {
+                stream_type: MediaStreamType::Video,
+                width: Some(3840),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mgr = manager(&db).with_live_tv(Arc::new(FakeLiveTv {
+            more_sources: vec![wide],
+            ..FakeLiveTv::default()
+        }));
+        let channel = Uuid::from_u128(0x778);
+        let streamed = |media_source_id, job: Option<MediaSourceInfo>| {
+            let mgr = &mgr;
+            async move {
+                mgr.get_stream_media_source(channel, media_source_id, None, job.as_ref())
+                    .await
+                    .expect("source")
+                    .id
+            }
+        };
+
+        assert_eq!(streamed(None, None).await.as_deref(), Some("source-uhd"));
+        assert_eq!(
+            streamed(Some("source-1"), None).await.as_deref(),
+            Some("source-1")
+        );
+        let running = MediaSourceInfo {
+            id: Some("the-jobs".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            streamed(Some("source-1"), Some(running)).await.as_deref(),
+            Some("the-jobs")
+        );
+    }
+
+    /// A nil user is upstream's `null` `User`: `GetStaticMediaSources`'
+    /// per-user tail does not run, so an audio item keeps its default-flagged
+    /// stream instead of `SetDefaultAudioAndSubtitleStreamIndices`' first one.
+    #[tokio::test]
+    async fn playback_sources_for_the_nil_user_apply_nothing_per_user() {
+        let db = test_db().await;
+        let id = Uuid::from_u128(0x779);
+        seed_item(&db, id, BaseItemKind::Audio).await;
+        let mut row = crate::test_support::fetch_item(&db, id).await;
+        row.media_type = Some("Audio".to_owned());
+        crate::test_support::save_item(&db, &row).await;
+        let audio =
+            |stream_index, is_default| ferrofin_db::entities::base_items::MediaStreamInfoEntity {
+                stream_index,
+                stream_type: 0,
+                codec: Some("flac".to_owned()),
+                is_default,
+                ..Default::default()
+            };
+        FerrofinMediaStreamRepository::new(db.clone())
+            .save_media_streams(id, &[audio(0, false), audio(1, true)])
+            .await
+            .unwrap();
+
+        let sources = manager(&db)
+            .get_playback_media_sources(id, Uuid::nil(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(sources[0].default_audio_stream_index, Some(1));
     }
 
     #[tokio::test]
@@ -4072,6 +4429,68 @@ mod tests {
             .await
             .expect("sources");
         assert!(sources.is_empty(), "{sources:?}");
+    }
+
+    /// `GetStaticMediaSources` refuses an item that is not `IHasMediaSources`
+    /// with an `ArgumentException`, a 400 (`MediaSourceManager.cs:387-393`),
+    /// on every path that reads it: a container, a by-name item, a photo, a
+    /// book or a programme gets no source made up from its row. A stock
+    /// Jellyfin 12.4 answered 400 for each of the containers and by-name
+    /// kinds here, through PlaybackInfo, the static stream and attachments.
+    #[tokio::test]
+    async fn an_item_that_cannot_have_media_sources_is_refused() {
+        let db = test_db().await;
+        let mgr = manager(&db);
+        let refused = [
+            BaseItemKind::Series,
+            BaseItemKind::Season,
+            BaseItemKind::MusicAlbum,
+            BaseItemKind::BoxSet,
+            BaseItemKind::CollectionFolder,
+            BaseItemKind::Folder,
+            BaseItemKind::Genre,
+            BaseItemKind::MusicGenre,
+            BaseItemKind::MusicArtist,
+            BaseItemKind::Person,
+            BaseItemKind::Studio,
+            BaseItemKind::Year,
+            BaseItemKind::Photo,
+            BaseItemKind::Book,
+            BaseItemKind::LiveTvProgram,
+        ];
+        let played = [
+            BaseItemKind::Movie,
+            BaseItemKind::Episode,
+            BaseItemKind::Video,
+            BaseItemKind::MusicVideo,
+            BaseItemKind::Trailer,
+            BaseItemKind::Audio,
+            BaseItemKind::AudioBook,
+        ];
+        for (n, kind) in (0x3970_u128..).zip(refused.into_iter().chain(played)) {
+            let id = Uuid::from_u128(n);
+            seed_item(&db, id, kind).await;
+            let answers = [
+                mgr.get_static_media_sources(id, false, None).await.err(),
+                mgr.get_playback_media_sources(id, Uuid::new_v4(), false, false)
+                    .await
+                    .err(),
+                mgr.get_stream_media_source(id, None, None, None)
+                    .await
+                    .err(),
+            ];
+            for answer in answers {
+                if refused.contains(&kind) {
+                    assert!(
+                        matches!(&answer, Some(ServiceError::InvalidInput(m))
+                            if m.ends_with(&format!("{id} has no media sources and cannot be played."))),
+                        "{kind:?}: {answer:?}"
+                    );
+                } else {
+                    assert!(answer.is_none(), "{kind:?} has a source: {answer:?}");
+                }
+            }
+        }
     }
 
     /// `OpenLiveStreamInternal` opens only through the provider the token
