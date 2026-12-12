@@ -369,9 +369,10 @@ async fn export_jellyfin_warns_about_a_document_that_does_not_parse() {
     );
 }
 
-/// A directory Ferrofin never served has no configuration to give Jellyfin:
-/// the export says so, before it writes anything, rather than writing
-/// defaults.
+/// A directory Ferrofin never served, such as one only Jellyfin ran, has no
+/// configuration to give Jellyfin: the export refuses it with the reason and
+/// what to do, as the database checks refuse a release that never started
+/// (gl-2052), before it writes anything, rather than writing defaults.
 #[tokio::test]
 async fn export_jellyfin_refuses_a_directory_ferrofin_never_served() {
     let scratch = tempfile::tempdir().unwrap();
@@ -382,9 +383,58 @@ async fn export_jellyfin_refuses_a_directory_ferrofin_never_served() {
 
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success(), "{stderr}");
+    assert!(stderr.contains("the export is refused"), "{stderr}");
+    assert!(stderr.contains("Ferrofin never started on"), "{stderr}");
+    assert!(
+        stderr.contains("start this release on the data directory once"),
+        "{stderr}"
+    );
     assert!(stderr.contains("system.json"), "{stderr}");
+    assert!(!stderr.contains("No such file"), "{stderr}");
     assert!(stderr.contains("nothing was written"), "{stderr}");
     assert!(!out.exists(), "the export wrote into {}", out.display());
+}
+
+/// The likeliest mistake: the export pointed at Jellyfin's own data directory
+/// (its database, which has no `_sqlx_migrations`, and its `system.xml`). The
+/// configuration check answers before the database's "not a Ferrofin database"
+/// could, with the same reason and advice, and the directory is left as it was
+/// (gl-2052).
+#[tokio::test]
+async fn export_jellyfin_refuses_a_jellyfin_data_directory_with_the_reason() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("jellyfin");
+    std::fs::create_dir_all(source.join("data")).unwrap();
+    std::fs::create_dir_all(source.join("config")).unwrap();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(source.join("data/jellyfin.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT PRIMARY KEY)"#)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+    std::fs::write(
+        source.join("config/system.xml"),
+        "<ServerConfiguration><IsStartupWizardCompleted>true</IsStartupWizardCompleted></ServerConfiguration>",
+    )
+    .unwrap();
+    let out = scratch.path().join("out");
+
+    let stderr = refused(&source, &out, || export(&source, &out));
+    assert!(
+        stderr.contains("the export is refused: Ferrofin never started on"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("start this release on the data directory once"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not a Ferrofin database"), "{stderr}");
+    assert!(stderr.contains("nothing was written"), "{stderr}");
 }
 
 /// The stderr of a refused export of `source` into `out`, which must exit

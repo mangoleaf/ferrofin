@@ -532,6 +532,13 @@ pub(super) async fn database(
     Ok(Some(history))
 }
 
+/// What to do about a data directory this release has not started on (gl-1910),
+/// used by `started`'s refusals of such a database and by the configuration
+/// check in `ferrofin-server export-jellyfin` (gl-2052).
+pub const START_FIRST: &str = "start this release on the data directory once, stop it and export \
+                               again (its start runs the migrations and conversions the export \
+                               needs)";
+
 /// Refuses a database this version's start has not left (gl-1910): one whose
 /// `_sqlx_migrations` stops short of or past this build's last migration
 /// ([`crate::schema_head`]), or that does not record a start of `build`, the
@@ -543,9 +550,6 @@ pub(super) async fn database(
 /// carry the older rows, and a newer version's database could hold rows this
 /// build does not know.
 async fn started(conn: &mut sqlx::SqliteConnection, has_meta: bool, build: &str) -> Result<()> {
-    const START_FIRST: &str = "start this release on the data directory once, stop it and export \
-                               again (its start runs the migrations and conversions the export \
-                               needs)";
     let head: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
         .fetch_one(&mut *conn)
         .await?;
