@@ -474,7 +474,9 @@ The season's own providers are not asked because of the new episode.
 - **An episode's season and episode numbers are read only from its path below the library
   folder.** Jellyfin reads the whole path, so a folder above the library named like
   `media-v12-2` or `disk1-2` puts an episode whose own name has no numbers (a bonus video,
-  say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season.
+  say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season, and a
+  video loose in a TV library's own folder whose name reads as no episode takes no numbers
+  from that folder's path.
 
 ### Known limits
 

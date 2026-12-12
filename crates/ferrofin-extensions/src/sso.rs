@@ -186,12 +186,20 @@ fn null_as_on<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool,
 
 /// The provider members a stored document must not keep: a client secret
 /// lives in the private data only (D16), whatever spelling the generic
-/// configuration route stored it under.
-fn scrub_secrets(config: &mut SsoConfig) {
-    for stored in &mut config.providers {
+/// configuration route was given it under.
+fn scrub_secrets(providers: &mut [serde_json::Value]) {
+    for stored in providers {
         if let Some(members) = stored.as_object_mut() {
             members.retain(|name, _| !name.eq_ignore_ascii_case("ClientSecret"));
         }
+    }
+}
+
+/// [`scrub_secrets`] on a configuration posted to the generic configuration
+/// route, before the plugin manager stores it.
+fn scrub_posted_secrets(config: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(serde_json::Value::Array(providers)) = config.get_mut("Providers") {
+        scrub_secrets(providers);
     }
 }
 
@@ -451,10 +459,12 @@ impl SsoService {
     }
 
     /// Saves `config` as the plugin's configuration, without any client
-    /// secret a provider document was given.
+    /// secret a provider document was given. The plugin manager's save hook
+    /// ([`scrub_posted_secrets`]) drops them too; this scrub keeps the rule
+    /// for a manager the extension was registered with some other way.
     async fn save_config(&self, config: &SsoConfig) -> Result<(), ServiceError> {
         let mut config = config.clone();
-        scrub_secrets(&mut config);
+        scrub_secrets(&mut config.providers);
         let bytes = serde_json::to_vec(&config).map_err(|e| {
             ServiceError::backend(format!("serialize the Single Sign-On configuration: {e}"))
         })?;
@@ -860,6 +870,12 @@ impl Extension for SsoExtension {
 
     fn default_config(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(&SsoConfig::default()).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    /// A client secret posted with a provider is dropped (D16): only the
+    /// plugin's own provider route stores one, in its private data.
+    fn config_save(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
+        Some(scrub_posted_secrets)
     }
 
     fn config_pages(&self) -> Vec<PluginConfigPage> {

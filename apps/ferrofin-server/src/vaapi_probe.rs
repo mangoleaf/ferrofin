@@ -201,6 +201,14 @@ impl VaapiProber {
     }
 }
 
+#[async_trait::async_trait]
+impl ferrofin_mediaencoding::encoder::DeviceCapabilities for VaapiProber {
+    async fn capabilities(&self, options: &EncodingOptions) -> Arc<FfmpegCapabilities> {
+        // The inherent method, which takes precedence over this one.
+        VaapiProber::capabilities(self, options).await
+    }
+}
+
 /// Runs the five checks across two ffmpeg spawns and returns `base` with their
 /// answers overlaid, plus what the VAAPI spawn found.
 ///

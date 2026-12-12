@@ -73,7 +73,10 @@ pub(super) fn item(
         width: row.width.and_then(|width| i32::try_from(width).ok()),
         height: row.height.and_then(|height| i32::try_from(height).ok()),
         has_subtitles: data["HasSubtitles"].as_bool().unwrap_or(false),
-        collection_name: string("CollectionName"),
+        collection_name: data
+            .as_object()
+            .and_then(ferrofin_db::item_data::read_collection_name)
+            .map(str::to_owned),
         artists: split(row.artists.as_deref()),
         album_artists: split(row.album_artists.as_deref()),
         album: row.album.clone(),
@@ -112,6 +115,23 @@ mod tests {
         assert_eq!(item.airs_before_episode_number, Some(1));
         assert_eq!(item.remote_trailers, ["https://example/trailer"]);
         assert!(item.is_locked);
+    }
+
+    /// A movie's `<set>` (`MovieNfoSaver.cs:115-118`) is its collection name
+    /// under Jellyfin's key, or the key earlier releases stored.
+    #[rstest::rstest]
+    #[case(r#"{"TmdbCollectionName":"Saga"}"#)]
+    #[case(r#"{"CollectionName":"Saga"}"#)]
+    fn a_movies_set_is_its_collection_name(#[case] data: &str) {
+        let row = BaseItemEntity {
+            type_: "MediaBrowser.Controller.Entities.Movies.Movie".into(),
+            data: Some(data.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            item(&row, None).unwrap().collection_name.as_deref(),
+            Some("Saga")
+        );
     }
 
     /// The saved `<originallanguage>` is the setter-normalised value: a legacy
