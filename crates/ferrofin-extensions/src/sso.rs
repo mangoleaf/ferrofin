@@ -361,8 +361,9 @@ pub struct SsoService {
     identities: Arc<dyn ExternalIdentityStore>,
     /// Opens a signed-in account's session and mints its token.
     sessions: Arc<dyn SessionManager>,
-    /// The dashboard's activity log, for a refused sign-in of a known
-    /// account, and each link made or removed.
+    /// The dashboard's activity log, for a refused sign-in (named by the
+    /// account, the identity's username or the provider), and each link made
+    /// or removed.
     activity: Arc<dyn ActivityManager>,
     /// The refused sign-in entry's text, in the server UI culture.
     localization: Arc<dyn LocalizationManager>,
@@ -756,9 +757,10 @@ impl SsoManager for SsoService {
     async fn finish_oidc_sign_in(
         &self,
         key: &str,
+        client: std::net::IpAddr,
         callback: OidcCallback,
     ) -> Result<SsoReply, ServiceError> {
-        self.finish_sign_in(key, callback).await
+        self.finish_sign_in(key, client, callback).await
     }
 
     async fn exchange_oidc_sign_in(

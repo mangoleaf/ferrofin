@@ -16,10 +16,12 @@
 //!    of a password sign-in, then `SessionManager::authenticate_direct`,
 //!    which applies device access and the session limit and logs the success
 //!    (`AuthenticationSucceeded`). A refusal of a known account writes an
-//!    `AuthenticationFailed` activity entry; any other refusal is one log
-//!    line. Nothing here touches the account's failed-login counter. A
-//!    Quick Connect confirmation ([`quick_connect`](super::quick_connect))
-//!    is refused: it opens no session.
+//!    `AuthenticationFailed` activity entry, as a sign-in's refusal at the
+//!    callback does ([`SsoService::failed_sign_in`]); any other refusal here
+//!    is one log line. Nothing here touches the account's failed-login
+//!    counter. A Quick Connect confirmation
+//!    ([`quick_connect`](super::quick_connect)) is refused: it opens no
+//!    session.
 //!
 //! Neither the code nor the token is ever logged (B15).
 
@@ -266,10 +268,21 @@ impl SsoService {
         let ServiceError::Forbidden(message) = error else {
             return Err(error);
         };
+        self.failed_sign_in(&user.username, remote_endpoint).await;
+        Ok(OidcExchangeRefusal {
+            status: 403,
+            message,
+        })
+    }
+
+    /// Writes the `AuthenticationFailed` activity entry a refused password
+    /// sign-in writes, for a sign-in as `name` from `remote_endpoint`: no
+    /// claim set, code or token goes in it (B15).
+    pub(super) async fn failed_sign_in(&self, name: &str, remote_endpoint: &str) {
         let entry = ActivityLogCreate {
             name: self
                 .localization
-                .format_server_localized("FailedLoginAttemptWithUserName", &[&user.username]),
+                .format_server_localized("FailedLoginAttemptWithUserName", &[name]),
             type_: "AuthenticationFailed".to_owned(),
             severity: LogLevel::Error,
             short_overview: Some(
@@ -283,10 +296,6 @@ impl SsoService {
         if let Err(error) = self.activity.create_entry(entry).await {
             tracing::warn!(%error, activity_type = "AuthenticationFailed", "could not write the activity entry");
         }
-        Ok(OidcExchangeRefusal {
-            status: 403,
-            message,
-        })
     }
 }
 

@@ -318,6 +318,7 @@ impl SsoManager for FakeSso {
     async fn finish_oidc_sign_in(
         &self,
         key: &str,
+        _client: IpAddr,
         callback: OidcCallback,
     ) -> Result<SsoReply, ServiceError> {
         self.ensure_enabled().await?;

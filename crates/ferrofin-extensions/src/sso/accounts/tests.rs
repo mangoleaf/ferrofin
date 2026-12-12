@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore;
+use ferrofin_traits::activity::{ActivityLogQuery, ActivityManager as _};
 use ferrofin_traits::external_identities::{
     ConditionalLink, ExternalIdentity, ExternalIdentityStore, LinkBy,
 };
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::sso::EXTENSION_ID;
 use crate::sso::fake_idp::{SUBJECT, USERNAME};
-use crate::sso::sign_in::tests::{Harness, PUBLIC_URL};
+use crate::sso::sign_in::tests::{CLIENT, Harness, PUBLIC_URL};
 
 /// The identity `subject` at `issuer`, as sign-in links it.
 fn identity<'a>(issuer: &'a str, subject: &'a str) -> ExternalIdentityKey<'a> {
@@ -146,6 +147,7 @@ async fn with_create_users_off_an_unlinked_identity_is_refused_and_no_account_is
 #[case::missing(Value::Null, None, "did not send the name")]
 #[case::invalid(json!("fake/user"), None, "cannot be a Ferrofin username")]
 #[case::padded(json!(" fake-user"), None, "cannot be a Ferrofin username")]
+#[case::blank(json!("  "), None, "cannot be a Ferrofin username")]
 #[case::taken(json!(USERNAME), Some(USERNAME), "already has your name")]
 #[case::taken_in_another_case(json!(USERNAME), Some("FAKE-USER"), "already has your name")]
 #[tokio::test]
@@ -168,6 +170,23 @@ async fn a_missing_invalid_or_taken_name_is_refused_and_nothing_changes(
     assert_eq!(reply.status, 403, "{claim}: {reply:?}");
     assert!(reply.html.contains(says), "{claim}: {}", reply.html);
     assert!(!reply.html.contains(USERNAME), "no claim on the page");
+    // B7: the failed sign-in is named by the claim, or by the provider when
+    // the claim is missing or blank.
+    let named = claim
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("Fake <IdP>");
+    let log = harness
+        .activity
+        .get_paged_result(&ActivityLogQuery::default())
+        .await
+        .expect("the log")
+        .items;
+    assert_eq!(
+        log[0].name,
+        format!("Failed login attempt from {named}"),
+        "{claim}"
+    );
     assert_eq!(user_count(&harness).await, usize::from(local.is_some()));
     assert_eq!(
         harness.identities.list(PROVIDER_ID).await.expect("list"),
@@ -270,8 +289,8 @@ async fn two_first_sign_ins_of_one_identity_at_once_end_at_one_account() {
         harness.callback(&second).await,
     );
     let (first, second) = tokio::join!(
-        harness.sso.finish_oidc_sign_in("fake", first),
-        harness.sso.finish_oidc_sign_in("fake", second),
+        harness.sso.finish_oidc_sign_in("fake", CLIENT, first),
+        harness.sso.finish_oidc_sign_in("fake", CLIENT, second),
     );
     for reply in [first.expect("an answer"), second.expect("an answer")] {
         assert_eq!(reply.status, 200, "{reply:?}");
@@ -391,7 +410,10 @@ async fn an_account_whose_link_fails_is_removed() {
     over(&mut harness, store);
     let started = harness.start().await;
     let callback = harness.callback(&started).await;
-    let failed = harness.sso.finish_oidc_sign_in("fake", callback).await;
+    let failed = harness
+        .sso
+        .finish_oidc_sign_in("fake", CLIENT, callback)
+        .await;
     assert!(
         matches!(failed, Err(ServiceError::Backend(_))),
         "{failed:?}"

@@ -142,7 +142,7 @@ impl Approval {
         let page = self
             .harness
             .sso
-            .finish_oidc_sign_in("fake", callback)
+            .finish_oidc_sign_in("fake", CLIENT, callback)
             .await
             .expect("an answer");
         (page, started.cookie)
@@ -817,6 +817,20 @@ async fn without_the_required_role_no_code_is_approved_and_no_account_made() {
         page.html
     );
     assert_eq!(page.set_cookies, [CLEARED]);
+    // B7: the failed sign-in is in the activity log, from the browser.
+    let log = approval
+        .harness
+        .activity
+        .get_paged_result(&ActivityLogQuery::default())
+        .await
+        .expect("the log")
+        .items;
+    assert_eq!(log[0].type_, "AuthenticationFailed");
+    assert_eq!(log[0].name, format!("Failed login attempt from {USERNAME}"));
+    assert_eq!(
+        log[0].short_overview.as_deref(),
+        Some("IP address: 192.0.2.9")
+    );
     assert!(approval.harness.sso.exchanges.is_empty(), "no confirmation");
     let account = approval
         .harness

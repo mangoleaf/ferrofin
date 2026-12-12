@@ -308,7 +308,7 @@ impl Harness {
         let callback = self.callback(&started).await;
         let reply = self
             .sso
-            .finish_oidc_sign_in("fake", callback)
+            .finish_oidc_sign_in("fake", CLIENT, callback)
             .await
             .expect("an answer");
         (reply, started.cookie)
@@ -582,7 +582,7 @@ async fn every_refusal_is_one_generic_page_that_clears_the_cookie() {
     callback.flow_cookie = Some(Secret::new("another-browser"));
     let reply = harness
         .sso
-        .finish_oidc_sign_in("fake", callback)
+        .finish_oidc_sign_in("fake", CLIENT, callback)
         .await
         .expect("an answer");
     assert_eq!(reply.status, 400);
@@ -1099,7 +1099,7 @@ async fn an_unknown_disabled_or_refused_provider_or_plugin_is_not_found() {
     assert!(not_found(
         harness
             .sso
-            .finish_oidc_sign_in("nope", OidcCallback::default())
+            .finish_oidc_sign_in("nope", CLIENT, OidcCallback::default())
             .await
     ));
 
@@ -1201,7 +1201,7 @@ async fn the_log_of_a_sign_in_holds_no_secret_and_no_claim() {
         ]);
         let reply = harness
             .sso
-            .finish_oidc_sign_in("fake", callback)
+            .finish_oidc_sign_in("fake", CLIENT, callback)
             .await
             .expect("an answer");
         assert_eq!(reply.status, if refused { 400 } else { 200 });

@@ -141,7 +141,7 @@ async fn finish_at(
     let back = callback_at(fake, location, Some(cookie)).await;
     harness
         .sso
-        .finish_oidc_sign_in(key, back)
+        .finish_oidc_sign_in(key, CLIENT, back)
         .await
         .expect("an answer")
 }
@@ -379,7 +379,7 @@ async fn a_link_callback_without_its_cookie_or_replayed_links_nothing() {
         let back = callback(&harness, &location, cookie).await;
         let page = harness
             .sso
-            .finish_oidc_sign_in("fake", back)
+            .finish_oidc_sign_in("fake", CLIENT, back)
             .await
             .expect("an answer");
         assert_eq!(page.status, 400, "{cookie:?}");
@@ -395,7 +395,7 @@ async fn a_link_callback_without_its_cookie_or_replayed_links_nothing() {
     let back = callback(&harness, &location, Some(&cookie)).await;
     let first = harness
         .sso
-        .finish_oidc_sign_in("fake", back.clone())
+        .finish_oidc_sign_in("fake", CLIENT, back.clone())
         .await
         .expect("an answer");
     assert_eq!(first.status, 200, "{}", first.html);
@@ -410,7 +410,7 @@ async fn a_link_callback_without_its_cookie_or_replayed_links_nothing() {
         .expect("unlinked");
     let replayed = harness
         .sso
-        .finish_oidc_sign_in("fake", back)
+        .finish_oidc_sign_in("fake", CLIENT, back)
         .await
         .expect("an answer");
     assert_eq!(replayed.status, 400);
@@ -440,6 +440,10 @@ async fn an_identity_another_account_has_is_refused_and_stays_where_it_is() {
         owner(&harness, SUBJECT).await,
         Some(id(&bob)),
         "nothing moved"
+    );
+    assert!(
+        entries(&harness, "AuthenticationFailed").await.is_empty(),
+        "a refused link is no failed sign-in"
     );
 
     // So does an admin's link.
@@ -1358,7 +1362,7 @@ async fn a_link_flow_called_back_during_a_removal_waits_and_links_nothing() {
         tokio::time::timeout(std::time::Duration::from_secs(30), ending.notified())
             .await
             .expect("the removal reaches its sign-out");
-        let finishing = harness.sso.finish_oidc_sign_in("other", back);
+        let finishing = harness.sso.finish_oidc_sign_in("other", CLIENT, back);
         tokio::pin!(finishing);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(300), &mut finishing)

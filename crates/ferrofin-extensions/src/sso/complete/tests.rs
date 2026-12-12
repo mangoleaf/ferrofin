@@ -13,7 +13,7 @@ use ferrofin_traits::session::SessionManager as _;
 
 use super::*;
 use crate::sso::fake_idp::{SUBJECT, USERNAME};
-use crate::sso::sign_in::tests::{Harness, device, exchange_code};
+use crate::sso::sign_in::tests::{CLIENT, Harness, PUBLIC_URL, device, exchange_code};
 
 /// What the completion page's script reads for each refusal that names no
 /// rule.
@@ -336,6 +336,52 @@ async fn each_account_rule_refuses_with_its_message_and_an_activity_entry(
     );
     assert_eq!(log[0].severity, ferrofin_model::activity::LogLevel::Error);
     assert_eq!(account(&harness).await.invalid_login_attempt_count, 0);
+}
+
+/// B7: a sign-in refused at the callback, before any account is known,
+/// writes the `AuthenticationFailed` entry a refused password sign-in does,
+/// named by the identity's username claim, or by the provider when the
+/// callback fails its checks (no identity is verified), with the caller's
+/// address.
+#[rstest::rstest]
+#[case::missing_role(|provider: &mut OidcProvider| "ferrofin-users".clone_into(&mut provider.required_role), None, false, USERNAME)]
+#[case::provisioning_off(|provider: &mut OidcProvider| provider.create_users = false, None, false, USERNAME)]
+#[case::name_taken(|_: &mut OidcProvider| {}, Some("FAKE-USER"), false, USERNAME)]
+#[case::no_username_claim(|provider: &mut OidcProvider| "nickname".clone_into(&mut provider.username_claim), None, false, "Fake <IdP>")]
+#[case::callback_from_another_browser(|_: &mut OidcProvider| {}, None, true, "Fake <IdP>")]
+#[tokio::test]
+async fn each_callback_refusal_writes_an_activity_entry(
+    #[case] edit: fn(&mut OidcProvider),
+    #[case] local: Option<&str>,
+    #[case] tampered: bool,
+    #[case] named: &str,
+) {
+    let harness = Harness::with(Some(PUBLIC_URL), edit).await;
+    if let Some(local) = local {
+        harness.users.create_user(local).await.expect("created");
+    }
+    let started = harness.start().await;
+    let mut callback = harness.callback(&started).await;
+    if tampered {
+        callback.flow_cookie = Some(Secret::new("another-browser"));
+    }
+    let reply = harness
+        .sso
+        .finish_oidc_sign_in("fake", CLIENT, callback)
+        .await
+        .expect("an answer");
+    assert_eq!(reply.status, if tampered { 400 } else { 403 }, "{reply:?}");
+
+    let log = activity(&harness).await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].name, format!("Failed login attempt from {named}"));
+    assert_eq!(log[0].type_, "AuthenticationFailed");
+    assert_eq!(log[0].user_id, Uuid::nil(), "no account is known");
+    assert_eq!(
+        log[0].short_overview.as_deref(),
+        Some("IP address: 192.0.2.7")
+    );
+    assert_eq!(log[0].severity, ferrofin_model::activity::LogLevel::Error);
 }
 
 #[tokio::test]

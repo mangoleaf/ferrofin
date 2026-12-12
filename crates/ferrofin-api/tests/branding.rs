@@ -739,6 +739,7 @@ impl SsoManager for LoginButtons {
     async fn finish_oidc_sign_in(
         &self,
         _key: &str,
+        _client: std::net::IpAddr,
         _callback: OidcCallback,
     ) -> Result<SsoReply, ServiceError> {
         Err(unused())
