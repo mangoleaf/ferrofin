@@ -184,7 +184,10 @@ fn held_by_another_process(shm: &Path) -> std::io::Result<bool> {
     {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(i32::from(lock.l_type) != libc::F_UNLCK)
+    // `F_UNLCK` is a `c_int` on Linux and a `c_short`, like `l_type`, on macOS:
+    // widen both, as no cast's type can be inferred here (serde_json's
+    // `PartialEq<Value>` impls make the comparison ambiguous).
+    Ok(i64::from(lock.l_type) != i64::from(libc::F_UNLCK))
 }
 
 /// The classes the preflight sizes, by their place in the output, in the order
