@@ -53,6 +53,112 @@ database the new one has already migrated.
 
 Back up the data directory first, as for any major upgrade.
 
+## 1.6.0
+
+**Before you upgrade**
+
+- **A long first start.** Migrations 0050 to 0055 and several one-time repairs run at the first
+  start, before the server listens. On Kubernetes,
+  [stop the old pod first](#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
+  - Migration 0050 rewrites the date text of most items in one transaction: about 4.4 s for
+    300,000 items, roughly 15 s for a million. The WAL file grows by about the size of the
+    `BaseItems` table meanwhile, beside the snapshot a migrating boot takes, so leave that much free
+    disk.
+  - Genres, music genres and studios an earlier Ferrofin created take Jellyfin's ids, at about a
+    second per thousand rows.
+  - The sort keys of non-Latin titles are romanised, at about 10 s per 10,000 Chinese or Japanese
+    titles. Clean and sort names with combining marks are rewritten too.
+  - Stored paths under the data and metadata directories are rewritten in Jellyfin's tokenised form,
+    videos an earlier version probed get `HasSubtitles`, and each playlist folder under
+    `{data}/playlists` gets a `playlist.xml`.
+- **Adopted from Jellyfin:** every plugin whose settings were never saved in Ferrofin takes the
+  Jellyfin settings still in `plugins/configurations/` at the first start. These are TMDb, OMDb,
+  MusicBrainz, AudioDB, Studio Images, Intro Skipper, Merge Versions, File Transformation and
+  OpenSubtitles. Watch Intro Skipper, whose next analysis runs with the old exclusions and
+  durations, and TMDb, whose "import missing episodes" comes back on if it was on in Jellyfin. To
+  keep Ferrofin's defaults for a plugin, save its settings page once before upgrading. Installs
+  migrated with `scripts/migrate-jellyfin.sh` are not affected.
+- **OpenSubtitles:** a plugin disabled under Dashboard → Plugins now stops searching and downloading,
+  as an unloaded Jellyfin plugin does. If you disabled it and still rely on its subtitles, enable it
+  again.
+- **https URLs that redirect to http** now fail, as in Jellyfin: a Live TV tuner or guide, a plugin
+  repository, a remote stream or a remote subtitle. Point each at the URL it redirects to.
+- **Building from source** needs `scripts/libjpeg-turbo.sh` once per checkout (curl, cmake, and
+  nasm on x86-64) and Rust 1.100.1. The image, the `.deb` and the release archives need nothing new.
+
+**If scripts or other API clients use the server**
+
+- Genre, music genre and studio ids that an earlier Ferrofin created change once. A saved
+  `/Items/{id}` or image URL, a `GenreIds` or `StudioIds` filter, or a script holding an old id
+  loses that link: fetch the new ids from item DTOs. Display preferences and activity-log entries
+  stay on the old ids.
+- Live TV recording ids become their library item ids (the ones `/Items` already answered). A client
+  holding an old recording id gets `404` until it reloads the list, and watch state saved against
+  an old recording id is not carried over.
+- A tuner, guide-provider or channel-mapping write now runs the Refresh Guide task itself, and
+  starting a task that is running is refused. A script that starts Refresh Guide after such a write
+  must wait for the task to be idle.
+- A configuration save no longer clears `IsStartupWizardCompleted`. To start the wizard over, stop
+  the server and set the flag to `false` in `system.json`, and also in `system.xml` on an install
+  adopted from Jellyfin.
+- A user who is not an administrator now plays an `rtsp://`, `rtp://` or `udp://` M3U channel
+  through the server's transcode (its `TranscodingUrl`), not from the channel's URL. Plan for the
+  transcode load.
+
+**Monitoring and reverse proxies**
+
+- Log queries that filter on the `item` or `person` field must filter on `item_id`. Intro
+  Skipper's rescan line's `season_id` is now `item_id`. The `album_covers` scan pass is gone, so a
+  dashboard or alert of your own on `pass="album_covers"` or `album_covers_ms` goes silent.
+- **Single Sign-On behind a reverse proxy:** list the proxy under **Known proxies** (Dashboard →
+  Networking). Otherwise every user has the proxy's address and shares one pace of 10 sign-ins a
+  minute.
+
+**Libraries**
+
+- **Music:** the first scan gives each track with an embedded picture its own copy of it and each
+  audiobook with one its cover, with one ffmpeg run each. Until then tracks show the album's cover.
+  A track without an embedded picture has no image of its own, and clients show the album's.
+  Nothing writes to `<metadata>/library/album-covers/` any more, and its files are kept.
+- **Adopted from Jellyfin 10.11:** the first scan refreshes every local alternate version once more
+  (one ffprobe each, plus its metadata providers) and resets its name where it is still the file
+  name 10.11 gave it.
+- **TS and M2TS videos** an earlier version probed, Live TV recordings included, are probed once
+  more at the next scan. An export to Jellyfin taken before that scan lacks their `Timestamp`.
+- **Home videos and photos:** a folder content-type override applies from the next scan. Its movies
+  become videos and its images photos, and its audio goes.
+- **TMDb series in a grouped display order** keep the episode titles, overviews and stills they were
+  given in aired order. To look them up again, refresh each such series with "Replace all metadata",
+  and tick "Replace existing images" for the stills.
+- **Very large progressive JPEGs** (over about 89 megapixels with the default
+  `image_decode_max_memory_mb` of 512) are served unresized. Raise the setting to resize them.
+- **Resume positions** on songs and on trailer, sample and theme-video extras are cleared by
+  migration 0054. That includes a position a client set through `POST /UserItems/{itemId}/UserData`
+  since 1.4.0, which cannot be told apart from the stale ones.
+
+**After you upgrade**
+
+- **Run Refresh Guide once** (Scheduled Tasks), or wait for its daily run. Until it runs, the
+  `isMovie`, `isSeries` and `isKids` channel filters list no channel, and an export carries no
+  channel numbers to Jellyfin. That first run rewrites every stored programme once. On a guide with
+  padded text or unusual XMLTV times, programme and series ids can change: check the DVR timers and
+  series timers that use it afterwards.
+- **Re-add Live TV tuners or guides** that an adoption by an earlier release dropped, in the
+  dashboard.
+- **Debian installs migrated with `scripts/migrate-jellyfin.sh`** before this release lack
+  Jellyfin's trickplay images. Copy them once:
+  `sudo rsync -a --ignore-existing --chown=ferrofin:ferrofin /var/lib/jellyfin/data/trickplay/ <data_dir>/data/trickplay/`.
+- **Going back to Jellyfin:** `export-jellyfin` refuses a data directory that the exporting release
+  has not started. Start 1.6.0 once before you export.
+
+## 1.5.3
+
+**If scripts or other API clients use the server**
+
+- An HLS segment request that names neither a `PlaySessionId` nor a `DeviceId` now stops the other
+  transcodes that have no `DeviceId`, as in Jellyfin, so scripts that run several such streams at
+  once stop each other's. Give each its own `DeviceId` or `PlaySessionId`.
+
 ## 1.5.2
 
 **Before you upgrade**
