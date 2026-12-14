@@ -16711,11 +16711,16 @@ impl LibraryScanner {
         // 24-27`, the last-priority resolver for any directory) and the parent
         // of what is in it (`Folder.GetNonCachedChildren`: `ResolvePaths(
         // children, …, this, …)`), so a folder view browses into it while the
-        // `TopParentId` stays the library. A title's own folder is the movie
-        // itself, and the folders inside it hold its extras; a photo album is
-        // the album.
-        let walk = if plain_folder && album.is_none() && !walk.under_title {
-            self.plan_folder(dir, cf, walk, ctx, out)
+        // `TopParentId` stays the library. A title's own folder keeps its row
+        // too — the movie (with its versions) hangs under it — so the folder
+        // view still shows the directory as a folder instead of skipping
+        // straight to the movie that claimed it; the folders inside it hold
+        // its extras (`under_title` below). A photo album is the album.
+        let walk = if (plain_folder || own_folder) && album.is_none() && !walk.under_title {
+            match self.reuse_planned_folder(dir, walk, ctx) {
+                Some(walk) => walk,
+                None => self.plan_folder(dir, cf, walk, ctx, out),
+            }
         } else {
             walk
         };
@@ -17154,6 +17159,28 @@ impl LibraryScanner {
             },
             None => walk,
         }
+    }
+
+    /// The walk below a `Folder` row an earlier walk already planned for
+    /// `dir` — the photo walk plans the plain folders a nested album hangs
+    /// off, ahead of the album — so the movie walk hangs its items off that
+    /// row instead of planning a second copy of it (which would also come
+    /// after the album that points at it).
+    fn reuse_planned_folder(
+        &self,
+        dir: &str,
+        walk: MovieWalk,
+        ctx: &PlanCtx<'_>,
+    ) -> Option<MovieWalk> {
+        let id =
+            item_type_lookup::derive_item_id_with(&self.id_derivation, BaseItemKind::Folder, dir)?;
+        ctx.folder_ancestors
+            .borrow()
+            .contains_key(&id)
+            .then_some(MovieWalk {
+                folder: Some(id),
+                ..walk
+            })
     }
 
     /// Plans `dir` as a plain `Folder` hanging off `parent` (its id) with
@@ -18952,6 +18979,7 @@ impl LibraryScanner {
             return;
         }
         let photos = unowned_photos(&entries, naming);
+        let album_here = !photos.is_empty() && dir != root;
         // A folder that is no album but a disc rip is one video
         // (`FindMovie<Video>`): nothing below it resolves.
         if dir != root && photos.is_empty() && self.disc_video_type(&entries, ctx).is_some() {
@@ -18967,7 +18995,7 @@ impl LibraryScanner {
         // A sub-directory with photos in it is a PhotoAlbum; the library root
         // is the collection folder itself and never an album, so its loose
         // photos hang off it directly.
-        let (photo_parent, ancestors) = if !photos.is_empty() && dir != root {
+        let (photo_parent, ancestors) = if album_here {
             // A directory name is not a filename: `file_stem` would truncate
             // "Trip 2024. Iceland" at the dot.
             let name = folder_name(dir).unwrap_or_else(|| file_stem(dir));
@@ -19036,8 +19064,22 @@ impl LibraryScanner {
             }
             dirs.push(entry.clone());
         }
+        // A directory holding no photo of its own is a plain `Folder`
+        // (`FolderResolver`): its row is planned here, before what is below
+        // it, so a nested album and its photos hang under that folder row —
+        // as upstream resolves a directory's children under the folder item
+        // (`Folder.GetNonCachedChildren`) instead of flattening every album
+        // onto the library root. The movie walk reuses this row
+        // ([`LibraryScanner::reuse_planned_folder`]) rather than planning a
+        // second copy after its children.
+        let below = if dir != root && !album_here {
+            self.plan_plain_folder(dir, cf, (parent, chain.to_vec()), ctx, out)
+                .map_or_else(|| ancestors.clone(), |(_, below)| below)
+        } else {
+            ancestors.clone()
+        };
         fanout::directories(&dirs, ctx, out, |path, ctx, out| {
-            self.plan_photos(path, root, cf, &ancestors, ctx, out);
+            self.plan_photos(path, root, cf, &below, ctx, out);
         });
     }
 
@@ -40268,6 +40310,130 @@ mod tests {
         );
     }
 
+    // A title's own folder is the movie's home, not the movie: the folder view
+    // still gets the directory as a `Folder` row and the movie — with any
+    // versions the resolver grouped — hangs under it, named from the folder.
+    #[tokio::test]
+    async fn a_movie_own_folder_keeps_its_folder_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("movies");
+        let single = media.join("Movie 0001 (2020)");
+        std::fs::create_dir_all(&single).unwrap();
+        std::fs::write(single.join("Movie 0001 (2020).mkv"), b"").unwrap();
+        let versions = media.join("Versions (2021)");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::write(versions.join("Versions (2021) - 1080p.mkv"), b"").unwrap();
+        std::fs::write(versions.join("Versions (2021) - 720p.mkv"), b"").unwrap();
+
+        let (db, cf) = scan_one(CollectionTypeOptions::movies, "Movies", &media).await;
+
+        let folders = rows_of_kind(&db, BaseItemKind::Folder).await;
+        let folder_at = |dir: &std::path::Path| {
+            let path = dir.to_string_lossy().into_owned();
+            folders
+                .iter()
+                .find(|f| f.path.as_deref() == Some(path.as_str()))
+                .unwrap_or_else(|| panic!("no Folder row for {path}"))
+                .id
+                .clone()
+        };
+        let single_folder = folder_at(&single);
+        let versions_folder = folder_at(&versions);
+        assert!(
+            folders
+                .iter()
+                .filter(
+                    |f| [single_folder.as_str(), versions_folder.as_str()].contains(&f.id.as_str())
+                )
+                .all(|f| f.parent_id.as_deref() == Some(cf.as_str())),
+            "the movie's own folders hang off the library"
+        );
+
+        let movies = rows_of_kind(&db, BaseItemKind::Movie).await;
+        let single_movie = movies
+            .iter()
+            .find(|m| {
+                m.path.as_deref()
+                    == Some(
+                        single
+                            .join("Movie 0001 (2020).mkv")
+                            .to_string_lossy()
+                            .as_ref(),
+                    )
+            })
+            .expect("the single movie row");
+        assert_eq!(single_movie.name.as_deref(), Some("Movie 0001 (2020)"));
+        assert_eq!(
+            single_movie.parent_id.as_deref(),
+            Some(single_folder.as_str())
+        );
+        let versions_prefix = versions.to_string_lossy().into_owned();
+        let primary = movies
+            .iter()
+            .find(|m| {
+                m.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&versions_prefix))
+            })
+            .expect("the primary version row");
+        assert_eq!(primary.parent_id.as_deref(), Some(versions_folder.as_str()));
+        // The alternate version is hidden from item queries; read it by id.
+        use ferrofin_traits::persistence::ItemRepository as _;
+        let repo = crate::FerrofinItemRepository::new(
+            db.clone(),
+            Arc::new(crate::item_type_lookup::ItemTypeLookup::new()),
+        );
+        let alternate_id = crate::item_type_lookup::derive_item_id(
+            BaseItemKind::Movie,
+            &versions
+                .join("Versions (2021) - 720p.mkv")
+                .to_string_lossy(),
+        )
+        .expect("alternate id");
+        let alternate = repo
+            .retrieve_item(alternate_id)
+            .await
+            .unwrap()
+            .expect("the alternate version row");
+        assert_eq!(
+            alternate.parent_id.as_deref(),
+            Some(versions_folder.as_str())
+        );
+    }
+
+    // An album nested below a plain directory hangs under that directory's
+    // `Folder` row, not the library root: `Folder.GetNonCachedChildren`
+    // parents a directory's children to the folder item.
+    #[tokio::test]
+    async fn a_photo_album_nested_below_a_plain_folder_hangs_off_that_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("pics");
+        let album_dir = media.join("shoot").join("2024-01-02");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::write(album_dir.join("a.jpg"), b"x").unwrap();
+
+        let (db, cf) = scan_one(CollectionTypeOptions::homevideos, "Pics", &media).await;
+
+        let folders = rows_of_kind(&db, BaseItemKind::Folder).await;
+        let shoot_path = media.join("shoot").to_string_lossy().into_owned();
+        let shoot = folders
+            .iter()
+            .find(|f| f.path.as_deref() == Some(shoot_path.as_str()))
+            .expect("a Folder row for the directory");
+        assert_eq!(shoot.parent_id.as_deref(), Some(cf.as_str()));
+
+        let albums = rows_of_kind(&db, BaseItemKind::PhotoAlbum).await;
+        let album = albums
+            .iter()
+            .find(|a| a.path.as_deref() == Some(album_dir.to_string_lossy().as_ref()))
+            .expect("a PhotoAlbum row");
+        assert_eq!(album.parent_id.as_deref(), Some(shoot.id.as_str()));
+
+        let photos = rows_of_kind(&db, BaseItemKind::Photo).await;
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].parent_id.as_deref(), Some(album.id.as_str()));
+    }
+
     /// A named (library-gated) dynamic provider whose contribution is its
     /// own name — so which provider won a field the fold fills once is
     /// observable in the row.
@@ -40497,7 +40663,10 @@ mod tests {
         let asked = recorder.0.lock().unwrap().clone();
         assert!(asked.contains(&("lookup", "Movie".to_owned())), "{asked:?}");
         assert!(asked.contains(&("images", "Movie".to_owned())), "{asked:?}");
-        assert!(asked.iter().all(|(_, kind)| kind == "Movie"), "{asked:?}");
+        assert!(
+            asked.iter().all(|(_, kind)| kind != "Video"),
+            "the plugin is never asked about an extra: {asked:?}"
+        );
     }
 
     // The dynamic artwork pass fills only the slots the built-in chain left
@@ -41142,7 +41311,11 @@ mod tests {
                 Option<ferrofin_traits::providers::DynamicMetadataResult>,
                 ferrofin_traits::error::ServiceError,
             > {
-                assert_eq!(item.kind, "Movie");
+                // The movie's own folder keeps its `Folder` row too: answer
+                // only the movie.
+                if item.kind != "Movie" {
+                    return Ok(None);
+                }
                 Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
                     tagline: None,
                     studios: Vec::new(),
@@ -41842,7 +42015,7 @@ mod tests {
         let media = tmp.path().join("movies");
         std::fs::create_dir_all(&media).unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
-        // A per-title folder is the movie itself, not a folder of the library.
+        // A per-title folder keeps its own `Folder` row, with the movie under it.
         std::fs::create_dir_all(media.join("Dune (2021)")).unwrap();
         std::fs::write(media.join("Dune (2021)/Dune (2021).mkv"), b"").unwrap();
         std::fs::write(media.join("poster.jpg"), b"").unwrap(); // non-video: ignored
@@ -41880,10 +42053,10 @@ mod tests {
         assert_eq!(
             scanner.scan_all().await.unwrap(),
             super::ScanOutcome {
-                created: 2,
+                created: 3,
                 ..Default::default()
             },
-            "two movies (flat + nested), poster ignored"
+            "two movies (flat + nested) and the per-title folder's own row, poster ignored"
         );
 
         // The DTO projects the id in display form; the stored form is canonical.
@@ -41896,8 +42069,9 @@ mod tests {
             )
             .unwrap(),
         );
-        // Both movies parent to the collection folder and carry an ancestor row.
-        let movie_rows: i64 = sqlx::query_scalar(
+        // The flat movie parents to the collection folder; the per-title
+        // folder too, with its movie under it. All three carry ancestor rows.
+        let flat_movies: i64 = sqlx::query_scalar(
             r#"SELECT COUNT(*) FROM "BaseItems"
                WHERE "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie'
                  AND "ParentId" = ?1"#,
@@ -41906,21 +42080,44 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .unwrap();
-        assert_eq!(movie_rows, 2);
+        assert_eq!(flat_movies, 1);
+        let folder_rows: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM "BaseItems"
+               WHERE "Type" = 'MediaBrowser.Controller.Entities.Folder'
+                 AND "ParentId" = ?1"#,
+        )
+        .bind(&cf)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(folder_rows, 1);
+        let nested_movies: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM "BaseItems"
+               WHERE "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie'
+                 AND "ParentId" = (
+                     SELECT "Id" FROM "BaseItems"
+                      WHERE "Type" = 'MediaBrowser.Controller.Entities.Folder'
+                        AND "ParentId" = ?1)"#,
+        )
+        .bind(&cf)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(nested_movies, 1);
         let ancestor_rows: i64 =
             sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(ancestor_rows, 2);
+        assert_eq!(ancestor_rows, 3);
 
         // Deterministic ids → re-scan upserts, does not duplicate: nothing is
         // created, and an unchanged row is not written again.
         assert_eq!(
             scanner.scan_all().await.unwrap(),
             super::ScanOutcome {
-                unchanged: 2,
+                unchanged: 3,
                 ..Default::default()
             }
         );
@@ -41931,14 +42128,12 @@ mod tests {
         );
 
         // A deleted file is pruned and counted as removed, not as updated; the
-        // directory it was the title of is no title's folder any more, so it is
-        // a plain `Folder` (`FolderResolver`) — one new row.
+        // directory it was the title of keeps its own `Folder` row.
         std::fs::remove_file(media.join("Dune (2021)/Dune (2021).mkv")).unwrap();
         assert_eq!(
             scanner.scan_all().await.unwrap(),
             super::ScanOutcome {
-                created: 1,
-                unchanged: 1,
+                unchanged: 2,
                 removed: 1,
                 ..Default::default()
             }
@@ -46442,13 +46637,17 @@ mod tests {
         let primary = fx.primary().await;
         assert_eq!((primary.width, primary.height), (0, 0));
         let text = logs.text();
+        let movie = fx.movie_id().await;
         let line = text
             .lines()
-            .find(|line| line.contains("unable to determine image dimensions"))
+            .find(|line| {
+                line.contains("unable to determine image dimensions")
+                    && line.contains(&format!("item_id={movie}"))
+            })
             .unwrap_or_else(|| panic!("the undecodable poster was not logged: {text}"));
         for expected in [
             "DEBUG".to_owned(),
-            format!("item_id={}", fx.movie_id().await),
+            format!("item_id={movie}"),
             "image_type=Primary".to_owned(),
             format!("path={}", fx.poster.display()),
         ] {
