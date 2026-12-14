@@ -21256,9 +21256,44 @@ fn resolved_videos(
             video_resolver::resolve(Some(&e.path), false, naming, parse_name, Some(dir))
         })
         .collect();
+    // Local rule (Alpha, 2026-12-14): only group files as alternate versions
+    // of one movie when the folder's namesake file exists — the real
+    // multi-version shape (`Movie/Movie.mkv` + `Movie - 4K.mkv`). A folder
+    // whose files merely START with the folder's name (e.g. `french/
+    // French-Bukkake ….mp4`, `Princess Violette/Princess Violette - 30 Days
+    // ….mp4`) is a collection of distinct videos; upstream Jellyfin's
+    // `GetVideosGroupedByVersion` still collapses it to one Movie, which
+    // flattened the folder view (12 → 1, 49 → 1).
+    let folder_name = std::path::Path::new(dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    // A suffix counts as a version tag when, after the folder-name prefix and
+    // any separator, it is a bare resolution/quality label (`1080p`, `2160p`,
+    // `4K`, `8K`, `UHD`) or a bracketed tag (`[hsbs]`).
+    let version_tag = |f: &ferrofin_naming::video::VideoFileInfo| -> bool {
+        let stem = f.file_name_without_extension();
+        let Some(rest) = stem.strip_prefix(folder_name) else { return false; };
+        let rest = rest
+            .trim_start_matches(['-', '_', '.', ' ', '['])
+            .trim_end_matches(']')
+            .trim();
+        if rest.is_empty() { return true; }
+        let low = rest.to_ascii_lowercase();
+        if matches!(low.as_str(), "4k" | "8k" | "uhd") { return true; }
+        let b = low.as_bytes();
+        b.len() >= 4 && b.len() <= 5
+            && b[..b.len() - 1].iter().all(u8::is_ascii_digit)
+            && matches!(b[b.len() - 1], b'p' | b'i')
+    };
+    let has_primary = videos
+        .iter()
+        .any(|f| f.file_name_without_extension() == folder_name);
+    let multi_editions =
+        support_multi_editions && (has_primary || videos.iter().all(version_tag));
     ferrofin_naming::video::VideoListResolver::new(naming).resolve(
         &videos,
-        support_multi_editions,
+        multi_editions,
         parse_name,
         Some(dir),
         collection_type,
@@ -40398,6 +40433,29 @@ mod tests {
         assert_eq!(
             alternate.parent_id.as_deref(),
             Some(versions_folder.as_str())
+        );
+    }
+
+    // A folder whose files merely START with the folder's name
+    // ("Collection - Part One.mkv") is a collection of separate videos, not
+    // one movie's alternate versions: no Movie owns an `OwnerId` group.
+    #[tokio::test]
+    async fn a_collection_folder_is_not_collapsed_into_alternate_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("movies");
+        let dir = media.join("Collection");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Collection - Part One.mkv"), b"").unwrap();
+        std::fs::write(dir.join("Collection - Part Two.mkv"), b"").unwrap();
+        std::fs::write(dir.join("Collection - Part Three.mkv"), b"").unwrap();
+
+        let (db, _cf) = scan_one(CollectionTypeOptions::movies, "Movies", &media).await;
+
+        let movies = rows_of_kind(&db, BaseItemKind::Movie).await;
+        assert_eq!(movies.len(), 3, "each file is its own Movie");
+        assert!(
+            movies.iter().all(|m| m.owner_id.is_none()),
+            "none is hidden as an alternate version"
         );
     }
 
