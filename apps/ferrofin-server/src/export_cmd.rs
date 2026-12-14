@@ -2,7 +2,7 @@
 //! consistent snapshot of its database into a new directory in the layout of
 //! Jellyfin's docker image, leaving the source untouched, and writes
 //! Ferrofin's configuration over the copy as the XML Jellyfin reads. It is the
-//! way back to Jellyfin (`docs/INSTALL.md`, "Going back to Jellyfin").
+//! way back to Jellyfin (`docs/INSTALL.md`, "Export to Jellyfin").
 //!
 //! The copy is [`ferrofin_db::export::export_data_dir`] and the configuration
 //! is [`ferrofin_core::config_export`]; this file holds the subcommand's

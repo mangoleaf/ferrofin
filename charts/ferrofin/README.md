@@ -11,7 +11,7 @@ release to Ferrofin is near-zero churn. Two intentional differences:
 
 Stop Jellyfin before Ferrofin first boots on its database: adopting a database Jellyfin is
 still using is not safe, and Jellyfin is not guaranteed to open the adopted database again (going
-back is an export: [Going back to Jellyfin](../../docs/INSTALL.md#going-back-to-jellyfin)).
+back is an export: [Export to Jellyfin](../../docs/INSTALL.md#export-to-jellyfin)).
 
 ## Install
 

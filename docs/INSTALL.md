@@ -272,7 +272,7 @@ same media paths, and prevent its service/container from automatically restartin
 To roll back before retiring Jellyfin, stop Ferrofin and restart Jellyfin against its
 untouched original state; changes made in Ferrofin are not in it. Do not point Jellyfin at
 the adopted database: Jellyfin is not guaranteed to open it. To take what you did in
-Ferrofin back to Jellyfin, export it ([Going back to Jellyfin](#going-back-to-jellyfin)).
+Ferrofin back to Jellyfin, export it ([Export to Jellyfin](#export-to-jellyfin)).
 See [`docs/UPGRADING.md`](UPGRADING.md).
 
 ## Upgrading
@@ -287,7 +287,7 @@ remove` keeps `/etc/ferrofin` and `/var/lib/ferrofin`; `apt-get purge` removes t
 configuration and still leaves `/var/lib/ferrofin` (the database and the pre-adoption
 Jellyfin backup) for you to delete by hand.
 
-## Going back to Jellyfin
+## Export to Jellyfin
 
 This section applies to every install: Docker, the Helm chart, the package and the tarball.
 There are two ways back.
@@ -469,7 +469,7 @@ was left behind and what to do about it:
 4. **Sign in** with your usual account and password. The server keeps Ferrofin's server id, as
    adoption kept Jellyfin's. Two kinds of account cannot sign in yet: those that sign in
    through LDAP-Auth, until that plugin is installed, and those Single Sign-On created
-   ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md#going-back-to-jellyfin) says how to give them a
+   ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md#export-to-jellyfin) says how to give them a
    password).
 5. **Check the libraries straight away.** Jellyfin does not scan at its start, but its
    scheduled scan runs an hour after it when the output holds no earlier run of the scan (a
