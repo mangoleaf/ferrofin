@@ -4,7 +4,7 @@
 
 <img src="docs/assets/ferrofin-logo.png" alt="Ferrofin logo" width="200" height="200">
 
-**A drop-in Rust implementation of the Jellyfin media server.**
+**The Jellyfin media server, rebuilt in Rust: faster, lighter, and drop-in.**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](rust-toolchain.toml)
@@ -16,10 +16,11 @@
 </div>
 
 Ferrofin speaks the **same HTTP API** as [Jellyfin](https://github.com/jellyfin/jellyfin), so
-existing Jellyfin clients (the web UI and native TV/mobile apps such as Swiftfin, Findroid, and
-Wolphin) connect to it **unchanged**. A client only ever sees an HTTP endpoint; it cannot tell
-the server is Rust. Point Ferrofin at an existing Jellyfin database and it adopts it in place
-(back up first).
+your Jellyfin clients (the web UI and native TV and mobile apps such as Swiftfin, Findroid and
+Wholphin) connect to it **unchanged**. Point Ferrofin at an existing Jellyfin database and it
+adopts it in place with no re-scan: users, watch history, playlists and libraries come with it
+(back up first). It starts in a fraction of Jellyfin's time and runs in a fraction of its
+memory.
 
 **New in v1.6.0: export to Jellyfin.** `ferrofin-server export-jellyfin` writes a copy of
 your Ferrofin data that Jellyfin 12.4 starts on, with your accounts and passwords, watch state,
@@ -40,20 +41,37 @@ the clients that connect to it, and the server code it ports. Thank you.
 
 ## Why Ferrofin
 
-- **Measured against Jellyfin, every release.** Each release is measured against Jellyfin on the same
-  machine and library: speed, time to first screen and memory. [Results](#results) summarises the
-  latest release; its own page graphs every comparable cell and lists the rest with the reason they are
-  withheld.
-- **One binary, no runtime.** A single `ferrofin-server` executable plus ffmpeg. No .NET
-  runtime, no JIT warm-up. The Docker image bundles both jellyfin-ffmpeg and the jellyfin-web
-  client, so `docker run` gives you the whole server, web UI included.
-- **Drop-in compatible.** Same API contract, same on-disk database format (pinned to
-  Jellyfin 12.0), same password hashes. Adopt an existing Jellyfin 10.11.8–10.11.11,
-  12.0.0, 12.1.0, 12.2.0, 12.3.0 or 12.4.0 library with no re-scan; see [supported and tested versions](gates/adoption/README.md#supported-and-tested-versions).
-- **Export to Jellyfin.** New in v1.6.0: an export turns Ferrofin's data into a directory
-  that Jellyfin 12.4 starts on, keeping what you did in Ferrofin: accounts, watch state,
-  playlists, collections and libraries. A gate tests it on 22 synthetic libraries before every
-  release. See [Export to Jellyfin](#export-to-jellyfin).
+<!-- The numbers are v1.6.0's (docs/results/v1.6.0/summary.json). Until gates/publish.py
+     generates this line, update it with each release's results. -->
+- **Faster and lighter than Jellyfin, measured every release.** On the same machine and
+  library, v1.6.0 starts 13× faster than Jellyfin 12.4, answers the home, movies, series, detail
+  and playback screens 2.6–5.3× faster at 5 screens a second, and uses about a third of the
+  memory. Every release is measured the same way before it ships: [Results](#results) has the
+  graphs, and each release's own page lists every cell, the withheld ones included.
+- **Drop-in, and your data comes first.** Same API, same database format (pinned to Jellyfin
+  12.0), same password hashes. Ferrofin adopts a Jellyfin 10.11.8–10.11.11, 12.0.0, 12.1.0,
+  12.2.0, 12.3.0 or 12.4.0 database in place with no re-scan. It copies the original to
+  `jellyfin.db.pre-ferrofin` before it changes anything, and refuses a database it does not
+  recognise instead of half-adopting it. See [supported and tested versions](gates/adoption/README.md#supported-and-tested-versions).
+- **Export to Jellyfin.** New in v1.6.0: `ferrofin-server export-jellyfin` writes a copy of
+  your Ferrofin data that Jellyfin 12.4's docker image starts on, with your accounts and
+  passwords, watch state, playlists, collections and libraries. Before, going back meant
+  restoring the backup taken before the switch and losing everything since. A gate tests it
+  on 22 synthetic libraries before every release; [Export to Jellyfin](#export-to-jellyfin)
+  says what it covers and what it does not.
+- **Popular plugins, built in.** Intro Skipper (intros, credits, recaps and previews), LDAP
+  sign-in and Merge Versions are ported from their Jellyfin plugins, and Single Sign-On through
+  OpenID Connect (such as Keycloak, Authentik or Pocket ID; new in v1.6.0) is Ferrofin's
+  own. All ship inside the binary, reviewed like the rest of the code, with nothing to
+  install. Single Sign-On and LDAP stay off until an administrator turns them on, and adoption
+  carries over the Jellyfin settings of Intro Skipper, LDAP-Auth and Merge Versions.
+- **Every setting on one page.** The Ferrofin Settings page in the dashboard lists every
+  setting with its default, its range and what sets it (`config.toml`, an environment variable
+  or a flag). Change them there, save to `config.toml` and restart from the same page.
+- **One binary, no runtime.** A single `ferrofin-server` executable plus ffmpeg: no .NET
+  runtime, no JIT warm-up. The Docker image, for amd64 and arm64, bundles jellyfin-ffmpeg and
+  the jellyfin-web client, so `docker run` gives you the whole server. A Helm chart, a `.deb`
+  and Linux archives ship with every release, with experimental macOS and Windows builds.
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
@@ -321,8 +339,9 @@ two tiers, and no third:
 - **Compiled-in extensions** are Jellyfin plugins ported into this repository, reviewed
   like any other code and shipped inside the binary. They get full power *because* they
   went through review. Intro Skipper, File Transformation, Merge Versions and LDAP-Auth are
-  ported today. They surface through the normal `/Plugins` API: dashboard entries, settings pages,
-  enable/disable.
+  ported today, and two are Ferrofin's own: [Single Sign-On](docs/SINGLE_SIGN_ON.md) through
+  OpenID Connect and the Ferrofin Settings page. They surface through the normal `/Plugins` API:
+  dashboard entries, settings pages, enable/disable.
 - **Sandboxed WASM plugins** are how code this repository has never seen gets installed:
   drop a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
   repository over HTTPS, checksum-verified) and restart. A WASM plugin runs with **no
@@ -352,12 +371,14 @@ repository you can add to a server to install it from the dashboard.
 ## Feature status
 
 All 412 operations in the vendored Jellyfin 10.11.8 contract are implemented. Working
-end-to-end: authentication, users and QuickConnect; library scan with live filesystem
-watching; browse and query; images; sessions, playstate and remote control; WebSocket push;
-playlists and collections; direct play and live HLS transcoding (NVENC, VAAPI and QSV
-hardware paths); Live TV with M3U/XMLTV and DVR; SyncPlay; 20 scheduled tasks;
-metrics and tracing; trickplay, chapters, lyrics and media segments; photo and book
-libraries; backup and restore.
+end-to-end: authentication, users and QuickConnect; Single Sign-On (OpenID Connect) and LDAP
+sign-in; library scan with live filesystem watching and the Sonarr/Radarr webhooks; browse and
+query; images; sessions, playstate and remote control; WebSocket push; playlists and
+collections; direct play and live HLS transcoding (NVENC, VAAPI and QSV hardware paths); Live
+TV with M3U and HDHomeRun tuners, XMLTV and Schedules Direct guides, and DVR; SyncPlay; 20
+scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media segments; Intro
+Skipper and Merge Versions; photo and book libraries; backup and restore; adopting a Jellyfin
+database and exporting to Jellyfin.
 
 Not implemented, by design: .NET-style native plugin loading (see above), DLNA server
 discovery (SSDP), and the AMF, VideoToolbox, RKMPP and V4L2M2M hardware transcode paths
