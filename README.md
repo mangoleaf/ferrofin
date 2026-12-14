@@ -19,8 +19,13 @@ Ferrofin speaks the **same HTTP API** as [Jellyfin](https://github.com/jellyfin/
 existing Jellyfin clients (the web UI and native TV/mobile apps such as Swiftfin, Findroid, and
 Wolphin) connect to it **unchanged**. A client only ever sees an HTTP endpoint; it cannot tell
 the server is Rust. Point Ferrofin at an existing Jellyfin database and it adopts it in place
-(back up first). To go back, an export writes a copy that Jellyfin 12.4 starts on
-([Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin)).
+(back up first).
+
+**New in v1.6.0: a way back to Jellyfin.** `ferrofin-server export-jellyfin` writes a copy of
+your Ferrofin data that Jellyfin 12.4 starts on, with your accounts and passwords, watch state,
+playlists, collections, libraries and settings. Before, going back meant restoring the backup
+taken before the switch and losing everything done in Ferrofin since. See
+[Going back to Jellyfin](#going-back-to-jellyfin).
 
 Ferrofin is an independent project. It is not affiliated with or endorsed by the Jellyfin
 project. It exists because of the work of the Jellyfin team and contributors: the API it speaks,
@@ -29,6 +34,7 @@ the clients that connect to it, and the server code it ports. Thank you.
 - **Want to try it?** → [Quickstart](#quickstart)
 - **Coming from Jellyfin?** → [Migrating from Jellyfin](#migrating-from-jellyfin) (read the
   backup warning first)
+- **Going back to Jellyfin?** → [Export your data](#going-back-to-jellyfin) (new in v1.6.0)
 - **What actually works?** → [Feature status](docs/FEATURES.md)
 - **Want to contribute?** → [CONTRIBUTING.md](CONTRIBUTING.md)
 
@@ -44,6 +50,10 @@ the clients that connect to it, and the server code it ports. Thank you.
 - **Drop-in compatible.** Same API contract, same on-disk database format (pinned to
   Jellyfin 12.0), same password hashes. Adopt an existing Jellyfin 10.11.8–10.11.11,
   12.0.0, 12.1.0, 12.2.0, 12.3.0 or 12.4.0 library with no re-scan; see [supported and tested versions](gates/adoption/README.md#supported-and-tested-versions).
+- **A way back to Jellyfin.** New in v1.6.0: an export turns Ferrofin's data into a directory
+  that Jellyfin 12.4 starts on, keeping what you did in Ferrofin: accounts, watch state,
+  playlists, collections and libraries. A gate tests it on 22 synthetic libraries before every
+  release. See [Going back to Jellyfin](#going-back-to-jellyfin).
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
@@ -205,20 +215,33 @@ support for every 10.11.x or 12.x release.
 >
 > Follow the [migration procedure](docs/INSTALL.md#migrate-an-existing-jellyfin-installation)
 > for copying, startup verification, and rollback.
->
-> **Going back to Jellyfin.** Stop Ferrofin and run
-> `ferrofin-server export-jellyfin --out <dir>`. It copies the data directory, without changing it, into a new directory that
-> Jellyfin 12.4's docker image starts on: accounts with their passwords, watch state,
-> playlists, collections, libraries and settings, and a loss report of what it leaves behind:
-> Ferrofin's own data and settings. Install Jellyfin's .NET plugins again from its catalogue.
-> Before every release a gate takes 22 synthetic libraries through it and checks that
-> Jellyfin answers as Ferrofin did; a real library, any other Jellyfin release and any layout
-> but the docker image's are not tested. Restoring the backup instead gives you Jellyfin as
-> it was before the switch, without anything done in Ferrofin since. The steps and the
-> limits: [Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin).
 
 Existing Ferrofin databases upgrade in place across releases; steps that need operator
 action are listed in [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
+### Going back to Jellyfin
+
+New in v1.6.0. Stop Ferrofin and run:
+
+```bash
+ferrofin-server export-jellyfin --out <dir>
+```
+
+It copies the data directory, without changing it, into a new directory that Jellyfin 12.4's
+docker image starts on: accounts with their passwords, watch state, playlists, collections,
+libraries, settings and artwork. A loss report lists what it leaves behind: Ferrofin's own data
+and settings. Install Jellyfin's .NET plugins again from its catalogue.
+
+Before this release the only way back was the backup taken before adoption, which gives you
+Jellyfin as it was before the switch, without anything done in Ferrofin since. Restore that
+backup instead when you need a Jellyfin release other than 12.4 or a layout other than its
+docker image's.
+
+Before every release, a [gate](gates/roundtrip/README.md) takes 22 synthetic
+libraries through the export and checks that Jellyfin 12.4 answers as Ferrofin did. A real
+library, any other Jellyfin release and any layout but the docker image's are not tested. The
+steps for Docker, the package and Kubernetes, and every limit:
+[Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin).
 
 ### Items whose files are gone (10.11 databases)
 
@@ -230,7 +253,7 @@ looks the same as storage that did not mount. Play state for a removed item move
 placeholder, as in Jellyfin, and no media file is touched. Before the first removal Ferrofin
 snapshots the database to `jellyfin.db.pre-missing-items`. Restoring that copy brings the items
 back in Ferrofin; it is not a way back to Jellyfin, which is an export or
-`jellyfin.db.pre-ferrofin` ([Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin)). The
+`jellyfin.db.pre-ferrofin` ([Going back to Jellyfin](#going-back-to-jellyfin)). The
 details are in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Results
