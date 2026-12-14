@@ -52,6 +52,8 @@ fn user() -> UserEntity {
 /// client-log handler can build a filename.
 struct OkAuth {
     is_api_key: bool,
+    /// A real API key has no user at all.
+    userless: bool,
 }
 
 #[async_trait]
@@ -65,7 +67,7 @@ impl AuthService for OkAuth {
             client: Some("Test Client".to_owned()),
             version: Some("9.9.9".to_owned()),
             is_api_key: self.is_api_key,
-            user: Some(Arc::new(user())),
+            user: (!self.userless).then(|| Arc::new(user())),
             is_authenticated: true,
             ..Default::default()
         })
@@ -80,7 +82,7 @@ impl AuthorizationContext for OkAuth {
     ) -> Result<AuthorizationInfo, ServiceError> {
         Ok(AuthorizationInfo {
             token: Some("tok".into()),
-            user: Some(Arc::new(user())),
+            user: (!self.userless).then(|| Arc::new(user())),
             // Must agree with `authenticate` above: the router's auth layer
             // inserts THIS value as a request extension and `RequireAuth`
             // prefers it, so a stub that drops `is_api_key` here silently
@@ -354,7 +356,10 @@ async fn call_with_body(
 /// The non-elevated caller is covered separately by
 /// `an_ordinary_user_cannot_read_devices`, which is what pins the gate itself.
 fn ok_auth() -> Arc<OkAuth> {
-    Arc::new(OkAuth { is_api_key: true })
+    Arc::new(OkAuth {
+        is_api_key: true,
+        userless: false,
+    })
 }
 // ---- Devices ---------------------------------------------------------------
 
@@ -415,6 +420,36 @@ async fn get_devices_treats_an_all_zero_or_empty_user_id_as_absent() {
             "GET /Devices{query} must resolve to the caller, not the literal id"
         );
     }
+}
+
+#[tokio::test]
+async fn get_devices_hands_a_userless_api_key_to_the_manager_as_the_nil_id() {
+    // An API key has no user: `RequestHelpers.GetUserId` yields `Guid.Empty`,
+    // and `DeviceManager.GetDevicesForUser` filters on nothing for it. That
+    // check lives in the manager, where upstream has it (`device_manager.rs`
+    // reads the nil id as no user; `elevation.rs` `an_api_key_lists_every_device`
+    // runs it end to end), so the handler passes the nil caller through, not a
+    // 400 or a 404.
+    let devices = Arc::new(StubDevices {
+        known: vec![device("dev-1")],
+        ..Default::default()
+    });
+    let app = state(
+        Arc::new(OkAuth {
+            is_api_key: true,
+            userless: true,
+        }),
+        devices.clone(),
+        Arc::new(ferrofin_api::test_support::FakeApiKeys),
+        Arc::new(FakeClientEventLogger),
+        Arc::new(FakeConfig),
+    );
+    let (status, _) = call(app, "GET", "/Devices").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        devices.for_user.lock().unwrap().as_slice(),
+        [Some(Uuid::nil())]
+    );
 }
 
 #[tokio::test]

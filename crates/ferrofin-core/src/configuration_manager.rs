@@ -72,7 +72,7 @@ use crate::config_import;
 /// set the library metadata-options editor lists. Verbatim port of the C#
 /// `ServerConfiguration.MetadataOptions` default array (an empty array here left
 /// the editor with no per-type rows).
-fn default_metadata_options() -> Vec<ferrofin_model::configuration::MetadataOptions> {
+pub(crate) fn default_metadata_options() -> Vec<ferrofin_model::configuration::MetadataOptions> {
     use ferrofin_model::configuration::MetadataOptions;
     let plain = |item_type: &str| MetadataOptions {
         item_type: Some(item_type.to_owned()),
@@ -295,38 +295,34 @@ impl std::fmt::Debug for FerrofinServerConfigurationManager {
 
 impl FerrofinServerConfigurationManager {
     /// The on-disk configuration file name (JSON counterpart of C# `system.xml`).
-    const CONFIG_FILE_NAME: &'static str = "system.json";
-
-    /// The subdirectory of the user config dir holding named configs
-    /// (`branding`/`encoding`), matching the `/System/Configuration/{key}` API.
-    const NAMED_SUBDIR: &'static str = "named";
+    pub(crate) const CONFIG_FILE_NAME: &'static str = "system.json";
 
     /// The on-disk branding configuration file name (Jellyfin's named
     /// `branding` configuration, stored as a sibling JSON document).
-    const BRANDING_FILE_NAME: &'static str = "branding.json";
+    pub(crate) const BRANDING_FILE_NAME: &'static str = "branding.json";
 
     /// The on-disk encoding configuration file name (Jellyfin's named
     /// `encoding` configuration, stored as a sibling JSON document).
-    const ENCODING_FILE_NAME: &'static str = "encoding.json";
+    pub(crate) const ENCODING_FILE_NAME: &'static str = "encoding.json";
 
     /// The on-disk network configuration file name (Jellyfin's named
     /// `network` configuration). This one is not merely served back: the
     /// request path enforces it (`ferrofin_api::ip_access`).
-    const NETWORK_FILE_NAME: &'static str = "network.json";
+    pub(crate) const NETWORK_FILE_NAME: &'static str = "network.json";
 
     /// The on-disk metadata configuration file name (Jellyfin's named
     /// `metadata` configuration, `MetadataConfigurationStore`): the "Date
     /// added behavior for new content" the library scan dates new items by.
-    const METADATA_FILE_NAME: &'static str = "metadata.json";
+    pub(crate) const METADATA_FILE_NAME: &'static str = "metadata.json";
 
     /// The on-disk NFO configuration file name (Jellyfin's named
     /// `xbmcmetadata` configuration, `XbmcMetadataOptions`).
-    const XBMC_METADATA_FILE_NAME: &'static str = "xbmcmetadata.json";
+    pub(crate) const XBMC_METADATA_FILE_NAME: &'static str = "xbmcmetadata.json";
 
     /// The on-disk Live TV configuration file name (Jellyfin's named `livetv`
     /// configuration): its scalar options, the tuners and listing providers
     /// being kept in the database.
-    const LIVE_TV_FILE_NAME: &'static str = "livetv.json";
+    pub(crate) const LIVE_TV_FILE_NAME: &'static str = "livetv.json";
 
     /// Loads (or initializes) the configuration for the given paths.
     ///
@@ -351,17 +347,17 @@ impl FerrofinServerConfigurationManager {
             std::path::Path::to_path_buf,
         );
         let config_file = config_dir.join(Self::CONFIG_FILE_NAME);
-        // Named configs (`branding`/`encoding`) are persisted by the
-        // `/System/Configuration/{key}` API under `{user-config-dir}/named/`, so
-        // the typed readers must look there too — reading `{config-dir}/*.json`
-        // silently missed a client-saved config (e.g. NVENC never took effect).
-        let named_dir = user_config_dir.join(Self::NAMED_SUBDIR);
-        let branding_file = named_dir.join(Self::BRANDING_FILE_NAME);
-        let encoding_file = named_dir.join(Self::ENCODING_FILE_NAME);
-        let metadata_file = named_dir.join(Self::METADATA_FILE_NAME);
+        // Named configs are `{config-dir}/{key}.json`, where the
+        // `/System/Configuration/{key}` API saves them, as upstream keeps
+        // `{config-dir}/{key}.xml` (`BaseConfigurationManager.GetConfigurationFile`);
+        // releases before 1.6.0 kept them in `{user-config-dir}/named/`
+        // (`crate::named_configuration_files`).
+        let branding_file = config_dir.join(Self::BRANDING_FILE_NAME);
+        let encoding_file = config_dir.join(Self::ENCODING_FILE_NAME);
+        let metadata_file = config_dir.join(Self::METADATA_FILE_NAME);
 
         // Before `system.json` is written below: see `seed_named_configurations`.
-        seed_named_configurations(&config_dir, &named_dir).await;
+        seed_named_configurations(&config_dir).await;
 
         // No `system.json` means this data directory has never been served by
         // Ferrofin, so it may be a Jellyfin one we are adopting. Jellyfin kept
@@ -427,9 +423,9 @@ impl FerrofinServerConfigurationManager {
             branding_file,
             encoding_file,
             metadata_file,
-            network_file: named_dir.join(Self::NETWORK_FILE_NAME),
-            xbmc_metadata_file: named_dir.join(Self::XBMC_METADATA_FILE_NAME),
-            live_tv_file: named_dir.join(Self::LIVE_TV_FILE_NAME),
+            network_file: config_dir.join(Self::NETWORK_FILE_NAME),
+            xbmc_metadata_file: config_dir.join(Self::XBMC_METADATA_FILE_NAME),
+            live_tv_file: config_dir.join(Self::LIVE_TV_FILE_NAME),
             metadata_warned: std::sync::Mutex::new(None),
             branding_warned: std::sync::Mutex::new(None),
             encoding_warned: std::sync::Mutex::new(None),
@@ -524,7 +520,12 @@ impl FerrofinServerConfigurationManager {
     /// Validates, persists and publishes `configuration` under `save`, the
     /// held save lock, then notifies the listeners. While the saved ports
     /// differ from the ones served, `IsPortAuthorized` is stored false
-    /// whatever `configuration` says ([`Self::set_ports_changed`]).
+    /// whatever `configuration` says ([`Self::set_ports_changed`]). A stored
+    /// `IsStartupWizardCompleted = true` is kept the same way: it is read here,
+    /// under the save lock, so a save that raced the completion cannot clear it.
+    /// Upstream's `ReplaceConfiguration` stores the posted value; keeping it is
+    /// an owner decision (2026-12-12), so that no save re-opens the anonymous
+    /// first-time-setup routes on a server that is set up.
     async fn commit(
         &self,
         save: tokio::sync::OwnedMutexGuard<()>,
@@ -533,8 +534,12 @@ impl FerrofinServerConfigurationManager {
         if self.ports_changed.load(std::sync::atomic::Ordering::SeqCst) {
             configuration.is_port_authorized = false;
         }
-        let old_metadata = self.snapshot_shared().metadata_path.clone();
-        let old_cache = self.snapshot_shared().cache_path.clone();
+        let stored = self.snapshot_shared();
+        if stored.is_startup_wizard_completed {
+            configuration.is_startup_wizard_completed = true;
+        }
+        let old_metadata = stored.metadata_path.clone();
+        let old_cache = stored.cache_path.clone();
         let json = serde_json::to_vec_pretty(&configuration)
             .map_err(|e| ServiceError::backend(format!("serialize configuration: {e}")))?;
         let replacement = Arc::new(configuration);
@@ -843,6 +848,15 @@ impl ServerConfigurationManager for FerrofinServerConfigurationManager {
         self.commit(save, configuration.clone()).await
     }
 
+    async fn complete_startup_wizard(&self) -> Result<(), ServiceError> {
+        // Edit the document read under the save lock, so a save that landed
+        // after the caller's last read is kept.
+        let save = Arc::clone(&self.write_lock).lock_owned().await;
+        let mut configuration = (*self.snapshot_shared()).clone();
+        configuration.is_startup_wizard_completed = true;
+        self.commit(save, configuration).await
+    }
+
     async fn get_branding(&self) -> Result<BrandingOptions, ServiceError> {
         Self::read_named_kept(
             "read branding",
@@ -1083,7 +1097,7 @@ where
     Ok(imported)
 }
 
-/// Seeds every named configuration (`named/<key>.json`) from Jellyfin's XML.
+/// Seeds every named configuration (`{config}/<key>.json`) from Jellyfin's XML.
 ///
 /// The named configurations live in their own files and are read on
 /// demand, so adoption has to materialize them or the imported values
@@ -1105,13 +1119,13 @@ where
 /// retried on every boot; the cost of carrying on is that document's settings
 /// until the operator fixes the file. Refusing to start over that would be
 /// worse than the problem.
-async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std::path::Path) {
+async fn seed_named_configurations(config_dir: &std::path::Path) {
     let seeds = [
         (
             "encoding",
             seed_named(
                 &config_dir.join("encoding.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::ENCODING_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::ENCODING_FILE_NAME),
                 EncodingOptions::default(),
                 "EncodingOptions",
                 config_import::ENCODING_XML_DENY,
@@ -1122,7 +1136,7 @@ async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std
             "branding",
             seed_named(
                 &config_dir.join("branding.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::BRANDING_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::BRANDING_FILE_NAME),
                 BrandingOptions::default(),
                 "BrandingOptions",
                 config_import::BRANDING_XML_DENY,
@@ -1139,7 +1153,7 @@ async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std
             "network",
             seed_named(
                 &config_dir.join("network.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::NETWORK_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::NETWORK_FILE_NAME),
                 ferrofin_networking::NetworkConfiguration::default(),
                 "NetworkConfiguration",
                 config_import::NETWORK_XML_DENY,
@@ -1153,7 +1167,7 @@ async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std
             "metadata",
             seed_named(
                 &config_dir.join("metadata.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::METADATA_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::METADATA_FILE_NAME),
                 MetadataConfiguration::default(),
                 "MetadataConfiguration",
                 &[],
@@ -1166,7 +1180,7 @@ async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std
             "xbmcmetadata",
             seed_named(
                 &config_dir.join("xbmcmetadata.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::XBMC_METADATA_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::XBMC_METADATA_FILE_NAME),
                 ferrofin_model::configuration::XbmcMetadataOptions::default(),
                 "XbmcMetadataOptions",
                 &[],
@@ -1181,7 +1195,7 @@ async fn seed_named_configurations(config_dir: &std::path::Path, named_dir: &std
             "livetv",
             seed_named(
                 &config_dir.join("livetv.xml"),
-                &named_dir.join(FerrofinServerConfigurationManager::LIVE_TV_FILE_NAME),
+                &config_dir.join(FerrofinServerConfigurationManager::LIVE_TV_FILE_NAME),
                 ferrofin_model::live_tv::LiveTvOptions::default(),
                 "LiveTvOptions",
                 config_import::LIVETV_OPTIONS_XML_DENY,
@@ -1237,9 +1251,10 @@ where
 ///
 /// Only this one flag is touched, and only in the one direction: Jellyfin's XML
 /// says the wizard was completed while our JSON says it was not. Ferrofin itself
-/// only ever sets the flag; an administrator can clear it (`POST
-/// /System/Configuration`, or by editing `system.json` to start over after the
-/// database was lost), and on an install that still has a `system.xml` saying
+/// only ever sets the flag, and no configuration save clears it once set
+/// ([`FerrofinServerConfigurationManager::commit`]); an administrator clears it
+/// by editing `system.json` with the server stopped, to start over after the
+/// database was lost, and on an install that still has a `system.xml` saying
 /// `true` this repair sets it again — which is why starting over means clearing
 /// it in both files, as [`startup_wizard_completed_files`] and the start-over
 /// refusal name them. Every other setting is left as the operator has it — a
@@ -1838,7 +1853,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths = test_paths(tmp.path());
         let encoding_file =
-            PathBuf::from(paths.user_configuration_directory_path()).join("named/encoding.json");
+            PathBuf::from(paths.configuration_directory_path()).join("encoding.json");
         let first = tmp.path().join("first-transcodes");
         let first_json = serde_json::to_string(&EncodingOptions {
             transcoding_temp_path: Some(first.to_string_lossy().into_owned()),
@@ -2094,8 +2109,6 @@ mod tests {
         let file = tmp
             .path()
             .join("config")
-            .join("users")
-            .join(FerrofinServerConfigurationManager::NAMED_SUBDIR)
             .join(FerrofinServerConfigurationManager::ENCODING_FILE_NAME);
         std::fs::create_dir_all(file.parent().expect("named dir")).expect("named dir");
         std::fs::write(&file, b"{ not json").expect("encoding.json");
@@ -2283,14 +2296,8 @@ mod tests {
             .await
             .expect("load");
 
-        let written = std::fs::read_to_string(
-            tmp.path()
-                .join("config")
-                .join("users")
-                .join("named")
-                .join("network.json"),
-        )
-        .expect("network.json");
+        let written = std::fs::read_to_string(tmp.path().join("config").join("network.json"))
+            .expect("network.json");
         let config: ferrofin_networking::NetworkConfiguration =
             serde_json::from_str(&written).expect("parses back");
 
@@ -2400,6 +2407,95 @@ mod tests {
             .await
             .expect("second load");
         assert_eq!(reloaded.snapshot().server_name, "renamed in ferrofin");
+    }
+
+    #[tokio::test]
+    async fn a_commit_keeps_the_completed_flag_stored_at_commit_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+            .await
+            .expect("load");
+        // A body prepared before completion still carries `false`.
+        let mut stale = mgr.snapshot();
+        stale.server_name = "renamed".to_owned();
+        let mut done = mgr.snapshot();
+        done.is_startup_wizard_completed = true;
+        mgr.update_configuration(&done).await.expect("complete");
+        mgr.update_configuration(&stale).await.expect("stale save");
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed);
+        assert_eq!(cfg.server_name, "renamed");
+    }
+
+    #[tokio::test]
+    async fn a_save_queued_on_the_lock_cannot_undo_a_completion_committed_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+                .await
+                .expect("load"),
+        );
+        // Hold the writer, then queue a save prepared while the flag was false.
+        let held = Arc::clone(&mgr.write_lock).lock_owned().await;
+        let mut stale = mgr.snapshot();
+        stale.server_name = "queued".to_owned();
+        assert!(!stale.is_startup_wizard_completed);
+        let queued = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.update_configuration(&stale).await })
+        };
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !queued.is_finished(),
+            "the save must be waiting on the lock"
+        );
+        // The completion commits through the held guard; then the queue drains.
+        let mut done = mgr.snapshot();
+        done.is_startup_wizard_completed = true;
+        mgr.commit(held, done).await.expect("complete");
+        queued.await.expect("join").expect("queued save");
+
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed, "kept in memory");
+        assert_eq!(cfg.server_name, "queued", "the save itself still applies");
+        let on_disk: ServerConfiguration =
+            serde_json::from_slice(&std::fs::read(&mgr.config_file).expect("read")).expect("parse");
+        assert!(on_disk.is_startup_wizard_completed, "kept on disk");
+    }
+
+    /// A completion queued on the save lock behind a save keeps that save:
+    /// it sets the flag on the document read under the lock, not on a copy
+    /// taken before it.
+    #[tokio::test]
+    async fn a_completion_queued_on_the_lock_keeps_the_save_committed_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(
+            FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+                .await
+                .expect("load"),
+        );
+        let held = Arc::clone(&mgr.write_lock).lock_owned().await;
+        let queued = {
+            let mgr = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr.complete_startup_wizard().await })
+        };
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !queued.is_finished(),
+            "the completion must be waiting on the lock"
+        );
+        let mut saved = mgr.snapshot();
+        saved.server_name = "saved first".to_owned();
+        mgr.commit(held, saved).await.expect("save");
+        queued.await.expect("join").expect("complete");
+
+        let cfg = mgr.snapshot();
+        assert!(cfg.is_startup_wizard_completed, "completed");
+        assert_eq!(cfg.server_name, "saved first", "the earlier save is kept");
     }
 
     #[tokio::test]
@@ -2983,11 +3079,7 @@ mod tests {
 
     /// The named JSON document `load` wrote for `key`, parsed.
     fn seeded_named<T: serde::de::DeserializeOwned>(root: &std::path::Path, key: &str) -> T {
-        let path = root
-            .join("config")
-            .join("users")
-            .join("named")
-            .join(format!("{key}.json"));
+        let path = root.join("config").join(format!("{key}.json"));
         let json = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} was not seeded: {e}", path.display()));
         serde_json::from_str(&json).expect("parses back")

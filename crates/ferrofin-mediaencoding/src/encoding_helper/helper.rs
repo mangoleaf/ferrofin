@@ -558,8 +558,9 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// [`Self::video_quality_param`] against `capabilities` instead of the
     /// ones this helper was built with.
     ///
-    /// `GetEncoderParam`'s VAAPI arm keys on `IsVaapiDeviceInteliHD` and
-    /// `GetVideoBitrateParam`'s on `IsVaapiDeviceInteli965`, and the
+    /// `GetEncoderParam`'s VAAPI arm keys on `IsVaapiDeviceInteliHD`,
+    /// `GetVideoBitrateParam`'s on `IsVaapiDeviceInteli965`, and
+    /// `GetVideoQualityParam`'s VAAPI level on either, and the
     /// driver behind the configured render node is only known once the
     /// planner has probed it for the job. The boot capabilities never carry
     /// it, so the planner passes its per-job probe here.
@@ -610,6 +611,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
             video_encoder,
             &target_video_codec,
             encoding_options,
+            capabilities.is_vaapi_device_intel_ihd() || capabilities.is_vaapi_device_intel_i965(),
         ));
 
         // Jellyfin's rate-control and film-grain settings for software AV1,
@@ -662,6 +664,10 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// to a client that did not list `DOVI` needs its RPU stripped (see
     /// `range_type_copy_ok`).
     #[must_use]
+    #[allow(
+        clippy::needless_bool,
+        reason = "the last of a chain of `return false` guards ported from CanStreamCopyVideo; folding only that one into the return hides the chain"
+    )]
     pub fn can_stream_copy_video(
         &self,
         state: &EncodingJobInfo,
@@ -986,26 +992,31 @@ fn eq_any(encoder: &str, names: &[&str]) -> bool {
     names.iter().any(|n| encoder.eq_ignore_ascii_case(n))
 }
 
-/// The `-level` and codec-specific option strings for the software path. Port of
+/// The `-level` and codec-specific option strings for every encoder. Port of
 /// the level + `-x264opts`/`-x265-params` tail of `GetVideoQualityParam`; split
 /// out so `video_quality_param` stays within a readable length.
+///
+/// `vaapi_intel` is `IsVaapiDeviceInteliHD || IsVaapiDeviceInteli965`, which
+/// gates the VAAPI encoders' level.
 fn codec_specific_quality_args(
     state: &EncodingJobInfo,
     video_encoder: &str,
     target_video_codec: &str,
     encoding_options: &EncodingOptions,
+    vaapi_intel: bool,
 ) -> String {
     let mut param = String::new();
 
     if let Some(level) =
         normalize_transcoding_level(state, state.requested_level(target_video_codec).as_deref())
     {
-        if video_encoder.eq_ignore_ascii_case("libsvtav1") {
-            // libsvtav1 does NOT take the AV1 level number as written: the
-            // spec's `major.minor` is packed two-bits-minor, so level 16 must
-            // be spelled `60`, and a raw `-level 16` aborts the encode with
-            // "Invalid or undefined level specified". Port of the shared
-            // `av1_qsv`/`libsvtav1` remap in `GetVideoQualityParam`.
+        if eq_any(video_encoder, &["av1_qsv", "libsvtav1"]) {
+            // libsvtav1 and av1_qsv do NOT take the AV1 level number as
+            // written: the spec's `major.minor` is packed two-bits-minor, so
+            // level 16 must be spelled `60`, and a raw `-level 16` aborts a
+            // libsvtav1 encode with "Invalid or undefined level specified".
+            // Port of the shared `av1_qsv`/`libsvtav1` remap in
+            // `GetVideoQualityParam`.
             // A zero fraction is still an integer to `NumberStyles.Any`
             // ("5.0" is 5); a real fraction fails the int parse in both, and
             // then neither side emits a level. Done on the string so no float
@@ -1025,17 +1036,35 @@ fn codec_specific_quality_args(
                 let level = x.wrapping_mul(10).wrapping_add(y);
                 let _ = write!(param, " -level {level}");
             }
+        } else if video_encoder.eq_ignore_ascii_case("hevc_qsv") {
+            // hevc_qsv takes the MFX level, HEVC's `general_level_idc` divided
+            // by 3: the clamped 150 is `-level 50`. A raw 150 or 120 fails the
+            // encoder at open with "some encoding parameters are not supported
+            // by the QSV runtime" (exit 218). Port of upstream's `hevc_qsv use
+            // -level 51 instead of -level 153`, which divides the double with
+            // no rounding or range check. For every value an HEVC level can
+            // be, `{}` prints what .NET's `double.ToString()` does (150 / 3 is
+            // "50"); .NET switches to `E` notation only below 1e-5.
+            if let Some(hevc_level) = invariant_float::parse::<f64>(&level) {
+                let _ = write!(param, " -level {}", hevc_level / 3.0);
+            }
         } else if is_nvenc_encoder(video_encoder) {
             // NVENC gets NO level. It cannot adjust one, so an unreachable
             // level is a hard failure rather than a clamp: real ffmpeg answers
             // `-c:v h264_nvenc -level 30` on 1080p with "InitializeEncoder
             // failed: invalid param (8): Invalid Level." Upstream's arm here is
             // deliberately empty for the same reason.
+        } else if eq_any(video_encoder, &["h264_vaapi", "hevc_vaapi", "av1_vaapi"]) {
+            // Upstream: "level option may cause corrupted frames on AMD VAAPI",
+            // so only the Intel drivers get one.
+            if vaapi_intel {
+                let _ = write!(param, " -level {level}");
+            }
         } else if !video_encoder.eq_ignore_ascii_case("libx265") {
-            // libx264 (and any other software encoder reaching here) accepts
-            // the level as written. libx265 takes its level through
-            // `-x265-params` only. The remaining per-vendor hardware remaps are
-            // the work items of the hardware-transcoding roadmap phases 4-7.
+            // libx264, h264_qsv and any other encoder reaching here accept the
+            // level as written. libx265 takes its level through `-x265-params`
+            // only. Upstream's AMF and RKMPP arms are not ported: those
+            // encoders are out of scope (CLAUDE.md) and fall back to software.
             let _ = write!(param, " -level {level}");
         }
     }
@@ -3079,6 +3108,37 @@ mod tests {
         assert!(param.contains(" -level 41"), "{param}");
     }
 
+    /// v12.4 `GetVideoQualityParam`: the VAAPI encoders get a level only on
+    /// the Intel iHD or i965 driver ("level option may cause corrupted frames
+    /// on AMD VAAPI").
+    #[rstest]
+    #[case::intel_ihd(false, true, false, Some("41"))]
+    #[case::intel_i965(false, false, true, Some("41"))]
+    #[case::amd(true, false, false, None)]
+    #[case::unprobed(false, false, false, None)]
+    fn video_quality_param_gives_vaapi_a_level_on_intel_only(
+        #[case] amd: bool,
+        #[case] intel_ihd: bool,
+        #[case] intel_i965: bool,
+        #[case] expected: Option<&str>,
+        #[values("h264_vaapi", "hevc_vaapi", "av1_vaapi")] encoder: &str,
+    ) {
+        let caps = crate::encoding_helper::hw::FfmpegCapabilities::builder()
+            .vaapi_driver(amd, intel_ihd, intel_i965)
+            .build();
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        state.base_request.level = Some("41".to_owned());
+        let opts = default_encoding_options(0);
+        let param = EncodingHelper::with_processor_count(caps, 8).video_quality_param(
+            &state,
+            encoder,
+            &opts,
+            EncoderPreset::veryfast,
+        );
+        assert_eq!(level_arg(&param), expected, "{encoder}: {param}");
+    }
+
     #[rstest]
     // The h264 hardware encoders reject the "constrained" spellings the same
     // way libx264 does, so upstream collapses them for all of them. Left
@@ -3149,27 +3209,68 @@ mod tests {
     // Note the cap runs BEFORE the remap: `normalize_transcoding_level` clamps
     // AV1 to 15, so 53 is the highest level this path can ever emit and
     // upstream's illustrative "level 16 -> 60" is unreachable through it.
-    #[case("15", " -level 53")]
-    #[case("16", " -level 53")]
-    #[case("99", " -level 53")]
-    #[case("12", " -level 50")]
-    #[case("9", " -level 41")]
-    #[case("0", " -level 20")]
+    #[case("15", "53")]
+    #[case("16", "53")]
+    #[case("99", "53")]
+    #[case("12", "50")]
+    #[case("9", "41")]
+    #[case("0", "20")]
     // `NumberStyles.Any` accepts a zero fraction, so "5.0" IS the integer 5 and
     // remaps like one. Rust's plain `parse::<i32>` would have rejected it and
     // silently emitted no level at all.
-    #[case("5.0", " -level 31")]
-    fn video_quality_param_remaps_the_av1_level_for_libsvtav1(
+    #[case("5.0", "31")]
+    // Upstream's arm is shared: `av1_qsv` takes the same packed level.
+    fn video_quality_param_remaps_the_av1_level_for_libsvtav1_and_av1_qsv(
         #[case] requested: &str,
         #[case] expected: &str,
+        #[values("libsvtav1", "av1_qsv")] encoder: &str,
     ) {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_codec = Some("av1".to_owned());
         state.base_request.level = Some(requested.to_owned());
         let opts = default_encoding_options(0);
         let param =
-            helper(vec![]).video_quality_param(&state, "libsvtav1", &opts, EncoderPreset::veryfast);
-        assert!(param.contains(expected), "{param}");
+            helper(vec![]).video_quality_param(&state, encoder, &opts, EncoderPreset::veryfast);
+        assert_eq!(level_arg(&param), Some(expected), "{encoder}: {param}");
+    }
+
+    #[rstest]
+    // Jellyfin's `GetVideoQualityParam` divides the (already clamped) HEVC
+    // level by 3 for hevc_qsv, which takes the MFX level: `general_level_idc`
+    // 150 is MFX 50. Emitting 150 (or 120) fails the encoder at open on an
+    // Intel iGPU with "some encoding parameters are not supported by the QSV
+    // runtime" (exit 218), reported against ffmpeg 8.1.3-Jellyfin on iHD.
+    #[case("30", "10")]
+    #[case("63", "21")]
+    #[case("93", "31")]
+    #[case("120", "40")]
+    #[case("123", "41")]
+    #[case("150", "50")]
+    #[case("153", "50")]
+    // Upstream divides the double with no rounding and no range check, so a
+    // value that is not an HEVC level reaches ffmpeg as the bare quotient.
+    #[case("51", "17")]
+    #[case("100", "33.333333333333336")]
+    fn video_quality_param_remaps_the_hevc_level_for_hevc_qsv(
+        #[case] requested: &str,
+        #[case] expected: &str,
+    ) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("hevc".to_owned());
+        state.base_request.level = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param =
+            helper(vec![]).video_quality_param(&state, "hevc_qsv", &opts, EncoderPreset::veryfast);
+        assert_eq!(level_arg(&param), Some(expected), "{param}");
+    }
+
+    /// The value of `param`'s `-level`, asserting there is at most one: an
+    /// encoder's own arm must not also fall through to the generic one.
+    fn level_arg(param: &str) -> Option<&str> {
+        let mut parts = param.split(" -level ");
+        let value = parts.nth(1).and_then(|rest| rest.split_whitespace().next());
+        assert!(parts.next().is_none(), "more than one -level: {param}");
+        value
     }
 
     #[test]
@@ -3202,8 +3303,9 @@ mod tests {
 
     #[test]
     fn video_quality_param_passes_the_level_through_for_libx264() {
-        // Only AV1 is remapped; H.264's level is already the number ffmpeg
-        // wants, and libx265 takes its level through `-x265-params` instead.
+        // libx264 takes H.264's level as written (only the AV1 encoders and
+        // hevc_qsv remap theirs); libx265 takes its level through
+        // `-x265-params` instead.
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_codec = Some("h264".to_owned());
         state.base_request.level = Some("41".to_owned());

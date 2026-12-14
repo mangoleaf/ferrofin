@@ -20,6 +20,7 @@ from PIL import Image
 
 from metadata import CheckError
 from synthetic_fixture import PASSWORD, USERS, drop_dangling_chain
+from synthetic_media import STACKED
 
 
 # The one generation every Ferrofin release adopts (v1.0.0 adopts nothing else), so one fixture
@@ -33,6 +34,17 @@ CONTAINER = "synthetic-adoption"  # preservation.container_log reads this name
 # only its stored state is compared: v1.0.0 lets a restricted user download an item. Any
 # other snapshot failure fails the run.
 KNOWN_API_GAPS = ("/Download returned 200",)
+# An OwnerId that names no owner: Jellyfin writes the nil GUID, and Ferrofin rows may hold NULL,
+# which coalesce maps to ''.
+NO_OWNER = "('', '00000000-0000-0000-0000-000000000000')"
+# The movie rows v1.0.0 made of the stacked movie's later part files, beside the part rows it
+# adopted: an unowned movie at the path of an owned row. Jellyfin keeps such a file only as a part
+# row of the first file's movie, never a movie of its own, and the candidate's scan removes the
+# row. It names the stacked movie only: v1.0.0's movie of a local alternate version stays compared.
+STACKED_PART_MOVIES = f"""SELECT m."Id" FROM "BaseItems" m
+WHERE m."Type" = 'MediaBrowser.Controller.Entities.Movies.Movie' AND m."Name" = ?
+  AND coalesce(m."OwnerId", '') IN {NO_OWNER}
+  AND EXISTS (SELECT 1 FROM "BaseItems" o WHERE o."Path" = m."Path" AND o."OwnerId" NOT IN {NO_OWNER})"""
 
 
 def user_state(manifest):
@@ -112,12 +124,25 @@ def stores(db, expected=False):
     """What the database holds, in the form each preservation check compares. The start
     release's (expected=True) history is harmonized: a release before v1.4.0 left the seeded
     conflicting rows apart, and the candidate's boot repair makes them agree, as Jellyfin 12.2
-    and later do (synthetic.py run holds that against the 12.4 oracle)."""
+    and later do (synthetic.py run holds that against the 12.4 oracle). Its dates are in the
+    text form migration 0050 rewrites them into (watch_history.ef_text). Its metadata leaves out
+    the movies it made of the stacked movie's later parts (STACKED_PART_MOVIES)."""
     import metadata
     import user_accounts
     import watch_history
+    stored = metadata.snapshot(db)
+    if expected:
+        for part in stacked_part_movies(db):
+            stored["items"].pop(part, None)
     return {"accounts": user_accounts.database_snapshot(db), "history": watch_history.snapshot(db, expected),
-            "metadata": metadata.snapshot(db)}
+            "metadata": stored}
+
+
+def stacked_part_movies(db):
+    """The normalized ids of the movies STACKED_PART_MOVIES finds in db."""
+    import metadata
+    with closing(metadata.connect(db)) as conn:
+        return {metadata.item_id(row[0]) for row in conn.execute(STACKED_PART_MOVIES, (STACKED,))}
 
 
 def comparable(data, seeds):

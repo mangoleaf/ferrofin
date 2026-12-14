@@ -18,7 +18,7 @@
 //!   Ungated, `POST /Startup/User` let an anonymous caller rename the first
 //!   administrator and set its password on a fully configured server.
 //! - `RemoteAccess` writes the separate `NetworkConfiguration` store in C#; here
-//!   that config lives in the named-config store (`named/network.json`), so the
+//!   that config lives in the named-config store (`{config}/network.json`), so the
 //!   toggle persists `EnableRemoteAccess` there.
 
 use axum::extract::State;
@@ -78,7 +78,10 @@ struct StartupUserDto {
 
 /// `POST /Startup/Complete` — mark the startup wizard complete.
 ///
-/// Port of `StartupController.CompleteWizard`.
+/// Port of `StartupController.CompleteWizard`, on [`run_detached`]'s task, so a
+/// client that hangs up does not stop the synchronous action's save.
+///
+/// [`run_detached`]: crate::handlers::run_detached
 #[utoipa::path(
     post,
     path = "/Startup/Complete",
@@ -89,9 +92,8 @@ async fn complete_wizard(
     State(state): State<AppState>,
     FirstTimeSetupOrElevated(_): FirstTimeSetupOrElevated,
 ) -> Result<StatusCode, ApiError> {
-    let mut config = (*state.config.configuration().await?).clone();
-    config.is_startup_wizard_completed = true;
-    state.config.update_configuration(&config).await?;
+    crate::handlers::run_detached(async move { state.config.complete_startup_wizard().await })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -145,7 +147,7 @@ async fn update_initial_configuration(
 ///
 /// Port of `StartupController.SetRemoteAccess`: persists `EnableRemoteAccess`
 /// onto the `NetworkConfiguration` — and only that, as upstream does. Ferrofin
-/// keeps the config in the named-config store (`{config}/named/network.json`,
+/// keeps the config in the named-config store (`{config}/network.json`,
 /// the same file `GET/POST /System/Configuration/network` reads) and saves it
 /// through that route's save, so the toggle reaches the live network policy at
 /// once, as it does upstream.

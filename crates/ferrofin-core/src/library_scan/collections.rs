@@ -74,14 +74,11 @@ impl LibraryScanner {
                     if movie.primary_version_id.is_some() {
                         continue;
                     }
-                    let name = crate::item_data::read_data_string(
-                        &crate::item_data::parse_data(movie.data.as_deref()),
-                        "CollectionName",
-                    );
-                    if let Some(name) = name.filter(|name| !name.is_empty())
+                    let data = crate::item_data::parse_data(movie.data.as_deref());
+                    if let Some(name) = crate::item_data::read_collection_name(&data)
                         && let Ok(id) = movie.id.parse()
                     {
-                        groups.entry(name).or_default().insert(id);
+                        groups.entry(name.to_owned()).or_default().insert(id);
                     }
                 }
                 if movies.len() < PAGE_SIZE as usize {
@@ -236,6 +233,8 @@ mod tests {
             }
         }
 
+        /// A movie of `library` whose collection name is `group`, under the
+        /// key Jellyfin (and so an adopted database) stores it.
         fn movie(group: &str, library: Uuid) -> BaseItemEntity {
             BaseItemEntity {
                 id: guid_to_db(Uuid::new_v4()),
@@ -246,7 +245,7 @@ mod tests {
                 name: Some("Movie".to_owned()),
                 parent_id: Some(guid_to_db(library)),
                 top_parent_id: Some(guid_to_db(library)),
-                data: Some(serde_json::json!({"CollectionName":group}).to_string()),
+                data: Some(serde_json::json!({"TmdbCollectionName":group}).to_string()),
                 ..Default::default()
             }
         }
@@ -379,6 +378,28 @@ mod tests {
         );
     }
 
+    /// A movie an earlier Ferrofin release stored keeps its name under
+    /// `CollectionName`, which wins over a stale `TmdbCollectionName`.
+    #[tokio::test]
+    async fn automatic_collections_read_the_key_earlier_releases_stored() {
+        let f = Fixture::new().await;
+        let adopted = Fixture::movie("Saga", f.enabled);
+        let mut earlier = Fixture::movie("Old", f.enabled);
+        earlier.data = Some(
+            serde_json::json!({"TmdbCollectionName":"Old","CollectionName":"Saga"}).to_string(),
+        );
+        f.scanner
+            .persistence
+            .save_items(&[adopted.clone(), earlier.clone()])
+            .await
+            .unwrap();
+        f.run().await;
+        assert_eq!(
+            f.snapshot().await,
+            BTreeMap::from([("Saga".to_owned(), BTreeSet::from([adopted.id, earlier.id]))])
+        );
+    }
+
     #[tokio::test]
     async fn automatic_collections_add_one_movie_to_an_existing_exact_name() {
         let f = Fixture::new().await;
@@ -412,13 +433,11 @@ mod tests {
     #[tokio::test]
     async fn automatic_collections_page_past_one_thousand_and_obey_cancellation() {
         let f = Fixture::new().await;
-        let movies: Vec<_> = (0..1001)
-            .map(|index| {
-                let mut row = Fixture::movie("Large", f.enabled);
-                row.name = Some(format!("Movie {index:04}"));
-                row
-            })
-            .collect();
+        let movies: Vec<_> = Vec::from_fn(1001, |index| {
+            let mut row = Fixture::movie("Large", f.enabled);
+            row.name = Some(format!("Movie {index:04}"));
+            row
+        });
         f.scanner.persistence.save_items(&movies).await.unwrap();
         let cancel = super::super::ScanCancel::new();
         cancel.cancel();

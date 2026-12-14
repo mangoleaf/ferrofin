@@ -114,6 +114,7 @@ fn tight_settings() -> WasmSettings {
         subtitle_extract_mb: 10,
         private_http_allow: Vec::new(),
         reserved_ids: Vec::new(),
+        skipped_files: Vec::new(),
     }
 }
 
@@ -224,6 +225,28 @@ fn a_file_squatting_a_compiled_in_id_is_never_loaded() {
     assert!(host.scheduled_tasks(&manager()).is_empty());
     assert!(host.metadata_providers().is_empty());
     assert!(host.registered_plugins().is_empty());
+}
+
+/// A file an uninstall marked for deletion and the start could not delete is
+/// not loaded (`PluginStatus.Deleted`); the others in the directory are.
+#[test]
+fn a_file_marked_deleted_is_never_loaded() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "marked", FIXTURE_WAT);
+    write_fixture(
+        dir.path(),
+        "other",
+        &fixture_with_id("11111111-1111-1111-1111-111111111111"),
+    );
+    let settings = WasmSettings::default().with_skipped_files(vec![dir.path().join("marked.wasm")]);
+    let host = WasmPluginHost::load(dir.path(), &settings).unwrap();
+    let ids: Vec<String> = host
+        .plugins()
+        .iter()
+        .map(|p| p.descriptor.id.to_string())
+        .collect();
+    assert_eq!(ids, ["11111111-1111-1111-1111-111111111111"]);
 }
 
 /// A segment cache as `CachedMediaSegmentProvider` leaves it: its identity
@@ -588,6 +611,97 @@ async fn events_published_on_the_manager_reach_the_guest() {
     assert!(seen.contains('2'), "guest never saw both events");
 }
 
+/// The fixture with `on-event` also calling the real `get-config` import and
+/// keeping its answer. The extra `run-task` id `cfg` returns that answer as
+/// its error (empty until an event has run).
+fn config_reader_wat() -> String {
+    let prelude = r#"
+  (type $host-interface (instance
+    (type $get-config (func (result string)))
+    (export "get-config" (func (type $get-config)))
+  ))
+  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (alias export $host "get-config" (func $get-config))
+  (core module $mem
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 32768))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ret i32)
+      (local.set $ret (global.get $bump))
+      (global.set $bump (i32.add (global.get $bump) (local.get 3)))
+      (local.get $ret)))
+  (core instance $mem (instantiate $mem))
+  (core func $get-config (canon lower (func $get-config) (memory (core memory $mem "memory")) (realloc (core func $mem "realloc")) string-encoding=utf8))
+  (core instance $host-lowered (export "get-config" (func $get-config)))
+"#;
+    let imports = r#"(core module $m
+    (import "host" "get-config" (func $get-config (param i32)))"#;
+    // get-config's answer lands as (ptr, len) at 2240.
+    let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
+      (call $get-config (i32.const 2240)))";
+    let tasks = r";; 'c'fg: err(the string on-event's get-config returned)
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
+        (then
+          (i32.store (i32.const 768) (i32.const 1))
+          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+    FIXTURE_WAT
+        .replace(
+            "(memory (export \"memory\") 1)",
+            "(import \"mem\" \"memory\" (memory 1)) (export \"memory\" (memory 0))",
+        )
+        .replace("(core module $m", imports)
+        .replace(
+            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
+            on_event,
+        )
+        .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
+        )
+        .replace("(component", &format!("(component{prelude}"))
+}
+
+/// `get-config` inside `on-event` answers the plugin's saved configuration,
+/// not the `{}` the instance starts with or an earlier call's snapshot.
+#[tokio::test]
+async fn on_event_sees_the_saved_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "hello", &config_reader_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let saved: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(br#"{"k":"v"}"#.to_vec()));
+    let events = ferrofin_core::FerrofinEventManager::new();
+    host.subscribe_events(&events, &saved);
+    events.publish("PlaybackStart", "{}").await.unwrap();
+
+    // Read back through the test seam, whose own snapshot is `{}`: the
+    // scheduled-task adapter would hand the guest the saved configuration
+    // itself and hide the bug.
+    let plugin = &host.plugins()[0];
+    let mut seen = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = plugin
+            .run_task_for_test("cfg".to_owned())
+            .await
+            .unwrap_err();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, r#"{"k":"v"}"#, "get-config inside on-event");
+}
+
 /// A plugin's `LibraryChanged` is each batch of library changes the notifier
 /// publishes in process (`ItemsChanged`). The client push never crosses the
 /// bus, so a `LibraryChanged` published there reaches no plugin.
@@ -882,8 +996,9 @@ fn host_caller_wat() -> String {
         .replace("(component", &format!("(component{prelude}"))
 }
 
-/// Makes `path` a FIFO no one writes to: opening it to read blocks forever,
-/// a host wait with no bound of its own.
+/// Makes `path` a FIFO no one writes to: opening it to read blocks until a
+/// writer opens it, and reading it blocks while no bytes are written, a host
+/// wait with no bound of its own.
 #[cfg(unix)]
 fn fifo(path: &std::path::Path) {
     let status = std::process::Command::new("mkfifo")
@@ -975,15 +1090,30 @@ async fn a_call_stuck_in_a_host_function_is_lost_and_disables_the_plugin() {
     .unwrap()
     .unwrap();
     let plugin = Arc::clone(&host.plugins()[0]);
-    fifo(&fixture_state_file(dir.path()));
+    let state = fixture_state_file(dir.path());
+    fifo(&state);
+    let bound = std::time::Duration::from_secs(10);
 
     let started = std::time::Instant::now();
     let stuck = tokio::spawn({
         let plugin = Arc::clone(&plugin);
         async move { plugin.run_task_for_test("hold".to_owned()).await }
     });
+    // The others start only once the stuck call holds the plugin's thread:
+    // opening the FIFO to write waits for its open to read. Its read then
+    // waits for bytes no one writes, as long as this end stays open, so it
+    // is kept to the end. A plain thread, not spawn_blocking: if the call
+    // never opens it, the test fails rather than wait on the pool's shutdown.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(state));
+    });
+    let _writer = tokio::time::timeout(bound, rx)
+        .await
+        .expect("the stuck call never reached its host function")
+        .unwrap()
+        .unwrap();
     // Queued behind the stuck call; it must not wait forever either.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let queued = tokio::spawn({
         let plugin = Arc::clone(&plugin);
         async move { plugin.run_task_for_test("ok".to_owned()).await }
@@ -1006,7 +1136,6 @@ async fn a_call_stuck_in_a_host_function_is_lost_and_disables_the_plugin() {
                 .await
         }
     });
-    let bound = std::time::Duration::from_secs(10);
     let err = tokio::time::timeout(bound, stuck)
         .await
         .expect("the stuck call was never declared lost")
@@ -1379,12 +1508,10 @@ async fn a_full_plugin_queue_turns_a_web_request_away_at_once() {
     };
     tokio::time::sleep(SETTLE).await;
     // ...while four task runs fill the whole queue behind it.
-    let queued: Vec<_> = (0..4)
-        .map(|_| {
-            let plugin = Arc::clone(&plugin);
-            tokio::spawn(async move { plugin.run_task_for_test("ok".to_owned()).await })
-        })
-        .collect();
+    let queued: Vec<_> = Vec::from_fn(4, |_| {
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move { plugin.run_task_for_test("ok".to_owned()).await })
+    });
     tokio::time::sleep(SETTLE).await;
 
     // A web request finds no room and is answered at once, not parked.

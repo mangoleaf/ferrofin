@@ -383,12 +383,7 @@ async fn playback_info(
         .library
         .get_item_by_id_for_user(item_id, user.as_deref())
         .await?;
-    // Keep hidden library rows hidden even if the id also names a DVR row.
-    if item.is_none()
-        && (super::streaming::recording_access(state, item_id, user.as_deref(), None).await?
-            != Some(true)
-            || state.library.get_item_by_id(item_id).await?.is_some())
-    {
+    if item.is_none() {
         return Err(ApiError::NotFound(format!("item {item_id}")));
     }
     let resolved_user_id = match &user {
@@ -1382,7 +1377,7 @@ async fn post_playback_info(
     parts: Parts,
     body: Option<JsonBody<PlaybackInfoBody>>,
 ) -> Result<Json<PlaybackInfoResponse>, ApiError> {
-    let mut body = body.map(|JsonBody(b)| b).unwrap_or_default();
+    let mut body = body.map_or_default(|JsonBody(b)| b);
     // A client that posts no profile negotiates with the one its device last
     // reported through `/Sessions/Capabilities`.
     let profile = match body.device_profile.take() {
@@ -1554,7 +1549,7 @@ async fn open_live_stream(
     parts: Parts,
     body: Option<JsonBody<OpenLiveStreamDto>>,
 ) -> Result<Json<LiveStreamResponse>, ApiError> {
-    let dto = body.map(|JsonBody(dto)| dto).unwrap_or_default();
+    let dto = body.map_or_default(|JsonBody(dto)| dto);
     // C# `userId ??= openLiveStreamDto?.UserId; userId =
     // RequestHelpers.GetUserId(User, userId)`: the query id wins over the body
     // id, and naming another user requires the administrator role. The resolved
@@ -1569,20 +1564,23 @@ async fn open_live_stream(
 }
 
 /// Takes, from a caller who is not an administrator, the `Path` of every
-/// HTTP M3U tuner source and its direct play, opened or not
-/// ([`path_is_private`](MediaSourceInfo::path_is_private)). The client streams
-/// through `/Videos/{id}/stream`, which the server relays from the source it
-/// holds, or through the source's `TranscodingUrl`.
+/// M3U tuner source on a remote protocol (HTTP, RTSP, RTP, UDP) and its direct
+/// play, opened or not ([`path_is_private`](MediaSourceInfo::path_is_private)).
+/// The client streams through `/Videos/{id}/stream`, which the server relays
+/// from the HTTP source it holds, or through the source's `TranscodingUrl`.
 ///
 /// That `Path` is the tuner's upstream channel URL, and an IPTV service's
 /// usually carries the account's user name and password
-/// (`http://host/live/USER/PASS/1.ts`). Upstream hands it to every user with
+/// (`http://host/live/USER/PASS/1.ts`), as a camera's RTSP URL does
+/// (`rtsp://USER:PASS@host/stream`). Upstream hands it to every user with
 /// Live TV access; this diverges on purpose, as the `livetv` configuration
 /// blanking does. An opened source is treated alike: a stream that is not
 /// shared keeps the tuner URL. Direct play goes with the `Path` because
 /// jellyfin-web plays `Path` as it stands while `SupportsDirectPlay` is set,
-/// and a source that could be direct played stays direct streamable, or it
-/// would have no way left to play.
+/// and an HTTP source that could be direct played stays direct streamable, or
+/// it would have no way left to play. A source on any other protocol is not
+/// made direct streamable in exchange: the static stream route refuses it with
+/// a `400`.
 ///
 /// An administrator keeps both, and so does an API key
 /// ([`is_administrator_identity`](crate::auth::is_administrator_identity)).
@@ -1599,7 +1597,9 @@ async fn hide_live_source_urls(
     }
     for source in sources.iter_mut().filter(|source| source.path_is_private) {
         source.path = Some(String::new());
-        source.supports_direct_stream |= source.supports_direct_play;
+        if source.protocol == MediaProtocol::Http {
+            source.supports_direct_stream |= source.supports_direct_play;
+        }
         source.supports_direct_play = false;
     }
     Ok(())

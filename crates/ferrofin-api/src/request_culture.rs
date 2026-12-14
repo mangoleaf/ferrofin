@@ -1,10 +1,11 @@
 //! Startup request-localization options used by the NFO current-culture comparer.
 //! Pinned Jellyfin Startup configures query, cookie and Accept-Language providers
 //! in that order; a subsequent UICulture save does not rebuild these options.
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, HeaderValue, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use ferrofin_util::current_culture::{self, CultureError};
@@ -39,54 +40,87 @@ impl RequestCultureOptions {
         })
     }
 
-    fn match_supported(&self, names: &[String]) -> Option<String> {
+    /// The first supported culture a provider names, borrowed from the startup
+    /// catalog. Walking a name's parents allocates only when a parent exists;
+    /// an exact match — every request with a supported language — allocates
+    /// nothing at all.
+    fn match_supported(&self, names: &[String]) -> Option<&str> {
         for name in names {
-            let mut name = name.clone();
+            let mut name = Cow::Borrowed(name.as_str());
             for _ in 0..=5 {
                 if let Some(supported) = self
                     .supported
                     .iter()
                     .find(|supported| supported.eq_ignore_ascii_case(&name))
                 {
-                    return Some(supported.clone());
+                    return Some(supported.as_str());
                 }
                 let Ok(Some(parent)) = current_culture::parent_name(&name) else {
                     break;
                 };
-                name = parent;
+                name = Cow::Owned(parent);
             }
         }
         None
     }
 
-    fn select(&self, uri: &Uri, headers: &HeaderMap) -> (String, String) {
-        let query = query_cultures(uri);
-        let cookie = cookie_cultures(headers);
-        let languages = header_cultures(headers);
-        for provider in [query, cookie, languages].into_iter().flatten() {
-            let culture = self.match_supported(&provider.0);
-            let ui = self.match_supported(&provider.1);
+    /// Selects both cultures by reference: every returned string is borrowed
+    /// from `self`, so the per-request middleware owns only the two values it
+    /// hands to [`current_culture::scope_with_ui`].
+    fn select_borrowed<'a>(&'a self, uri: &Uri, headers: &HeaderMap) -> (&'a str, &'a str) {
+        for provider in [
+            query_cultures(uri),
+            cookie_cultures(headers),
+            header_cultures(headers),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (culture, ui) = match provider {
+                Candidates::Split(culture, ui) => {
+                    (self.match_supported(&culture), self.match_supported(&ui))
+                }
+                // Accept-Language offers one ordered list for both providers,
+                // as ASP.NET does: match it once, not twice.
+                Candidates::Shared(names) => {
+                    let found = self.match_supported(&names);
+                    (found, found)
+                }
+            };
             // A provider with either supported side wins; the unmatched side
             // uses the startup default instead of trying the next provider.
             if culture.is_some() || ui.is_some() {
                 return (
-                    culture.unwrap_or_else(|| self.default.clone()),
-                    ui.unwrap_or_else(|| self.default_ui.clone()),
+                    culture.unwrap_or(self.default.as_str()),
+                    ui.unwrap_or(self.default_ui.as_str()),
                 );
             }
         }
-        (self.default.clone(), self.default_ui.clone())
+        (self.default.as_str(), self.default_ui.as_str())
+    }
+
+    /// Owned form of [`Self::select_borrowed`], used by the parity tests.
+    #[cfg(test)]
+    fn select(&self, uri: &Uri, headers: &HeaderMap) -> (String, String) {
+        let (culture, ui) = self.select_borrowed(uri, headers);
+        (culture.to_owned(), ui.to_owned())
     }
 }
 
-type Candidates = (Vec<String>, Vec<String>);
+/// The culture and UI-culture candidates one provider offers. The query and
+/// cookie providers carry two lists; Accept-Language carries the same list for
+/// both, and sharing it avoids copying every name a second time per request.
+enum Candidates {
+    Split(Vec<String>, Vec<String>),
+    Shared(Vec<String>),
+}
 
 fn pair(culture: Option<String>, ui: Option<String>) -> Option<Candidates> {
     match (culture, ui) {
         (None, None) => None,
-        (Some(culture), None) => Some((vec![culture.clone()], vec![culture])),
-        (None, Some(ui)) => Some((vec![ui.clone()], vec![ui])),
-        (Some(culture), Some(ui)) => Some((vec![culture], vec![ui])),
+        (Some(culture), None) => Some(Candidates::Split(vec![culture.clone()], vec![culture])),
+        (None, Some(ui)) => Some(Candidates::Split(vec![ui.clone()], vec![ui])),
+        (Some(culture), Some(ui)) => Some(Candidates::Split(vec![culture], vec![ui])),
     }
 }
 
@@ -194,7 +228,7 @@ fn header_cultures(headers: &HeaderMap) -> Option<Candidates> {
             .then_with(|| (left.0 == "*").cmp(&(right.0 == "*")))
     });
     let names: Vec<_> = names.into_iter().map(|(name, _)| name).collect();
-    (!names.is_empty()).then(|| (names.clone(), names))
+    (!names.is_empty()).then_some(Candidates::Shared(names))
 }
 
 pub(crate) async fn request_culture_layer(
@@ -202,15 +236,18 @@ pub(crate) async fn request_culture_layer(
     request: Request,
     next: Next,
 ) -> Response {
-    let (culture, ui) = options.select(request.uri(), request.headers());
+    let (culture, ui) = options.select_borrowed(request.uri(), request.headers());
+    // Startup sets ApplyCurrentCultureToResponseHeaders alongside these options.
+    // Parsed first, so the request scope can own `ui` without a second copy.
+    let content_language = ui.parse::<HeaderValue>().ok();
     // Both `CurrentCulture` and `CurrentUICulture`, as `UseRequestLocalization`.
     let mut response =
-        current_culture::scope_with_ui(culture, Some(ui.clone()), next.run(request)).await;
-    // Startup sets ApplyCurrentCultureToResponseHeaders alongside these options.
-    if let Ok(ui) = ui.parse() {
+        current_culture::scope_with_ui(culture.to_owned(), Some(ui.to_owned()), next.run(request))
+            .await;
+    if let Some(content_language) = content_language {
         response
             .headers_mut()
-            .insert(axum::http::header::CONTENT_LANGUAGE, ui);
+            .insert(axum::http::header::CONTENT_LANGUAGE, content_language);
     }
     response
 }

@@ -186,6 +186,8 @@ impl FerrofinSearchManager {
             } else {
                 Some(query.search_term.clone())
             },
+            // v12.4 SearchManager.GetSearchHintsAsync asks SqlSearchProvider.
+            provider_search: true,
             include_item_types: include,
             exclude_item_types: exclude,
             media_types,
@@ -288,8 +290,7 @@ impl FerrofinSearchManager {
         for hint in hints.iter_mut() {
             let parents = rows
                 .get(&hint.id)
-                .map(|row| parent_chain(row, &ancestors))
-                .unwrap_or_default();
+                .map_or_default(|row| parent_chain(row, &ancestors));
             fill_artwork(
                 processor,
                 self.metadata_root.as_ref(),
@@ -639,14 +640,12 @@ fn first_multi(stored: Option<&str>) -> Option<String> {
 /// Splits a stored pipe-delimited multi-value column (`artists`, …) into a list,
 /// dropping empties. Jellyfin stores these joined by `|`.
 fn split_multi(stored: Option<&str>) -> Vec<String> {
-    stored
-        .map(|s| {
-            s.split('|')
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    stored.map_or_default(|s| {
+        s.split('|')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 #[async_trait]
@@ -1005,6 +1004,17 @@ mod tests {
         assert_eq!(score("The Matrix", "the"), Some(SCORE_PREFIX));
         assert_eq!(score("The Matrix", "atri"), Some(SCORE_SUBSTRING));
         assert_eq!(score("The Matrix", "zzz"), None);
+    }
+
+    /// v12.4 `GetSearchHintsAsync` takes its candidates from `SqlSearchProvider`, so a
+    /// hint search matches `SortName` too (gl-2065).
+    #[test]
+    fn hints_search_as_the_search_provider() {
+        let query = SearchQuery {
+            search_term: "spiderman".to_owned(),
+            ..Default::default()
+        };
+        assert!(FerrofinSearchManager::to_item_query(&query, None).provider_search);
     }
 
     #[tokio::test]

@@ -169,9 +169,7 @@ fn pts_normalizer(rate: f32) -> String {
 /// (`MediaEncoder.cs:925-932`): "Force the video stream, otherwise ffmpeg may
 /// pick a cover image." Empty when no video stream was handed over.
 fn map_argument(map_index: Option<i32>) -> String {
-    map_index
-        .map(|index| format!(" -map 0:{index}"))
-        .unwrap_or_default()
+    map_index.map_or_default(|index| format!(" -map 0:{index}"))
 }
 
 /// One width's trickplay ffmpeg run, in its parts: the input and the encoder
@@ -228,7 +226,7 @@ fn filters_of(graph: &str) -> Vec<&str> {
         } else if c == '\\' {
             escaped = true;
         } else if c == '\'' {
-            quoted = !quoted;
+            quoted.toggle();
         } else if c == ',' && !quoted {
             filters.push(&graph[start..at]);
             start = at + 1;
@@ -310,6 +308,16 @@ fn combined_args(commands: &[TrickplayCommand]) -> Option<String> {
     Some(args)
 }
 
+/// The capabilities of the configured device, probed on demand: the boot
+/// capabilities know neither the VAAPI driver nor its Vulkan interop.
+#[async_trait]
+pub trait DeviceCapabilities: Send + Sync {
+    /// The capabilities to plan a job with under `options`.
+    async fn capabilities(&self, options: &EncodingOptions) -> Arc<FfmpegCapabilities>;
+}
+
+fn _assert_object_safe(_: &dyn DeviceCapabilities) {}
+
 /// The concrete trickplay frame extractor: builds the ffmpeg argument line and
 /// runs it through the [`Transcoder`] seam (a real spawn in production, a fake
 /// in unit tests).
@@ -319,6 +327,7 @@ pub struct TrickplayFrameExtractorImpl<T: Transcoder> {
     ffmpeg_path: String,
     ffmpeg_version: Option<FfmpegVersion>,
     caps: Arc<FfmpegCapabilities>,
+    device: Option<Arc<dyn DeviceCapabilities>>,
     config: Option<Arc<dyn ServerConfigurationManager>>,
     image_extraction_timeout_ms: Option<Arc<dyn Fn() -> i32 + Send + Sync>>,
 }
@@ -376,13 +385,15 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
             ffmpeg_path: ffmpeg_path.into(),
             ffmpeg_version,
             caps: Arc::new(FfmpegCapabilities::default()),
+            device: None,
             config: None,
             image_extraction_timeout_ms: None,
         }
     }
 
     /// Enables the hardware path, using `caps` (the startup probe) and reading
-    /// [`EncodingOptions`] from `config` on **every** job.
+    /// [`EncodingOptions`] from `config` on **every** job. The startup probe
+    /// knows no VAAPI driver: [`Self::with_device_capabilities`] supplies it.
     ///
     /// Read per job, not captured: the encoding options are runtime-mutable
     /// from the dashboard, so an operator who switches accelerator mid-scan
@@ -403,6 +414,26 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
         self.caps = caps;
         self.config = Some(config);
         self
+    }
+
+    /// Plans each hardware job with the capabilities `device` reports instead of
+    /// the boot ones. Without it a VAAPI host's driver stays unknown, and an HDR
+    /// source is planned with an OpenCL graph its driver may not provide.
+    #[must_use]
+    pub fn with_device_capabilities(mut self, device: Arc<dyn DeviceCapabilities>) -> Self {
+        self.device = Some(device);
+        self
+    }
+
+    /// The capabilities a hardware job under `options` is planned with:
+    /// `device`'s when one is set, the boot ones otherwise. Only the hardware
+    /// plan reads them; the keyframe-only gate and the software tone-map read
+    /// nothing the device probe changes.
+    async fn device_caps(&self, options: &EncodingOptions) -> Arc<FfmpegCapabilities> {
+        match &self.device {
+            Some(device) => device.capabilities(options).await,
+            None => Arc::clone(&self.caps),
+        }
     }
 
     /// The encoding options to plan against, or `None` when this extractor was
@@ -539,7 +570,7 @@ fn software_command(
     } else {
         ""
     };
-    let setpts = pts_frame_rate.map(pts_normalizer).unwrap_or_default();
+    let setpts = pts_frame_rate.map_or_default(pts_normalizer);
     let sample = format!("{setpts}fps=1000/{interval_ms}");
     let scale = format!("scale=trunc(min(max(iw\\,ih*dar)\\,{max_width})/2)*2:trunc(ow/dar/2)*2");
     // The JPEG's matrix, BT.601, read from the frame's tag (the module's
@@ -1444,7 +1475,7 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
         if let Some(stream) = request.video_stream
             && let Some(options) = configured.as_ref()
             && let Some((command, env)) = accelerated_command(
-                &self.caps,
+                &*self.device_caps(options).await,
                 options,
                 &TrickplayJob {
                     input_path: request.input_path,
@@ -2867,6 +2898,138 @@ mod tests {
         );
     }
 
+    /// A device probe answering `.0` whatever the options, as `VaapiProber`
+    /// does for a configured VAAPI device it has opened.
+    struct Probe(Arc<crate::encoding_helper::hw::FfmpegCapabilities>);
+
+    #[async_trait]
+    impl super::DeviceCapabilities for Probe {
+        async fn capabilities(
+            &self,
+            _: &EncodingOptions,
+        ) -> Arc<crate::encoding_helper::hw::FfmpegCapabilities> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    /// An AMD GPU with Vulkan DRM interop, which only the device probe knows
+    /// (the boot capabilities name no VAAPI driver), tone-maps an HDR source
+    /// on the DRM → VAAPI → Vulkan graph, as upstream's `GetInputVideoHwaccelArgs`
+    /// does for `IsVaapiDeviceAmd`. With the boot capabilities alone the vendor
+    /// is unknown, and the job opens the generic OpenCL device, which a host
+    /// with no OpenCL runtime for the GPU cannot open.
+    #[rstest::rstest]
+    #[case::probed(true)]
+    #[case::boot_only(false)]
+    #[tokio::test]
+    async fn an_amd_hdr_source_takes_the_graph_the_device_probe_reports(#[case] probed: bool) {
+        let caps = |amd: bool| {
+            Arc::new(
+                crate::encoding_helper::hw::FfmpegCapabilities::builder()
+                    .platform(crate::encoding_helper::hw::Platform::Linux)
+                    .encoders(["mjpeg_vaapi", "mjpeg"])
+                    .hwaccels(["vaapi", "drm", "vulkan", "opencl"])
+                    .filters(crate::encoder::REQUIRED_FILTERS)
+                    .all_filter_options(true)
+                    .vaapi_driver(amd, false, false)
+                    .vaapi_vulkan(amd, amd)
+                    .os_version(FfmpegVersion::new(6, 1))
+                    .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+                    .build(),
+            )
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("frames");
+        let transcoder = Arc::new(RecordingTranscoder::new(2, ""));
+        let options = EncodingOptions {
+            hardware_acceleration_type: HardwareAccelerationType::vaapi,
+            enable_hardware_encoding: true,
+            enable_tonemapping: true,
+            enable_decoding_color_depth10_hevc: true,
+            vaapi_device: Some("/dev/null".to_owned()),
+            hardware_decoding_codecs: vec!["hevc".to_owned()],
+            ..EncodingOptions::default()
+        };
+        let mut extractor =
+            TrickplayFrameExtractorImpl::new(Arc::clone(&transcoder), "ffmpeg", None)
+                .with_hardware(caps(false), Arc::new(FixedEncoding(options)));
+        if probed {
+            extractor = extractor.with_device_capabilities(Arc::new(Probe(caps(true))));
+        }
+        let stream = MediaStream {
+            index: 0,
+            width: Some(3840),
+            height: Some(2160),
+            ..hdr_stream("smpte2084")
+        };
+
+        extractor
+            .extract_trickplay_frames(&hardware_request(&stream, &out.to_string_lossy()))
+            .await
+            .expect("frames");
+
+        let args = &transcoder.recorded()[0];
+        let env = &transcoder.recorded_env()[0];
+        let no_efc = ("AMD_DEBUG".to_owned(), "noefc".to_owned());
+        if probed {
+            assert!(
+                args.contains("-init_hw_device drm=dr:")
+                    && args.contains("-init_hw_device vulkan=vk@dr"),
+                "{args}"
+            );
+            assert!(!args.contains("opencl"), "{args}");
+            assert!(env.contains(&no_efc), "{env:?}");
+        } else {
+            assert!(args.contains("-init_hw_device opencl=ocl:0.0"), "{args}");
+            assert!(!env.contains(&no_efc), "{env:?}");
+        }
+    }
+
+    /// The legacy Intel i965 driver, which only the device probe knows, is
+    /// named to libva for the job.
+    #[tokio::test]
+    async fn the_device_probe_decides_the_hardware_path() {
+        let caps = |i965| {
+            Arc::new(
+                crate::encoding_helper::hw::FfmpegCapabilities::builder()
+                    .platform(crate::encoding_helper::hw::Platform::Linux)
+                    .encoders(["mjpeg_vaapi", "mjpeg"])
+                    .hwaccels(["vaapi"])
+                    .filters(crate::encoder::REQUIRED_FILTERS)
+                    .all_filter_options(true)
+                    .vaapi_driver(false, false, i965)
+                    .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+                    .build(),
+            )
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("frames");
+        let transcoder = Arc::new(RecordingTranscoder::new(2, ""));
+        let options = EncodingOptions {
+            hardware_acceleration_type: HardwareAccelerationType::vaapi,
+            enable_hardware_encoding: true,
+            vaapi_device: Some("/dev/null".to_owned()),
+            hardware_decoding_codecs: vec!["h264".to_owned()],
+            ..EncodingOptions::default()
+        };
+        let extractor = TrickplayFrameExtractorImpl::new(Arc::clone(&transcoder), "ffmpeg", None)
+            .with_hardware(caps(false), Arc::new(FixedEncoding(options)))
+            .with_device_capabilities(Arc::new(Probe(caps(true))));
+        let stream = h264_stream();
+
+        extractor
+            .extract_trickplay_frames(&hardware_request(&stream, &out.to_string_lossy()))
+            .await
+            .expect("frames");
+
+        let env = transcoder.recorded_env();
+        assert!(
+            env[0].contains(&("LIBVA_DRIVER_NAME".to_owned(), "i965".to_owned())),
+            "{:?}",
+            env[0]
+        );
+    }
+
     #[tokio::test]
     async fn a_job_with_no_video_stream_falls_back_to_software() {
         // Hardware is allowed, but nothing describes the source, so a decoder
@@ -2944,15 +3107,6 @@ mod tests {
         }
     }
 
-    /// Counts a dropped (abandoned) run.
-    struct Abandoned(Arc<std::sync::atomic::AtomicUsize>);
-
-    impl Drop for Abandoned {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
     #[async_trait]
     impl Transcoder for PacedTranscoder {
         async fn get_process_output(
@@ -2981,7 +3135,10 @@ mod tests {
                 std::fs::write(dir.join(format!("{i:08}.jpg")), b"jpg").expect("write frame");
             }
             if pace.hang {
-                let _abandoned = Abandoned(Arc::clone(&self.abandoned));
+                // Counts a dropped (abandoned) run.
+                let _abandoned = std::mem::DropGuard::new(Arc::clone(&self.abandoned), |n| {
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
                 std::future::pending::<()>().await;
             }
             Ok(ProcessOutput {

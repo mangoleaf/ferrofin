@@ -25,6 +25,7 @@ pub mod config;
 mod connection_limits;
 mod encoding_options;
 mod existing_database;
+pub mod export_cmd;
 pub mod listen;
 mod log_file;
 mod log_lines;
@@ -345,6 +346,15 @@ async fn run_lifetimes(
     let _log_guard = init_tracing(&config);
     log_startup_banner(&config);
     log_load_warnings(&config);
+    // After tracing so a failure is logged, and once: the flag holds for the process.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = bootstrap::disable_transparent_huge_pages() {
+        tracing::warn!(
+            %error,
+            "could not opt out of transparent huge pages; on a host whose mode is `always`, \
+             memory the server frees stays resident"
+        );
+    }
     // The Prometheus pipeline is process-global (OTel meter provider + the
     // set-once HTTP instruments), so it lives across in-process restarts.
     let mut metrics = None;
@@ -475,6 +485,35 @@ async fn ensure_startup_wizard_integrity(
     updated.is_startup_wizard_completed = true;
     config.update_configuration(&updated).await?;
     Ok(())
+}
+
+/// Calls `queue_scan` whenever a server configuration save changes the
+/// startup-wizard flag.
+///
+/// Port of `LibraryManager.ConfigurationUpdated` and `RecordConfigurationValues`
+/// (LibraryManager.cs:301-323): the flag is recorded, and a save whose flag
+/// differs records the new value and runs `QueueLibraryScan`. That scan is what
+/// indexes the libraries the web wizard adds (it adds them without a refresh)
+/// once `POST /Startup/Complete` sets the flag. `completed` is the flag when the
+/// listener is registered, which [`serve_once`] does after
+/// [`ensure_startup_wizard_integrity`], so the boot check's own change queues
+/// nothing. Upstream's queued handler for that change races
+/// `TaskManager.AddTasks` (ApplicationHost.cs:422-424): it logs that
+/// `QueueScheduledTask` found no task when it runs first, and scans when it
+/// runs after.
+fn wizard_change_scan_listener(
+    completed: bool,
+    queue_scan: impl Fn() + Send + Sync + 'static,
+) -> Arc<ferrofin_traits::configuration::ConfigurationListener> {
+    let recorded = std::sync::atomic::AtomicBool::new(completed);
+    Arc::new(move |update| {
+        if let ferrofin_traits::configuration::ConfigurationUpdate::Server(config) = update {
+            let saved = config.is_startup_wizard_completed;
+            if recorded.swap(saved, std::sync::atomic::Ordering::SeqCst) != saved {
+                queue_scan();
+            }
+        }
+    })
 }
 
 /// The process-lifetime half of the metrics wiring (see [`run`]).
@@ -633,6 +672,10 @@ async fn serve_once(
     // below would give it a passwordless administrator. Checked after the
     // restore, which may have just brought the database back.
     existing_database::ensure_existing_database(config).await?;
+    // Before anything but the listeners reads them, and after the restore,
+    // which may bring an earlier release's back (gl-319).
+    let named_links = ferrofin_core::named_configuration_files::move_legacy(&config.config_dir)
+        .context("could not move the named configurations out of config/users/named")?;
     // Opening/migrating the database, probing ffmpeg and probing `fpcalc` share
     // no state, and all three are dominated by waiting (SQLite I/O; five
     // `ffmpeg`/`ffprobe` spawns; one `fpcalc` spawn). Run them CONCURRENTLY —
@@ -731,6 +774,30 @@ async fn serve_once(
     ensure_startup_wizard_integrity(wired.state.users.as_ref(), wired.state.config.as_ref())
         .await
         .context("failed to verify the startup-wizard flag")?;
+    let completed = wired
+        .state
+        .config
+        .configuration()
+        .await
+        .context("failed to read the startup-wizard flag")?
+        .is_startup_wizard_completed;
+    let library = Arc::downgrade(&wired.state.library);
+    wired
+        .configuration
+        .add_configuration_listener(wizard_change_scan_listener(completed, move || {
+            let Some(library) = library.upgrade() else {
+                return;
+            };
+            // A listener may not wait, so the scan is queued on its own task.
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    if let Err(error) = library.queue_library_scan().await {
+                        tracing::warn!(%error, "could not queue the library scan for the startup wizard's change");
+                    }
+                },
+                tracing::info_span!(parent: None, "wizard_library_scan", trigger = "api"),
+            ));
+        }));
 
     boot_stage(started, "admin seeded");
     let mut router = mount_web(
@@ -794,6 +861,10 @@ async fn serve_once(
     // The handover: the listeners serving the startup answers serve the
     // lifetime's router from the next request on, and HTTPS starts with it.
     let app = lifetime_app(router, &wired.base_url, https_redirect(&wired));
+    // The links an earlier lifetime left for a previous release serving
+    // beside it, gone now that this one takes over; this lifetime's stay
+    // until the next.
+    ferrofin_core::named_configuration_files::remove_links(&config.config_dir, &named_links);
     serving.serve(https_listeners, &app);
     // `ready` is this lifetime's own, so this is its only `set`.
     let _ = ready.set(app);
@@ -1247,9 +1318,7 @@ impl Serving {
                                     request
                                 })
                                 .service(app);
-                            Ok::<_, std::convert::Infallible>(connection_limits::track_requests(
-                                requests, service,
-                            ))
+                            Ok::<_, !>(connection_limits::track_requests(requests, service))
                         }
                     },
                 );
@@ -1392,18 +1461,16 @@ fn listen_addresses(
     network: Option<&ferrofin_networking::NetworkManager>,
     port: u16,
 ) -> Vec<SocketAddr> {
-    let interfaces: Vec<listen::BindInterface> = network
-        .map(|network| {
-            network
-                .get_all_bind_interfaces(false)
-                .into_iter()
-                .map(|interface| listen::BindInterface {
-                    address: interface.address,
-                    index: u32::try_from(interface.index).unwrap_or(0),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let interfaces: Vec<listen::BindInterface> = network.map_or_default(|network| {
+        network
+            .get_all_bind_interfaces(false)
+            .into_iter()
+            .map(|interface| listen::BindInterface {
+                address: interface.address,
+                index: u32::try_from(interface.index).unwrap_or(0),
+            })
+            .collect()
+    });
     listen::plan_addresses(
         config.bind_addr_explicit.then_some(config.bind_addr),
         port,
@@ -1845,6 +1912,41 @@ mod tests {
     use ferrofin_traits::plugins::FileTransformationService;
     use std::sync::Arc;
     use tower::ServiceExt as _;
+
+    /// gl-2053: a save that changes the startup-wizard flag queues a library
+    /// scan, in either direction as upstream's handler does; a save that leaves
+    /// it as recorded, and a named configuration save, queue none.
+    #[test]
+    fn the_wizard_listener_queues_a_scan_only_when_the_flag_changes() {
+        use ferrofin_model::configuration::ServerConfiguration;
+        use ferrofin_traits::configuration::ConfigurationUpdate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let scans = Arc::new(AtomicUsize::new(0));
+        let listener = {
+            let scans = Arc::clone(&scans);
+            super::wizard_change_scan_listener(false, move || {
+                scans.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let save = |completed| {
+            ConfigurationUpdate::Server(Arc::new(ServerConfiguration {
+                is_startup_wizard_completed: completed,
+                ..ServerConfiguration::default()
+            }))
+        };
+        listener(&save(false));
+        assert_eq!(scans.load(Ordering::SeqCst), 0, "unchanged: no scan");
+        listener(&save(true));
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "completed: one scan");
+        listener(&save(true));
+        listener(&ConfigurationUpdate::Named {
+            key: "network".to_owned(),
+            json: "{}".into(),
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "no change since");
+        listener(&save(false));
+        assert_eq!(scans.load(Ordering::SeqCst), 2, "cleared: one more scan");
+    }
 
     /// gl-1123: only an API restart that no signal raced restarts the host and
     /// is announced as `ServerRestarting` (upstream's `ShouldRestart`); a
@@ -2393,8 +2495,8 @@ mod tests {
     struct Upper;
     #[async_trait::async_trait]
     impl ferrofin_traits::plugins::FileTransformer for Upper {
-        async fn transform(&self, _path: &str, contents: String) -> String {
-            contents.to_uppercase()
+        async fn transform(&self, _path: &str, contents: &str) -> Option<String> {
+            Some(contents.to_uppercase())
         }
     }
 
@@ -2402,7 +2504,7 @@ mod tests {
     struct Panics;
     #[async_trait::async_trait]
     impl ferrofin_traits::plugins::FileTransformer for Panics {
-        async fn transform(&self, _path: &str, _contents: String) -> String {
+        async fn transform(&self, _path: &str, _contents: &str) -> Option<String> {
             panic!("a faulty transformation")
         }
     }
@@ -2411,8 +2513,8 @@ mod tests {
     struct Identity;
     #[async_trait::async_trait]
     impl ferrofin_traits::plugins::FileTransformer for Identity {
-        async fn transform(&self, _path: &str, contents: String) -> String {
-            contents
+        async fn transform(&self, _path: &str, _contents: &str) -> Option<String> {
+            None
         }
     }
 

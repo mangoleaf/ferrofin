@@ -47,11 +47,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         # Same master-commit pin as binaries (see the note there).
         with:
-          toolchain: 1.99.1 # = rust-toolchain.toml
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+          toolchain: 1.100.1 # = rust-toolchain.toml
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked check advisories
+      # No advisory database covers the libjpeg-turbo the build links (scripts/libjpeg-turbo.sh):
+      # its security fixes are announced in its releases' change logs. A release newer than the
+      # pin is flagged here, and RELEASE.md (step 1) says what to read before tagging.
+      - name: note a libjpeg-turbo release newer than the pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=$(sed -n 's/^VERSION=//p' scripts/libjpeg-turbo.sh)
+          # A failed lookup is a notice too, never a failed job: this step decides nothing.
+          latest=$(gh api repos/libjpeg-turbo/libjpeg-turbo/releases/latest --jq .tag_name) || latest=
+          echo "libjpeg-turbo: pinned $pinned, latest release ${latest:-not found}"
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read libjpeg-turbo's latest release: compare it with the pinned $pinned by hand (RELEASE.md, step 1)"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::libjpeg-turbo $latest is out and the build pins $pinned: read its change log before tagging (RELEASE.md, step 1)"
+          fi
 
   # ── the manual gate: derive next version, tag, push (mirrors create-release) ──
   create-release:
@@ -143,7 +159,7 @@ jobs:
           tags: ferrofin:audit # local only; what is pushed has no tag until docker-image
           build-args: |
             SERVICE_VERSION=${{ github.ref_name }}
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22.2
       - name: audit the image's binary
@@ -188,6 +204,8 @@ jobs:
           # libx264), never Debian's — owner rule.
           docker exec smoke ffmpeg -version | head -1 | tee ffmpeg.txt
           grep -qi jellyfin ffmpeg.txt || { echo "ffmpeg in the image is not jellyfin-ffmpeg"; exit 1; }
+          docker exec smoke test -s /usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt \
+            || { echo "the image ships no third-party notices"; exit 1; }
           docker rm -f smoke
       # Upgrade check: a populated install of the PREVIOUS release and of v1.0.0, the oldest,
       # must keep its user data under this one. v1.0.0 shipped with a modified released
@@ -295,7 +313,8 @@ jobs:
         include:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu, cross: true }
-          - { os: macos-latest,   target: aarch64-apple-darwin,     experimental: true }
+          - { os: macos-latest,   target: aarch64-apple-darwin,     experimental: true, deployment_target: "11.0" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin,      experimental: true, deployment_target: "10.12" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   experimental: true }
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
@@ -317,29 +336,69 @@ jobs:
           fetch-depth: 0 # the .deb's changelog is rendered from history + tags
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         # A master commit, deliberately without a ref comment: dtolnay rebuilds
-        # the 1.99.1 branch on every master merge (orphaning its SHAs) and moves
+        # the 1.100.1 branch on every master merge (orphaning its SHAs) and moves
         # master and v1, so any ref named here goes stale. The input picks Rust.
         with:
-          toolchain: 1.99.1 # = rust-toolchain.toml
+          toolchain: 1.100.1 # = rust-toolchain.toml
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: ${{ matrix.target }}
           lookup-only: true # release builds never write the cache (poisoning surface)
       # Every binary carries its crate list for `cargo audit bin` (audit-binaries checks it);
-      # the same version as the Dockerfile's.
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      # the same version as the Dockerfile's. At least 0.7.8: on Windows, Cargo 1.100 passes the
+      # server's rustc arguments in an argfile, which 0.7.7 does not read, so it embedded no record
+      # (gl-2081).
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-auditable@0.7.7
+          tool: cargo-auditable@0.7.8
+      # cargo-about writes the third-party notices every archive and the .deb ship; the version ci.yml
+      # and the Dockerfile install, built from crates.io as ci.yml does (see the note there).
+      - run: cargo install --locked --features cli cargo-about@0.9.3 # the binary needs `cli`
+      # scripts/libjpeg-turbo.sh (below) builds libjpeg-turbo with cmake (on the macOS and
+      # Windows images already). Its x86-64 SIMD is assembled with nasm, which the script
+      # makes a hard requirement; aarch64 uses Neon intrinsics.
+      - if: contains(matrix.target, 'linux')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake nasm
+      - if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - if: matrix.target == 'x86_64-apple-darwin'
+        run: brew install nasm
       # Linux builds use zig as the C toolchain, linked against GLIBC_FLOOR (the
       # aarch64 cross-build also needs it for the C in bundled SQLite and aws-lc-sys).
+      # Before each build, scripts/libjpeg-turbo.sh builds the libjpeg-turbo the binary
+      # links, from the official release it pins and checks: with the same zig and glibc
+      # floor on Linux, and with the runner's compiler elsewhere.
       - if: contains(matrix.target, 'linux')
         run: |
           # The pair v1.3.2's aarch64 build used; move both together, deliberately.
           pip install cargo-zigbuild==0.23.4 ziglang==0.16.0
+          target="${{ matrix.target }}"
+          scripts/libjpeg-turbo.sh --zig-target "${target/-unknown/}.$GLIBC_FLOOR"
           cargo auditable zigbuild --locked --release -p ferrofin-server --target "${{ matrix.target }}.$GLIBC_FLOOR"
       - if: ${{ !contains(matrix.target, 'linux') }}
-        run: cargo auditable build --locked --release -p ferrofin-server --target ${{ matrix.target }}
+        shell: bash # the script is bash; Windows' default shell is PowerShell
+        run: |
+          # cmake reads the variable: the library is built for the oldest macOS that Rust's target
+          # runs on (`rustc --print deployment-target`: 11.0 for aarch64, 10.12 for x86_64), which
+          # each macOS row's deployment_target carries, not for the runner's own. Nothing reads it
+          # on Windows, and the cargo build below does not get it.
+          MACOSX_DEPLOYMENT_TARGET=${{ matrix.deployment_target }} scripts/libjpeg-turbo.sh
+          cargo auditable build --locked --release -p ferrofin-server --target ${{ matrix.target }}
+      # What ships must link the pinned libjpeg-turbo, whatever the runner offered.
+      - name: check the linked libjpeg-turbo
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/ferrofin-server"
+          [ -x "$bin" ] || bin="$bin.exe"
+          scripts/libjpeg-turbo.sh --check "$bin"
+      # target/THIRD-PARTY-NOTICES.txt, for the .deb and the archive (the image writes its own).
+      - name: third-party notices
+        shell: bash
+        run: scripts/third-party-notices.sh
       # The .deb depends on jellyfin-ffmpeg8 + jellyfin-web (the same runtime the
       # image bundles); package metadata and contents live in the server manifest.
       - name: build the Debian package
@@ -366,8 +425,13 @@ jobs:
           [ "$deb" = "dist/ferrofin_${version}_$(dpkg-deb -f "$deb" Architecture).deb" ] \
             && [ "$(dpkg-deb -f "$deb" Version)" = "$version" ] \
             || { echo "expected version $version, got $deb ($(dpkg-deb -f "$deb" Version))"; exit 1; }
-          dpkg-deb -c "$deb" | grep -q ' \./usr/share/doc/ferrofin/copyright$' \
+          # List once: a `dpkg-deb -c | grep -q` fails under pipefail when grep stops
+          # reading before tar's last write (v1.6.0's first tag run).
+          listing=$(dpkg-deb -c "$deb")
+          grep -q ' \./usr/share/doc/ferrofin/copyright$' <<< "$listing" \
             || { echo "$deb ships no copyright file"; exit 1; }
+          grep -q ' \./usr/share/doc/ferrofin/THIRD-PARTY-NOTICES\.txt$' <<< "$listing" \
+            || { echo "$deb ships no third-party notices"; exit 1; }
       # Install it the way a user will: Jellyfin's apt repository first, then
       # the package, which must pull jellyfin-ffmpeg8 + jellyfin-web, create the
       # service user, and boot against jellyfin-ffmpeg (libfdk_aac present).
@@ -378,6 +442,9 @@ jobs:
           set -eu
           docker run --rm -v "$PWD/dist:/dist:ro" debian:trixie-slim bash -eu -c '
             export DEBIAN_FRONTEND=noninteractive
+            # The slim image makes dpkg skip /usr/share/doc except the copyright files; Debian
+            # itself unpacks them, and the notices check below needs them.
+            rm -f /etc/dpkg/dpkg.cfg.d/docker
             apt-get update -qq
             apt-get install -y -qq ca-certificates curl gnupg >/dev/null
             curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key \
@@ -396,6 +463,7 @@ jobs:
             su -s /bin/sh ferrofin -c "test -r /etc/ferrofin/config.toml && test ! -w /etc/ferrofin/config.toml"
             su -s /bin/sh nobody -c "test ! -r /etc/ferrofin/config.toml"
             test -f /lib/systemd/system/ferrofin.service
+            test -s /usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt
             su -s /bin/sh ferrofin -c "FERROFIN_FFMPEG_PATH=/usr/lib/jellyfin-ffmpeg/ffmpeg \
               FERROFIN_WEB_DIR=/usr/share/jellyfin/web \
               /usr/bin/ferrofin-server --config /etc/ferrofin/config.toml --bind 127.0.0.1 --port 8096" \
@@ -443,7 +511,8 @@ jobs:
           set -eu
           name="ferrofin-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp LICENSE README.md "dist/$name/"
+          # The licenses of the binary: Ferrofin's own, and the third-party code it is built from.
+          cp LICENSE README.md contrib/debian/copyright target/THIRD-PARTY-NOTICES.txt "dist/$name/"
           case "${{ matrix.target }}" in
             *windows*) cp "target/${{ matrix.target }}/release/ferrofin-server.exe" "dist/$name/"
                        (cd dist && 7z a -bd "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > "$name.zip.sha256") ;;
@@ -478,7 +547,7 @@ jobs:
           pattern: ferrofin-*
           path: dist
           merge-multiple: true
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22.2 # = docker-image-arch's; scripts/audit-bin.py relies on its behaviour
       - name: audit every binary

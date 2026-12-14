@@ -35,7 +35,7 @@ pub const TEST_FIXTURE_WAT: &str = include_str!("test_fixture.wat");
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tracing::{error, info, warn};
@@ -136,6 +136,10 @@ pub struct WasmSettings {
     /// run every surface it declares, gated on and fed the compiled-in
     /// plugin's flag and configuration, while invisible on `/Plugins`.
     pub reserved_ids: Vec<Uuid>,
+    /// Files an uninstall marked for deletion that the start could not
+    /// delete (not a knob: the composition root fills it). None is loaded,
+    /// as upstream skips a plugin whose status is `Deleted`.
+    pub skipped_files: Vec<std::path::PathBuf>,
 }
 
 impl Default for WasmSettings {
@@ -152,6 +156,7 @@ impl Default for WasmSettings {
             subtitle_extract_mb: 10,
             private_http_allow: Vec::new(),
             reserved_ids: Vec::new(),
+            skipped_files: Vec::new(),
         }
     }
 }
@@ -162,6 +167,13 @@ impl WasmSettings {
     #[must_use]
     pub fn with_reserved_ids(mut self, ids: impl IntoIterator<Item = Uuid>) -> Self {
         self.reserved_ids = ids.into_iter().collect();
+        self
+    }
+
+    /// Never loads `files` (see [`skipped_files`](Self::skipped_files)).
+    #[must_use]
+    pub fn with_skipped_files(mut self, files: Vec<std::path::PathBuf>) -> Self {
+        self.skipped_files = files;
         self
     }
 
@@ -265,15 +277,13 @@ impl WasmSettings {
             event_queue_capacity: event_queue_capacity
                 .filter(|&v| v > 0)
                 .unwrap_or(d.event_queue_capacity),
-            private_http_allow: private_http_allow
-                .map(|s| {
-                    s.split(',')
-                        .map(str::trim)
-                        .filter(|e| !e.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            private_http_allow: private_http_allow.map_or_default(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
             // The remaining caps resolve through their `with_*` builders.
             ..d
         }
@@ -314,17 +324,21 @@ pub struct LoadedPlugin {
     /// grant supersedes declared egress, exactly as in `http-fetch`).
     private_http_allowed: bool,
     runtime: RuntimeHandle,
-    /// Short-lived enabled-flag snapshot for the event fan-out. Events fire
-    /// often (`PlaybackProgress` per session per tick); without this each one
-    /// would spawn a task and read the plugin manager just to decide whether
-    /// to deliver. The TTL only delays a dashboard toggle taking effect on
-    /// event delivery — never correctness (events are droppable hints).
-    enabled_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    /// Short-lived snapshot of the enabled flag and configuration for the
+    /// event fan-out. Events fire often (`PlaybackProgress` per session per
+    /// tick); without this each one would spawn a task and read the plugin
+    /// manager just to decide whether to deliver. The TTL only delays a
+    /// dashboard change taking effect on event delivery — never correctness
+    /// (events are droppable hints). The configuration is shared, not copied,
+    /// by every event delivered in the window.
+    event_cache: std::sync::Mutex<Option<(std::time::Instant, bool, Arc<str>)>>,
 }
 
-/// How long the event fan-out trusts a cached enabled flag before refreshing
-/// — the same seconds-scale window as the metadata gate cache.
-const EVENT_ENABLED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the event fan-out trusts a cached snapshot before refreshing
+/// — the same seconds-scale window as the metadata gate cache. A saved
+/// configuration reaches `on-event` within this window plus the time the
+/// event waits in the plugin's queue (the snapshot is taken when it is queued).
+const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoadedPlugin {
     /// Drives `run-task` directly with an empty config snapshot, bypassing
@@ -353,21 +367,21 @@ impl LoadedPlugin {
             .map_err(|err| err.to_string())
     }
 
-    /// The cached enabled flag if it is still fresh, else `None` (caller must
-    /// refresh from the plugin manager).
-    fn cached_enabled(&self) -> Option<bool> {
-        self.enabled_cache
+    /// The cached enabled flag and configuration if still fresh, else `None`
+    /// (caller must refresh from the plugin manager).
+    fn cached_event_state(&self) -> Option<(bool, Arc<str>)> {
+        self.event_cache
             .lock()
-            .expect("enabled cache lock poisoned")
-            .and_then(|(at, enabled)| (at.elapsed() < EVENT_ENABLED_CACHE_TTL).then_some(enabled))
+            .expect("event cache lock poisoned")
+            .as_ref()
+            .filter(|(at, _, _)| at.elapsed() < EVENT_CACHE_TTL)
+            .map(|(_, enabled, config)| (*enabled, Arc::clone(config)))
     }
 
-    /// Records a freshly-read enabled flag.
-    fn store_enabled(&self, enabled: bool) {
-        *self
-            .enabled_cache
-            .lock()
-            .expect("enabled cache lock poisoned") = Some((std::time::Instant::now(), enabled));
+    /// Records a freshly-read enabled flag and configuration.
+    fn store_event_state(&self, enabled: bool, config: Arc<str>) {
+        *self.event_cache.lock().expect("event cache lock poisoned") =
+            Some((std::time::Instant::now(), enabled, config));
     }
 }
 
@@ -396,7 +410,8 @@ impl WasmPluginHost {
     /// world version, reports an invalid descriptor, or duplicates an id is
     /// **skipped with an `error!`** — one bad file never blocks the server
     /// or the other plugins. With no `*.wasm` file it builds nothing: no
-    /// engine, no epoch-ticker thread, no guest HTTP clients.
+    /// engine, no epoch-ticker thread, no guest HTTP clients. A file in
+    /// [`WasmSettings::skipped_files`] is not loaded at all.
     ///
     /// It also removes the segment cache (`{id}.segments/`) of every plugin
     /// not installed, unless the directory could not be listed or a file
@@ -424,6 +439,7 @@ impl WasmPluginHost {
                 })
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|ext| ext == "wasm"))
+                .filter(|p| !settings.skipped_files.contains(p))
                 .collect(),
             // A missing directory is the normal no-plugins state; anything
             // else (permissions, I/O) must not masquerade as it.
@@ -689,17 +705,18 @@ impl WasmPluginHost {
                         if plugin.runtime.is_dead() {
                             return consumer_done();
                         }
-                        // Fast path: a fresh enabled flag needs no manager read
+                        // Fast path: a fresh snapshot needs no manager read
                         // and no spawn — deliver (or skip) synchronously. This
                         // is what most events hit.
-                        if let Some(enabled) = plugin.cached_enabled() {
+                        if let Some((enabled, config)) = plugin.cached_event_state() {
                             if enabled {
-                                plugin.runtime.deliver_event(event_name, payload);
+                                plugin.runtime.deliver_event(event_name, payload, config);
                             }
                             return consumer_done();
                         }
-                        // Slow path (once per TTL): refresh the flag off-thread
-                        // (the manager call is async), cache it, then deliver.
+                        // Slow path (once per TTL): refresh the snapshot
+                        // off-thread (the manager calls are async), cache it,
+                        // then deliver.
                         let plugin = Arc::clone(&plugin);
                         let plugin_manager = Arc::clone(&plugin_manager);
                         let payload = payload.to_owned();
@@ -708,9 +725,20 @@ impl WasmPluginHost {
                                 plugin_manager.get_plugin(plugin.descriptor.id).await,
                                 Ok(Some(descriptor)) if descriptor.enabled
                             );
-                            plugin.store_enabled(enabled);
+                            let config: Arc<str> = if enabled {
+                                plugin_manager
+                                    .get_plugin_configuration(plugin.descriptor.id)
+                                    .await
+                                    .map_or_else(
+                                        |_| Arc::from("{}"),
+                                        |bytes| String::from_utf8_lossy(&bytes).into(),
+                                    )
+                            } else {
+                                Arc::from("{}")
+                            };
+                            plugin.store_event_state(enabled, Arc::clone(&config));
                             if enabled {
-                                plugin.runtime.deliver_event(event_name, &payload);
+                                plugin.runtime.deliver_event(event_name, &payload, config);
                             }
                         });
                         // Plugin delivery is best-effort and must never hold up
@@ -1109,8 +1137,22 @@ fn load_one(
         egress,
         private_http_allowed,
         runtime,
-        enabled_cache: std::sync::Mutex::new(None),
+        event_cache: std::sync::Mutex::new(None),
     })
+}
+
+/// Epoch-ticker threads whose loop has not ended, that is whose engine may
+/// still be alive.
+static LIVE_EPOCH_TICKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many epoch-ticker threads in this process have not yet found their
+/// engine gone: a test seam for `tests/idle_host.rs`. Counted from before
+/// each thread starts, where sampling `/proc/self/task` can miss one (a
+/// thread that exits mid-listing hides the one after it). Not a public API.
+#[doc(hidden)]
+#[must_use]
+pub fn live_epoch_tickers_for_test() -> usize {
+    LIVE_EPOCH_TICKERS.load(Ordering::Relaxed)
 }
 
 /// Builds the shared wasm runtime pieces: an epoch-ticked engine (weak-held
@@ -1136,8 +1178,9 @@ fn build_runtime_parts(
     // engine and its compiled code forever.
     {
         let engine = engine.weak();
+        // Counted before the thread exists, so no reader can miss it.
+        LIVE_EPOCH_TICKERS.fetch_add(1, Ordering::Relaxed);
         std::thread::Builder::new()
-            // tests/idle_host.rs finds the ticker by this name.
             .name("wasm-epoch-ticker".to_owned())
             .spawn(move || {
                 loop {
@@ -1147,6 +1190,10 @@ fn build_runtime_parts(
                     };
                     engine.increment_epoch();
                 }
+                LIVE_EPOCH_TICKERS.fetch_sub(1, Ordering::Relaxed);
+            })
+            .inspect_err(|_| {
+                LIVE_EPOCH_TICKERS.fetch_sub(1, Ordering::Relaxed);
             })
             .expect("spawning the wasm epoch ticker cannot fail");
     }
@@ -1227,6 +1274,7 @@ fn config_pages_for(
             name: page.name.clone(),
             bytes: page.content.clone(),
             enable_in_main_menu: page.enable_in_main_menu,
+            content_type: None,
         })
         .collect();
     if kept.is_empty() {
@@ -1297,6 +1345,7 @@ fn fallback_config_page(descriptor: &PluginDescriptor) -> PluginConfigPage {
         name: format!("wasm-settings-{id}"),
         bytes: html.into_bytes(),
         enable_in_main_menu: false,
+        content_type: None,
     }
 }
 
@@ -1667,7 +1716,7 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
                 // scan — same rule as every other plugin offer.
                 Err(reason) => warn!(
                     plugin = %self.plugin.descriptor.id,
-                    item = %item.item_id,
+                    item_id = %item.item_id,
                     kind = ?kind,
                     reason,
                     "wasm plugin artwork candidate refused/failed; skipping"
@@ -1697,20 +1746,25 @@ struct LiteralTransform {
     warned: AtomicBool,
 }
 
-#[async_trait]
-impl ferrofin_traits::plugins::FileTransformer for LiteralTransform {
-    async fn transform(&self, path: &str, contents: String) -> String {
-        // Checked per serve, like the host's other surfaces: Disable or
-        // uninstall stops the injection at once, and Enable starts it.
-        let enabled = self
-            .plugins
+impl LiteralTransform {
+    /// Whether its plugin is installed and enabled. Checked per serve, like
+    /// the host's other surfaces: Disable or uninstall stops the injection at
+    /// once, and Enable starts it.
+    async fn enabled(&self) -> bool {
+        self.plugins
             .get_plugin(self.plugin)
             .await
             .ok()
             .flatten()
-            .is_some_and(|d| d.enabled);
-        if !enabled {
-            return contents;
+            .is_some_and(|d| d.enabled)
+    }
+}
+
+#[async_trait]
+impl ferrofin_traits::plugins::FileTransformer for LiteralTransform {
+    async fn transform(&self, path: &str, contents: &str) -> Option<String> {
+        if !self.enabled().await {
+            return None;
         }
         // Output is bounded, not just input: a common `search` with a large
         // `replace` multiplies the file, recomputed on every anonymous /web
@@ -1733,9 +1787,15 @@ impl ferrofin_traits::plugins::FileTransformer for LiteralTransform {
                      serving it unchanged"
                 );
             }
-            return contents;
+            return None;
         }
-        contents.replace(&self.search, &self.replace)
+        Some(contents.replace(&self.search, &self.replace))
+    }
+
+    /// A disabled or uninstalled plugin's transform changes nothing, so the
+    /// files it matches are served from disk instead of the pipeline.
+    async fn would_transform(&self, _path: &str) -> bool {
+        self.enabled().await
     }
 }
 
@@ -2157,7 +2217,7 @@ impl WasmMediaAnalysisTask {
                         // library size); one aggregated warn per pass.
                         tracing::debug!(
                             plugin = plugin.descriptor.name,
-                            item = %entity.id,
+                            item_id = %entity.id,
                             error = %e,
                             "scan-media failed for one item (offered once; not retried)"
                         );
@@ -2385,26 +2445,33 @@ mod tests {
         let injected = "<script></script></head>";
         let ours = transform(id);
         assert_eq!(
-            ours.transform("index.html", "</head>".into()).await,
-            injected
+            ours.transform("index.html", "</head>").await.as_deref(),
+            Some(injected)
         );
+        assert!(ours.would_transform("index.html").await);
         plugins.disable_plugin(id).await.unwrap();
         assert_eq!(
-            ours.transform("index.html", "</head>".into()).await,
-            "</head>",
+            ours.transform("index.html", "</head>").await,
+            None,
             "disabled: served unchanged"
+        );
+        assert!(
+            !ours.would_transform("index.html").await,
+            "disabled: the file skips the pipeline"
         );
         plugins.enable_plugin(id).await.unwrap();
         assert_eq!(
-            ours.transform("index.html", "</head>".into()).await,
-            injected
+            ours.transform("index.html", "</head>").await.as_deref(),
+            Some(injected)
         );
+        assert!(ours.would_transform("index.html").await);
         let gone = transform(Uuid::from_u128(8));
         assert_eq!(
-            gone.transform("index.html", "</head>".into()).await,
-            "</head>",
+            gone.transform("index.html", "</head>").await,
+            None,
             "uninstalled (unknown to the manager): served unchanged"
         );
+        assert!(!gone.would_transform("index.html").await);
     }
 
     #[tokio::test]
@@ -2429,7 +2496,7 @@ mod tests {
         // A common search amplified by a large replace: 1000 matches × ~1 KiB.
         let file = "<".repeat(1000);
         let amplifier = transform("<", "x".repeat(1024));
-        assert_eq!(amplifier.transform("index.html", file.clone()).await, file);
+        assert_eq!(amplifier.transform("index.html", &file).await, None);
         assert!(
             amplifier.warned.load(Ordering::Relaxed),
             "the skip is logged"
@@ -2438,12 +2505,15 @@ mod tests {
         let insert = "y".repeat(MAX_TRANSFORM_TEXT);
         let injector = transform("</head>", format!("{insert}</head>"));
         assert_eq!(
-            injector.transform("index.html", "</head>".into()).await,
-            format!("{insert}</head>")
+            injector.transform("index.html", "</head>").await,
+            Some(format!("{insert}</head>"))
         );
         // Shrinking or same-size rewrites are never capped.
         let shrinker = transform("<", String::new());
-        assert_eq!(shrinker.transform("index.html", file).await, "");
+        assert_eq!(
+            shrinker.transform("index.html", &file).await.as_deref(),
+            Some("")
+        );
     }
 
     fn descriptor() -> PluginDescriptor {

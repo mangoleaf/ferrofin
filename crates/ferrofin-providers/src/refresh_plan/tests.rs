@@ -49,6 +49,7 @@ fn video() -> FileFacts {
         probe: ProbeKind::Video { file_or_iso: true },
         sidecars_changed: false,
         lyrics_changed: false,
+        timestamp_unprobed: false,
         local_metadata: None,
         supports_cumulative_run_time: false,
         is_shortcut: false,
@@ -58,6 +59,50 @@ fn video() -> FileFacts {
         path_rebased: false,
         locations_changed: false,
     }
+}
+
+/// A stored local TS/M2TS video whose probe predates the stored `Timestamp`
+/// (gl-2040) is re-probed, as the probe's other change monitors re-probe: a
+/// video file, not a disc placeholder, on the file protocol and not a
+/// shortcut. Once it holds the key (a value, or the null an unreadable header
+/// stores) the fact is false and nothing fires.
+#[rstest]
+#[case::video_file(ProbeKind::Video { file_or_iso: true }, true, false, false, true)]
+#[case::placeholder(ProbeKind::Video { file_or_iso: true }, true, true, false, false)]
+#[case::not_a_file(ProbeKind::Video { file_or_iso: true }, false, false, false, false)]
+#[case::shortcut(ProbeKind::Video { file_or_iso: true }, true, false, true, false)]
+#[case::audio(ProbeKind::Audio, true, false, false, false)]
+fn a_ts_video_probed_before_its_timestamp_was_stored_is_reprobed(
+    #[case] probe: ProbeKind,
+    #[case] is_file_protocol: bool,
+    #[case] is_placeholder: bool,
+    #[case] is_shortcut: bool,
+    #[case] probes: bool,
+) {
+    let opts = MetadataRefreshOptions::default();
+    let fs = FileFacts {
+        probe,
+        is_file_protocol,
+        is_placeholder,
+        is_shortcut,
+        timestamp_unprobed: true,
+        ..video()
+    };
+    let p = plan(Some(&current()), &fs, &opts);
+    assert_eq!(p.probe, probes);
+    assert_eq!(
+        p.reason,
+        if probes {
+            RefreshReason::Timestamp
+        } else {
+            RefreshReason::Unchanged
+        }
+    );
+    let probed = FileFacts {
+        timestamp_unprobed: false,
+        ..fs
+    };
+    assert!(!plan(Some(&current()), &probed, &opts).probe);
 }
 
 fn options(meta: MetadataRefreshMode, image: MetadataRefreshMode) -> MetadataRefreshOptions {
@@ -843,6 +888,7 @@ fn test_item_fs() -> FileFacts {
         probe: ProbeKind::None,
         sidecars_changed: false,
         lyrics_changed: false,
+        timestamp_unprobed: false,
         local_metadata: None,
         supports_cumulative_run_time: false,
         is_shortcut: false,
@@ -1133,6 +1179,7 @@ fn every_reason_has_a_distinct_log_name() {
         RefreshReason::LocalMetadata,
         RefreshReason::Sidecars,
         RefreshReason::Lyrics,
+        RefreshReason::Timestamp,
         RefreshReason::MissingMediaInfo,
         RefreshReason::Backfill,
         RefreshReason::Unchanged,
