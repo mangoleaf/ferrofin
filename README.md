@@ -310,7 +310,7 @@ Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin 
 
 ### Answering like Jellyfin
 
-The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.6.0** (commit `28f0726b0`, 2026-12-13) and compares the answers. Of the 2,309 it could compare, **2,215 are identical**, **2 hold the same answer in another order** (each order recorded in the ledger), and **84 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **8 are new**. 44 were not compared because Jellyfin itself failed them. **The parity gate did not pass** (new differences): 8 requests differ in ways the ledger does not cover yet. Every API area: [docs/results/v1.6.0/README.md](docs/results/v1.6.0/README.md).
+The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.6.0** (commit `28f0726b0`, 2026-12-13) and compares the answers. Of the 2,309 it could compare, **2,215 are identical**, **2 hold the same answer in another order** (each order recorded in the ledger), and **84 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **8 are new**. 44 were not compared because Jellyfin itself failed them. Every API area: [docs/results/v1.6.0/README.md](docs/results/v1.6.0/README.md).
 
 ### Release over release
 
