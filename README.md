@@ -19,8 +19,13 @@ Ferrofin speaks the **same HTTP API** as [Jellyfin](https://github.com/jellyfin/
 existing Jellyfin clients (the web UI and native TV/mobile apps such as Swiftfin, Findroid, and
 Wolphin) connect to it **unchanged**. A client only ever sees an HTTP endpoint; it cannot tell
 the server is Rust. Point Ferrofin at an existing Jellyfin database and it adopts it in place
-(back up first). To go back, an export writes a copy that Jellyfin 12.4 starts on
-([Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin)).
+(back up first).
+
+**New in v1.6.0: export to Jellyfin.** `ferrofin-server export-jellyfin` writes a copy of
+your Ferrofin data that Jellyfin 12.4 starts on, with your accounts and passwords, watch state,
+playlists, collections, libraries and settings. Before, going back meant restoring the backup
+taken before the switch and losing everything done in Ferrofin since. See
+[Export to Jellyfin](#export-to-jellyfin).
 
 Ferrofin is an independent project. It is not affiliated with or endorsed by the Jellyfin
 project. It exists because of the work of the Jellyfin team and contributors: the API it speaks,
@@ -29,6 +34,7 @@ the clients that connect to it, and the server code it ports. Thank you.
 - **Want to try it?** → [Quickstart](#quickstart)
 - **Coming from Jellyfin?** → [Migrating from Jellyfin](#migrating-from-jellyfin) (read the
   backup warning first)
+- **Exporting to Jellyfin?** → [Export to Jellyfin](#export-to-jellyfin) (new in v1.6.0)
 - **What actually works?** → [Feature status](docs/FEATURES.md)
 - **Want to contribute?** → [CONTRIBUTING.md](CONTRIBUTING.md)
 
@@ -44,6 +50,10 @@ the clients that connect to it, and the server code it ports. Thank you.
 - **Drop-in compatible.** Same API contract, same on-disk database format (pinned to
   Jellyfin 12.0), same password hashes. Adopt an existing Jellyfin 10.11.8–10.11.11,
   12.0.0, 12.1.0, 12.2.0, 12.3.0 or 12.4.0 library with no re-scan; see [supported and tested versions](gates/adoption/README.md#supported-and-tested-versions).
+- **Export to Jellyfin.** New in v1.6.0: an export turns Ferrofin's data into a directory
+  that Jellyfin 12.4 starts on, keeping what you did in Ferrofin: accounts, watch state,
+  playlists, collections and libraries. A gate tests it on 22 synthetic libraries before every
+  release. See [Export to Jellyfin](#export-to-jellyfin).
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
@@ -205,20 +215,33 @@ support for every 10.11.x or 12.x release.
 >
 > Follow the [migration procedure](docs/INSTALL.md#migrate-an-existing-jellyfin-installation)
 > for copying, startup verification, and rollback.
->
-> **Going back to Jellyfin.** Stop Ferrofin and run
-> `ferrofin-server export-jellyfin --out <dir>`. It copies the data directory, without changing it, into a new directory that
-> Jellyfin 12.4's docker image starts on: accounts with their passwords, watch state,
-> playlists, collections, libraries and settings, and a loss report of what it leaves behind:
-> Ferrofin's own data and settings. Install Jellyfin's .NET plugins again from its catalogue.
-> Before every release a gate takes 22 synthetic libraries through it and checks that
-> Jellyfin answers as Ferrofin did; a real library, any other Jellyfin release and any layout
-> but the docker image's are not tested. Restoring the backup instead gives you Jellyfin as
-> it was before the switch, without anything done in Ferrofin since. The steps and the
-> limits: [Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin).
 
 Existing Ferrofin databases upgrade in place across releases; steps that need operator
 action are listed in [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
+### Export to Jellyfin
+
+New in v1.6.0. Stop Ferrofin and run:
+
+```bash
+ferrofin-server export-jellyfin --out <dir>
+```
+
+It copies the data directory, without changing it, into a new directory that Jellyfin 12.4's
+docker image starts on: accounts with their passwords, watch state, playlists, collections,
+libraries, settings and artwork. A loss report lists what it leaves behind: Ferrofin's own data
+and settings. Install Jellyfin's .NET plugins again from its catalogue.
+
+Before this release the only way back was the backup taken before adoption, which gives you
+Jellyfin as it was before the switch, without anything done in Ferrofin since. Restore that
+backup instead when you need a Jellyfin release other than 12.4 or a layout other than its
+docker image's.
+
+Before every release, a [gate](gates/roundtrip/README.md) takes 22 synthetic
+libraries through the export and checks that Jellyfin 12.4 answers as Ferrofin did. A real
+library, any other Jellyfin release and any layout but the docker image's are not tested. The
+steps for Docker, the package and Kubernetes, and every limit:
+[Going back to Jellyfin](docs/INSTALL.md#going-back-to-jellyfin).
 
 ### Items whose files are gone (10.11 databases)
 
@@ -236,46 +259,48 @@ details are in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 ## Results
 
 <!-- BEGIN GENERATED RESULTS — do not edit by hand. Regenerate with: make publish-results (gates/publish.py) -->
+> Measured before the v1.6.0 tag: results below come from commit `28f0726b0`, not the tag's (`15e94940c8c0`). Each section names the commit it measured.
+
 ### Speed and memory against Jellyfin
 
-Ferrofin **v1.5.0** against **Jellyfin 12.4.0**: the median of 3 runs on one host (32 cores, 125 GiB), each server alone in its container, over the same library (3,001 movies, 250 series, 7,490 episodes, 50 HDR videos), 2026-11-08. One host and one library: other hardware and libraries give other numbers.
+Ferrofin **v1.6.0** against **Jellyfin 12.4.0**: the median of 3 runs on one host (32 cores, 125 GiB), each server alone in its container, over the same library (3,001 movies, 250 series, 7,490 episodes, 50 HDR videos), 2026-12-13. One host and one library: other hardware and libraries give other numbers.
 
-**13.0× faster cold start** · **2.6–5.2× the speed on 5 screens at 5 screens/s** · **2.4× lighter peak memory under load** · **2.1× lighter idle memory**
+**13.2× faster cold start** · **2.6–5.3× the speed on 5 screens at 5 screens/s** · **3.4× lighter peak memory under load** · **3.1× lighter idle memory**
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.5.0/screens-loaded-dark.svg">
-  <img alt="Screens at 5 screens/s (loaded): p50 latency: Ferrofin against Jellyfin 12.4.0 on 5 comparable cells, as fast or faster on 5; from 2.6× faster to 5.2× faster." src="docs/results/v1.5.0/screens-loaded.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.0/screens-loaded-dark.svg">
+  <img alt="Screens at 5 screens/s (loaded): p50 latency: Ferrofin against Jellyfin 12.4.0 on 5 comparable cells, as fast or faster on 5; from 2.6× faster to 5.3× faster." src="docs/results/v1.6.0/screens-loaded.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.5.0/startup-dark.svg">
-  <img alt="Time to first screen: speed-up: Ferrofin against Jellyfin 12.4.0 on 3 comparable cells, as fast or faster on 3; from 2.0× faster to 13.0× faster." src="docs/results/v1.5.0/startup.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.0/startup-dark.svg">
+  <img alt="Time to first screen: speed-up: Ferrofin against Jellyfin 12.4.0 on 3 comparable cells, as fast or faster on 3; from 2.5× faster to 13.2× faster." src="docs/results/v1.6.0/startup.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.5.0/memory-dark.svg">
-  <img alt="Memory: Ferrofin against Jellyfin 12.4.0 on 2 comparable cells, as fast or faster on 2; from 2.1× lighter to 2.4× lighter." src="docs/results/v1.5.0/memory.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.0/memory-dark.svg">
+  <img alt="Memory: Ferrofin against Jellyfin 12.4.0 on 2 comparable cells, as fast or faster on 2; from 3.1× lighter to 3.4× lighter." src="docs/results/v1.6.0/memory.svg">
 </picture>
 
-Not compared in this release, because the two servers did different work there or the evidence is incomplete: the search screen, the search endpoints, the image endpoints, CPU per screen. The search screen therefore has no comparison yet.
+Not compared in this release, because the two servers did different work there or the evidence is incomplete: the search screen, the search endpoints, CPU per screen. The search screen therefore has no comparison yet.
 
-Measured from commit `961c0b412`. Every graph and table, the withheld cells and the sources: [docs/results/v1.5.0/README.md](docs/results/v1.5.0/README.md); every number with its range: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Measured from commit `28f0726b0`. Every graph and table, the withheld cells and the sources: [docs/results/v1.6.0/README.md](docs/results/v1.6.0/README.md); every number with its range: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ### Adopting an existing Jellyfin database
 
-Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.5.0** (commit `961c0b412329`, 2026-11-08): **21 of 21 passed**. See [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.5.0/README.md](docs/results/v1.5.0/README.md).
+Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.6.0** (commit `28f0726b0ac3`, 2026-12-13): **21 of 21 passed**. See [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.6.0/README.md](docs/results/v1.6.0/README.md).
 
 ### Answering like Jellyfin
 
-The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.5.0** (commit `961c0b412`, 2026-11-08) and compares the answers. Of the 2,307 it could compare, **2,198 are identical**, **1 hold the same answer in another order** (each order recorded in the ledger), and **107 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **1 is new**. 46 were not compared because Jellyfin itself failed them. **The parity gate did not pass** (new differences): 1 request differs in ways the ledger does not cover yet. Every API area: [docs/results/v1.5.0/README.md](docs/results/v1.5.0/README.md).
+The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.6.0** (commit `28f0726b0`, 2026-12-13) and compares the answers. Of the 2,309 it could compare, **2,215 are identical**, **2 hold the same answer in another order** (each order recorded in the ledger), and **84 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **8 are new**. 44 were not compared because Jellyfin itself failed them. **The parity gate did not pass** (new differences): 8 requests differ in ways the ledger does not cover yet. Every API area: [docs/results/v1.6.0/README.md](docs/results/v1.6.0/README.md).
 
 ### Release over release
 
-The same headline numbers for every release published so far (v1.4.0, v1.5.0), each against the Jellyfin release it was measured with. Only releases measured on the same host class and fixture are joined by a line.
+The same headline numbers for every release published so far (v1.4.0, v1.5.0, v1.6.0), each against the Jellyfin release it was measured with. Only releases measured on the same host class and fixture are joined by a line.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/results/history-dark.svg">
-  <img alt="Release over release: 2 releases, v1.4.0 to v1.5.0, on 1 host and fixture series; the latest, v1.5.0 against Jellyfin 12.4.0: cold start 250 ms vs 3257 ms, screens at 5 screens/s 6 ms vs 31 ms, peak memory under load 245 MiB vs 598 MiB, idle memory 197 MiB vs 404 MiB." src="docs/results/history.svg">
+  <img alt="Release over release: 3 releases, v1.4.0 to v1.6.0, on 1 host and fixture series; the latest, v1.6.0 against Jellyfin 12.4.0: cold start 250 ms vs 3311 ms, screens at 5 screens/s 9 ms vs 32 ms, peak memory under load 129 MiB vs 445 MiB, idle memory 86.4 MiB vs 270 MiB." src="docs/results/history.svg">
 </picture>
 
 <!-- END GENERATED RESULTS -->
