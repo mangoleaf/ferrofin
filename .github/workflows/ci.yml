@@ -173,7 +173,7 @@ jobs:
       # Pin a release tag (on install-action's main), never a per-tool tag such as
       # @nextest: those commits sit off main and are orphaned when the tag moves,
       # which zizmor reports as an impostor commit.
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: nextest
       # FERROFIN_WASM_GUEST_TESTS=1 builds+runs the real wasm-hello guest so the
@@ -219,7 +219,7 @@ jobs:
         with:
           toolchain: 1.100.1 # = rust-toolchain.toml
       # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.20.2,cargo-machete@0.9.2
       # Each check runs whatever the one before found, so an advisory never hides the rest.
@@ -387,7 +387,7 @@ jobs:
           key: ${{ matrix.shard }} # a cache entry per shard, so they do not overwrite one another
           save-if: ${{ github.event_name == 'push' }} # PR runs only read (see SCCACHE_GHA_RW_MODE)
       # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov,nextest
       # No ffmpeg here: only the #[ignore]d integration tests need it, and this job runs none.
