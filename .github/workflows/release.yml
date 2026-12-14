@@ -423,9 +423,12 @@ jobs:
           [ "$deb" = "dist/ferrofin_${version}_$(dpkg-deb -f "$deb" Architecture).deb" ] \
             && [ "$(dpkg-deb -f "$deb" Version)" = "$version" ] \
             || { echo "expected version $version, got $deb ($(dpkg-deb -f "$deb" Version))"; exit 1; }
-          dpkg-deb -c "$deb" | grep -q ' \./usr/share/doc/ferrofin/copyright$' \
+          # List once: a `dpkg-deb -c | grep -q` fails under pipefail when grep stops
+          # reading before tar's last write (v1.6.0's first tag run).
+          listing=$(dpkg-deb -c "$deb")
+          grep -q ' \./usr/share/doc/ferrofin/copyright$' <<< "$listing" \
             || { echo "$deb ships no copyright file"; exit 1; }
-          dpkg-deb -c "$deb" | grep -q ' \./usr/share/doc/ferrofin/THIRD-PARTY-NOTICES\.txt$' \
+          grep -q ' \./usr/share/doc/ferrofin/THIRD-PARTY-NOTICES\.txt$' <<< "$listing" \
             || { echo "$deb ships no third-party notices"; exit 1; }
       # Install it the way a user will: Jellyfin's apt repository first, then
       # the package, which must pull jellyfin-ffmpeg8 + jellyfin-web, create the

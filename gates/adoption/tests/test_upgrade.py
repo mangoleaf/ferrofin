@@ -103,6 +103,75 @@ class UnseedTest(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM "UserData"').fetchone()[0], 0)
 
 
+class StackedPartMoviesTest(unittest.TestCase):
+    MOVIE, VIDEO = "MediaBrowser.Controller.Entities.Movies.Movie", "MediaBrowser.Controller.Entities.Video"
+    FIRST, PART, DUPLICATE = "1c4021c4-dae8-d95c-ac0f-79fc28bcad10", "2807323a-e040-8854-826f-d4ebadf0717a", \
+        "2f6c74f2-2ff6-66ba-5db1-3ac8742f180b"
+
+    def ids(self, rows):
+        db = Path(tempfile.mkdtemp()) / "jellyfin.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('CREATE TABLE "BaseItems" ("Id" TEXT, "Type" TEXT, "Name" TEXT, "Path" TEXT, "OwnerId" TEXT)')
+            conn.executemany('INSERT INTO "BaseItems" VALUES (?, ?, ?, ?, ?)', rows)
+        return upgrade.stacked_part_movies(db)
+
+    def test_the_movie_v1_0_0_made_of_a_later_part_is_found(self):
+        part2 = f"/media/movies/{upgrade.STACKED}/{upgrade.STACKED} - part2.mkv"
+        self.assertEqual(self.ids([
+            (self.FIRST.upper(), self.MOVIE, upgrade.STACKED, part2.replace("part2", "part1"), None),
+            (self.PART.upper(), self.VIDEO, upgrade.STACKED + " - part2", part2, self.FIRST),
+            (self.DUPLICATE.upper(), self.MOVIE, upgrade.STACKED, part2, None),
+        ]), {self.DUPLICATE.replace("-", "")})
+
+    def test_a_movie_beside_only_unowned_rows_or_alone_is_not(self):
+        part2 = f"/media/movies/{upgrade.STACKED}/{upgrade.STACKED} - part2.mkv"
+        for owner in (None, "", "00000000-0000-0000-0000-000000000000"):
+            with self.subTest(owner=owner):
+                self.assertEqual(self.ids([
+                    (self.PART.upper(), self.VIDEO, upgrade.STACKED, part2, owner),
+                    (self.DUPLICATE.upper(), self.MOVIE, upgrade.STACKED, part2, None),
+                ]), set())
+        self.assertEqual(self.ids([(self.DUPLICATE.upper(), self.MOVIE, upgrade.STACKED, part2, None)]), set())
+
+    def test_an_owned_movie_or_a_video_at_a_parts_path_is_not(self):
+        part2 = f"/media/movies/{upgrade.STACKED}/{upgrade.STACKED} - part2.mkv"
+        self.assertEqual(self.ids([
+            (self.PART.upper(), self.VIDEO, upgrade.STACKED, part2, self.FIRST),
+            (self.DUPLICATE.upper(), self.MOVIE, upgrade.STACKED, part2, self.FIRST),
+            ("D" * 32, self.VIDEO, upgrade.STACKED, part2, None),
+        ]), set())
+
+    def test_a_local_version_and_the_scanned_parts_are_not(self):
+        version = "/media/movies/Twin Horizon/Twin Horizon - 720p.mkv"
+        part2 = f"/media/movies/{upgrade.STACKED}/{upgrade.STACKED} - part2.mkv"
+        self.assertEqual(self.ids([
+            ("A" * 32, self.MOVIE, "Twin Horizon", version.replace(" - 720p", ""), None),
+            ("B" * 32, self.VIDEO, "Twin Horizon - 720p", version, "a" * 32),
+            ("C" * 32, self.MOVIE, "Twin Horizon", version, None),
+            (self.FIRST.upper(), self.MOVIE, upgrade.STACKED, part2.replace("part2", "part1"), ""),
+            (self.PART.upper(), self.VIDEO, upgrade.STACKED, part2, self.FIRST.upper()),
+        ]), set())
+
+
+class StoresTest(unittest.TestCase):
+    def stores(self, expected):
+        import metadata
+        import user_accounts
+        import watch_history
+        snapshot = {"version": 1, "items": {"a" * 32: {"kind": "Movie"}, "d" * 32: {"kind": "Movie"}}}
+        with patch.object(metadata, "snapshot", return_value=snapshot), \
+                patch.object(user_accounts, "database_snapshot", return_value={}), \
+                patch.object(watch_history, "snapshot", return_value={}), \
+                patch.object(upgrade, "stacked_part_movies", return_value={"d" * 32}):
+            return upgrade.stores("jellyfin.db", expected)["metadata"]["items"]
+
+    def test_the_start_releases_stacked_part_movie_is_left_out(self):
+        self.assertEqual(set(self.stores(True)), {"a" * 32})
+
+    def test_the_candidates_items_are_all_kept(self):
+        self.assertEqual(set(self.stores(False)), {"a" * 32, "d" * 32})
+
+
 class ComparableTest(unittest.TestCase):
     SEEDS = {"ratings": {"r" * 32: "FSK 16"}, "conflict": {"item": "k" * 32}}
 

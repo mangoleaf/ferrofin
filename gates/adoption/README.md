@@ -1125,6 +1125,12 @@ Both sides are Ferrofin, so every comparison is exact, with these exceptions:
   These are the seeded ratings' visibility, the harmonized conflicting user data, and the
   re-keyed id of the local alternate version, for which only the version count is
   compared. `synthetic.py run` holds each of these against Jellyfin 12.4.
+- **The movie v1.0.0 made of the stacked movie's later part.** v1.0.0 adds a movie of its own for
+  `Stacked Relay - part2.mkv` beside the part row it adopted. Jellyfin keeps that file only as a
+  part row of the first file's movie, never a movie of its own, and the candidate's scan removes
+  the movie, so the start release's metadata is compared without it
+  (`STACKED_PART_MOVIES` in `upgrade.py`). The rule names the stacked movie only: v1.0.0's movie
+  of a local alternate version is still compared.
 - **The date form of migration 0050.** It rewrites every stored date from Ferrofin's
   seven-digit text (and the RFC 3339 form of some rows) into the text Jellyfin writes,
   the same instant: `2026-01-01 12:00:00.0000000` becomes `2026-01-01 12:00:00`. The
