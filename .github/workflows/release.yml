@@ -48,7 +48,7 @@ jobs:
         # Same master-commit pin as binaries (see the note there).
         with:
           toolchain: 1.100.1 # = rust-toolchain.toml
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked check advisories
@@ -159,7 +159,7 @@ jobs:
           tags: ferrofin:audit # local only; what is pushed has no tag until docker-image
           build-args: |
             SERVICE_VERSION=${{ github.ref_name }}
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22.2
       - name: audit the image's binary
@@ -347,7 +347,7 @@ jobs:
           lookup-only: true # release builds never write the cache (poisoning surface)
       # Every binary carries its crate list for `cargo audit bin` (audit-binaries checks it);
       # the same version as the Dockerfile's.
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-auditable@0.7.7
       # cargo-about writes the third-party notices every archive and the .deb ship; the version ci.yml
@@ -440,6 +440,9 @@ jobs:
           set -eu
           docker run --rm -v "$PWD/dist:/dist:ro" debian:trixie-slim bash -eu -c '
             export DEBIAN_FRONTEND=noninteractive
+            # The slim image makes dpkg skip /usr/share/doc except the copyright files; Debian
+            # itself unpacks them, and the notices check below needs them.
+            rm -f /etc/dpkg/dpkg.cfg.d/docker
             apt-get update -qq
             apt-get install -y -qq ca-certificates curl gnupg >/dev/null
             curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key \
@@ -542,7 +545,7 @@ jobs:
           pattern: ferrofin-*
           path: dist
           merge-multiple: true
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22.2 # = docker-image-arch's; scripts/audit-bin.py relies on its behaviour
       - name: audit every binary
