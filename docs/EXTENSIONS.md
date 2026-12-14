@@ -161,7 +161,7 @@ with its uid map, and the plugin is turned on only when a user's saved authentic
 is LDAP-Auth's ([INSTALL.md](INSTALL.md) lists the file to copy). A file that cannot be read is
 a warning, and the next start tries again. The file itself is never changed, and changes made in
 Ferrofin never reach it. On the way back to Jellyfin
-([INSTALL.md](INSTALL.md#going-back-to-jellyfin)), the export's loss report says what it wrote of
+([INSTALL.md](INSTALL.md#export-to-jellyfin)), the export's loss report says what it wrote of
 LDAP-Auth's settings and uid map for Jellyfin's LDAP-Auth plugin.
 
 To try it, [`contrib/ldap-test-directory/`](../contrib/ldap-test-directory/README.md) starts a
