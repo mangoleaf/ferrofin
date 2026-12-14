@@ -553,8 +553,10 @@ class PublishTests(unittest.TestCase):
             self.assertIn(text, page)
         self.assertNotIn("gl-832", page)
         self.assertLess(readme.index("### Adopting an existing"), readme.index("### Answering like Jellyfin"))
-        self.assertIn("**The parity gate did not pass** (new differences): 2 requests differ in ways the ledger does "
-                      "not cover yet.", readme)
+        # the verdict is the release page's; the README gives the counts only
+        verdict = "**The parity gate did not pass** (new differences): 2 requests differ in ways the ledger does not cover yet."
+        self.assertIn(verdict, page)
+        self.assertNotIn("parity gate did not pass", readme)
 
     def test_reorders_are_their_own_bucket_and_a_summary_from_before_it_is_shown_without_it(self):
         s = adoption_session(self.root, ADOPTION)
@@ -585,8 +587,9 @@ class PublishTests(unittest.TestCase):
         doc = publish.summarise("v1.4.0", self.runs([bench_result(x) for x in (1.0, 1.1, 0.9)]),
                                 str(adoption_session(self.root, ADOPTION)))
         doc["parity"]["verdict"] = "pass"
-        _, readme = publish.render(str(self.published([doc])), README, str(self.root))
-        self.assertIn("**The parity gate passed**: the ledger covers every difference.", readme)
+        files, readme = publish.render(str(self.published([doc])), README, str(self.root))
+        self.assertIn("**The parity gate passed**: the ledger covers every difference.", page_of(files))
+        self.assertNotIn("parity gate passed", readme)
 
     def test_results_of_another_commit_than_the_tag_are_refused_unless_published_as_measured_before_it(self):
         runs = self.runs([bench_result(x) for x in (1.0, 1.1, 0.9)])

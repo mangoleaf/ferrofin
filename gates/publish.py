@@ -690,7 +690,8 @@ def parity_label(row):
 
 
 def parity_verdict(parity):
-    """The parity gate's verdict as one README sentence: it passes only when the ledger covers every difference."""
+    """The parity gate's verdict as one sentence, for the release's page: it passes only when the ledger covers every
+    difference."""
     c = parity["counts"]
     if parity["verdict"] == "pass":
         return "**The parity gate passed**: the ledger covers every difference."
@@ -712,8 +713,9 @@ def parity_counts(parity):
                    "areas": [{**a, **{k: a.get(k, 0) for k in PARITY_OUTCOMES}} for a in parity["areas"]]}
 
 
-def parity_sentence(parity, version):
-    """The parity result in one paragraph, for the README and the release's page."""
+def parity_sentence(parity, version, verdict=True):
+    """The parity result in one paragraph, for the README and the release's page. The README's leaves out
+    the gate's verdict (`verdict=False`), which the release's page states."""
     _, parity = parity_counts(parity)
     src, c = parity["source"], parity["counts"]
     compared = parity["sent"] - c["oracle_failed"]
@@ -725,7 +727,7 @@ def parity_sentence(parity, version):
             f"**{c['filed']} {'is filed as an issue' if c['filed'] == 1 else 'are filed as issues'}** and "
             f"**{c['new']} {'is' if c['new'] == 1 else 'are'} new**. {c['oracle_failed']} "
             f"{'was' if c['oracle_failed'] == 1 else 'were'} not compared because Jellyfin itself failed "
-            f"{'it' if c['oracle_failed'] == 1 else 'them'}. " + parity_verdict(parity))
+            f"{'it' if c['oracle_failed'] == 1 else 'them'}." + (" " + parity_verdict(parity) if verdict else ""))
 
 
 def parity_section(parity, version, rel, results_dir):
@@ -1237,7 +1239,7 @@ def render(results_dir, readme_text, readme_dir=ROOT):
         files.update(more)
         page += lines
     if "parity" in latest:
-        block += ["### Answering like Jellyfin\n", parity_sentence(latest["parity"], version) + f" Every API area: {page_link}.\n"]
+        block += ["### Answering like Jellyfin\n", parity_sentence(latest["parity"], version, verdict=False) + f" Every API area: {page_link}.\n"]
         more, lines = parity_section(latest["parity"], version, ".", results_dir)
         files.update(more)
         page += lines
