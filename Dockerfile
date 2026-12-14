@@ -85,7 +85,7 @@ WORKDIR /src
 COPY rust-toolchain.toml rust-toolchain.toml
 # cargo-auditable embeds the crate list in the binary (a .dep-v0 section) for `cargo audit bin`
 # and image scanners; release.yml installs the same version. Before COPY, so a rebuild keeps it.
-RUN cargo install --locked cargo-auditable@0.7.7
+RUN cargo install --locked cargo-auditable@0.7.8
 # cargo-about writes the third-party notices the image ships, as for the .deb and the release
 # archives (scripts/third-party-notices.sh); ci.yml and release.yml install the same version. Its
 # binary is behind the crate's `cli` feature.
