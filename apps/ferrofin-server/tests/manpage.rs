@@ -51,7 +51,7 @@ fn render() -> String {
                  steps and limits are in ",
             ),
             italic("/usr/share/doc/ferrofin/INSTALL.md"),
-            roman(", \"Going back to Jellyfin\"."),
+            roman(", \"Export to Jellyfin\"."),
         ]);
     description.to_writer(&mut out).expect("render description");
 

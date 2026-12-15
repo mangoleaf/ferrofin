@@ -3,7 +3,7 @@
 Ferrofin supports in-place adoption of Jellyfin **10.11.8, 10.11.9, 10.11.10, 10.11.11,
 12.0.0, 12.1.0, 12.2.0, 12.3.0 and 12.4.0** databases. Jellyfin is not guaranteed to open the database Ferrofin
 adopted: the way back is the export, which [the round-trip gate](../roundtrip/README.md) checks, or restoring the
-backup taken before adoption ([Going back to Jellyfin](../../docs/INSTALL.md#going-back-to-jellyfin)). Follow the
+backup taken before adoption ([Export to Jellyfin](../../docs/INSTALL.md#export-to-jellyfin)). Follow the
 [migration procedure](../../docs/INSTALL.md#migrate-an-existing-jellyfin-installation) for a
 real installation.
 

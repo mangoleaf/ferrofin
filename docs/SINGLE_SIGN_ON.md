@@ -395,9 +395,9 @@ To carry those users over, add the providers, register Ferrofin's callback URLs 
 provider (Ferrofin's routes are not the plugin's), and link each account by hand under **Linked
 accounts**, with the identity's subject. Or give an account the default provider and a password.
 
-## Going back to Jellyfin
+## Export to Jellyfin
 
-There are two ways back ([Going back to Jellyfin](INSTALL.md#going-back-to-jellyfin)). Restoring
+There are two ways back ([Export to Jellyfin](INSTALL.md#export-to-jellyfin)). Restoring
 `jellyfin.db.pre-ferrofin`, the copy taken before Ferrofin first changed the database, gives
 back no account Single Sign-On created. The export (`ferrofin-server export-jellyfin`) carries
 those accounts. It drops Ferrofin's own tables, the identity links among them, and keeps every
