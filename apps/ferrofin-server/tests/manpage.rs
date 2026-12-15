@@ -50,8 +50,8 @@ fn render() -> String {
                  DIR for Jellyfin's docker image and leaves the source untouched. The \
                  steps and limits are in ",
             ),
-            italic("/usr/share/doc/ferrofin/INSTALL.md"),
-            roman(", \"Export to Jellyfin\"."),
+            italic("/usr/share/doc/ferrofin/EXPORT.md"),
+            roman("."),
         ]);
     description.to_writer(&mut out).expect("render description");
 
@@ -91,6 +91,8 @@ fn render() -> String {
         .control("SH", ["SEE ALSO"])
         .text([
             italic("/usr/share/doc/ferrofin/INSTALL.md"),
+            roman(", "),
+            italic("/usr/share/doc/ferrofin/EXPORT.md"),
             roman(", "),
             italic("/usr/share/doc/ferrofin/UPGRADING.md"),
             roman(", https://github.com/mangoleaf/ferrofin"),

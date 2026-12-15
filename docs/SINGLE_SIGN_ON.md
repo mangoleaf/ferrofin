@@ -397,7 +397,7 @@ accounts**, with the identity's subject. Or give an account the default provider
 
 ## Export to Jellyfin
 
-There are two ways back ([Export to Jellyfin](INSTALL.md#export-to-jellyfin)). Restoring
+There are two ways back ([Export to Jellyfin](EXPORT.md)). Restoring
 `jellyfin.db.pre-ferrofin`, the copy taken before Ferrofin first changed the database, gives
 back no account Single Sign-On created. The export (`ferrofin-server export-jellyfin`) carries
 those accounts. It drops Ferrofin's own tables, the identity links among them, and keeps every
