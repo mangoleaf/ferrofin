@@ -259,7 +259,7 @@ Before every release, a [gate](gates/roundtrip/README.md) takes 22 synthetic
 libraries through the export and checks that Jellyfin 12.4 answers as Ferrofin did. A real
 library, any other Jellyfin release and any layout but the docker image's are not tested. The
 steps for Docker, the package and Kubernetes, and every limit:
-[Export to Jellyfin](docs/INSTALL.md#export-to-jellyfin).
+[Export to Jellyfin](docs/EXPORT.md).
 
 ### Items whose files are gone (10.11 databases)
 
@@ -271,7 +271,7 @@ looks the same as storage that did not mount. Play state for a removed item move
 placeholder, as in Jellyfin, and no media file is touched. Before the first removal Ferrofin
 snapshots the database to `jellyfin.db.pre-missing-items`. Restoring that copy brings the items
 back in Ferrofin; it is not a way back to Jellyfin, which is an export or
-`jellyfin.db.pre-ferrofin` ([Export to Jellyfin](docs/INSTALL.md#export-to-jellyfin)). The
+`jellyfin.db.pre-ferrofin` ([Export to Jellyfin](docs/EXPORT.md)). The
 details are in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Results

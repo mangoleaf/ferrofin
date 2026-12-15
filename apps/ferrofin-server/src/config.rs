@@ -2794,7 +2794,7 @@ mod tests {
             Cli::try_parse_from(["ferrofin-server", "export-jellyfin"]).is_err(),
             "--out is required"
         );
-        // The documented way back to Jellyfin (docs/INSTALL.md) is listed in `--help`.
+        // The documented way back to Jellyfin (docs/EXPORT.md) is listed in `--help`.
         let help = <Cli as clap::CommandFactory>::command()
             .render_help()
             .to_string();
