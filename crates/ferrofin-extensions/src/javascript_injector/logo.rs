@@ -7,8 +7,10 @@
 //! at `v12.4`), the copies under `favicons/` that `manifest.json` names do not
 //! (`:88-90`). The two wide banners, `banner-light` and `banner-dark`, keep
 //! Jellyfin's art. The images under `assets/javascriptinjector/logo/` were made
-//! once from `docs/assets/ferrofin-logo.png` at the sizes of the files they
-//! replace.
+//! once from `docs/assets/ferrofin-logo.png`: the favicon and the touch icons
+//! at the sizes of the files they replace (`touchicon512` scaled up), and the
+//! mark itself at its own 400 px for `icon-transparent` (536 px in
+//! jellyfin-web) and `notificationicon` (440 px), which the page scales.
 
 use ferrofin_traits::javascript_injector::WebAsset;
 

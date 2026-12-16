@@ -21,6 +21,7 @@ Conventions:
 | File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `f4f01c3` | 2.5.10.0 | ported |
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `e6f58d6` | 12.0.0 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
+| JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
 
 Ferrofin's own extensions have no row, since they port nothing: Ferrofin Settings, and Single
 Sign-On, which is not the community SSO-Auth plugin (its own id and routes). Single Sign-On's
@@ -751,3 +752,91 @@ compare with.
     password hash, a whole encoded image), stay out of the log. A detection error still names
     the scheme of a value that has one, as upstream's does. Upstream's message quotes the
     value whole.
+
+### JavaScript Injector
+- Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
+  (the bundles, the loader, the logo and the registrations), the `JavaScriptInjectorManager` trait
+  in `crates/ferrofin-traits/src/javascript_injector.rs`, the routes in
+  `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers (`inject_web_index`,
+  `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`, and vendored assets
+  `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page, its stylesheet, and
+  the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose notices are in
+  `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
+  `ferrofin-logo-setting.html` and `logo/`.
+- Ported (`1bfbce1`, tag `4.2.0.0`): the configuration and the save-time sanitizer of its entries
+  (`XmlSanitizer`; an empty name becomes "My Custom Script"), the settings page with its editor,
+  listed in the dashboard menu as **JS Injector** (icon `code`), the four routes
+  (`/JavaScriptInjector/public.js`, `/JavaScriptInjector/private.js`,
+  `/JavaScriptInjector/vendor/{fileName}`, `/JavaScriptInjector/Configuration/configPage.css`), the
+  bundles (`JavaScriptInjectorController`, the escaping and `IsValidSrc` included), the loader block
+  added before the last `</body>` of `index.html` (upstream's string, copied verbatim), and
+  `JavaScriptRegistrationService`'s rules and messages (`ValidatePayload`: ids at most 100 UTF-16
+  code units, names 200, code 524,288). A plugin settings save takes up to 30,000,000 bytes,
+  Kestrel's default, as Jellyfin does (`POST /Plugins/{pluginId}/Configuration`). The routes answer
+  `404` while the plugin is disabled, as on a Jellyfin whose disabled plugin is not loaded; changes
+  apply at the next page load, with no restart.
+- Adoption and export (`1bfbce1`; owner decisions D3 and D10): on a boot where the plugin has no
+  `config.json` yet, an adopted Jellyfin's
+  `plugins/configurations/Jellyfin.Plugin.JavaScriptInjector.xml` is imported once
+  (`crates/ferrofin-core/src/plugin_config_adoption.rs`): the administrator's `CustomJavaScripts`
+  with their switches, `AllowExternalScriptUrls` and `DisableScriptInjectionMiddleware`.
+  `export-jellyfin` writes the administrator's scripts into the plugin's settings file, with an
+  empty `PluginJavaScripts`; no gate run has Jellyfin's plugin read it ([`EXPORT.md`](EXPORT.md)).
+- Accepted divergences:
+  - **Nothing is written to the web directory** (D1). `Plugin.InjectScript`,
+    `Plugin.OnUninstalling`, the `JavaScriptInjectorStartup` task and
+    `TransformationPatches.IndexHtml` are not ported: the loader is added to `index.html` in the
+    response, on every `/web/` load, whether or not File Transformation is enabled, so it works on
+    the release image's read-only web directory and the files stay as shipped.
+    `DisableScriptInjectionMiddleware` is stored, adopted and exported, and has no effect.
+  - **A block an earlier version of the plugin wrote into `index.html` is removed from the
+    response** (D1), and the current loader goes in while the plugin is enabled. Upstream's layer
+    skips a page holding a BEGIN comment. A BEGIN comment with no END after it stays, and the loader
+    still goes in.
+  - **The `index.html` answer.** A page the plugin leaves unchanged keeps the inner answer's
+    headers; upstream rewrites the content type and strips the validators of every HTML answer.
+    Besides `Range` and `If-Range`, which upstream drops too, `If-None-Match` and
+    `If-Modified-Since` are dropped from the request, so a browser holding the page from before the
+    plugin was enabled gets the loader at its next load, where upstream answers `304` and the cached
+    page runs without it. They are dropped while the plugin is disabled too, so the page is then
+    always a whole `200`; upstream's disabled plugin is not loaded and a `304` still happens. A
+    failure reading the page answers `500` with `ExceptionMiddleware`'s text, where upstream
+    rethrows to it. A page that is not UTF-8 goes out as it came, without the loader (logged at
+    `debug`); upstream decodes it with replacement characters and injects anyway.
+  - **The bundles are built once per configuration save**, not per request: they depend on nothing
+    else, and `public.js` is fetched anonymously on every page load.
+  - **An anonymous `private.js` is `401` even while the plugin is disabled**: the caller is checked
+    first, as for LDAP-Auth's routes. Upstream's route is not registered then, so `404`.
+  - **`IsValidSrc` parses an absolute URL by WHATWG rules** (the `url` crate), where upstream uses
+    `Uri.TryCreate`; the two can disagree on malformed input.
+  - **A stored entry with a member of the wrong kind is skipped** with a warning naming its list and
+    position, never its text (a save stores list elements as posted). Upstream's typed configuration
+    cannot hold one.
+  - **Registration is a trait, for compiled-in extensions** (D2). Upstream's reflection entry point
+    (`PluginInterface`, which other .NET plugins call) is `JavaScriptInjectorManager`'s
+    `register_script`, `unregister_script` and `unregister_plugin_scripts`; WASM plugins have
+    `web-transforms` instead. A registration made while the plugin is disabled is saved, and the
+    script is there when it is enabled, since Ferrofin enables a plugin without a restart; on
+    Jellyfin a disabled plugin is not loaded and the call finds nothing. Registering an id again
+    sets its `Enabled` back to the registration's, as upstream's `UpdateScriptEntry` does, so an
+    extension that registers at every start turns a script an administrator switched off back on.
+  - **Adoption leaves out `PluginJavaScripts`, and the export writes it empty** (D3, D10). Those
+    scripts belong to .NET plugins that do not run in Ferrofin, and on Jellyfin each plugin
+    registers its own again at every start.
+  - **The exported XML** writes an entry's members in alphabetical order (the JSON map's), as File
+    Transformation's entries are; `XmlSerializer` reads a class's members in any order, and the
+    top-level members keep their declaration order. Its shape was read from the plugin's C# classes,
+    not captured from a Jellyfin with the plugin installed.
+  - **Ferrofin's logo** (D5 to D7). Ferrofin adds a `ReplaceJellyfinLogo` setting (on by default,
+    and when stored without it; the export reports it when off and never writes it) and a **Replace
+    Jellyfin logo** checkbox, which `build.rs` inserts into the staged copy of the vendored page
+    after the "Allow external script URLs" block (the build fails if the page loses that anchor).
+    While the plugin is enabled and the box ticked, the `/web` files holding jellyfin-web 12.4's
+    square Jellyfin logo (`icon-transparent`, `notificationicon`, the favicon and the touch icons,
+    listed in `javascript_injector/logo.rs`) answer with Ferrofin's mark, compiled in: the favicon
+    and the touch icons at their sizes (`touchicon512` scaled up from the 400 px mark), and the 400
+    px mark for `icon-transparent` (536 px upstream) and `notificationicon` (440 px), which the page
+    scales. The two wide banners stay Jellyfin's: Ferrofin has no art of that shape (D6; the art
+    they need is specified in gl-2092). The name "Jellyfin" in the tab title and the web app
+    manifest is not changed (D7). The logo files go out with `Cache-Control: no-cache` whatever the
+    switch, so a change reaches a browser at its next load. Upstream has none of this.

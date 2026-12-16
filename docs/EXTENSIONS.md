@@ -107,10 +107,11 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
 
 ## The ported plugins
 
-Four third-party Jellyfin plugins ship as extensions today. Each is a faithful port of a
+Five third-party Jellyfin plugins ship as extensions today. Each is a faithful port of a
 pinned upstream revision; the pins and the full delta live in
 [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md). LDAP-Auth, the one that changes how users sign
-in, is described in [LDAP-Auth](#ldap-auth) below.
+in, is described in [LDAP-Auth](#ldap-auth) below, and JavaScript Injector, whose scripts run in
+every user's browser, in [JavaScript Injector](#javascript-injector).
 
 | Extension | Upstream | Ported rev | What it does |
 |---|---|---|---|
@@ -118,6 +119,7 @@ in, is described in [LDAP-Auth](#ldap-auth) below.
 | **File Transformation** | [IAmParadox27/jellyfin-plugin-file-transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) | `f4f01c3` | Transform-on-serve hook other extensions build on |
 | **Merge Versions** | [danieladov/jellyfin-plugin-mergeversions](https://github.com/danieladov/jellyfin-plugin-mergeversions) | `e6f58d6` | Bulk-merge duplicate movie/episode versions into one item, two 24h tasks |
 | **LDAP-Auth** | [jellyfin/jellyfin-plugin-ldapauth](https://github.com/jellyfin/jellyfin-plugin-ldapauth) | `d11c86a` | Sign users in against an LDAP directory: accounts created on first sign-in, the admin filter, password changes and reset links, profile pictures, referrals, and an adopted Jellyfin's settings imported |
+| **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo in place of Jellyfin's |
 
 **Accepted divergences** (not bugs — do not "fix" them during an upstream sync): Ferrofin
 models version groups solely through the `PrimaryVersionId` pointer rather than Jellyfin's
@@ -182,6 +184,52 @@ proven against OpenLDAP only: Active Directory has not been tested.
 > taken by name (a Ferrofin divergence), but one not linked yet is, so the username attribute
 > must also be unique: two entries sharing a `cn` would otherwise share the account until it is
 > linked.
+
+### JavaScript Injector
+
+JavaScript Injector lets an administrator add JavaScript that runs in jellyfin-web, from
+Dashboard → **JS Injector** (or Dashboard → Plugins). The page is upstream's, with its code
+editor, which highlights and lints as you type. On it you add a script, name it, paste or type
+the code (or give a URL to load it from), switch it on or off, and mark it as needing a signed-in
+user or as a module. Scripts can be exported and imported as a file. A save applies at the next
+page load, with no restart. It is **on by default**, and an adopted Jellyfin's scripts come
+across (the ones .NET plugins registered do not).
+
+How it reaches the browser: the server adds a small loader to `index.html` as it serves it (the
+file on disk is never changed). The loader fetches `/JavaScriptInjector/public.js`, the scripts
+that do not require authentication, at once, and `/JavaScriptInjector/private.js`, the rest, once
+a user has signed in; `private.js` answers `401` to an anonymous caller. Each script runs in its
+own `try`/`catch`, so one that throws is reported in the console and the next still runs. A
+script URL is a root-relative path, or an `http`/`https` URL only while **Allow external script
+URLs** is ticked. `public.js` and the page's assets (`/JavaScriptInjector/vendor/{fileName}`,
+`/JavaScriptInjector/Configuration/configPage.css`) are anonymous, as upstream's are. While the
+plugin is disabled the routes answer `404` (an anonymous `private.js` stays `401`) and no loader
+is added. Only clients that load jellyfin-web from the server run the scripts: native apps
+(Android TV, Wholphin, Swiftfin and the like) never see them, as on Jellyfin.
+
+**An injected script runs in every user's browser, with that user's session.** It can do anything
+that user can, an administrator's session included, so treat saving a script like installing a
+plugin. Only an administrator can save one (the plugin configuration routes are admin-only); the
+bundles themselves are readable by anyone (`public.js`) or by any signed-in user (`private.js`),
+so a script is no place for a secret.
+
+**Ferrofin's logo.** While the plugin is enabled and **Replace Jellyfin logo** (on its page,
+ticked by default) is on, the web client shows Ferrofin's mark wherever jellyfin-web 12.4 shows
+Jellyfin's square logo: the toolbar and drawer, the TV layout's header, the logo screensaver, the
+loading splash on screens under 992 px wide (phones, for one), the browser tab, notifications,
+and the icons a phone or tablet uses for a home-screen shortcut. The two wide banners (the
+loading splash on screens 992 px wide or more, which includes most TVs and desktops, and the
+legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape. The name
+"Jellyfin" in the tab title and the web app manifest is not changed: only the logo is replaced.
+Unticking the box, or disabling the plugin, brings Jellyfin's logo back at the next page load.
+The files on disk are not changed. That checkbox is Ferrofin's own, added to upstream's page at
+build time.
+
+Compiled-in extensions can hand the plugin scripts of their own through
+`JavaScriptInjectorManager::register_script` (upstream's `PluginInterface`); they are listed
+under **Plugin Scripts** on the page, where an administrator can switch each off. No extension
+registers one yet. The divergences from upstream are listed in
+[`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
 
 ### Single Sign-On
 
@@ -628,6 +676,9 @@ users — a strictly larger grant than settings pages (admin-only) or plugin
 routes (opt-in fetches). It is the single strongest reason to install only
 plugins you trust; a disabled or uninstalled plugin's transforms stop
 applying at once, and enabling a plugin starts them, with no restart.
+The compiled-in [JavaScript Injector](#javascript-injector) grants the same
+reach to the scripts an administrator saves: they run in every user's browser
+with that user's session, and only an administrator can save one.
 
 **Settings pages are outside the sandbox.** A plugin's `config-pages` HTML/JS
 executes in the **admin's browser with the admin's session** — the same trust
