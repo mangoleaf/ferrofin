@@ -59,6 +59,8 @@ pub const JELLYFIN_API_VERSION: &str = "12.4.0";
         crate::handlers::ldap::ldap_user_search,
         crate::handlers::javascript_injector::get_vendor_asset,
         crate::handlers::javascript_injector::get_config_page_stylesheet,
+        crate::handlers::javascript_injector::get_public_script,
+        crate::handlers::javascript_injector::get_private_script,
         crate::handlers::sso::list_oidc_providers,
         crate::handlers::sso::save_oidc_provider,
         crate::handlers::sso::delete_oidc_provider,

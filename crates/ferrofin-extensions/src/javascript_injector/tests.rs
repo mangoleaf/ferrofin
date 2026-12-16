@@ -322,3 +322,124 @@ async fn the_dashboard_lists_the_page_as_js_injector_with_its_icon() {
     assert_eq!(page.menu_icon.as_deref(), Some("code"));
     assert!(page.enable_in_main_menu);
 }
+
+/// B8: the bundles are kept from the first request until a save through the
+/// plugin manager (its `PluginConfigurationChanged`), which applies from the
+/// next request with no restart.
+#[tokio::test]
+async fn the_bundles_follow_each_save_and_are_kept_between_saves() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = ferrofin_core::event_manager::FerrofinEventManager::new();
+    let extensions: Vec<Arc<dyn Extension>> = vec![Arc::new(JavaScriptInjectorExtension)];
+    let plugins: Arc<dyn PluginManager> = Arc::new(
+        FerrofinPluginManager::new(
+            crate::registered_plugins(&extensions),
+            dir.path().to_path_buf(),
+        )
+        .with_events(Arc::new(events.clone())),
+    );
+    let service = Arc::new(JavaScriptInjectorService::new(Arc::clone(&plugins)));
+    subscribe(&events, &service);
+    let save = |config: serde_json::Value| {
+        let plugins = Arc::clone(&plugins);
+        async move {
+            plugins
+                .set_plugin_configuration(EXTENSION_ID, serde_json::to_vec(&config).expect("json"))
+                .await
+                .expect("save");
+        }
+    };
+    let bundle = |private| {
+        let service = Arc::clone(&service);
+        async move {
+            service
+                .script_bundle(private)
+                .await
+                .expect("enabled")
+                .to_string()
+        }
+    };
+
+    assert_eq!(bundle(false).await, "", "nothing saved yet");
+    save(json!({ "CustomJavaScripts": [
+        { "Name": "One", "Script": "one();" },
+        { "Name": "Mine", "Script": "mine();", "RequiresAuthentication": true },
+    ]}))
+    .await;
+    assert!(bundle(false).await.contains("one();"));
+    assert!(!bundle(false).await.contains("mine();"));
+    assert!(bundle(true).await.contains("mine();"));
+
+    // An edit behind the server's back is not seen: the bundle is kept.
+    std::fs::write(
+        dir.path()
+            .join(EXTENSION_ID.to_string())
+            .join("config.json"),
+        br#"{"CustomJavaScripts":[{"Name":"Edited","Script":"edited();"}]}"#,
+    )
+    .expect("edit on disk");
+    assert!(bundle(false).await.contains("one();"), "kept");
+
+    save(json!({ "CustomJavaScripts": [
+        { "Name": "One", "Script": "one();", "Enabled": false },
+        { "Name": "Two", "Script": "two();" },
+    ]}))
+    .await;
+    let public = bundle(false).await;
+    assert!(public.contains("two();"), "{public}");
+    assert!(!public.contains("one();"), "a disabled script is absent");
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_serves_no_bundle_until_enabled_again() {
+    let (service, plugins, _dir) = service(false).await;
+    assert!(service.script_bundle(false).await.is_none());
+    assert!(service.script_bundle(true).await.is_none());
+    plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    assert_eq!(service.script_bundle(false).await.as_deref(), Some(""));
+}
+
+/// The enabled flag is read before the kept bundles, so disabling the plugin
+/// hides bundles already built, and enabling it serves them again.
+#[tokio::test]
+async fn disabling_the_plugin_hides_bundles_already_built() {
+    let (service, plugins, _dir) = service(true).await;
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            br#"{"CustomJavaScripts":[{"Name":"A","Script":"a();"}]}"#.to_vec(),
+        )
+        .await
+        .expect("save");
+    let bundle = service.script_bundle(false).await.expect("enabled");
+    assert!(bundle.contains("a();"), "{bundle}");
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert!(service.script_bundle(false).await.is_none());
+    assert!(service.script_bundle(true).await.is_none());
+    plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    assert_eq!(service.script_bundle(false).await, Some(bundle));
+}
+
+/// A configuration that cannot be read answers upstream's "not loaded"
+/// comment and is not kept, so the next request reads it again.
+#[tokio::test]
+async fn an_unreadable_configuration_is_not_kept() {
+    let (service, _plugins, dir) = service(true).await;
+    let path = dir
+        .path()
+        .join(EXTENSION_ID.to_string())
+        .join("config.json");
+    std::fs::create_dir_all(&path).expect("a directory where the file goes");
+    assert_eq!(
+        service.script_bundle(false).await.as_deref(),
+        Some(bundle::CONFIGURATION_NOT_LOADED)
+    );
+    std::fs::remove_dir(&path).expect("remove the directory");
+    std::fs::write(
+        &path,
+        br#"{"CustomJavaScripts":[{"Name":"A","Script":"a();"}]}"#,
+    )
+    .expect("write");
+    let bundle = service.script_bundle(false).await.expect("enabled");
+    assert!(bundle.contains("a();"), "read again: {bundle}");
+}

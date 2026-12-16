@@ -437,6 +437,14 @@ mod tests {
             Some("/JavaScriptInjector/Configuration/configPage.css")
         );
         assert_eq!(
+            canonicalize_path("/javascriptinjector/PUBLIC.JS").as_deref(),
+            Some("/JavaScriptInjector/public.js")
+        );
+        assert_eq!(
+            canonicalize_path("/JAVASCRIPTINJECTOR/private.js").as_deref(),
+            Some("/JavaScriptInjector/private.js")
+        );
+        assert_eq!(
             canonicalize_path("/JavaScriptInjector/vendor/codemirror.min.js"),
             None
         );

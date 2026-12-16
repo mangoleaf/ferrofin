@@ -1,15 +1,20 @@
 //! `JavaScriptInjectorController` — the JavaScript Injector plugin's own
 //! routes (n00bcodr/Jellyfin-JavaScript-Injector `4.2.0.0`).
 //!
-//! The settings page's assets, served from the extension's compiled-in copies:
 //! - `GET /JavaScriptInjector/vendor/{fileName}` — the CodeMirror editor's
 //!   files, from an allowlist (`GetVendorAsset`);
-//! - `GET /JavaScriptInjector/Configuration/configPage.css` — the page's
-//!   stylesheet (`GetConfigPageStylesheet`).
+//! - `GET /JavaScriptInjector/Configuration/configPage.css` — the settings
+//!   page's stylesheet (`GetConfigPageStylesheet`);
+//! - `GET /JavaScriptInjector/public.js` and `GET /JavaScriptInjector/private.js`
+//!   — the saved scripts as the web client runs them (`GetPublicScript`,
+//!   `GetPrivateScript`).
 //!
-//! Both are anonymous, as upstream's `[AllowAnonymous]`, and answer `404`
-//! while the plugin is disabled or the extension is not wired: a Jellyfin
-//! server registers a plugin's controller only while the plugin runs.
+//! All but `private.js` are anonymous, as upstream's `[AllowAnonymous]`; all
+//! answer `404` while the plugin is disabled or the extension is not wired: a
+//! Jellyfin server registers a plugin's controller only while the plugin runs.
+//! `private.js` checks the caller first, as the other plugin routes here, so an
+//! anonymous request is `401` even then, where upstream's unregistered route is
+//! `404`.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -19,6 +24,7 @@ use axum::routing::get;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::javascript_injector::WebAsset;
 
+use crate::auth::RequireAuth;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -86,6 +92,68 @@ async fn get_config_page_stylesheet(State(state): State<AppState>) -> Result<Res
     serve(&state, "Configuration/configPage.css").await
 }
 
+/// The public or private bundle, or the `404` of a disabled plugin or a
+/// server without the extension. `ContentResult` with its content type as
+/// given: `application/javascript`, no charset, no cache header.
+async fn serve_bundle(
+    state: &AppState,
+    requires_authentication: bool,
+) -> Result<Response, ApiError> {
+    let bundle = match &state.javascript_injector {
+        Some(injector) => injector.script_bundle(requires_authentication).await,
+        None => None,
+    };
+    let bundle =
+        bundle.ok_or_else(|| ServiceError::not_found("JavaScript Injector is not available"))?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/javascript")],
+        bundle.to_string(),
+    )
+        .into_response())
+}
+
+/// `GET /JavaScriptInjector/public.js` — the enabled scripts that need no
+/// signed-in user, as one script.
+///
+/// Port of `JavaScriptInjectorController.GetPublicScript` (`GenerateScript`
+/// over the scripts without `RequiresAuthentication`). Its `v` query value is
+/// a cache-buster, accepted and ignored.
+#[utoipa::path(
+    get,
+    path = "/JavaScriptInjector/public.js",
+    params(("v" = Option<String>, Query, description = "Ignored; a cache-buster")),
+    responses(
+        (status = 200, description = "The public scripts bundle"),
+        (status = 404, description = "The plugin is disabled or not available")
+    ),
+    tag = "ferrofin"
+)]
+async fn get_public_script(State(state): State<AppState>) -> Result<Response, ApiError> {
+    serve_bundle(&state, false).await
+}
+
+/// `GET /JavaScriptInjector/private.js` — the enabled scripts that need a
+/// signed-in user, for any signed-in user (`[Authorize]`).
+///
+/// Port of `JavaScriptInjectorController.GetPrivateScript`.
+#[utoipa::path(
+    get,
+    path = "/JavaScriptInjector/private.js",
+    params(("v" = Option<String>, Query, description = "Ignored; a cache-buster")),
+    responses(
+        (status = 200, description = "The private scripts bundle"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "The plugin is disabled or not available")
+    ),
+    tag = "ferrofin"
+)]
+async fn get_private_script(
+    _auth: RequireAuth,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    serve_bundle(&state, true).await
+}
+
 /// Registers this controller's routes onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
     router
@@ -97,4 +165,6 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             "/JavaScriptInjector/Configuration/configPage.css",
             get(get_config_page_stylesheet),
         )
+        .route("/JavaScriptInjector/public.js", get(get_public_script))
+        .route("/JavaScriptInjector/private.js", get(get_private_script))
 }

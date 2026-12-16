@@ -796,6 +796,16 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
         "/JavaScriptInjector/Configuration/configPage.css",
         "javascript-injector",
     ),
+    (
+        "get",
+        "/JavaScriptInjector/public.js",
+        "javascript-injector",
+    ),
+    (
+        "get",
+        "/JavaScriptInjector/private.js",
+        "javascript-injector",
+    ),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),

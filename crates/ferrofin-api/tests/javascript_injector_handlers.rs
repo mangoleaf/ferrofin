@@ -4,7 +4,8 @@
 //!
 //! Each test drives a route through the real router against a
 //! [`FakeInjector`], asserting the status, the headers, the body and what the
-//! manager was asked. The routes are anonymous, so the caller is nobody.
+//! manager was asked. Every route but `private.js` is anonymous, so the caller
+//! is nobody unless a test signs in.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,12 +14,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
-use ferrofin_api::test_support::fake_state;
+use ferrofin_api::test_support::{authed_fake_state, fake_state};
 use ferrofin_traits::javascript_injector::{JavaScriptInjectorManager, WebAsset};
 use tower::ServiceExt;
 
 /// A [`JavaScriptInjectorManager`] fake: enabled or not, serving one editor
-/// file and the stylesheet, and keeping the paths it was asked for.
+/// file, the stylesheet and a bundle naming which it is, and keeping what it
+/// was asked for.
 struct FakeInjector {
     enabled: bool,
     asked: Mutex<Vec<String>>,
@@ -57,6 +59,20 @@ impl JavaScriptInjectorManager for FakeInjector {
             }),
             _ => None,
         }
+    }
+
+    async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>> {
+        let which = if requires_authentication {
+            "private"
+        } else {
+            "public"
+        };
+        self.asked
+            .lock()
+            .expect("asked")
+            .push(format!("{which}.js"));
+        self.enabled
+            .then(|| Arc::from(format!("/* {which} bundle */")))
     }
 }
 
@@ -161,4 +177,73 @@ async fn a_server_without_the_extension_answers_404() {
         let (status, _, _) = get(fake_state(), uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn the_public_bundle_is_served_anonymously_as_javascript() {
+    let fake = FakeInjector::new(true);
+    let (status, headers, body) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/public.js?v=1734300000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"/* public bundle */");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/javascript");
+    assert!(
+        headers.get(header::CACHE_CONTROL).is_none(),
+        "upstream's ContentResult sets none"
+    );
+    assert_eq!(fake.asked(), ["public.js"]);
+}
+
+#[tokio::test]
+async fn the_private_bundle_needs_a_signed_in_user() {
+    let fake = FakeInjector::new(true);
+    let (status, _, _) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/private.js",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        fake.asked().is_empty(),
+        "refused before the bundle is built"
+    );
+
+    let (status, headers, body) = get(
+        authed_fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/private.js?v=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"/* private bundle */");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/javascript");
+    assert_eq!(fake.asked(), ["private.js"]);
+}
+
+#[tokio::test]
+async fn the_bundles_answer_404_while_the_plugin_is_disabled_or_absent() {
+    let fake = FakeInjector::new(false);
+    for uri in [
+        "/JavaScriptInjector/public.js",
+        "/JavaScriptInjector/private.js",
+    ] {
+        let (status, _, _) = get(
+            authed_fake_state().with_javascript_injector(fake.clone()),
+            uri,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        let (status, _, _) = get(authed_fake_state(), uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri} without the extension");
+    }
+    // The caller is checked first, as for the other plugin routes: upstream's
+    // unregistered route would be 404 here.
+    let (status, _, _) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/private.js",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

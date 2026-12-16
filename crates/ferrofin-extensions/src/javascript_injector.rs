@@ -13,12 +13,15 @@
 //!   page, listed in the dashboard menu as **JS Injector**;
 //! - [`JavaScriptInjectorService`] — the settings page's assets behind
 //!   `/JavaScriptInjector/vendor/{fileName}` and
-//!   `/JavaScriptInjector/Configuration/configPage.css` (the
-//!   [`JavaScriptInjectorManager`] trait; the routes stay in `ferrofin-api`).
+//!   `/JavaScriptInjector/Configuration/configPage.css`, and the saved scripts
+//!   as the `/JavaScriptInjector/public.js` and `private.js` bundles, kept
+//!   until the next save ([`subscribe`]) (the [`JavaScriptInjectorManager`]
+//!   trait; the routes stay in `ferrofin-api`).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ferrofin_traits::events::{EventSubscriber, PLUGIN_CONFIGURATION_CHANGED};
 use ferrofin_traits::javascript_injector::{JavaScriptInjectorManager, WebAsset};
 use ferrofin_traits::plugins::{PluginConfigPage, PluginDescriptor, PluginManager};
 use ferrofin_traits::tasks::ScheduledTask;
@@ -26,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Extension, ExtensionContext};
+
+mod bundle;
 
 /// The upstream plugin's GUID (`Plugin.Id`); its settings page addresses the
 /// plugin configuration by it.
@@ -369,13 +374,26 @@ fn page_asset(path: &str) -> Option<WebAsset> {
 /// disabling the plugin applies at once.
 pub struct JavaScriptInjectorService {
     plugins: Arc<dyn PluginManager>,
+    /// The (public, private) bundles of the saved configuration, from the
+    /// first request until the next save. Upstream builds them on every
+    /// request; `public.js` is anonymous, so they are built once.
+    bundles: tokio::sync::Mutex<Option<(Arc<str>, Arc<str>)>>,
 }
 
 impl JavaScriptInjectorService {
-    /// A service over the plugin manager (the enabled flag).
+    /// A service over the plugin manager (the enabled flag, the configuration).
     #[must_use]
     pub fn new(plugins: Arc<dyn PluginManager>) -> Self {
-        Self { plugins }
+        Self {
+            plugins,
+            bundles: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Forgets the kept bundles, so the next request builds them from the
+    /// saved configuration.
+    async fn configuration_saved(&self) {
+        *self.bundles.lock().await = None;
     }
 
     /// Whether the plugin is registered and enabled. A plugin manager that
@@ -394,6 +412,55 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
         let asset = page_asset(path)?;
         self.enabled().await.then_some(asset)
     }
+
+    async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>> {
+        if !self.enabled().await {
+            return None;
+        }
+        // Held while building, so a save's reset waits for a build that read
+        // the configuration before it.
+        let mut kept = self.bundles.lock().await;
+        let pick = |(public, private): &(Arc<str>, Arc<str>)| {
+            Arc::clone(if requires_authentication {
+                private
+            } else {
+                public
+            })
+        };
+        if let Some(bundles) = &*kept {
+            return Some(pick(bundles));
+        }
+        // Not kept when unreadable, so a transient failure is not served on.
+        let config = match self.plugins.get_plugin_configuration(EXTENSION_ID).await {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::debug!(error = %err, "JavaScript Injector configuration not read");
+                return Some(Arc::from(bundle::CONFIGURATION_NOT_LOADED));
+            }
+        };
+        let (public, private) = bundle::bundles(&config);
+        let bundles = (Arc::from(public), Arc::from(private));
+        let picked = pick(&bundles);
+        *kept = Some(bundles);
+        Some(picked)
+    }
+}
+
+/// Has `service` forget its bundles on every plugin configuration save
+/// (`PluginConfigurationChanged`); the save awaits it, so the next request
+/// serves what it saved. Called once by the composition root.
+pub fn subscribe(events: &dyn EventSubscriber, service: &Arc<JavaScriptInjectorService>) {
+    let service = Arc::clone(service);
+    events.subscribe(
+        PLUGIN_CONFIGURATION_CHANGED,
+        Arc::new(move |_payload: &str| {
+            let service = Arc::clone(&service);
+            Box::pin(async move {
+                service.configuration_saved().await;
+                Ok(())
+            })
+        }),
+    );
 }
 
 #[cfg(test)]
