@@ -467,12 +467,13 @@ impl FerrofinItemRepository {
     /// the first of each presentation key until `limit` keys are read
     /// (`DistinctBy(PresentationUniqueKey).Take(limit)`, lazy, so the read
     /// stops there), then load those rows newest first (`LoadLatestByIds`,
-    /// `DateCreated DESC, Id DESC`). Stopping early saves reading and decoding
-    /// the rest, not the sort: no index orders the libraries' rows by date, so
-    /// SQLite sorts every matching `(Id, key, date)` before the first row
-    /// streams, as it does for upstream's same `ORDER BY`. The read is a
-    /// `fetch` stream for that reason; dropping it mid-way resets the
-    /// statement.
+    /// `DateCreated DESC, Id DESC`). The read is a `fetch` stream, so stopping
+    /// early saves reading and decoding the rest; dropping it mid-way resets
+    /// the statement. Over a few libraries it saves the sort too: each
+    /// library's rows come newest first off an index and are merged
+    /// (`build_latest_movies_query`). Over more, no index orders the rows by
+    /// date, and SQLite sorts every matching `(Id, key, date)` before the
+    /// first row streams, as it does for upstream's same `ORDER BY`.
     ///
     /// The newest row of a key stands for it, not the primary version: an
     /// alternate in the primary's library is already hidden by the caller's
@@ -11452,6 +11453,49 @@ mod tests {
         assert_eq!(latest(3).await, [ids(7), ids(5), ids(4)], "limit caps keys");
     }
 
+    /// The movies arm over two libraries reads each one newest first and
+    /// merges them (`push_newest_first_arms`): the rows of both in one
+    /// `DateCreated DESC, Id DESC` order, a tie across the libraries included,
+    /// a library listed twice read once and a third library not at all.
+    #[tokio::test]
+    async fn latest_movie_items_merge_the_libraries_newest_first() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD300 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [
+            (ids(1), a, 3),
+            (ids(2), b, 5),
+            (ids(3), a, 5),
+            (ids(4), b, 1),
+            (ids(5), ids(0x12), 9),
+        ] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b, a],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(2), ids(1), ids(4)]);
+    }
+
     /// A season's id and its episodes' `(id, DateCreated)`.
     type ShowSeason<'a> = (Uuid, &'a [(Uuid, chrono::DateTime<Utc>)]);
 
@@ -11906,6 +11950,24 @@ mod tests {
             vec![high, low],
             "the higher id wins the DateCreated tie"
         );
+
+        // Two libraries (one of them listed twice) are one newest-first order.
+        let both = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    top_parent_ids: vec![library, Uuid::from_u128(0xD2FE), library],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::music,
+            )
+            .await
+            .expect("latest music albums of two libraries");
+        let ids: Vec<Uuid> = both
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(ids, vec![Uuid::from_u128(0xD214), high, low]);
     }
 
     /// A library with no albums answers empty rather than widening: the top

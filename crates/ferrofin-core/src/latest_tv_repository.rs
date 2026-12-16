@@ -31,7 +31,7 @@ use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::{
     append_parental_restrictions, build_latest_tv_episodes_query, build_latest_tv_series_query,
-    has_parental_restrictions,
+    build_newest_series_rows_query, has_parental_restrictions,
 };
 
 /// Episodes added within this many hours of a series' newest one count as
@@ -196,11 +196,7 @@ pub(crate) async fn latest_tv_show_items(
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     // Step 1: the newest series, and the global cutoff before which no
     // episode can be in any of their windows.
-    let top: Vec<(String, Option<DateTime<Utc>>)> = build_latest_tv_series_query(filter)
-        .build_query_as()
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)?;
+    let top = newest_series(db, filter).await?;
     if top.is_empty() {
         return Ok(Vec::new());
     }
@@ -293,6 +289,47 @@ pub(crate) async fn latest_tv_show_items(
         results.truncate(usize::try_from(limit).unwrap_or(0));
     }
     Ok(results.into_iter().map(|(_, _, row)| row).collect())
+}
+
+/// Step 1 (`Querying.cs:287-303`): the newest `filter.limit` series as
+/// `(SeriesName, MaxDate)`, newest first. A capped request over a few
+/// libraries reads the rows newest first and stops at `limit` distinct names
+/// ([`build_newest_series_rows_query`]); any other sends the grouped
+/// statement, which reads every matching row.
+async fn newest_series(
+    db: &Database,
+    filter: &InternalItemsQuery,
+) -> Result<Vec<(String, Option<DateTime<Utc>>)>, ServiceError> {
+    use futures_util::TryStreamExt;
+    let Some(mut newest_rows) = build_newest_series_rows_query(filter) else {
+        return build_latest_tv_series_query(filter)
+            .build_query_as()
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err);
+    };
+    // The grouped statement's `LIMIT`: nothing for a limit below one.
+    let limit = filter
+        .limit
+        .map_or(0, |limit| usize::try_from(limit).unwrap_or(0));
+    let mut top: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
+    if limit == 0 {
+        return Ok(top);
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rows = newest_rows
+        .build_query_as::<(String, Option<DateTime<Utc>>)>()
+        .fetch(db.pool());
+    while let Some((name, newest)) = rows.try_next().await.map_err(db_err)? {
+        if !seen.contains(&name) {
+            seen.insert(name.clone());
+            top.push((name, newest));
+            if top.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(top)
 }
 
 /// How many `kind` rows name each of `ids` in `column` (`SeasonId` or

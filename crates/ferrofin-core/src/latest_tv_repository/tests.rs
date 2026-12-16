@@ -369,3 +369,190 @@ fn an_undated_series_shows_its_episode() {
         }
     );
 }
+
+/// Step 1 as a stream names the series the grouped statement names, in its
+/// order and with each one's newest date: over two libraries (one of them
+/// listed twice), at limits below, at and above the number of series, with
+/// played episodes kept and hidden, and with two series whose newest episodes
+/// tie. An episode in a third library counts for nothing.
+#[tokio::test]
+async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
+    use crate::test_support::{fetch_item, save_item, seed_episode, seed_user, seed_user_data};
+    let db = crate::test_support::test_db().await;
+    let user = seed_user(&db, id(0x500)).await;
+    let (top_a, top_b) = (id(0x900), id(0x901));
+    // (episode, series, library, hours). F and B tie on their newest episode,
+    // F's seeded first and in the library listed first.
+    let episodes: [(u128, &str, Uuid, i64); 10] = [
+        (10, "F", top_a, 40),
+        (1, "A", top_a, 1),
+        (2, "A", top_a, 30),
+        (3, "B", top_a, 20),
+        (4, "B", top_b, 40),
+        (5, "C", top_b, 10),
+        (6, "C", top_b, 11),
+        (7, "D", top_a, 50),
+        (8, "E", top_b, 5),
+        (9, "E", id(0x9FF), 99),
+    ];
+    for (n, series, library, hours) in episodes {
+        let episode = id(0x100 + n);
+        seed_episode(&db, episode, series, 1, 1, false, Some(library)).await;
+        let mut row = fetch_item(&db, episode).await;
+        row.series_name = Some(series.to_owned());
+        row.date_created = Some(at(hours));
+        row.media_type = Some("Video".to_owned());
+        save_item(&db, &row).await;
+    }
+    // D's only episode and A's newest are played.
+    seed_user_data(&db, id(0x500), id(0x107), true, None).await;
+    seed_user_data(&db, id(0x500), id(0x102), true, None).await;
+
+    let top = |is_played: Option<bool>, limit: i32| {
+        let (db, user) = (db.clone(), user.clone());
+        async move {
+            let filter = ferrofin_traits::options::InternalItemsQuery {
+                is_played,
+                limit: Some(limit),
+                top_parent_ids: vec![top_a, top_b, top_a],
+                ..latest_filter(user, top_a, false)
+            };
+            assert!(
+                crate::translate_query::build_newest_series_rows_query(&filter).is_some(),
+                "a capped request over two libraries streams"
+            );
+            let grouped: Vec<(String, Option<DateTime<Utc>>)> =
+                crate::translate_query::build_latest_tv_series_query(&filter)
+                    .build_query_as()
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("grouped step 1");
+            let streamed = super::newest_series(&db, &filter)
+                .await
+                .expect("streamed step 1");
+            assert_eq!(streamed, grouped, "is_played {is_played:?}, limit {limit}");
+            streamed
+        }
+    };
+    for is_played in [None, Some(false)] {
+        for limit in [-1, 0, 1, 2, 3, 5, 6, 16] {
+            top(is_played, limit).await;
+        }
+    }
+    let named = |rows: &[(&str, i64)]| -> Vec<(String, Option<DateTime<Utc>>)> {
+        rows.iter()
+            .map(|(name, hours)| ((*name).to_owned(), Some(at(*hours))))
+            .collect()
+    };
+    assert_eq!(
+        top(None, 2).await,
+        named(&[("D", 50), ("F", 40)]),
+        "of two series that tie, the last by name"
+    );
+    assert_eq!(
+        top(Some(false), 16).await,
+        named(&[("F", 40), ("B", 40), ("C", 11), ("E", 5), ("A", 1)]),
+        "a played episode is no series' newest"
+    );
+}
+
+/// The stream reads each library's rows newest first off an index led by the
+/// library and ending in `DateCreated`, and merges the libraries: nothing is
+/// sorted as a whole and nothing scanned, whether the request names one library or as
+/// many as are read this way.
+#[tokio::test]
+async fn the_newest_series_stream_walks_each_library_by_date() {
+    let db = crate::test_support::test_db().await;
+    let user = crate::test_support::seed_user(&db, id(0x500)).await;
+    for libraries in [1_u128, 2, 8] {
+        let filter = ferrofin_traits::options::InternalItemsQuery {
+            top_parent_ids: (0..libraries).map(|n| id(0x900 + n)).collect(),
+            ..latest_filter(user.clone(), id(0x900), false)
+        };
+        let plan = super::explain(
+            &db,
+            crate::translate_query::build_newest_series_rows_query(&filter)
+                .expect("a capped request over a few libraries"),
+        )
+        .await;
+        let walks = plan
+            .split(" | ")
+            .filter(|step| {
+                step.starts_with("SEARCH bi USING INDEX IX_BaseItems_TopParentId_")
+                    && step.contains("_DateCreated (TopParentId=?")
+            })
+            .count();
+        assert_eq!(
+            walks,
+            usize::try_from(libraries).unwrap(),
+            "one walk a library: {plan}"
+        );
+        assert_eq!(
+            plan.contains("MERGE (UNION ALL)"),
+            libraries > 1,
+            "the libraries are merged: {plan}"
+        );
+        assert!(!plan.contains("USE TEMP B-TREE FOR ORDER BY"), "{plan}");
+        assert!(!plan.contains("SCAN bi"), "{plan}");
+    }
+}
+
+/// Step 1 streams only a capped request over a few libraries: uncapped,
+/// unscoped, widened by the by-name kinds or over more libraries than are
+/// read one at a time, it is the grouped statement.
+#[test]
+fn step_one_streams_only_a_capped_request_over_a_few_libraries() {
+    use ferrofin_traits::options::InternalItemsQuery;
+    let streams = |filter: &InternalItemsQuery| {
+        crate::translate_query::build_newest_series_rows_query(filter).is_some()
+    };
+    let scoped = InternalItemsQuery {
+        top_parent_ids: vec![id(0x900)],
+        limit: Some(16),
+        ..Default::default()
+    };
+    assert!(streams(&scoped));
+    assert!(streams(&InternalItemsQuery {
+        top_parent_ids: (0..8).map(|n| id(0x900 + n)).collect(),
+        ..scoped.clone()
+    }));
+    assert!(
+        streams(&InternalItemsQuery {
+            top_parent_ids: (0..9).map(|n| id(0x900 + n % 8)).collect(),
+            ..scoped.clone()
+        }),
+        "a library listed twice counts once"
+    );
+    for (other, why) in [
+        (
+            InternalItemsQuery {
+                limit: None,
+                ..scoped.clone()
+            },
+            "uncapped",
+        ),
+        (
+            InternalItemsQuery {
+                top_parent_ids: Vec::new(),
+                ..scoped.clone()
+            },
+            "unscoped",
+        ),
+        (
+            InternalItemsQuery {
+                top_parent_ids: (0..9).map(|n| id(0x900 + n)).collect(),
+                ..scoped.clone()
+            },
+            "nine libraries",
+        ),
+        (
+            InternalItemsQuery {
+                include_items_by_name: Some(true),
+                ..scoped
+            },
+            "by-name kinds beside the libraries' rows",
+        ),
+    ] {
+        assert!(!streams(&other), "{why}");
+    }
+}
