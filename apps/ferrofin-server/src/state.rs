@@ -2598,7 +2598,8 @@ pub async fn build_app_state(
     // from their `PluginConfiguration` documents, so an adopted server does not
     // come up with them at the defaults: the metadata plugins Jellyfin builds
     // in (gl-1574), Intro Skipper, Merge Versions, File Transformation and
-    // OpenSubtitles (gl-1935), under the file names the export writes.
+    // OpenSubtitles (gl-1935), and JavaScript Injector (gl-2097), under the
+    // file names the export writes.
     ferrofin_core::plugin_config_adoption::import_adopted_plugin_configs(
         &std::path::Path::new(&paths.plugins_path()).join("configurations"),
         &plugin_state_dir,

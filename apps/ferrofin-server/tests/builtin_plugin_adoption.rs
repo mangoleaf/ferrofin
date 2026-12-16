@@ -208,6 +208,108 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     );
 }
 
+/// `Jellyfin.Plugin.JavaScriptInjector.xml` in the shape `XmlSerializer` writes
+/// JavaScript Injector `4.2.0.0`'s `PluginConfiguration` (read off its classes,
+/// not captured from a server): two scripts of the admin's, the second with
+/// every flag away from its initializer and a name that reads as a bool, a
+/// script another plugin registered, external URLs allowed and upstream's
+/// middleware switch turned off (stored as it is, with no effect here).
+const JAVASCRIPT_INJECTOR_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <CustomJavaScripts>
+    <CustomJavaScriptEntry>
+      <Name>Banner</Name>
+      <Script>document.title = 'Basement &amp; co';</Script>
+      <Src />
+      <Module>false</Module>
+      <Enabled>true</Enabled>
+      <RequiresAuthentication>false</RequiresAuthentication>
+    </CustomJavaScriptEntry>
+    <CustomJavaScriptEntry>
+      <Name>true</Name>
+      <Script />
+      <Src>https://cdn.example/widget.js</Src>
+      <Module>true</Module>
+      <Enabled>false</Enabled>
+      <RequiresAuthentication>true</RequiresAuthentication>
+    </CustomJavaScriptEntry>
+  </CustomJavaScripts>
+  <PluginJavaScripts>
+    <PluginJavaScriptEntry>
+      <Name>Enhanced</Name>
+      <Script>fetch('/JellyfinEnhanced/script');</Script>
+      <Src />
+      <Module>false</Module>
+      <Enabled>true</Enabled>
+      <RequiresAuthentication>true</RequiresAuthentication>
+      <Id>enhanced</Id>
+      <PluginId>f69e946a-4b3c-4e9a-8f0a-8d7c1b2c3d4e</PluginId>
+      <PluginName>Jellyfin Enhanced</PluginName>
+      <PluginVersion>10.0.0.0</PluginVersion>
+    </PluginJavaScriptEntry>
+  </PluginJavaScripts>
+  <DisableScriptInjectionMiddleware>true</DisableScriptInjectionMiddleware>
+  <AllowExternalScriptUrls>true</AllowExternalScriptUrls>
+</PluginConfiguration>"#;
+
+/// B12 (gl-2097): an adopted JavaScript Injector document brings the admin's
+/// scripts, their flags as flags, and "Allow external script URLs"; the
+/// scripts other plugins registered are not imported. A second boot does not
+/// import over an admin's later edit.
+#[tokio::test]
+async fn an_adopted_javascript_injector_document_brings_the_admins_scripts_only() {
+    use ferrofin_extensions::javascript_injector::{CONFIGURATION_FILE_NAME, EXTENSION_ID};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (_config, wired) = boot(
+        temp.path(),
+        &[(CONFIGURATION_FILE_NAME, JAVASCRIPT_INJECTOR_XML)],
+    )
+    .await;
+
+    let expected = serde_json::json!({
+        "CustomJavaScripts": [
+            {
+                "Name": "Banner",
+                "Script": "document.title = 'Basement & co';",
+                "Src": "",
+                "Module": false,
+                "Enabled": true,
+                "RequiresAuthentication": false
+            },
+            {
+                "Name": "true",
+                "Script": "",
+                "Src": "https://cdn.example/widget.js",
+                "Module": true,
+                "Enabled": false,
+                "RequiresAuthentication": true
+            }
+        ],
+        "PluginJavaScripts": [],
+        "DisableScriptInjectionMiddleware": true,
+        "AllowExternalScriptUrls": true
+    });
+    assert_eq!(configuration(&wired, EXTENSION_ID).await, expected);
+
+    // The admin turns external URLs off; the next boot keeps that.
+    let mut edited = expected;
+    edited["AllowExternalScriptUrls"] = serde_json::json!(false);
+    wired
+        .state
+        .plugins
+        .set_plugin_configuration(EXTENSION_ID, edited.to_string().into_bytes())
+        .await
+        .expect("save");
+    drop(wired);
+    let (_config, wired) = boot(
+        temp.path(),
+        &[(CONFIGURATION_FILE_NAME, JAVASCRIPT_INJECTOR_XML)],
+    )
+    .await;
+    assert_eq!(configuration(&wired, EXTENSION_ID).await, edited);
+}
+
 /// The ListenBrainz plugin as a stock 12.4 serves it once its admin saved the
 /// settings page (`Jellyfin.Plugin.ListenBrainz.xml` from `jellyfin/jellyfin:12.4`):
 /// the document comes across, a read adds the get-only `AlgorithmString`, and
@@ -275,17 +377,19 @@ fn the_migration_script_copies_every_document_adoption_imports() {
     assert!(
         !adopted
             .iter()
-            .any(|(id, _)| *id == ferrofin_extensions::ldap_auth::EXTENSION_ID)
+            .any(|d| d.id == ferrofin_extensions::ldap_auth::EXTENSION_ID)
     );
     for plugin in ferrofin_providers::builtin_plugins::ALL {
         assert!(
-            adopted.contains(&(plugin.id, plugin.configuration_file_name)),
+            adopted
+                .iter()
+                .any(|d| d.id == plugin.id && d.file == plugin.configuration_file_name),
             "adoption does not import {}",
             plugin.configuration_file_name
         );
     }
     let script = include_str!("../../../scripts/migrate-jellyfin.sh");
-    for (_, file) in adopted {
+    for file in adopted.iter().map(|d| d.file) {
         assert!(
             script.contains(file),
             "scripts/migrate-jellyfin.sh does not copy {file}"
@@ -301,11 +405,11 @@ async fn each_counterpart_reports_its_settings_file() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (_config, wired) = boot(temp.path(), &[]).await;
     let mut documents = ferrofin_server::export_cmd::plugins::adopted_documents();
-    documents.push((
+    documents.push(ferrofin_core::plugin_config_adoption::AdoptedDocument::new(
         ferrofin_extensions::ldap_auth::EXTENSION_ID,
         ferrofin_extensions::ldap_auth::adoption::CONFIGURATION_FILE_NAME,
     ));
-    for (id, file) in documents {
+    for (id, file) in documents.iter().map(|d| (d.id, d.file)) {
         let plugin = wired
             .state
             .plugins

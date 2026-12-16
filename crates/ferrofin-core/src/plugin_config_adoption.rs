@@ -13,6 +13,10 @@
 //! keeps its default, as upstream's constructor value would. The XML file is
 //! never changed or removed.
 //!
+//! A list's entries are read as text unless the plugin declares an entry of
+//! that list ([`AdoptedDocument::entries`]), and a member the plugin skips
+//! ([`AdoptedDocument::skipped`]) keeps its default.
+//!
 //! The import runs per plugin, and only while that plugin has no
 //! `config.json`, so a second boot, or an admin's later edit, is never
 //! overwritten. The file it writes is what marks it done. The previous
@@ -32,11 +36,41 @@ use crate::config_import;
 /// class is `PluginConfiguration` in each plugin's own namespace.
 const ROOT_ELEMENT: &str = "PluginConfiguration";
 
-/// For each `(plugin id, configuration file name)` of `adopted`, imports the
-/// document of that name in `configurations` (Jellyfin's
-/// `plugins/configurations` directory) while the plugin has no configuration
-/// in `plugin_state_dir` (the plugin manager's directory, holding
-/// `{id}/config.json`).
+/// A plugin's settings document, as adoption reads it.
+#[derive(Debug, Clone)]
+pub struct AdoptedDocument {
+    /// The plugin's id.
+    pub id: Uuid,
+    /// The document's file name in Jellyfin's `plugins/configurations`.
+    pub file: &'static str,
+    /// For each list whose entries hold more than text, an entry with every
+    /// member at the value upstream's class starts it at: the document's
+    /// entries are read as its types, and a member an entry leaves out takes
+    /// its value. The entries of every other list are read as text.
+    pub entries: Vec<(&'static str, serde_json::Value)>,
+    /// Members never imported: they keep the plugin's default whatever the
+    /// document holds.
+    pub skipped: &'static [&'static str],
+}
+
+impl AdoptedDocument {
+    /// The document `file` of the plugin `id`, every list's entries read as
+    /// text and every member imported.
+    #[must_use]
+    pub const fn new(id: Uuid, file: &'static str) -> Self {
+        Self {
+            id,
+            file,
+            entries: Vec::new(),
+            skipped: &[],
+        }
+    }
+}
+
+/// For each plugin of `adopted`, imports its document in `configurations`
+/// (Jellyfin's `plugins/configurations` directory) while the plugin has no
+/// configuration in `plugin_state_dir` (the plugin manager's directory,
+/// holding `{id}/config.json`).
 ///
 /// A plugin that is not registered, or a document that is not there, is
 /// skipped. A document that cannot be read or parsed, or a write that fails,
@@ -46,11 +80,12 @@ pub async fn import_adopted_plugin_configs(
     configurations: &Path,
     plugin_state_dir: &Path,
     plugins: &dyn PluginManager,
-    adopted: &[(Uuid, &str)],
+    adopted: &[AdoptedDocument],
 ) {
-    for &(id, file_name) in adopted {
-        let xml_path = configurations.join(file_name);
-        match import(&xml_path, plugin_state_dir, plugins, id).await {
+    for document in adopted {
+        let id = document.id;
+        let xml_path = configurations.join(document.file);
+        match import(&xml_path, plugin_state_dir, plugins, document).await {
             Ok(false) => {}
             Ok(true) => tracing::info!(
                 path = %xml_path.display(),
@@ -72,8 +107,9 @@ async fn import(
     xml_path: &Path,
     plugin_state_dir: &Path,
     plugins: &dyn PluginManager,
-    id: Uuid,
+    document: &AdoptedDocument,
 ) -> Result<bool, ServiceError> {
+    let id = document.id;
     if plugins.get_plugin(id).await?.is_none() {
         return Ok(false);
     }
@@ -97,13 +133,13 @@ async fn import(
     // The parser's message can quote the document's text (an unknown `&name;`
     // entity), a key or a password included, so none of it is logged.
     let unreadable = |_| ServiceError::backend("not a readable PluginConfiguration document");
-    let shape = list_shapes(&default, &parse(&xml).map_err(unreadable)?);
+    let shape = list_shapes(&default, &parse(&xml).map_err(unreadable)?, document);
     // No member is denied: no document holds a path into Jellyfin's container
     // (Merge Versions' and Intro Skipper's excluded paths are the libraries',
     // which adoption keeps as they are), and a key or an account is the admin's
     // own, kept in the same `config.json` the settings page writes.
-    let mut imported =
-        config_import::import_over(&shape, &xml, ROOT_ELEMENT, &[]).map_err(unreadable)?;
+    let mut imported = config_import::import_over(&shape, &xml, ROOT_ELEMENT, document.skipped)
+        .map_err(unreadable)?;
     empty_untouched_lists(&default, &mut imported);
     let bytes = serde_json::to_vec(&imported)
         .map_err(|e| ServiceError::backend(format!("serialize: {e}")))?;
@@ -112,21 +148,37 @@ async fn import(
 }
 
 /// `default` with an entry in each empty list, to type the document's entries
-/// by: the importer types a list's entries after the default's. Every list in
-/// these documents holds text, either a `string[]` (TMDb's library ids, Intro
-/// Skipper's exclusions) or objects whose members are all text (File
-/// Transformation's `PluginDefinedTransformation`, a `Guid` and three strings).
-/// So the entry is an empty string, or an object holding each member the
-/// document's entries have, empty, and an id or a search text that looks like
-/// a number or a bool is still read as text.
-///
-/// shortcut: an entry's members are all read as text; a plugin whose entries
-/// hold a number, a bool or a list needs its entry shape declared.
-fn list_shapes(default: &serde_json::Value, document: &Node) -> serde_json::Value {
+/// by: the importer types a list's entries after the default's. A list
+/// `adopted` declares an entry of takes that entry while the document has the
+/// list (JavaScript Injector's scripts hold flags), and a skipped list stays
+/// empty. Every other list holds text, either a `string[]` (TMDb's library
+/// ids, Intro Skipper's exclusions) or objects whose members are all text
+/// (File Transformation's `PluginDefinedTransformation`, a `Guid` and three
+/// strings). So its entry is an empty string, or an object holding each member
+/// the document's entries have, empty, and an id or a search text that looks
+/// like a number or a bool is still read as text.
+fn list_shapes(
+    default: &serde_json::Value,
+    document: &Node,
+    adopted: &AdoptedDocument,
+) -> serde_json::Value {
     let mut shape = default.clone();
     if let serde_json::Value::Object(members) = &mut shape {
         for (name, value) in members.iter_mut() {
-            if !value.as_array().is_some_and(Vec::is_empty) {
+            if !value.as_array().is_some_and(Vec::is_empty)
+                || adopted.skipped.contains(&name.as_str())
+            {
+                continue;
+            }
+            // Only while the document has the list: a declared entry the
+            // import did not replace would be left in it.
+            let declared = adopted
+                .entries
+                .iter()
+                .find(|(list, _)| list == name)
+                .filter(|_| document.children.iter().any(|list| list.name == *name));
+            if let Some((_, entry)) = declared {
+                *value = serde_json::json!([entry]);
                 continue;
             }
             let entry: serde_json::Map<String, serde_json::Value> = document
