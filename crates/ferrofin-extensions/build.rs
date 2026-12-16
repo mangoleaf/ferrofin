@@ -78,6 +78,15 @@ const JAVASCRIPT_INJECTOR_ASSETS: &[&str] = &[
     "jshint.min.js",
 ];
 
+/// Ferrofin's "Replace Jellyfin logo" checkbox for that page: a fragment of
+/// its own beside the vendored files, which a refresh does not overwrite.
+const JAVASCRIPT_INJECTOR_LOGO_SETTING: &str = "ferrofin-logo-setting.html";
+
+/// What names the vendored page's block the checkbox goes after: the
+/// "Allow external script URLs" checkbox (`Configuration/configPage.html:45`
+/// at the pinned rev).
+const JAVASCRIPT_INJECTOR_LOGO_ANCHOR: &str = "id=\"allowExternalUrlsCheckbox\"";
+
 fn main() {
     println!("cargo:rerun-if-env-changed=FERROFIN_REFRESH_PLUGIN_ASSETS");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -124,6 +133,56 @@ fn main() {
         JAVASCRIPT_INJECTOR_ASSETS,
         build_javascript_injector_assets,
     );
+    insert_javascript_injector_logo_setting(&manifest, &out_dir);
+}
+
+/// Inserts Ferrofin's logo checkbox into the staged JavaScript Injector page,
+/// after the `<div>` that holds [`JAVASCRIPT_INJECTOR_LOGO_ANCHOR`]. The
+/// vendored file is left as upstream ships it. Fails the build when a page
+/// lacks the anchor, so a refresh to a page without it is noticed.
+fn insert_javascript_injector_logo_setting(manifest: &Path, out_dir: &Path) {
+    let fragment = manifest
+        .join("assets/javascriptinjector")
+        .join(JAVASCRIPT_INJECTOR_LOGO_SETTING);
+    println!("cargo:rerun-if-changed={}", fragment.display());
+    let fragment = fs::read_to_string(&fragment)
+        .unwrap_or_else(|e| panic!("read {}: {e}", fragment.display()));
+    let page_path = out_dir.join("javascriptinjector/configPage.html");
+    let page = fs::read_to_string(&page_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", page_path.display()));
+    let missing = || {
+        panic!(
+            "the JavaScript Injector settings page has no `{JAVASCRIPT_INJECTOR_LOGO_ANCHOR}` \
+             inside a <div>: Ferrofin's \"Replace Jellyfin logo\" checkbox goes after that block; \
+             find its new place and change JAVASCRIPT_INJECTOR_LOGO_ANCHOR in build.rs"
+        )
+    };
+    let anchor = page
+        .find(JAVASCRIPT_INJECTOR_LOGO_ANCHOR)
+        .unwrap_or_else(missing);
+    let block = page[..anchor].rfind("<div").unwrap_or_else(missing);
+    // Past the block's own `</div>`: the tags after its start balance there.
+    let mut depth = 0usize;
+    let mut at = block;
+    let end = loop {
+        let open = page[at..].find("<div").map(|i| at + i);
+        let close = page[at..].find("</div>").map_or_else(
+            || panic!("the JavaScript Injector settings page does not close the <div> that holds `{JAVASCRIPT_INJECTOR_LOGO_ANCHOR}`"),
+            |i| at + i,
+        );
+        if let Some(open) = open.filter(|&open| open < close) {
+            depth += 1;
+            at = open + "<div".len();
+        } else {
+            depth -= 1;
+            at = close + "</div>".len();
+            if depth == 0 {
+                break at;
+            }
+        }
+    };
+    let page = format!("{}\n{}{}", &page[..end], fragment.trim_end(), &page[end..]);
+    fs::write(&page_path, page).unwrap_or_else(|e| panic!("write {}: {e}", page_path.display()));
 }
 
 /// Stages one plugin's assets into `OUT_DIR/{name}` for `include_bytes!`: from

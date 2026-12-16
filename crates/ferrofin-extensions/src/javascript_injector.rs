@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, PLUGIN_CONFIGURATION_CHANGED};
 use ferrofin_traits::javascript_injector::{
-    JavaScriptInjectorManager, ScriptRegistration, WebAsset,
+    JavaScriptInjectorManager, ScriptRegistration, WebAsset, WebLogo,
 };
 use ferrofin_traits::plugins::{PluginConfigPage, PluginDescriptor, PluginManager};
 use ferrofin_traits::tasks::ScheduledTask;
@@ -41,6 +41,7 @@ use crate::{Extension, ExtensionContext};
 
 mod bundle;
 mod loader;
+mod logo;
 mod registration;
 
 /// The upstream plugin's GUID (`Plugin.Id`); its settings page addresses the
@@ -87,7 +88,7 @@ static PLUGIN_ENTRY_MEMBERS: [(&str, Member); 4] = [
 
 /// The plugin's configuration (`PluginConfiguration`), in Jellyfin's
 /// member names.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct JavaScriptInjectorConfig {
     /// The administrator's scripts, in the order the page lists them.
@@ -99,6 +100,22 @@ pub struct JavaScriptInjectorConfig {
     pub disable_script_injection_middleware: bool,
     /// Whether a script may load from another host (an `http(s)` URL).
     pub allow_external_script_urls: bool,
+    /// Ferrofin's own: whether the web client shows Ferrofin's mark in place
+    /// of Jellyfin's square logo. A configuration without it does, as a fresh
+    /// one does. Not exported: Jellyfin has no such setting.
+    pub replace_jellyfin_logo: bool,
+}
+
+impl Default for JavaScriptInjectorConfig {
+    fn default() -> Self {
+        Self {
+            custom_java_scripts: Vec::new(),
+            plugin_java_scripts: Vec::new(),
+            disable_script_injection_middleware: false,
+            allow_external_script_urls: false,
+            replace_jellyfin_logo: true,
+        }
+    }
 }
 
 /// An administrator's script (`CustomJavaScriptEntry`).
@@ -389,6 +406,10 @@ pub struct JavaScriptInjectorService {
     /// first request until the next save. Upstream builds them on every
     /// request; `public.js` is anonymous, so they are built once.
     bundles: tokio::sync::Mutex<Option<(Arc<str>, Arc<str>)>>,
+    /// The "Replace Jellyfin logo" switch of the saved configuration, from
+    /// the first logo request until the next save, for the same reason: the
+    /// logo files are anonymous.
+    replace_logo: tokio::sync::Mutex<Option<bool>>,
     /// Held across a registration's read, change and write of the
     /// configuration, so two at once both land. A save from the settings page
     /// does not take it: one landing between a registration's read and write
@@ -403,6 +424,7 @@ impl JavaScriptInjectorService {
         Self {
             plugins,
             bundles: tokio::sync::Mutex::new(None),
+            replace_logo: tokio::sync::Mutex::new(None),
             registrations: tokio::sync::Mutex::new(()),
         }
     }
@@ -430,10 +452,43 @@ impl JavaScriptInjectorService {
         Ok(outcome)
     }
 
-    /// Forgets the kept bundles, so the next request builds them from the
-    /// saved configuration.
+    /// Forgets the kept bundles and logo switch, so the next request reads
+    /// them from the saved configuration.
     async fn configuration_saved(&self) {
         *self.bundles.lock().await = None;
+        *self.replace_logo.lock().await = None;
+    }
+
+    /// Whether the saved configuration's "Replace Jellyfin logo" switch is
+    /// on. A configuration that cannot be read keeps Jellyfin's logo and is
+    /// read again at the next request; one whose switch cannot be parsed keeps
+    /// it until the next save, as the bundles do.
+    async fn replaces_logo(&self) -> bool {
+        // Held while reading, so a save's reset waits for a read before it.
+        let mut kept = self.replace_logo.lock().await;
+        if let Some(replace) = *kept {
+            return replace;
+        }
+        let config = match self.plugins.get_plugin_configuration(EXTENSION_ID).await {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "JavaScript Injector configuration not read; Jellyfin's logo served"
+                );
+                return false;
+            }
+        };
+        let replace = logo::switch(&config).unwrap_or_else(|err| {
+            // Its position only: the message can quote a stored value.
+            tracing::warn!(
+                line = err.line(),
+                column = err.column(),
+                "JavaScript Injector logo switch unreadable; Jellyfin's logo served until the next save"
+            );
+            false
+        });
+        *kept.insert(replace)
     }
 
     /// Whether the plugin is registered and enabled. A plugin manager that
@@ -493,6 +548,15 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
         loader::rewrite_index(html, block.as_deref())
     }
 
+    async fn logo_override(&self, web_path: &str) -> Option<WebLogo> {
+        let image = logo::image(web_path)?;
+        Some(if self.enabled().await && self.replaces_logo().await {
+            WebLogo::Replaced(image)
+        } else {
+            WebLogo::Kept
+        })
+    }
+
     async fn register_script(&self, script: ScriptRegistration) -> Result<(), ServiceError> {
         registration::validate(&script).map_err(ServiceError::invalid_input)?;
         self.edit_configuration(|config| (registration::register(config, &script), true))
@@ -542,9 +606,9 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
     }
 }
 
-/// Has `service` forget its bundles on every plugin configuration save
-/// (`PluginConfigurationChanged`); the save awaits it, so the next request
-/// serves what it saved. Called once by the composition root.
+/// Has `service` forget its bundles and logo switch on every plugin
+/// configuration save (`PluginConfigurationChanged`); the save awaits it, so
+/// the next request serves what it saved. Called once by the composition root.
 pub fn subscribe(events: &dyn EventSubscriber, service: &Arc<JavaScriptInjectorService>) {
     let service = Arc::clone(service);
     events.subscribe(

@@ -24,6 +24,16 @@ pub struct WebAsset {
     pub cache_control: &'static str,
 }
 
+/// The answer for a `/web` file that holds one of Jellyfin's square logos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebLogo {
+    /// Ferrofin's image goes out in the file's place.
+    Replaced(WebAsset),
+    /// The file on disk goes out: the plugin is disabled or its "Replace
+    /// Jellyfin logo" switch is off.
+    Kept,
+}
+
 /// A script a compiled-in extension hands to the JavaScript Injector
 /// (upstream's `JavaScriptRegistrationPayload`). It is listed under "Plugin
 /// Scripts" on the plugin's settings page and served in the bundle
@@ -96,6 +106,11 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// the plugin is enabled, the loader of the two bundles inserted before
     /// the last `</body>`. `None` when the page goes out as it is.
     async fn rewrite_index(&self, html: &str) -> Option<String>;
+
+    /// For a file jellyfin-web keeps one of Jellyfin's square logos in, by its
+    /// path below `/web/`: whether Ferrofin's image replaces it. `None` for any
+    /// other file, which the extension leaves alone.
+    async fn logo_override(&self, web_path: &str) -> Option<WebLogo>;
 
     /// Adds a script under "Plugin Scripts", or replaces every member of the
     /// one with the same id (its `Enabled` included), and saves the

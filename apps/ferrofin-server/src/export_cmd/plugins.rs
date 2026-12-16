@@ -668,6 +668,9 @@ mod tests {
                 "LDAP-Auth" => (&[], &["LdapUsers"]),
                 // Ferrofin's own key, for its anonymous search.
                 "OpenSubtitles" => (&["ApiKey"], &[]),
+                // Ferrofin's own logo switch: Jellyfin's plugin has no such setting
+                // (reported when off, never written).
+                "JavaScript Injector" => (&["ReplaceJellyfinLogo"], &[]),
                 _ => (&[], &[]),
             };
             assert_eq!(only_ours, ours, "{name}: settings Jellyfin's plugin lacks");
@@ -847,6 +850,16 @@ mod tests {
                 .not_exported
                 .iter()
                 .all(|n| n.setting != "PluginJavaScripts"),
+            "{:?}",
+            export.files.not_exported
+        );
+        // Ferrofin's own switch, off its default: reported, never written.
+        assert!(
+            export
+                .files
+                .not_exported
+                .iter()
+                .any(|n| n.setting == "ReplaceJellyfinLogo"),
             "{:?}",
             export.files.not_exported
         );

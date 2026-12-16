@@ -1749,11 +1749,24 @@ fn mount_web(
             }
         }
     });
+    let injector = state.javascript_injector.clone();
+    let web_root = web_dir.to_path_buf();
+    let logo_layer = axum::middleware::from_fn(move |req: Request, next: Next| {
+        let injector = injector.clone();
+        let web_root = web_root.clone();
+        async move {
+            match injector {
+                Some(injector) => replace_web_logo(&injector, &web_root, req, next).await,
+                None => next.run(req).await,
+            }
+        }
+    });
     let web = Router::new()
         .nest_service("/web", ServeDir::new(web_dir))
         .layer(axum::middleware::from_fn(redirect_bare_web))
         .layer(transform_layer)
         .layer(inject_layer)
+        .layer(logo_layer)
         .layer(axum::middleware::from_fn(no_cache_web_index))
         // `ExceptionMiddleware`, inside the layers below as in `create_router`.
         .layer(axum::middleware::from_fn(
@@ -1827,7 +1840,7 @@ async fn transform_web_file(
             // ahead of the ported rev): an `ETag` over the transformed bytes and
             // `no-cache`, and no `Last-Modified` (so no `If-Modified-Since` to
             // answer). A changed transform revalidates to a `200`, never stale.
-            let etag = transformed_etag(&transformed);
+            let etag = content_etag(transformed.as_bytes());
             let validators = [
                 (axum::http::header::ETAG, etag.as_str()),
                 (axum::http::header::CACHE_CONTROL, "no-cache"),
@@ -1939,11 +1952,74 @@ async fn inject_web_index(
     Response::from_parts(parts, axum::body::Body::from(page))
 }
 
-/// The plugin's `ETag` for a transformed file: the first 8 bytes of the
-/// SHA-256 of its contents, as quoted lowercase hex.
-fn transformed_etag(contents: &str) -> String {
+/// Answers a `GET` or `HEAD` of a `/web` file jellyfin-web keeps a square
+/// Jellyfin logo in with what the JavaScript Injector says: Ferrofin's image,
+/// with an `ETag` of it and a `304` for an equal `If-None-Match`, as
+/// [`transform_web_file`] answers; or the file on disk. Either goes out
+/// `no-cache`, so a change of the plugin's switch reaches a browser at its
+/// next load. A logo file the web directory does not hold is not made up: it
+/// answers as without the plugin. Every other request passes through.
+async fn replace_web_logo(
+    injector: &Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
+    web_root: &Path,
+    req: Request,
+    next: Next,
+) -> Response {
+    use axum::http::{HeaderValue, Method, StatusCode, header};
+    use ferrofin_traits::javascript_injector::WebLogo;
+    let logo = match req.uri().path().strip_prefix("/web/") {
+        Some(rel) if matches!(*req.method(), Method::GET | Method::HEAD) => {
+            injector.logo_override(rel).await.map(|logo| (rel, logo))
+        }
+        _ => None,
+    };
+    let Some((rel, logo)) = logo else {
+        return next.run(req).await;
+    };
+    // `rel` matched a logo file name: no `..`, no root. It is the path as
+    // sent, not decoded: a spelling no browser sends for jellyfin-web
+    // (`%2E`, `//`) goes to `ServeDir` unreplaced, as with `transform_web_file`.
+    let on_disk = tokio::fs::metadata(web_root.join(rel))
+        .await
+        .is_ok_and(|meta| meta.is_file());
+    let image = match logo {
+        WebLogo::Replaced(image) if on_disk => image,
+        WebLogo::Replaced(_) | WebLogo::Kept => {
+            let mut response = next.run(req).await;
+            if on_disk {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
+            return response;
+        }
+    };
+    let etag = content_etag(image.bytes);
+    let validators = [
+        (header::ETAG, etag.as_str()),
+        (header::CACHE_CONTROL, image.cache_control),
+    ];
+    if req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+    {
+        return (StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, image.content_type)],
+        validators,
+        image.bytes,
+    )
+        .into_response()
+}
+
+/// The `ETag` of a body the server makes up (a transformed file, as the File
+/// Transformation plugin computes it, or a replaced logo): the first 8 bytes of
+/// the SHA-256 of its contents, as quoted lowercase hex.
+fn content_etag(contents: &[u8]) -> String {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(contents.as_bytes());
+    let digest = sha2::Sha256::digest(contents);
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
     format!("\"{:016x}\"", u64::from_be_bytes(first))
@@ -2678,10 +2754,14 @@ mod tests {
         .unwrap();
         std::fs::write(web.path().join("logo.png"), PNG).unwrap();
         let plugins_dir = tempfile::tempdir().unwrap();
-        let plugins = Arc::new(ferrofin_core::FerrofinPluginManager::new(
-            ferrofin_extensions::registered_plugins(&ferrofin_extensions::builtin_extensions()),
-            plugins_dir.path().to_path_buf(),
-        ));
+        let events = ferrofin_core::event_manager::FerrofinEventManager::new();
+        let plugins = Arc::new(
+            ferrofin_core::FerrofinPluginManager::new(
+                ferrofin_extensions::registered_plugins(&ferrofin_extensions::builtin_extensions()),
+                plugins_dir.path().to_path_buf(),
+            )
+            .with_events(Arc::new(events.clone())),
+        );
         let manager = || Arc::clone(&plugins) as Arc<dyn ferrofin_traits::plugins::PluginManager>;
         let transformations: Arc<dyn FileTransformationService> = Arc::new(
             ferrofin_extensions::file_transformation::WebFileTransformationService::new(
@@ -2689,9 +2769,11 @@ mod tests {
                 Arc::new(NoLocalApi),
             ),
         );
-        let state = ferrofin_api::test_support::fake_state().with_javascript_injector(Arc::new(
+        let injector = Arc::new(
             ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(manager()),
-        ));
+        );
+        ferrofin_extensions::javascript_injector::subscribe(&events, &injector);
+        let state = ferrofin_api::test_support::fake_state().with_javascript_injector(injector);
         let app = mount_web(
             Router::new(),
             web.path(),
@@ -2802,6 +2884,118 @@ mod tests {
         injecting.plugins.enable_plugin(id).await.unwrap();
         let (_, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
         assert!(page.contains(BEGIN));
+    }
+
+    /// jellyfin-web 12.4's square logo files, as `(path, content type)`, and
+    /// a wide banner, written into the web directory with Jellyfin's bytes.
+    const LOGOS: [(&str, &str); 6] = [
+        ("icon-transparent.baba78f2a106d9baee83.png", "image/png"),
+        ("notificationicon.d6ecf2254db85ff3b545.png", "image/png"),
+        ("favicon.bc8d51405ec040305a87.ico", "image/x-icon"),
+        ("touchicon.f5bbb798cb2c65908633.png", "image/png"),
+        ("favicons/touchicon72.png", "image/png"),
+        ("favicons/touchicon512.png", "image/png"),
+    ];
+    const BANNERS: [&str; 2] = [
+        "banner-light.b113d4d1c6c07fcb73f0.png",
+        "banner-dark.31011bc0c5e6acb07879.png",
+    ];
+    const JELLYFIN_LOGO: &str = "jellyfin's logo";
+
+    fn with_logos(injecting: &Injecting) {
+        std::fs::create_dir_all(injecting.web.path().join("favicons")).unwrap();
+        for path in LOGOS.iter().map(|(path, _)| *path).chain(BANNERS) {
+            std::fs::write(injecting.web.path().join(path), JELLYFIN_LOGO).unwrap();
+        }
+    }
+
+    /// B14: each logo file answers with Ferrofin's image, `no-cache` and an
+    /// `ETag`, and an equal `If-None-Match` with a `304`; a banner, and a
+    /// logo name the directory does not hold, answer as without the plugin.
+    #[tokio::test]
+    async fn web_logo_files_answer_with_ferrofins_image() {
+        let injecting = injecting(INDEX);
+        with_logos(&injecting);
+        for (path, content_type) in LOGOS {
+            let uri = format!("/web/{path}");
+            let (status, headers, body) = send(&injecting.app, "GET", &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers["content-type"], content_type, "{path}");
+            assert_eq!(headers["cache-control"], "no-cache", "{path}");
+            assert!(body.len() > 1000 && body != JELLYFIN_LOGO, "{path}");
+            let etag = headers["etag"].to_str().unwrap().to_owned();
+            let (status, headers, body) =
+                send(&injecting.app, "GET", &uri, &[("if-none-match", &etag)]).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{path}");
+            assert_eq!(headers["etag"], etag.as_str());
+            assert_eq!(body, "");
+            let (status, headers, _) = send(&injecting.app, "HEAD", &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers["etag"], etag.as_str());
+        }
+        for banner in BANNERS {
+            let (status, headers, body) =
+                send(&injecting.app, "GET", &format!("/web/{banner}"), &[]).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, JELLYFIN_LOGO));
+            assert!(!headers.contains_key("cache-control"), "{banner}");
+        }
+        let (status, _, _) = send(&injecting.app, "GET", "/web/touchicon.png", &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not in the web directory");
+    }
+
+    /// B15: with the switch off, and with the plugin disabled, every logo file
+    /// answers with the file on disk, revalidated at each load; each change
+    /// applies at the next request, and the file on disk is never changed.
+    #[tokio::test]
+    async fn web_logo_files_follow_the_switch_and_the_plugin() {
+        use ferrofin_traits::plugins::PluginManager as _;
+        let injecting = injecting(INDEX);
+        with_logos(&injecting);
+        let id = ferrofin_extensions::javascript_injector::EXTENSION_ID;
+        // Asserts that every logo file answers with Jellyfin's file (`false`)
+        // or with Ferrofin's image (`true`), revalidated at each load.
+        let app = &injecting.app;
+        let logos = |replaced: bool| async move {
+            for (path, _) in LOGOS {
+                let (status, headers, body) = send(app, "GET", &format!("/web/{path}"), &[]).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert_eq!(headers["cache-control"], "no-cache", "{path}");
+                assert_eq!(body != JELLYFIN_LOGO, replaced, "{path}");
+            }
+        };
+        let plugins = &injecting.plugins;
+        let switch = |replace: bool| async move {
+            let config = serde_json::json!({ "ReplaceJellyfinLogo": replace });
+            plugins
+                .set_plugin_configuration(id, serde_json::to_vec(&config).unwrap())
+                .await
+                .unwrap();
+        };
+        let uri = format!("/web/{}", LOGOS[0].0);
+        let (_, headers, _) = send(&injecting.app, "GET", &uri, &[]).await;
+        let replaced_etag = headers["etag"].to_str().unwrap().to_owned();
+        logos(true).await;
+        switch(false).await;
+        logos(false).await;
+        // A browser holding Ferrofin's image gets Jellyfin's file back.
+        let (status, _, body) = send(
+            &injecting.app,
+            "GET",
+            &uri,
+            &[("if-none-match", &replaced_etag)],
+        )
+        .await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, JELLYFIN_LOGO));
+        switch(true).await;
+        logos(true).await;
+        injecting.plugins.disable_plugin(id).await.unwrap();
+        logos(false).await;
+        injecting.plugins.enable_plugin(id).await.unwrap();
+        logos(true).await;
+        for (path, _) in LOGOS {
+            let on_disk = std::fs::read_to_string(injecting.web.path().join(path)).unwrap();
+            assert_eq!(on_disk, JELLYFIN_LOGO, "{path}");
+        }
     }
 
     /// B10: the loader goes in whatever File Transformation's enabled flag

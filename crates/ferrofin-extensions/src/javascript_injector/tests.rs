@@ -57,7 +57,7 @@ fn the_extension_is_listed_under_the_upstream_guid_and_on_by_default() {
 }
 
 #[test]
-fn the_default_configuration_is_upstreams() {
+fn the_default_configuration_is_upstreams_with_the_logo_switch_on() {
     let config: serde_json::Value =
         serde_json::from_slice(&JavaScriptInjectorExtension.default_config()).expect("json");
     assert_eq!(
@@ -67,8 +67,41 @@ fn the_default_configuration_is_upstreams() {
             "PluginJavaScripts": [],
             "DisableScriptInjectionMiddleware": false,
             "AllowExternalScriptUrls": false,
+            "ReplaceJellyfinLogo": true,
         })
     );
+    let stored: JavaScriptInjectorConfig =
+        serde_json::from_value(json!({ "CustomJavaScripts": [] })).expect("config");
+    assert!(stored.replace_jellyfin_logo, "a configuration without it");
+}
+
+/// Ferrofin's checkbox sits right after the "Allow external script URLs"
+/// block of the page it serves; the vendored file stays upstream's.
+#[test]
+fn the_settings_page_has_the_logo_checkbox_after_the_external_urls_block() {
+    let html = String::from_utf8(JavaScriptInjectorExtension.config_pages()[0].bytes.clone())
+        .expect("utf-8 page");
+    let external = html
+        .find("id=\"allowExternalUrlsCheckbox\"")
+        .expect("anchor");
+    let logo = html
+        .find("id=\"ferrofinReplaceLogoCheckbox\"")
+        .expect("checkbox");
+    let scripts = html.find("id=\"scriptsContainer\"").expect("scripts");
+    assert!(
+        external < logo && logo < scripts,
+        "{external} {logo} {scripts}"
+    );
+    let fragment = html.find("<!-- Ferrofin's own").expect("fragment");
+    let between = &html[external..fragment];
+    assert_eq!(
+        between.matches("<div").count() + 1,
+        between.matches("</div>").count(),
+        "inserted after the anchor's block closed: {between}"
+    );
+    assert!(html.contains("<span>Replace Jellyfin logo</span>"));
+    let vendored = String::from_utf8(vendored("configPage.html")).expect("utf-8");
+    assert!(!vendored.contains("ferrofinReplaceLogoCheckbox"));
 }
 
 #[test]
@@ -459,6 +492,123 @@ async fn the_index_gets_the_loader_only_while_the_plugin_is_enabled() {
         service.rewrite_index(old).await.as_deref(),
         Some("<html><body></body></html>")
     );
+}
+
+const LOGO: &str = "icon-transparent.baba78f2a106d9baee83.png";
+
+/// The logo is replaced while the plugin is enabled and its switch on, from a
+/// fresh configuration on; each save and each change of the enabled flag
+/// applies at the next request; any other file is not a logo.
+#[tokio::test]
+async fn the_logo_follows_the_switch_and_the_enabled_flag() {
+    let (service, plugins, _dir) = wired_service();
+    let replaced = |logo: Option<WebLogo>| matches!(logo, Some(WebLogo::Replaced(_)));
+    assert!(replaced(service.logo_override(LOGO).await), "fresh");
+    assert_eq!(
+        service
+            .logo_override("banner-light.b113d4d1c6c07fcb73f0.png")
+            .await,
+        None
+    );
+
+    let save = |replace: bool| {
+        let plugins = Arc::clone(&plugins);
+        async move {
+            let config = json!({ "CustomJavaScripts": [], "ReplaceJellyfinLogo": replace });
+            plugins
+                .set_plugin_configuration(EXTENSION_ID, serde_json::to_vec(&config).expect("json"))
+                .await
+                .expect("save");
+        }
+    };
+    save(false).await;
+    assert_eq!(service.logo_override(LOGO).await, Some(WebLogo::Kept));
+    save(true).await;
+    assert!(replaced(service.logo_override(LOGO).await));
+
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.logo_override(LOGO).await, Some(WebLogo::Kept));
+    plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    assert!(replaced(service.logo_override(LOGO).await));
+}
+
+/// A configuration saved before the switch existed replaces the logo.
+#[tokio::test]
+async fn a_configuration_without_the_switch_replaces_the_logo() {
+    let (service, _plugins, dir) = service(true).await;
+    let path = dir.path().join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&path).expect("dir");
+    std::fs::write(
+        path.join("config.json"),
+        br#"{"CustomJavaScripts":[],"AllowExternalScriptUrls":true}"#,
+    )
+    .expect("write");
+    assert!(matches!(
+        service.logo_override(LOGO).await,
+        Some(WebLogo::Replaced(_))
+    ));
+}
+
+/// A save stores `null` for any member: one there, the switch's own
+/// included, still replaces the logo.
+#[tokio::test]
+async fn null_members_still_replace_the_logo() {
+    let (service, _plugins, dir) = service(true).await;
+    let path = dir.path().join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&path).expect("dir");
+    std::fs::write(
+        path.join("config.json"),
+        br#"{"CustomJavaScripts":null,"PluginJavaScripts":null,"ReplaceJellyfinLogo":null}"#,
+    )
+    .expect("write");
+    assert!(matches!(
+        service.logo_override(LOGO).await,
+        Some(WebLogo::Replaced(_))
+    ));
+}
+
+/// A switch that cannot be parsed (a hand-edited `config.json`) keeps
+/// Jellyfin's logo until the next save, as the bundles keep theirs.
+#[tokio::test]
+async fn an_unparseable_switch_keeps_jellyfins_logo_until_the_next_save() {
+    let (service, plugins, dir) = wired_service();
+    let path = dir.path().join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&path).expect("dir");
+    std::fs::write(path.join("config.json"), br#"{"ReplaceJellyfinLogo":"x"}"#).expect("write");
+    assert_eq!(service.logo_override(LOGO).await, Some(WebLogo::Kept));
+    std::fs::write(path.join("config.json"), br#"{"ReplaceJellyfinLogo":true}"#).expect("write");
+    assert_eq!(
+        service.logo_override(LOGO).await,
+        Some(WebLogo::Kept),
+        "kept"
+    );
+    plugins
+        .set_plugin_configuration(EXTENSION_ID, br#"{"ReplaceJellyfinLogo":true}"#.to_vec())
+        .await
+        .expect("save");
+    assert!(matches!(
+        service.logo_override(LOGO).await,
+        Some(WebLogo::Replaced(_))
+    ));
+}
+
+/// A configuration that cannot be read keeps Jellyfin's logo and is read
+/// again at the next request.
+#[tokio::test]
+async fn an_unreadable_configuration_keeps_jellyfins_logo_until_read() {
+    let (service, _plugins, dir) = service(true).await;
+    let path = dir
+        .path()
+        .join(EXTENSION_ID.to_string())
+        .join("config.json");
+    std::fs::create_dir_all(&path).expect("a directory where the file goes");
+    assert_eq!(service.logo_override(LOGO).await, Some(WebLogo::Kept));
+    std::fs::remove_dir(&path).expect("remove the directory");
+    std::fs::write(&path, br#"{"ReplaceJellyfinLogo":true}"#).expect("write");
+    assert!(matches!(
+        service.logo_override(LOGO).await,
+        Some(WebLogo::Replaced(_))
+    ));
 }
 
 /// The service over a plugin manager with its event bus, subscribed as the
