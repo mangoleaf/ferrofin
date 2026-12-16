@@ -11577,6 +11577,121 @@ mod tests {
         assert_eq!((rows.len(), total), (2, None));
     }
 
+    /// A resume query that names its media types is read from the user's
+    /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
+    /// statement that tests every row lists (the same query with `Unknown`
+    /// among its media types, which also lets a series in progress through):
+    /// an item with two in-progress `UserData` rows once, and nothing another
+    /// user is watching, nothing without progress, nothing outside the
+    /// library. The total behind a capped page counts the same rows.
+    #[tokio::test]
+    async fn resume_by_media_type_lists_what_the_row_by_row_statement_lists() {
+        use crate::test_support::{fetch_item, save_item, seed_named_user};
+        use ferrofin_model::data::MediaType;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9E00 + n);
+        let (library, elsewhere) = (id(0x10), id(0x11));
+        let (twice, theirs, stopped, outside) = (id(1), id(2), id(3), id(4));
+        for (movie, top) in [
+            (twice, library),
+            (theirs, library),
+            (stopped, library),
+            (outside, elsewhere),
+        ] {
+            seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Movie", top).await;
+            let mut row = fetch_item(&db, movie).await;
+            row.media_type = Some("Video".to_owned());
+            save_item(&db, &row).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let other = seed_named_user(&db, id(0x21), "other").await;
+        set_playback_position(&db, twice, &user.id, 42).await;
+        // The same item again, under another custom data key.
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'another key', 0, 0, 7, 0)"#,
+        )
+        .bind(guid_to_db(twice))
+        .bind(&user.id)
+        .execute(db.writer())
+        .await
+        .expect("second row");
+        set_playback_position(&db, theirs, &other.id, 42).await;
+        set_playback_position(&db, stopped, &user.id, 0).await;
+        set_playback_position(&db, outside, &user.id, 42).await;
+        // A series part-way through an episode: a folder `IsResumable` lets
+        // through, with no media type of its own.
+        let (series, episode) = (id(5), id(6));
+        seed_top_parented_item(&db, series, BaseItemKind::Series, "Series", library).await;
+        seed_top_parented_item(&db, episode, BaseItemKind::Episode, "Episode", library).await;
+        for (item, is_folder, media_type) in [(series, true, "Unknown"), (episode, false, "Video")]
+        {
+            let mut row = fetch_item(&db, item).await;
+            row.is_folder = is_folder;
+            row.media_type = Some(media_type.to_owned());
+            save_item(&db, &row).await;
+        }
+        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            .bind(guid_to_db(episode))
+            .bind(guid_to_db(series))
+            .execute(db.writer())
+            .await
+            .expect("ancestor");
+        set_playback_position(&db, episode, &user.id, 42).await;
+
+        for (media_types, expected) in [
+            (vec![MediaType::Video], vec![twice, episode]),
+            (
+                vec![MediaType::Video, MediaType::Unknown],
+                vec![twice, series, episode],
+            ),
+            // No item has this media type (`has_media` is empty).
+            (vec![MediaType::Book], vec![]),
+        ] {
+            let filter = InternalItemsQuery {
+                user: Some(Arc::new(user.clone())),
+                recursive: true,
+                is_resumable: Some(true),
+                top_parent_ids: vec![library],
+                media_types: media_types.clone(),
+                ..InternalItemsQuery::default()
+            };
+            let mut ids: Vec<String> = repository
+                .get_item_list(&filter)
+                .await
+                .expect("resume")
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+            ids.sort();
+            let expected: Vec<String> = expected.into_iter().map(guid_to_db).collect();
+            assert_eq!(ids, expected, "{media_types:?}");
+            // Past the first row, so that even an empty page is counted.
+            let page = repository
+                .get_items(&InternalItemsQuery {
+                    start_index: Some(1),
+                    limit: Some(1),
+                    ..filter
+                })
+                .await
+                .expect("page");
+            assert_eq!(
+                (
+                    page.items.len(),
+                    usize::try_from(page.total_record_count).ok()
+                ),
+                (
+                    expected.len().saturating_sub(1).min(1),
+                    Some(expected.len())
+                ),
+                "{media_types:?}"
+            );
+        }
+    }
+
     /// A season's id and its episodes' `(id, DateCreated)`.
     type ShowSeason<'a> = (Uuid, &'a [(Uuid, chrono::DateTime<Utc>)]);
 

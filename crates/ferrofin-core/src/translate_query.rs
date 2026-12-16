@@ -304,7 +304,42 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
     };
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
-    qb.push(r#" FROM "BaseItems" AS bi WHERE "#);
+    if let Some(uid) = in_progress_leaves_user(filter) {
+        // `CROSS JOIN` and `INDEXED BY`: plan pins. The rows are the user's
+        // in-progress items ([`push_in_progress_ids`]), a handful, each read
+        // by its primary key (`sqlite_autoindex_BaseItems_1`: `Id` is the
+        // table's only unique constraint). Left to itself the planner walks
+        // every item of the media type in the libraries and tests each
+        // against that list, because the `IsResumable` predicate is an `OR`
+        // it cannot seek through (3.7 ms against 1.4 for the twelve newest of
+        // 10,531 videos, the request on the bench corpus); and with only the
+        // join order pinned, a one-library scope makes it seek that library's
+        // rows of the media type for every in-progress item. `DISTINCT`: one
+        // `UserData` row per custom data key. A resume query is never grouped
+        // ([`group_by_presentation_unique_key`]), so `bi` is the joined
+        // `BaseItems` in every shape.
+        //
+        // `has_media`: one row, or none on a server with no item of the media
+        // types (jellyfin-web asks every home screen for books). With none the
+        // loops inside it never start, so the user's rows are not read; read
+        // regardless, they cost that request 0.65 ms against 0.22 for a
+        // 4,886-row history (no index holds the position, so the read grows
+        // with the history: 1.1 ms for audio over 12,886 rows, where testing
+        // every track took 3.1). It is a table of its own because SQLite makes
+        // the same test inside `resumed` (`AND EXISTS (…)`) a join that walks
+        // every item of the media type for every row (19 ms).
+        qb.push(r#" FROM (SELECT 1 FROM "BaseItems" m WHERE "#);
+        push_in_list(&mut qb, r#"m."MediaType""#, &media_type_names(filter));
+        qb.push(r#" LIMIT 1) AS has_media CROSS JOIN (SELECT DISTINCT "ItemId" FROM "#);
+        push_in_progress_ids(&mut qb, &uid);
+        qb.push(
+            r#") AS resumed
+            CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
+            ON bi."Id" = resumed."ItemId" WHERE "#,
+        );
+    } else {
+        qb.push(r#" FROM "BaseItems" AS bi WHERE "#);
+    }
 
     // Grouping belongs to the row-returning shapes and to the total that
     // labels them; see [`QueryShape::Count`] for why the count shapes are out.
@@ -382,6 +417,36 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
 /// The column of a grouped movie page ([`pages_movie_keys`]) that holds the
 /// total [`QueryShape::GroupedCount`] would count for the same filter.
 pub(crate) const MOVIE_PAGE_TOTAL: &str = "MoviePageTotal";
+
+/// The stored id of the user whose in-progress items are all a resume query
+/// can match, or `None` when it can match others. They are all it can match
+/// with a media type filter that names no `Unknown`: the folders
+/// `IsResumable` lets through are series and seasons
+/// ([`push_folder_is_resumable`]), which have no media type of their own
+/// (`BaseItem.MediaType` is `Unknown`; `Series` and `Season` do not override
+/// it), so every match is a non-folder with an in-progress `UserData` row.
+/// With no user the query has no resumable predicate at all.
+fn in_progress_leaves_user(filter: &InternalItemsQuery) -> Option<String> {
+    if filter.is_resumable != Some(true)
+        || filter.media_types.is_empty()
+        || filter
+            .media_types
+            .contains(&ferrofin_model::data::MediaType::Unknown)
+    {
+        return None;
+    }
+    filter.user_id().map(guid_to_db)
+}
+
+/// The stored names of `filter`'s media types.
+fn media_type_names(filter: &InternalItemsQuery) -> Vec<String> {
+    filter
+        .media_types
+        .iter()
+        .copied()
+        .map(media_type_name)
+        .collect()
+}
 
 /// v12.2 `GetPlayedAndTotalCountFromQuery` (`ItemCountService.cs:735-749`)
 /// over the rows `filter` matches: `SELECT COUNT(*), <played count>` in one
@@ -1441,13 +1506,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
 
     if !filter.media_types.is_empty() {
         qb.push(" AND ");
-        let media: Vec<String> = filter
-            .media_types
-            .iter()
-            .copied()
-            .map(media_type_name)
-            .collect();
-        push_in_list(qb, r#"bi."MediaType""#, &media);
+        push_in_list(qb, r#"bi."MediaType""#, &media_type_names(filter));
     }
 
     if !filter.item_ids.is_empty() {
@@ -4850,6 +4909,93 @@ mod tests {
         ] {
             let plan = crate::latest_tv_repository::explain(&db, build_query(&filter, shape)).await;
             assert!(!plan.is_empty(), "{shape:?}");
+        }
+    }
+
+    /// A resume query that names its media types starts from the user's
+    /// in-progress rows and reads each item by its primary key
+    /// (`in_progress_leaves_user`), over one library as over several. With no
+    /// media type, or with `Unknown` among them, a series or a season can
+    /// match, and the statement is the one that tests every row; so it is
+    /// with no user and without `IsResumable`.
+    #[tokio::test]
+    async fn a_resume_query_by_media_type_starts_from_the_users_progress() {
+        use ferrofin_model::data::MediaType;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8701)).await;
+        let filter = |libraries: u128, media_types: Vec<MediaType>| InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user.clone())),
+            is_resumable: Some(true),
+            recursive: true,
+            media_types,
+            top_parent_ids: (0..libraries)
+                .map(|n| uuid::Uuid::from_u128(0x8702 + n))
+                .collect(),
+            order_by: vec![(ItemSortBy::DatePlayed, SortOrder::Descending)],
+            limit: Some(12),
+            ..InternalItemsQuery::default()
+        };
+        for libraries in [0, 1, 2, 6] {
+            let plan = crate::latest_tv_repository::explain(
+                &db,
+                build_query(
+                    &filter(libraries, vec![MediaType::Video]),
+                    QueryShape::FullRows,
+                ),
+            )
+            .await;
+            // Whether any item has the media type, then the user's rows,
+            // then each item by its primary key and by no other index.
+            let steps: Vec<&str> = plan.split(" | ").collect();
+            let at = |start: &str| steps.iter().position(|step| step.starts_with(start));
+            let order = [
+                at("SCAN has_media"),
+                at("SCAN resumed"),
+                at("SEARCH bi USING"),
+            ];
+            assert!(
+                order.iter().all(Option::is_some) && order.is_sorted(),
+                "{libraries} libraries: {plan}"
+            );
+            assert_eq!(
+                order[2],
+                at("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                "{libraries} libraries: {plan}"
+            );
+            assert!(
+                plan.contains("SEARCH m USING COVERING INDEX IX_BaseItems_MediaType_"),
+                "{libraries} libraries: {plan}"
+            );
+            assert!(!plan.contains("SCAN bi"), "{libraries} libraries: {plan}");
+        }
+
+        let video = || filter(1, vec![MediaType::Video]);
+        for (why, other) in [
+            ("no media type", filter(1, vec![])),
+            (
+                "Unknown",
+                filter(1, vec![MediaType::Video, MediaType::Unknown]),
+            ),
+            (
+                "no user",
+                InternalItemsQuery {
+                    user: None,
+                    ..video()
+                },
+            ),
+            (
+                "not resumable",
+                InternalItemsQuery {
+                    is_resumable: None,
+                    ..video()
+                },
+            ),
+        ] {
+            let sql = build_query(&other, QueryShape::FullRows)
+                .into_sql()
+                .as_str()
+                .to_owned();
+            assert!(!sql.contains("AS resumed"), "{why}: {sql}");
         }
     }
 
