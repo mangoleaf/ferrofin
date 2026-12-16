@@ -17,7 +17,7 @@ use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{authed_fake_state, fake_state};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::javascript_injector::{
-    JavaScriptInjectorManager, ScriptRegistration, WebAsset,
+    JavaScriptInjectorManager, ScriptRegistration, WebAsset, WebLogo,
 };
 use tower::ServiceExt;
 
@@ -79,6 +79,10 @@ impl JavaScriptInjectorManager for FakeInjector {
     }
 
     async fn rewrite_index(&self, _html: &str) -> Option<String> {
+        None
+    }
+
+    async fn logo_override(&self, _web_path: &str) -> Option<WebLogo> {
         None
     }
 

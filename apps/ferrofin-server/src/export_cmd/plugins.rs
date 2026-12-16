@@ -850,6 +850,16 @@ mod tests {
             "{:?}",
             export.files.not_exported
         );
+        // Ferrofin's own switch, off its default: reported, never written.
+        assert!(
+            export
+                .files
+                .not_exported
+                .iter()
+                .any(|n| n.setting == "ReplaceJellyfinLogo"),
+            "{:?}",
+            export.files.not_exported
+        );
     }
 
     /// MusicBrainz's settings are written with the server setting in effect,

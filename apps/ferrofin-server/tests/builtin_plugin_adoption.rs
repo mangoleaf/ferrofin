@@ -288,7 +288,9 @@ async fn an_adopted_javascript_injector_document_brings_the_admins_scripts_only(
         ],
         "PluginJavaScripts": [],
         "DisableScriptInjectionMiddleware": true,
-        "AllowExternalScriptUrls": true
+        "AllowExternalScriptUrls": true,
+        // Ferrofin's own, which Jellyfin's document lacks: its default.
+        "ReplaceJellyfinLogo": true
     });
     assert_eq!(configuration(&wired, EXTENSION_ID).await, expected);
 
