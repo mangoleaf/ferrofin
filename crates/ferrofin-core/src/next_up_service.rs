@@ -197,13 +197,13 @@ impl FerrofinNextUpService {
     /// here too, but the batch's access filter reads it as no scope, so the
     /// placeholder id stands in for it.
     ///
-    /// The manager hands over the user's library folders (3–7 ids), and this
-    /// list must stay that small: the keys statement's `TopParentId IN (…)`
-    /// is evaluated per candidate row, and scoping to every folder in the
-    /// library (seasons, albums, artists — 1,975 on the bench fixture)
-    /// against the retired `CROSS JOIN` shape, which walked it once per
-    /// `UserData` row, is what made the statement 10 M index probes and 1.4 s.
-    /// A grouped view adds only the grouped libraries' ids.
+    /// The manager hands over the user's library folders (3–7 ids). The keys
+    /// statement tests `TopParentId IN (…)` on each row it reads, one lookup
+    /// whatever the list's length; scoping to every folder in the library
+    /// (seasons, albums, artists — 1,975 on the bench fixture) once made a
+    /// form of it without the `+` 10 M index probes and 1.4 s
+    /// ([`next_up_series_keys_sql`]). A grouped view adds only the grouped
+    /// libraries' ids.
     async fn top_parent_ids(
         &self,
         parents: &[Uuid],
@@ -1191,30 +1191,45 @@ fn first_after(positions: &[EpisodePos], after: Option<(i64, i64)>) -> Option<Ep
 /// Bind order: user id, episode type, placeholder id, the parents, the
 /// descendant set's three binds, the cutoff, then the limit.
 ///
-/// The v12 shape (`NextUpService.GetNextUpSeriesKeys`): `BaseItems` filtered
-/// on `(Type, TopParentId IN …)` joined to the user's `UserData`, grouped by
-/// series key, `HAVING MAX(LastPlayedDate) >= cutoff`, newest first. No join
-/// pin: with the scope being the user's few library folders the planner
-/// walks the episodes through a `Type`-led index (it takes the
-/// `(Type, SeriesPresentationUniqueKey, …)` one, whose order serves the
-/// `GROUP BY`) and seeks `UserData` by `(UserId, ItemId)` on its covering
-/// index — 6 ms for 7,490 episodes on the adopted bench database, and
-/// single-digit milliseconds in either join order (pinned by
-/// `tests/next_up_query_plan.rs`). The `CROSS JOIN` this used to carry was tuned for a
-/// user with one `UserData` row against a scope of every folder in the
-/// library, and iterated the `IN` list once per `UserData` row — 5,044 ×
-/// 1,975 index probes and 1.4 s on the bench fixture.
+/// v12's rows (`NextUpService.GetNextUpSeriesKeys`: the episodes of the
+/// libraries joined to the user's `UserData`, grouped by series key, those
+/// whose newest `LastPlayedDate` is at or after the cutoff, newest first),
+/// read from the user's side: the user's `UserData` rows off their covering
+/// index, and the item of each one played since the cutoff by its primary
+/// key.
+///
+/// - `CROSS JOIN`: a plan pin, it keeps the read on the user's rows. Left to
+///   itself the planner walks every episode of the libraries and seeks
+///   `UserData` for each: 3.1 ms for 7,490 episodes against 1.3 for a
+///   4,886-row history, the statement alone on a copy of the bench corpus
+///   database.
+/// - The cost follows the user's history where it followed the libraries'
+///   episodes: every row of the user is walked (no index puts the date
+///   before the item), and each one since the cutoff is one item read. With
+///   8,000 played tracks added to that history this statement takes 4.3 ms
+///   and the one it replaces 3.3.
+/// - `+bi."TopParentId"`: a plan pin, it makes the library list a test of
+///   the row read, one lookup whatever its length. Without it the planner
+///   seeks an index once per library per `UserData` row: 5,044 × 1,975
+///   probes and 1.4 s when the scope was every folder of the bench fixture.
+///   `tests/next_up_query_plan.rs` pins both.
+/// - The cutoff is tested on the row: a series passes upstream's
+///   `HAVING MAX(LastPlayedDate) >= cutoff` exactly when one of its rows
+///   does, and that row holds the maximum.
+/// - `key ASC` orders series played at the same instant (marked played
+///   together) as the walk by series key ordered them.
 #[must_use]
 pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool) -> String {
     let mut sql = String::from(
         r#"SELECT bi."SeriesPresentationUniqueKey" AS key,
                   MAX(ud."LastPlayedDate") AS last_played
-           FROM "BaseItems" bi
-           JOIN "UserData" ud ON ud."ItemId" = bi."Id" AND ud."UserId" = ?
-           WHERE bi."Type" = ?
+           FROM "UserData" ud
+           CROSS JOIN "BaseItems" bi ON bi."Id" = ud."ItemId"
+           WHERE ud."UserId" = ?
+             AND bi."Type" = ?
              AND ud."ItemId" <> ?
              AND bi."SeriesPresentationUniqueKey" IS NOT NULL
-             AND bi."TopParentId" IN ("#,
+             AND +bi."TopParentId" IN ("#,
     );
     push_key_placeholders(&mut sql, parents);
     sql.push(')');
@@ -1224,9 +1239,9 @@ pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool)
         sql.push_str("?)");
     }
     sql.push_str(
-        r#" GROUP BY bi."SeriesPresentationUniqueKey"
-           HAVING last_played IS NOT NULL AND last_played >= ?
-           ORDER BY last_played DESC"#,
+        r#" AND ud."LastPlayedDate" >= ?
+           GROUP BY bi."SeriesPresentationUniqueKey"
+           ORDER BY last_played DESC, key ASC"#,
     );
     if limited {
         sql.push_str(" LIMIT ?");
@@ -1308,9 +1323,13 @@ mod tests {
 
         let s1e1 = Uuid::new_v4();
         let s2e1 = Uuid::new_v4();
+        let s3e1 = Uuid::new_v4();
         seed_episode(&db, s1e1, "series-a", 1, 1, false, Some(top)).await;
         seed_episode(&db, s2e1, "series-b", 1, 1, false, Some(top)).await;
-        // series-b watched most recently.
+        seed_episode(&db, s3e1, "series-c", 1, 1, false, Some(top)).await;
+        // series-b and series-c watched most recently, at one instant (marked
+        // played together): they come in key order.
+        seed_user_data(&db, user_id, s3e1, true, Some(ts("2021-01-01T00:00:00Z"))).await;
         seed_user_data(&db, user_id, s1e1, true, Some(ts("2020-01-01T00:00:00Z"))).await;
         seed_user_data(&db, user_id, s2e1, true, Some(ts("2021-01-01T00:00:00Z"))).await;
 
@@ -1320,7 +1339,7 @@ mod tests {
             .get_next_up_series_keys(&query_for(user, top), cutoff)
             .await
             .expect("keys");
-        assert_eq!(keys, vec!["series-b".to_owned(), "series-a".to_owned()]);
+        assert_eq!(keys, ["series-b", "series-c", "series-a"]);
     }
 
     /// The scope the manager hands over is the user's library folders; on a
@@ -2876,6 +2895,55 @@ mod tests {
         // series-a is behind the cutoff; the limit keeps only the newest of the
         // remaining two, newest-first.
         assert_eq!(keys, vec!["series-c".to_owned()]);
+    }
+
+    /// The cutoff is tested on each `UserData` row, where upstream tests the
+    /// series' newest (`HAVING MAX(LastPlayedDate) >= cutoff`): a series with
+    /// a row on each side passes, one whose only row has no date does not, and
+    /// two rows of one item (two `CustomDataKey`s) list its series once.
+    #[tokio::test]
+    async fn series_keys_test_the_cutoff_on_each_row() {
+        let db = test_db().await;
+        let top = Uuid::new_v4();
+        let user = seed_user(&db, Uuid::new_v4()).await;
+        let user_id = Uuid::parse_str(&user.id).unwrap();
+
+        let (a1, a2, b, c, d) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        seed_episode(&db, a1, "series-a", 1, 1, false, Some(top)).await;
+        seed_episode(&db, a2, "series-a", 1, 2, false, Some(top)).await;
+        seed_episode(&db, b, "series-b", 1, 1, false, Some(top)).await;
+        seed_episode(&db, c, "series-c", 1, 1, false, Some(top)).await;
+        seed_episode(&db, d, "series-d", 1, 1, false, Some(top)).await;
+        seed_user_data(&db, user_id, a1, true, Some(ts("2019-01-01T00:00:00Z"))).await;
+        seed_user_data(&db, user_id, a2, true, Some(ts("2023-01-01T00:00:00Z"))).await;
+        seed_user_data(&db, user_id, b, true, None).await;
+        seed_user_data(&db, user_id, c, true, Some(ts("2022-01-01T00:00:00Z"))).await;
+        seed_user_data(&db, user_id, d, true, Some(ts("2021-06-01T00:00:00Z"))).await;
+        exec(
+            &db,
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
+                "PlayCount", "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'second-key', 0, ?3, 0, 0, 1)"#,
+            &[
+                &guid_to_db(d),
+                &guid_to_db(user_id),
+                &datetime_to_db(ts("2021-01-01T00:00:00Z")),
+            ],
+        )
+        .await;
+
+        let keys = FerrofinNextUpService::new(db)
+            .get_next_up_series_keys(&query_for(user, top), ts("2020-01-01T00:00:00Z"))
+            .await
+            .expect("keys");
+        assert_eq!(keys, ["series-a", "series-c", "series-d"]);
     }
 
     /// Links `child` under `parent` in `LinkedChildren` (the row the scanner
