@@ -1971,8 +1971,15 @@ impl PluginManager for FerrofinPluginManager {
                     name: page.name.clone(),
                     enable_in_main_menu: page.enable_in_main_menu && menu_allowed,
                     menu_section: None,
-                    menu_icon: None,
-                    display_name: Some(plugin.descriptor.name.clone()),
+                    menu_icon: page.menu_icon.clone(),
+                    // `ConfigurationPageInfo`'s constructor: the page's own
+                    // label, or the plugin's name when it has none.
+                    display_name: Some(
+                        page.display_name
+                            .clone()
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| plugin.descriptor.name.clone()),
+                    ),
                     plugin_id: Some(plugin.descriptor.id),
                 });
             }
@@ -4457,6 +4464,8 @@ mod tests {
                 bytes: b"# Notice".to_vec(),
                 enable_in_main_menu: false,
                 content_type: Some("text/markdown"),
+                display_name: None,
+                menu_icon: None,
             });
         let (mgr, _dir) = manager(vec![plugin]);
         let page = mgr
@@ -4468,6 +4477,33 @@ mod tests {
         assert_eq!(page.bytes, b"# Notice");
     }
 
+    /// `ConfigurationPageInfo`'s constructor: the page's icon as it is, and
+    /// its display name unless blank, then the plugin's name.
+    #[rstest::rstest]
+    #[case::named(Some("JS Injector"), "JS Injector")]
+    #[case::none(None, "Paged")]
+    #[case::empty(Some(""), "Paged")]
+    #[case::blank(Some("  "), "Paged")]
+    #[tokio::test]
+    async fn a_listed_page_takes_its_display_name_unless_blank(
+        #[case] display_name: Option<&str>,
+        #[case] listed: &str,
+    ) {
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
+            .with_config_page(super::PluginConfigPage {
+                name: "paged-settings".to_owned(),
+                bytes: b"x".to_vec(),
+                enable_in_main_menu: true,
+                content_type: None,
+                display_name: display_name.map(str::to_owned),
+                menu_icon: Some("code".to_owned()),
+            });
+        let (mgr, _dir) = manager(vec![plugin]);
+        let pages = mgr.get_configuration_pages().await.unwrap();
+        assert_eq!(pages[0].display_name.as_deref(), Some(listed));
+        assert_eq!(pages[0].menu_icon.as_deref(), Some("code"));
+    }
+
     #[tokio::test]
     async fn disabled_plugins_hide_their_configuration_pages() {
         let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
@@ -4476,6 +4512,8 @@ mod tests {
                 bytes: b"<div data-role=\"page\">x</div>".to_vec(),
                 enable_in_main_menu: false,
                 content_type: None,
+                display_name: None,
+                menu_icon: None,
             });
         let (mgr, _dir) = manager(vec![plugin]);
         // Enabled: listed and fetchable.
@@ -4510,6 +4548,8 @@ mod tests {
             bytes: b"x".to_vec(),
             enable_in_main_menu: false,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         };
         let base_id = Uuid::from_u128(1);
         let mut registered = vec![

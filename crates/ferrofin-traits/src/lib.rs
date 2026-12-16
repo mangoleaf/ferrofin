@@ -32,6 +32,7 @@ pub mod events;
 pub mod external_identities;
 pub mod filesystem;
 pub mod intro_skipper;
+pub mod javascript_injector;
 pub mod ldap;
 pub mod library;
 pub mod localization;

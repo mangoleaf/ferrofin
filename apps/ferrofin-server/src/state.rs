@@ -2328,6 +2328,8 @@ pub async fn build_app_state(
             bytes: p.config_page.to_vec(),
             enable_in_main_menu: false,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         });
         // ListenBrainz's second page, `Name + "Notice"`, served with the type
         // its resource's name gives (`MimeTypes.GetMimeType`).
@@ -2337,6 +2339,8 @@ pub async fn build_app_state(
                 bytes: notice.to_vec(),
                 enable_in_main_menu: false,
                 content_type: Some(ferrofin_model::net::mime_types::get_mime_type("NOTICE.md")),
+                display_name: None,
+                menu_icon: None,
             }),
             None => plugin,
         };
@@ -3570,6 +3574,16 @@ pub async fn build_app_state(
             Arc::clone(&plugins),
             Arc::new(ferrofin_extensions::ldap_auth::directory::Ldap3Directory::default()),
         ));
+    // The JavaScript Injector extension's service behind the
+    // `/JavaScriptInjector/*` routes, gated on its plugin's enabled flag the
+    // same way.
+    let javascript_injector: Arc<
+        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
+    > = Arc::new(
+        ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(Arc::clone(
+            &plugins,
+        )),
+    );
     // The Single Sign-On extension's service behind the `/sso` routes, gated
     // the same way. Its callback URLs fall back to the published URL, never
     // to a request's Host header. It finds or creates the account a sign-in
@@ -3614,6 +3628,7 @@ pub async fn build_app_state(
         .with_file_transformations(Arc::clone(&file_transformations))
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
+        .with_javascript_injector(javascript_injector)
         .with_sso(sso)
         .with_backup(backup)
         .with_playback_metrics(playback_metrics);

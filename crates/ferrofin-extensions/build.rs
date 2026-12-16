@@ -53,6 +53,31 @@ const LDAP_AUTH_REV: &str = "d11c86a47d51a0e3372bbff20e508302ad78f7bd";
 /// Its dashboard assets — one static page, no web build step.
 const LDAP_AUTH_ASSETS: &[&str] = &["configPage.html"];
 
+/// The JavaScript Injector plugin repository.
+const JAVASCRIPT_INJECTOR_REPO: &str =
+    "https://github.com/n00bcodr/Jellyfin-JavaScript-Injector.git";
+/// The pinned revision its vendored settings page is copied from (tag 4.2.0.0).
+const JAVASCRIPT_INJECTOR_REV: &str = "1bfbce1cd4aa8f9297705b6bb0f210da20c9e4f9";
+/// Its dashboard assets, no web build step: the page, its stylesheet, and the
+/// CodeMirror 5 editor files the plugin serves from `/JavaScriptInjector/vendor/`.
+/// The page and stylesheet sit in `Configuration/`, the editor files in
+/// `Configuration/vendor/codemirror/`; all are vendored side by side.
+const JAVASCRIPT_INJECTOR_ASSETS: &[&str] = &[
+    "configPage.html",
+    "configPage.css",
+    "codemirror.min.js",
+    "codemirror.min.css",
+    "javascript.min.js",
+    "matchbrackets.min.js",
+    "closebrackets.min.js",
+    "active-line.min.js",
+    "material-darker.min.css",
+    "lint.min.js",
+    "lint.min.css",
+    "javascript-lint.min.js",
+    "jshint.min.js",
+];
+
 fn main() {
     println!("cargo:rerun-if-env-changed=FERROFIN_REFRESH_PLUGIN_ASSETS");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -90,6 +115,14 @@ fn main() {
         "ldapauth",
         LDAP_AUTH_ASSETS,
         build_ldap_auth_assets,
+    );
+    vendor_plugin_assets(
+        &manifest,
+        &out_dir,
+        refresh,
+        "javascriptinjector",
+        JAVASCRIPT_INJECTOR_ASSETS,
+        build_javascript_injector_assets,
     );
 }
 
@@ -271,6 +304,50 @@ fn build_ldap_auth_assets(out_dir: &Path, staged: &Path, vendored: &Path) {
     fs::create_dir_all(vendored).expect("create vendored asset dir");
     for asset in LDAP_AUTH_ASSETS {
         let src = built.join(asset);
+        assert!(src.is_file(), "plugin repo is missing {}", src.display());
+        fs::copy(&src, staged.join(asset))
+            .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));
+        fs::copy(&src, vendored.join(asset))
+            .unwrap_or_else(|e| panic!("vendor plugin asset {asset}: {e}"));
+    }
+}
+
+/// Clones the JavaScript Injector repo at the pinned rev and installs its
+/// static settings page, stylesheet and editor files into the staged
+/// (`OUT_DIR`) and vendored (`assets/`) dirs — a fetch + copy, since the page
+/// has no web build step.
+fn build_javascript_injector_assets(out_dir: &Path, staged: &Path, vendored: &Path) {
+    let clone = out_dir.join("javascript-injector-src");
+    if clone.exists() {
+        fs::remove_dir_all(&clone).expect("clear stale plugin clone");
+    }
+    fs::create_dir_all(&clone).expect("create plugin clone dir");
+
+    run("git", &["init", "-q"], &clone);
+    run(
+        "git",
+        &[
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            JAVASCRIPT_INJECTOR_REPO,
+            JAVASCRIPT_INJECTOR_REV,
+        ],
+        &clone,
+    );
+    run("git", &["checkout", "-q", "FETCH_HEAD"], &clone);
+
+    let page_dir = clone
+        .join("Jellyfin.Plugin.JavaScriptInjector")
+        .join("Configuration");
+    fs::create_dir_all(vendored).expect("create vendored asset dir");
+    for asset in JAVASCRIPT_INJECTOR_ASSETS {
+        let src = if asset.starts_with("configPage.") {
+            page_dir.join(asset)
+        } else {
+            page_dir.join("vendor").join("codemirror").join(asset)
+        };
         assert!(src.is_file(), "plugin repo is missing {}", src.display());
         fs::copy(&src, staged.join(asset))
             .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));

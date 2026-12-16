@@ -258,6 +258,49 @@ async fn update_configuration_validates_json() {
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A settings page saves its whole configuration in one request, which
+/// Kestrel takes up to its 30,000,000-byte default (JavaScript Injector keeps
+/// every script in it): a body past axum's implicit 2 MiB is saved, one past
+/// the limit is a `413` that saves nothing.
+#[tokio::test]
+async fn update_configuration_takes_bodies_up_to_kestrels_default_limit() {
+    let fake = Arc::new(RecordingPlugins::default());
+    let large = format!(r#"{{"k":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    let ok = router(fake.clone())
+        .oneshot(authed(
+            "POST",
+            &format!("/Plugins/{}/Configuration", known_id()),
+            Body::from(large),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    assert_eq!(fake.configs_written.lock().unwrap().len(), 1);
+
+    let too_large = router(fake.clone())
+        .oneshot(authed(
+            "POST",
+            &format!("/Plugins/{}/Configuration", known_id()),
+            Body::from(vec![b' '; 30_000_001]),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fake.configs_written.lock().unwrap().len(), 1);
+
+    // `GetPlugin(pluginId)` answers before the body is read.
+    let unknown = router(fake.clone())
+        .oneshot(authed(
+            "POST",
+            &format!("/Plugins/{}/Configuration", Uuid::from_u128(9)),
+            Body::from(vec![b' '; 30_000_001]),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(fake.configs_written.lock().unwrap().len(), 1);
+}
+
 /// gl-2069: `LocalPlugin.GetPluginInfo` reports `Restart` while
 /// `RestartRequired` is set, which jellyfin-web's plugin page needs after an
 /// enable to show its switch on. The manifest keeps the saved status, as

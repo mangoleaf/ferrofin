@@ -147,6 +147,12 @@ pub struct PluginConfigPage {
     /// The MIME type the page is served with, where its name's extension does
     /// not give it (upstream takes it from the embedded resource's file name).
     pub content_type: Option<&'static str>,
+    /// The label of the page's dashboard link (`PluginPageInfo.DisplayName`);
+    /// `None` or blank labels it with the plugin's name.
+    pub display_name: Option<String>,
+    /// The Material icon of the page's dashboard link
+    /// (`PluginPageInfo.MenuIcon`); `None` leaves jellyfin-web's default.
+    pub menu_icon: Option<String>,
 }
 
 impl RegisteredPlugin {

@@ -424,6 +424,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canonicalize_recases_the_javascript_injector_routes_but_not_a_file_name() {
+        // ASP.NET matches every route ignoring case; the file name is a route
+        // value and keeps its case.
+        assert_eq!(
+            canonicalize_path("/javascriptinjector/VENDOR/CodeMirror.min.js").as_deref(),
+            Some("/JavaScriptInjector/vendor/CodeMirror.min.js")
+        );
+        assert_eq!(
+            canonicalize_path("/javascriptinjector/configuration/configpage.css").as_deref(),
+            Some("/JavaScriptInjector/Configuration/configPage.css")
+        );
+        assert_eq!(
+            canonicalize_path("/JavaScriptInjector/vendor/codemirror.min.js"),
+            None
+        );
+    }
+
     /// Routes a handler registers outside the contract, such as the obsolete
     /// ones upstream leaves out of its OpenAPI document, are matched ignoring
     /// case like every ASP.NET route.
