@@ -1,0 +1,164 @@
+//! Handler tests for the JavaScript Injector plugin's own routes
+//! (`handlers::javascript_injector`, upstream
+//! `JavaScriptInjectorController`).
+//!
+//! Each test drives a route through the real router against a
+//! [`FakeInjector`], asserting the status, the headers, the body and what the
+//! manager was asked. The routes are anonymous, so the caller is nobody.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use ferrofin_api::create_router;
+use ferrofin_api::state::AppState;
+use ferrofin_api::test_support::fake_state;
+use ferrofin_traits::javascript_injector::{JavaScriptInjectorManager, WebAsset};
+use tower::ServiceExt;
+
+/// A [`JavaScriptInjectorManager`] fake: enabled or not, serving one editor
+/// file and the stylesheet, and keeping the paths it was asked for.
+struct FakeInjector {
+    enabled: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+impl FakeInjector {
+    fn new(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            enabled,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("asked").clone()
+    }
+}
+
+#[async_trait]
+impl JavaScriptInjectorManager for FakeInjector {
+    async fn page_asset(&self, path: &str) -> Option<WebAsset> {
+        self.asked.lock().expect("asked").push(path.to_owned());
+        if !self.enabled {
+            return None;
+        }
+        match path {
+            "vendor/codemirror.min.js" => Some(WebAsset {
+                bytes: b"/* codemirror */",
+                content_type: "application/javascript",
+                cache_control: "public, max-age=31536000, immutable",
+            }),
+            "Configuration/configPage.css" => Some(WebAsset {
+                bytes: b".jsi{}",
+                content_type: "text/css",
+                cache_control: "no-cache",
+            }),
+            _ => None,
+        }
+    }
+}
+
+async fn get(state: AppState, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = create_router(state)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body")
+        .to_vec();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn an_editor_file_is_served_anonymously_with_its_type_and_a_years_cache() {
+    let fake = FakeInjector::new(true);
+    let (status, headers, body) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/vendor/codemirror.min.js",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"/* codemirror */");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/javascript");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(fake.asked(), ["vendor/codemirror.min.js"]);
+}
+
+#[tokio::test]
+async fn the_stylesheet_is_served_anonymously_for_revalidation() {
+    let fake = FakeInjector::new(true);
+    let (status, headers, body) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/Configuration/configPage.css",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b".jsi{}");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/css");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(fake.asked(), ["Configuration/configPage.css"]);
+}
+
+#[tokio::test]
+async fn a_name_off_the_allowlist_is_404() {
+    let fake = FakeInjector::new(true);
+    let (status, _, _) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/vendor/other.js",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(fake.asked(), ["vendor/other.js"]);
+}
+
+/// The allowlist is a dictionary with the default comparer, so a file name
+/// in another case is not on it. (The route's own segments are matched
+/// ignoring case before routing: `routes::canonicalize_path`.)
+#[tokio::test]
+async fn the_file_name_is_compared_exactly() {
+    let fake = FakeInjector::new(true);
+    let (status, _, _) = get(
+        fake_state().with_javascript_injector(fake.clone()),
+        "/JavaScriptInjector/vendor/CodeMirror.min.js",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(fake.asked(), ["vendor/CodeMirror.min.js"]);
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_answers_404() {
+    let fake = FakeInjector::new(false);
+    for uri in [
+        "/JavaScriptInjector/vendor/codemirror.min.js",
+        "/JavaScriptInjector/Configuration/configPage.css",
+    ] {
+        let (status, _, _) = get(fake_state().with_javascript_injector(fake.clone()), uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_the_extension_answers_404() {
+    for uri in [
+        "/JavaScriptInjector/vendor/codemirror.min.js",
+        "/JavaScriptInjector/Configuration/configPage.css",
+    ] {
+        let (status, _, _) = get(fake_state(), uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}

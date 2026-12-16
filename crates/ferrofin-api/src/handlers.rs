@@ -138,6 +138,7 @@ pub mod intro_skipper;
 pub mod item_lookup;
 pub mod item_update;
 pub mod items;
+pub mod javascript_injector;
 pub mod ldap;
 pub mod library;
 pub mod library_structure;
@@ -784,6 +785,17 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/Ldap/TestServerBind", "ldap-auth"),
     ("post", "/Ldap/TestLdapFilters", "ldap-auth"),
     ("post", "/Ldap/LdapUserSearch", "ldap-auth"),
+    // JavaScript Injector plugin (see handlers::javascript_injector).
+    (
+        "get",
+        "/JavaScriptInjector/vendor/{fileName}",
+        "javascript-injector",
+    ),
+    (
+        "get",
+        "/JavaScriptInjector/Configuration/configPage.css",
+        "javascript-injector",
+    ),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),
@@ -9381,21 +9393,21 @@ pub const VERIFIED: &[Verified] = &[
             "The in-tree providers report HasImage false, where the ImageResourceName of their \
              IHasEmbeddedImage makes it true upstream. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
-             LDAP-Auth, File Transformation, Merge Versions, OpenSubtitles) report HasImage \
-             false, where the ImagePath PopulateManifest stores from the catalog's imageUrl \
-             makes it true there. Fix path: gl-2023.",
+             LDAP-Auth, File Transformation, Merge Versions, JavaScript Injector, OpenSubtitles) \
+             report HasImage false, where the ImagePath PopulateManifest stores from the \
+             catalog's imageUrl makes it true there. Fix path: gl-2023.",
             "Stock 12.4 also lists its in-tree ListenBrainz plugin. Ferrofin runs its \
              similar-artist provider with the default settings but does not register it as a \
              plugin yet, so it has no entry, configuration or page. Fix path: gl-220.",
             "The compiled-in plugins (Intro Skipper, LDAP-Auth, File Transformation, Merge \
-             Versions, OpenSubtitles) are listed beside the in-tree providers, as on a Jellyfin \
-             with those plugins installed, and so are Ferrofin's own Ferrofin Settings and \
-             Single Sign-On and the WASM plugins (the plugin tiers, docs/EXTENSIONS.md). Those \
-             two and every WASM plugin report no ConfigurationFileName, where an upstream \
-             BasePlugin<T> always names its XML file, and a WASM plugin reports its semantic \
-             version as it is, which a .NET Version cannot print when it has a prerelease or \
-             build suffix: none of them is a Jellyfin plugin with a file name or a Version to \
-             report.",
+             Versions, JavaScript Injector, OpenSubtitles) are listed beside the in-tree \
+             providers, as on a Jellyfin with those plugins installed, and so are Ferrofin's own \
+             Ferrofin Settings and Single Sign-On and the WASM plugins (the plugin tiers, \
+             docs/EXTENSIONS.md). Those two and every WASM plugin report no \
+             ConfigurationFileName, where an upstream BasePlugin<T> always names its XML file, \
+             and a WASM plugin reports its semantic version as it is, which a .NET Version \
+             cannot print when it has a prerelease or build suffix: none of them is a Jellyfin \
+             plugin with a file name or a Version to report.",
             PLUGINS_HEAD,
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
              error shape, where upstream sends both empty. Fix path: gl-666.",
@@ -9438,11 +9450,14 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: concat!(
             "handlers/plugins.rs update_plugin_configuration (",
             plugins_elevation!(),
-            "; DotnetGuid; the body as it arrives, whatever its Content-Type, as Request.Body) \
-             → ferrofin-core plugin_manager.rs set_plugin_configuration (GetPlugin(pluginId), a \
-             404 when there is none or it was uninstalled since the boot; a JSON null is the \
-             action's null-configuration no-op, still a 204; an object goes to project_config, \
-             which binds it onto the plugin's default document as \
+            "; DotnetGuid; get_plugin's 404 when there is none or it was uninstalled since the \
+             boot, GetPlugin(pluginId) before the body is read; then the body as it arrives, \
+             whatever its Content-Type, as Request.Body, up to Kestrel's default \
+             MaxRequestBodySize of 30,000,000 bytes (upload_body_limit; past it a 413), which \
+             upstream never lowers here) \
+             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404; a JSON \
+             null is the action's null-configuration no-op, still a 204; an object goes to \
+             project_config, which binds it onto the plugin's default document as \
              JsonSerializer.DeserializeAsync(Request.Body, ConfigurationType, \
              JsonDefaults.Options) binds it into the configuration type: members matched by \
              their exact name, an undeclared top-level member dropped and an omitted one at its \
@@ -9451,11 +9466,13 @@ pub const VERIFIED: &[Verified] = &[
              (AllowReadingFromString), and a nested object's members and a list's elements \
              bound against the default's) → the plugin's config_save, where a compiled-in \
              extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
-             plugin never stores in its configuration, D16) → \
+             plugin never stores in its configuration, D16; JavaScript Injector runs its \
+             entries' setters, XmlSanitizer.Sanitize, and their initializers for an omitted \
+             member) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-16",
         divergences: &[
             "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
              the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
@@ -9464,7 +9481,12 @@ pub const VERIFIED: &[Verified] = &[
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             "A field whose default is null takes any JSON kind, where its C# property's type \
              refuses the wrong one. Fix path: gl-1735.",
-            "A built-in plugin's C# property setters are not run on the save, an enum member \
+            "A body past Kestrel's 30,000,000-byte default (MAX_UPLOAD_BODY_BYTES, the same \
+             cap) is a 413; upstream's ExceptionMiddleware maps no BadHttpRequestException, so \
+             Kestrel's \"request body too large\" reaches the client as a plain-text 500. \
+             Jellyfin bug not ported.",
+            "A built-in plugin's C# property setters are not run on the save (save for those a \
+             config_save ports, JavaScript Injector's), an enum member \
              takes any string and an int field a number it cannot hold, which upstream's typed \
              deserialize settles or refuses. Fix path: gl-1978.",
             "A null is stored for any field, then left out of every later GET, a restart's \
@@ -9480,8 +9502,9 @@ pub const VERIFIED: &[Verified] = &[
              docs/EXTENSIONS.md gives plugin authors. Accepted by the owner, the default \
              document staying the only schema (gl-1878).",
             "A list's elements are bound against its default's first element but their \
-             omitted members are not filled, on a save or a read, and a list whose default is \
-             empty keeps its elements as posted, unbound; upstream builds each element of the \
+             omitted members are not filled, on a save or a read (save for those a config_save \
+             fills, JavaScript Injector's), and a list whose default is empty keeps its \
+             elements as posted, unbound; upstream builds each element of the \
              element type, its omitted members at their defaults. Fix path: gl-1735.",
             PLUGINS_CONFIGURATION_FERROFIN_SETTINGS,
             PLUGINS_CONFIGURATION_STORAGE,
@@ -9638,9 +9661,9 @@ pub const VERIFIED: &[Verified] = &[
             "The in-tree providers have no image here and answer 404, where upstream serves \
              the embedded resource their ImageResourceName names. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
-             LDAP-Auth, File Transformation, Merge Versions, OpenSubtitles) have no image here \
-             and answer 404, where upstream serves the one PopulateManifest stored from the \
-             catalog's imageUrl. Fix path: gl-2023.",
+             LDAP-Auth, File Transformation, Merge Versions, JavaScript Injector, OpenSubtitles) \
+             have no image here and answer 404, where upstream serves the one PopulateManifest \
+             stored from the catalog's imageUrl. Fix path: gl-2023.",
             PLUGINS_UNLISTED_ENTRIES,
             "A stored image answers conditional requests as tower-http's ServeFile does: an \
              ETag on the answer, If-Match and If-None-Match honoured, and an If-Modified-Since \
@@ -10414,6 +10437,9 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     // The LDAP-Auth plugin's own controller — not a contract operation, so
     // listed in PLUGIN_ROUTES.
     let router = ldap::register(router);
+    // The JavaScript Injector plugin's own controller — not a contract
+    // operation, so listed in PLUGIN_ROUTES.
+    let router = javascript_injector::register(router);
     // The Single Sign-On plugin's own routes — not contract operations, so
     // listed in PLUGIN_ROUTES.
     let router = sso::register(router);
