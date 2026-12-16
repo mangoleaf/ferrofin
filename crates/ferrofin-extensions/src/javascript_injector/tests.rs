@@ -443,3 +443,20 @@ async fn an_unreadable_configuration_is_not_kept() {
     let bundle = service.script_bundle(false).await.expect("enabled");
     assert!(bundle.contains("a();"), "read again: {bundle}");
 }
+
+/// While enabled the page gets the loader; while disabled only an old block
+/// is removed, and a page without one is left alone.
+#[tokio::test]
+async fn the_index_gets_the_loader_only_while_the_plugin_is_enabled() {
+    let (service, plugins, _dir) = service(true).await;
+    let page = "<html><body></body></html>";
+    let injected = service.rewrite_index(page).await.expect("enabled");
+    assert!(injected.contains("public.js?v="), "{injected}");
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.rewrite_index(page).await, None);
+    let old = "<html><body><!-- BEGIN JavaScript Injector Plugin -->x<!-- END JavaScript Injector Plugin --></body></html>";
+    assert_eq!(
+        service.rewrite_index(old).await.as_deref(),
+        Some("<html><body></body></html>")
+    );
+}

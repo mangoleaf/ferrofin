@@ -74,6 +74,10 @@ impl JavaScriptInjectorManager for FakeInjector {
         self.enabled
             .then(|| Arc::from(format!("/* {which} bundle */")))
     }
+
+    async fn rewrite_index(&self, _html: &str) -> Option<String> {
+        None
+    }
 }
 
 async fn get(state: AppState, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {

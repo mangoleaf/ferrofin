@@ -1736,10 +1736,24 @@ fn mount_web(
         let web_root = web_root.clone();
         async move { transform_web_file(&transformations, &web_root, req, next).await }
     });
+    // The JavaScript Injector's loader goes in outside the File Transformation
+    // pipeline, so it lands in the page any transformation produced, and inside
+    // compression, so it reads the page uncompressed.
+    let injector = state.javascript_injector.clone();
+    let inject_layer = axum::middleware::from_fn(move |req: Request, next: Next| {
+        let injector = injector.clone();
+        async move {
+            match injector {
+                Some(injector) => inject_web_index(&injector, req, next).await,
+                None => next.run(req).await,
+            }
+        }
+    });
     let web = Router::new()
         .nest_service("/web", ServeDir::new(web_dir))
         .layer(axum::middleware::from_fn(redirect_bare_web))
         .layer(transform_layer)
+        .layer(inject_layer)
         .layer(axum::middleware::from_fn(no_cache_web_index))
         // `ExceptionMiddleware`, inside the layers below as in `create_router`.
         .layer(axum::middleware::from_fn(
@@ -1834,6 +1848,95 @@ async fn transform_web_file(
         }
     }
     next.run(req).await
+}
+
+/// Adds the JavaScript Injector's loader to `/web`'s `index.html`, and removes
+/// a loader block an earlier version of the plugin left in the file, in the
+/// response only: the web directory is never written (D1).
+///
+/// Port of the plugin's `ScriptInjectionStartupFilter.InvokeAsync`: a `GET` of
+/// `…/web/` or `…/web/index.html` is passed on without `Range` or `If-Range`,
+/// so the page comes back whole, and a `200` HTML answer is handed to the
+/// plugin. A page it changed goes out as `text/html;charset=utf-8` with its new
+/// length and without `ETag`, `Last-Modified` or `Accept-Ranges`, since it
+/// differs on every request; one it left alone goes out as it came. Unlike
+/// upstream, `If-None-Match` and `If-Modified-Since` are dropped too: a browser
+/// holding the page from before the plugin was enabled would otherwise be
+/// answered `304` and never run the loader. They are dropped while the plugin
+/// is disabled too, so the page is then always a whole `200`. A page that is
+/// not UTF-8 goes out as it came, without the loader; a page that cannot be
+/// read answers `500` with upstream's error text, as its exception handler
+/// would.
+async fn inject_web_index(
+    injector: &Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    use axum::http::header;
+    let ends_with = |path: &str, tail: &str| {
+        path.len() >= tail.len()
+            && path.as_bytes()[path.len() - tail.len()..].eq_ignore_ascii_case(tail.as_bytes())
+    };
+    let path = req.uri().path();
+    if req.method() != axum::http::Method::GET
+        || !(ends_with(path, "/web/") || ends_with(path, "/web/index.html"))
+    {
+        return next.run(req).await;
+    }
+    for name in [
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+    ] {
+        req.headers_mut().remove(name);
+    }
+    let response = next.run(req).await;
+    let is_html = response.status() == axum::http::StatusCode::OK
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
+    if !is_html {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // The body is spent, so there is no page left to send as it came:
+            // the answer of upstream's `ExceptionMiddleware` instead.
+            tracing::error!(%error, "could not read the web client's index.html");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                ferrofin_api::panic_boundary::ERROR_BODY,
+            )
+                .into_response();
+        }
+    };
+    let rewritten = if let Ok(html) = std::str::from_utf8(&bytes) {
+        injector.rewrite_index(html).await
+    } else {
+        tracing::debug!("the web client's index.html is not UTF-8; sent without the loader");
+        None
+    };
+    let Some(page) = rewritten else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/html;charset=utf-8"),
+    );
+    parts.headers.insert(
+        header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(page.len()),
+    );
+    for name in [header::ETAG, header::LAST_MODIFIED, header::ACCEPT_RANGES] {
+        parts.headers.remove(name);
+    }
+    Response::from_parts(parts, axum::body::Body::from(page))
 }
 
 /// The plugin's `ETag` for a transformed file: the first 8 bytes of the
@@ -2544,6 +2647,375 @@ mod tests {
                 Arc::new(NoLocalApi),
             ),
         )
+    }
+
+    /// A web directory, and the File Transformation and JavaScript Injector
+    /// services over one plugin manager (every compiled-in extension
+    /// registered, in a directory of its own), mounted with a state carrying
+    /// the injector.
+    struct Injecting {
+        web: tempfile::TempDir,
+        _plugins_dir: tempfile::TempDir,
+        plugins: Arc<ferrofin_core::FerrofinPluginManager>,
+        transformations: Arc<dyn FileTransformationService>,
+        app: Router,
+    }
+
+    const INDEX: &str =
+        "<!doctype html><html><head></head><body><div id=\"app\"></div></body></html>";
+    const BEGIN: &str = "<!-- BEGIN JavaScript Injector Plugin -->";
+    /// A PNG signature and a byte that is not UTF-8.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\xff";
+    const OLD_BLOCK: &str = "<!-- BEGIN JavaScript Injector Plugin -->\n<script src=\"old.js\"></script>\n<!-- END JavaScript Injector Plugin -->\n";
+
+    fn injecting(index: &str) -> Injecting {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), index).unwrap();
+        std::fs::write(
+            web.path().join("bundle.js"),
+            "function chunk(){return 'ferrofin';}\n".repeat(200),
+        )
+        .unwrap();
+        std::fs::write(web.path().join("logo.png"), PNG).unwrap();
+        let plugins_dir = tempfile::tempdir().unwrap();
+        let plugins = Arc::new(ferrofin_core::FerrofinPluginManager::new(
+            ferrofin_extensions::registered_plugins(&ferrofin_extensions::builtin_extensions()),
+            plugins_dir.path().to_path_buf(),
+        ));
+        let manager = || Arc::clone(&plugins) as Arc<dyn ferrofin_traits::plugins::PluginManager>;
+        let transformations: Arc<dyn FileTransformationService> = Arc::new(
+            ferrofin_extensions::file_transformation::WebFileTransformationService::new(
+                manager(),
+                Arc::new(NoLocalApi),
+            ),
+        );
+        let state = ferrofin_api::test_support::fake_state().with_javascript_injector(Arc::new(
+            ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(manager()),
+        ));
+        let app = mount_web(
+            Router::new(),
+            web.path(),
+            Arc::clone(&transformations),
+            &state,
+        );
+        Injecting {
+            web,
+            _plugins_dir: plugins_dir,
+            plugins,
+            transformations,
+            app,
+        }
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    /// `DateTime.UtcNow.Ticks`.
+    fn dotnet_ticks() -> i64 {
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        ferrofin_util::ticks::UNIX_EPOCH_TICKS
+            + i64::try_from(since_epoch.as_nanos() / 100).unwrap()
+    }
+
+    /// The `v` of the page's `public.js`.
+    fn public_ticks(page: &str) -> i64 {
+        let v = page.split("public.js?v=").nth(1).expect("public.js");
+        v[..v.find('"').unwrap()].parse().unwrap()
+    }
+
+    /// B4: the page carries the loader before `</body>`, with the request's
+    /// ticks, as a whole `200` without validators; a `Range` or a
+    /// revalidation still gets the whole page.
+    #[tokio::test]
+    async fn web_index_carries_the_javascript_injector_loader() {
+        let injecting = injecting(INDEX);
+        for uri in ["/web/", "/web/index.html"] {
+            let before = dotnet_ticks();
+            let (status, headers, page) = send(&injecting.app, "GET", uri, &[]).await;
+            let after = dotnet_ticks();
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                page.starts_with(&format!(
+                    "<!doctype html><html><head></head><body><div id=\"app\"></div>{BEGIN}"
+                )),
+                "{page}"
+            );
+            assert!(page.ends_with("<!-- END JavaScript Injector Plugin -->\n</body></html>"));
+            assert!((before..=after).contains(&public_ticks(&page)), "{uri}");
+            assert_eq!(headers["content-type"], "text/html;charset=utf-8");
+            assert_eq!(headers["content-length"], page.len().to_string().as_str());
+            assert_eq!(headers["cache-control"], "no-cache");
+            for validator in ["etag", "last-modified", "accept-ranges"] {
+                assert!(!headers.contains_key(validator), "{uri}: {validator}");
+            }
+        }
+        let far_future = "Fri, 01 Jan 2100 00:00:00 GMT";
+        for headers in [
+            &[("range", "bytes=0-9")][..],
+            &[("range", "bytes=0-9"), ("if-range", far_future)],
+            &[("if-none-match", "*")],
+            &[("if-modified-since", far_future)],
+        ] {
+            let (status, _, page) = send(&injecting.app, "GET", "/web/", headers).await;
+            assert_eq!(status, StatusCode::OK, "{headers:?}");
+            assert!(page.contains(BEGIN), "{headers:?}");
+        }
+    }
+
+    /// B9: a disabled plugin leaves the page as the file has it, validators
+    /// included; enabling it brings the loader back with no restart.
+    #[tokio::test]
+    async fn a_disabled_javascript_injector_leaves_the_page_alone() {
+        use ferrofin_traits::plugins::PluginManager as _;
+        let injecting = injecting(INDEX);
+        let id = ferrofin_extensions::javascript_injector::EXTENSION_ID;
+        injecting.plugins.disable_plugin(id).await.unwrap();
+        let (status, headers, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page, INDEX);
+        assert!(headers.contains_key("etag"));
+        assert!(headers.contains_key("last-modified"));
+        assert_eq!(headers["accept-ranges"], "bytes");
+        injecting.plugins.enable_plugin(id).await.unwrap();
+        let (_, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert!(page.contains(BEGIN));
+    }
+
+    /// B10: the loader goes in whatever File Transformation's enabled flag
+    /// and `DisableScriptInjectionMiddleware` say.
+    #[tokio::test]
+    async fn the_loader_needs_neither_file_transformation_nor_the_middleware_flag() {
+        use ferrofin_traits::plugins::PluginManager as _;
+        let injecting = injecting(INDEX);
+        injecting
+            .plugins
+            .disable_plugin(ferrofin_extensions::file_transformation::EXTENSION_ID)
+            .await
+            .unwrap();
+        let (_, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert!(page.contains(BEGIN));
+        injecting
+            .plugins
+            .set_plugin_configuration(
+                ferrofin_extensions::javascript_injector::EXTENSION_ID,
+                br#"{"DisableScriptInjectionMiddleware":true}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        let (_, _, page) = send(&injecting.app, "GET", "/web/index.html", &[]).await;
+        assert!(page.contains(BEGIN));
+    }
+
+    /// B11: every other `/web` answer goes out as before, and the web
+    /// directory is never written.
+    #[tokio::test]
+    async fn the_loader_touches_nothing_but_the_index_response() {
+        let injecting = injecting(INDEX);
+        let files = |dir: &std::path::Path| {
+            let mut files: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = files(injecting.web.path());
+
+        let js = std::fs::read_to_string(injecting.web.path().join("bundle.js")).unwrap();
+        let (status, headers, body) = send(&injecting.app, "GET", "/web/bundle.js", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, js);
+        assert!(headers.contains_key("etag"));
+        assert!(headers.contains_key("last-modified"));
+        assert_eq!(headers["accept-ranges"], "bytes");
+        let (status, _, body) = send(
+            &injecting.app,
+            "GET",
+            "/web/bundle.js",
+            &[("range", "bytes=0-7")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, "function");
+
+        let png = injecting
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/web/logo.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(png.status(), StatusCode::OK);
+        assert_eq!(png.headers()["content-type"], "image/png");
+        assert!(png.headers().contains_key("last-modified"));
+        let bytes = axum::body::to_bytes(png.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], PNG);
+
+        let (status, headers, body) = send(&injecting.app, "HEAD", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "");
+        assert_eq!(headers["content-length"], INDEX.len().to_string().as_str());
+        // Only a `GET` loses its conditional headers: a `HEAD` is still
+        // answered `304`.
+        let (status, _, _) = send(&injecting.app, "HEAD", "/web/", &[("if-none-match", "*")]).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, _, body) = send(&injecting.app, "POST", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(!body.contains(BEGIN));
+        let (_, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert!(page.contains(BEGIN));
+
+        assert_eq!(files(injecting.web.path()), before);
+    }
+
+    /// B16: a block an earlier version of the plugin wrote into the file is
+    /// replaced by the current one while the plugin is enabled, and removed
+    /// while it is disabled, in the response only.
+    #[tokio::test]
+    async fn a_block_left_in_the_file_is_replaced_or_removed() {
+        use ferrofin_traits::plugins::PluginManager as _;
+        let index = INDEX.replace("</body>", &format!("{OLD_BLOCK}</body>"));
+        let injecting = injecting(&index);
+        let (_, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert_eq!(page.matches(BEGIN).count(), 1, "{page}");
+        assert!(!page.contains("old.js"));
+        assert!(page.contains("public.js?v="));
+
+        injecting
+            .plugins
+            .disable_plugin(ferrofin_extensions::javascript_injector::EXTENSION_ID)
+            .await
+            .unwrap();
+        let (status, headers, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page, INDEX);
+        assert!(!headers.contains_key("last-modified"));
+        assert_eq!(
+            std::fs::read_to_string(injecting.web.path().join("index.html")).unwrap(),
+            index
+        );
+    }
+
+    /// A page that is not UTF-8 goes out as the file has it, validators
+    /// included.
+    #[tokio::test]
+    async fn an_index_that_is_not_utf8_goes_out_unchanged() {
+        let injecting = injecting(INDEX);
+        let page = b"<html><body>\xff</body></html>";
+        std::fs::write(injecting.web.path().join("index.html"), page).unwrap();
+        let response = injecting
+            .app
+            .clone()
+            .oneshot(Request::builder().uri("/web/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("last-modified"));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], page);
+    }
+
+    /// A page whose body fails to read answers `500` with upstream's error
+    /// text, since there is no page left to send as it came.
+    #[tokio::test]
+    async fn an_index_that_cannot_be_read_answers_500() {
+        let injecting = injecting(INDEX);
+        let injector: Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager> =
+            Arc::new(
+                ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(
+                    Arc::clone(&injecting.plugins)
+                        as Arc<dyn ferrofin_traits::plugins::PluginManager>,
+                ),
+            );
+        let broken_page = || async {
+            let stream = futures_util::stream::once(async {
+                Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other("read failed"))
+            });
+            ([("content-type", "text/html")], Body::from_stream(stream))
+        };
+        let app = Router::new()
+            .route("/web/", axum::routing::get(broken_page))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let injector = Arc::clone(&injector);
+                async move { super::inject_web_index(&injector, req, next).await }
+            }));
+        let (status, headers, body) = send(&app, "GET", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers["content-type"], "text/plain");
+        assert_eq!(body, ferrofin_api::panic_boundary::ERROR_BODY);
+    }
+
+    /// The loader goes into the page a File Transformation step produced, and
+    /// a compressed answer decodes to the injected page.
+    #[tokio::test]
+    async fn the_loader_composes_with_file_transformation_and_compression() {
+        use std::io::Read as _;
+        let injecting = injecting(INDEX);
+        injecting
+            .transformations
+            .add_transformation(uuid::Uuid::from_u128(21), "index.html", Arc::new(Upper))
+            .await;
+        let response = injecting
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/web/")
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        assert!(!response.headers().contains_key("etag"));
+        let gz = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut page = String::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut page)
+            .unwrap();
+        assert!(
+            page.starts_with("<!DOCTYPE HTML><HTML><HEAD></HEAD><BODY><DIV ID=\"APP\"></DIV><!-- BEGIN JavaScript Injector Plugin -->"),
+            "{page}"
+        );
+        assert!(page.ends_with("<!-- END JavaScript Injector Plugin -->\n</BODY></HTML>"));
     }
 
     /// gl-903: Startup runs `ResponseTimeMiddleware`, `UseResponseCompression`

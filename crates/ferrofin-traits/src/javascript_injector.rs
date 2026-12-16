@@ -35,6 +35,12 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// require authentication) or, with `requires_authentication`,
     /// `private.js`. `None` while the plugin is disabled.
     async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>>;
+
+    /// The web client's `index.html` as it is to be sent: any loader block an
+    /// earlier version of the plugin wrote into the file removed and, while
+    /// the plugin is enabled, the loader of the two bundles inserted before
+    /// the last `</body>`. `None` when the page goes out as it is.
+    async fn rewrite_index(&self, html: &str) -> Option<String>;
 }
 
 fn _assert_object_safe_javascript_injector_manager(_: &dyn JavaScriptInjectorManager) {}

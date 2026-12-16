@@ -15,8 +15,10 @@
 //!   `/JavaScriptInjector/vendor/{fileName}` and
 //!   `/JavaScriptInjector/Configuration/configPage.css`, and the saved scripts
 //!   as the `/JavaScriptInjector/public.js` and `private.js` bundles, kept
-//!   until the next save ([`subscribe`]) (the [`JavaScriptInjectorManager`]
-//!   trait; the routes stay in `ferrofin-api`).
+//!   until the next save ([`subscribe`]), and the web client's `index.html`
+//!   with the loader of those bundles added, in the response only (the
+//!   [`JavaScriptInjectorManager`] trait; the routes and the `/web` layer stay
+//!   in `ferrofin-api` and the server).
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ use uuid::Uuid;
 use crate::{Extension, ExtensionContext};
 
 mod bundle;
+mod loader;
 
 /// The upstream plugin's GUID (`Plugin.Id`); its settings page addresses the
 /// plugin configuration by it.
@@ -443,6 +446,14 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
         let picked = pick(&bundles);
         *kept = Some(bundles);
         Some(picked)
+    }
+
+    async fn rewrite_index(&self, html: &str) -> Option<String> {
+        let block = self
+            .enabled()
+            .await
+            .then(|| loader::injection_block(loader::ticks(std::time::SystemTime::now())));
+        loader::rewrite_index(html, block.as_deref())
     }
 }
 
