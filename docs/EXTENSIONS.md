@@ -80,6 +80,9 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   (no network fetch). Refresh with `FERROFIN_REFRESH_PLUGIN_ASSETS=1 cargo build -p ferrofin-extensions`.
   Ferrofin's own extensions, Ferrofin Settings ([below](#the-ferrofin-settings-extension)) and
   Single Sign-On (`assets/sso/settings.html`), are the exception: their pages are authored here.
+  Third-party code a page vendors (JavaScript Injector's CodeMirror and JSHint files) has its
+  notices in `about.hbs` and `contrib/debian/copyright`: a refresh that brings other releases
+  rewrites them, and a test fails until it does.
 - **Authentication providers join sign-in late.** The user manager is built before the
   extensions, so the composition root hands it every extension's `auth_providers` once
   they are wired (`register_auth_providers`). Sign-in consults them after the built-in
