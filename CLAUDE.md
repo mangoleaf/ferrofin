@@ -441,8 +441,9 @@ statement that gets faster alone routinely drags a hotter query onto the wrong i
 `+col` / `CROSS JOIN` plan pins over new indexes (`item_repository.rs:1355,2622`;
 `item_count_service.rs:549,841,886`), and guard the plan with an `EXPLAIN QUERY PLAN` test —
 `item_count_service.rs:2386,2428,2835` and `crates/ferrofin-core/tests/item_repository.rs:941`
-pin a chosen plan; `crates/ferrofin-core/tests/next_up_query_plan.rs` pins the opposite, that
-a query stays *off* a `CROSS JOIN`. `ANALYZE` is deliberately unused and `sqlite_stat1`
+pin a chosen plan; `crates/ferrofin-core/tests/next_up_query_plan.rs` pins a `CROSS JOIN`
+together with the `+col` that keeps its library list a test of the row read (without it, one
+index seek per library per row). `ANALYZE` is deliberately unused and `sqlite_stat1`
 never exists.
 
 ### Adoption has its own live check — `gates/adoption/`

@@ -5,6 +5,8 @@
 //! through [`FerrofinItemRepository`] / [`FerrofinItemCountService`] to exercise the
 //! `InternalItemsQuery` → SQL translation end to end.
 
+mod sql_statements;
+
 use std::sync::Arc;
 
 use ferrofin_core::item_type_lookup::ItemTypeLookup;
@@ -219,6 +221,37 @@ async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
     (db, base)
 }
 
+/// A movie page and its total are one statement: the page carries the count
+/// of the groups it was cut from, so `get_items` sends no count statement.
+#[tokio::test]
+async fn a_movie_page_and_its_total_are_one_statement() {
+    sql_statements::record_statements();
+    let (db, base) = movie_page_fixture().await;
+    let repository = repo(&db);
+    let filter = InternalItemsQuery {
+        limit: Some(5),
+        start_index: Some(5),
+        ..base
+    };
+    let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
+    let page = page.expect("page");
+    assert_eq!((page.items.len(), page.total_record_count), (5, 23));
+    assert_eq!(
+        statements
+            .iter()
+            .filter(|statement| statement.contains("movie_reps"))
+            .count(),
+        1,
+        "{statements:#?}"
+    );
+    assert!(
+        !statements
+            .iter()
+            .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+        "no count statement: {statements:#?}"
+    );
+}
+
 #[tokio::test]
 async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
     let (db, base) = movie_page_fixture().await;
@@ -319,6 +352,11 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
         .collect::<Vec<_>>()
         .join(" | ");
     assert!(plan.contains("MATERIALIZE movie_page"), "{plan}");
+    // The library is grouped once, for the page and for its total.
+    assert_eq!(plan.matches("FOR GROUP BY").count(), 1, "{plan}");
+    // Read twice: by the page, whose subquery is flattened away, and by the total.
+    assert_eq!(plan.matches("SCAN movie_reps").count(), 2, "{plan}");
+    assert!(!plan.contains("CO-ROUTINE bi"), "{plan}");
     let hydration = plan
         .split("SCAN movie_page")
         .nth(1)

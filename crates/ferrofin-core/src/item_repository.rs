@@ -46,9 +46,9 @@ use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
-    PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
-    build_latest_music_albums_query, build_query, media_type_name, non_blank, push_in_list,
-    to_guid_strings,
+    MOVIE_PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
+    build_latest_music_albums_query, build_query, media_type_name, non_blank, pages_movie_keys,
+    push_in_list, to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
@@ -467,12 +467,14 @@ impl FerrofinItemRepository {
     /// the first of each presentation key until `limit` keys are read
     /// (`DistinctBy(PresentationUniqueKey).Take(limit)`, lazy, so the read
     /// stops there), then load those rows newest first (`LoadLatestByIds`,
-    /// `DateCreated DESC, Id DESC`). Stopping early saves reading and decoding
-    /// the rest, not the sort: no index orders the libraries' rows by date, so
-    /// SQLite sorts every matching `(Id, key, date)` before the first row
-    /// streams, as it does for upstream's same `ORDER BY`. The read is a
-    /// `fetch` stream for that reason; dropping it mid-way resets the
-    /// statement.
+    /// `DateCreated DESC, Id DESC`). The read is a `fetch` stream, so stopping
+    /// early saves reading and decoding the rest; dropping it mid-way resets
+    /// the statement. Over a few libraries it saves the sort too: each
+    /// library's rows come newest first off an index and are merged
+    /// (`build_latest_movies_query`). Over more, or past the bind limit, no
+    /// index orders the rows by date, and SQLite sorts every matching `(Id,
+    /// key, date)` before the first row streams, as it does for upstream's
+    /// same `ORDER BY`.
     ///
     /// The newest row of a key stands for it, not the primary version: an
     /// alternate in the primary's library is already hidden by the caller's
@@ -1925,6 +1927,36 @@ impl FerrofinItemRepository {
                 .map_err(db_err)?
         };
         Ok(rows)
+    }
+
+    /// [`Self::fetch_rows_resolved`] for the page `get_items` counts: the
+    /// rows, and their total when the statement carries it. A grouped movie
+    /// page does ([`MOVIE_PAGE_TOTAL`]), in every row, so an empty page has
+    /// none.
+    async fn fetch_page_resolved(
+        &self,
+        filter: &InternalItemsQuery,
+    ) -> Result<(Vec<BaseItemEntity>, Option<i32>), ServiceError> {
+        if !pages_movie_keys(filter) {
+            let rows = self
+                .fetch_rows_resolved(filter, QueryShape::FullRows)
+                .await?;
+            return Ok((rows, None));
+        }
+        let mut qb = build_query(filter, QueryShape::FullRows);
+        let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let total = rows
+            .first()
+            .map(|row| row.try_get::<i64, _>(MOVIE_PAGE_TOTAL))
+            .transpose()
+            .map_err(db_err)?
+            .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
+        let rows = rows
+            .iter()
+            .map(BaseItemEntity::from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok((rows, total))
     }
 
     /// Runs a translated query returning only the id and clean-name columns.
@@ -4185,9 +4217,7 @@ impl ItemRepository for FerrofinItemRepository {
             };
             return Ok(QueryResult::new(Some(start_index), Some(total), items));
         }
-        let rows = self
-            .fetch_rows_resolved(filter, QueryShape::FullRows)
-            .await?;
+        let (rows, counted) = self.fetch_page_resolved(filter).await?;
         // What SQL produced, before `mapped_rows` drops a row of an unknown
         // type: that is what tells a short page, as upstream counts in SQL.
         let sql_len = i32::try_from(rows.len()).unwrap_or(i32::MAX);
@@ -4218,6 +4248,9 @@ impl ItemRepository for FerrofinItemRepository {
             if filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0) {
                 if count_is_known {
                     sql_len + start_index
+                } else if let Some(counted) = counted {
+                    // The page statement counted its own groups.
+                    counted
                 } else {
                     self.fetch_count_resolved(filter).await?
                 }
@@ -11452,6 +11485,253 @@ mod tests {
         assert_eq!(latest(3).await, [ids(7), ids(5), ids(4)], "limit caps keys");
     }
 
+    /// The movies arm over two libraries reads each one newest first and
+    /// merges them (`push_newest_first_arms`): the rows of both in one
+    /// `DateCreated DESC, Id DESC` order, a tie across the libraries included,
+    /// a library listed twice read once and a third library not at all.
+    #[tokio::test]
+    async fn latest_movie_items_merge_the_libraries_newest_first() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD300 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [
+            (ids(1), a, 3),
+            (ids(2), b, 5),
+            (ids(3), a, 5),
+            (ids(4), b, 1),
+            (ids(5), ids(0x12), 9),
+        ] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b, a],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(2), ids(1), ids(4)]);
+    }
+
+    /// Each library's walk hides what the user played, tested one row at a
+    /// time (`append_predicates_played_per_row`).
+    #[tokio::test]
+    async fn latest_movie_items_hide_the_played_in_each_library() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD400 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [(ids(1), a, 3), (ids(2), b, 5), (ids(3), a, 5)] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let user = seed_user_with_defaults(&db, ids(0x20)).await;
+        seed_user_data(&db, ids(0x20), ids(2), true, None).await;
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    user: Some(Arc::new(user)),
+                    is_played: Some(false),
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(1)]);
+    }
+
+    /// A grouped movie page carries its own total, so `get_items` sends no
+    /// count statement for it. A page past the end has no row to carry one,
+    /// and a page of another shape (another kind, a box-set collapse) never
+    /// has one: the caller counts.
+    #[tokio::test]
+    async fn a_movie_page_carries_its_total() {
+        use ferrofin_model::dto::SortOrder;
+        use ferrofin_model::live_tv::ItemSortBy;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9D00 + n);
+        let library = id(0x10);
+        for n in 1..=3 {
+            let name = format!("Movie {n}");
+            seed_top_parented_item(&db, id(n), BaseItemKind::Movie, &name, library).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let page = |start_index: i32, kind: BaseItemKind| InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            recursive: true,
+            top_parent_ids: vec![library],
+            include_item_types: vec![kind],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            limit: Some(2),
+            start_index: Some(start_index),
+            ..InternalItemsQuery::default()
+        };
+        for (start_index, kind, expected) in [
+            (0, BaseItemKind::Movie, (2, Some(3))),
+            (2, BaseItemKind::Movie, (1, Some(3))),
+            (3, BaseItemKind::Movie, (0, None)),
+            (0, BaseItemKind::Series, (0, None)),
+        ] {
+            let (rows, total) = repository
+                .fetch_page_resolved(&page(start_index, kind))
+                .await
+                .expect("page");
+            assert_eq!((rows.len(), total), expected, "{kind:?} from {start_index}");
+        }
+        let collapsed = InternalItemsQuery {
+            collapse_box_set_items: Some(true),
+            ..page(0, BaseItemKind::Movie)
+        };
+        let (rows, total) = repository
+            .fetch_page_resolved(&collapsed)
+            .await
+            .expect("collapsed page");
+        assert_eq!((rows.len(), total), (2, None));
+    }
+
+    /// A resume query that names its media types is read from the user's
+    /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
+    /// statement that tests every row lists (the same query with `Unknown`
+    /// among its media types, which also lets a series in progress through):
+    /// an item with two in-progress `UserData` rows once, and nothing another
+    /// user is watching, nothing without progress, nothing outside the
+    /// library. The total behind a capped page counts the same rows.
+    #[tokio::test]
+    async fn resume_by_media_type_lists_what_the_row_by_row_statement_lists() {
+        use crate::test_support::{fetch_item, save_item, seed_named_user};
+        use ferrofin_model::data::MediaType;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9E00 + n);
+        let (library, elsewhere) = (id(0x10), id(0x11));
+        let (twice, theirs, stopped, outside) = (id(1), id(2), id(3), id(4));
+        for (movie, top) in [
+            (twice, library),
+            (theirs, library),
+            (stopped, library),
+            (outside, elsewhere),
+        ] {
+            seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Movie", top).await;
+            let mut row = fetch_item(&db, movie).await;
+            row.media_type = Some("Video".to_owned());
+            save_item(&db, &row).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let other = seed_named_user(&db, id(0x21), "other").await;
+        set_playback_position(&db, twice, &user.id, 42).await;
+        // The same item again, under another custom data key.
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'another key', 0, 0, 7, 0)"#,
+        )
+        .bind(guid_to_db(twice))
+        .bind(&user.id)
+        .execute(db.writer())
+        .await
+        .expect("second row");
+        set_playback_position(&db, theirs, &other.id, 42).await;
+        set_playback_position(&db, stopped, &user.id, 0).await;
+        set_playback_position(&db, outside, &user.id, 42).await;
+        // A series part-way through an episode: a folder `IsResumable` lets
+        // through, with no media type of its own.
+        let (series, episode) = (id(5), id(6));
+        seed_top_parented_item(&db, series, BaseItemKind::Series, "Series", library).await;
+        seed_top_parented_item(&db, episode, BaseItemKind::Episode, "Episode", library).await;
+        for (item, is_folder, media_type) in [(series, true, "Unknown"), (episode, false, "Video")]
+        {
+            let mut row = fetch_item(&db, item).await;
+            row.is_folder = is_folder;
+            row.media_type = Some(media_type.to_owned());
+            save_item(&db, &row).await;
+        }
+        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            .bind(guid_to_db(episode))
+            .bind(guid_to_db(series))
+            .execute(db.writer())
+            .await
+            .expect("ancestor");
+        set_playback_position(&db, episode, &user.id, 42).await;
+
+        for (media_types, expected) in [
+            (vec![MediaType::Video], vec![twice, episode]),
+            (
+                vec![MediaType::Video, MediaType::Unknown],
+                vec![twice, series, episode],
+            ),
+            // No item has this media type (`has_media` is empty).
+            (vec![MediaType::Book], vec![]),
+        ] {
+            let filter = InternalItemsQuery {
+                user: Some(Arc::new(user.clone())),
+                recursive: true,
+                is_resumable: Some(true),
+                top_parent_ids: vec![library],
+                media_types: media_types.clone(),
+                ..InternalItemsQuery::default()
+            };
+            let mut ids: Vec<String> = repository
+                .get_item_list(&filter)
+                .await
+                .expect("resume")
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+            ids.sort();
+            let expected: Vec<String> = expected.into_iter().map(guid_to_db).collect();
+            assert_eq!(ids, expected, "{media_types:?}");
+            // Past the first row, so that even an empty page is counted.
+            let page = repository
+                .get_items(&InternalItemsQuery {
+                    start_index: Some(1),
+                    limit: Some(1),
+                    ..filter
+                })
+                .await
+                .expect("page");
+            assert_eq!(
+                (
+                    page.items.len(),
+                    usize::try_from(page.total_record_count).ok()
+                ),
+                (
+                    expected.len().saturating_sub(1).min(1),
+                    Some(expected.len())
+                ),
+                "{media_types:?}"
+            );
+        }
+    }
+
     /// A season's id and its episodes' `(id, DateCreated)`.
     type ShowSeason<'a> = (Uuid, &'a [(Uuid, chrono::DateTime<Utc>)]);
 
@@ -11906,6 +12186,24 @@ mod tests {
             vec![high, low],
             "the higher id wins the DateCreated tie"
         );
+
+        // Two libraries (one of them listed twice) are one newest-first order.
+        let both = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    top_parent_ids: vec![library, Uuid::from_u128(0xD2FE), library],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::music,
+            )
+            .await
+            .expect("latest music albums of two libraries");
+        let ids: Vec<Uuid> = both
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(ids, vec![Uuid::from_u128(0xD214), high, low]);
     }
 
     /// A library with no albums answers empty rather than widening: the top
