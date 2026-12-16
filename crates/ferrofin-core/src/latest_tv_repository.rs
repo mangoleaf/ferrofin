@@ -294,8 +294,9 @@ pub(crate) async fn latest_tv_show_items(
 /// Step 1 (`Querying.cs:287-303`): the newest `filter.limit` series as
 /// `(SeriesName, MaxDate)`, newest first. A capped request over a few
 /// libraries reads the rows newest first and stops at `limit` distinct names
-/// ([`build_newest_series_rows_query`]); any other sends the grouped
-/// statement, which reads every matching row.
+/// ([`build_newest_series_rows_query`]); any other, and one whose walks would
+/// pass the bind limit, sends the grouped statement, which reads every
+/// matching row.
 async fn newest_series(
     db: &Database,
     filter: &InternalItemsQuery,

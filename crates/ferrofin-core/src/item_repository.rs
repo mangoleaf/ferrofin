@@ -471,9 +471,10 @@ impl FerrofinItemRepository {
     /// early saves reading and decoding the rest; dropping it mid-way resets
     /// the statement. Over a few libraries it saves the sort too: each
     /// library's rows come newest first off an index and are merged
-    /// (`build_latest_movies_query`). Over more, no index orders the rows by
-    /// date, and SQLite sorts every matching `(Id, key, date)` before the
-    /// first row streams, as it does for upstream's same `ORDER BY`.
+    /// (`build_latest_movies_query`). Over more, or past the bind limit, no
+    /// index orders the rows by date, and SQLite sorts every matching `(Id,
+    /// key, date)` before the first row streams, as it does for upstream's
+    /// same `ORDER BY`.
     ///
     /// The newest row of a key stands for it, not the primary version: an
     /// alternate in the primary's library is already hidden by the caller's
@@ -11525,6 +11526,45 @@ mod tests {
             .filter_map(|r| Uuid::parse_str(&r.id).ok())
             .collect();
         assert_eq!(latest, [ids(3), ids(2), ids(1), ids(4)]);
+    }
+
+    /// Each library's walk hides what the user played, tested one row at a
+    /// time (`append_predicates_played_per_row`).
+    #[tokio::test]
+    async fn latest_movie_items_hide_the_played_in_each_library() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD400 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [(ids(1), a, 3), (ids(2), b, 5), (ids(3), a, 5)] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let user = seed_user_with_defaults(&db, ids(0x20)).await;
+        seed_user_data(&db, ids(0x20), ids(2), true, None).await;
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    user: Some(Arc::new(user)),
+                    is_played: Some(false),
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(1)]);
     }
 
     /// A grouped movie page carries its own total, so `get_items` sends no

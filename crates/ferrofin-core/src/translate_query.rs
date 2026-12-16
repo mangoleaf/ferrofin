@@ -628,16 +628,32 @@ pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> Query
 }
 
 /// The most top parents a "latest" statement reads one index walk each
-/// ([`newest_first_top_parents`]). Each walk carries its own copy of the
-/// caller's predicates, so its uncorrelated lists (the user's played rows)
-/// are built once per library that has a row; past a few libraries that
-/// costs more than the one sort the walks replace.
-const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 8;
+/// ([`newest_first_top_parents`]). It bounds the statement's size, not its
+/// cost: each walk is one more compound term with its own copy of the
+/// caller's predicates (64 walks of jellyfin-web's shows filter are 1,088
+/// binds and 300 KB of text; SQLite stops at 500 terms, and at [`MAX_BINDS`]
+/// binds, which [`exceeds_bind_limit`] tests). A walk itself is an index seek
+/// and a few rows (sixteen series spread over 64 libraries: 1.9 ms against
+/// the 20.0 of the one sorted statement, an unoptimized build on a copy of
+/// the bench corpus database with a 12,886-row history).
+pub(crate) const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 64;
+
+/// The most values SQLite binds in one statement
+/// (`SQLITE_MAX_VARIABLE_NUMBER`, left at its default in the bundled build).
+const MAX_BINDS: usize = 32_766;
+
+/// Whether `qb` binds more values than SQLite takes. A walk per top parent
+/// repeats the caller's predicates, so a long list in them (a user's blocked
+/// tags) is bound once per walk; the caller then sends its one-walk form.
+fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
+    qb.sql().as_str().matches('?').count() > MAX_BINDS
+}
 
 /// The top parents of `filter`'s scope, when a "latest" statement can read
-/// them one at a time ([`push_newest_first_arms`]): a plain top-parent scope
-/// (no by-name kind widens it) of at most
-/// [`NEWEST_FIRST_MAX_TOP_PARENTS`] distinct folders.
+/// them one at a time ([`push_newest_first_arms`]): a capped request with a
+/// plain top-parent scope (no by-name kind widens it) of at most
+/// [`NEWEST_FIRST_MAX_TOP_PARENTS`] distinct folders. Uncapped, it reads
+/// every row, which one walk does as well.
 fn newest_first_top_parents(filter: &InternalItemsQuery) -> Option<Vec<Uuid>> {
     let mut top_parents: Vec<Uuid> = Vec::with_capacity(filter.top_parent_ids.len());
     for id in &filter.top_parent_ids {
@@ -645,7 +661,8 @@ fn newest_first_top_parents(filter: &InternalItemsQuery) -> Option<Vec<Uuid>> {
             top_parents.push(*id);
         }
     }
-    ((1..=NEWEST_FIRST_MAX_TOP_PARENTS).contains(&top_parents.len())
+    (filter.limit.is_some()
+        && (1..=NEWEST_FIRST_MAX_TOP_PARENTS).contains(&top_parents.len())
         && scoped_by_name_types(filter).is_empty())
     .then_some(top_parents)
 }
@@ -663,9 +680,17 @@ fn newest_first_top_parents(filter: &InternalItemsQuery) -> Option<Vec<Uuid>> {
 /// matching row of every library is sorted before the first one streams
 /// (4.3 ms against 0.3 for the sixteen newest series of 7,490 episodes, the
 /// statement alone on a copy of the bench corpus database). A caller the
-/// scope never satisfies reads every row either way, and decodes each one
-/// (about 25 ms before and after for 400 series asked of that corpus' 250,
-/// the request).
+/// scope never satisfies reads every row either way, and decodes and tests
+/// each one (25.1 ms against 22.8 for 400 series asked of that corpus' 250,
+/// the request over four runs: its 7,490 rows are tested one at a time).
+///
+/// An arm over one top parent tests `IsPlayed` one row at a time
+/// ([`append_predicates_played_per_row`]). The list form builds the user's
+/// played rows once per arm that has a row, which costs more than the sort it
+/// replaces once a few libraries hold the kind (eight libraries and a
+/// 12,886-row history: 26.3 ms against 23.2 for the one sorted statement;
+/// tested per row, 0.4 ms; one library: 4.1 ms against 0.2; measured as the
+/// figures of [`NEWEST_FIRST_MAX_TOP_PARENTS`] were).
 fn push_newest_first_arms(
     qb: &mut QueryBuilder<Sqlite>,
     filter: &InternalItemsQuery,
@@ -673,15 +698,17 @@ fn push_newest_first_arms(
     select: &str,
     tail: &str,
 ) {
-    let push_arm = |qb: &mut QueryBuilder<Sqlite>, arm: &InternalItemsQuery| {
-        qb.push(select)
-            .push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
-            .push_bind(PLACEHOLDER_ID);
-        append_predicates(qb, arm);
-        qb.push(tail);
-    };
+    type Predicates = fn(&mut QueryBuilder<Sqlite>, &InternalItemsQuery);
+    let push_arm =
+        |qb: &mut QueryBuilder<Sqlite>, arm: &InternalItemsQuery, predicates: Predicates| {
+            qb.push(select)
+                .push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
+                .push_bind(PLACEHOLDER_ID);
+            predicates(qb, arm);
+            qb.push(tail);
+        };
     let Some(top_parents) = top_parents else {
-        return push_arm(qb, filter);
+        return push_arm(qb, filter, append_predicates);
     };
     for (i, top_parent) in top_parents.iter().enumerate() {
         if i > 0 {
@@ -693,13 +720,38 @@ fn push_newest_first_arms(
                 top_parent_ids: vec![*top_parent],
                 ..filter.clone()
             },
+            append_predicates_played_per_row,
+        );
+    }
+}
+
+/// [`append_predicates`] with the `IsPlayed` filter tested one row at a time
+/// ([`push_leaf_is_played_per_row`]), for a statement that tests few rows.
+/// With no user there is no such filter, as in [`append_predicates`].
+fn append_predicates_played_per_row(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+    append_predicates(
+        qb,
+        &InternalItemsQuery {
+            is_played: None,
+            ..filter.clone()
+        },
+    );
+    if let (Some(user_id), Some(want)) = (filter.user_id(), filter.is_played) {
+        qb.push(if want { " AND " } else { " AND NOT " });
+        push_is_played_with(
+            qb,
+            "bi",
+            &guid_to_db(user_id),
+            filter,
+            push_leaf_is_played_per_row,
         );
     }
 }
 
 /// Step 1 of `GetLatestTvShowItems` as a stream, for a capped request over a
-/// few libraries ([`newest_first_top_parents`]; `None` otherwise, and the
-/// caller sends [`build_latest_tv_series_query`]): the rows the caller's
+/// few libraries ([`newest_first_top_parents`]; `None` otherwise or past the
+/// bind limit ([`exceeds_bind_limit`]), and the caller sends
+/// [`build_latest_tv_series_query`]): the rows the caller's
 /// filter matches as `(SeriesName, DateCreated)`, newest first. The first row
 /// of a series carries its newest `DateCreated`, so the first `limit`
 /// distinct names read are the grouped statement's rows, and the caller stops
@@ -710,7 +762,6 @@ fn push_newest_first_arms(
 pub(crate) fn build_newest_series_rows_query(
     filter: &InternalItemsQuery,
 ) -> Option<QueryBuilder<Sqlite>> {
-    filter.limit?;
     let top_parents = newest_first_top_parents(filter)?;
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
     push_newest_first_arms(
@@ -720,6 +771,9 @@ pub(crate) fn build_newest_series_rows_query(
         r#"SELECT bi."SeriesName" AS "SeriesName", bi."DateCreated" AS "DateCreated""#,
         r#" AND bi."SeriesName" IS NOT NULL"#,
     );
+    if exceeds_bind_limit(&qb) {
+        return None;
+    }
     qb.push(r#" ORDER BY "DateCreated" DESC, "SeriesName" DESC"#);
     Some(qb)
 }
@@ -748,19 +802,20 @@ pub(crate) fn build_latest_movies_query(
     filter: &InternalItemsQuery,
     without_series: bool,
 ) -> QueryBuilder<Sqlite> {
+    let select = r#"SELECT bi."Id" AS "Id", bi."PresentationUniqueKey" AS "PresentationUniqueKey",
+           bi."DateCreated" AS "DateCreated""#;
+    let tail = if without_series {
+        r#" AND bi."SeriesName" IS NULL AND bi."PresentationUniqueKey" IS NOT NULL"#
+    } else {
+        r#" AND bi."PresentationUniqueKey" IS NOT NULL"#
+    };
+    let top_parents = newest_first_top_parents(filter);
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
-    push_newest_first_arms(
-        &mut qb,
-        filter,
-        newest_first_top_parents(filter).as_deref(),
-        r#"SELECT bi."Id" AS "Id", bi."PresentationUniqueKey" AS "PresentationUniqueKey",
-           bi."DateCreated" AS "DateCreated""#,
-        if without_series {
-            r#" AND bi."SeriesName" IS NULL AND bi."PresentationUniqueKey" IS NOT NULL"#
-        } else {
-            r#" AND bi."PresentationUniqueKey" IS NOT NULL"#
-        },
-    );
+    push_newest_first_arms(&mut qb, filter, top_parents.as_deref(), select, tail);
+    if top_parents.is_some() && exceeds_bind_limit(&qb) {
+        qb = QueryBuilder::new("");
+        push_newest_first_arms(&mut qb, filter, None, select, tail);
+    }
     qb.push(r#" ORDER BY "DateCreated" DESC, "Id" DESC"#);
     qb
 }
@@ -780,7 +835,9 @@ pub(crate) fn build_latest_movies_query(
 /// histories measured (4,031, 855 and no rows), 9.1-10.2 ms against
 /// 10.6-11.5 at 7,490 (sixteen series of some 470 episodes each, all added
 /// within a day). The shorter the history, the sooner per row stops paying.
-/// Step 1 ranges over the whole library and keeps the list form.
+/// Step 1's grouped statement ranges over the whole library and keeps the
+/// list form; its stream ([`build_newest_series_rows_query`]) usually stops
+/// after a few rows and tests them per row too.
 #[must_use]
 pub(crate) fn build_latest_tv_episodes_query(
     filter: &InternalItemsQuery,
@@ -794,21 +851,7 @@ pub(crate) fn build_latest_tv_episodes_query(
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
     qb.push_bind(PLACEHOLDER_ID);
-    let without_played = InternalItemsQuery {
-        is_played: None,
-        ..filter.clone()
-    };
-    append_predicates(&mut qb, &without_played);
-    if let (Some(user_id), Some(want)) = (filter.user_id(), filter.is_played) {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played_with(
-            &mut qb,
-            "bi",
-            &guid_to_db(user_id),
-            filter,
-            push_leaf_is_played_per_row,
-        );
-    }
+    append_predicates_played_per_row(&mut qb, filter);
     qb.push(r#" AND bi."SeriesName" IN ("#);
     let mut names = qb.separated(", ");
     for name in ferrofin_db::padded_in_list(series_names) {
@@ -887,7 +930,10 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
                CROSS JOIN "BaseItems" AS bi ON bi."Id" = latest_albums."Id"
                ORDER BY latest_albums."DateCreated" DESC, latest_albums."Id" DESC"#,
         );
-        return qb;
+        // Past the bind limit: the one statement below.
+        if !exceeds_bind_limit(&qb) {
+            return qb;
+        }
     }
     let mut qb: QueryBuilder<Sqlite> =
         QueryBuilder::new(r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Type" = "#);
@@ -2679,8 +2725,10 @@ fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 ///
 /// Only for small anchored row sets, where the lists cost more to build than
 /// the rows cost to test: one folder's descendants or children
-/// ([`build_is_played_query`]) and the newest series' recent episodes
-/// ([`build_latest_tv_episodes_query`]); the counts' per-row test,
+/// ([`build_is_played_query`]), the newest series' recent episodes
+/// ([`build_latest_tv_episodes_query`]) and a library's newest rows, read
+/// until the caller has enough ([`push_newest_first_arms`], which names what
+/// a caller who never has enough pays); the counts' per-row test,
 /// [`push_is_played_by`], is per row for the same reason. The `IsPlayed`
 /// filter and sort keys elsewhere keep the list form, which suits the large
 /// result sets they range over.
@@ -4141,7 +4189,8 @@ mod tests {
     /// home row, and its `without_series` form, the movies half of a mixed
     /// library's `unknown` arm (whose shows half is the TV arm's statements,
     /// pinned in `latest_tv_repository`): the libraries' rows come off an index
-    /// seek by top parent, never a scan of every item.
+    /// seek by top parent, never a scan of every item, and each library's walk
+    /// tests played one row at a time (`HidePlayedInLatest`).
     #[rstest::rstest]
     #[case::movies_arm(false)]
     #[case::unknown_arm_movies_half(true)]
@@ -4150,7 +4199,10 @@ mod tests {
         use ferrofin_model::data::MediaType;
         use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8690)).await;
         let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            is_played: Some(false),
             is_folder: Some(false),
             is_virtual_item: Some(false),
             media_types: vec![MediaType::Video, MediaType::Audio],
@@ -4192,6 +4244,12 @@ mod tests {
             !plan.iter().any(|d| d == "USE TEMP B-TREE FOR ORDER BY"),
             "{plan:#?}"
         );
+        assert_eq!(
+            plan.iter().filter(|d| *d == "SEARCH ud USING COVERING INDEX IX_UserData_UserId_Played_ItemId (UserId=? AND Played=? AND ItemId=?)").count(),
+            2,
+            "played is tested per row in each walk: {plan:#?}"
+        );
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:#?}");
     }
 
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
@@ -4794,6 +4852,45 @@ mod tests {
         assert!(!unbounded.contains(r#""DateCreated" >= ?"#), "{unbounded}");
     }
 
+    /// A walk per library binds the caller's predicates once each, so a long
+    /// tag list over many libraries would pass SQLite's bind limit: the three
+    /// "latest" statements are then their one-walk forms.
+    #[test]
+    fn latest_statements_past_the_bind_limit_are_not_split_by_library() {
+        let split = InternalItemsQuery {
+            limit: Some(16),
+            top_parent_ids: (1..=super::NEWEST_FIRST_MAX_TOP_PARENTS as u128)
+                .map(uuid::Uuid::from_u128)
+                .collect(),
+            ..InternalItemsQuery::default()
+        };
+        let tagged = InternalItemsQuery {
+            exclude_inherited_tags: (0..300).map(|n| format!("tag {n}")).collect(),
+            ..split.clone()
+        };
+        assert!(super::build_newest_series_rows_query(&split).is_some());
+        assert!(super::build_newest_series_rows_query(&tagged).is_none());
+        let binds = |n: usize| sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(n));
+        assert!(!super::exceeds_bind_limit(&binds(super::MAX_BINDS)));
+        assert!(super::exceeds_bind_limit(&binds(super::MAX_BINDS + 1)));
+        for (name, build) in [
+            (
+                "movies",
+                (|f| super::build_latest_movies_query(f, false)) as fn(&InternalItemsQuery) -> _,
+            ),
+            ("music", build_latest_music_albums_query),
+        ] {
+            assert!(
+                build(&split).sql().as_str().contains(" UNION ALL "),
+                "{name}"
+            );
+            let sql = build(&tagged).into_sql();
+            let sql = sql.as_str();
+            assert!(!sql.contains(" UNION ALL "), "{name}");
+            assert!(sql.matches('?').count() <= super::MAX_BINDS, "{name}");
+        }
+    }
+
     /// v12's music arm, library-scoped: album rows by their own `TopParentId`,
     /// `DateCreated DESC, Id DESC`, `LIMIT limit` — and NOT one predicate of
     /// the caller's track query, whose `MediaTypes`/`IsFolder`/`order_by` are
@@ -4836,7 +4933,9 @@ mod tests {
 
         // Over more libraries than are read one at a time: one statement.
         let sql = build_latest_music_albums_query(&InternalItemsQuery {
-            top_parent_ids: (1..=9).map(uuid::Uuid::from_u128).collect(),
+            top_parent_ids: (1..=super::NEWEST_FIRST_MAX_TOP_PARENTS as u128 + 1)
+                .map(uuid::Uuid::from_u128)
+                .collect(),
             ..filter
         })
         .into_sql()

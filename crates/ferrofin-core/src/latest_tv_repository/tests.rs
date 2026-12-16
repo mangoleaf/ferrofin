@@ -459,22 +459,24 @@ async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
 /// The stream reads each library's rows newest first off an index led by the
 /// library and ending in `DateCreated`, and merges the libraries: nothing is
 /// sorted as a whole and nothing scanned, whether the request names one library or as
-/// many as are read this way.
+/// many as are read this way. Each walk tests played one row at a time: a
+/// played list would be built once per library.
 #[tokio::test]
 async fn the_newest_series_stream_walks_each_library_by_date() {
     let db = crate::test_support::test_db().await;
     let user = crate::test_support::seed_user(&db, id(0x500)).await;
-    for libraries in [1_u128, 2, 8] {
+    for libraries in [
+        1,
+        2,
+        crate::translate_query::NEWEST_FIRST_MAX_TOP_PARENTS as u128,
+    ] {
         let filter = ferrofin_traits::options::InternalItemsQuery {
             top_parent_ids: (0..libraries).map(|n| id(0x900 + n)).collect(),
             ..latest_filter(user.clone(), id(0x900), false)
         };
-        let plan = super::explain(
-            &db,
-            crate::translate_query::build_newest_series_rows_query(&filter)
-                .expect("a capped request over a few libraries"),
-        )
-        .await;
+        let statement = crate::translate_query::build_newest_series_rows_query(&filter)
+            .expect("a capped request over a few libraries");
+        let plan = super::explain(&db, statement).await;
         let walks = plan
             .split(" | ")
             .filter(|step| {
@@ -493,7 +495,15 @@ async fn the_newest_series_stream_walks_each_library_by_date() {
             "the libraries are merged: {plan}"
         );
         assert!(!plan.contains("USE TEMP B-TREE FOR ORDER BY"), "{plan}");
-        assert!(!plan.contains("SCAN bi"), "{plan}");
+        assert!(!plan.contains("SCAN "), "{plan}");
+        assert_eq!(
+            plan.matches(
+                "SEARCH ud USING COVERING INDEX IX_UserData_UserId_Played_ItemId (UserId=? AND Played=? AND ItemId=?)"
+            )
+            .count(),
+            walks,
+            "played is tested per row in each walk: {plan}"
+        );
     }
 }
 
@@ -503,6 +513,7 @@ async fn the_newest_series_stream_walks_each_library_by_date() {
 #[test]
 fn step_one_streams_only_a_capped_request_over_a_few_libraries() {
     use ferrofin_traits::options::InternalItemsQuery;
+    const MAX: u128 = crate::translate_query::NEWEST_FIRST_MAX_TOP_PARENTS as u128;
     let streams = |filter: &InternalItemsQuery| {
         crate::translate_query::build_newest_series_rows_query(filter).is_some()
     };
@@ -513,12 +524,12 @@ fn step_one_streams_only_a_capped_request_over_a_few_libraries() {
     };
     assert!(streams(&scoped));
     assert!(streams(&InternalItemsQuery {
-        top_parent_ids: (0..8).map(|n| id(0x900 + n)).collect(),
+        top_parent_ids: (0..MAX).map(|n| id(0x900 + n)).collect(),
         ..scoped.clone()
     }));
     assert!(
         streams(&InternalItemsQuery {
-            top_parent_ids: (0..9).map(|n| id(0x900 + n % 8)).collect(),
+            top_parent_ids: (0..=MAX).map(|n| id(0x900 + n % MAX)).collect(),
             ..scoped.clone()
         }),
         "a library listed twice counts once"
@@ -540,10 +551,10 @@ fn step_one_streams_only_a_capped_request_over_a_few_libraries() {
         ),
         (
             InternalItemsQuery {
-                top_parent_ids: (0..9).map(|n| id(0x900 + n)).collect(),
+                top_parent_ids: (0..=MAX).map(|n| id(0x900 + n)).collect(),
                 ..scoped.clone()
             },
-            "nine libraries",
+            "one library too many",
         ),
         (
             InternalItemsQuery {
