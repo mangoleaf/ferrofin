@@ -1053,3 +1053,38 @@ async fn a_registration_while_disabled_is_served_once_enabled() {
     let public = service.script_bundle(false).await.expect("enabled");
     assert!(public.contains("early();"), "{public}");
 }
+
+/// The third-party notices every artifact ships (`about.hbs`, rendered into
+/// `THIRD-PARTY-NOTICES.txt`, and `contrib/debian/copyright`) name the editor
+/// releases vendored here, so a refresh that brings other files fails until
+/// they are rewritten for them.
+#[test]
+fn the_third_party_notices_name_the_vendored_editor_releases() {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let read = |path: &str| {
+        std::fs::read(format!("{}/{path}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|err| panic!("{path}: {err}"))
+    };
+    let editor = |name: &str| read(&format!("assets/javascriptinjector/{name}"));
+    let codemirror = String::from_utf8(editor("codemirror.min.js")).expect("utf-8");
+    assert!(
+        codemirror.contains(r#"version="5.65.16""#),
+        "codemirror.min.js is not CodeMirror 5.65.16: update the notices"
+    );
+    // The JSHint build names no version of its own: this is cdnjs's 2.13.6.
+    let mut jshint = String::new();
+    for byte in sha2::Sha256::digest(editor("jshint.min.js")) {
+        let _ = write!(jshint, "{byte:02x}");
+    }
+    assert_eq!(
+        jshint, "6a6964316b924782c0c4c31d6f93ee6e33f8375deaba90aa52eb99cd6715f62b",
+        "jshint.min.js is not JSHint 2.13.6: identify its release and the modules it bundles, and update the notices"
+    );
+    for notices in ["../../about.hbs", "../../contrib/debian/copyright"] {
+        let text = String::from_utf8(read(notices)).expect("utf-8");
+        for release in ["CodeMirror 5.65.16", "JSHint 2.13.6", "lodash 4.17.21"] {
+            assert!(text.contains(release), "{notices} does not name {release}");
+        }
+    }
+}

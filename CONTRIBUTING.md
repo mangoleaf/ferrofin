@@ -77,8 +77,8 @@ or a bump in its `Cargo.toml`.
 A new license is a compatibility decision against GPL-3.0-only, not a fix.
 
 **Third-party notices.** Every artifact (the image, the `.deb`, the release archives) ships
-`THIRD-PARTY-NOTICES.txt`, the license texts and copyright notices of the crates and C libraries in
-the binary, which `scripts/third-party-notices.sh` generates from `Cargo.lock` with cargo-about (at
+`THIRD-PARTY-NOTICES.txt`, the license texts and copyright notices of the third-party code in the
+binary, which `scripts/third-party-notices.sh` generates from `Cargo.lock` with cargo-about (at
 the version `ci.yml` pins: `cargo install --locked --features cli cargo-about@<version>`). CI's
 `dependencies` job runs it. `about.toml` holds the accepted licenses, `deny.toml`'s allow list in
 the same order (a license added there is added here too), and clarifications: the crates whose
@@ -87,6 +87,10 @@ that library's own license file is in the notices. When the script fails after a
 file changed: read the new one, and when its terms are unchanged, update its checksum (`sha256sum`
 of the file). A clarification for a crate that left the graph fails it too: delete it. A new crate
 that compiles C code into the binary needs a clarification adding that library's license file.
+The template, `about.hbs`, also holds the notices of code cargo-about cannot see, written by hand:
+libjpeg-turbo's, and the JavaScript editor files the JavaScript Injector settings page vendors,
+which `contrib/debian/copyright` lists too. A refresh that brings other releases of those files
+rewrites both, and `the_third_party_notices_name_the_vendored_editor_releases` fails until it does.
 
 **Dependency cooldown.** `.cargo/config.toml` holds Cargo's dependency cooldown:
 `cargo update`, and resolving a newly added dependency, never pick a crate version published
