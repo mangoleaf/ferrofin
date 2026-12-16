@@ -366,7 +366,9 @@ server process. Details and the capability list are in
 **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)**. To write one, clone
 [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template): the
 toolchain, target and contract bindings are already wired, and its CI publishes a plugin
-repository you can add to a server to install it from the dashboard.
+repository you can add to a server to install it from the dashboard. Plugins other people
+have published are listed under
+[Community plugins](docs/EXTENSIONS.md#community-plugins).
 
 ## Feature status
 

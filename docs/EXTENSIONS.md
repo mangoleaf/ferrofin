@@ -722,6 +722,22 @@ Two things to know:
   takes effect live for tasks, providers, analysis and the plugin's **web transforms**,
   and keeps the plugin installed and inert.
 
+## Community plugins
+
+WASM plugins that other people publish. Ferrofin has not reviewed them and does not vouch
+for them. Each row names the repository the plugin installs from and the public hosts it
+declares it may reach (`*` means any), so you can judge it before you add it. Adding a
+repository trusts its author with every release they publish later: **Update Plugins**
+stages new releases without asking (see [Updating installed plugins](#updating-installed-plugins)).
+
+| Plugin | What it does | Repository URL (Dashboard → Plugins → Repositories) | Declared egress |
+|---|---|---|---|
+| [Webhook](https://github.com/media-servers/ferrofin-plugin-webhook) | Sends playback, library, user and server notifications to Discord, Telegram, Slack, ntfy, Gotify, Pushover, Pushbullet or any HTTP endpoint | `https://media-servers.github.io/ferrofin-plugin-webhook/manifest.json` | `*` (destinations are user-configured) |
+
+To list yours, open a pull request that adds a row. The plugin needs public source, a
+repository manifest served over HTTPS, and a release built for the plugin ABI of a released
+Ferrofin.
+
 ## Roadmap
 
 - **External integrations over REST** — an event push story (webhooks / WebSocket
