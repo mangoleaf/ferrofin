@@ -46,9 +46,9 @@ use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
-    PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
-    build_latest_music_albums_query, build_query, media_type_name, non_blank, push_in_list,
-    to_guid_strings,
+    MOVIE_PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
+    build_latest_music_albums_query, build_query, media_type_name, non_blank, pages_movie_keys,
+    push_in_list, to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
@@ -1926,6 +1926,36 @@ impl FerrofinItemRepository {
                 .map_err(db_err)?
         };
         Ok(rows)
+    }
+
+    /// [`Self::fetch_rows_resolved`] for the page `get_items` counts: the
+    /// rows, and their total when the statement carries it. A grouped movie
+    /// page does ([`MOVIE_PAGE_TOTAL`]), in every row, so an empty page has
+    /// none.
+    async fn fetch_page_resolved(
+        &self,
+        filter: &InternalItemsQuery,
+    ) -> Result<(Vec<BaseItemEntity>, Option<i32>), ServiceError> {
+        if !pages_movie_keys(filter) {
+            let rows = self
+                .fetch_rows_resolved(filter, QueryShape::FullRows)
+                .await?;
+            return Ok((rows, None));
+        }
+        let mut qb = build_query(filter, QueryShape::FullRows);
+        let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let total = rows
+            .first()
+            .map(|row| row.try_get::<i64, _>(MOVIE_PAGE_TOTAL))
+            .transpose()
+            .map_err(db_err)?
+            .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
+        let rows = rows
+            .iter()
+            .map(BaseItemEntity::from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok((rows, total))
     }
 
     /// Runs a translated query returning only the id and clean-name columns.
@@ -4186,9 +4216,7 @@ impl ItemRepository for FerrofinItemRepository {
             };
             return Ok(QueryResult::new(Some(start_index), Some(total), items));
         }
-        let rows = self
-            .fetch_rows_resolved(filter, QueryShape::FullRows)
-            .await?;
+        let (rows, counted) = self.fetch_page_resolved(filter).await?;
         // What SQL produced, before `mapped_rows` drops a row of an unknown
         // type: that is what tells a short page, as upstream counts in SQL.
         let sql_len = i32::try_from(rows.len()).unwrap_or(i32::MAX);
@@ -4219,6 +4247,9 @@ impl ItemRepository for FerrofinItemRepository {
             if filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0) {
                 if count_is_known {
                     sql_len + start_index
+                } else if let Some(counted) = counted {
+                    // The page statement counted its own groups.
+                    counted
                 } else {
                     self.fetch_count_resolved(filter).await?
                 }
@@ -11494,6 +11525,56 @@ mod tests {
             .filter_map(|r| Uuid::parse_str(&r.id).ok())
             .collect();
         assert_eq!(latest, [ids(3), ids(2), ids(1), ids(4)]);
+    }
+
+    /// A grouped movie page carries its own total, so `get_items` sends no
+    /// count statement for it. A page past the end has no row to carry one,
+    /// and a page of another shape (another kind, a box-set collapse) never
+    /// has one: the caller counts.
+    #[tokio::test]
+    async fn a_movie_page_carries_its_total() {
+        use ferrofin_model::dto::SortOrder;
+        use ferrofin_model::live_tv::ItemSortBy;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9D00 + n);
+        let library = id(0x10);
+        for n in 1..=3 {
+            let name = format!("Movie {n}");
+            seed_top_parented_item(&db, id(n), BaseItemKind::Movie, &name, library).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let page = |start_index: i32, kind: BaseItemKind| InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            recursive: true,
+            top_parent_ids: vec![library],
+            include_item_types: vec![kind],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            limit: Some(2),
+            start_index: Some(start_index),
+            ..InternalItemsQuery::default()
+        };
+        for (start_index, kind, expected) in [
+            (0, BaseItemKind::Movie, (2, Some(3))),
+            (2, BaseItemKind::Movie, (1, Some(3))),
+            (3, BaseItemKind::Movie, (0, None)),
+            (0, BaseItemKind::Series, (0, None)),
+        ] {
+            let (rows, total) = repository
+                .fetch_page_resolved(&page(start_index, kind))
+                .await
+                .expect("page");
+            assert_eq!((rows.len(), total), expected, "{kind:?} from {start_index}");
+        }
+        let collapsed = InternalItemsQuery {
+            collapse_box_set_items: Some(true),
+            ..page(0, BaseItemKind::Movie)
+        };
+        let (rows, total) = repository
+            .fetch_page_resolved(&collapsed)
+            .await
+            .expect("collapsed page");
+        assert_eq!((rows.len(), total), (2, None));
     }
 
     /// A season's id and its episodes' `(id, DateCreated)`.
