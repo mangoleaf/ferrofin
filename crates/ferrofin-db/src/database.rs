@@ -140,6 +140,8 @@ pub(crate) fn writer_pool_options(
     let (connected, acquired, released) = (Arc::clone(holds), Arc::clone(holds), Arc::clone(holds));
     SqlitePoolOptions::new()
         .max_connections(1)
+        // As on the reader pool (`Database::connect_with`).
+        .test_before_acquire(false)
         .after_connect(move |conn, _| {
             let checkpoints = Arc::clone(&take_over);
             let holds = Arc::clone(&connected);
@@ -348,6 +350,11 @@ impl Database {
         let checkpoints = Arc::new(crate::wal_checkpoints::WalCheckpoints::default());
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
+            // No ping before each acquire: an idle SQLite connection is a
+            // handle and a thread of this process, with no peer to lose, so the
+            // ping only costs every statement a round trip to that thread. The
+            // pool still pings a connection when it comes back.
+            .test_before_acquire(false)
             .connect_with(read_options)
             .await?;
         let writer_holds = Arc::new(crate::writer_holds::WriterHolds::default());
