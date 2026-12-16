@@ -3577,13 +3577,16 @@ pub async fn build_app_state(
     // The JavaScript Injector extension's service behind the
     // `/JavaScriptInjector/*` routes, gated on its plugin's enabled flag the
     // same way.
-    let javascript_injector: Arc<
-        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
-    > = Arc::new(
+    let javascript_injector_service = Arc::new(
         ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(Arc::clone(
             &plugins,
         )),
     );
+    // A save of the scripts is served from the next request.
+    ferrofin_extensions::javascript_injector::subscribe(&event_bus, &javascript_injector_service);
+    let javascript_injector: Arc<
+        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
+    > = javascript_injector_service;
     // The Single Sign-On extension's service behind the `/sso` routes, gated
     // the same way. Its callback URLs fall back to the published URL, never
     // to a request's Host header. It finds or creates the account a sign-in

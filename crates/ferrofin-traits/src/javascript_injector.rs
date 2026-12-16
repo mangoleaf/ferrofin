@@ -5,6 +5,8 @@
 //! `n00bcodr/Jellyfin-JavaScript-Injector`) implements it; the handlers in
 //! `ferrofin-api` depend only on this trait.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 /// A file the extension serves as it is: its bytes and the headers that go with
@@ -28,6 +30,11 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// plugin is disabled, so the route answers `404` as a Jellyfin server whose
     /// disabled plugin registers no controller.
     async fn page_asset(&self, path: &str) -> Option<WebAsset>;
+
+    /// The scripts bundle: `public.js` (the enabled scripts that do not
+    /// require authentication) or, with `requires_authentication`,
+    /// `private.js`. `None` while the plugin is disabled.
+    async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>>;
 }
 
 fn _assert_object_safe_javascript_injector_manager(_: &dyn JavaScriptInjectorManager) {}
