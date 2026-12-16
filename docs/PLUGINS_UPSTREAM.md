@@ -371,8 +371,9 @@ compare with.
   is only read. A missing file is silent; one that cannot be read or parsed, or a write that
   fails, is a warning, and the next boot tries again (`config.json` is written last, so its
   presence means the import finished). `scripts/migrate-jellyfin.sh` copies this file of
-  Jellyfin's `plugins/`, and the settings of the metadata plugins Jellyfin builds in and of
-  Intro Skipper, Merge Versions, File Transformation and OpenSubtitles, which adoption
+  Jellyfin's `plugins/`, and the settings of the metadata plugins Jellyfin builds in
+  (ListenBrainz among them) and of Intro Skipper, Merge Versions, File Transformation,
+  OpenSubtitles and JavaScript Injector, which adoption
   imports the same way, with no uid map (`crates/ferrofin-core/src/plugin_config_adoption.rs`).
 - Profile images (v24, `d11c86a`): the profile-image block of `Authenticate`,
   `LdapUtils.TryDetermineAttributeFormat`, `ProfileImageUpdater.SetProfileImage` and

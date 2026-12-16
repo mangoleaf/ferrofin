@@ -213,10 +213,10 @@ support for every 10.11.x or 12.x release.
 >    directories too.
 > 3. Copy Jellyfin's `data/jellyfin.db`, `data/playlists/`, `data/collections/`,
 >    `data/trickplay/`, `root/default/`, `metadata/`, the metadata plugins' settings
->    (`plugins/configurations/Jellyfin.Plugin.{Tmdb,Omdb,MusicBrainz,AudioDb,StudioImages}.xml`)
+>    (`plugins/configurations/Jellyfin.Plugin.{Tmdb,Omdb,MusicBrainz,AudioDb,StudioImages,ListenBrainz}.xml`)
 >    and those of the plugins Jellyfin used that Ferrofin has a counterpart of
 >    (`plugins/configurations/LDAP-Auth.xml`, `IntroSkipper.xml` and
->    `Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles}.xml`) to the same
+>    `Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles,JavaScriptInjector}.xml`) to the same
 >    relative paths under Ferrofin's data directory, and its XML configuration into
 >    Ferrofin's config directory, **before Ferrofin's first startup**.
 >    [`scripts/migrate-jellyfin.sh`](scripts/migrate-jellyfin.sh) does this for the Debian

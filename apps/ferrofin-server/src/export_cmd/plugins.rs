@@ -4,7 +4,8 @@
 //!
 //! The counterparts are the six metadata plugins Jellyfin builds in, which
 //! read their files at once, and LDAP-Auth, Intro Skipper, Merge Versions,
-//! File Transformation and OpenSubtitles, which read theirs once installed.
+//! File Transformation, OpenSubtitles and JavaScript Injector, which read
+//! theirs once installed.
 //! Each one's members are its `PluginConfiguration`'s, at the release
 //! `docs/PLUGINS_UPSTREAM.md` pins (the bundled six: `UPSTREAM_TAG`).
 //!
@@ -24,6 +25,7 @@ use anyhow::Context as _;
 use ferrofin_core::config_export::{
     ConfigExport, PLUGIN_CONFIGURATIONS, PluginDocument, export_plugin,
 };
+use ferrofin_core::plugin_config_adoption::AdoptedDocument;
 use ferrofin_db::export::{IdentityLink, PathRewrite};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -174,6 +176,22 @@ const INTRO_SKIPPER: &[&str] = &[
     "EnableMainMenu",
 ];
 
+/// `Configuration/PluginConfiguration.cs` of JavaScript Injector `4.2.0.0`.
+const JAVASCRIPT_INJECTOR: &[&str] = &[
+    "CustomJavaScripts",
+    "PluginJavaScripts",
+    "DisableScriptInjectionMiddleware",
+    "AllowExternalScriptUrls",
+];
+
+/// JavaScript Injector's list of the administrator's scripts.
+const JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS: &str = "CustomJavaScripts";
+
+/// JavaScript Injector's list of the scripts plugins register at each start.
+/// Neither side runs the other's plugins, so adoption leaves it empty and the
+/// export writes it empty (gl-2097).
+const JAVASCRIPT_INJECTOR_REGISTERED: &str = "PluginJavaScripts";
+
 /// `PluginConfiguration` of `MediaBrowser.Providers/Plugins/ListenBrainz` at
 /// `v12.4`, without the get-only `AlgorithmString`.
 const LISTENBRAINZ: &[&str] = &[
@@ -198,7 +216,7 @@ const LDAP_IMAGE_FORMATS: &[&str] = &["Default", "Binary", "Base64", "Url"];
 
 /// Every plugin with a Jellyfin counterpart.
 #[allow(clippy::too_many_lines)] // one entry per plugin
-fn counterparts() -> [Counterpart; 11] {
+fn counterparts() -> [Counterpart; 12] {
     use ferrofin_providers::builtin_plugins as builtin;
     let document = |file, members, entries, derived| PluginDocument {
         file,
@@ -325,6 +343,18 @@ fn counterparts() -> [Counterpart; 11] {
             },
         },
         Counterpart {
+            id: ferrofin_extensions::javascript_injector::EXTENSION_ID,
+            document: document(
+                ferrofin_extensions::javascript_injector::CONFIGURATION_FILE_NAME,
+                JAVASCRIPT_INJECTOR,
+                &[
+                    (JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS, "CustomJavaScriptEntry"),
+                    (JAVASCRIPT_INJECTOR_REGISTERED, "PluginJavaScriptEntry"),
+                ],
+                &[],
+            ),
+        },
+        Counterpart {
             id: ferrofin_providers::opensubtitles::PLUGIN_ID,
             document: document(
                 ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME,
@@ -341,13 +371,27 @@ fn counterparts() -> [Counterpart; 11] {
 /// for adoption to import on the first start
 /// (`ferrofin_core::plugin_config_adoption`): every counterpart but LDAP-Auth,
 /// whose document also holds the uid map and has an import of its own
-/// (`ferrofin_extensions::ldap_auth::adoption`).
+/// (`ferrofin_extensions::ldap_auth::adoption`). JavaScript Injector's script
+/// entries hold flags, read as such, and its registered scripts are not
+/// imported.
 #[must_use]
-pub fn adopted_documents() -> Vec<(Uuid, &'static str)> {
+pub fn adopted_documents() -> Vec<AdoptedDocument> {
+    use ferrofin_extensions::javascript_injector::{CustomJavaScriptEntry, EXTENSION_ID};
     counterparts()
         .into_iter()
         .filter(|c| c.id != ferrofin_extensions::ldap_auth::EXTENSION_ID)
-        .map(|c| (c.id, c.document.file))
+        .map(|c| {
+            let mut document = AdoptedDocument::new(c.id, c.document.file);
+            if c.id == EXTENSION_ID {
+                // An entry at upstream's initializers; text and flags always
+                // serialize.
+                let entry =
+                    serde_json::to_value(CustomJavaScriptEntry::default()).unwrap_or_default();
+                document.entries = vec![(JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS, entry)];
+                document.skipped = &[JAVASCRIPT_INJECTOR_REGISTERED];
+            }
+            document
+        })
         .collect()
 }
 
@@ -443,6 +487,12 @@ pub(super) async fn export(
                     None => {}
                 }
             }
+        }
+        if counterpart.id == ferrofin_extensions::javascript_injector::EXTENSION_ID {
+            settings.insert(
+                JAVASCRIPT_INJECTOR_REGISTERED.to_owned(),
+                Value::Array(Vec::new()),
+            );
         }
         let kept = out
             .join(PLUGIN_CONFIGURATIONS)
@@ -722,6 +772,84 @@ mod tests {
         assert!(!outranked(&config, STUDIO_IMAGES.id, &mut settings));
         assert_eq!(settings, saved);
         assert!(!outranked(&config, TMDB.id, &mut settings));
+    }
+
+    /// B13 (gl-2097): JavaScript Injector's settings are written with the
+    /// administrator's scripts and the registered ones left out, as an empty
+    /// `PluginJavaScripts`; a setting Jellyfin's plugin lacks is not written.
+    #[tokio::test]
+    async fn javascript_injector_writes_the_admins_scripts_only() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(ferrofin_extensions::javascript_injector::EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "CustomJavaScripts": [
+                {"Name": "Banner", "Script": "a < b && c", "Src": "", "Module": false,
+                 "Enabled": true, "RequiresAuthentication": false},
+                {"Name": "true", "Script": "", "Src": "https://cdn.example/w.js", "Module": true,
+                 "Enabled": false, "RequiresAuthentication": true},
+            ],
+            "PluginJavaScripts": [
+                {"Name": "Ours", "Script": "x()", "Src": "", "Module": false, "Enabled": true,
+                 "RequiresAuthentication": false, "Id": "ours", "PluginId": "p",
+                 "PluginName": "P", "PluginVersion": "1"},
+            ],
+            "DisableScriptInjectionMiddleware": true,
+            "AllowExternalScriptUrls": true,
+            "ReplaceJellyfinLogo": false,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("Jellyfin.Plugin.JavaScriptInjector.xml"))
+            .expect("written");
+        assert_eq!(
+            file.contents,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <CustomJavaScripts>
+    <CustomJavaScriptEntry>
+      <Enabled>true</Enabled>
+      <Module>false</Module>
+      <Name>Banner</Name>
+      <RequiresAuthentication>false</RequiresAuthentication>
+      <Script>a &lt; b &amp;&amp; c</Script>
+      <Src />
+    </CustomJavaScriptEntry>
+    <CustomJavaScriptEntry>
+      <Enabled>false</Enabled>
+      <Module>true</Module>
+      <Name>true</Name>
+      <RequiresAuthentication>true</RequiresAuthentication>
+      <Script />
+      <Src>https://cdn.example/w.js</Src>
+    </CustomJavaScriptEntry>
+  </CustomJavaScripts>
+  <PluginJavaScripts />
+  <DisableScriptInjectionMiddleware>true</DisableScriptInjectionMiddleware>
+  <AllowExternalScriptUrls>true</AllowExternalScriptUrls>
+</PluginConfiguration>"#
+        );
+        assert!(
+            export
+                .files
+                .not_exported
+                .iter()
+                .all(|n| n.setting != "PluginJavaScripts"),
+            "{:?}",
+            export.files.not_exported
+        );
     }
 
     /// MusicBrainz's settings are written with the server setting in effect,

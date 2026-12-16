@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use ferrofin_core::plugin_config_adoption::import_adopted_plugin_configs;
+use ferrofin_core::plugin_config_adoption::{AdoptedDocument, import_adopted_plugin_configs};
 use ferrofin_core::{FerrofinPluginManager, RegisteredPlugin};
 use ferrofin_providers::builtin_plugins::{ALL, BuiltinPlugin, MUSICBRAINZ, TMDB};
 use ferrofin_traits::plugins::{PluginDescriptor, PluginManager};
@@ -96,7 +96,8 @@ impl Adopted {
     }
 
     async fn import(&self, plugins: &FerrofinPluginManager) {
-        let adopted = [TMDB, MUSICBRAINZ].map(|p| (p.id, p.configuration_file_name));
+        let adopted =
+            [TMDB, MUSICBRAINZ].map(|p| AdoptedDocument::new(p.id, p.configuration_file_name));
         import_adopted_plugin_configs(&self.configurations(), &self.state(), plugins, &adopted)
             .await;
     }
@@ -205,7 +206,7 @@ async fn every_bundled_plugins_document_comes_across() {
     let plugins = manager(&adopted.state(), ALL);
     let all: Vec<_> = ALL
         .iter()
-        .map(|p| (p.id, p.configuration_file_name))
+        .map(|p| AdoptedDocument::new(p.id, p.configuration_file_name))
         .collect();
 
     import_adopted_plugin_configs(&adopted.configurations(), &adopted.state(), &plugins, &all)
@@ -303,7 +304,10 @@ async fn no_document_an_unreadable_one_or_no_such_plugin_imports_nothing() {
         &adopted.configurations(),
         &adopted.state(),
         &plugins,
-        &[(uuid::Uuid::from_u128(1), "Jellyfin.Plugin.Omdb.xml")],
+        &[AdoptedDocument::new(
+            uuid::Uuid::from_u128(1),
+            "Jellyfin.Plugin.Omdb.xml",
+        )],
     )
     .await;
 
@@ -374,7 +378,7 @@ async fn a_list_of_objects_with_an_empty_default_comes_across_as_text() {
         &adopted.configurations(),
         &adopted.state(),
         &plugins,
-        &[(id, file)],
+        &[AdoptedDocument::new(id, file)],
     )
     .await;
 
@@ -416,7 +420,7 @@ async fn a_single_object_entry_is_still_a_list() {
         &adopted.configurations(),
         &adopted.state(),
         &plugins,
-        &[(id, "Example.xml")],
+        &[AdoptedDocument::new(id, "Example.xml")],
     )
     .await;
 
@@ -440,7 +444,7 @@ async fn an_empty_object_list_stays_empty_and_an_omitted_member_is_empty_text() 
         &empty.configurations(),
         &empty.state(),
         &plugins,
-        &[(id, "Example.xml")],
+        &[AdoptedDocument::new(id, "Example.xml")],
     )
     .await;
     let stored: Value =
@@ -459,7 +463,7 @@ async fn an_empty_object_list_stays_empty_and_an_omitted_member_is_empty_text() 
         &partial.configurations(),
         &partial.state(),
         &plugins,
-        &[(id, "Example.xml")],
+        &[AdoptedDocument::new(id, "Example.xml")],
     )
     .await;
     let stored: Value =
@@ -467,5 +471,79 @@ async fn an_empty_object_list_stays_empty_and_an_omitted_member_is_empty_text() 
     assert_eq!(
         stored["Transformations"],
         json!([{"Id": "a", "SearchText": "b"}, {"Id": "c", "SearchText": ""}])
+    );
+}
+
+/// A plugin whose list entries hold flags declares an entry: the document's
+/// entries are read as its types (a name that reads as a bool stays text), a
+/// member an entry leaves out takes the declared value, and a skipped list
+/// stays at the default whatever the document holds. A declared list the
+/// document lacks, or holds empty, stays empty.
+#[tokio::test]
+async fn a_declared_entry_types_its_list_and_a_skipped_member_is_not_imported() {
+    const FILE: &str = "Scripts.xml";
+    let id = uuid::Uuid::from_u128(7);
+    let defaults =
+        json!({"Scripts": [], "Registered": [], "Others": [], "Cleared": [], "AllowUrls": false});
+    let document = AdoptedDocument {
+        entries: vec![
+            (
+                "Scripts",
+                json!({"Name": "Untitled", "Enabled": true, "Module": false}),
+            ),
+            ("Others", json!({"Name": "", "Enabled": true})),
+            ("Cleared", json!({"Name": "", "Enabled": true})),
+        ],
+        skipped: &["Registered"],
+        ..AdoptedDocument::new(id, FILE)
+    };
+    let adopted = Adopted::new(&[(
+        FILE,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Scripts>
+    <Entry>
+      <Name>true</Name>
+      <Enabled>false</Enabled>
+      <Module>true</Module>
+    </Entry>
+    <Entry>
+      <Name>banner</Name>
+    </Entry>
+  </Scripts>
+  <Registered>
+    <Entry>
+      <Name>theirs</Name>
+      <Enabled>true</Enabled>
+    </Entry>
+  </Registered>
+  <Cleared />
+  <AllowUrls>true</AllowUrls>
+</PluginConfiguration>"#,
+    )]);
+    let plugins = manager_of(&adopted.state(), id, &defaults.to_string());
+
+    import_adopted_plugin_configs(
+        &adopted.configurations(),
+        &adopted.state(),
+        &plugins,
+        std::slice::from_ref(&document),
+    )
+    .await;
+
+    let stored: Value =
+        serde_json::from_slice(&plugins.get_plugin_configuration(id).await.unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({
+            "Scripts": [
+                {"Name": "true", "Enabled": false, "Module": true},
+                {"Name": "banner", "Enabled": true, "Module": false},
+            ],
+            "Registered": [],
+            "Others": [],
+            "Cleared": [],
+            "AllowUrls": true,
+        })
     );
 }
