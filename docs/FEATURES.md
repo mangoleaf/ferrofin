@@ -227,6 +227,19 @@ Wired and working, with a documented limitation or lighter verification:
   divergences (off by default, an outage not counted toward lockout, the last administrator
   never demoted, timeouts, a blank reset refused, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#ldap-auth).
+- **JavaScript Injector** — the community JavaScript Injector plugin (4.2.0.0), compiled in and on
+  by default ([`EXTENSIONS.md`](EXTENSIONS.md#javascript-injector)). Administrators add JavaScript
+  that runs in jellyfin-web, on upstream's settings page with its code editor (Dashboard → JS
+  Injector): scripts for everyone or only after sign-in, inline or from a URL, exported and imported
+  as a file, applied at the next page load. Ferrofin adds its own logo in place of Jellyfin's square
+  one, with a checkbox to turn that off; the two wide banners stay Jellyfin's. An adopted Jellyfin's
+  scripts come across, and the export writes the administrator's scripts into Jellyfin's settings
+  file for the plugin; Jellyfin's plugin reading them is not tested ([`EXPORT.md`](EXPORT.md)).
+  Compared against the plugin's C# and run from jellyfin-web 12.4; native apps never load the
+  scripts, as on Jellyfin. The accepted divergences (nothing written to the web directory,
+  `DisableScriptInjectionMiddleware` stored with no effect, registration as a trait for compiled-in
+  extensions, among others) are listed in
+  [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
 - **Single Sign-On (OpenID Connect)** — Ferrofin's own internal plugin, compiled in and off
   until an administrator enables it under Dashboard → Plugins ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md)).
   Jellyfin has no counterpart, so there is nothing to compare against. A "Sign in with" button on

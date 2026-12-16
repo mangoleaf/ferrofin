@@ -60,11 +60,12 @@ the clients that connect to it, and the server code it ports. Thank you.
   on 22 synthetic libraries before every release; [Export to Jellyfin](#export-to-jellyfin)
   says what it covers and what it does not.
 - **Popular plugins, built in.** Intro Skipper (intros, credits, recaps and previews), LDAP
-  sign-in and Merge Versions are ported from their Jellyfin plugins, and Single Sign-On through
-  OpenID Connect (such as Keycloak, Authentik or Pocket ID; new in v1.6.0) is Ferrofin's
-  own. All ship inside the binary, reviewed like the rest of the code, with nothing to
-  install. Single Sign-On and LDAP stay off until an administrator turns them on, and adoption
-  carries over the Jellyfin settings of Intro Skipper, LDAP-Auth and Merge Versions.
+  sign-in, Merge Versions and JavaScript Injector (your own scripts in the web client) are
+  ported from their Jellyfin plugins, and Single Sign-On through OpenID Connect (such as
+  Keycloak, Authentik or Pocket ID; new in v1.6.0) is Ferrofin's own. All ship inside the
+  binary, reviewed like the rest of the code, with nothing to install. Single Sign-On and LDAP
+  stay off until an administrator turns them on, and adoption carries over the Jellyfin
+  settings of Intro Skipper, LDAP-Auth, Merge Versions and JavaScript Injector.
 - **Every setting on one page.** The Ferrofin Settings page in the dashboard lists every
   setting with its default, its range and what sets it (`config.toml`, an environment variable
   or a flag). Change them there, save to `config.toml` and restart from the same page.
@@ -336,12 +337,13 @@ trusting the plugin author with your machine.
 **Ferrofin's model:** third-party code never runs with the server's privileges. There are
 two tiers, and no third:
 
-- **Compiled-in extensions** are Jellyfin plugins ported into this repository, reviewed
-  like any other code and shipped inside the binary. They get full power *because* they
-  went through review. Intro Skipper, File Transformation, Merge Versions and LDAP-Auth are
-  ported today, and two are Ferrofin's own: [Single Sign-On](docs/SINGLE_SIGN_ON.md) through
-  OpenID Connect and the Ferrofin Settings page. They surface through the normal `/Plugins` API:
-  dashboard entries, settings pages, enable/disable.
+- **Compiled-in extensions** are Jellyfin plugins ported into this repository, reviewed like
+  any other code and shipped inside the binary. They get full power *because* they went
+  through review. Intro Skipper, File Transformation, Merge Versions, LDAP-Auth and
+  JavaScript Injector are ported today, and two are Ferrofin's own:
+  [Single Sign-On](docs/SINGLE_SIGN_ON.md) through OpenID Connect and the Ferrofin Settings page.
+  They surface through the normal `/Plugins` API: dashboard entries, settings pages,
+  enable/disable.
 - **Sandboxed WASM plugins** are how code this repository has never seen gets installed:
   drop a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
   repository over HTTPS, checksum-verified) and restart. A WASM plugin runs with **no
