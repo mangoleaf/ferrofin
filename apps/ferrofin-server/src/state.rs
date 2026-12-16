@@ -2534,6 +2534,20 @@ pub async fn build_app_state(
             Arc::clone(&media_segments),
         ),
     );
+    // The JavaScript Injector extension's service behind the
+    // `/JavaScriptInjector/*` routes, gated on its plugin's enabled flag, and
+    // where the other extensions register their scripts (so built before
+    // their context).
+    let javascript_injector_service = Arc::new(
+        ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(Arc::clone(
+            &plugins,
+        )),
+    );
+    // A save of the scripts is served from the next request.
+    ferrofin_extensions::javascript_injector::subscribe(&event_bus, &javascript_injector_service);
+    let javascript_injector: Arc<
+        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
+    > = javascript_injector_service;
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
@@ -2559,6 +2573,7 @@ pub async fn build_app_state(
         // the destination policy and size limit set above.
         remote_images: Arc::new(ferrofin_providers::remote_images::LimitedImageFetcher),
         media_segment_scan: Arc::clone(&media_segment_scan),
+        javascript_injector: Arc::clone(&javascript_injector),
     };
     // The user manager was built long before the extensions: their
     // authentication and password-reset providers fill its late slots now,
@@ -3574,19 +3589,6 @@ pub async fn build_app_state(
             Arc::clone(&plugins),
             Arc::new(ferrofin_extensions::ldap_auth::directory::Ldap3Directory::default()),
         ));
-    // The JavaScript Injector extension's service behind the
-    // `/JavaScriptInjector/*` routes, gated on its plugin's enabled flag the
-    // same way.
-    let javascript_injector_service = Arc::new(
-        ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(Arc::clone(
-            &plugins,
-        )),
-    );
-    // A save of the scripts is served from the next request.
-    ferrofin_extensions::javascript_injector::subscribe(&event_bus, &javascript_injector_service);
-    let javascript_injector: Arc<
-        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
-    > = javascript_injector_service;
     // The Single Sign-On extension's service behind the `/sso` routes, gated
     // the same way. Its callback URLs fall back to the published URL, never
     // to a request's Host header. It finds or creates the account a sign-in

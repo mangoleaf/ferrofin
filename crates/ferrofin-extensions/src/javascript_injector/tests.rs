@@ -460,3 +460,446 @@ async fn the_index_gets_the_loader_only_while_the_plugin_is_enabled() {
         Some("<html><body></body></html>")
     );
 }
+
+/// The service over a plugin manager with its event bus, subscribed as the
+/// composition root subscribes it, and the manager's directory.
+fn wired_service() -> (
+    Arc<JavaScriptInjectorService>,
+    Arc<dyn PluginManager>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = ferrofin_core::event_manager::FerrofinEventManager::new();
+    let extensions: Vec<Arc<dyn Extension>> = vec![Arc::new(JavaScriptInjectorExtension)];
+    let plugins: Arc<dyn PluginManager> = Arc::new(
+        FerrofinPluginManager::new(
+            crate::registered_plugins(&extensions),
+            dir.path().to_path_buf(),
+        )
+        .with_events(Arc::new(events.clone())),
+    );
+    let service = Arc::new(JavaScriptInjectorService::new(Arc::clone(&plugins)));
+    subscribe(&events, &service);
+    (service, plugins, dir)
+}
+
+/// The saved `PluginJavaScripts`.
+async fn plugin_scripts(plugins: &Arc<dyn PluginManager>) -> Vec<serde_json::Value> {
+    let config = plugins
+        .get_plugin_configuration(EXTENSION_ID)
+        .await
+        .expect("read");
+    let config: serde_json::Value = serde_json::from_slice(&config).expect("json");
+    config["PluginJavaScripts"]
+        .as_array()
+        .expect("list")
+        .clone()
+}
+
+/// A registration from the extension `ext`.
+fn registration(id: &str, script: &str) -> ScriptRegistration {
+    ScriptRegistration {
+        id: id.into(),
+        name: format!("Script {id}"),
+        script: script.into(),
+        plugin_id: "ext".into(),
+        plugin_name: "Extension".into(),
+        ..ScriptRegistration::default()
+    }
+}
+
+/// B17: a registered script is saved through the plugin manager (its save
+/// hook sanitizes it) and served in the bundle `requires_authentication`
+/// selects, from the next request.
+#[tokio::test]
+async fn a_registered_script_is_saved_and_served_in_its_bundle() {
+    let (service, plugins, _dir) = wired_service();
+    assert_eq!(&*service.script_bundle(false).await.expect("enabled"), "");
+    service
+        .register_script(ScriptRegistration {
+            name: "Public\u{1}".into(),
+            plugin_version: Some("1.2".into()),
+            ..registration("pub", "everyone();")
+        })
+        .await
+        .expect("register");
+    service
+        .register_script(ScriptRegistration {
+            requires_authentication: true,
+            ..registration("priv", "signedIn();")
+        })
+        .await
+        .expect("register");
+
+    let scripts = plugin_scripts(&plugins).await;
+    assert_eq!(scripts.len(), 2);
+    assert_eq!(
+        scripts[0],
+        json!({
+            "Name": "Public",
+            "Script": "everyone();",
+            "Src": "",
+            "Module": false,
+            "Enabled": true,
+            "RequiresAuthentication": false,
+            "Id": "pub",
+            "PluginId": "ext",
+            "PluginName": "Extension",
+            "PluginVersion": "1.2",
+        })
+    );
+    let public = service.script_bundle(false).await.expect("enabled");
+    let private = service.script_bundle(true).await.expect("enabled");
+    assert!(public.contains("everyone();") && !public.contains("signedIn();"));
+    assert!(private.contains("signedIn();") && !private.contains("everyone();"));
+}
+
+#[tokio::test]
+async fn registering_an_id_again_updates_its_script() {
+    let (service, plugins, _dir) = wired_service();
+    service
+        .register_script(registration("one", "first();"))
+        .await
+        .expect("register");
+    service
+        .register_script(registration("one", "second();"))
+        .await
+        .expect("register");
+    let scripts = plugin_scripts(&plugins).await;
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0]["Script"], "second();");
+    let public = service.script_bundle(false).await.expect("enabled");
+    assert!(public.contains("second();") && !public.contains("first();"));
+}
+
+#[tokio::test]
+async fn a_refused_registration_saves_nothing() {
+    let (service, plugins, dir) = wired_service();
+    let refused = service
+        .register_script(registration(" ", "x();"))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&refused, ServiceError::InvalidInput(message) if message == "Script ID is required"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        plugin_scripts(&plugins).await,
+        Vec::<serde_json::Value>::new()
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("dir").count(),
+        0,
+        "no configuration written"
+    );
+}
+
+#[tokio::test]
+async fn unregistering_reports_what_it_removed() {
+    let (service, plugins, _dir) = wired_service();
+    for (id, plugin) in [("a", "ext"), ("b", "ext"), ("c", "other")] {
+        service
+            .register_script(ScriptRegistration {
+                plugin_id: plugin.into(),
+                ..registration(id, &format!("{id}();"))
+            })
+            .await
+            .expect("register");
+    }
+    assert!(service.unregister_script("a").await.expect("unregister"));
+    assert!(!service.unregister_script("a").await.expect("unregister"));
+    assert!(!service.unregister_script(" ").await.expect("blank"));
+    assert_eq!(
+        service
+            .unregister_plugin_scripts("ext")
+            .await
+            .expect("plugin"),
+        1
+    );
+    assert_eq!(
+        service
+            .unregister_plugin_scripts("ext")
+            .await
+            .expect("plugin"),
+        0
+    );
+    assert_eq!(
+        service.unregister_plugin_scripts("").await.expect("blank"),
+        0
+    );
+    let scripts = plugin_scripts(&plugins).await;
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0]["Id"], "c");
+    let public = service.script_bundle(false).await.expect("enabled");
+    assert!(public.contains("c();") && !public.contains("a();") && !public.contains("b();"));
+}
+
+/// The settings page posts `PluginJavaScripts` back as it read them, with an
+/// administrator's switch changed: that switch is kept.
+#[tokio::test]
+async fn an_administrators_switch_on_a_registered_script_is_kept() {
+    let (service, plugins, _dir) = wired_service();
+    service
+        .register_script(registration("ext-script", "ext();"))
+        .await
+        .expect("register");
+    let config = plugins
+        .get_plugin_configuration(EXTENSION_ID)
+        .await
+        .expect("read");
+    let mut config: serde_json::Value = serde_json::from_slice(&config).expect("json");
+    config["PluginJavaScripts"][0]["Enabled"] = json!(false);
+    plugins
+        .set_plugin_configuration(EXTENSION_ID, serde_json::to_vec(&config).expect("json"))
+        .await
+        .expect("save");
+    assert_eq!(plugin_scripts(&plugins).await[0]["Enabled"], false);
+    let public = service.script_bundle(false).await.expect("enabled");
+    assert!(!public.contains("ext();"), "{public}");
+}
+
+/// Registrations at once all land: each reads, changes and writes the
+/// configuration under one lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_at_once_all_land() {
+    let (service, plugins, _dir) = wired_service();
+    let registrations = (0..8).map(|n| {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .register_script(registration(&format!("s{n}"), "x();"))
+                .await
+        })
+    });
+    for registered in futures_util::future::join_all(registrations).await {
+        registered.expect("task").expect("register");
+    }
+    let mut ids: Vec<String> = plugin_scripts(&plugins)
+        .await
+        .iter()
+        .map(|script| script["Id"].as_str().expect("id").to_owned())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, (0..8).map(|n| format!("s{n}")).collect::<Vec<_>>());
+}
+
+/// A plugin manager whose configuration read answers `read` and whose save
+/// fails or succeeds as `save_fails` says, counting the saves it took.
+struct ScriptedPlugins {
+    /// The configuration, or `None` for a read that fails.
+    read: Option<Vec<u8>>,
+    save_fails: bool,
+    saves: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedPlugins {
+    fn new(read: Option<&[u8]>, save_fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            read: read.map(<[u8]>::to_vec),
+            save_fails,
+            saves: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl PluginManager for ScriptedPlugins {
+    async fn list_plugins(&self) -> Result<Vec<PluginDescriptor>, ServiceError> {
+        Ok(Vec::new())
+    }
+    async fn get_plugin(&self, _id: Uuid) -> Result<Option<PluginDescriptor>, ServiceError> {
+        Ok(None)
+    }
+    async fn enable_plugin(&self, _id: Uuid) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    async fn disable_plugin(&self, _id: Uuid) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    async fn remove_plugin(&self, _id: Uuid) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    async fn get_plugin_configuration(&self, _id: Uuid) -> Result<Vec<u8>, ServiceError> {
+        self.read
+            .clone()
+            .ok_or_else(|| ServiceError::backend("read plugin config: io"))
+    }
+    async fn set_plugin_configuration(
+        &self,
+        _id: Uuid,
+        _config: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        if self.save_fails {
+            return Err(ServiceError::backend("disk full"));
+        }
+        self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn plugin_image(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<ferrofin_traits::plugins::PluginImage>, ServiceError> {
+        Ok(None)
+    }
+    async fn get_repositories(
+        &self,
+    ) -> Result<Vec<ferrofin_model::updates::RepositoryInfo>, ServiceError> {
+        Ok(Vec::new())
+    }
+    async fn set_repositories(
+        &self,
+        _repositories: Vec<ferrofin_model::updates::RepositoryInfo>,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    async fn list_packages(
+        &self,
+    ) -> Result<Vec<ferrofin_model::updates::PackageInfo>, ServiceError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A configuration that cannot be read, or not parsed, is an error and
+/// nothing is saved; a failed save is returned as the plugin manager gave
+/// it.
+#[tokio::test]
+async fn a_registration_reports_a_configuration_it_cannot_read_or_save() {
+    let unreadable = ScriptedPlugins::new(None, false);
+    let service = JavaScriptInjectorService::new(Arc::clone(&unreadable) as Arc<dyn PluginManager>);
+    let err = service
+        .register_script(registration("a", "a();"))
+        .await
+        .expect_err("unreadable");
+    assert!(matches!(err, ServiceError::Backend { .. }), "{err:?}");
+    assert!(service.unregister_script("a").await.is_err());
+    assert!(service.unregister_plugin_scripts("ext").await.is_err());
+
+    let garbled = ScriptedPlugins::new(Some(b"not json"), false);
+    let service = JavaScriptInjectorService::new(Arc::clone(&garbled) as Arc<dyn PluginManager>);
+    let err = service
+        .register_script(registration("a", "a();"))
+        .await
+        .expect_err("garbled");
+    assert!(
+        err.to_string()
+            .contains("JavaScript Injector configuration"),
+        "{err}"
+    );
+    assert_eq!(garbled.saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let full = ScriptedPlugins::new(Some(b"{}"), true);
+    let service = JavaScriptInjectorService::new(Arc::clone(&full) as Arc<dyn PluginManager>);
+    let err = service
+        .register_script(registration("a", "a();"))
+        .await
+        .expect_err("save failed");
+    assert_eq!(
+        err.to_string(),
+        ServiceError::backend("disk full").to_string()
+    );
+
+    // Nothing to remove is not saved.
+    let empty = ScriptedPlugins::new(Some(b"{}"), false);
+    let service = JavaScriptInjectorService::new(Arc::clone(&empty) as Arc<dyn PluginManager>);
+    assert!(!service.unregister_script("a").await.expect("unregister"));
+    assert_eq!(
+        service
+            .unregister_plugin_scripts("ext")
+            .await
+            .expect("plugin"),
+        0
+    );
+    assert_eq!(empty.saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A blank id matches nothing, not even an entry the save hook gave a blank
+/// `Id` or `PluginId`.
+#[tokio::test]
+async fn a_blank_id_removes_nothing() {
+    let (service, plugins, _dir) = wired_service();
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::to_vec(&json!({ "PluginJavaScripts": [
+                    { "Name": "Blank", "Script": "b();" },
+                    { "Name": "Spaces", "Script": "s();", "Id": " ", "PluginId": " " },
+                ] }))
+            .expect("json"),
+        )
+        .await
+        .expect("save");
+    assert_eq!(plugin_scripts(&plugins).await[0]["Id"], "");
+    assert_eq!(plugin_scripts(&plugins).await[1]["Id"], " ");
+    // `IsNullOrWhiteSpace`, not only empty.
+    assert!(!service.unregister_script("").await.expect("blank"));
+    assert!(!service.unregister_script(" ").await.expect("blank"));
+    assert_eq!(
+        service.unregister_plugin_scripts(" ").await.expect("blank"),
+        0
+    );
+    assert_eq!(
+        service.unregister_plugin_scripts("").await.expect("blank"),
+        0
+    );
+    assert_eq!(plugin_scripts(&plugins).await.len(), 2);
+}
+
+/// A registration and a removal change only `PluginJavaScripts`: the
+/// administrator's scripts and settings stay as saved.
+#[tokio::test]
+async fn registrations_leave_the_rest_of_the_configuration_alone() {
+    let (service, plugins, _dir) = wired_service();
+    let admin = json!({
+        "CustomJavaScripts": [{ "Name": "Mine", "Script": "mine();", "Enabled": false }],
+        "AllowExternalScriptUrls": true,
+        "DisableScriptInjectionMiddleware": true,
+    });
+    plugins
+        .set_plugin_configuration(EXTENSION_ID, serde_json::to_vec(&admin).expect("json"))
+        .await
+        .expect("save");
+    let read = || {
+        let plugins = Arc::clone(&plugins);
+        async move {
+            let config = plugins
+                .get_plugin_configuration(EXTENSION_ID)
+                .await
+                .expect("read");
+            let mut config: serde_json::Value = serde_json::from_slice(&config).expect("json");
+            config
+                .as_object_mut()
+                .expect("object")
+                .remove("PluginJavaScripts");
+            config
+        }
+    };
+    let before = read().await;
+    assert_eq!(before["AllowExternalScriptUrls"], true);
+    service
+        .register_script(registration("ext-script", "ext();"))
+        .await
+        .expect("register");
+    assert_eq!(read().await, before);
+    assert!(
+        service
+            .unregister_script("ext-script")
+            .await
+            .expect("unregister")
+    );
+    assert_eq!(read().await, before);
+}
+
+/// Unlike upstream, where a disabled plugin is not loaded, a registration
+/// made while the plugin is disabled is saved and served once it is enabled.
+#[tokio::test]
+async fn a_registration_while_disabled_is_served_once_enabled() {
+    let (service, plugins, _dir) = service(false).await;
+    service
+        .register_script(registration("early", "early();"))
+        .await
+        .expect("register");
+    assert_eq!(service.script_bundle(false).await, None);
+    plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    let public = service.script_bundle(false).await.expect("enabled");
+    assert!(public.contains("early();"), "{public}");
+}

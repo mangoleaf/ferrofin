@@ -15,7 +15,10 @@ use axum::http::{Request, StatusCode, header};
 use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{authed_fake_state, fake_state};
-use ferrofin_traits::javascript_injector::{JavaScriptInjectorManager, WebAsset};
+use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::javascript_injector::{
+    JavaScriptInjectorManager, ScriptRegistration, WebAsset,
+};
 use tower::ServiceExt;
 
 /// A [`JavaScriptInjectorManager`] fake: enabled or not, serving one editor
@@ -77,6 +80,18 @@ impl JavaScriptInjectorManager for FakeInjector {
 
     async fn rewrite_index(&self, _html: &str) -> Option<String> {
         None
+    }
+
+    async fn register_script(&self, _script: ScriptRegistration) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn unregister_script(&self, _script_id: &str) -> Result<bool, ServiceError> {
+        Ok(false)
+    }
+
+    async fn unregister_plugin_scripts(&self, _plugin_id: &str) -> Result<usize, ServiceError> {
+        Ok(0)
     }
 }
 
