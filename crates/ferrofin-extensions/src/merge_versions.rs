@@ -2636,6 +2636,9 @@ mod tests {
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),
             ),
             media_segment_scan: Arc::new(crate::tests::NoScan),
+            javascript_injector: Arc::new(
+                crate::javascript_injector::JavaScriptInjectorService::new(FakePlugins::disabled()),
+            ),
         };
 
         let tasks = MergeVersionsExtension.tasks(&cx);

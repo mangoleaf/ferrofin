@@ -3,11 +3,14 @@
 //!
 //! The extension (`ferrofin-extensions::javascript_injector`, a port of
 //! `n00bcodr/Jellyfin-JavaScript-Injector`) implements it; the handlers in
-//! `ferrofin-api` depend only on this trait.
+//! `ferrofin-api` and the other compiled-in extensions depend only on this
+//! trait.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+
+use crate::error::ServiceError;
 
 /// A file the extension serves as it is: its bytes and the headers that go with
 /// them.
@@ -19,6 +22,58 @@ pub struct WebAsset {
     pub content_type: &'static str,
     /// The `Cache-Control` it is served with.
     pub cache_control: &'static str,
+}
+
+/// A script a compiled-in extension hands to the JavaScript Injector
+/// (upstream's `JavaScriptRegistrationPayload`). It is listed under "Plugin
+/// Scripts" on the plugin's settings page and served in the bundle
+/// `requires_authentication` selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRegistration {
+    /// The script's id, unique across extensions; registering it again
+    /// updates the entry. At most 100 UTF-16 code units.
+    pub id: String,
+    /// The label the settings page shows. At most 200 UTF-16 code units.
+    pub name: String,
+    /// The script's code, run inline. At most 524,288 UTF-16 code units.
+    pub script: String,
+    /// A URL the script loads from instead of `script`: an `http(s)` URL or a
+    /// root-relative path. An `http(s)` URL is accepted but served only while
+    /// the administrator allows external script URLs on the settings page.
+    pub src: Option<String>,
+    /// Whether it is loaded as an ES module.
+    pub module: bool,
+    /// Whether it runs at all. An administrator can switch it off on the
+    /// settings page, but registering the id again sets it to this value, as
+    /// upstream's `UpdateScriptEntry` does: an extension that registers at
+    /// every start turns a switched-off script back on.
+    pub enabled: bool,
+    /// Whether it runs only for a signed-in user (`private.js`).
+    pub requires_authentication: bool,
+    /// The registering extension's id.
+    pub plugin_id: String,
+    /// The registering extension's name.
+    pub plugin_name: String,
+    /// The registering extension's version.
+    pub plugin_version: Option<String>,
+}
+
+impl Default for ScriptRegistration {
+    /// Upstream's initializers: enabled, everything else empty or off.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            script: String::new(),
+            src: None,
+            module: false,
+            enabled: true,
+            requires_authentication: false,
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            plugin_version: None,
+        }
+    }
 }
 
 /// The JavaScript Injector plugin's service behind its routes.
@@ -41,6 +96,24 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// the plugin is enabled, the loader of the two bundles inserted before
     /// the last `</body>`. `None` when the page goes out as it is.
     async fn rewrite_index(&self, html: &str) -> Option<String>;
+
+    /// Adds a script under "Plugin Scripts", or replaces every member of the
+    /// one with the same id (its `Enabled` included), and saves the
+    /// configuration. A registration upstream's `ValidatePayload` refuses is
+    /// [`ServiceError::InvalidInput`] with its message; a failure to read or
+    /// write the configuration is returned as the plugin manager gave it.
+    /// Saved whether or not the plugin is enabled. Not to be called from a
+    /// `PluginConfigurationChanged` handler: the save announces that event
+    /// while the registrations' lock is held.
+    async fn register_script(&self, script: ScriptRegistration) -> Result<(), ServiceError>;
+
+    /// Removes the plugin script with this id; whether one was removed. A
+    /// blank id removes nothing.
+    async fn unregister_script(&self, script_id: &str) -> Result<bool, ServiceError>;
+
+    /// Removes every script the extension with this id registered; how many.
+    /// A blank id removes nothing.
+    async fn unregister_plugin_scripts(&self, plugin_id: &str) -> Result<usize, ServiceError>;
 }
 
 fn _assert_object_safe_javascript_injector_manager(_: &dyn JavaScriptInjectorManager) {}

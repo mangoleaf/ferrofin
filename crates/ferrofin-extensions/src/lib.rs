@@ -96,6 +96,10 @@ pub struct ExtensionContext {
     /// runs every registered segment provider. The Intro Skipper registers its
     /// own scan in its place, which runs detection and then this one.
     pub media_segment_scan: Arc<dyn ScheduledTask>,
+    /// The JavaScript Injector: an extension registers the scripts it needs in
+    /// the web client through it, listed under "Plugin Scripts" on its page.
+    pub javascript_injector:
+        Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
 }
 
 /// A curated, compiled-in capability that surfaces as a Jellyfin plugin.
@@ -409,6 +413,11 @@ mod tests {
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),
             ),
             media_segment_scan: Arc::new(NoScan),
+            javascript_injector: Arc::new(
+                crate::javascript_injector::JavaScriptInjectorService::new(Arc::new(
+                    DisabledPluginManager,
+                )),
+            ),
         };
         (cx, users)
     }

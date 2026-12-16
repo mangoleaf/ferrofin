@@ -18,13 +18,20 @@
 //!   until the next save ([`subscribe`]), and the web client's `index.html`
 //!   with the loader of those bundles added, in the response only (the
 //!   [`JavaScriptInjectorManager`] trait; the routes and the `/web` layer stay
-//!   in `ferrofin-api` and the server).
+//!   in `ferrofin-api` and the server);
+//! - the scripts other compiled-in extensions register under "Plugin
+//!   Scripts", through the same trait (upstream's
+//!   `JavaScriptRegistrationService`), each read, change and save of the
+//!   configuration under one lock.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, PLUGIN_CONFIGURATION_CHANGED};
-use ferrofin_traits::javascript_injector::{JavaScriptInjectorManager, WebAsset};
+use ferrofin_traits::javascript_injector::{
+    JavaScriptInjectorManager, ScriptRegistration, WebAsset,
+};
 use ferrofin_traits::plugins::{PluginConfigPage, PluginDescriptor, PluginManager};
 use ferrofin_traits::tasks::ScheduledTask;
 use serde::{Deserialize, Serialize};
@@ -34,6 +41,7 @@ use crate::{Extension, ExtensionContext};
 
 mod bundle;
 mod loader;
+mod registration;
 
 /// The upstream plugin's GUID (`Plugin.Id`); its settings page addresses the
 /// plugin configuration by it.
@@ -381,6 +389,11 @@ pub struct JavaScriptInjectorService {
     /// first request until the next save. Upstream builds them on every
     /// request; `public.js` is anonymous, so they are built once.
     bundles: tokio::sync::Mutex<Option<(Arc<str>, Arc<str>)>>,
+    /// Held across a registration's read, change and write of the
+    /// configuration, so two at once both land. A save from the settings page
+    /// does not take it: one landing between a registration's read and write
+    /// is lost, as an edit of a stale page is.
+    registrations: tokio::sync::Mutex<()>,
 }
 
 impl JavaScriptInjectorService {
@@ -390,7 +403,31 @@ impl JavaScriptInjectorService {
         Self {
             plugins,
             bundles: tokio::sync::Mutex::new(None),
+            registrations: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Reads the configuration, lets `edit` change it, and saves it through
+    /// the plugin manager (its save hook, then the change event that rebuilds
+    /// the bundles) when `edit` says it changed something. The lock is held
+    /// across that event, so its handlers must not register or unregister.
+    async fn edit_configuration<T: Send>(
+        &self,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> (T, bool) + Send,
+    ) -> Result<T, ServiceError> {
+        let _one_at_a_time = self.registrations.lock().await;
+        let saved = self.plugins.get_plugin_configuration(EXTENSION_ID).await?;
+        let mut config = serde_json::from_slice(&saved).map_err(|err| {
+            ServiceError::backend(format!("read the JavaScript Injector configuration: {err}"))
+        })?;
+        let (outcome, changed) = edit(&mut config);
+        if changed {
+            let config = serde_json::to_vec(&config).map_err(ServiceError::backend_source)?;
+            self.plugins
+                .set_plugin_configuration(EXTENSION_ID, config)
+                .await?;
+        }
+        Ok(outcome)
     }
 
     /// Forgets the kept bundles, so the next request builds them from the
@@ -454,6 +491,54 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
             .await
             .then(|| loader::injection_block(loader::ticks(std::time::SystemTime::now())));
         loader::rewrite_index(html, block.as_deref())
+    }
+
+    async fn register_script(&self, script: ScriptRegistration) -> Result<(), ServiceError> {
+        registration::validate(&script).map_err(ServiceError::invalid_input)?;
+        self.edit_configuration(|config| (registration::register(config, &script), true))
+            .await?;
+        tracing::info!(
+            script_id = ?script.id,
+            plugin_name = ?script.plugin_name,
+            "JavaScript Injector script registered"
+        );
+        Ok(())
+    }
+
+    async fn unregister_script(&self, script_id: &str) -> Result<bool, ServiceError> {
+        if bundle::is_blank(script_id) {
+            return Ok(false);
+        }
+        let removed = self
+            .edit_configuration(|config| {
+                let removed = registration::unregister(config, script_id);
+                (removed, removed)
+            })
+            .await?;
+        if removed {
+            tracing::info!(?script_id, "JavaScript Injector script unregistered");
+        }
+        Ok(removed)
+    }
+
+    async fn unregister_plugin_scripts(&self, plugin_id: &str) -> Result<usize, ServiceError> {
+        if bundle::is_blank(plugin_id) {
+            return Ok(0);
+        }
+        let removed = self
+            .edit_configuration(|config| {
+                let removed = registration::unregister_plugin(config, plugin_id);
+                (removed, removed > 0)
+            })
+            .await?;
+        if removed > 0 {
+            tracing::info!(
+                ?plugin_id,
+                count = removed,
+                "JavaScript Injector scripts unregistered"
+            );
+        }
+        Ok(removed)
     }
 }
 

@@ -129,7 +129,7 @@ fn line(out: &mut String, text: &str) {
 }
 
 /// `string.IsNullOrWhiteSpace` (.NET's white space is Unicode's).
-fn is_blank(text: &str) -> bool {
+pub(super) fn is_blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
