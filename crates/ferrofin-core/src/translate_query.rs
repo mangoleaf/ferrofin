@@ -2620,6 +2620,8 @@ fn push_primary_versions_matching(
 /// blocks at `BaseItemRepository.TranslateQuery.cs:514-603` (v12).
 ///
 /// `IsPlayed` is [`push_is_played`]: a leaf's own state, a folder's roll-up.
+/// A query for listed ids tests each leaf by itself
+/// ([`push_leaf_is_played_per_row`]).
 fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     let Some(user_id) = filter.user_id() else {
         return;
@@ -2639,7 +2641,12 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
     }
     if let Some(want) = filter.is_played {
         qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played(qb, "bi", &uid, filter);
+        let leaf = if filter.item_ids.is_empty() {
+            push_leaf_is_played
+        } else {
+            push_leaf_is_played_per_row
+        };
+        push_is_played_with(qb, "bi", &uid, filter, leaf);
     }
     if let Some(want) = filter.is_resumable {
         push_resumable_predicate(qb, &uid, want, filter);
@@ -2737,12 +2744,19 @@ fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// Only for small anchored row sets, where the lists cost more to build than
 /// the rows cost to test: one folder's descendants or children
 /// ([`build_is_played_query`]), the newest series' recent episodes
-/// ([`build_latest_tv_episodes_query`]) and a library's newest rows, read
+/// ([`build_latest_tv_episodes_query`]), a library's newest rows, read
 /// until the caller has enough ([`push_newest_first_arms`], which names what
-/// a caller who never has enough pays); the counts' per-row test,
-/// [`push_is_played_by`], is per row for the same reason. The `IsPlayed`
-/// filter and sort keys elsewhere keep the list form, which suits the large
-/// result sets they range over.
+/// a caller who never has enough pays), and a query for listed ids
+/// ([`append_user_data_predicates`]: the similar-items filter pass, a
+/// client's `Ids`); the counts' per-row test,
+/// [`push_is_played_by`], is per row for the same reason. A client may list
+/// any number of ids, and no count switches the form back: past some hundreds
+/// of tested rows the lists win again, by a tenth or so at 7,490
+/// ([`build_latest_tv_episodes_query`] has the figures). The `IsPlayed`
+/// filter of every other query, and the `IsPlayed` and `IsUnplayed` sort keys
+/// of all of them (no caller in the server sorts listed ids by one; for a
+/// client that does, the key builds the lists), keep the list form,
+/// which suits the large result sets they range over.
 fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {alias}."Id" AND ud."UserId" = "#
@@ -5162,6 +5176,54 @@ mod tests {
                 .to_owned();
             assert!(!sql.contains("AS resumed"), "{why}: {sql}");
         }
+    }
+
+    /// An `Ids` list tests each listed leaf's played state by itself, a seek
+    /// of the user's `(UserId, Played, ItemId)` rows per id; a query without
+    /// one builds the leaf test's lists from the whole history as well.
+    #[tokio::test]
+    async fn an_id_list_tests_the_played_state_row_by_row() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D0)).await;
+        let user = std::sync::Arc::new(user);
+        let plan = async |item_ids: Vec<uuid::Uuid>| {
+            let filter = InternalItemsQuery {
+                user: Some(user.clone()),
+                is_played: Some(false),
+                item_ids,
+                ..InternalItemsQuery::default()
+            };
+            let mut builder = build_query(&filter, QueryShape::FullRows);
+            let mut query = builder.build();
+            let args = query.take_arguments().expect("arguments").expect("binds");
+            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+            sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+                .fetch_all(db.pool())
+                .await
+                .expect("explain query plan")
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+        };
+        let per_row = "SEARCH ud USING COVERING INDEX IX_UserData_UserId_Played_ItemId (UserId=? AND Played=? AND ItemId=?)";
+        let lists = |plan: &[String]| {
+            plan.iter()
+                .filter(|d| d.starts_with("LIST SUBQUERY"))
+                .count()
+        };
+
+        let listed = plan(vec![uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)]).await;
+        assert!(
+            listed
+                .iter()
+                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{listed:#?}"
+        );
+        assert!(listed.iter().any(|d| d == per_row), "{listed:#?}");
+        let browse = plan(Vec::new()).await;
+        assert!(!browse.iter().any(|d| d == per_row), "{browse:#?}");
+        assert!(lists(&browse) > lists(&listed), "{browse:#?} {listed:#?}");
     }
 
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the

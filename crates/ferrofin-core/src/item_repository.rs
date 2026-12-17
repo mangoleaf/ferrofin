@@ -16027,18 +16027,26 @@ mod tests {
             Uuid::from_u128(0xE402),
             Uuid::from_u128(0xE403),
         );
-        for id in [primary, alternate, other] {
+        // A second group, watched through its primary, and a film by itself.
+        let (primary_2, alternate_2) = (Uuid::from_u128(0xE404), Uuid::from_u128(0xE405));
+        let watched = Uuid::from_u128(0xE406);
+        let everything = [primary, alternate, other, primary_2, alternate_2, watched];
+        for id in everything {
             seed_item(&db, id, BaseItemKind::Movie).await;
         }
-        seed_library_over(&db, &[primary, alternate, other]).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
-            .bind(ferrofin_db::store::guid_to_db(alternate))
-            .bind(ferrofin_db::store::guid_to_db(primary))
-            .execute(db.writer())
-            .await
-            .expect("link");
+        seed_library_over(&db, &everything).await;
+        for (version, of) in [(alternate, primary), (alternate_2, primary_2)] {
+            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+                .bind(ferrofin_db::store::guid_to_db(version))
+                .bind(ferrofin_db::store::guid_to_db(of))
+                .execute(db.writer())
+                .await
+                .expect("link");
+        }
         // Only the ALTERNATE was watched.
         seed_user_data(&db, user_id, alternate, true, None).await;
+        seed_user_data(&db, user_id, primary_2, true, None).await;
+        seed_user_data(&db, user_id, watched, true, None).await;
 
         let ids = |items: Vec<ferrofin_db::entities::base_items::BaseItemEntity>| {
             let mut v: Vec<Uuid> = items
@@ -16059,7 +16067,7 @@ mod tests {
             .expect("played");
         assert_eq!(
             ids(played),
-            vec![primary],
+            vec![primary, primary_2, watched],
             "the primary is played through its version"
         );
         let unplayed = repository
@@ -16072,6 +16080,34 @@ mod tests {
             .await
             .expect("unplayed");
         assert_eq!(ids(unplayed), vec![other]);
+        // Listed ids take the per-row test. With the versions shown and
+        // ungrouped, each of its arms decides a row by itself (`watched` by
+        // its own row, `primary` by a played version, `alternate_2` by a
+        // played primary), and the list form gives the same rows.
+        for (want, expected) in [
+            (
+                true,
+                vec![primary, alternate, primary_2, alternate_2, watched],
+            ),
+            (false, vec![other]),
+        ] {
+            for item_ids in [everything.to_vec(), Vec::new()] {
+                let listed = !item_ids.is_empty();
+                let got = repository
+                    .get_item_list(&InternalItemsQuery {
+                        user: Some(Arc::new(user.clone())),
+                        include_item_types: vec![BaseItemKind::Movie],
+                        include_owned_items: true,
+                        group_by_presentation_unique_key: false,
+                        item_ids,
+                        is_played: Some(want),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("versions shown");
+                assert_eq!(ids(got), expected, "played = {want}, listed = {listed}");
+            }
+        }
     }
 
     #[tokio::test]
