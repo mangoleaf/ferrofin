@@ -2593,6 +2593,7 @@ pub async fn build_app_state(
         virtual_folders: Arc::clone(&virtual_folders),
         chapters: Arc::clone(&chapters),
         localization: Arc::clone(&localization),
+        paths: Some(Arc::clone(&path_manager)),
         users: Arc::clone(&users),
         external_identities: Arc::new(
             ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(

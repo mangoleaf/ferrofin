@@ -1,7 +1,8 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163) and
-//! the chapter source token of `fe9e4dc` (PR 1093)).
+//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163),
+//! the chapter source token of `fe9e4dc` (PR 1093), and the subtitle and
+//! recap end tokens of `7a9b3b7` (PR 1075) and `67c224a` (PR 1076)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -25,6 +26,27 @@ use super::IntroSkipperConfig;
 /// stranded under an unchanged hash. Ferrofin's hashes are its own (the
 /// plugin's database is not imported), so the token costs no compatibility.
 const ANALYZERS: &str = "chromaprint,silence,keyframes,chapters,blackframes,recap,creditscenes";
+
+/// `ChapterBeforeSubtitlePrecedenceToken`: with subtitle detection active, a
+/// chapter match outranks a subtitle one.
+const CHAPTER_BEFORE_SUBTITLE: &str = "|chapterBeforeSubtitle=v1";
+/// `SubtitleHashPrefix`: a hash with subtitle detection active carries the
+/// hash without it, `subtitle-v1:{conventional}:{full}`, so a change of the
+/// subtitle settings alone can be told from any other.
+const SUBTITLE_HASH_PREFIX: &str = "subtitle-v1:";
+/// `PreviewAnchorToken`: credits-derived previews run from the end of the
+/// last credits run to the episode end. Present only while previews derive
+/// from the credits.
+const PREVIEW_ANCHOR: &str = "|previewAnchor=lastCredits";
+/// `SubtitleRecapEndToken`: a subtitle recap ends at a chapter or a black run
+/// of at least 2 s ([`super::black_frame::MINIMUM_ENDING_BLACK_RUN`]). Bump
+/// it when that rule changes.
+const SUBTITLE_RECAP_END: &str = "|subtitleRecapEnd=black2";
+/// `RecapStingEndToken`: a Chromaprint recap ends at the first black run of
+/// at least 2 s after its sting, no longer at the latest black frame before
+/// the boundary. In every Recap hash, so each season re-analyses Recap once.
+/// Bump it when that rule changes.
+const RECAP_STING_END: &str = "|stingEnd=black2";
 
 /// C#'s `bool.ToString()`.
 fn b(value: bool) -> &'static str {
@@ -55,7 +77,11 @@ fn action_name(action: AnalyzerAction) -> String {
     }
 }
 
-/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid)`.
+/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid)`. With subtitle
+/// detection active for the mode, the compound
+/// `subtitle-v1:{conventional}:{full}` form, the conventional hash leaving
+/// the subtitle settings out; otherwise the conventional hash alone, so the
+/// subtitle settings change no hash while their detection is off.
 #[must_use]
 pub(super) fn analysis(
     c: &IntroSkipperConfig,
@@ -63,7 +89,44 @@ pub(super) fn analysis(
     action: AnalyzerAction,
     ffmpeg_valid: bool,
 ) -> String {
+    let conventional = mode_hash(c, mode, action, ffmpeg_valid, false);
+    if c.active_subtitle_pattern(mode).is_none() {
+        return conventional;
+    }
+    format!(
+        "{SUBTITLE_HASH_PREFIX}{conventional}:{}",
+        mode_hash(c, mode, action, ffmpeg_valid, true)
+    )
+}
+
+/// One `ConfigHasher.Analysis` input string's hash, with the subtitle
+/// settings (`includeSubtitleSettings`) or without.
+#[allow(clippy::too_many_lines)] // one format per mode, as upstream's switch
+fn mode_hash(
+    c: &IntroSkipperConfig,
+    mode: AnalysisMode,
+    action: AnalyzerAction,
+    ffmpeg_valid: bool,
+    subtitles: bool,
+) -> String {
     let (m, a) = (mode_name(mode), action_name(action));
+    // `ChapterBeforeSubtitlePrecedenceToken` and the subtitle part, for Recap
+    // and Preview only.
+    let (precedence, subtitle) = if subtitles {
+        let (pattern, end) = match mode {
+            AnalysisMode::Recap => (&c.subtitle_recap_pattern, SUBTITLE_RECAP_END),
+            _ => (&c.subtitle_preview_pattern, ""),
+        };
+        (
+            CHAPTER_BEFORE_SUBTITLE,
+            format!(
+                "|subtitle=True|subtitlePattern={pattern}|subtitleLanguages={}{end}",
+                crate::ffmpeg::subtitles::Languages::parse(&c.subtitle_languages).normalized()
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
     let fingerprint = format!(
         "|fpbits={}|skip={}|shift={}|chromaprint={}",
         c.maximum_fingerprint_point_differences,
@@ -119,9 +182,10 @@ pub(super) fn analysis(
             adjustment(c),
         ),
         AnalysisMode::Recap => format!(
-            "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
+            "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}{precedence}\
              |detMin={}|detMax={}\
-             |recapBlackFrames={}|bfmin={}|bfthr={}\
+             |recapBlackFrames={}|bfmin={}|bfthr={}{RECAP_STING_END}\
+             {subtitle}\
              |pct={}|limit={}{fingerprint}{}",
             b(c.prefer_chromaprint),
             c.chapter_analyzer_recap_pattern,
@@ -141,14 +205,19 @@ pub(super) fn analysis(
         // v2 with `animePreview` (PR 948): the setting writes Preview
         // segments, so turning it off retires them.
         AnalysisMode::Preview => format!(
-            "analysis|v2|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
-             |animePreview={}{}",
+            "analysis|v2|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}{precedence}\
+             |animePreview={}{}{subtitle}{}",
             c.chapter_analyzer_preview_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_preview_duration,
             c.maximum_preview_duration,
             b(c.anime_preview_from_credits_end),
+            if c.anime_preview_from_credits_end {
+                PREVIEW_ANCHOR
+            } else {
+                ""
+            },
             adjustment(c),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
@@ -482,6 +551,116 @@ mod tests {
         assert_eq!(
             default_action(&embedded, AnalysisMode::Preview),
             "CF0D08830EEB13DD"
+        );
+    }
+
+    /// `67c224a` (PR 1076): every Recap hash carries `|stingEnd=black2`, so
+    /// each season re-analyses Recap once; with subtitle detection active,
+    /// Recap and Preview take 12.0's compound form, whose first part is the
+    /// hash without it. Pinned, computed apart from this code from the
+    /// strings.
+    #[test]
+    fn the_recap_and_subtitle_hashes_are_pinned() {
+        let c = IntroSkipperConfig::default();
+        assert_eq!(default_action(&c, AnalysisMode::Recap), "C1FE277FEEB69F9B");
+        let recap = IntroSkipperConfig {
+            enable_subtitle_recap_detection: true,
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&recap, AnalysisMode::Recap),
+            "subtitle-v1:C1FE277FEEB69F9B:8A1131E05C662D5F"
+        );
+        let preview = IntroSkipperConfig {
+            enable_subtitle_preview_detection: true,
+            subtitle_languages: "ger, EN".to_owned(),
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&preview, AnalysisMode::Preview),
+            "subtitle-v1:0161674400ACE74F:F7A338CD378EDE66"
+        );
+    }
+
+    /// `TestAnalysisConfigHash`'s subtitle cases (`7a9b3b7`, `67c224a`): the
+    /// subtitle settings enter only the Recap and Preview hashes, and only
+    /// while their detection is active (a blank pattern is detection off);
+    /// then they change only the subtitle part of the compound hash.
+    #[test]
+    fn subtitle_settings_change_only_active_subtitle_modes() {
+        let off = IntroSkipperConfig::default();
+        let tweaked = IntroSkipperConfig {
+            subtitle_recap_pattern: "recap".to_owned(),
+            subtitle_preview_pattern: "preview".to_owned(),
+            subtitle_languages: "deu".to_owned(),
+            ..IntroSkipperConfig::default()
+        };
+        for mode in [
+            AnalysisMode::Introduction,
+            AnalysisMode::Credits,
+            AnalysisMode::Recap,
+            AnalysisMode::Preview,
+            AnalysisMode::Commercial,
+        ] {
+            assert_eq!(default_action(&off, mode), default_action(&tweaked, mode));
+        }
+        let on = |c: IntroSkipperConfig| IntroSkipperConfig {
+            enable_subtitle_recap_detection: true,
+            enable_subtitle_preview_detection: true,
+            ..c
+        };
+        let (on_default, on_tweaked) = (on(off.clone()), on(tweaked));
+        for mode in [AnalysisMode::Recap, AnalysisMode::Preview] {
+            let (a, b) = (
+                default_action(&on_default, mode),
+                default_action(&on_tweaked, mode),
+            );
+            assert_ne!(a, b);
+            let conventional = default_action(&off, mode);
+            assert!(
+                a.starts_with(&format!("subtitle-v1:{conventional}:")),
+                "{a}"
+            );
+            assert!(
+                b.starts_with(&format!("subtitle-v1:{conventional}:")),
+                "{b}"
+            );
+        }
+        for mode in [
+            AnalysisMode::Introduction,
+            AnalysisMode::Credits,
+            AnalysisMode::Commercial,
+        ] {
+            assert_eq!(
+                default_action(&off, mode),
+                default_action(&on_default, mode)
+            );
+        }
+        let blank = IntroSkipperConfig {
+            subtitle_recap_pattern: "  ".to_owned(),
+            ..on(IntroSkipperConfig::default())
+        };
+        assert_eq!(
+            default_action(&blank, AnalysisMode::Recap),
+            default_action(&off, AnalysisMode::Recap)
+        );
+    }
+
+    /// `PreviewAnchorToken`: only while anime previews derive.
+    #[test]
+    fn the_preview_anchor_follows_the_anime_preview_setting() {
+        let off = IntroSkipperConfig::default();
+        let on = IntroSkipperConfig {
+            anime_preview_from_credits_end: true,
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&off, AnalysisMode::Preview),
+            "0161674400ACE74F"
+        );
+        assert_ne!(
+            default_action(&on, AnalysisMode::Preview),
+            default_action(&off, AnalysisMode::Preview)
         );
     }
 

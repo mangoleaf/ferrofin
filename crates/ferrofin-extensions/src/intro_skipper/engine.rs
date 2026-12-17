@@ -29,8 +29,10 @@ use futures_util::StreamExt as _;
 use uuid::Uuid;
 
 use super::queue::{Category, Queue, QueuedEpisode};
+use super::subtitle_analyzer::SubtitleOutcome;
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
 use crate::ffmpeg::ProcessError;
+use crate::ffmpeg::subtitles::SubtitleStreamListing;
 use crate::fingerprint::Fingerprinter;
 
 /// One millisecond, the helpers' float tolerance (`TimeAdjustmentHelper.Epsilon`).
@@ -71,23 +73,43 @@ pub(super) struct Item {
     pub entry: QueuedEpisode,
     states: [EpisodeState; 5],
     /// The hash the current mode is analysed under (`AnalysisConfigHash`).
-    config_hash: String,
+    pub(super) config_hash: String,
     /// The item's chapters, read once by the season pass from the chapter
     /// source before any mode runs (`QueuedEpisode.Chapters`, fe9e4dc PR
     /// 1093); the analyzers read only these.
     pub(super) chapters: Vec<ChapterInfo>,
     /// Whether the pass has read them (`ChaptersSource` set).
     chapters_read: bool,
+    /// What the subtitle analyzer left for the rest of the chain to settle,
+    /// per mode (`SetSubtitleOutcome`).
+    subtitle_outcomes: [SubtitleOutcome; 5],
+    /// The embedded subtitle streams, listed once per pass for both modes
+    /// (`EpisodeProbeMemo`); a failed listing is not kept.
+    pub(super) subtitle_streams: Option<SubtitleStreamListing>,
 }
 
 impl Item {
-    fn new(entry: QueuedEpisode) -> Self {
+    pub(super) fn new(entry: QueuedEpisode) -> Self {
         Self {
             entry,
             states: [EpisodeState::NotAnalyzed; 5],
             config_hash: String::new(),
             chapters: Vec::new(),
             chapters_read: false,
+            subtitle_outcomes: [SubtitleOutcome::None; 5],
+            subtitle_streams: None,
+        }
+    }
+
+    /// `GetSubtitleOutcome`.
+    pub(super) fn subtitle_outcome(&self, mode: Mode) -> SubtitleOutcome {
+        slot(mode).map_or(SubtitleOutcome::None, |i| self.subtitle_outcomes[i])
+    }
+
+    /// `SetSubtitleOutcome`.
+    pub(super) fn set_subtitle_outcome(&mut self, mode: Mode, outcome: SubtitleOutcome) {
+        if let Some(i) = slot(mode) {
+            self.subtitle_outcomes[i] = outcome;
         }
     }
 
@@ -95,7 +117,7 @@ impl Item {
         slot(mode).map_or(EpisodeState::NotAnalyzed, |i| self.states[i])
     }
 
-    fn set(&mut self, mode: Mode, state: EpisodeState) {
+    pub(super) fn set(&mut self, mode: Mode, state: EpisodeState) {
         if let Some(i) = slot(mode) {
             self.states[i] = state;
         }
@@ -159,22 +181,35 @@ pub(super) fn modes(c: &IntroSkipperConfig) -> Vec<Mode> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Analyzer {
     Chapter,
+    /// `SubtitleAnalyzer` (`e5f447b` PR 1072).
+    Subtitle,
+    /// The chapter analyzer's recap black-frame fallback, on its own after
+    /// the subtitle analyzer (`7a9b3b7` PR 1075).
+    RecapBlackFrame,
     BlackFrame,
     Chromaprint,
 }
 
 /// `AnalyzeItemsAsync`'s chain for `mode`: the chapter analyzer first, then
-/// the mode's own, with the season's action (or `PreferChromaprint`)
-/// promoting one to the front.
+/// the subtitle analyzer while it has items (`subtitles`), so a chapter match
+/// outranks a subtitle one, then the recap black-frame fallback
+/// (`recap_black_frames`), then the mode's own, with the season's action (or
+/// `PreferChromaprint`) promoting one to the front.
 fn analyzer_chain(
     mode: Mode,
     category: Category,
     ffmpeg_valid: bool,
     action: AnalyzerAction,
-    prefer_chromaprint: bool,
+    (prefer_chromaprint, subtitles, recap_black_frames): (bool, bool, bool),
 ) -> Vec<Analyzer> {
     let movie = category == Category::Movie;
     let mut chain = vec![Analyzer::Chapter];
+    if subtitles {
+        chain.push(Analyzer::Subtitle);
+    }
+    if mode == Mode::Recap && recap_black_frames {
+        chain.push(Analyzer::RecapBlackFrame);
+    }
     match mode {
         Mode::Credits if category == Category::AnimeEpisode => {
             if ffmpeg_valid {
@@ -672,6 +707,14 @@ fn same_chapters(first: &[ChapterInfo], second: &[ChapterInfo]) -> bool {
             .iter()
             .zip(second)
             .all(|(a, b)| a.start_position_ticks == b.start_position_ticks && a.name == b.name)
+}
+
+/// A settled sibling is compared only for its print while subtitle detection
+/// is active: its recap may be a subtitle one, which outranks Chromaprint's
+/// (`67c224a`'s rank rule). Upstream re-derives a sibling Chromaprint settled;
+/// telling which analyzer settled one needs each segment's source (gl-2124).
+fn keeps_settled_recap(c: &IntroSkipperConfig, mode: Mode, item: &Item) -> bool {
+    c.active_subtitle_pattern(mode).is_some() && !item.needs_analysis(mode)
 }
 
 /// Whether a season's pass ended on a scan that timed out (upstream's
@@ -1200,8 +1243,9 @@ impl DetectSegmentsTask {
             .iter()
             .filter(|i| i.get(mode) != EpisodeState::Analyzed)
             .count();
-        let action_of = |m: Mode| states.get(&m).map_or(AnalyzerAction::Default, |s| s.action);
-        let action = action_of(mode);
+        let action = states
+            .get(&mode)
+            .map_or(AnalyzerAction::Default, |s| s.action);
         let ffmpeg_valid = fingerprinter.is_some();
         let hash = config_hash::analysis(config, mode, action, ffmpeg_valid);
         if action == AnalyzerAction::None {
@@ -1219,20 +1263,32 @@ impl DetectSegmentsTask {
         for item in items.iter_mut() {
             hash.clone_into(&mut item.config_hash);
         }
-        let automatic: Vec<Uuid> = items
+        let subtitles = config.active_subtitle_pattern(mode).is_some();
+        // The stale-row cleanup covers only the items this pass analyses (a
+        // settled one keeps its rows, `67c224a` PR 1076); with subtitle
+        // detection active, the chain cleans up after itself instead
+        // ([`Self::settle_subtitle_outcomes`]).
+        let cleanable: Vec<Uuid> = items
             .iter()
-            .filter(|i| i.get(mode) != EpisodeState::UserProvided)
+            .filter(|i| !subtitles && i.needs_analysis(mode))
             .map(|i| i.entry.episode_id)
             .collect();
         self.actions
-            .clean_stale_automatic(&automatic, mode, &hash)
+            .clean_stale_automatic(&cleanable, mode, &hash)
             .await?;
+        let subtitle_items: Vec<usize> = (0..items.len())
+            .filter(|&i| subtitles && items[i].needs_analysis(mode))
+            .collect();
         for analyzer in analyzer_chain(
             mode,
             category,
             ffmpeg_valid,
             action,
-            config.prefer_chromaprint,
+            (
+                config.prefer_chromaprint,
+                !subtitle_items.is_empty(),
+                config.detect_recap_using_black_frames,
+            ),
         ) {
             match analyzer {
                 Analyzer::Chromaprint => {
@@ -1241,28 +1297,23 @@ impl DetectSegmentsTask {
                     }
                 }
                 Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
+                Analyzer::Subtitle => self.subtitle_analyzer(items, mode, config).await?,
+                Analyzer::RecapBlackFrame => self.recap_black_frame_analyzer(items, config).await?,
                 Analyzer::BlackFrame if config.use_alternative_black_frame_analyzer => {
                     self.credit_scene_analyzer(items, config).await?;
                 }
                 Analyzer::BlackFrame => self.black_frame_analyzer(items, config).await?,
             }
         }
-        if mode == Mode::Credits
-            && category == Category::AnimeEpisode
-            && config.anime_preview_from_credits_end
-        {
-            // Stored under the Preview mode's hash, not the Credits one
-            // upstream uses: Preview's own stale-segment cleanup (it runs
-            // next, `ScanPreview` being on by default) deletes a preview
-            // under any other hash, after which the analysed credits never
-            // recreate it — an upstream bug not ported.
-            let preview_hash = config_hash::analysis(
-                config,
-                Mode::Preview,
-                action_of(Mode::Preview),
-                ffmpeg_valid,
-            );
-            self.anime_previews(items, &preview_hash).await?;
+        if !subtitle_items.is_empty() {
+            self.settle_subtitle_outcomes(items, &subtitle_items, mode, &hash)
+                .await?;
+        }
+        self.derive_anime_previews(items, mode, category, config, states, ffmpeg_valid)
+            .await?;
+        if !subtitle_items.is_empty() {
+            self.unrecord_unresolved(items, &subtitle_items, mode, &hash)
+                .await?;
         }
         // `GetPersistableEpisodeIds`: a failed item stays unrecorded, so the
         // next pass analyses it again instead of taking it for "no segments".
@@ -1283,6 +1334,47 @@ impl DetectSegmentsTask {
                 .iter()
                 .filter(|i| i.get(mode) != EpisodeState::Analyzed)
                 .count())
+    }
+
+    /// `CreateAnimePreviewFromCreditsAsync` after the mode's chain, for an
+    /// anime season deriving previews: after Credits; or, while subtitle
+    /// preview detection will run in this pass (it can still supersede a
+    /// derived preview), after Preview for the items its chain left
+    /// unsettled (`settlePreviewState: false` and the Preview-mode derive of
+    /// `67c224a`).
+    async fn derive_anime_previews(
+        &self,
+        items: &mut [Item],
+        mode: Mode,
+        category: Category,
+        config: &IntroSkipperConfig,
+        states: &HashMap<Mode, SeasonState>,
+        ffmpeg_valid: bool,
+    ) -> Result<(), ServiceError> {
+        let subtitle_previews =
+            config.scan_preview && config.active_subtitle_pattern(Mode::Preview).is_some();
+        let after = if subtitle_previews {
+            Mode::Preview
+        } else {
+            Mode::Credits
+        };
+        if mode != after
+            || category != Category::AnimeEpisode
+            || !config.anime_preview_from_credits_end
+        {
+            return Ok(());
+        }
+        // Stored under the Preview mode's hash, not the Credits one upstream
+        // uses: Preview's own stale-segment cleanup (it runs next,
+        // `ScanPreview` being on by default) deletes a preview under any
+        // other hash, after which the analysed credits never recreate it —
+        // an upstream bug not ported.
+        let action = states
+            .get(&Mode::Preview)
+            .map_or(AnalyzerAction::Default, |s| s.action);
+        let preview_hash = config_hash::analysis(config, Mode::Preview, action, ffmpeg_valid);
+        self.anime_previews(items, &preview_hash, subtitle_previews)
+            .await
     }
 
     /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: fingerprint the items still
@@ -1387,7 +1479,9 @@ impl DetectSegmentsTask {
                 }
                 break;
             }
-            if let Some(range) = found.get(&current).copied() {
+            if let Some(range) = found.get(&current).copied()
+                && !keeps_settled_recap(config, mode, &items[current])
+            {
                 self.store_found(
                     &mut items[current],
                     mode,
@@ -1450,13 +1544,23 @@ impl DetectSegmentsTask {
     }
 
     /// `CreateAnimePreviewFromCreditsAsync` (under the Preview hash, see the
-    /// caller).
+    /// caller). With `unsettled_only` (the Preview-mode derive after subtitle
+    /// detection), only the items no Preview analyzer settled.
     async fn anime_previews(
         &self,
         items: &mut [Item],
         preview_hash: &str,
+        unsettled_only: bool,
     ) -> Result<(), ServiceError> {
-        for item in items.iter_mut() {
+        for item in items.iter_mut().filter(|i| {
+            !unsettled_only
+                || matches!(
+                    i.get(Mode::Preview),
+                    EpisodeState::NotAnalyzed
+                        | EpisodeState::NoSegments
+                        | EpisodeState::AnalysisFailed
+                )
+        }) {
             let id = item.entry.episode_id;
             let segments = self.actions.segments(id).await?;
             if segments
@@ -1480,7 +1584,11 @@ impl DetectSegmentsTask {
                     config_hash: preview_hash.to_owned(),
                 })
                 .await?;
-            item.set(Mode::Preview, EpisodeState::Analyzed);
+            // A failed item stays failed, so it is retried (an unresolved
+            // subtitle preview's fallback).
+            if item.get(Mode::Preview) != EpisodeState::AnalysisFailed {
+                item.set(Mode::Preview, EpisodeState::Analyzed);
+            }
         }
         Ok(())
     }
@@ -1659,30 +1767,33 @@ mod tests {
 
     #[test]
     fn the_chain_follows_analyze_items_async() {
-        use Analyzer::{BlackFrame as B, Chapter as C, Chromaprint as P};
+        use Analyzer::{
+            BlackFrame as B, Chapter as C, Chromaprint as P, RecapBlackFrame as R, Subtitle as S,
+        };
         use Category::{AnimeEpisode, Episode, Movie};
         let d = AnalyzerAction::Default;
+        let plain = (false, false, false);
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Episode, true, d, false),
+            analyzer_chain(Mode::Introduction, Episode, true, d, plain),
             [C, P]
         );
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Movie, true, d, false),
+            analyzer_chain(Mode::Introduction, Movie, true, d, plain),
             [C]
         );
         assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, false),
+            analyzer_chain(Mode::Credits, Episode, true, d, plain),
             [C, B, P]
         );
         assert_eq!(
-            analyzer_chain(Mode::Credits, AnimeEpisode, true, d, false),
+            analyzer_chain(Mode::Credits, AnimeEpisode, true, d, plain),
             [C, P, B]
         );
-        assert_eq!(analyzer_chain(Mode::Credits, Movie, true, d, false), [C, B]);
-        assert_eq!(analyzer_chain(Mode::Preview, Episode, true, d, false), [C]);
+        assert_eq!(analyzer_chain(Mode::Credits, Movie, true, d, plain), [C, B]);
+        assert_eq!(analyzer_chain(Mode::Preview, Episode, true, d, plain), [C]);
         // Promotion: the action wins over PreferChromaprint.
         assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, true),
+            analyzer_chain(Mode::Credits, Episode, true, d, (true, false, false)),
             [P, C, B]
         );
         assert_eq!(
@@ -1691,13 +1802,36 @@ mod tests {
                 Episode,
                 true,
                 AnalyzerAction::BlackFrame,
-                true
+                (true, false, false)
             ),
             [B, C, P]
         );
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Episode, false, d, true),
+            analyzer_chain(Mode::Introduction, Episode, false, d, (true, false, false)),
             [C]
+        );
+        // `RunAnalyzerChainAsync` (`7a9b3b7` PR 1075): the subtitle analyzer
+        // right after the chapter one, the recap black-frame fallback after
+        // both, Chromaprint last unless promoted.
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (false, true, true)),
+            [C, S, R, P]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (false, false, true)),
+            [C, R, P]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (true, true, true)),
+            [P, C, S, R]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Movie, true, d, (false, true, false)),
+            [C, S]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Preview, Episode, true, d, (false, true, true)),
+            [C, S]
         );
     }
 

@@ -8,10 +8,12 @@
 //! video scans can decode on hardware ([`hardware`], `3050644`), and every
 //! run is bounded: a scan by `ScanTimeoutSeconds`, a probe by its own limit,
 //! killed when it is past it (`2c676a2`, `6e0cb17`). The chapters embedded in
-//! a file are read with ffprobe ([`chapters`]).
+//! a file are read with ffprobe ([`chapters`]), and its text subtitles and
+//! sidecars with ffprobe and ffmpeg ([`subtitles`]).
 
 pub mod chapters;
 pub mod hardware;
+pub mod subtitles;
 
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -328,6 +330,24 @@ pub trait FfmpegService: Send + Sync {
         name_format: &str,
         options: ProcessOptions,
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>>;
+
+    /// The embedded subtitle streams of `path` that subtitle detection reads,
+    /// in `languages` (`ProbeTextSubtitleStreamsAsync`); `None` when ffprobe
+    /// cannot list them.
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing>;
+
+    /// `ExtractSubtitleCuesAsync`: the cues of the request's streams around
+    /// its window, and of its sidecars, in start order.
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan;
 
     /// `CheckFFmpegVersionAsync`: whether this ffmpeg can fingerprint, with
     /// each check's output.
@@ -719,6 +739,23 @@ impl FfmpegService for Ffmpeg {
         options: ProcessOptions,
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
         chapters::probe(&self.ffprobe, path, (runtime_ticks, name_format), options).await
+    }
+
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing> {
+        subtitles::probe_streams(&self.ffprobe, path, languages, options).await
+    }
+
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan {
+        subtitles::extract(&self.ffmpeg, request, options).await
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -1177,6 +1214,10 @@ pub(crate) struct FakeFfmpeg {
     /// Each path's embedded chapters; a path absent here cannot be read.
     pub embedded:
         std::collections::HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>>,
+    /// The subtitle scan of each path ending in a key (the longest such key
+    /// wins; `""` is every path); a path no key ends has no subtitles (a
+    /// complete, empty scan).
+    pub subtitles: std::collections::HashMap<String, subtitles::SubtitleScan>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -1253,6 +1294,42 @@ impl FfmpegService for FakeFfmpeg {
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
         self.record(("chapters", path, 0.0, 0.0, 0, options));
         self.embedded.get(path).cloned()
+    }
+
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        _languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing> {
+        self.record(("subtitle-streams", path, 0.0, 0.0, 0, options));
+        Some(subtitles::SubtitleStreamListing::default())
+    }
+
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan {
+        self.record((
+            "subtitles",
+            request.path,
+            request.window.0,
+            request.window.1,
+            0,
+            options,
+        ));
+        self.subtitles
+            .iter()
+            .filter(|(key, _)| request.path.ends_with(key.as_str()))
+            .max_by_key(|(key, _)| key.len())
+            .map_or(
+                subtitles::SubtitleScan {
+                    cues: Vec::new(),
+                    complete: true,
+                },
+                |(_, scan)| scan.clone(),
+            )
     }
 
     async fn check(&self) -> FfmpegCheck {
