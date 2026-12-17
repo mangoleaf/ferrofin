@@ -8057,8 +8057,9 @@ pub const VERIFIED: &[Verified] = &[
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
-               v25 @ 60d2c74d, with its login at 3e1ea64: OpenSubtitlesAuthenticator's \
-               GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
+               v25 @ 60d2c74d, with its login, 426 check and request policy at 3e1ea64: [] at \
+               once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
+               OpenSubtitlesAuthenticator's GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
                minutes before its exp, or for 23 hours when that is not more than 5 minutes \
                away; no login with an account marked CredentialsInvalid or within a failed \
                login's backoff; OnLoginFailed: a 401, or a 400 for an e-mail username, saves \
@@ -8078,7 +8079,13 @@ pub const VERIFIED: &[Verified] = &[
                downloads, rating and trusted uploader; one candidate per result, its first \
                file's id, with ProviderName \"Open Subtitles\" (the plugin's Name, also the \
                fetcher name DisabledSubtitleFetchers and SubtitleFetcherOrder hold), Release, \
-               Comments, Ratings, UploadDate, Fps and the machine and AI translation flags)",
+               Comments, Ratings, UploadDate, Fps and the machine and AI translation flags; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error)",
         date: "2026-12-17",
         divergences: &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
@@ -8127,7 +8134,9 @@ pub const VERIFIED: &[Verified] = &[
                ferrofin-providers opensubtitles.rs get_subtitles and download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
-               a 400; the quota first, a spent one RateLimitExceeded until its reset time has \
+               a 400; after OpenSubtitles answered 426, the HttpRequestException \
+               \"This version of Ferrofin is no longer supported by OpenSubtitles, please \
+               update Ferrofin\", a 500, with nothing sent; the quota first, a spent one RateLimitExceeded until its reset time has \
                passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
                a FormatException and the file id int.Parse's FormatException or \
                OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
@@ -8152,7 +8161,13 @@ pub const VERIFIED: &[Verified] = &[
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
                (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
-               IsHearingImpaired (-sdh) from the id)",
+               IsHearingImpaired (-sdh) from the id; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error)",
         date: "2026-12-17",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
@@ -8183,9 +8198,7 @@ pub const VERIFIED: &[Verified] = &[
          (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
-            "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
-         shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
-         ApiBackoff pace and stop them. Fix path: gl-2107.",
+            OPENSUBTITLES_UPDATE_FERROFIN,
             "The entry names the OpenSubtitles provider opensubtitles; the plugin's Name, which \
          upstream's entry shows, is Open Subtitles. Fix path: gl-1704.",
             "A nil itemId is a 404, not GetItemById's 400. Fix path: gl-1695.",
@@ -8215,7 +8228,9 @@ pub const VERIFIED: &[Verified] = &[
                download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
-               a 400; the quota first, a spent one RateLimitExceeded until its reset time has \
+               a 400; after OpenSubtitles answered 426, the HttpRequestException \
+               \"This version of Ferrofin is no longer supported by OpenSubtitles, please \
+               update Ferrofin\", a 500, with nothing sent; the quota first, a spent one RateLimitExceeded until its reset time has \
                passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
                a FormatException and the file id int.Parse's FormatException or \
                OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
@@ -8240,7 +8255,13 @@ pub const VERIFIED: &[Verified] = &[
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
                (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
-               IsHearingImpaired (-sdh) from the id) → subtitle_mime (File(result.Stream, \
+               IsHearingImpaired (-sdh) from the id; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error) → subtitle_mime (File(result.Stream, \
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
@@ -8273,9 +8294,7 @@ pub const VERIFIED: &[Verified] = &[
          (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
-            "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
-         shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
-         ApiBackoff pace and stop them. Fix path: gl-2107.",
+            OPENSUBTITLES_UPDATE_FERROFIN,
             "An id naming no provider is a 400; upstream's GetProvider (First) throws \
          InvalidOperationException, a 500. Jellyfin bug not ported.",
             "The 400, 401 (no or bad token) and 403 (no subtitle management) bodies are \
@@ -10371,6 +10390,12 @@ const OPENSUBTITLES_MARKED_ACCOUNT: &str = "OpenSubtitles: an account the API re
      marked CredentialsInvalid only while the plugin's settings still name it; the plugin marks \
      whatever its settings hold by then, so a refusal answered after a save naming another \
      account marks that one. Plugin race not ported.";
+
+/// The OpenSubtitles 426 messages' divergence, on both download rows.
+const OPENSUBTITLES_UPDATE_FERROFIN: &str = "OpenSubtitles: after a 426 Upgrade \
+     Required, the failed download, the login check and the log line say to update Ferrofin, \
+     which carries the provider; the plugin's say to update the plugin from the catalog \
+     (milestone \"Sync plugin ports with upstream\", 2026-12-16).";
 
 /// See [`OPENSUBTITLES_MARKED_ACCOUNT`].
 const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \

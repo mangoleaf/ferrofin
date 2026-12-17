@@ -70,7 +70,8 @@ pub(crate) enum RequestResult {
     /// A transport error, an exhausted retry, or any other non-success status.
     Failed,
     /// Never sent: the provider's circuit is open or its cooldown is longer
-    /// than the caller may wait.
+    /// than the caller may wait, or OpenSubtitles' policy answered for it
+    /// (a backoff past its wait, its queue full, or its `426` latch).
     Skipped,
 }
 
