@@ -2847,9 +2847,10 @@ mod tests {
         );
     }
 
-    /// `Plugin.UpdateTimestampAsync`: analysis never replaces a user-provided
-    /// segment, so a corrected intro survives the next detection run (it used
-    /// to be clobbered: both wrote the same provider's `MediaSegments` row).
+    /// 12.0's `ReplaceAutoSegmentsAsync`: analysis never replaces a user's
+    /// segment (it refuses a find overlapping one), so a corrected intro
+    /// survives the next detection run (it used to be clobbered: both wrote
+    /// the same provider's `MediaSegments` row).
     #[tokio::test]
     async fn a_user_provided_intro_survives_detection() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
