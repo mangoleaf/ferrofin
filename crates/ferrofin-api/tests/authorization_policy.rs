@@ -15,8 +15,10 @@
 //!   10.11.8 on every operation the two share, which this test asserts.
 //!
 //! The 10.11.8 contract also holds operations of plugins installed when it was
-//! captured (OpenSubtitles, Intro Skipper); for those the oracle is the
-//! plugin's own controller, which the filter recorded the same way.
+//! captured (OpenSubtitles, Intro Skipper, Merge Versions); for those the
+//! oracle is the plugin's own controller, which the filter recorded the same
+//! way. Where the plugin changed its policy since, [`PLUGIN_POLICIES`] holds
+//! the one its controller declares at the ported revision.
 //!
 //! **The callers**, on a server whose startup wizard is complete, each from a
 //! remote address (so `LocalAccessOrRequiresElevation` is plain elevation):
@@ -68,6 +70,18 @@ const ALLOW_ANONYMOUS: &[(&str, &str, &str)] = &[(
     "/Plugins/{pluginId}/{version}/Image",
     "PluginsController.GetPluginImage",
 )];
+
+/// Plugin operations whose controller's policy changed after the 10.11.8
+/// contract recorded it, as `(METHOD, path, policy now)`. Merge Versions
+/// `23eee6a` (ported at `49ae79e`) put `MergeVersionsController` behind
+/// `[Authorize(Policy = Policies.RequiresElevation)]`, where the contract
+/// recorded the plain `[Authorize]`.
+const PLUGIN_POLICIES: &[(&str, &str, &str)] = &[
+    ("POST", "/MergeVersions/MergeEpisodes", "RequiresElevation"),
+    ("POST", "/MergeVersions/MergeMovies", "RequiresElevation"),
+    ("POST", "/MergeVersions/SplitEpisodes", "RequiresElevation"),
+    ("POST", "/MergeVersions/SplitMovies", "RequiresElevation"),
+];
 
 /// Operations as `(METHOD, path)`, the callers (by [`Caller::name`]) whose
 /// answer differs from the policy's on each of them, the answer they get
@@ -545,6 +559,12 @@ fn operations() -> BTreeMap<(String, String), Operation> {
                 {
                     scopes.clear();
                 }
+                if let Some((_, _, policy)) = PLUGIN_POLICIES
+                    .iter()
+                    .find(|(m, p, _)| *m == method && *p == path)
+                {
+                    scopes = vec![(*policy).to_owned()];
+                }
                 let key = (method.clone(), path.clone());
                 if let Some(known) = out.get(&key) {
                     assert_eq!(
@@ -563,6 +583,12 @@ fn operations() -> BTreeMap<(String, String), Operation> {
                 out.insert(key, Operation { scopes, uri });
             }
         }
+    }
+    for (method, path, _) in PLUGIN_POLICIES {
+        assert!(
+            out.contains_key(&((*method).to_owned(), (*path).to_owned())),
+            "{method} {path}: not a contract operation"
+        );
     }
     out
 }

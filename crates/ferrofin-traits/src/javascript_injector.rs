@@ -104,13 +104,28 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// The web client's `index.html` as it is to be sent: any loader block an
     /// earlier version of the plugin wrote into the file removed and, while
     /// the plugin is enabled, the loader of the two bundles inserted before
-    /// the last `</body>`. `None` when the page goes out as it is.
+    /// the last `</body>` and, while its "Use Ferrofin branding" switch is on
+    /// too, Ferrofin's name in the page's title and application name. `None`
+    /// when the page goes out as it is.
     async fn rewrite_index(&self, html: &str) -> Option<String>;
 
     /// For a file jellyfin-web keeps one of Jellyfin's square logos in, by its
     /// path below `/web/`: whether Ferrofin's image replaces it. `None` for any
     /// other file, which the extension leaves alone.
     async fn logo_override(&self, web_path: &str) -> Option<WebLogo>;
+
+    /// Whether a `/web` file, by its path below `/web/`, is one jellyfin-web
+    /// names this server "Jellyfin" in, which
+    /// [`rebrand_web_file`](Self::rebrand_web_file) may rewrite:
+    /// `manifest.json` and the per-language translation files. By name alone,
+    /// without I/O.
+    fn brands_web_file(&self, web_path: &str) -> bool;
+
+    /// A file [`brands_web_file`](Self::brands_web_file) names, as it is to be
+    /// sent: Ferrofin's name where Jellyfin's names this server. `None` when
+    /// it goes out as it is: the plugin disabled, its "Use Ferrofin branding"
+    /// switch off, or nothing to rename.
+    async fn rebrand_web_file(&self, web_path: &str, text: &str) -> Option<String>;
 
     /// Adds a script under "Plugin Scripts", or replaces every member of the
     /// one with the same id (its `Enabled` included), and saves the
