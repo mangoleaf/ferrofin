@@ -105,6 +105,27 @@ fn get_estimated_audio_bitrate_returns_expected(
     );
 }
 
+/// `GetChapterInfo`: a start is truncated to ticks and rounded to the
+/// millisecond half to even (`Math.Round`), so a chapter on a half
+/// millisecond lands where Jellyfin's does.
+#[rstest]
+#[case("0.002500", 20_000)]
+// 25000.004 ticks: the truncation makes it a tie, which goes down.
+#[case("0.0025000004", 20_000)]
+#[case("0.012500", 120_000)]
+#[case("1.000500", 10_000_000)]
+#[case("1.001500", 10_020_000)]
+#[case("90.048625", 900_490_000)]
+fn chapter_starts_round_as_jellyfin_does(#[case] start: &str, #[case] ticks: i64) {
+    let probe: InternalMediaInfoResult = serde_json::from_str(&format!(
+        r#"{{"chapters":[{{"start_time":"{start}","tags":{{"title":"Opening"}}}}]}}"#
+    ))
+    .expect("probe");
+    let info = normalizer().get_media_info(probe, None, false, "/a.mkv", MediaProtocol::File);
+    assert_eq!(info.chapters.len(), 1);
+    assert_eq!(info.chapters[0].start_position_ticks, ticks);
+}
+
 #[test]
 fn get_media_info_metadata_success() {
     let res = get_media_info(
