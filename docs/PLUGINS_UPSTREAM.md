@@ -64,39 +64,51 @@ compare with.
   (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
   support bundle. The upstream xUnit suites are transliterated beside the code
   they test.
-- Ported from `12.0` ahead of the pin (the re-base on `12.0` moves the pin in
-  its last phase): the analysis hash model (`2c676a2` PR 948's hash and queue
-  parts, `6dd8c2e` PR 965, `9080fbc` PR 1163, `36faf99` PR 1208):
-  `AnalyzeAgain` is gone and each season's per-mode hash alone decides, with
-  12.0's Credits (`v3`, `minRegion`) and Preview (`v2`, `animePreview`) inputs,
-  action `None` recorded, an empty hash read as never analysed, Chromaprint
-  availability invalidating upward only, the queue reasons logged, and the
-  Silence and BlackInterval cache keys. 12.0's later hash changes arrive with the
-  features they describe: the credits pass (which freezes Credits' `prefer`,
-  `pct` and `minRegion` at the defaults and moves to `bflegacy`/`bfVersion=3`),
-  Recap's `v3` with its sting end and cold-open tokens, the audio stream choice,
-  subtitles, the chapter source, season overrides, per-mode playback offsets
-  and the newer detection-cache versions. Each ffmpeg filter scan names its
-  `blackframe`, `showinfo` or `metadata` instance with a token drawn per scan
-  and reads only that instance's lines, and `blackdetect` intervals are clipped
-  to the probed range, in media time, when read (`d920687`, `abca8ef`). A
-  file's tags, which ffmpeg prints raw, can then forge no black frame, keyframe
-  or keyframe visual, nor an interval outside the range. `silencedetect` and
-  `blackdetect` log under their class names in jellyfin-ffmpeg 7.1.3, so
-  upstream names neither, and neither does Ferrofin. `abca8ef`'s cut-frame
-  refactor has no counterpart yet: the cut decode arrives with the `12.0`
-  credits analyzer.
-  Hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
-  `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
-  the recap black-frame scan and the black interval probe decode H.264 and
-  HEVC on the hardware the server's playback uses, in the formats upstream
-  measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
-  hardware only while the server's ffmpeg lists the hwaccel and no session
-  transcodes video, probes the file's video stream first, adds `-xerror`, and
-  a hardware run that fails to start or exits nonzero is thrown away and run
-  again in software. A process that exits nonzero is logged at debug
-  (`02be00a`), and a Matroska `DURATION` tag reads as `HH:MM:SS` at any
-  fraction length (`98ee6e3`).
+- Ported from `12.0` ahead of the pin (`e29a760`; the re-base on `12.0` moves
+  the pin in its last phase, with the settings page):
+  - the analysis hash model (`2c676a2` PR 948's hash and queue parts, `6dd8c2e`
+    PR 965, `9080fbc` PR 1163, `36faf99` PR 1208): `AnalyzeAgain` is gone and
+    each season's per-mode hash alone decides, with 12.0's Credits (`v3`,
+    `minRegion`) and Preview (`v2`, `animePreview`) inputs, action `None`
+    recorded, an empty hash read as never analysed, Chromaprint availability
+    invalidating upward only, the queue reasons logged, and the Silence and
+    BlackInterval cache keys. 12.0's later hash changes arrive with the
+    features they describe: the credits pass (which freezes Credits' `prefer`,
+    `pct` and `minRegion` at the defaults and moves to
+    `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end and cold-open
+    tokens, the audio stream choice, subtitles, the chapter source, season
+    overrides, per-mode playback offsets and the newer detection-cache
+    versions;
+  - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
+    instance with a token drawn per scan and reads only that instance's lines,
+    and `blackdetect` intervals are clipped to the probed range, in media time,
+    when read (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw,
+    can then forge no black frame, keyframe or keyframe visual, nor an interval
+    outside the range. `silencedetect` and `blackdetect` log under their class
+    names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
+    Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
+    decode arrives with the `12.0` credits analyzer;
+  - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
+    deletes automatic segments only and keeps what a user entered (PR 1091); a
+    mode erase empties the mode's analysed lists with its segments, so the next
+    pass detects it again; a disabled item still serves its user-provided
+    segments (`1390a29`, `GetServableSegmentsAsync`); the editor's delete of
+    another provider's segment leaves the plugin's own (`8d2b7a5`); and
+    disabled items through `GET /Intros/DisabledItems/{SeasonId}` and
+    `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
+    `/Intros/DisabledEpisodes/*` routes keep answering over the same flags;
+  - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
+    `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
+    the recap black-frame scan and the black interval probe decode H.264 and
+    HEVC on the hardware the server's playback uses, in the formats upstream
+    measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
+    hardware only while the server's ffmpeg lists the hwaccel and no session
+    transcodes video, probes the file's video stream first, adds `-xerror`, and
+    a hardware run that fails to start or exits nonzero is thrown away and run
+    again in software;
+  - a process that exits nonzero is logged at debug (`02be00a`), and a
+    Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
+    (`98ee6e3`).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -161,6 +173,15 @@ compare with.
     detection keeps the end; an invalid or runaway chapter pattern matches
     nothing, reported once per pattern (upstream fails the pass); a negative
     adjustment window is logged once, not per segment.
+  - **Disabled items:** the flag is kept with the item's season, as 10.11's
+    `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
+    it by the item alone: `PUT` stores it under the item's season, `DELETE`
+    and a re-include clear it under every season, and the served segments and
+    `GET /Intros/DisabledItems` ask by item. A toggle republishes the item at once, even with
+    `UpdateMediaSegments` off, as 10.11's route did; 12.0 journals it and
+    answers `202` until the setting is turned on (there is no journal here).
+    `GET /Intros/DisabledItems/{SeasonId}` reads the episodes
+    `GET /Intros/Show/{SeriesId}/{SeasonId}` lists.
   - **Chromaprint check** (PR 1208): upstream probes ffmpeg for every pass and
     skips a pass whose probe is inconclusive. Here the fingerprinter is chosen
     once at startup, so a pass without one checks ffmpeg first and is skipped
