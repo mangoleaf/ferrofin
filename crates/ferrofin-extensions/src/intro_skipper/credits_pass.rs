@@ -21,9 +21,9 @@
 //! valid part the store admits is stored; a store that keeps several is the
 //! owner's open question), the Chromaprint start moved onto the
 //! black it opens on and the comparison told the hard boundaries (`4985fa6`,
-//! gl-2118), card credits clipped before a preview chapter and the preview
-//! boundary votes (`5a44fcc`, gl-2127), and a chapter-sourced end kept on
-//! its mark (`8b861eb`, gl-2121).
+//! gl-2118), and card credits clipped before a preview chapter and the
+//! preview boundary votes (`5a44fcc`, gl-2127). A chapter part sits on its
+//! marks (`8b861eb`): no chapter, silence or keyframe snap moves it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -112,6 +112,20 @@ fn covered(standing: &[StoredSegment], (start, end): (f64, f64), c: &IntroSkippe
     standing
         .iter()
         .any(|row| row.start <= start + tolerance && row.end >= end - tolerance)
+}
+
+/// The episode's [`ChapterCredits`] from the chapters the season pass read,
+/// found once per pass.
+fn chapter_credits_of(
+    found: &mut HashMap<Uuid, ChapterCredits>,
+    chapters: &CreditsChapters<'_>,
+    item: &Item,
+    config: &IntroSkipperConfig,
+) -> ChapterCredits {
+    found
+        .entry(item.entry.episode_id)
+        .or_insert_with(|| chapter_credits(chapters, &item.entry, &item.chapters, config))
+        .clone()
 }
 
 impl DetectSegmentsTask {
@@ -273,9 +287,7 @@ impl DetectSegmentsTask {
         let mut handled = HashSet::new();
         for &i in pending {
             let item = &mut items[i];
-            let credits = self
-                .chapter_credits_of(found_chapters, chapters, &item.entry, config)
-                .await;
+            let credits = chapter_credits_of(found_chapters, chapters, item, config);
             if !credits.settles {
                 continue;
             }
@@ -329,23 +341,6 @@ impl DetectSegmentsTask {
         }
     }
 
-    /// The episode's [`ChapterCredits`], found once per pass.
-    async fn chapter_credits_of(
-        &self,
-        found: &mut HashMap<Uuid, ChapterCredits>,
-        chapters: &CreditsChapters<'_>,
-        entry: &QueuedEpisode,
-        config: &IntroSkipperConfig,
-    ) -> ChapterCredits {
-        if let Some(credits) = found.get(&entry.episode_id) {
-            return credits.clone();
-        }
-        let of_item = self.item_chapters(entry.episode_id).await;
-        let credits = chapter_credits(chapters, entry, &of_item, config);
-        found.insert(entry.episode_id, credits.clone());
-        credits
-    }
-
     /// One episode of the pass's main loop: its candidates combined and
     /// stored, or the episode left as it was (a covered or chapter-settled
     /// sibling, standing credits over a failed keyframe scan).
@@ -369,9 +364,7 @@ impl DetectSegmentsTask {
         }
         let mut candidates: Vec<Candidate> = Vec::new();
         if let Some(chapters) = episode.chapters {
-            let credits = self
-                .chapter_credits_of(found_chapters, chapters, &item.entry, config)
-                .await;
+            let credits = chapter_credits_of(found_chapters, chapters, item, config);
             // A settled sibling's authoritative chapter stays over the
             // re-derived candidate.
             if !needs && credits.settles {
@@ -389,7 +382,7 @@ impl DetectSegmentsTask {
         // sit anywhere in it, and the keyframe scan is cached.
         if let Some(detector) = detector {
             match self
-                .keyframe_candidates(detector, &item.entry, config)
+                .keyframe_candidates(detector, item, config)
                 .await
             {
                 Ok(found) => candidates.extend(found),
@@ -426,13 +419,14 @@ impl DetectSegmentsTask {
     async fn keyframe_candidates(
         &self,
         detector: &mut KeyframeDetector,
-        entry: &QueuedEpisode,
+        item: &Item,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<Candidate>, ProcessError> {
+        let entry = &item.entry;
         match detector {
             KeyframeDetector::Keyframe => self.detect_keyframe_credits(entry, config).await,
             KeyframeDetector::Legacy { search_start } => Ok(self
-                .legacy_black_frame_credits(entry, search_start, config)
+                .legacy_black_frame_credits((entry, &item.chapters), search_start, config)
                 .await?
                 .map(|credits| (credits, Source::BlackFrame))
                 .into_iter()
@@ -473,9 +467,10 @@ impl DetectSegmentsTask {
     ) -> Result<(), ServiceError> {
         let mut valid = false;
         for &(range, source) in parts {
-            let snap = source != Source::Chapter && config.adjust_intro_based_on_chapters;
+            // A chapter range sits on authored marks (`8b861eb` PR 1118).
+            let chapter_sourced = source == Source::Chapter;
             let (start, end) = self
-                .adjust_intro_times(&item.entry, MODE, range, config, snap)
+                .adjust_intro_times(item, MODE, range, config, chapter_sourced)
                 .await
                 .map_err(ServiceError::backend_source)?;
             if !credits_combiner::is_valid((start, end)) {
@@ -1119,7 +1114,13 @@ mod tests {
             Season::new(CREDITS_ONLY, chromaprint, Vec::new(), FakeFfmpeg::default()).await;
         let config: IntroSkipperConfig = serde_json::from_str(CREDITS_ONLY).expect("config");
         let hash = if current {
-            config_hash::analysis(&config, MODE, AnalyzerAction::Default, chromaprint)
+            config_hash::analysis(
+                &config,
+                MODE,
+                AnalyzerAction::Default,
+                chromaprint,
+                &config_hash::SeasonInputs::default(),
+            )
         } else {
             "OLD".to_owned()
         };

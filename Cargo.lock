@@ -1606,6 +1606,7 @@ dependencies = [
  "ferrofin-health",
  "ferrofin-model",
  "ferrofin-naming",
+ "ferrofin-providers",
  "ferrofin-traits",
  "ferrofin-util",
  "futures-util",

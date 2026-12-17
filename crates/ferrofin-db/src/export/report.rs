@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 22] = [
+const TABLE_NOTES: [(&str, &str); 23] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -19,6 +19,10 @@ const TABLE_NOTES: [(&str, &str); 22] = [
     (
         "FerrofinIntroSkipperDisabledEpisodes",
         "the episodes Intro Skipper was told to skip",
+    ),
+    (
+        "FerrofinIntroSkipperSeasonOverrides",
+        "Intro Skipper's analysis overrides per season; Jellyfin's Intro Skipper plugin starts its seasons at the plugin-wide settings",
     ),
     (
         "FerrofinIntroSkipperSeasonStates",

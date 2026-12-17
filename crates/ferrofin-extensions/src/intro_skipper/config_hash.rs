@@ -1,8 +1,9 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
 //! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163),
-//! the per-mode playback offsets of `e1c9d80` and `148e6f6`, and the recap
-//! black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR 873)).
+//! the per-mode playback offsets of `e1c9d80` and `148e6f6`, the recap
+//! black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR 873) and the chapter
+//! source token of `fe9e4dc` (PR 1093)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -56,15 +57,36 @@ fn action_name(action: AnalyzerAction) -> String {
     }
 }
 
-/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid)`.
+/// A season's hash inputs (`SeasonHashInputs`, PR 994, PR 995, PR 1180):
+/// its overrides of `AnalysisPercent` and `AnalysisLengthLimit` (`None`
+/// inherits the setting), and whether it derives previews from the credits
+/// end (`ShouldDerivePreview`). The default is a season with no overrides
+/// that derives none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SeasonInputs {
+    /// The season's `AnalysisPercent`.
+    pub analysis_percent: Option<i32>,
+    /// The season's `AnalysisLengthLimit`, minutes.
+    pub analysis_length_limit: Option<i32>,
+    /// Whether the season derives previews from the credits end.
+    pub preview_from_credits_end: bool,
+}
+
+/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid, season)`.
 #[must_use]
 pub(super) fn analysis(
     c: &IntroSkipperConfig,
     mode: AnalysisMode,
     action: AnalyzerAction,
     ffmpeg_valid: bool,
+    season: &SeasonInputs,
 ) -> String {
     let (m, a) = (mode_name(mode), action_name(action));
+    let percent = season.analysis_percent.unwrap_or(c.analysis_percent);
+    let limit = season
+        .analysis_length_limit
+        .unwrap_or(c.analysis_length_limit);
+    let derive = b(season.preview_from_credits_end);
     let fingerprint = format!(
         "|fpbits={}|skip={}|shift={}|chromaprint={}{}",
         c.maximum_fingerprint_point_differences,
@@ -82,40 +104,39 @@ pub(super) fn analysis(
             c.chapter_analyzer_introduction_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
-            c.analysis_percent,
-            c.analysis_length_limit,
+            percent,
+            limit,
             c.minimum_intro_duration,
             c.maximum_intro_duration,
             adjustment(c, mode),
         ),
-        // v3 with `minRegion` (PR 948). Chromaprint's minimum shared region
-        // for credits is `MinimumCreditsDuration` (`52daa3a`), already in
-        // `min`; the token still carries `MinimumIntroDuration`, as upstream's
-        // did until the credits pass froze it at the default's 15 (`9696ff5`,
-        // PR 1102, gl-2126).
+        // v3 with `minRegion` (PR 948). The credits pass reads neither
+        // `AnalysisPercent` (its window is the last `MaximumCreditsDuration`
+        // seconds, PR 885) nor `MinimumIntroDuration` (Chromaprint's credits
+        // minimum is `MinimumCreditsDuration`), so their tokens keep the
+        // defaults' literals (PR 1102 `9696ff5`): the default configuration
+        // keeps its hash.
         // `bflegacy`/`bfVersion=3` (PR 907): the keyframe analyzer is the
         // default, so every season's credits are analysed again with it.
         // Kept at v3, and `ANALYZERS` unchanged, when the credits pass
         // replaced the chain, as upstream did: `bfVersion=3` already
         // re-analyses every season's credits once, with the pass. The pass
-        // does not read `PreferChromaprint`, so its token keeps the
+        // does not read `PreferChromaprint` either, so its token keeps the
         // default's literal, and the chapter-marker toggle counts only for
-        // the legacy analyzer that reads it (PR 1102 `9696ff5`).
+        // the legacy analyzer that reads it.
         AnalysisMode::Credits => format!(
             "analysis|v3|mode={m}|action={a}|prefer=False|chap={}|fullchap={}|sbchap={}\
-             |pct={}|maxCredits={}|maxMovie={}|probe={}\
-             |minRegion={}\
+             |pct=25|maxCredits={}|maxMovie={}|probe={}\
+             |minRegion=15\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
              |bflegacy={}|bfrefine={}|bfVersion=3{}{fingerprint}{settled}\
              |animePreview={}{}{}{}",
             c.chapter_analyzer_end_credits_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
-            c.analysis_percent,
             c.maximum_credits_duration,
             c.maximum_movie_credits_duration,
             b(c.probe_audio_duration),
-            c.minimum_intro_duration,
             c.minimum_credits_duration,
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
@@ -128,7 +149,7 @@ pub(super) fn analysis(
             } else {
                 format!("|nonblack={}", b(c.detect_non_black_credits))
             },
-            b(c.anime_preview_from_credits_end),
+            derive,
             chapter_enhancement(c, action),
             preview_chapters(c, action),
             adjustment(c, mode),
@@ -152,8 +173,8 @@ pub(super) fn analysis(
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
             recap_cold_open(c),
-            c.analysis_percent,
-            c.analysis_length_limit,
+            percent,
+            limit,
             adjustment(c, mode),
         ),
         // v2 with `animePreview` (PR 948): the setting writes Preview
@@ -166,7 +187,7 @@ pub(super) fn analysis(
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_preview_duration,
             c.maximum_preview_duration,
-            b(c.anime_preview_from_credits_end),
+            derive,
             adjustment(c, mode),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
@@ -179,7 +200,23 @@ pub(super) fn analysis(
             adjustment(c, mode),
         ),
     };
-    hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
+    let source = chapter_source(c);
+    hash(&format!("{input}{source}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `ChapterSourceToken`: with `UseEmbeddedChaptersForAnalysis` on, every
+/// mode's result comes from the chapters embedded in the file (the chapter
+/// analyzer serves all five modes, and chapter snapping and the black-frame
+/// chapter markers read chapters too). Present only while the setting is on,
+/// so the default configuration keeps its hashes; the season pass settles a
+/// switch by comparing the two sources' chapters first
+/// ([`super::engine`]'s chapter source check).
+fn chapter_source(c: &IntroSkipperConfig) -> &'static str {
+    if c.use_embedded_chapters_for_analysis {
+        "|chapterSource=embedded"
+    } else {
+        ""
+    }
 }
 
 /// `ConfigHasher.NormalizeAudioLanguage`: trimmed and lower-cased, so the
@@ -404,8 +441,25 @@ mod tests {
             maximum_credits_duration: base.maximum_credits_duration + 1,
             ..IntroSkipperConfig::default()
         };
-        let intro = |c| analysis(c, AnalysisMode::Introduction, AnalyzerAction::Default, true);
-        let credits = |c| analysis(c, AnalysisMode::Credits, AnalyzerAction::Default, true);
+        let season = SeasonInputs::default();
+        let intro = |c| {
+            analysis(
+                c,
+                AnalysisMode::Introduction,
+                AnalyzerAction::Default,
+                true,
+                &season,
+            )
+        };
+        let credits = |c| {
+            analysis(
+                c,
+                AnalysisMode::Credits,
+                AnalyzerAction::Default,
+                true,
+                &season,
+            )
+        };
         assert_eq!(intro(&base), intro(&tweak));
         assert_ne!(credits(&base), credits(&tweak));
         // The action and the Chromaprint availability are part of it too.
@@ -415,7 +469,8 @@ mod tests {
                 &base,
                 AnalysisMode::Introduction,
                 AnalyzerAction::Chapter,
-                true
+                true,
+                &season
             )
         );
         assert_ne!(
@@ -424,7 +479,8 @@ mod tests {
                 &base,
                 AnalysisMode::Introduction,
                 AnalyzerAction::Default,
-                false
+                false,
+                &season
             )
         );
         assert_eq!(intro(&base).len(), 16);
@@ -434,7 +490,7 @@ mod tests {
     /// `148e6f6`).
     #[test]
     fn playback_offsets_invalidate_only_their_analysis_mode() {
-        let hash = |c: &IntroSkipperConfig, mode| analysis(c, mode, AnalyzerAction::Default, true);
+        let hash = |c: &IntroSkipperConfig, mode| default_action(c, mode);
         let defaults = IntroSkipperConfig::default();
         let with = |f: fn(&mut IntroSkipperConfig)| {
             let mut c = IntroSkipperConfig::default();
@@ -487,19 +543,24 @@ mod tests {
     }
 
     fn default_action(c: &IntroSkipperConfig, mode: AnalysisMode) -> String {
-        analysis(c, mode, AnalyzerAction::Default, true)
+        analysis(
+            c,
+            mode,
+            AnalyzerAction::Default,
+            true,
+            &SeasonInputs::default(),
+        )
     }
 
-    /// `TestAnalysisConfigHash` (PR 947/948): the settings named for one mode
-    /// that change another's hash. The Credits hash still carries
-    /// `MinimumIntroDuration` as `minRegion`, though Chromaprint's credits
-    /// minimum is `MinimumCreditsDuration` since `52daa3a`: upstream's kept it
-    /// until `9696ff5` froze it (gl-2126). Recaps use a card's fixed 3 s, and
+    /// `TestAnalysisConfigHash` (PR 947/948, with PR 1102): the settings
+    /// named for one mode that change another's result.
+    /// `MinimumIntroDuration` changes only Introduction (recaps use a card's
+    /// fixed 3 s, credits `MinimumCreditsDuration`), and
     /// `AnimePreviewFromCreditsEnd` writes Preview segments while credits are
     /// analysed.
     #[rstest::rstest]
     #[case::intro_minimum_intro(AnalysisMode::Introduction, true)]
-    #[case::intro_minimum_credits(AnalysisMode::Credits, true)]
+    #[case::intro_minimum_credits(AnalysisMode::Credits, false)]
     #[case::intro_minimum_recap(AnalysisMode::Recap, false)]
     fn minimum_intro_duration_changes_the_modes_chromaprint_applies_it_to(
         #[case] mode: AnalysisMode,
@@ -519,20 +580,64 @@ mod tests {
         );
     }
 
-    /// `AnimePreviewFromCreditsEnd_ChangesHash_ForBothModesItProduces`.
+    /// `AnimePreviewFromCreditsEnd_ChangesHash_ForBothModesItProduces`, the
+    /// choice now the season's (PR 995, PR 1180): it changes the two modes it
+    /// produces, and the removed plugin-wide switch no longer changes any.
     #[rstest::rstest]
     #[case(AnalysisMode::Credits)]
     #[case(AnalysisMode::Preview)]
-    fn anime_preview_changes_both_modes_it_produces(#[case] mode: AnalysisMode) {
-        let on = IntroSkipperConfig {
+    fn a_seasons_preview_choice_changes_both_modes_it_produces(#[case] mode: AnalysisMode) {
+        let c = IntroSkipperConfig::default();
+        let derives = SeasonInputs {
+            preview_from_credits_end: true,
+            ..SeasonInputs::default()
+        };
+        let hash =
+            |season: &SeasonInputs| analysis(&c, mode, AnalyzerAction::Default, true, season);
+        assert_ne!(hash(&derives), hash(&SeasonInputs::default()));
+        let switch = IntroSkipperConfig {
             anime_preview_from_credits_end: true,
             ..IntroSkipperConfig::default()
         };
-        let off = IntroSkipperConfig {
-            anime_preview_from_credits_end: false,
-            ..IntroSkipperConfig::default()
-        };
-        assert_ne!(default_action(&on, mode), default_action(&off, mode));
+        assert_eq!(default_action(&switch, mode), default_action(&c, mode));
+    }
+
+    /// PR 994: a season's `AnalysisPercent` and `AnalysisLengthLimit` stand
+    /// for the settings in the modes that read them (Introduction and Recap),
+    /// so an override equal to the setting keeps the hash, and no other mode
+    /// follows them.
+    #[rstest::rstest]
+    #[case::introduction(AnalysisMode::Introduction, true)]
+    #[case::recap(AnalysisMode::Recap, true)]
+    #[case::credits(AnalysisMode::Credits, false)]
+    #[case::preview(AnalysisMode::Preview, false)]
+    #[case::commercial(AnalysisMode::Commercial, false)]
+    fn a_seasons_window_overrides_change_the_modes_that_read_them(
+        #[case] mode: AnalysisMode,
+        #[case] changes: bool,
+    ) {
+        let c = IntroSkipperConfig::default();
+        let hash =
+            |season: SeasonInputs| analysis(&c, mode, AnalyzerAction::Default, true, &season);
+        let inherited = hash(SeasonInputs::default());
+        let same = hash(SeasonInputs {
+            analysis_percent: Some(c.analysis_percent),
+            analysis_length_limit: Some(c.analysis_length_limit),
+            ..SeasonInputs::default()
+        });
+        assert_eq!(same, inherited);
+        for season in [
+            SeasonInputs {
+                analysis_percent: Some(40),
+                ..SeasonInputs::default()
+            },
+            SeasonInputs {
+                analysis_length_limit: Some(20),
+                ..SeasonInputs::default()
+            },
+        ] {
+            assert_eq!(hash(season) != inherited, changes, "{season:?}");
+        }
     }
 
     /// `TestConfigHasher` cases of the 12.0 hash model (`2c676a2`, `6dd8c2e`,
@@ -581,7 +686,21 @@ mod tests {
                 &defaults,
                 AnalysisMode::Credits,
                 AnalyzerAction::BlackFrame,
-                true
+                true,
+                &SeasonInputs::default()
+            )
+        );
+        // PR 1102: the credits pass reads neither the analysis percentage nor
+        // the intro minimum, so changing one does not rerun Credits.
+        assert_eq!(
+            default_action(&defaults, AnalysisMode::Credits),
+            default_action(&with(|c| c.analysis_percent = 40), AnalysisMode::Credits)
+        );
+        assert_eq!(
+            default_action(&defaults, AnalysisMode::Credits),
+            default_action(
+                &with(|c| c.minimum_intro_duration = 30),
+                AnalysisMode::Credits
             )
         );
         // The Preview hash carries the preview minimum.
@@ -636,7 +755,15 @@ mod tests {
         let defaults = IntroSkipperConfig::default();
         let mut changed = IntroSkipperConfig::default();
         change(&mut changed);
-        let credits = |c| analysis(c, AnalysisMode::Credits, action, true);
+        let credits = |c| {
+            analysis(
+                c,
+                AnalysisMode::Credits,
+                action,
+                true,
+                &SeasonInputs::default(),
+            )
+        };
         assert_eq!(credits(&defaults) == credits(&changed), stays);
     }
 
@@ -689,19 +816,21 @@ mod tests {
     /// change what a stored hash means. The defaults' hashes of the strings
     /// the 12.0 ports changed, computed apart from this code from the strings
     /// (12.0's inputs, its per-mode `AdjustmentHash` included, plus the
-    /// analyzer-set token).
+    /// analyzer-set token). Credits also carries the credits chapter pattern
+    /// of `fc9580b`, which reruns Credits once in every season, as upstream's
+    /// new default does.
     #[test]
     fn the_changed_default_hashes_are_pinned() {
         let c = IntroSkipperConfig::default();
         // The Chromaprint modes carry the audio stream choice (PR 879).
         assert_eq!(
             default_action(&c, AnalysisMode::Introduction),
-            "AC5D9B0A0B137C0D"
+            "3A740AF308F6683E"
         );
         // `bflegacy=False|bfVersion=3|nonblack=True` (PR 907).
         assert_eq!(
             default_action(&c, AnalysisMode::Credits),
-            "E5FA1C6D3F2A4532"
+            "6DC9FCF674438499"
         );
         // A preferred language adds the ffmpeg ranking token (PR 1109).
         let english = IntroSkipperConfig {
@@ -710,7 +839,7 @@ mod tests {
         };
         assert_eq!(
             default_action(&english, AnalysisMode::Introduction),
-            "BC322C8F0279469B"
+            "23E63203B85B5FA5"
         );
         // The token's text, as 12.0 writes it.
         assert_eq!(
@@ -726,7 +855,7 @@ mod tests {
             "67A1CC243071C31B"
         );
         // Recap `v3` (PR 873).
-        assert_eq!(default_action(&c, AnalysisMode::Recap), "6CE87D2A0A622C1D");
+        assert_eq!(default_action(&c, AnalysisMode::Recap), "655F6840CDCFABA6");
         assert_eq!(detection_cache(&c, Detection::Silence), "DDD7BD820C39FC7B");
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
@@ -866,6 +995,45 @@ mod tests {
         );
     }
 
+    /// `fe9e4dc` (PR 1093): with `UseEmbeddedChaptersForAnalysis` on, every
+    /// mode's hash carries the chapter source under every action; off, the
+    /// token is absent, so the default hashes stay as pinned.
+    #[test]
+    fn the_chapter_source_changes_every_modes_hash_only_while_embedded() {
+        let table = IntroSkipperConfig::default();
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..IntroSkipperConfig::default()
+        };
+        for mode in [
+            AnalysisMode::Introduction,
+            AnalysisMode::Credits,
+            AnalysisMode::Recap,
+            AnalysisMode::Preview,
+            AnalysisMode::Commercial,
+        ] {
+            for action in [
+                AnalyzerAction::Default,
+                AnalyzerAction::BlackFrame,
+                AnalyzerAction::None,
+            ] {
+                assert_ne!(
+                    analysis(&table, mode, action, true, &SeasonInputs::default()),
+                    analysis(&embedded, mode, action, true, &SeasonInputs::default()),
+                    "{mode:?} {action:?}"
+                );
+            }
+        }
+        assert_eq!(
+            default_action(&embedded, AnalysisMode::Credits),
+            "4AA81781B982E1DF"
+        );
+        assert_eq!(
+            default_action(&embedded, AnalysisMode::Preview),
+            "D3FABF52774A3FEB"
+        );
+    }
+
     /// `AnalysisHash_ChangesWithChromaprintAvailability_ForChromaprintModes`
     /// and `AnalysisHash_IgnoresChromaprintAvailability_ForChapterOnlyModes`.
     #[rstest::rstest]
@@ -879,8 +1047,9 @@ mod tests {
         #[case] changes: bool,
     ) {
         let c = IntroSkipperConfig::default();
-        let with = analysis(&c, mode, AnalyzerAction::Default, true);
-        let without = analysis(&c, mode, AnalyzerAction::Default, false);
+        let season = SeasonInputs::default();
+        let with = analysis(&c, mode, AnalyzerAction::Default, true, &season);
+        let without = analysis(&c, mode, AnalyzerAction::Default, false, &season);
         assert_eq!(with != without, changes);
     }
 }

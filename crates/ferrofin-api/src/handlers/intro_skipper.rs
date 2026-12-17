@@ -38,14 +38,16 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::{self as intro_store, StoredSegment, SupportBundleHost};
+use ferrofin_traits::intro_skipper::{
+    self as intro_store, SeasonOverrides, StoredSegment, SupportBundleHost,
+};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAdminWithDefault, RequireAuth};
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{DotnetGuid, JsonBody, Query};
 use crate::state::AppState;
 
@@ -138,12 +140,24 @@ struct TimeStamps {
     commercial: Option<Segment>,
 }
 
-/// Whether a detection scan is currently running (`ScanStatusResponse`). Note
+/// Whether a detection scan is running (10.11's `ScanStatusResponse`). Note
 /// the plugin serialises this one type as camelCase, unlike its others.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanStatusResponse {
     is_running: bool,
+}
+
+/// One season's scan (12.0's `ScanStatusResponse`, camelCase as 10.11's).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonScanStatusResponse {
+    /// A pass in flight, or a manual scan or library pass pending.
+    is_running: bool,
+    /// The season's own manual scan is pending or running.
+    is_queued: bool,
+    /// The season's most recent completed manual scan failed.
+    failed: bool,
 }
 
 /// An episode's id and name for the visualization list (`EpisodeVisualization`).
@@ -891,15 +905,33 @@ async fn reset_configuration(
 // Visualization controller
 // ---------------------------------------------------------------------------
 
-/// `GET /Intros/ScanStatus` — whether an analysis pass is running
-/// (`ScheduledTaskSemaphore.IsBusy`: the scheduled detection, the Media
-/// Segment Scan or a season rescan).
+/// `GET /Intros/ScanStatus` — whether a scan is running, as 10.11's
+/// dashboard polls it. 12.0 removed the route (PR 983); it keeps answering,
+/// with the analysis queue's `IsRunning`: a pass in flight, or a manual scan
+/// or library pass pending.
 async fn scan_status(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<Json<ScanStatusResponse>, ApiError> {
     Ok(Json(ScanStatusResponse {
         is_running: state.intro_skipper_analysis.is_running(),
+    }))
+}
+
+/// `GET /Intros/ScanStatus/{SeasonId}` — the season's scan
+/// (`VisualizationController.GetScanStatus`, PR 983): whether any scan is
+/// running, whether the season's own manual scan is pending or running, and
+/// whether its most recent completed one failed. Any id answers.
+async fn season_scan_status(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<SeasonScanStatusResponse>, ApiError> {
+    let scan = state.intro_skipper_analysis.scan_status(season_id);
+    Ok(Json(SeasonScanStatusResponse {
+        is_running: scan.is_running,
+        is_queued: scan.is_queued,
+        failed: scan.failed,
     }))
 }
 
@@ -1233,20 +1265,13 @@ async fn clear_excluded_timestamps(
 /// Port of `VisualizationController.GetAnalyzerAction` →
 /// `Plugin.GetAllAnalyzerActionsAsync`: every mode in declaration order, the
 /// stored action or `Default`. Elevated, as the whole controller is upstream.
-/// 404 unless the id is a season with episodes or a movie — upstream's
-/// `QueuedMediaItems.ContainsKey`, whose queue keys a movie by its own id.
+/// 404 unless the id is a season key ([`is_known_key`]).
 async fn get_analyzer_actions(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<std::collections::BTreeMap<AnalysisMode, AnalyzerAction>>, ApiError> {
-    if season_episodes(&state, season_id).await?.is_empty()
-        && !state
-            .library
-            .get_item_by_id(season_id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie))
-    {
+    if !is_known_key(&state, season_id).await? {
         return Err(ApiError::NotFound(format!("season {season_id}")));
     }
     let stored = state.intro_skipper.analyzer_actions(season_id).await?;
@@ -1256,6 +1281,150 @@ async fn get_analyzer_actions(
             .map(|mode| (mode, stored.get(&mode).copied().unwrap_or_default()))
             .collect(),
     ))
+}
+
+/// `SeasonResolver.IsKnownKey`: a season with episodes, or a movie — the
+/// analysis keys a movie by its own id.
+async fn is_known_key(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
+    Ok(!season_episodes(state, id).await?.is_empty()
+        || state
+            .library
+            .get_item_by_id(id)
+            .await?
+            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie)))
+}
+
+/// A season's analysis overrides (`IntroSkipper.Data.AnalysisOverrides`),
+/// null members left out as Jellyfin's JSON writer does.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AnalysisOverridesResponse {
+    /// The season's `AnalysisPercent`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_percent: Option<i32>,
+    /// The season's `AnalysisLengthLimit` (minutes); absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_length_limit: Option<i32>,
+    /// Whether the season derives previews from the credits end.
+    preview_from_credits_end: bool,
+    /// Whether analysis recommends that.
+    preview_from_credits_end_recommended: bool,
+    /// The season's `EnableSubtitleRecapDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_recap_detection: Option<bool>,
+    /// The season's `EnableSubtitlePreviewDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `GET /Intros/AnalysisOverrides/{SeasonId}` — the season's analysis
+/// overrides (`VisualizationController.GetAnalysisOverrides`, PR 994, PR
+/// 1180). A season with no stored preview choice before the plugin-wide one
+/// was copied into the seasons reads what that switch gave it
+/// (`LegacyPreviewFromCreditsEnd`). Elevated, as the whole controller is
+/// upstream; 404 unless the id is a season key (`NotFound()`: a problem
+/// document).
+async fn get_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<AnalysisOverridesResponse>, ApiError> {
+    if !is_known_key(&state, season_id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let stored = state.intro_skipper.analysis_overrides(season_id).await?;
+    let preview_from_credits_end = match stored.preview_from_credits_end {
+        Some(choice) => choice,
+        None => {
+            state
+                .intro_skipper_analysis
+                .legacy_preview_from_credits_end(season_id)
+                .await
+        }
+    };
+    Ok(Json(AnalysisOverridesResponse {
+        analysis_percent: stored.analysis_percent,
+        analysis_length_limit: stored.analysis_length_limit,
+        preview_from_credits_end,
+        preview_from_credits_end_recommended: stored.preview_from_credits_end_recommended,
+        subtitle_recap_detection: stored.subtitle_recap_detection,
+        subtitle_preview_detection: stored.subtitle_preview_detection,
+    }))
+}
+
+/// The body of `POST /Intros/AnalysisOverrides/UpdateSeason`
+/// (`IntroSkipper.Data.UpdateAnalysisOverridesRequest`), bound by the MVC
+/// binder upstream, so it takes an object only and its names bind ignoring
+/// case.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateAnalysisOverridesRequest {
+    /// The season. `null` is the empty id, as Jellyfin's `JsonGuidConverter` reads it.
+    #[serde(default, with = "ferrofin_model::json::guid")]
+    id: Uuid,
+    /// `AnalysisPercent`, or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_percent: Option<i32>,
+    /// `AnalysisLengthLimit` (minutes), or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_length_limit: Option<i32>,
+    /// Whether to derive previews from the credits end; `null` keeps the
+    /// stored choice (clients of the earlier nullable contract).
+    #[serde(default)]
+    preview_from_credits_end: Option<bool>,
+    /// `EnableSubtitleRecapDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_recap_detection: Option<bool>,
+    /// `EnableSubtitlePreviewDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `PluginConfiguration.MinimumAnalysisPercent` and `MaximumAnalysisPercent`.
+const ANALYSIS_PERCENT: std::ops::RangeInclusive<i32> = 1..=50;
+
+/// `POST /Intros/AnalysisOverrides/UpdateSeason` — store the season's
+/// analysis overrides (`VisualizationController.UpdateAnalysisOverrides`):
+/// the season's next analysis follows them, no other season's. 404 unless
+/// the id is a season key (`NotFound()`: a problem document); 400 for a
+/// percentage outside 1–50 or a length limit under 1, its message a bare
+/// JSON string as `BadRequest("…")` writes it. Elevated, as the whole
+/// controller is upstream.
+async fn update_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    JsonBody(request): JsonBody<UpdateAnalysisOverridesRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    if !is_known_key(&state, request.id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    if request
+        .analysis_percent
+        .is_some_and(|p| !ANALYSIS_PERCENT.contains(&p))
+        || request.analysis_length_limit.is_some_and(|l| l < 1)
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json("Analysis overrides are outside the supported range."),
+        )
+            .into_response());
+    }
+    state
+        .intro_skipper
+        .set_analysis_overrides(
+            request.id,
+            &SeasonOverrides {
+                analysis_percent: request.analysis_percent,
+                analysis_length_limit: request.analysis_length_limit,
+                preview_from_credits_end: request.preview_from_credits_end,
+                preview_from_credits_end_recommended: false,
+                subtitle_recap_detection: request.subtitle_recap_detection,
+                subtitle_preview_detection: request.subtitle_preview_detection,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The body of `POST /Intros/AnalyzerActions/UpdateSeason`. Port of
@@ -1296,22 +1465,49 @@ async fn update_analyzer_actions(
 
 /// `POST /Intros/ScanSeason/{SeriesId}/{SeasonId}` — rescan one season.
 ///
-/// Port of `VisualizationController.ScanSeason`: 409 when a pass is already
-/// running; otherwise, in the background, the season's segments and cache are
-/// erased and only that season is analysed again (202).
-/// 404 while the plugin is disabled, as the route of an unloaded plugin.
+/// Port of `VisualizationController.ScanSeason` (PR 978, PR 983): 202 once a
+/// manual scan is queued — the season's segments and cache are erased and
+/// only it analysed again, as its own pass once any pass in flight has
+/// finished. 404 unless the id is a movie (its own series) or a season of
+/// the series in the route, and while the plugin is disabled, as the route of
+/// an unloaded plugin.
 async fn scan_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if state.intro_skipper_analysis.rescan(season_id).await? {
-        Ok(StatusCode::ACCEPTED)
-    } else {
-        Err(ApiError::Conflict(
-            "A scan is already in progress.".to_owned(),
-        ))
+    if !season_of_series(&state, series_id, season_id).await? {
+        return Err(ApiError::NotFound(format!(
+            "season {season_id} of series {series_id}"
+        )));
     }
+    state.intro_skipper_analysis.rescan(season_id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Whether `season_id` is a season key under `series_id`
+/// (`SeasonResolver.ResolveDisplayed(seasonId)?.SeriesId == seriesId`): a
+/// movie, keyed and "seriesed" by its own id, or a season whose series the
+/// server knows.
+async fn season_of_series(
+    state: &AppState,
+    series_id: Uuid,
+    season_id: Uuid,
+) -> Result<bool, ApiError> {
+    let Some(item) = state.library.get_item_by_id(season_id).await? else {
+        return Ok(false);
+    };
+    Ok(match kind_of(&item) {
+        Some(BaseItemKind::Movie) => series_id == season_id,
+        Some(BaseItemKind::Season) => {
+            item.series_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(series_id)
+                && state.library.get_item_by_id(series_id).await?.is_some()
+        }
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1624,14 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(update_analyzer_actions),
         )
         .route(
+            "/Intros/AnalysisOverrides/{SeasonId}",
+            get(get_analysis_overrides),
+        )
+        .route(
+            "/Intros/AnalysisOverrides/UpdateSeason",
+            post(update_analysis_overrides),
+        )
+        .route(
             "/Intros/DisabledEpisodes/{SeasonId}",
             get(get_disabled_episodes),
         )
@@ -1457,6 +1661,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(scan_season),
         )
         .route("/Intros/ScanStatus", get(scan_status))
+        .route("/Intros/ScanStatus/{SeasonId}", get(season_scan_status))
         .route(
             "/FileTransformation/RegisterTransformation",
             post(register_transformation),

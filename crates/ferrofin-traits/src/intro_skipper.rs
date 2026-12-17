@@ -78,6 +78,29 @@ pub struct SeasonState {
     pub settled_episode_ids: HashSet<Uuid>,
 }
 
+/// A season's analysis overrides (`DbSeasonAnalysisOverride`, PR 994, PR 995,
+/// PR 1180). A `None` inherits the plugin-wide setting, except
+/// `preview_from_credits_end`: `None` only for a season with no stored choice
+/// before the preview-setting migration ran, so the removed plugin-wide
+/// `AnimePreviewFromCreditsEnd` still decides it; after the migration an
+/// unset choice reads as `Some(false)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeasonOverrides {
+    /// `AnalysisPercent` for the season.
+    pub analysis_percent: Option<i32>,
+    /// `AnalysisLengthLimit` (minutes) for the season.
+    pub analysis_length_limit: Option<i32>,
+    /// Whether the season derives a Preview from the end of its credits.
+    pub preview_from_credits_end: Option<bool>,
+    /// Whether analysis found recurring short tails after the season's
+    /// credits (advice for the dashboard; never changes the choice).
+    pub preview_from_credits_end_recommended: bool,
+    /// `EnableSubtitleRecapDetection` for the season.
+    pub subtitle_recap_detection: Option<bool>,
+    /// `EnableSubtitlePreviewDetection` for the season.
+    pub subtitle_preview_detection: Option<bool>,
+}
+
 /// What `UpdateTimestampAsync` does with a new segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateDecision {
@@ -337,10 +360,43 @@ pub trait IntroSkipperStore: Send + Sync {
         actions: &[(AnalysisMode, AnalyzerAction)],
     ) -> Result<(), ServiceError>;
 
-    /// Drops the season state and disabled episodes of every season not in
-    /// `season_ids` — the seasons that still have episodes
-    /// (`CleanSeasonStateAsync`).
+    /// Drops the season state, analysis overrides and disabled episodes of
+    /// every season not in `season_ids` — the seasons that still have
+    /// episodes (`CleanSeasonStateAsync`).
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError>;
+
+    /// The season's analysis overrides (`GetAnalysisOverridesAsync`).
+    async fn analysis_overrides(&self, season_id: Uuid) -> Result<SeasonOverrides, ServiceError>;
+
+    /// Stores the season's overrides (`SetAnalysisOverridesAsync`): a `None`
+    /// preview choice keeps the stored one, and with every value `None` the
+    /// others are cleared. The recommendation is left as it is.
+    async fn set_analysis_overrides(
+        &self,
+        season_id: Uuid,
+        overrides: &SeasonOverrides,
+    ) -> Result<(), ServiceError>;
+
+    /// Stores whether analysis recommends deriving the season's previews
+    /// (`SetPreviewFromCreditsEndRecommendationAsync`), leaving its choice.
+    async fn set_preview_recommendation(
+        &self,
+        season_id: Uuid,
+        recommended: bool,
+    ) -> Result<(), ServiceError>;
+
+    /// Whether the plugin-wide preview choice was copied into the seasons
+    /// (`IsPreviewSettingMigrationCompleteAsync`).
+    async fn preview_setting_migrated(&self) -> Result<bool, ServiceError>;
+
+    /// Completes that copy in one transaction
+    /// (`CompletePreviewSettingMigrationAsync`): each of `enabled` without a
+    /// choice derives previews, and the completion is recorded, so every
+    /// other season without one reads as not deriving.
+    async fn complete_preview_setting_migration(
+        &self,
+        enabled: &[Uuid],
+    ) -> Result<(), ServiceError>;
 
     /// Stores a segment under [`decide_update`]'s rules
     /// (`UpdateTimestampAsync`); whether it is stored (an equal one already
@@ -472,6 +528,20 @@ pub trait IntroSkipperStore: Send + Sync {
         config_hash: &str,
     ) -> Result<u64, ServiceError>;
 
+    /// Re-stamps the items' automatic `mode` segments analysed under
+    /// `previous_hash` with `current_hash`, and with a season, that season's
+    /// `mode` state while it still holds `previous_hash`, together
+    /// (`UpgradeAnalysisHashAsync`): what the chapter source check keeps.
+    /// Nothing else changes.
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError>;
+
     /// Records that a settled-season reanalysis of `modes` covered
     /// `episode_ids` (`RecordSettleReanalysisAsync`).
     async fn record_settled(
@@ -535,21 +605,34 @@ impl Default for IntroSkipperSettings {
     }
 }
 
-/// The plugin's analysis runtime: its one-pass-at-a-time lock
-/// (`ScheduledTaskSemaphore`), on-demand season rescans and the detection
-/// cache, plus the services its routes call (the segment editor, the support
-/// bundle's probes) — implemented by the Intro Skipper extension, so the
-/// routes reach them without depending on it.
+/// The plugin's analysis runtime: its analysis queue (`AnalysisScheduler`),
+/// on-demand season rescans and the detection cache, plus the services its
+/// routes call (the segment editor, the support bundle's probes) —
+/// implemented by the Intro Skipper extension, so the routes reach them
+/// without depending on it.
 #[async_trait]
 pub trait IntroSkipperAnalysis: Send + Sync {
-    /// Whether an analysis pass is running (any of them: the scheduled
-    /// detection, the Media Segment Scan or a rescan).
+    /// Whether a scan is running as the dashboard counts it
+    /// (`AnalysisSchedulerStatus.IsRunning`): a pass in flight, or a manual
+    /// scan or library pass waiting. Changed items waiting out their quiet
+    /// period do not count.
     fn is_running(&self) -> bool;
 
-    /// Starts, in the background, erasing the season (or movie) — segments
-    /// and cache — then analysing only it (`VisualizationController.ScanSeason`).
-    /// `false` when a pass is already running.
-    async fn rescan(&self, season_id: Uuid) -> Result<bool, ServiceError>;
+    /// The season's (or movie's) manual scan (`AnalysisScheduler.ScanStatus`),
+    /// with [`Self::is_running`]. Defaults to [`Self::is_running`] alone, for
+    /// an analysis with no queue behind it.
+    fn scan_status(&self, _season_id: Uuid) -> ScanStatus {
+        ScanStatus {
+            is_running: self.is_running(),
+            ..ScanStatus::default()
+        }
+    }
+
+    /// Queues a manual scan of the season (or movie) — erasing its segments
+    /// and cache, then analysing only it (`VisualizationController.ScanSeason`):
+    /// its own pass, once any pass in flight has finished. A repeat joins the
+    /// season's pending scan; one made while its scan runs queues another.
+    async fn rescan(&self, season_id: Uuid) -> Result<(), ServiceError>;
 
     /// Deletes cached analysis data of `items` (every item when `None`) for
     /// `mode` (every mode when `None`) — the plugin's `DeleteForItem` /
@@ -566,21 +649,26 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn clear_excluded(&self, erase_tombstones: bool) -> Result<ExcludedClear, ServiceError>;
 
     /// Items were added, updated or removed (the plugin `Entrypoint`'s
-    /// `ItemAdded`/`ItemUpdated`/`ItemRemoved`): their seasons are queued for
-    /// automatic analysis, a removed item's cache deleted.
+    /// `ItemAdded`/`ItemUpdated`/`ItemRemoved`): the episodes and movies are
+    /// queued for automatic analysis, a removed item's cache deleted.
     async fn items_changed(&self, added: &[Uuid], updated: &[Uuid], removed: &[Uuid]);
-
-    /// A scheduled task finished (`ITaskManager.TaskCompleted`); `completed`
-    /// when it succeeded.
-    async fn task_completed(&self, key: &str, completed: bool);
 
     /// A plugin's configuration was saved (`ConfigurationChanged`).
     async fn plugin_configuration_changed(&self, plugin_id: Uuid);
 
     /// Whether `GET /MediaSegments/{itemId}` hides the item's Intro segments
-    /// (`MediaSegmentsFirstEpisodeFilter`: a season's first episode, with
-    /// `SkipFirstEpisode`).
+    /// (`MediaSegmentsFirstEpisodeFilter`: a season's first episode, under
+    /// `FirstEpisodeIntroMode`).
     async fn hides_intros(&self, item_id: Uuid) -> bool;
+
+    /// Whether the removed plugin-wide `AnimePreviewFromCreditsEnd` makes the
+    /// season derive previews (`LegacyPreviewFromCreditsEnd`: the switch on
+    /// and the season an anime series'), for a season with no stored choice
+    /// before the preview-setting migration ran. Defaults to `false`, for an
+    /// analysis with no configuration behind it.
+    async fn legacy_preview_from_credits_end(&self, _season_id: Uuid) -> bool {
+        false
+    }
 
     /// The plugin's support bundle (`TroubleshootingController.BuildSupportBundle`),
     /// with the facts the server holds from `host`. Defaults to an overview of
@@ -628,6 +716,17 @@ pub trait IntroSkipperAnalysis: Send + Sync {
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
 
+/// One season's manual scan as the dashboard polls it (`ScanStatusResponse`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStatus {
+    /// Whether any scan is running ([`IntroSkipperAnalysis::is_running`]).
+    pub is_running: bool,
+    /// Whether the season's own manual scan is pending or running.
+    pub is_queued: bool,
+    /// Whether the season's most recent completed manual scan failed.
+    pub failed: bool,
+}
+
 /// The support bundle's facts the server holds, not the analysis.
 #[derive(Debug, Clone, Default)]
 pub struct SupportBundleHost {
@@ -667,7 +766,7 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
         false
     }
 
-    async fn rescan(&self, _season_id: Uuid) -> Result<bool, ServiceError> {
+    async fn rescan(&self, _season_id: Uuid) -> Result<(), ServiceError> {
         Err(ServiceError::backend(
             "the intro skipper extension is not attached",
         ))
@@ -692,8 +791,6 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
     // Without the extension there is nothing to analyse.
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
 
-    async fn task_completed(&self, _key: &str, _completed: bool) {}
-
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
 
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
@@ -717,6 +814,8 @@ struct Memory {
     segments: Vec<StoredSegment>,
     tombstones: Vec<StoredSegment>,
     disabled: HashSet<(Uuid, Uuid)>,
+    overrides: HashMap<Uuid, SeasonOverrides>,
+    preview_setting_migrated: bool,
     read_only: bool,
     unreadable: bool,
 }
@@ -794,6 +893,73 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory
             .disabled
             .retain(|(season, _)| season_ids.contains(season));
+        memory
+            .overrides
+            .retain(|season, _| season_ids.contains(season));
+        Ok(())
+    }
+
+    async fn analysis_overrides(&self, season_id: Uuid) -> Result<SeasonOverrides, ServiceError> {
+        let memory = self.lock()?;
+        let mut overrides = memory
+            .overrides
+            .get(&season_id)
+            .copied()
+            .unwrap_or_default();
+        if memory.preview_setting_migrated {
+            overrides.preview_from_credits_end.get_or_insert(false);
+        }
+        Ok(overrides)
+    }
+
+    async fn set_analysis_overrides(
+        &self,
+        season_id: Uuid,
+        overrides: &SeasonOverrides,
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        let stored = memory.overrides.entry(season_id).or_default();
+        *stored = SeasonOverrides {
+            preview_from_credits_end: overrides
+                .preview_from_credits_end
+                .or(stored.preview_from_credits_end),
+            preview_from_credits_end_recommended: stored.preview_from_credits_end_recommended,
+            ..*overrides
+        };
+        Ok(())
+    }
+
+    async fn set_preview_recommendation(
+        &self,
+        season_id: Uuid,
+        recommended: bool,
+    ) -> Result<(), ServiceError> {
+        self.lock()?
+            .overrides
+            .entry(season_id)
+            .or_default()
+            .preview_from_credits_end_recommended = recommended;
+        Ok(())
+    }
+
+    async fn preview_setting_migrated(&self) -> Result<bool, ServiceError> {
+        Ok(self.lock()?.preview_setting_migrated)
+    }
+
+    async fn complete_preview_setting_migration(
+        &self,
+        enabled: &[Uuid],
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        for season in enabled {
+            memory
+                .overrides
+                .entry(*season)
+                .or_default()
+                .preview_from_credits_end
+                .get_or_insert(true);
+        }
+        memory.preview_setting_migrated = true;
         Ok(())
     }
 
@@ -1117,6 +1283,32 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
                 && (s.config_hash != config_hash || !is_valid(s.start, s.end)))
         });
         Ok((before - memory.segments.len()) as u64)
+    }
+
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        for segment in &mut memory.segments {
+            if item_ids.contains(&segment.item_id)
+                && segment.mode == mode
+                && !segment.is_user_provided
+                && segment.config_hash == previous_hash
+            {
+                current_hash.clone_into(&mut segment.config_hash);
+            }
+        }
+        if let Some(state) = season_id.and_then(|id| memory.states.get_mut(&(id, mode)))
+            && state.config_hash == previous_hash
+        {
+            current_hash.clone_into(&mut state.config_hash);
+        }
+        Ok(())
     }
 
     async fn record_settled(

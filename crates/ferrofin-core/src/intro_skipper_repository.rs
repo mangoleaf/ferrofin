@@ -1,6 +1,7 @@
 //! The SQLite [`IntroSkipperStore`]: the Intro Skipper's own tier in
 //! Ferrofin-owned tables — per-season state
-//! (`FerrofinIntroSkipperSeasonStates`, migration 0038), segments
+//! (`FerrofinIntroSkipperSeasonStates`, migration 0038, and
+//! `FerrofinIntroSkipperSeasonOverrides`, migration 0058), segments
 //! (`FerrofinIntroSkipperSegments`, their `Source` from 0057), the deleted
 //! automatic ones (`FerrofinIntroSkipperTombstones`, 0057) and disabled
 //! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037). Port of the
@@ -15,8 +16,8 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource}
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    IntroSkipperStore, SEGMENT_COMPARISON_EPSILON, SeasonState, StoredSegment, UpdateDecision,
-    decide_update, within_deleted_range,
+    IntroSkipperStore, SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState, StoredSegment,
+    UpdateDecision, decide_update, within_deleted_range,
 };
 use uuid::Uuid;
 
@@ -45,6 +46,10 @@ impl FerrofinIntroSkipperStore {
 
 /// A `FerrofinIntroSkipperSegments` (or `FerrofinIntroSkipperTombstones`) row.
 type SegmentRow = (String, i32, f64, f64, bool, i32, String);
+
+/// The `FerrofinMeta` key recording that the plugin-wide preview choice was
+/// copied into the seasons (upstream's `preview-from-credits-end-migrated`).
+const PREVIEW_SETTING_MIGRATED: &str = "intro_skipper_preview_from_credits_end_migrated";
 
 /// The columns [`SegmentRow`] reads.
 const SEGMENT_COLUMNS: &str =
@@ -193,6 +198,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for table in [
             "FerrofinIntroSkipperSeasonStates",
+            "FerrofinIntroSkipperSeasonOverrides",
             "FerrofinIntroSkipperDisabledEpisodes",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -203,6 +209,135 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn analysis_overrides(&self, season_id: Uuid) -> Result<SeasonOverrides, ServiceError> {
+        // One row whether or not the season has one, as upstream's
+        // `LEFT JOIN` from `(SELECT 1)`.
+        let row: (
+            Option<i32>,
+            Option<i32>,
+            Option<bool>,
+            bool,
+            Option<bool>,
+            Option<bool>,
+        ) = sqlx::query_as(
+            r#"SELECT o."AnalysisPercent", o."AnalysisLengthLimit",
+                          COALESCE(o."PreviewFromCreditsEnd",
+                                   CASE WHEN EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?2)
+                                        THEN 0 END),
+                          COALESCE(o."PreviewFromCreditsEndRecommended", 0),
+                          o."SubtitleRecapDetection", o."SubtitlePreviewDetection"
+                   FROM (SELECT 1) AS one
+                   LEFT JOIN "FerrofinIntroSkipperSeasonOverrides" AS o ON o."SeasonId" = ?1"#,
+        )
+        .bind(season_id.to_string())
+        .bind(PREVIEW_SETTING_MIGRATED)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(SeasonOverrides {
+            analysis_percent: row.0,
+            analysis_length_limit: row.1,
+            preview_from_credits_end: row.2,
+            preview_from_credits_end_recommended: row.3,
+            subtitle_recap_detection: row.4,
+            subtitle_preview_detection: row.5,
+        })
+    }
+
+    async fn set_analysis_overrides(
+        &self,
+        season_id: Uuid,
+        overrides: &SeasonOverrides,
+    ) -> Result<(), ServiceError> {
+        let sql = if overrides.analysis_percent.is_none()
+            && overrides.analysis_length_limit.is_none()
+            && overrides.preview_from_credits_end.is_none()
+            && overrides.subtitle_recap_detection.is_none()
+            && overrides.subtitle_preview_detection.is_none()
+        {
+            r#"UPDATE "FerrofinIntroSkipperSeasonOverrides"
+               SET "AnalysisPercent" = NULL, "AnalysisLengthLimit" = NULL,
+                   "SubtitleRecapDetection" = NULL, "SubtitlePreviewDetection" = NULL
+               WHERE "SeasonId" = ?1"#
+        } else {
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides"
+                   ("SeasonId", "AnalysisPercent", "AnalysisLengthLimit", "PreviewFromCreditsEnd",
+                    "SubtitleRecapDetection", "SubtitlePreviewDetection")
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+               ON CONFLICT ("SeasonId") DO UPDATE SET
+                   "AnalysisPercent" = excluded."AnalysisPercent",
+                   "AnalysisLengthLimit" = excluded."AnalysisLengthLimit",
+                   "PreviewFromCreditsEnd" = COALESCE(excluded."PreviewFromCreditsEnd",
+                       "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd"),
+                   "SubtitleRecapDetection" = excluded."SubtitleRecapDetection",
+                   "SubtitlePreviewDetection" = excluded."SubtitlePreviewDetection""#
+        };
+        sqlx::query(sql)
+            .bind(season_id.to_string())
+            .bind(overrides.analysis_percent)
+            .bind(overrides.analysis_length_limit)
+            .bind(overrides.preview_from_credits_end)
+            .bind(overrides.subtitle_recap_detection)
+            .bind(overrides.subtitle_preview_detection)
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn set_preview_recommendation(
+        &self,
+        season_id: Uuid,
+        recommended: bool,
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides"
+                   ("SeasonId", "PreviewFromCreditsEndRecommended")
+               VALUES (?1, ?2)
+               ON CONFLICT ("SeasonId") DO UPDATE SET
+                   "PreviewFromCreditsEndRecommended" = excluded."PreviewFromCreditsEndRecommended""#,
+        )
+        .bind(season_id.to_string())
+        .bind(recommended)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn preview_setting_migrated(&self) -> Result<bool, ServiceError> {
+        sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?1)"#)
+            .bind(PREVIEW_SETTING_MIGRATED)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    async fn complete_preview_setting_migration(
+        &self,
+        enabled: &[Uuid],
+    ) -> Result<(), ServiceError> {
+        let ids = json_ids(enabled)?;
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // A choice saved meanwhile (or by an earlier run) is kept.
+        sqlx::query(
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd")
+               SELECT DISTINCT value, 1 FROM json_each(?1) WHERE true
+               ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEnd" = 1
+               WHERE "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd" IS NULL"#,
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
+            .bind(PREVIEW_SETTING_MIGRATED)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)
     }
 
@@ -713,6 +848,43 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(result.rows_affected())
     }
 
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSegments" SET "ConfigHash" = ?4
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+                 AND "IsUserProvided" = 0 AND "ConfigHash" = ?3"#,
+        )
+        .bind(json_ids(item_ids)?)
+        .bind(mode.value())
+        .bind(previous_hash)
+        .bind(current_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(season_id) = season_id {
+            sqlx::query(
+                r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "ConfigHash" = ?4
+                   WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
+            )
+            .bind(season_id.to_string())
+            .bind(mode.value())
+            .bind(previous_hash)
+            .bind(current_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
     async fn record_settled(
         &self,
         season_id: Uuid,
@@ -836,7 +1008,7 @@ fn spellings(id: Uuid) -> (String, String) {
 /// unstored id `to`), inside the caller's transaction: every row naming
 /// `from` — its segments and tombstones (`ItemId`), its exclusion and, as a season (or a
 /// movie, its own season), its excluded episodes (`EpisodeId`/`SeasonId`),
-/// its season state (`SeasonId`) and its membership in every season's
+/// its season state and overrides (`SeasonId`) and its membership in every season's
 /// analysed lists (`EpisodeIds`, `SettledReanalysisEpisodeIds`, element-wise)
 /// — names `to` instead, in the store's lowercase form. Rows already keyed
 /// by `to` belong to an item an older scan pruned (the plugin keeps a removed
@@ -858,6 +1030,7 @@ pub(crate) async fn move_item_rows(
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
            WHERE "EpisodeId" IN (?1, ?2) OR "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN (?1, ?2)"#,
     ] {
         sqlx::query(sql)
             .bind(&to_lower)
@@ -890,7 +1063,8 @@ pub(crate) fn listable_type(type_name: &str) -> bool {
 /// user-set ones when `kept` has none set by the user, and `loser`'s segments
 /// of a mode `kept` still holds go. An exclusion is kept from either row (the
 /// user excluded that file). As a season, `kept`'s state per mode wins, but
-/// an analyzer action the user chose on `loser` replaces `kept`'s `Default`.
+/// an analyzer action the user chose on `loser` replaces `kept`'s `Default`;
+/// `kept`'s overrides, when it has a row, win whole.
 /// Whatever is left of `loser`'s then names `kept`, as a move would, and
 /// every analysed list naming `loser` names `kept`.
 ///
@@ -933,6 +1107,11 @@ pub(crate) async fn fold_item_rows(
            WHERE l."SeasonId" IN (?1, ?2)
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS k
                          WHERE k."SeasonId" IN (?3, ?4) AND k."Type" = l."Type")"#,
+        // So do its overrides, whole.
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides"
+           WHERE "SeasonId" IN (?1, ?2)
+             AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides"
+                         WHERE "SeasonId" IN (?3, ?4))"#,
     ] {
         sqlx::query(sql)
             .bind(&loser_lower)
@@ -977,6 +1156,9 @@ async fn carry_rows(
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
            WHERE "SeasonId" = ?2"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
+        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1
+           WHERE "SeasonId" = ?2"#,
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
     ] {
         sqlx::query(sql)
             .bind(&to_lower)
@@ -997,6 +1179,9 @@ async fn carry_rows(
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3
            WHERE "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
+        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3
+           WHERE "SeasonId" IN (?1, ?2)"#,
+        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN (?1, ?2)"#,
     ] {
         sqlx::query(sql)
             .bind(&from_lower)
@@ -1309,6 +1494,77 @@ mod tests {
             store.season_states(season).await.unwrap()[&Credits]
                 .episode_ids
                 .is_empty()
+        );
+    }
+
+    /// `UpgradeAnalysisHashAsync`, for the chapter source check: only the
+    /// listed items' automatic segments of the mode under the previous hash
+    /// move, and the season's record only while it holds that hash.
+    #[tokio::test]
+    async fn a_restamp_moves_only_the_previous_hash() {
+        use AnalysisMode::{Credits, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let season = Uuid::from_u128(9);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for segment in [
+            seg(1, Introduction, 0.0, 30.0, false),
+            seg(1, Credits, 900.0, 960.0, false),
+            seg(2, Introduction, 0.0, 30.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store
+            .set_episode_ids(season, Introduction, &[a, b], "h1")
+            .await
+            .unwrap();
+        // Segments only: the season's record waits for the mode's run.
+        store
+            .restamp_analysis(None, Introduction, &[a], "h1", "h2")
+            .await
+            .unwrap();
+        let hash = |segments: Vec<StoredSegment>, mode| {
+            segments
+                .into_iter()
+                .find(|s| s.mode == mode)
+                .map(|s| s.config_hash)
+        };
+        assert_eq!(
+            hash(store.segments(a).await.unwrap(), Introduction).as_deref(),
+            Some("h2")
+        );
+        assert_eq!(
+            hash(store.segments(a).await.unwrap(), Credits).as_deref(),
+            Some("h1")
+        );
+        assert_eq!(
+            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
+            Some("h1")
+        );
+        assert_eq!(
+            store.season_states(season).await.unwrap()[&Introduction].config_hash,
+            "h1"
+        );
+        // With the season; a record under another hash stays as it is.
+        store
+            .restamp_analysis(Some(season), Introduction, &[b], "h1", "h2")
+            .await
+            .unwrap();
+        assert_eq!(
+            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
+            Some("h2")
+        );
+        let state = &store.season_states(season).await.unwrap()[&Introduction];
+        assert_eq!(
+            (state.config_hash.as_str(), state.episode_ids.len()),
+            ("h2", 2)
+        );
+        store
+            .restamp_analysis(Some(season), Introduction, &[], "h1", "h3")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.season_states(season).await.unwrap()[&Introduction].config_hash,
+            "h2"
         );
     }
 
@@ -1776,6 +2032,126 @@ mod tests {
         );
     }
 
+    /// `GetAnalysisOverridesAsync` / `SetAnalysisOverridesAsync`: a season
+    /// without a row reads every override unset; a saved one reads back; a
+    /// save without a preview choice keeps the stored one; an all-unset save
+    /// clears the others but keeps the choice and the recommendation; the
+    /// clean task's retain drops the rows of a season that is gone.
+    #[tokio::test]
+    async fn season_overrides_round_trip() {
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (season, gone) = (Uuid::from_u128(0x5ea5), Uuid::from_u128(0x5ea6));
+        assert_eq!(
+            store.analysis_overrides(season).await.unwrap(),
+            SeasonOverrides::default()
+        );
+        let saved = SeasonOverrides {
+            analysis_percent: Some(30),
+            analysis_length_limit: Some(8),
+            preview_from_credits_end: Some(true),
+            preview_from_credits_end_recommended: false,
+            subtitle_recap_detection: Some(false),
+            subtitle_preview_detection: None,
+        };
+        store.set_analysis_overrides(season, &saved).await.unwrap();
+        store
+            .set_preview_recommendation(season, true)
+            .await
+            .unwrap();
+        let recommended = SeasonOverrides {
+            preview_from_credits_end_recommended: true,
+            ..saved
+        };
+        assert_eq!(store.analysis_overrides(season).await.unwrap(), recommended);
+        store
+            .set_analysis_overrides(
+                season,
+                &SeasonOverrides {
+                    analysis_percent: Some(20),
+                    ..SeasonOverrides::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.analysis_overrides(season).await.unwrap(),
+            SeasonOverrides {
+                analysis_percent: Some(20),
+                preview_from_credits_end: Some(true),
+                preview_from_credits_end_recommended: true,
+                ..SeasonOverrides::default()
+            }
+        );
+        store
+            .set_analysis_overrides(season, &SeasonOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.analysis_overrides(season).await.unwrap(),
+            SeasonOverrides {
+                preview_from_credits_end: Some(true),
+                preview_from_credits_end_recommended: true,
+                ..SeasonOverrides::default()
+            }
+        );
+        store.set_analysis_overrides(gone, &saved).await.unwrap();
+        store.retain_seasons(&[season]).await.unwrap();
+        assert_eq!(
+            store.analysis_overrides(gone).await.unwrap(),
+            SeasonOverrides::default()
+        );
+        assert_eq!(
+            store
+                .analysis_overrides(season)
+                .await
+                .unwrap()
+                .preview_from_credits_end,
+            Some(true)
+        );
+    }
+
+    /// `CompletePreviewSettingMigrationAsync`: the seasons the plugin-wide
+    /// switch enabled derive previews unless they hold a choice; once done,
+    /// every other season without a choice reads as not deriving.
+    #[tokio::test]
+    async fn the_preview_setting_migration_completes_once() {
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (anime, chosen, other) = (
+            Uuid::from_u128(0xA1),
+            Uuid::from_u128(0xA2),
+            Uuid::from_u128(0xA3),
+        );
+        let off = SeasonOverrides {
+            preview_from_credits_end: Some(false),
+            ..SeasonOverrides::default()
+        };
+        store.set_analysis_overrides(chosen, &off).await.unwrap();
+        assert!(!store.preview_setting_migrated().await.unwrap());
+        assert_eq!(
+            store
+                .analysis_overrides(other)
+                .await
+                .unwrap()
+                .preview_from_credits_end,
+            None
+        );
+        store
+            .complete_preview_setting_migration(&[anime, chosen, anime])
+            .await
+            .unwrap();
+        assert!(store.preview_setting_migrated().await.unwrap());
+        let choice = async |season| {
+            store
+                .analysis_overrides(season)
+                .await
+                .unwrap()
+                .preview_from_credits_end
+        };
+        assert_eq!(choice(anime).await, Some(true));
+        assert_eq!(choice(chosen).await, Some(false));
+        assert_eq!(choice(other).await, Some(false));
+    }
+
     // ---- re-keys and folds ([`move_item_rows`], [`fold_item_rows`]) --------
 
     use crate::item_persistence_service::{RekeyKind, rekey_rows};
@@ -1814,6 +2190,7 @@ mod tests {
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                UNION ALL SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperSeasonStates"
+               UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperSeasonOverrides"
                UNION ALL SELECT e.value FROM "FerrofinIntroSkipperSeasonStates",
                    json_each("EpisodeIds") AS e
                UNION ALL SELECT e.value FROM "FerrofinIntroSkipperSeasonStates",
@@ -1839,6 +2216,7 @@ mod tests {
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
                SET "SeasonId" = upper("SeasonId"), "EpisodeIds" = upper("EpisodeIds"),
                    "SettledReanalysisEpisodeIds" = upper("SettledReanalysisEpisodeIds")"#,
+            r#"UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = upper("SeasonId")"#,
         ] {
             sqlx::query(sql).execute(db.writer()).await.expect("upper");
         }
@@ -1903,6 +2281,14 @@ mod tests {
             .unwrap();
         store
             .record_settled(season, &[Introduction], &[other, episode])
+            .await
+            .unwrap();
+        let overrides = SeasonOverrides {
+            analysis_percent: Some(40),
+            ..SeasonOverrides::default()
+        };
+        store
+            .set_analysis_overrides(season, &overrides)
             .await
             .unwrap();
         if upper {
@@ -1979,9 +2365,59 @@ mod tests {
             store.excluded_episodes(new_season).await.unwrap(),
             HashSet::from([to])
         );
+        assert_eq!(
+            store.analysis_overrides(new_season).await.unwrap(),
+            overrides
+        );
+        assert_eq!(
+            store.analysis_overrides(season).await.unwrap(),
+            SeasonOverrides::default()
+        );
         // Every id the moves wrote is in the store's lowercase spelling.
         for id in [to, new_season] {
             assert!(stored_spellings(&db).await.contains(&id.to_string()));
+        }
+    }
+
+    /// A folded season's overrides fill the kept season when it has none,
+    /// and give way whole to the kept season's own.
+    #[tokio::test]
+    async fn a_fold_keeps_the_kept_seasons_overrides() {
+        let db = test_db().await;
+        let store = FerrofinIntroSkipperStore::new(db.clone());
+        let ids = [0x5C1, 0x5C2, 0x5C3, 0x5C4].map(Uuid::from_u128);
+        for id in ids {
+            seed_item(&db, id, BaseItemKind::Season).await;
+        }
+        let [bare, lost, owned, overridden] = ids;
+        let percent = |p| SeasonOverrides {
+            analysis_percent: Some(p),
+            ..SeasonOverrides::default()
+        };
+        for (season, p) in [(lost, 10), (owned, 20), (overridden, 30)] {
+            store
+                .set_analysis_overrides(season, &percent(p))
+                .await
+                .unwrap();
+        }
+        rekey_rows(
+            &db,
+            &[
+                rekey(bare, bare, BaseItemKind::Season, &[lost]),
+                rekey(owned, owned, BaseItemKind::Season, &[overridden]),
+            ],
+            RekeyKind::Changed,
+        )
+        .await
+        .expect("fold");
+        foreign_keys_whole(&db).await;
+        assert_eq!(store.analysis_overrides(bare).await.unwrap(), percent(10));
+        assert_eq!(store.analysis_overrides(owned).await.unwrap(), percent(20));
+        for gone in [lost, overridden] {
+            assert_eq!(
+                store.analysis_overrides(gone).await.unwrap(),
+                SeasonOverrides::default()
+            );
         }
     }
 

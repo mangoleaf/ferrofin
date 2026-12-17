@@ -9,8 +9,10 @@
 //! run is bounded: a scan by `ScanTimeoutSeconds`, a probe by its own limit,
 //! killed when it is past it (`2c676a2`, `6e0cb17`). The keyframe scan reads
 //! raw pages down a pipe (`pages`, `d77a08d` PR 1171), and a cut decode
-//! measures every frame of one keyframe gap (`4669212` PR 1127).
+//! measures every frame of one keyframe gap (`4669212` PR 1127). The chapters
+//! embedded in a file are read with ffprobe ([`chapters`]).
 
+pub mod chapters;
 pub mod hardware;
 mod pages;
 
@@ -327,6 +329,18 @@ pub trait FfmpegService: Send + Sync {
         path: &str,
         options: ProcessOptions,
     ) -> Option<Vec<AudioStream>>;
+
+    /// `GetEmbeddedChaptersAsync`: the chapters embedded in `path`, shaped as
+    /// the server stores them, for an item of `runtime_ticks` whose untitled
+    /// chapters are named by `name_format` (the server's `ChapterNameValue`,
+    /// `{0}` for the number); `None` when ffprobe cannot read the file.
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        runtime_ticks: i64,
+        name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>>;
 
     /// `CheckFFmpegVersionAsync`: whether this ffmpeg can fingerprint, with
     /// each check's output.
@@ -862,6 +876,16 @@ impl FfmpegService for Ffmpeg {
         })
         .ok()?;
         parse_audio_streams(&out.stdout)
+    }
+
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        runtime_ticks: i64,
+        name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
+        chapters::probe(&self.ffprobe, path, (runtime_ticks, name_format), options).await
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -1447,6 +1471,9 @@ pub(crate) struct FakeFfmpeg {
     pub chromaprint: bool,
     /// The audio stream probe's streams (`None`: the probe fails).
     pub audio_streams: Option<Vec<AudioStream>>,
+    /// Each path's embedded chapters; a path absent here cannot be read.
+    pub embedded:
+        std::collections::HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -1521,6 +1548,17 @@ impl FfmpegService for FakeFfmpeg {
     ) -> Option<Vec<AudioStream>> {
         self.record(("audio_streams", path, 0.0, 0.0, 0, options));
         self.audio_streams.clone()
+    }
+
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        _runtime_ticks: i64,
+        _name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
+        self.record(("chapters", path, 0.0, 0.0, 0, options));
+        self.embedded.get(path).cloned()
     }
 
     async fn check(&self) -> FfmpegCheck {

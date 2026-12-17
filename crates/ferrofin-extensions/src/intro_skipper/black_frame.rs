@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use ferrofin_model::entities_media::ChapterInfo;
 use ferrofin_model::intro_skipper::AnalysisMode as Mode;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper as intro_store;
@@ -95,13 +96,13 @@ impl DetectSegmentsTask {
     /// result.
     pub(super) async fn legacy_black_frame_credits(
         &self,
-        entry: &QueuedEpisode,
+        (entry, chapters): (&QueuedEpisode, &[ChapterInfo]),
         search_start: &mut f64,
         config: &IntroSkipperConfig,
     ) -> Result<Option<(f64, f64)>, ProcessError> {
         let mut credits = None;
         if config.use_chapter_markers_black_frame {
-            credits = self.credits_from_chapters(entry, config).await?;
+            credits = self.credits_from_chapters(entry, chapters, config).await?;
         }
         if credits.is_none() {
             // A longer previous item's start can lie beyond this one's
@@ -133,12 +134,11 @@ impl DetectSegmentsTask {
     async fn credits_from_chapters(
         &self,
         entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
         config: &IntroSkipperConfig,
     ) -> Result<Option<(f64, f64)>, ProcessError> {
         let latest = entry.duration - f64::from(config.minimum_credits_duration);
-        let Some(start) = self
-            .item_chapters(entry.episode_id)
-            .await
+        let Some(start) = chapters
             .iter()
             .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
             .filter(|s| *s >= entry.credits_fingerprint_start && *s <= latest)
@@ -413,7 +413,6 @@ mod tests {
         #[case] expected: Option<(f64, f64)>,
         #[case] probes: &[f64],
     ) {
-        use crate::intro_skipper::tests::FakeChapters;
         let h = harness(&TWO_EPISODES, true, "{}", false).await;
         let fake = Arc::new(FakeFfmpeg {
             black_from: Some(black_from),
@@ -421,11 +420,15 @@ mod tests {
         });
         let task = DetectSegmentsTask {
             ffmpeg: Arc::clone(&fake) as Arc<dyn FfmpegService>,
-            chapters: Arc::new(FakeChapters(
-                chapters.iter().map(|start| ("", *start)).collect(),
-            )),
             ..h.task.clone()
         };
+        let chapters: Vec<ChapterInfo> = chapters
+            .iter()
+            .map(|start| ChapterInfo {
+                start_position_ticks: start * 10_000_000,
+                ..ChapterInfo::default()
+            })
+            .collect();
         let config = IntroSkipperConfig::default();
         let queued = task.queue(&config, None).await.expect("queue");
         let entry = QueuedEpisode {
@@ -435,7 +438,7 @@ mod tests {
             ..queued[0].1[0].clone()
         };
         assert_eq!(
-            task.credits_from_chapters(&entry, &config)
+            task.credits_from_chapters(&entry, &chapters, &config)
                 .await
                 .expect("probe"),
             expected

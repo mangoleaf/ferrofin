@@ -89,14 +89,16 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
 /// `ExclusionList`s as `<string>` entries, enums by name, a double, a
-/// `CacheFingerprints` turned off; and `12.0`'s `ScanTimeoutSeconds`,
-/// `e29a760`'s `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
-/// `UseHardwareDecoding`, `UseSettledSeasonChromaprintConsensus`,
+/// `CacheFingerprints` turned off, the recap chapter pattern it saved as its
+/// default, a legacy `ExcludeSeries` (12.0 dropped it, `f04deaa`); and
+/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `PreferredAudioLanguage`,
+/// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
+/// `UseEmbeddedChaptersForAnalysis`, `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen`,
 /// `EnhanceChapterCredits` and the playback settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <ExcludeSeries />
+  <ExcludeSeries>Old Show</ExcludeSeries>
   <SeriesExclusions>
     <string>Late Night, Live</string>
     <string>1999</string>
@@ -112,6 +114,8 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <UseHardwareDecoding>true</UseHardwareDecoding>
   <EnhanceChapterCredits>true</EnhanceChapterCredits>
+  <UseEmbeddedChaptersForAnalysis>true</UseEmbeddedChaptersForAnalysis>
+  <ChapterAnalyzerRecapPattern>(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)</ChapterAnalyzerRecapPattern>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
@@ -227,6 +231,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         serde_json::json!(["Late Night, Live", "1999"])
     );
     assert_eq!(intro["MovieExclusions"], serde_json::json!([]));
+    assert!(intro.get("ExcludeSeries").is_none(), "{intro}");
     assert_eq!(
         intro["PathExclusions"],
         serde_json::json!(["/media/tv/kids"])
@@ -235,6 +240,15 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
     assert_eq!(intro["EnhanceChapterCredits"], true);
+    assert_eq!(intro["UseEmbeddedChaptersForAnalysis"], true);
+    // The old default reads as 12.0's, as upstream's `UpgradeLegacyDefaults`.
+    assert!(
+        intro["ChapterAnalyzerRecapPattern"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(r"(^|[-\u2013\u2014|:.()\[\]])\s*(Recap")),
+        "{}",
+        intro["ChapterAnalyzerRecapPattern"]
+    );
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");

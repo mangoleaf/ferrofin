@@ -24,6 +24,10 @@
   "The timestamps field is required."
  ],
  "POST /FileTransformation/RegisterTransformation": [],
+ "POST /Intros/AnalysisOverrides/UpdateSeason": [
+  "request",
+  "The request field is required."
+ ],
  "POST /Intros/AnalyzerActions/UpdateSeason": [
   "request",
   "The request field is required."

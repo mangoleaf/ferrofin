@@ -245,7 +245,7 @@ pub struct Inner {
     /// composition root injects the database-backed one via
     /// [`AppState::with_intro_skipper_store`].
     pub intro_skipper: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
-    /// The Intro Skipper's analysis runtime (season rescans, the scan latch,
+    /// The Intro Skipper's analysis runtime (season rescans, the analysis queue,
     /// the detection cache). Defaults to a detached handle; the composition
     /// root injects the extension's via
     /// [`AppState::with_intro_skipper_analysis`].

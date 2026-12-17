@@ -108,12 +108,13 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// (`ScanTimeoutSeconds` (`6e0cb17`), `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
 /// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
-/// settings, `UseHardwareDecoding`, `UseLegacyBlackFrameAnalyzer` (`300a240`)
-/// for `UseAlternativeBlackFrameAnalyzer`, and `EnhanceChapterCredits`
-/// (`a3428a9`) where `12.0` declares it); `CacheFingerprints`, which `12.0`
-/// removed (PR 966), is not written.
+/// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// `b29a799`'s `FirstEpisodeIntroMode`, `UseLegacyBlackFrameAnalyzer`
+/// (`300a240`) for `UseAlternativeBlackFrameAnalyzer`, and
+/// `EnhanceChapterCredits` (`a3428a9`) where `12.0` declares it);
+/// `CacheFingerprints`, which `12.0` removed (PR 966), and the
+/// `ExcludeSeries` it dropped (`f04deaa`) are not written.
 const INTRO_SKIPPER: &[&str] = &[
-    "ExcludeSeries",
     "SeriesExclusions",
     "MovieExclusions",
     "PathExclusions",
@@ -139,6 +140,8 @@ const INTRO_SKIPPER: &[&str] = &[
     "AnalysisLengthLimit",
     "FullLengthChapters",
     "EnableSponsorBlockChapterDetection",
+    "UseEmbeddedChaptersForAnalysis",
+    "FirstEpisodeIntroMode",
     "SkipFirstEpisode",
     "SkipFirstEpisodeAnime",
     "AnimePreviewFromCreditsEnd",

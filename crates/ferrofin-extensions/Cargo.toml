@@ -28,6 +28,8 @@ ferrofin-common.workspace = true
 ferrofin-traits.workspace = true
 ferrofin-model.workspace = true
 ferrofin-naming.workspace = true
+# Embedded chapters are named as the server's probe names them (`is_time_span`).
+ferrofin-providers.workspace = true
 ferrofin-db.workspace = true
 # The Ferrofin plugin's version: the server's release (`build_version`).
 ferrofin-health.workspace = true
