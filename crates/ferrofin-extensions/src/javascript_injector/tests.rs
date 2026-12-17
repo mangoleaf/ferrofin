@@ -99,7 +99,7 @@ fn the_settings_page_has_the_logo_checkbox_after_the_external_urls_block() {
         between.matches("</div>").count(),
         "inserted after the anchor's block closed: {between}"
     );
-    assert!(html.contains("<span>Replace Jellyfin logo</span>"));
+    assert!(html.contains("<span>Use Ferrofin branding</span>"));
     let vendored = String::from_utf8(vendored("configPage.html")).expect("utf-8");
     assert!(!vendored.contains("ferrofinReplaceLogoCheckbox"));
 }
@@ -1087,4 +1087,259 @@ fn the_third_party_notices_name_the_vendored_editor_releases() {
             assert!(text.contains(release), "{notices} does not name {release}");
         }
     }
+}
+
+/// jellyfin-web 12.4's 108 translation files, by the name its build gives
+/// them at the web root.
+const TRANSLATION_FILES: &str = include_str!("testdata/jellyfin-web-12.4-translation-files.txt");
+
+/// jellyfin-web 12.4's `manifest.json`, as its build ships it.
+const MANIFEST: &str = include_str!("testdata/jellyfin-web-12.4-manifest.json");
+
+const EN_US: &str = "en-us-json.45f09214281c189457b1.chunk.js";
+
+/// A translation file holding `members`, in the wrapper of jellyfin-web
+/// 12.4's `en-us` file.
+fn translation_file(members: &[&str]) -> String {
+    format!(
+        r#""use strict";(self.webpackChunk=self.webpackChunk||[]).push([[79754],{{20233:function(e){{e.exports=JSON.parse('{{{}}}')}}}}]);"#,
+        members.join(",")
+    )
+}
+
+/// Members cut from jellyfin-web 12.4's translation files.
+const RESTART_EN: &str = r#""MessageConfirmRestart":"Are you sure you wish to restart Jellyfin?""#;
+const WIZARD_EN: &str = r#""WizardCompleted":"That\'s all we need for now. Jellyfin has begun collecting information about your media library. Check out some of our apps, and then click <b>Finish</b> to view the <b>Dashboard</b>.""#;
+const PROXIES_EN: &str = r#""KnownProxiesHelp":"Comma separated list of IP addresses or hostnames of known proxies used when connecting to your Jellyfin instance. This is required to make proper use of \'X-Forwarded-For\' headers. Requires a reboot after saving.""#;
+const ENCODING_EN: &str = r#""EncodingFormatHelp":"Select the video encoding that Jellyfin should transcode to. Jellyfin will use software encoding when hardware acceleration for the selected format is not available. H264 encoding will always be enabled.""#;
+const LANGUAGE_EN: &str =
+    r#""LabelDisplayLanguageHelp":"Translating Jellyfin is an ongoing project.""#;
+const RESTART_HU: &str =
+    r#""MessageConfirmRestart":"Biztosan újra szeretnéd indítani a Jellyfint?""#;
+const RESTART_EL: &str = r#""MessageConfirmRestart":"Είστε βέβαιοι ότι θέλετε να κάνετε επανεκκίνηση του διακομιστή Jellyfin;""#;
+const SHUTDOWN_EL: &str = r#""MessageConfirmShutdown":"Είστε βέβαιοι ότι θέλετε να κάνετε τερματισμό λειτουργίας του διακομιστή Jellyfin;""#;
+const RESTART_SERVER_FI: &str =
+    r#""PleaseRestartServerName":"Käynnistä Jellyfin uudelleen palvelimella \\"{0}\\".""#;
+const LANGUAGE_FI: &str = r#""LabelDisplayLanguageHelp":"Jellyfin-käännös on jatkuva projekti.""#;
+const SERVER_URI_JA: &str = r#""LabelPublishedServerUriHelp":"インターフェースまたはクライアントのIPアドレスに基づいて、Jellyfinが使用するURIを上書きします。例：internal=http://jellyfin.example.com、external=https://jellyfin.example.com、all=https://jellyfin.example.com""#;
+const WELCOME_BG: &str = r#""WelcomeToProject":"Добре дошли в Джелифин!""#;
+const END_SESSION_EN: &str =
+    r#""ConfirmEndPlayerSession":"Would you like to shut Jellyfin down on {0}?""#;
+
+/// D4: every `en-us` key of jellyfin-web 12.4 whose text names Jellyfin, but
+/// `LabelDisplayLanguageHelp` (Jellyfin's translation project) and
+/// `ConfirmEndPlayerSession` (the app on another device).
+#[test]
+fn the_branded_keys_are_the_nineteen_naming_the_server() {
+    assert_eq!(
+        branding::KEYS,
+        [
+            "AllowStreamSharingHelp",
+            "EncodingFormatHelp",
+            "ErrorAddingMediaPathToVirtualFolder",
+            "ErrorDeletingItem",
+            "ErrorDeletingLyrics",
+            "KnownProxiesHelp",
+            "LabelAutomaticDiscoveryHelp",
+            "LabelPublishedServerUriHelp",
+            "MessageChromecastConnectionError",
+            "MessageConfirmRestart",
+            "PlaybackErrorPlaceHolder",
+            "PleaseRestartServerName",
+            "ServerRestartNeededAfterPluginInstall",
+            "UnsupportedPlayback",
+            "UserProfilesIntro",
+            "WelcomeToProject",
+            "WizardCompleted",
+            "WriteAccessRequired",
+            "XmlTvPathHelp",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_manifest_and_every_translation_file_of_jellyfin_web_12_4_are_branded() {
+    let (service, _plugins, _dir) = service(true).await;
+    let names: Vec<&str> = TRANSLATION_FILES.lines().collect();
+    assert_eq!(names.len(), 108);
+    for name in names {
+        assert!(service.brands_web_file(name), "{name}");
+    }
+    assert!(service.brands_web_file("manifest.json"));
+}
+
+/// Real names of jellyfin-web 12.4's other files, and look-alikes.
+#[rstest]
+#[case::index("index.html")]
+#[case::config("config.json")]
+#[case::named_chunk("home-tsx.25a4fd1c984aa5b76be0.chunk.js")]
+#[case::short_named_chunk("books.96e593ba973fe926f820.chunk.js")]
+#[case::numbered_chunk("98481.d650f8eccb32c6a403d9.chunk.js")]
+#[case::stylesheet("98481.033e6959b8ca2bb863d3.css")]
+#[case::licence("95454.2f31dcf488e75e8ef5af.chunk.js.LICENSE.txt")]
+#[case::logo("touchicon.f5bbb798cb2c65908633.png")]
+#[case::under_a_directory("assets/en-us-json.45f09214281c189457b1.chunk.js")]
+#[case::manifest_under_a_directory("themes/manifest.json")]
+#[case::short_hash("en-us-json.45f09214281c189457b.chunk.js")]
+#[case::upper_case_hash("en-us-json.45F09214281C189457B1.chunk.js")]
+#[case::root("")]
+#[tokio::test]
+async fn any_other_web_file_is_not_branded(#[case] path: &str) {
+    let (service, _plugins, _dir) = service(true).await;
+    assert!(!service.brands_web_file(path), "{path}");
+}
+
+/// B3: each `Jellyfin` in the listed keys' values becomes `Ferrofin`, a
+/// declined form keeping its ending; escapes, other keys, lower-case
+/// `jellyfin` and the file's length are left as they were.
+#[rstest]
+#[case::english(
+    &[RESTART_EN, WIZARD_EN, PROXIES_EN, ENCODING_EN, LANGUAGE_EN],
+    &[
+        r#""MessageConfirmRestart":"Are you sure you wish to restart Ferrofin?""#,
+        r#""WizardCompleted":"That\'s all we need for now. Ferrofin has begun collecting information about your media library. Check out some of our apps, and then click <b>Finish</b> to view the <b>Dashboard</b>.""#,
+        r#""KnownProxiesHelp":"Comma separated list of IP addresses or hostnames of known proxies used when connecting to your Ferrofin instance. This is required to make proper use of \'X-Forwarded-For\' headers. Requires a reboot after saving.""#,
+        r#""EncodingFormatHelp":"Select the video encoding that Ferrofin should transcode to. Ferrofin will use software encoding when hardware acceleration for the selected format is not available. H264 encoding will always be enabled.""#,
+        LANGUAGE_EN,
+    ],
+)]
+#[case::declined(&[RESTART_HU], &[r#""MessageConfirmRestart":"Biztosan újra szeretnéd indítani a Ferrofint?""#])]
+#[case::greek(
+    &[RESTART_EL, SHUTDOWN_EL],
+    &[r#""MessageConfirmRestart":"Είστε βέβαιοι ότι θέλετε να κάνετε επανεκκίνηση του διακομιστή Ferrofin;""#, SHUTDOWN_EL],
+)]
+#[case::escaped_quote(
+    &[RESTART_SERVER_FI, LANGUAGE_FI],
+    &[r#""PleaseRestartServerName":"Käynnistä Ferrofin uudelleen palvelimella \\"{0}\\".""#, LANGUAGE_FI],
+)]
+#[case::lower_case_host(
+    &[SERVER_URI_JA],
+    &[r#""LabelPublishedServerUriHelp":"インターフェースまたはクライアントのIPアドレスに基づいて、Ferrofinが使用するURIを上書きします。例：internal=http://jellyfin.example.com、external=https://jellyfin.example.com、all=https://jellyfin.example.com""#],
+)]
+#[case::past_an_escaped_quote(
+    &[r#""PleaseRestartServerName":"Restart Jellyfin on \\"{0}\\" so Jellyfin applies it.""#, LANGUAGE_EN],
+    &[r#""PleaseRestartServerName":"Restart Ferrofin on \\"{0}\\" so Ferrofin applies it.""#, LANGUAGE_EN],
+)]
+#[case::up_to_an_escaped_backslash(
+    &[r#""WriteAccessRequired":"Jellyfin needs C:\\\\""#, LANGUAGE_EN],
+    &[r#""WriteAccessRequired":"Ferrofin needs C:\\\\""#, LANGUAGE_EN],
+)]
+fn a_translation_file_names_ferrofin_in_the_listed_keys(
+    #[case] members: &[&str],
+    #[case] branded: &[&str],
+) {
+    let file = translation_file(members);
+    let rebranded = branding::rebrand(EN_US, &file).expect("rebranded");
+    assert_eq!(rebranded, translation_file(branded));
+    assert_eq!(rebranded.len(), file.len());
+}
+
+/// B4: a file whose listed keys name no Jellyfin in Latin letters goes out as
+/// it is.
+#[rstest]
+#[case::other_script(translation_file(&[WELCOME_BG]))]
+#[case::keys_not_listed(translation_file(&[LANGUAGE_EN, SHUTDOWN_EL]))]
+#[case::the_app_on_another_device(translation_file(&[END_SESSION_EN]))]
+#[case::a_key_inside_a_value(translation_file(&[
+    r#""ConfirmDeleteItem":"\\"MessageConfirmRestart\\":\\"Jellyfin""#
+]))]
+#[case::object_literal(
+    r#""use strict";(self.webpackChunk=self.webpackChunk||[]).push([[15467],{65544:function(e){e.exports={}}}]);"#.to_owned()
+)]
+#[case::not_a_translation_file("Jellyfin".to_owned())]
+#[case::a_value_never_closed(r#"e.exports=JSON.parse('{"WelcomeToProject":"Welcome to Jellyfin!"#.to_owned())]
+#[case::ending_in_a_lone_backslash(r#"e.exports=JSON.parse('{"WelcomeToProject":"Jellyfin\"#.to_owned())]
+fn a_translation_file_with_nothing_to_rename_is_left_alone(#[case] file: String) {
+    assert_eq!(branding::rebrand(EN_US, &file), None);
+}
+
+/// B2: the installed app's name and short name say Ferrofin; every other byte
+/// is as shipped.
+#[test]
+fn the_manifest_names_ferrofin_and_keeps_the_rest() {
+    let branded = branding::rebrand("manifest.json", MANIFEST).expect("rebranded");
+    assert_eq!(
+        branded,
+        MANIFEST
+            .replace(r#""name": "Jellyfin""#, r#""name": "Ferrofin""#)
+            .replace(r#""short_name": "Jellyfin""#, r#""short_name": "Ferrofin""#)
+    );
+    let mut expected: serde_json::Value = serde_json::from_str(MANIFEST).expect("json");
+    expected["name"] = json!("Ferrofin");
+    expected["short_name"] = json!("Ferrofin");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&branded).expect("json"),
+        expected
+    );
+    assert_eq!(branding::rebrand("manifest.json", &branded), None, "done");
+}
+
+/// Saves the "Use Ferrofin branding" switch.
+async fn save_branding(plugins: &Arc<dyn PluginManager>, on: bool) {
+    let config = json!({ "CustomJavaScripts": [], "ReplaceJellyfinLogo": on });
+    plugins
+        .set_plugin_configuration(EXTENSION_ID, serde_json::to_vec(&config).expect("json"))
+        .await
+        .expect("save");
+}
+
+/// B1, B6: while the plugin is enabled and the switch on, the page's title
+/// and application name say Ferrofin and the loader still goes in; with the
+/// switch off they say Jellyfin and the loader goes in; disabled, the page is
+/// left alone.
+#[tokio::test]
+async fn the_page_shell_names_ferrofin_while_branding_is_on() {
+    let (service, plugins, _dir) = wired_service();
+    let page = r#"<html><head><meta name="application-name" content="Jellyfin"><title>Jellyfin</title></head><body></body></html>"#;
+    let branded = service.rewrite_index(page).await.expect("enabled");
+    assert!(
+        branded.starts_with(r#"<html><head><meta name="application-name" content="Ferrofin"><title>Ferrofin</title></head><body>"#),
+        "{branded}"
+    );
+    assert!(branded.contains("public.js?v="), "{branded}");
+    assert!(!branded.contains("Jellyfin"), "{branded}");
+
+    save_branding(&plugins, false).await;
+    let unbranded = service.rewrite_index(page).await.expect("loader");
+    assert!(unbranded.starts_with(page.trim_end_matches("</body></html>")));
+    assert!(unbranded.contains("public.js?v="), "{unbranded}");
+
+    save_branding(&plugins, true).await;
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.rewrite_index(page).await, None);
+}
+
+/// B6: the web files are rebranded while the plugin is enabled and the switch
+/// on, from a fresh configuration on; each save and each change of the
+/// enabled flag applies at the next request.
+#[tokio::test]
+async fn the_web_files_follow_the_switch_and_the_enabled_flag() {
+    let (service, plugins, _dir) = wired_service();
+    let file = translation_file(&[RESTART_EN]);
+    let branded = translation_file(&[
+        r#""MessageConfirmRestart":"Are you sure you wish to restart Ferrofin?""#,
+    ]);
+    let rebranded = |on: bool| {
+        let service = Arc::clone(&service);
+        let (file, branded) = (file.clone(), branded.clone());
+        async move {
+            let chunk = service.rebrand_web_file(EN_US, &file).await;
+            let manifest = service.rebrand_web_file("manifest.json", MANIFEST).await;
+            assert_eq!(chunk, on.then_some(branded));
+            assert_eq!(manifest.is_some(), on);
+        }
+    };
+    rebranded(true).await;
+    assert_eq!(
+        service.rebrand_web_file("index.html", "Jellyfin").await,
+        None
+    );
+    save_branding(&plugins, false).await;
+    rebranded(false).await;
+    save_branding(&plugins, true).await;
+    rebranded(true).await;
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    rebranded(false).await;
+    plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
+    rebranded(true).await;
 }

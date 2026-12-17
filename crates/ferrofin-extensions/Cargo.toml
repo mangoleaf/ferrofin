@@ -53,6 +53,8 @@ rand.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The Intro Skipper support bundle lists the settings in declaration order.
+indexmap.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
 

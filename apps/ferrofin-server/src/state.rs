@@ -210,9 +210,11 @@ fn num_cpus_for_analysis() -> usize {
 const PACKAGE_NAME: &str = "ferrofin-server";
 
 /// The OpenSubtitles plugin's settings before an admin saves them; the export
-/// reads them too.
+/// reads them too. `CredentialsInvalid` is the plugin's own: the provider sets
+/// it when the API refuses the account, and clears it when a login check of
+/// that account works; a save that leaves it out clears it too.
 pub(crate) const OPENSUBTITLES_DEFAULT_CONFIG: &[u8] =
-    br#"{"ApiKey":"","Username":"","Password":""}"#;
+    br#"{"ApiKey":"","Username":"","Password":"","CredentialsInvalid":false}"#;
 
 /// The assembled application state plus the handles the composition root still
 /// needs after wiring (the concrete host, to flip its startup flag and drive
@@ -2276,7 +2278,8 @@ pub async fn build_app_state(
     // injection) so the OpenSubtitles subtitle provider can read its
     // dashboard-managed credentials through it. The OpenSubtitles plugin is
     // registered so it appears in the dashboard and its `{ApiKey,Username,
-    // Password}` config is settable via `POST /Plugins/{id}/Configuration`.
+    // Password,CredentialsInvalid}` config is settable via
+    // `POST /Plugins/{id}/Configuration`.
     let mut registered_plugins = vec![
         ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
@@ -2470,8 +2473,10 @@ pub async fn build_app_state(
     if let Some(endpoint) = &config.provider_endpoints.opensubtitles {
         opensubtitles = opensubtitles.with_base_url(endpoint);
     }
+    let opensubtitles = Arc::new(opensubtitles);
+    subscribe_opensubtitles(&event_bus, &opensubtitles);
     let subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
-        vec![Arc::new(opensubtitles)];
+        vec![opensubtitles];
     let subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> = Arc::new(
         FerrofinSubtitleManager::new(
             db.clone(),
@@ -2561,15 +2566,26 @@ pub async fn build_app_state(
     let javascript_injector: Arc<
         dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
     > = javascript_injector_service;
+    // What the Intro Skipper's hardware decode reads when a scan starts; the
+    // sessions join once they are built, below.
+    let hardware_gates = Arc::new(
+        ferrofin_extensions::ffmpeg::hardware::ServerHardwareGates::new(
+            Arc::clone(&config_trait),
+            Arc::new(ffmpeg.capabilities.clone()),
+        ),
+    );
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
         plugins: Arc::clone(&plugins),
         fingerprinter,
-        ffmpeg: Arc::new(ferrofin_extensions::ffmpeg::Ffmpeg::new(
-            ffmpeg.ffmpeg.to_string_lossy(),
-            ffmpeg.ffprobe.to_string_lossy(),
-        )),
+        ffmpeg: Arc::new(
+            ferrofin_extensions::ffmpeg::Ffmpeg::new(
+                ffmpeg.ffmpeg.to_string_lossy(),
+                ffmpeg.ffprobe.to_string_lossy(),
+            )
+            .with_hardware_decode(Arc::clone(&hardware_gates) as _),
+        ),
         cache_dir: cache_root.child("extensions"),
         merge_versions: Arc::clone(&merge_versions),
         intro_skipper: Arc::clone(&intro_skipper),
@@ -2977,6 +2993,7 @@ pub async fn build_app_state(
         ),
     )));
     let sessions: Arc<dyn ferrofin_traits::session::SessionManager> = sessions_impl;
+    hardware_gates.set_sessions(Arc::clone(&sessions));
     // Every user-data save but a progress report reaches the user's sessions
     // as a batched `UserDataChanged` (upstream's `UserDataChangeNotifier`).
     user_data_impl.set_user_data_changed_sink(Arc::new(
@@ -3850,6 +3867,28 @@ fn parallel_image_encoding_limit(setting: i32, processors: u32) -> usize {
         .unwrap_or_else(|| usize::try_from(processors).unwrap_or(1).max(1))
 }
 
+/// Tells the OpenSubtitles provider of every save of its plugin's settings,
+/// as `OpenSubtitlesPlugin`'s `ConfigurationChanged` handler tells the
+/// downloader: its login and login backoff are dropped.
+fn subscribe_opensubtitles(
+    bus: &FerrofinEventManager,
+    provider: &Arc<ferrofin_providers::OpenSubtitlesProvider>,
+) {
+    let provider = Arc::clone(provider);
+    bus.subscribe(
+        ferrofin_core::plugin_manager::PLUGIN_CONFIGURATION_CHANGED,
+        Arc::new(move |payload: &str| {
+            let id = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|v| uuid::Uuid::parse_str(v.get("Id")?.as_str()?).ok());
+            if id == Some(ferrofin_providers::opensubtitles::PLUGIN_ID) {
+                provider.configuration_changed();
+            }
+            ferrofin_core::event_manager::consumer_done()
+        }),
+    );
+}
+
 /// Feeds the Intro Skipper's automatic analysis from the event bus (its
 /// `Entrypoint` subscribes to `ILibraryManager.ItemAdded`/`ItemUpdated`/
 /// `ItemRemoved`, `ITaskManager.TaskCompleted` and the plugin's
@@ -4288,12 +4327,6 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(format!("settings {plugin_id}"));
-        }
-        async fn support_bundle(&self) -> String {
-            String::new()
-        }
-        fn operating_system(&self) -> String {
-            String::new()
         }
         async fn create_or_replace_segment(
             &self,

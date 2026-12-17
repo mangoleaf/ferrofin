@@ -806,6 +806,14 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
         "/JavaScriptInjector/private.js",
         "javascript-injector",
     ),
+    // Intro Skipper 12.0's routes outside the contract (see
+    // handlers::intro_skipper). Upstream's `DisabledItems` GET names the
+    // segment `{SeasonId}`; the router binds one name per path.
+    ("get", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("put", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
+    ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),
@@ -8053,10 +8061,17 @@ pub const VERIFIED: &[Verified] = &[
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
-               v25 @ 60d2c74d: an account's Login first, sharing the downloads' session, and \
-               no login with an account the API refused (CredentialsInvalid: a 401, or a 400 \
-               for an e-mail username); an automated search's [] without a login or with the \
-               quota spent; the [] for an episode without its numbers or series name and for \
+               v25 @ 60d2c74d, with its login at 3e1ea64: OpenSubtitlesAuthenticator's \
+               GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
+               minutes before its exp, or for 23 hours when that is not more than 5 minutes \
+               away; no login with an account marked CredentialsInvalid or within a failed \
+               login's backoff; OnLoginFailed: a 401, or a 400 for an e-mail username, saves \
+               CredentialsInvalid to the plugin's settings and logs at error, a 426 changes \
+               nothing, any other failure or a reply without a token waits 1 minute << \
+               min(failures - 1, 10), at most an hour, logged at error; ConfigurationChanged's \
+               Reset on every save of the settings; an automated search's [] without a login \
+               (logged at debug) or with the quota spent, a manual one searching without a \
+               login; the [] for an episode without its numbers or series name and for \
                a video without a path; \
                GetLanguage's zh-CN and pt-PT checked against the /infos/languages list, read \
                once, a regioned code falling back to its language and no search for a language \
@@ -8068,16 +8083,13 @@ pub const VERIFIED: &[Verified] = &[
                file's id, with ProviderName \"Open Subtitles\" (the plugin's Name, also the \
                fetcher name DisabledSubtitleFetchers and SubtitleFetcherOrder hold), Release, \
                Comments, Ratings, UploadDate, Fps and the machine and AI translation flags)",
-        date: "2026-11-14",
+        date: "2026-12-17",
         divergences: &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
          (owner decision).",
-            "OpenSubtitles keeps an account the API refused (CredentialsInvalid) only until the \
-         server restarts, the account changes or a login with it succeeds (the settings page's \
-         validation included), and a download still tries to log in with it; \
-         the plugin saves the flag to its configuration until its settings page validates new \
-         credentials, and fails such a download at once (Unable to login). Fix path: gl-2106.",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
             "The 401 (no or bad token), 403 (no subtitle management) and 404 bodies are \
          Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -8123,9 +8135,16 @@ pub const VERIFIED: &[Verified] = &[
                passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
                a FormatException and the file id int.Parse's FormatException or \
                OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
-               401; POST /download with file_id and sub_format, the Api-Key, the bearer token \
-               and Accept */*, sent again once after a 401 with a fresh login \
-               (SendAuthenticatedAsync); a 406 with no downloads left RateLimitExceeded with \
+               401, and GetLoginAsync's null (as on the subtitle search: credentials marked \
+               invalid, a backoff, a failed login) \"Unable to login to OpenSubtitles\", a \
+               401; POST /download with file_id and sub_format, the \
+               Api-Key, the bearer token and Accept */*, sent again once after a 401 with a \
+               fresh login, logged at info, the rejected token dropped unless a newer one \
+               replaced it, and a second 401 saving CredentialsInvalid and failing \
+               \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+               settings\", a 401 (SendAuthenticatedAsync); the quota's reset time kept on the \
+               login, so a fresh login reads it again; a 406 with no downloads left \
+               RateLimitExceeded with \
                the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
                with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
                header for a blank one; a reply that does not parse ApiResponse's \
@@ -8138,7 +8157,7 @@ pub const VERIFIED: &[Verified] = &[
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
                (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
                IsHearingImpaired (-sdh) from the id)",
-        date: "2026-12-16",
+        date: "2026-12-17",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
@@ -8166,13 +8185,8 @@ pub const VERIFIED: &[Verified] = &[
             "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
          RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
          (owner decision).",
-            "OpenSubtitles: a second 401 from /download is a generic Invalid response and leaves \
-         the account usable, where the plugin marks the credentials invalid and fails with \
-         \"OpenSubtitles rejected the login, please check the credentials in the plugin \
-         settings\"; a failed login fails with its own status, where the plugin's null login \
-         fails with \"Unable to login to OpenSubtitles\" (also at once for an account it \
-         marked invalid, with no login tried); and the re-login is logged at debug, the \
-         plugin's at info. Fix path: gl-2106.",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
             "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
          shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
          ApiBackoff pace and stop them. Fix path: gl-2107.",
@@ -8209,9 +8223,16 @@ pub const VERIFIED: &[Verified] = &[
                passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
                a FormatException and the file id int.Parse's FormatException or \
                OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
-               401; POST /download with file_id and sub_format, the Api-Key, the bearer token \
-               and Accept */*, sent again once after a 401 with a fresh login \
-               (SendAuthenticatedAsync); a 406 with no downloads left RateLimitExceeded with \
+               401, and GetLoginAsync's null (as on the subtitle search: credentials marked \
+               invalid, a backoff, a failed login) \"Unable to login to OpenSubtitles\", a \
+               401; POST /download with file_id and sub_format, the \
+               Api-Key, the bearer token and Accept */*, sent again once after a 401 with a \
+               fresh login, logged at info, the rejected token dropped unless a newer one \
+               replaced it, and a second 401 saving CredentialsInvalid and failing \
+               \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+               settings\", a 401 (SendAuthenticatedAsync); the quota's reset time kept on the \
+               login, so a fresh login reads it again; a 406 with no downloads left \
+               RateLimitExceeded with \
                the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
                with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
                header for a blank one; a reply that does not parse ApiResponse's \
@@ -8227,7 +8248,7 @@ pub const VERIFIED: &[Verified] = &[
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-12-16",
+        date: "2026-12-17",
         divergences: &[
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
          reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
@@ -8254,13 +8275,8 @@ pub const VERIFIED: &[Verified] = &[
             "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
          RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
          (owner decision).",
-            "OpenSubtitles: a second 401 from /download is a generic Invalid response and leaves \
-         the account usable, where the plugin marks the credentials invalid and fails with \
-         \"OpenSubtitles rejected the login, please check the credentials in the plugin \
-         settings\"; a failed login fails with its own status, where the plugin's null login \
-         fails with \"Unable to login to OpenSubtitles\" (also at once for an account it \
-         marked invalid, with no login tried); and the re-login is logged at debug, the \
-         plugin's at info. Fix path: gl-2106.",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
             "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
          shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
          ApiBackoff pace and stop them. Fix path: gl-2107.",
@@ -10353,6 +10369,19 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
      waits keeps its files, as on DELETE /Videos/ActiveEncodings; upstream deletes them. \
      Jellyfin bug not ported (gl-1876).",
 ];
+
+/// The OpenSubtitles login's divergences, on the search and both download rows.
+const OPENSUBTITLES_MARKED_ACCOUNT: &str = "OpenSubtitles: an account the API refuses is \
+     marked CredentialsInvalid only while the plugin's settings still name it; the plugin marks \
+     whatever its settings hold by then, so a refusal answered after a save naming another \
+     account marks that one. Plugin race not ported.";
+
+/// See [`OPENSUBTITLES_MARKED_ACCOUNT`].
+const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \
+     (POST /Jellyfin.Plugin.OpenSubtitles/ValidateLoginInfo) that works clears CredentialsInvalid \
+     while the plugin's settings name the account it checked, as it cleared Ferrofin's refusal \
+     before the mark was saved; the plugin's check leaves the mark to its settings page's save \
+     (owner rule 2026-11-11: parity never removes working behaviour).";
 
 /// An activity entry whose template is malformed in the server UI culture
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in

@@ -19,7 +19,7 @@ Conventions:
 |---|---|---|---|---|
 | Intro Skipper | https://github.com/intro-skipper/intro-skipper | `db09359` | 10.11/prerelease | ported |
 | File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `2dd4279` | 3.0.0.0 | ported |
-| Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `e6f58d6` | 12.0.0 | ported |
+| Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `49ae79e` | 12.0.1 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 | JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
 
@@ -45,7 +45,8 @@ compare with.
     (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
     test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
-    `FFmpegOutputParser`), `fingerprint.rs` (Chromaprint);
+    `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
+    `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
@@ -60,19 +61,54 @@ compare with.
   chapters, black frames, credit scenes, recaps, anime previews), silence and
   keyframe snapping, `ProbeAudioDuration`, `ProcessPriority`/`ProcessThreads`,
   the detection cache, the Clean Intro Skipper Cache task, automatic analysis
-  (`Entrypoint`) and `AnalyzeAgain`, `MediaSegmentsFirstEpisodeFilter`, the task
-  identities and the support bundle. The upstream xUnit suites are
-  transliterated beside the code they test.
-- Ported from `12.0` ahead of the pin (the re-base on `12.0` moves the pin in
-  its last phase): each ffmpeg filter scan names its `blackframe`, `showinfo`
-  or `metadata` instance with a token drawn per scan and reads only that
-  instance's lines, and `blackdetect` intervals are clipped to the probed range
-  when read (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw, can
-  then forge no black frame, keyframe or keyframe visual, nor an interval
-  outside the range. `silencedetect` and `blackdetect` log under their class
-  names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
-  Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
-  decode arrives with the `12.0` credits analyzer.
+  (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
+  support bundle. The upstream xUnit suites are transliterated beside the code
+  they test.
+- Ported from `12.0` ahead of the pin (`e29a760`; the re-base on `12.0` moves
+  the pin in its last phase, with the settings page):
+  - the analysis hash model (`2c676a2` PR 948's hash and queue parts, `6dd8c2e`
+    PR 965, `9080fbc` PR 1163, `36faf99` PR 1208): `AnalyzeAgain` is gone and
+    each season's per-mode hash alone decides, with 12.0's Credits (`v3`,
+    `minRegion`) and Preview (`v2`, `animePreview`) inputs, action `None`
+    recorded, an empty hash read as never analysed, Chromaprint availability
+    invalidating upward only, the queue reasons logged, and the Silence and
+    BlackInterval cache keys. 12.0's later hash changes arrive with the
+    features they describe: the credits pass (which freezes Credits' `prefer`,
+    `pct` and `minRegion` at the defaults and moves to
+    `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end and cold-open
+    tokens, the audio stream choice, subtitles, the chapter source, season
+    overrides and the newer detection-cache versions (the per-mode playback
+    offsets came with the playback settings, below);
+  - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
+    instance with a token drawn per scan and reads only that instance's lines,
+    and `blackdetect` intervals are clipped to the probed range, in media time,
+    when read (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw,
+    can then forge no black frame, keyframe or keyframe visual, nor an interval
+    outside the range. `silencedetect` and `blackdetect` log under their class
+    names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
+    Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
+    decode arrives with the `12.0` credits analyzer;
+  - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
+    deletes automatic segments only and keeps what a user entered (PR 1091); a
+    mode erase empties the mode's analysed lists with its segments, so the next
+    pass detects it again; a disabled item still serves its user-provided
+    segments (`1390a29`, `GetServableSegmentsAsync`); the editor's delete of
+    another provider's segment leaves the plugin's own (`8d2b7a5`); and
+    disabled items through `GET /Intros/DisabledItems/{SeasonId}` and
+    `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
+    `/Intros/DisabledEpisodes/*` routes keep answering over the same flags;
+  - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
+    `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
+    the recap black-frame scan and the black interval probe decode H.264 and
+    HEVC on the hardware the server's playback uses, in the formats upstream
+    measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
+    hardware only while the server's ffmpeg lists the hwaccel and no session
+    transcodes video, probes the file's video stream first, adds `-xerror`, and
+    a hardware run that fails to start or exits nonzero is thrown away and run
+    again in software;
+  - a process that exits nonzero is logged at debug (`02be00a`), and a
+    Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
+    (`98ee6e3`).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -93,14 +129,32 @@ compare with.
     for the settings file on 2026-11-24, gl-1935).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
-    results are analysed again with it.
+    results are analysed again with it. The hash is per season and mode
+    (`10.11`'s model, which PR 947 changed as PR 948 changed 12.0's
+    per-episode records); the plugin's records are not imported (Storage),
+    so a hash only has to agree with Ferrofin's own.
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
     when neither exists.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
-    hash (upstream's Credits hash lets the Preview pass delete it for good);
-    Matroska `DURATION` tags parse at any fraction length (.NET's `TimeSpan`
-    stops at seven digits); a changed file is analysed again (below).
+    hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
+    12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
+    `CreditsDerived` provenance the Preview pass leaves alone, which needs the
+    provenance store not ported yet). The Preview hash carries `animePreview`
+    (PR 948), so turning the setting off retires these previews; a changed
+    file is analysed again (below).
+  - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
+    2026-08-26): under AMF and VideoToolbox, which upstream decodes through
+    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan is
+    still `db09359`'s two runs (black frames, then visuals) until the `12.0`
+    keyframe analyzer brings the page pipe; each run decodes on hardware and,
+    on a 10-bit 4:2:0 source, converts through `yuv420p10le` first, as the
+    pipe does. The video stream is probed for each scan (upstream: once per
+    pass). A failed hardware run warns once per run of the server and is
+    logged at debug after that (upstream: information, per file). No ffmpeg
+    run has a timeout yet (`ScanTimeoutSeconds` arrives with the failures
+    phase), so a hardware run that hangs is not cut off and run again in
+    software until then, as upstream's `DecodeAsync` does.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -119,6 +173,25 @@ compare with.
     detection keeps the end; an invalid or runaway chapter pattern matches
     nothing, reported once per pattern (upstream fails the pass); a negative
     adjustment window is logged once, not per segment.
+  - **Disabled items:** the flag is kept with the item's season, as 10.11's
+    `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
+    it by the item alone: `PUT` stores it under the item's season, `DELETE`
+    and a re-include clear it under every season, and the served segments and
+    `GET /Intros/DisabledItems` ask by item. A toggle republishes the item at once, even with
+    `UpdateMediaSegments` off, as 10.11's route did; 12.0 journals it and
+    answers `202` until the setting is turned on (there is no journal here).
+    `GET /Intros/DisabledItems/{SeasonId}` reads the episodes
+    `GET /Intros/Show/{SeriesId}/{SeasonId}` lists.
+  - **Chromaprint check** (PR 1208): upstream probes ffmpeg for every pass and
+    skips a pass whose probe is inconclusive. Here the fingerprinter is chosen
+    once at startup, so a pass without one checks ffmpeg first and is skipped
+    when the check leaves Chromaprint's absence open: ffmpeg now lists the
+    `chromaprint` muxer (the startup probe failed; a restart picks it up), or a
+    probe fails after `-version` answered. An ffmpeg that cannot report its
+    version settles it, so a server without ffmpeg still analyses chapters,
+    as before. A skipped scheduled pass is logged, not failed, so the Media
+    Segment Scan still runs its providers; a skipped automatic run keeps its
+    seasons for the next run without restarting the timer.
   - **Concurrency:** the clean task holds the one-pass latch (upstream takes no
     lock and can delete segments a concurrent pass just stored).
   - **Automatic analysis:** library changes arrive through the event bus (D8),
@@ -127,9 +200,26 @@ compare with.
   - **Media Segment Scan** (`TaskExtractMediaSegments`) runs detection (D5),
     then every registered segment provider — the plugin's `SegmentProvider`
     publishing what detection stored, as upstream's scan runs it.
-  - **Support bundle:** the version line also names Ferrofin's; the ffmpeg
-    checks run when the bundle is asked for (upstream: at start); the bundle
-    names the Chromaprint backend. The queue counts come from the last
+  - **Support bundle** (12.0's sections, `GET /IntroSkipper/SupportBundle/Json`
+    and its Markdown on `GET /IntroSkipper/SupportBundle`, PR 919, PR 1003,
+    PR 1105): the Jellyfin version line also names Ferrofin's; the plugin
+    version has no commit suffix; "Runtime" names Rust and the target
+    (`linux-x86_64`) for .NET's framework and runtime identifier; the overview
+    also names the Chromaprint backend; "File Transformation plugin" says
+    installed when the plugin manager lists the compiled-in extension. The
+    ffmpeg checks run when the bundle is asked for (upstream: at start), and a
+    check that could not start ffmpeg shows the error as its output (upstream
+    shows no section for it). "Scan running" and "Queue contents" keep the
+    form they had before upstream's one scheduler (PR 978, PR 983), which
+    replaces them with "Queue" in its phase. The settings are listed in the
+    order Ferrofin's configuration declares them, and the legacy
+    `ExcludeSeries` (dropped upstream by PR 967) by its number of names, as
+    the lists. Every fingerprint failure reads "chromaprint output was
+    malformed": the fingerprinter has no timeout yet, and a failure to start
+    it, which upstream lets fail the season, is listed too. The settings reset
+    (`POST /IntroSkipper/Configuration/Reset`) also keeps `ExcludeSeries`, and
+    the saved settings reach the analysis through the configuration-changed
+    event, as a dashboard save does. The queue counts come from the last
     whole-library queue (the scheduled pass, Clean Intro Skipper Cache, Clear
     excluded). An automatic analysis or a season rescan queues only its
     seasons (below), so a bundle asked for after one builds the whole queue
@@ -245,35 +335,34 @@ compare with.
   Jellyfin's `plugins/configurations/Jellyfin.Plugin.MergeVersions.xml`
   (`LocationsExcluded`) is imported once
   (`crates/ferrofin-core/src/plugin_config_adoption.rs`).
-- Ported at 12.0 semantics (`e6f58d6`): provider-first episode merge key
-  (Tvdb→Tmdb→Imdb → numbers → title, case-insensitive), transitive
-  version-group expansion, existing-primary-preserving primary selection,
+- Ported at 12.0.1 semantics (`49ae79e`): every bulk merge goes through the
+  core merge behind `POST /Videos/MergeVersions` (`LibraryManager::merge_versions`,
+  playlist and collection entries rerouted to the primary) and every split
+  through the core split behind `DELETE /Videos/{itemId}/AlternateSources`, as
+  upstream calls `VideosController` since `23eee6a`; the loops run one group
+  at a time, stop between groups when the task is stopped and report progress
+  after each; the four routes require an administrator
+  (`Policies.RequiresElevation`; owner decision D1, 2026-12-16, replacing the
+  2026-10-24 decision to keep the plain `[Authorize]`). Numbers-first episode
+  merge key (`f834b34`: numbers → Tvdb→Tmdb→Imdb → title, case-insensitive);
+  a group is merged only while one member is neither a version nor has
+  versions of its own (`a2cd6b3` for episodes; the movies' filter, which the
+  plugin's own owned-version merges never tripped, now holds for them too).
   `LocationsExcluded` config + inactive-library eligibility filters, the two
-  24-hour dashboard tasks, and the vendored settings page. Routes and tasks
-  self-gate on the plugin's enabled flag (disabled → routes 404, tasks no-op).
-- Divergence PENDING OWNER DECISION: the pinned plugin (`e6f58d6`,
-  `MergeVersionsManager.cs:211-233`) writes a merge as OWNED local versions —
-  each alternate gets `OwnerId` = the primary and the primary's
-  `LocalAlternateVersions` lists it, so the save writes `ChildType` 2 rows —
-  and its split (`:282-299`) unlinks local versions too. Ferrofin writes a
-  merge as a linked version (`PrimaryVersionId` plus a `ChildType` 3 row, as
-  core `VideosController.MergeVersions` does), never merges or splits an
-  owned row, and leaves `OwnerId`/type-2 rows to the scanner, which owns the
-  files it groups (`ItemPersistenceService::sync_local_versions`). An
-  adopted database's plugin merges (owned, type 2) therefore read as local
-  versions here. The linked-child reroute is not ported.
-- Accepted divergences (do NOT "fix" during sync): Upstream's
-  `Parallel.ForEach` fire-and-forget async merges (error-dropping) run
-  sequentially in Ferrofin. The four bulk operations (the routes and both
-  daily tasks) also run one at a time: upstream has no lock, so a merge and a
-  split started together interleave their link writes; here a second call
-  waits for the first. The routes keep upstream's plain `[Authorize]` (any
-  signed-in user), unlike core `POST /Videos/MergeVersions`, which requires
-  elevation: owner decision 2026-10-24. The episode merge key is scoped to
-  the series *row* (`SeriesPresentationUniqueKey`), not the series name as upstream
-  does: a show present in two libraries (hot/cold tiers) has two series rows
-  with one name, and the name-scoped key merged episodes across them —
-  hiding each alternate from its own series' list and skewing season counts.
+  24-hour dashboard tasks, and the vendored settings page (unchanged since
+  `e6f58d6`). Routes and tasks self-gate on the plugin's enabled flag
+  (disabled → routes 404, tasks no-op).
+- Accepted divergences (do NOT "fix" during sync): The four bulk operations
+  (the routes and both daily tasks) run one at a time: upstream has no lock,
+  so a merge and a split started together interleave their link writes; here
+  a second call waits for the first. A group with fewer than two videos left
+  when it is merged (deleted since the scan read it) is skipped, where
+  upstream's run fails on the controller's `400`. The episode merge key is
+  scoped to the series *row* (`SeriesPresentationUniqueKey`), not the series
+  name as upstream does: a show present in two libraries (hot/cold tiers) has
+  two series rows with one name, and the name-scoped key merged episodes
+  across them — hiding each alternate from its own series' list and skewing
+  season counts.
   The bulk episode task self-heals links whose key no longer matches their
   primary's (unlink + regroup within the series). The key's title fallback (no
   provider id, no episode number) also carries the core resolver's version
@@ -303,13 +392,11 @@ compare with.
   the `Tmdb` id alone: the same film held in a cold (NAS) and a hot (local)
   library is two intentional entries, and merging them hid one behind the
   other. The bulk movie task self-heals existing cross-library links between
-  `Tmdb`-carrying movies, and a group's `GetAllAlternateVersions` expansion
-  drops any member it reaches outside that group's library, so a partner that
-  never reaches the scan (excluded location, inactive library) cannot be
-  re-merged through a stale pointer; such a member is unlinked only when it
-  points back into the scanned library, never when its own primary is also
-  outside (that is the other library's group, which this scan could not
-  repair). Accepted cost, deliberately not configurable: the
+  `Tmdb`-carrying movies, and before a group is merged, a merged version of
+  one of its members that sits in another library is unlinked (the core merge
+  would move it to the group's primary), so a partner that never reaches the
+  scan (excluded location, inactive library) cannot be re-merged through a
+  stale pointer. Accepted cost, deliberately not configurable: the
   separate-4K-library setup that upstream's Tmdb-only key served — one item
   offering the HD and 4K copies as versions — no longer merges, and a
   cross-library group made by hand via `POST /Videos/MergeVersions` (which
@@ -792,13 +879,13 @@ compare with.
 
 ### JavaScript Injector
 - Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
-  (the bundles, the loader, the logo and the registrations), the `JavaScriptInjectorManager` trait
-  in `crates/ferrofin-traits/src/javascript_injector.rs`, the routes in
-  `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers (`inject_web_index`,
-  `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`, and vendored assets
-  `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page, its stylesheet, and
-  the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose notices are in
-  `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
+  (the bundles, the loader, the logo, Ferrofin's name and the registrations), the
+  `JavaScriptInjectorManager` trait in `crates/ferrofin-traits/src/javascript_injector.rs`, the
+  routes in `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers
+  (`inject_web_index`, `brand_web_file`, `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`,
+  and vendored assets `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page,
+  its stylesheet, and the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose
+  notices are in `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
   `ferrofin-logo-setting.html` and `logo/`.
 - Ported (`1bfbce1`, tag `4.2.0.0`): the configuration and the save-time sanitizer of its entries
   (`XmlSanitizer`; an empty name becomes "My Custom Script"), the settings page with its editor,
@@ -864,9 +951,10 @@ compare with.
     Transformation's entries are; `XmlSerializer` reads a class's members in any order, and the
     top-level members keep their declaration order. Its shape was read from the plugin's C# classes,
     not captured from a Jellyfin with the plugin installed.
-  - **Ferrofin's logo** (D5 to D7). Ferrofin adds a `ReplaceJellyfinLogo` setting (on by default,
-    and when stored without it; the export reports it when off and never writes it) and a **Replace
-    Jellyfin logo** checkbox, which `build.rs` inserts into the staged copy of the vendored page
+  - **Ferrofin's logo** (D5 and D6; D7, which kept Jellyfin's name, gave way to the next item).
+    Ferrofin adds a `ReplaceJellyfinLogo` setting (on by default, and when stored without it; the
+    export reports it when off and never writes it) and a **Use
+    Ferrofin branding** checkbox, which `build.rs` inserts into the staged copy of the vendored page
     after the "Allow external script URLs" block (the build fails if the page loses that anchor).
     While the plugin is enabled and the box ticked, the `/web` files holding jellyfin-web 12.4's
     square Jellyfin logo (`icon-transparent`, `notificationicon`, the favicon and the touch icons,
@@ -874,6 +962,15 @@ compare with.
     and the touch icons at their sizes (`touchicon512` scaled up from the 400 px mark), and the 400
     px mark for `icon-transparent` (536 px upstream) and `notificationicon` (440 px), which the page
     scales. The two wide banners stay Jellyfin's: Ferrofin has no art of that shape (D6; the art
-    they need is specified in gl-2092). The name "Jellyfin" in the tab title and the web app
-    manifest is not changed (D7). The logo files go out with `Cache-Control: no-cache` whatever the
-    switch, so a change reaches a browser at its next load. Upstream has none of this.
+    they need is specified in gl-2092). The logo files go out with `Cache-Control: no-cache` whatever
+    the switch, so a change reaches a browser at its next load. Upstream has none of this.
+  - **Ferrofin's name** (the branding plan's D1 and D4). The same switch, and the plugin enabled,
+    put "Ferrofin" for "Jellyfin" in what `/web` sends: `index.html`'s `<title>` and
+    `application-name`, `manifest.json`'s `name` and `short_name`, and the values of the 19
+    translation keys whose English text uses Jellyfin for this server (`KEYS` in
+    `javascript_injector/branding.rs`: every key naming it but `LabelDisplayLanguageHelp`, Jellyfin's
+    translation project, and `ConfirmEndPlayerSession`, the app on another device), case-sensitive,
+    in every translation file. Lower-case `jellyfin`, other scripts and every other key are left
+    alone, and so are `ProductName` and `Version` in the API. The manifest and the translation files
+    go out whole, `no-cache`, with an `ETag` of what was sent, whatever the switch or the plugin's
+    enabled flag. Upstream has none of this.

@@ -92,7 +92,7 @@ pub(super) fn image(web_path: &str) -> Option<WebAsset> {
     })
 }
 
-/// The "Replace Jellyfin logo" switch of a stored configuration: on unless it
+/// The "Use Ferrofin branding" switch of a stored configuration: on unless it
 /// says `false`, so a configuration without it, or with a `null` (a save
 /// stores one for any member), replaces the logo. Only the switch is read: any
 /// other member may hold anything.

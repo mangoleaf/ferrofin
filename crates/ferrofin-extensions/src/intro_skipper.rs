@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use ferrofin_chromaprint::AnalysisMode;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::intro_skipper::AnalysisMode as WireMode;
+use ferrofin_model::intro_skipper::{AnalysisMode as WireMode, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentGenerationRequest};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
@@ -51,6 +51,7 @@ mod editor;
 mod engine;
 mod platform;
 mod queue;
+mod support_bundle;
 
 use crate::{Extension, ExtensionContext};
 pub use automatic::Runtime;
@@ -305,42 +306,12 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         self.hides_intros(item_id).await
     }
 
-    async fn support_bundle(&self) -> String {
-        // An automatic run or a season rescan queued only its seasons: count
-        // the whole queue now, without ffprobe (it moves windows, not counts).
-        // The whole build clears the flag, so a failed or dropped one leaves it.
-        if self.runtime.counts_stale.load(Ordering::Relaxed) {
-            let config = self.load_config().await;
-            if let Err(err) = self.queue_unprobed(&config).await {
-                tracing::warn!(%err, "intro skipper: could not count the queue for the support bundle");
-            }
-        }
-        // `CheckFFmpegVersionAsync` (run at start upstream; here when asked).
-        let check = self.ffmpeg.check().await;
-        // Upstream's ffmpeg is its only fingerprinter; here `fpcalc` stands in
-        // for a muxer-less ffmpeg, so only no fingerprinter at all is a
-        // problem worth the warning.
-        if check.status != "okay" && self.fingerprinter.is_none() {
-            self.runtime.warn(automatic::INCOMPATIBLE_FFMPEG_BUILD);
-        }
-        let backend = self
-            .fingerprinter
-            .as_ref()
-            .map_or("none", |fingerprinter| fingerprinter.backend());
-        format!(
-            "* Queue contents: {} episodes, {} seasons\n\
-             * Warnings: `{}`\n\
-             * Chromaprint backend: {backend}\n\
-             {}",
-            self.runtime.queued.load(Ordering::Relaxed),
-            self.runtime.seasons.load(Ordering::Relaxed),
-            self.runtime.warnings(),
-            check.report(),
-        )
+    async fn support_bundle(&self, host: intro_store::SupportBundleHost) -> SupportBundle {
+        DetectSegmentsTask::support_bundle(self, host).await
     }
 
-    fn operating_system(&self) -> String {
-        platform::operating_system()
+    async fn reset_configuration(&self) -> Result<(), ServiceError> {
+        DetectSegmentsTask::reset_configuration(self).await
     }
 
     async fn create_or_replace_segment(
@@ -366,9 +337,9 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         if ids.is_empty() {
             return Ok(intro_store::ExcludedClear::default());
         }
-        let removed_segments = self.actions.delete_items(&ids).await?;
-        // Out of every season's analysed lists, as upstream edits each state.
-        self.actions.remove_episode_ids(None, None, &ids).await?;
+        // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
+        // out of every season's analysed lists, together.
+        let removed_segments = self.actions.forget_items(&ids).await?;
         let removed_cache_entries = self.erase_cache_files(Some(&ids), None).await?;
         if config.update_media_segments {
             for &item_id in &ids {
@@ -663,12 +634,20 @@ pub struct IntroSkipperConfig {
     pub enable_sponsor_block_chapter_detection: bool,
 
     // ---- FFmpeg -----------------------------------------------------------
-    /// Maximum simultaneous episode-analysis operations.
+    /// The maximum number of seasons analysed concurrently (`f0de806`).
     pub max_parallelism: i32,
-    /// ffmpeg process priority (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
+    /// The relative priority of analysis ffmpeg processes
+    /// (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
     pub process_priority: String,
-    /// ffmpeg threads (0 = auto).
+    /// The codec worker threads of each ffmpeg process; 0 lets ffmpeg choose.
+    /// It does not limit how many processes run: `MaxParallelism` does.
     pub process_threads: i32,
+    /// Decode H.264 and HEVC for the keyframe scan, the recap black-frame
+    /// scan and the black interval probe on the hardware the server's
+    /// playback uses (NVENC, VAAPI or QSV), in software while a session
+    /// transcodes video (`12.0`, `3050644`). In no hash: the scans measure
+    /// the same either way.
+    pub use_hardware_decoding: bool,
     /// Probe the audio-stream duration for credits fingerprinting.
     pub probe_audio_duration: bool,
     /// Detection-cache compression (`NoCompression`/`Fastest`/`Optimal`/`SmallestSize`).
@@ -772,6 +751,7 @@ impl Default for IntroSkipperConfig {
             max_parallelism: 2,
             process_priority: "BelowNormal".to_owned(),
             process_threads: 0,
+            use_hardware_decoding: false,
             probe_audio_duration: false,
             cache_compression_level: "Optimal".to_owned(),
             // Advanced matching
@@ -854,6 +834,9 @@ impl ScheduledTask for DetectSegmentsTask {
         // and aborts one at shutdown).
         self.cancel_automatic().await;
         let _release = self.running.acquire().await?;
+        if self.chromaprint_unsettled().await {
+            return Ok(());
+        }
         let config = self.load_config().await;
         // Run inline: the task manager queues the execution on its own spawned
         // task, so this body's runtime IS the dashboard's Running state — a
@@ -864,7 +847,45 @@ impl ScheduledTask for DetectSegmentsTask {
     }
 }
 
+/// Whether a capability check, run while no fingerprinter exists, leaves
+/// Chromaprint's availability open (`FFmpegCheckResult.IsInconclusive`, PR
+/// 1208). The fingerprinter is chosen once at startup, so a check that now
+/// finds the `chromaprint` muxer means that startup probe failed, and a probe
+/// that cannot run after ffmpeg reported its version is upstream's
+/// `unknown_error`. A missing muxer settles it, and so does an ffmpeg that
+/// cannot even report its version: without ffmpeg, chapters still analyse.
+fn chromaprint_unknown(check: &crate::ffmpeg::FfmpegCheck) -> bool {
+    match check.status {
+        "chromaprint_not_supported" => false,
+        "unknown_error" => check
+            .logs
+            .last()
+            .is_some_and(|(name, _)| *name != "version"),
+        _ => true,
+    }
+}
+
 impl DetectSegmentsTask {
+    /// Whether a pass must not run (PR 1208): Chromaprint's availability is
+    /// not established, and a pass without it would record its analysis
+    /// under hashes the next pass with it reopens. With a fingerprinter
+    /// nothing is checked (upstream keeps a successful check).
+    async fn chromaprint_unsettled(&self) -> bool {
+        if self.fingerprinter.is_some() {
+            return false;
+        }
+        let check = self.ffmpeg.check().await;
+        let unknown = chromaprint_unknown(&check);
+        if unknown {
+            tracing::warn!(
+                status = check.status,
+                "intro skipper: analysis skipped, its results kept: the ffmpeg capability check \
+                 was inconclusive; Chromaprint is probed at startup, so restart the server to retry"
+            );
+        }
+        unknown
+    }
+
     /// The whole [`Self::queue`] for a caller that reads only its ids,
     /// exclusion flags and seasons: built without `ProbeAudioDuration`, whose
     /// ffprobe per entry moves only the credits windows. Upstream probes here
@@ -925,6 +946,8 @@ impl DetectSegmentsTask {
     /// out of analysis keeps its seasons' settings.
     #[tracing::instrument(name = "extension_run", skip_all, fields(extension = "intro_skipper"))]
     async fn run_analysis(&self, progress: &TaskProgress, config: &IntroSkipperConfig) {
+        // The bundle lists the failures since the last full pass.
+        self.runtime.reset_fingerprint_failures();
         let queue = match self.queue(config, None).await {
             Ok(queue) => queue,
             Err(err) => {
@@ -1094,6 +1117,11 @@ impl DetectSegmentsTask {
     /// `ScanSeason`'s background body: `EraseSeasonAsync(eraseCache: true)`
     /// (segments, cache, republish), then `AnalyzeItemsAsync([seasonId])`.
     async fn rescan_season(&self, season_id: Uuid) {
+        // Before the erase, so an inconclusive check keeps the season's
+        // analysis for the retry (PR 1208).
+        if self.chromaprint_unsettled().await {
+            return;
+        }
         let config = self.load_config().await;
         let queue = match self.queue(&config, Some(&HashSet::from([season_id]))).await {
             Ok(queue) => queue,
@@ -1118,12 +1146,9 @@ impl DetectSegmentsTask {
             return;
         };
         let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
-        if let Err(err) = self.actions.delete_items(&ids).await {
+        // 12.0's `EraseItemsAsync`: user segments stay (PR 1091).
+        if let Err(err) = self.actions.forget_items(&ids).await {
             tracing::error!(%err, %season_id, "intro skipper: could not erase the season to rescan");
-            return;
-        }
-        if let Err(err) = self.actions.clear_episode_ids(season_id, None).await {
-            tracing::error!(%err, %season_id, "intro skipper: could not reset the season to rescan");
             return;
         }
         if let Err(err) = self.erase_cache_files(Some(&ids), None).await {
@@ -1392,7 +1417,10 @@ impl DetectSegmentsTask {
         minimum: i32,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        // Only the recap scan decodes on hardware: upstream never measured
+        // the legacy analyzer's scans there.
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding && mode == WireMode::Recap);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackFrame(mode));
         let frames = self
             .detection_cached(
@@ -1420,7 +1448,8 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(
             config,
             config_hash::Detection::BlackFrame(WireMode::Credits),
@@ -1440,7 +1469,10 @@ impl DetectSegmentsTask {
     }
 
     /// `DetectBlackIntervalsAsync`: `blackdetect`'s intervals in the window,
-    /// each clipped to it, relative to the credits window's start.
+    /// each clipped to it, relative to the credits window's start. The cache
+    /// holds them in absolute media time, as its key names the window
+    /// absolutely (PR 1163): a moved credits window start reads them shifted
+    /// correctly.
     pub(super) async fn black_intervals(
         &self,
         entry: &queue::QueuedEpisode,
@@ -1448,42 +1480,38 @@ impl DetectSegmentsTask {
         (threshold, minimum): (i32, i32),
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackInterval>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackInterval);
         let offset = entry.credits_fingerprint_start;
-        let detect = async {
-            let found = self
-                .ffmpeg
-                .detect_black_intervals(&entry.path, window, (threshold, minimum), options)
-                .await?;
-            Ok(found
-                .into_iter()
-                .map(|i| crate::ffmpeg::BlackInterval {
-                    start: i.start - offset,
-                    end: i.end - offset,
-                })
-                .collect())
-        };
-        let intervals = self
+        let found = self
             .detection_cached(
                 (entry, WireMode::Credits, window),
                 (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
-                detect,
+                self.ffmpeg.detect_black_intervals(
+                    &entry.path,
+                    window,
+                    (threshold, minimum),
+                    options,
+                ),
             )
             .await?;
         // `blackdetect` logs under its class name, so no instance name keeps a
         // file's tags from printing an interval. Clipping to the probed range
         // bounds what such a line can claim, but a forged interval inside the
-        // range still stands. The clip runs at the read, so it covers rows
-        // cached before it too.
-        let (low, high) = (window.0 - offset, window.1 - offset);
-        Ok(intervals
+        // range still stands. The clip runs at the read, in the cache's media
+        // time, so it covers rows cached before it too.
+        Ok(found
             .into_iter()
             .map(|i| crate::ffmpeg::BlackInterval {
-                start: i.start.max(low),
-                end: i.end.min(high),
+                start: i.start.max(window.0),
+                end: i.end.min(window.1),
             })
             .filter(|i| i.end > i.start)
+            .map(|i| crate::ffmpeg::BlackInterval {
+                start: i.start - offset,
+                end: i.end - offset,
+            })
             .collect())
     }
 
@@ -1495,7 +1523,8 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframeVisual);
         let start = entry.credits_fingerprint_start;
         let end = if entry.credits_fingerprint_end > 0.0 {
@@ -1912,7 +1941,10 @@ mod tests {
                     config: config.as_bytes().to_vec(),
                 }),
                 fingerprinter,
-                ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg::default()),
+                ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
+                    chromaprint: with_fingerprinter,
+                    ..crate::ffmpeg::FakeFfmpeg::default()
+                }),
                 cache_dir: cache.path().join("introskipper").into(),
                 running: runtime.running.clone(),
                 runtime: Arc::clone(&runtime),
@@ -2374,9 +2406,10 @@ mod tests {
         assert_eq!(h.actions.segments(EP_A).await.expect("read").len(), 1);
     }
 
-    /// `ScanSeason`: the season is erased (segments + cache) and analysed again
-    /// in the background under the scan lock; a second request while it runs
-    /// is refused.
+    /// `ScanSeason`: the season's automatic segments and cache are erased and
+    /// it is analysed again in the background under the scan lock; a second
+    /// request while it runs is refused. A user's segment stays (12.0, PR
+    /// 1091).
     #[tokio::test]
     async fn a_rescan_erases_then_reanalyses_the_season() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -2385,7 +2418,6 @@ mod tests {
             .await
             .expect("detect");
         let calls = h.calls.load(Ordering::SeqCst);
-        // A user edit is erased too: the rescan starts the season over.
         h.actions
             .update_timestamp(StoredSegment {
                 item_id: EP_A,
@@ -2424,7 +2456,7 @@ mod tests {
             .map(|s| s.mode)
             .collect();
         assert!(
-            modes.contains(&WireMode::Introduction) && !modes.contains(&WireMode::Recap),
+            modes.contains(&WireMode::Introduction) && modes.contains(&WireMode::Recap),
             "{modes:?}"
         );
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
@@ -2789,7 +2821,8 @@ mod tests {
     }
 
     /// `ClearExcludedTimestampsAsync`: the items the exclusion policy now
-    /// matches lose their stored segments and cache, and are republished.
+    /// matches lose their automatic segments and cache, and are republished;
+    /// a user's segment stays and is not counted (12.0, PR 1091).
     #[tokio::test]
     async fn clearing_excluded_items_removes_their_data() {
         // Detect first, then exclude the series.
@@ -2802,19 +2835,36 @@ mod tests {
             h.task.clear_excluded().await.expect("nothing excluded"),
             intro_store::ExcludedClear::default()
         );
-        let segments = h.actions.stored_item_ids().await.expect("ids").len();
+        let segments = h.actions.segments_of(&[EP_A, EP_B]).await.expect("read");
+        let automatic: usize = segments.values().map(Vec::len).sum();
         let cache = cache_files(&h, EP_A).len() + cache_files(&h, EP_B).len();
-        assert!(segments == 2 && cache > 0);
+        assert!(segments.len() == 2 && cache > 0);
+        let user = StoredSegment {
+            item_id: EP_B,
+            mode: WireMode::Recap,
+            start: 0.0,
+            end: 5.0,
+            is_user_provided: true,
+            config_hash: String::new(),
+        };
+        h.actions
+            .update_timestamp(user.clone())
+            .await
+            .expect("store");
         let excluding = configured(&h, r#"{"SeriesExclusions":["show"]}"#);
         let cleared = excluding.clear_excluded().await.expect("clear");
         assert_eq!(cleared.affected_items, 2);
-        assert!(cleared.removed_segments >= 2);
+        assert_eq!(
+            usize::try_from(cleared.removed_segments).unwrap(),
+            automatic
+        );
         assert_eq!(
             usize::try_from(cleared.removed_cache_entries).unwrap(),
             cache
         );
-        let stored_item_ids = h.actions.stored_item_ids().await.expect("ids");
-        assert!(stored_item_ids.is_empty(), "{stored_item_ids:?}");
+        let left = h.actions.segments(EP_A).await.expect("read");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(h.actions.segments(EP_B).await.expect("read"), [user]);
         assert!(
             intros_of(&h.segments, EP_A).await.is_empty(),
             "republished as empty"
@@ -3405,6 +3455,60 @@ mod tests {
         );
     }
 
+    /// `UseHardwareDecoding` reaches the scans upstream decodes on hardware:
+    /// the keyframe scan, the black interval probe and the recap's black-frame
+    /// scan, not the credits' (the legacy analyzer's).
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn the_video_scans_ask_for_hardware_decode_as_upstream(#[case] enabled: bool) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg::default());
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig {
+            use_hardware_decoding: enabled,
+            ..IntroSkipperConfig::default()
+        };
+        let queued = task.queue(&config, None).await.expect("queue");
+        let entry = &queued[0].1[0];
+        task.black_frames(entry, WireMode::Recap, (0.0, 30.0), &config)
+            .await
+            .expect("recap");
+        task.black_frames(entry, WireMode::Credits, (10.0, 12.0), &config)
+            .await
+            .expect("credits");
+        task.keyframe_black_frames(entry, &config)
+            .await
+            .expect("keyframes");
+        task.keyframe_visuals(entry, &config)
+            .await
+            .expect("visuals");
+        task.black_intervals(entry, (10.0, 12.0), (32, 85), &config)
+            .await
+            .expect("intervals");
+        let asked: Vec<(&str, bool)> = ffmpeg
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .map(|call| (call.0, call.5.hardware_decoding))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("blackframe", enabled),
+                ("blackframe", false),
+                ("keyframe-blackframes", enabled),
+                ("visuals", enabled),
+                ("intervals", enabled),
+            ]
+        );
+    }
+
     /// Black frames are cached as ffmpeg reported them; the
     /// `BlackFrameMinimumPercentage` applies on reading, so a changed minimum
     /// needs no new detection.
@@ -3442,6 +3546,104 @@ mod tests {
             ffmpeg.calls.load(Ordering::SeqCst),
             1,
             "the second read is the cache's"
+        );
+    }
+
+    /// PR 1163: black intervals are cached in media time under a key that
+    /// names the window in media time, so a credits window that starts
+    /// elsewhere reads the cached intervals relative to its own start.
+    #[tokio::test]
+    async fn black_intervals_are_cached_in_media_time() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            intervals: vec![crate::ffmpeg::BlackInterval {
+                start: 1700.0,
+                end: 1702.0,
+            }],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig::default();
+        let queued = task.queue(&config, None).await.expect("queue");
+        let read = |start| {
+            let entry = queue::QueuedEpisode {
+                credits_fingerprint_start: start,
+                ..queued[0].1[0].clone()
+            };
+            let (task, config) = (task.clone(), config.clone());
+            async move {
+                task.black_intervals(&entry, (1650.0, 1750.0), (32, 85), &config)
+                    .await
+                    .expect("intervals")
+                    .iter()
+                    .map(|i| (i.start, i.end))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(read(1500.0).await, [(200.0, 202.0)]);
+        assert_eq!(read(1600.0).await, [(100.0, 102.0)]);
+        assert_eq!(
+            ffmpeg.calls.load(Ordering::SeqCst),
+            1,
+            "the second read is the cache's"
+        );
+    }
+
+    /// `FFmpegCheckResult.IsInconclusive` without a fingerprinter (PR 1208):
+    /// only a missing muxer, or an ffmpeg that cannot report its version,
+    /// settles Chromaprint's absence.
+    #[rstest]
+    #[case::no_muxer("chromaprint_not_supported", "muxer list", false)]
+    #[case::no_ffmpeg("unknown_error", "version", false)]
+    #[case::muxer_found_now("okay", "silencedetect options", true)]
+    #[case::other_option_missing("fp_format_not_supported", "chromaprint options", true)]
+    #[case::later_probe_failed("unknown_error", "muxer list", true)]
+    fn chromaprint_unknown_cases(
+        #[case] status: &'static str,
+        #[case] last: &'static str,
+        #[case] unknown: bool,
+    ) {
+        let check = crate::ffmpeg::FfmpegCheck {
+            status,
+            logs: vec![
+                ("version", "ffmpeg version test".to_owned()),
+                (last, String::new()),
+            ],
+        };
+        assert_eq!(chromaprint_unknown(&check), unknown);
+    }
+
+    /// PR 1208: with Chromaprint's availability unknown, the scheduled pass
+    /// and a season rescan run nothing (no detection, no erase), so the
+    /// season's analysis stands for the retry.
+    #[tokio::test]
+    async fn an_inconclusive_check_skips_the_pass_and_keeps_its_analysis() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("analyse without Chromaprint");
+        let before = h.actions.season_states(SEASON).await.expect("states");
+        assert!(!before.is_empty(), "{before:?}");
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            chromaprint: true,
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        task.rescan_season(SEASON).await;
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("skipped");
+        assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), 0, "nothing detected");
+        assert_eq!(
+            h.actions.season_states(SEASON).await.expect("states"),
+            before
         );
     }
 
@@ -3908,42 +4110,190 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// The support bundle's analysis half: the last queue's counts, the
-    /// warnings raised, the backend and the ffmpeg checks.
+    /// The bundle's facts from the server.
+    fn host() -> intro_store::SupportBundleHost {
+        intro_store::SupportBundleHost {
+            jellyfin_version: "12.4.0 (Ferrofin 1.6.1)".to_owned(),
+            plugin_version: "1.2.3".to_owned(),
+            ..intro_store::SupportBundleHost::default()
+        }
+    }
+
+    /// An entry of the bundle's overview.
+    fn overview<'a>(bundle: &'a SupportBundle, label: &str) -> &'a str {
+        bundle.sections[0]
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.label == label)
+            .map_or_else(
+                || panic!("no {label} in {bundle:?}"),
+                |entry| entry.value.as_str(),
+            )
+    }
+
+    /// The support bundle (`BuildSupportBundle`): the server's facts, the
+    /// last queue's counts, the warnings, the settings and each ffmpeg
+    /// check's output, in upstream's sections. A full pass forgets earlier
+    /// fingerprint failures.
     #[tokio::test]
     async fn the_support_bundle_reports_queue_warnings_and_ffmpeg() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let h = harness(&TWO_EPISODES, true, r#"{"MaxParallelism":3}"#, true).await;
+        h.task
+            .runtime
+            .record_fingerprint_failure("before the pass".to_owned());
         h.task.execute(&TaskProgress::default()).await.expect("run");
-        let bundle = IntroSkipperAnalysis::support_bundle(&h.task).await;
-        assert!(
-            bundle.starts_with("* Queue contents: 2 episodes, 1 seasons\n"),
-            "{bundle}"
+        let bundle = IntroSkipperAnalysis::support_bundle(&h.task, host()).await;
+        let titles: Vec<_> = bundle.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Overview",
+                "Changed settings",
+                "All settings",
+                "Fingerprint failures since the last full scan",
+                "FFmpeg version",
+            ]
         );
-        assert!(bundle.contains("* Warnings: `None`\n"), "{bundle}");
-        assert!(bundle.contains("* FFmpeg: `okay`\n"), "{bundle}");
-        assert!(
-            bundle.contains("FFmpeg version:\n```\nffmpeg version test\n```"),
-            "{bundle}"
+        assert_eq!(
+            overview(&bundle, "Jellyfin version"),
+            "12.4.0 (Ferrofin 1.6.1)"
         );
+        assert_eq!(overview(&bundle, "Plugin version"), "1.2.3");
+        assert_eq!(overview(&bundle, "FFmpeg"), "okay");
+        assert_eq!(overview(&bundle, "FFmpeg path"), "unknown");
+        assert_eq!(overview(&bundle, "Chromaprint backend"), "fingerprinter");
+        assert_eq!(overview(&bundle, "Last scan"), "unknown");
+        assert_eq!(overview(&bundle, "Scan running"), "no");
+        assert_eq!(overview(&bundle, "Queue contents"), "2 episodes, 1 seasons");
+        assert_eq!(overview(&bundle, "Warnings"), "None");
+        assert_eq!(
+            overview(&bundle, "File Transformation plugin"),
+            "installed, disabled in settings"
+        );
+        assert!(
+            bundle
+                .markdown
+                .contains("**Changed settings**\n\n* MaxParallelism: `3 (default 2)`\n\n"),
+            "{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle.markdown.contains(
+                "<summary>Fingerprint failures since the last full scan</summary>\n\nNone\n"
+            ),
+            "{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle.markdown.ends_with(
+                "<details>\n<summary>FFmpeg version</summary>\n\n```\nffmpeg version test\n```\n\n</details>\n"
+            ),
+            "{}",
+            bundle.markdown
+        );
+    }
 
-        // `InvalidChromaprintFingerprint`: a fingerprint failed.
-        let fresh = harness(&TWO_EPISODES, true, "{}", true).await;
+    /// `InvalidChromaprintFingerprint` and the failures behind it, each
+    /// named by its item's id: no media path or exclusion list reaches the
+    /// bundle, though the fingerprinter's error names the file (PR 1105).
+    #[tokio::test]
+    async fn the_support_bundle_lists_failures_without_media_paths() {
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"SeriesExclusions":["PrivateShowMarker"],"PathExclusions":["/srv/PrivateShowMarker"]}"#,
+            true,
+        )
+        .await;
         let failing = DetectSegmentsTask {
             fingerprinter: Some(Arc::new(FakeFingerprinter {
                 prints: HashMap::new(),
-                calls: Arc::clone(&fresh.calls),
+                calls: Arc::clone(&h.calls),
             })),
-            ..fresh.task.clone()
+            ..h.task.clone()
         };
         failing
             .execute(&TaskProgress::default())
             .await
             .expect("run");
-        let bundle = IntroSkipperAnalysis::support_bundle(&fresh.task).await;
-        assert!(
-            bundle.contains("* Warnings: `InvalidChromaprintFingerprint`\n"),
-            "{bundle}"
+        let bundle = IntroSkipperAnalysis::support_bundle(&h.task, host()).await;
+        assert_eq!(
+            overview(&bundle, "Warnings"),
+            "InvalidChromaprintFingerprint"
         );
+        let failures = bundle.sections[3].text.as_deref().expect("failures");
+        for id in [EP_A, EP_B] {
+            assert!(
+                failures.contains(&format!(
+                    "{}: chromaprint output was malformed",
+                    id.simple()
+                )),
+                "{failures}"
+            );
+        }
+        let json = serde_json::to_string(&bundle).expect("json");
+        for private in ["s01e0", "/media", "PrivateShowMarker"] {
+            assert!(!json.contains(private), "{private} in {json}");
+        }
+        assert!(
+            bundle
+                .markdown
+                .contains("* SeriesExclusions: `1 (default 0)`\n"),
+            "{}",
+            bundle.markdown
+        );
+    }
+
+    /// `ResetConfiguration`: every setting back to its default, saved; the
+    /// exclusion lists (the legacy one too) and the File Transformation flag
+    /// kept.
+    #[tokio::test]
+    async fn resetting_the_settings_keeps_the_exclusion_lists() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins = Arc::new(ferrofin_core::FerrofinPluginManager::new(
+            crate::registered_plugins(&crate::builtin_extensions()),
+            dir.path().to_path_buf(),
+        ));
+        plugins
+            .set_plugin_configuration(
+                EXTENSION_ID,
+                br#"{"MaxParallelism":7,"ScanRecap":false,"ExcludeSeries":"Old","SeriesExclusions":["A"],"MovieExclusions":["B"],"PathExclusions":["/c"],"FileTransformationPluginEnabled":false}"#
+                    .to_vec(),
+            )
+            .await
+            .expect("save");
+        let task = DetectSegmentsTask {
+            plugins: Arc::clone(&plugins) as Arc<dyn PluginManager>,
+            ..h.task.clone()
+        };
+        IntroSkipperAnalysis::reset_configuration(&task)
+            .await
+            .expect("reset");
+        let saved: IntroSkipperConfig = serde_json::from_slice(
+            &plugins
+                .get_plugin_configuration(EXTENSION_ID)
+                .await
+                .expect("read"),
+        )
+        .expect("json");
+        assert_eq!(saved.max_parallelism, 2);
+        assert!(saved.scan_recap);
+        assert_eq!(saved.exclude_series, "Old");
+        assert_eq!(
+            (
+                saved.series_exclusions,
+                saved.movie_exclusions,
+                saved.path_exclusions
+            ),
+            (
+                vec!["A".to_owned()],
+                vec!["B".to_owned()],
+                vec!["/c".to_owned()]
+            )
+        );
+        assert!(!saved.file_transformation_plugin_enabled);
     }
 
     // ---- the Clean Intro Skipper Cache task ---------------------------------

@@ -1749,6 +1749,18 @@ fn mount_web(
             }
         }
     });
+    // Ferrofin's name goes into the manifest and the translation files at the
+    // same place, for the same reasons.
+    let injector = state.javascript_injector.clone();
+    let brand_layer = axum::middleware::from_fn(move |req: Request, next: Next| {
+        let injector = injector.clone();
+        async move {
+            match injector {
+                Some(injector) => brand_web_file(&injector, req, next).await,
+                None => next.run(req).await,
+            }
+        }
+    });
     let injector = state.javascript_injector.clone();
     let web_root = web_dir.to_path_buf();
     let logo_layer = axum::middleware::from_fn(move |req: Request, next: Next| {
@@ -1766,6 +1778,7 @@ fn mount_web(
         .layer(axum::middleware::from_fn(redirect_bare_web))
         .layer(transform_layer)
         .layer(inject_layer)
+        .layer(brand_layer)
         .layer(logo_layer)
         .layer(axum::middleware::from_fn(no_cache_web_index))
         // `ExceptionMiddleware`, inside the layers below as in `create_router`.
@@ -1982,6 +1995,86 @@ async fn inject_web_index(
     Response::from_parts(parts, axum::body::Body::from(page))
 }
 
+/// Answers a `GET` or `HEAD` of a `/web` file the JavaScript Injector may give
+/// Ferrofin's name (`manifest.json`, a translation file) with the whole file
+/// as the inner layers send it, rewritten by the plugin while its branding is
+/// on (D1 of the "Ferrofin branding in the web client" plan), in the response
+/// only. It goes out `no-cache`, with an `ETag` of what was sent and a `304`
+/// for an equal `If-None-Match`, as [`transform_web_file`] answers, and
+/// without `Last-Modified` or `Accept-Ranges`: so a change of the switch or
+/// of the plugin's enabled flag reaches a browser at its next load, whichever
+/// version it holds. `Range` and the other conditions are not passed on, so
+/// the inner layers always send the whole file. A file that cannot be read
+/// whole answers `500`, as [`inject_web_index`] does; any other status goes
+/// out as it came. Every other request passes through, among them a path
+/// spelled as no browser sends one for jellyfin-web (`%6D`, `//`): the name
+/// is matched as sent, not decoded, as with [`replace_web_logo`].
+async fn brand_web_file(
+    injector: &Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    use axum::http::{HeaderValue, Method, StatusCode, header};
+    let rel = match req.uri().path().strip_prefix("/web/") {
+        Some(rel)
+            if matches!(*req.method(), Method::GET | Method::HEAD)
+                && injector.brands_web_file(rel) =>
+        {
+            rel.to_owned()
+        }
+        _ => return next.run(req).await,
+    };
+    let if_none_match = req.headers_mut().remove(header::IF_NONE_MATCH);
+    for name in [header::IF_MODIFIED_SINCE, header::RANGE, header::IF_RANGE] {
+        req.headers_mut().remove(name);
+    }
+    // A `HEAD` answer has no body to rewrite: its headers come from the `GET`.
+    *req.method_mut() = Method::GET;
+    let response = next.run(req).await;
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::error!(%error, path = %rel, "could not read a web client file");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                ferrofin_api::panic_boundary::ERROR_BODY,
+            )
+                .into_response();
+        }
+    };
+    let rebranded = match std::str::from_utf8(&bytes) {
+        Ok(text) => injector.rebrand_web_file(&rel, text).await,
+        Err(_) => None,
+    };
+    let body = rebranded.map_or(bytes, axum::body::Bytes::from);
+    let etag = content_etag(&body);
+    let validators = [
+        (header::ETAG, etag.as_str()),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    if if_none_match.is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
+        return (StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    // `parts` is applied last, over `validators`: drop what they replace.
+    for name in [
+        header::ETAG,
+        header::CACHE_CONTROL,
+        header::LAST_MODIFIED,
+        header::ACCEPT_RANGES,
+    ] {
+        parts.headers.remove(name);
+    }
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    (parts, validators, body).into_response()
+}
+
 /// Answers a `GET` or `HEAD` of a `/web` file jellyfin-web keeps a square
 /// Jellyfin logo in with what the JavaScript Injector says: Ferrofin's image,
 /// with an `ETag` of it and a `304` for an equal `If-None-Match`, as
@@ -2045,8 +2138,9 @@ async fn replace_web_logo(
 }
 
 /// The `ETag` of a body the server makes up (a transformed file, as the File
-/// Transformation plugin computes it, or a replaced logo): the first 8 bytes of
-/// the SHA-256 of its contents, as quoted lowercase hex.
+/// Transformation plugin computes it, a replaced logo, or a branded web client
+/// file): the first 8 bytes of the SHA-256 of its contents, as quoted lowercase
+/// hex.
 fn content_etag(contents: &[u8]) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(contents);
@@ -2721,6 +2815,15 @@ mod tests {
         }
     }
 
+    /// A test transformer that replaces one text with another.
+    struct Replace(&'static str, &'static str);
+    #[async_trait::async_trait]
+    impl ferrofin_traits::plugins::FileTransformer for Replace {
+        async fn transform(&self, _path: &str, contents: &str) -> Option<String> {
+            Some(contents.replace(self.0, self.1))
+        }
+    }
+
     /// A test transformer that panics, as a faulty plugin's might.
     struct Panics;
     #[async_trait::async_trait]
@@ -3040,6 +3143,243 @@ mod tests {
         }
     }
 
+    /// jellyfin-web 12.4's page shell, the start of its `manifest.json`, and
+    /// an English translation file holding two of its members, one of the 19
+    /// keys branded and one not.
+    const SHELL: &str = "<!doctype html><html><head><meta name=\"application-name\" content=\"Jellyfin\"><title>Jellyfin</title></head><body><div id=\"app\"></div></body></html>";
+    const MANIFEST: &str = "{\n    \"name\": \"Jellyfin\",\n    \"description\": \"The Free Software Media System\",\n    \"lang\": \"en-US\",\n    \"short_name\": \"Jellyfin\",\n    \"start_url\": \"index.html#/home\"\n}\n";
+    const TRANSLATIONS: &str = "en-us-json.45f09214281c189457b1.chunk.js";
+    const TRANSLATION_FILE: &str = r#""use strict";(self.webpackChunk=self.webpackChunk||[]).push([[79754],{20233:function(e){e.exports=JSON.parse('{"LabelDisplayLanguageHelp":"Translating Jellyfin is an ongoing project.","MessageConfirmRestart":"Are you sure you wish to restart Jellyfin?"}')}}]);"#;
+
+    /// The branded files, as `(path below /web/, as on disk, as branded)`.
+    fn branded_files() -> [(&'static str, &'static str, String); 2] {
+        [
+            (
+                "manifest.json",
+                MANIFEST,
+                MANIFEST.replace("\"Jellyfin\"", "\"Ferrofin\""),
+            ),
+            (
+                TRANSLATIONS,
+                TRANSLATION_FILE,
+                TRANSLATION_FILE.replace("restart Jellyfin", "restart Ferrofin"),
+            ),
+        ]
+    }
+
+    fn with_branded_files(injecting: &Injecting) {
+        for (path, on_disk, _) in branded_files() {
+            std::fs::write(injecting.web.path().join(path), on_disk).unwrap();
+        }
+    }
+
+    /// B1 to B3 and B7: the page shell, the manifest and a translation file
+    /// say Ferrofin where they name this server; a rewritten file goes out
+    /// whole, `no-cache`, with an `ETag` of what was sent that a `304` answers;
+    /// a `HEAD` gets the same validators.
+    #[tokio::test]
+    async fn web_files_name_ferrofin_where_jellyfin_names_the_server() {
+        let injecting = injecting(SHELL);
+        with_branded_files(&injecting);
+        let (status, _, page) = send(&injecting.app, "GET", "/web/", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.starts_with("<!doctype html><html><head><meta name=\"application-name\" content=\"Ferrofin\"><title>Ferrofin</title></head><body><div id=\"app\"></div>"),
+            "{page}"
+        );
+        assert!(page.contains(BEGIN), "{page}");
+
+        let far_future = "Fri, 01 Jan 2100 00:00:00 GMT";
+        for (path, _, branded) in branded_files() {
+            let uri = format!("/web/{path}");
+            let (status, headers, body) = send(&injecting.app, "GET", &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body, branded, "{path}");
+            assert_eq!(headers["cache-control"], "no-cache", "{path}");
+            assert_eq!(headers["content-length"], body.len().to_string().as_str());
+            let content_type = if path == "manifest.json" {
+                "application/json"
+            } else {
+                "text/javascript"
+            };
+            assert_eq!(headers["content-type"], content_type, "{path}");
+            for validator in ["last-modified", "accept-ranges"] {
+                assert!(!headers.contains_key(validator), "{path}: {validator}");
+            }
+            let etag = headers["etag"].to_str().unwrap().to_owned();
+            let (status, headers, body) =
+                send(&injecting.app, "GET", &uri, &[("if-none-match", &etag)]).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::NOT_MODIFIED, ""),
+                "{path}"
+            );
+            assert_eq!(headers["etag"], etag.as_str());
+            assert_eq!(headers["cache-control"], "no-cache", "{path}");
+            let (status, headers, _) = send(&injecting.app, "HEAD", &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers["etag"], etag.as_str());
+            // The file on disk is older than these: still the branded whole.
+            for conditional in [
+                &[("if-modified-since", far_future)][..],
+                &[("range", "bytes=0-9")],
+                &[("if-none-match", "\"jellyfin\"")],
+            ] {
+                let (status, _, body) = send(&injecting.app, "GET", &uri, conditional).await;
+                assert_eq!(
+                    (status, &body),
+                    (StatusCode::OK, &branded),
+                    "{conditional:?}"
+                );
+            }
+        }
+    }
+
+    /// B6 and B9: with the switch off, and with the plugin disabled, each
+    /// file goes out as on disk, still `no-cache` and validated, so a browser
+    /// holding the branded file gets the file back at its next load; each
+    /// change applies at the next request, and the files on disk never change.
+    #[tokio::test]
+    async fn web_files_follow_the_branding_switch_and_the_plugin() {
+        use ferrofin_traits::plugins::PluginManager as _;
+        let injecting = injecting(SHELL);
+        with_branded_files(&injecting);
+        let id = ferrofin_extensions::javascript_injector::EXTENSION_ID;
+        let app = &injecting.app;
+        // Asserts that every file goes out branded (`true`) or as on disk.
+        let files = |branded: bool| async move {
+            let (_, _, page) = send(app, "GET", "/web/", &[]).await;
+            assert_eq!(page.contains("<title>Ferrofin</title>"), branded, "{page}");
+            assert_eq!(page.contains("<title>Jellyfin</title>"), !branded, "{page}");
+            for (path, on_disk, rebranded) in branded_files() {
+                let (status, headers, body) = send(app, "GET", &format!("/web/{path}"), &[]).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert_eq!(headers["cache-control"], "no-cache", "{path}");
+                assert!(headers.contains_key("etag"), "{path}");
+                assert_eq!(
+                    body,
+                    if branded {
+                        rebranded
+                    } else {
+                        on_disk.to_owned()
+                    }
+                );
+            }
+        };
+        let plugins = &injecting.plugins;
+        let switch = |on: bool| async move {
+            let config = serde_json::json!({ "ReplaceJellyfinLogo": on });
+            plugins
+                .set_plugin_configuration(id, serde_json::to_vec(&config).unwrap())
+                .await
+                .unwrap();
+        };
+        let uri = format!("/web/{TRANSLATIONS}");
+        let (_, headers, _) = send(app, "GET", &uri, &[]).await;
+        let branded_etag = headers["etag"].to_str().unwrap().to_owned();
+        files(true).await;
+        switch(false).await;
+        files(false).await;
+        let (status, _, body) = send(app, "GET", &uri, &[("if-none-match", &branded_etag)]).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, TRANSLATION_FILE));
+        switch(true).await;
+        files(true).await;
+        injecting.plugins.disable_plugin(id).await.unwrap();
+        files(false).await;
+        injecting.plugins.enable_plugin(id).await.unwrap();
+        files(true).await;
+        for (path, on_disk, _) in branded_files() {
+            let file = std::fs::read_to_string(injecting.web.path().join(path)).unwrap();
+            assert_eq!(file, on_disk, "{path}");
+        }
+        let index = std::fs::read_to_string(injecting.web.path().join("index.html")).unwrap();
+        assert_eq!(index, SHELL);
+    }
+
+    /// A branded file that is missing (and that no transformation makes) stays
+    /// a bare `404`; one that is not UTF-8 goes out as on disk, still
+    /// `no-cache` and validated.
+    #[tokio::test]
+    async fn web_files_the_branding_cannot_rewrite_go_out_as_they_came() {
+        let injecting = injecting(SHELL);
+        let (status, headers, _) = send(&injecting.app, "GET", "/web/manifest.json", &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!headers.contains_key("etag"));
+        let file = b"e.exports=JSON.parse('{\"WelcomeToProject\":\"Welcome to Jellyfin! \xff\"}')";
+        std::fs::write(injecting.web.path().join(TRANSLATIONS), file).unwrap();
+        let response = injecting
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/web/{TRANSLATIONS}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-cache");
+        assert!(response.headers().contains_key("etag"));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], &file[..]);
+    }
+
+    /// A branded file is rewritten after a File Transformation step changed
+    /// it, and a compressed answer decodes to the rewritten file.
+    #[tokio::test]
+    async fn the_branding_composes_with_file_transformation_and_compression() {
+        use std::io::Read as _;
+        let injecting = injecting(SHELL);
+        // Past the 1,400 bytes below which nothing is compressed.
+        let on_disk = TRANSLATION_FILE.replace(
+            "{\"LabelDisplayLanguageHelp\"",
+            &format!(
+                "{{\"Filler\":\"{}\",\"LabelDisplayLanguageHelp\"",
+                "x".repeat(1500)
+            ),
+        );
+        std::fs::write(injecting.web.path().join(TRANSLATIONS), &on_disk).unwrap();
+        injecting
+            .transformations
+            .add_transformation(
+                uuid::Uuid::from_u128(22),
+                TRANSLATIONS,
+                Arc::new(Replace("Are you sure", "Do you really")),
+            )
+            .await;
+        let response = injecting
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/web/{TRANSLATIONS}"))
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let gz = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut file = String::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut file)
+            .unwrap();
+        assert_eq!(
+            file,
+            on_disk.replace(
+                "Are you sure you wish to restart Jellyfin",
+                "Do you really you wish to restart Ferrofin"
+            )
+        );
+    }
+
     /// B10: the loader goes in whatever File Transformation's enabled flag
     /// and `DisableScriptInjectionMiddleware` say.
     #[tokio::test]
@@ -3185,10 +3525,39 @@ mod tests {
         assert_eq!(&bytes[..], page);
     }
 
-    /// A page whose body fails to read answers `500` with upstream's error
-    /// text, since there is no page left to send as it came.
+    /// A manifest File Transformation makes from nothing (gl-2105) is branded
+    /// as one on disk is, typed, `no-cache`, and revalidated against what was
+    /// sent; a `HEAD` gets the same `ETag`.
     #[tokio::test]
-    async fn an_index_that_cannot_be_read_answers_500() {
+    async fn a_web_file_made_from_nothing_is_branded_too() {
+        let injecting = injecting(SHELL);
+        injecting
+            .transformations
+            .add_transformation(
+                uuid::Uuid::from_u128(23),
+                "manifest.json",
+                Arc::new(Makes(MANIFEST)),
+            )
+            .await;
+        assert!(!injecting.web.path().join("manifest.json").exists());
+        let uri = "/web/manifest.json";
+        let branded = MANIFEST.replace("\"Jellyfin\"", "\"Ferrofin\"");
+        let (status, headers, body) = send(&injecting.app, "GET", uri, &[]).await;
+        assert_eq!((status, &body), (StatusCode::OK, &branded));
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["cache-control"], "no-cache");
+        let etag = headers["etag"].to_str().unwrap().to_owned();
+        let (status, _, _) = send(&injecting.app, "GET", uri, &[("if-none-match", &etag)]).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, headers, _) = send(&injecting.app, "HEAD", uri, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["etag"], etag.as_str());
+    }
+
+    /// A page or a branded file whose body fails to read answers `500` with
+    /// upstream's error text, since there is nothing left to send as it came.
+    #[tokio::test]
+    async fn a_web_file_that_cannot_be_read_answers_500() {
         let injecting = injecting(INDEX);
         let injector: Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager> =
             Arc::new(
@@ -3203,16 +3572,24 @@ mod tests {
             });
             ([("content-type", "text/html")], Body::from_stream(stream))
         };
+        let brander = Arc::clone(&injector);
         let app = Router::new()
             .route("/web/", axum::routing::get(broken_page))
+            .route("/web/manifest.json", axum::routing::get(broken_page))
             .layer(axum::middleware::from_fn(move |req, next| {
                 let injector = Arc::clone(&injector);
                 async move { super::inject_web_index(&injector, req, next).await }
+            }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let injector = Arc::clone(&brander);
+                async move { super::brand_web_file(&injector, req, next).await }
             }));
-        let (status, headers, body) = send(&app, "GET", "/web/", &[]).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(headers["content-type"], "text/plain");
-        assert_eq!(body, ferrofin_api::panic_boundary::ERROR_BODY);
+        for uri in ["/web/", "/web/manifest.json"] {
+            let (status, headers, body) = send(&app, "GET", uri, &[]).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            assert_eq!(headers["content-type"], "text/plain");
+            assert_eq!(body, ferrofin_api::panic_boundary::ERROR_BODY);
+        }
     }
 
     /// The loader goes into the page a File Transformation step produced, and
