@@ -347,35 +347,6 @@ pub struct FfmpegCheck {
     pub logs: Vec<(&'static str, String)>,
 }
 
-impl FfmpegCheck {
-    /// `GetChromaprintLogs`: the status line, then each check's output in a
-    /// fenced block, the version first.
-    #[must_use]
-    pub fn report(&self) -> String {
-        let mut report = format!("* FFmpeg: `{}`\n\n", self.status);
-        let version = self.logs.iter().find(|(name, _)| *name == "version");
-        let block = |name: &str, output: Option<&str>| {
-            let mut block = format!(
-                "FFmpeg {name}:\n```\n{}",
-                output.unwrap_or("(no output captured)")
-            );
-            if !block.ends_with('\n') {
-                block.push('\n');
-            }
-            block.push_str("```\n\n");
-            block
-        };
-        report.push_str(&block(
-            "version",
-            version.map(|(_, output)| output.as_str()),
-        ));
-        for (name, output) in self.logs.iter().filter(|(name, _)| *name != "version") {
-            report.push_str(&block(name, Some(output)));
-        }
-        report
-    }
-}
-
 /// `CheckFFmpegVersionAsync`'s requirements, in order: the arguments, what
 /// the output must contain, its name in the bundle, and the status a miss
 /// reports.
@@ -670,8 +641,8 @@ impl FfmpegService for Ffmpeg {
             let args: Vec<&str> = arguments.split(' ').collect();
             let output = match ffmpeg(&self.ffmpeg, &args, ProcessOptions::default()).await {
                 Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-                // Upstream throws before keeping any output (the bundle says
-                // "no output captured"); the spawn error says more.
+                // Upstream keeps no output for a probe that threw (the
+                // bundle has no section for it); the spawn error says more.
                 Err(err) => {
                     logs.push((name, err));
                     return FfmpegCheck {
@@ -1107,6 +1078,8 @@ pub(crate) struct FakeFfmpeg {
     pub visuals: Vec<KeyframeVisual>,
     /// The keyframe black-frame scan fails.
     pub fail_keyframe_scan: bool,
+    /// It has the `chromaprint` muxer: the capability check passes.
+    pub chromaprint: bool,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -1173,7 +1146,11 @@ impl FfmpegService for FakeFfmpeg {
 
     async fn check(&self) -> FfmpegCheck {
         FfmpegCheck {
-            status: "okay",
+            status: if self.chromaprint {
+                "okay"
+            } else {
+                "chromaprint_not_supported"
+            },
             logs: vec![("version", "ffmpeg version test".to_owned())],
         }
     }
@@ -1374,33 +1351,6 @@ mod tests {
         assert_eq!(
             parse_keyframes(raw, &instance("showinfo@TOKEN"), 10.0),
             [10.0, 12.5]
-        );
-    }
-
-    /// `GetChromaprintLogs`: the status, the version block first, each block
-    /// fenced on its own lines.
-    #[test]
-    fn the_check_report_follows_get_chromaprint_logs() {
-        let check = FfmpegCheck {
-            status: "chromaprint_not_supported",
-            logs: vec![
-                ("version", "ffmpeg version 7\n".to_owned()),
-                ("muxer list", "mp4".to_owned()),
-            ],
-        };
-        assert_eq!(
-            check.report(),
-            "* FFmpeg: `chromaprint_not_supported`\n\n\
-             FFmpeg version:\n```\nffmpeg version 7\n```\n\n\
-             FFmpeg muxer list:\n```\nmp4\n```\n\n"
-        );
-        let none = FfmpegCheck {
-            status: "unknown_error",
-            logs: Vec::new(),
-        };
-        assert!(
-            none.report()
-                .contains("FFmpeg version:\n```\n(no output captured)\n```")
         );
     }
 

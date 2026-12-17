@@ -41,8 +41,8 @@ const FILE_TRANSFORMATION_ASSETS: &[&str] = &["config.html"];
 
 /// The Merge Versions plugin repository.
 const MERGE_VERSIONS_REPO: &str = "https://github.com/danieladov/jellyfin-plugin-mergeversions.git";
-/// The pinned revision its vendored settings page is copied from (tag 12.0.0).
-const MERGE_VERSIONS_REV: &str = "e6f58d63eb600ba57a4b578e2a29cd745d7c6834";
+/// The pinned revision its vendored settings page is copied from (12.0.1 + 3).
+const MERGE_VERSIONS_REV: &str = "49ae79e668e62ef1906180f8c518aa217a297f5b";
 /// Its dashboard assets — one static page, no web build step.
 const MERGE_VERSIONS_ASSETS: &[&str] = &["configurationpage.html"];
 
@@ -78,7 +78,7 @@ const JAVASCRIPT_INJECTOR_ASSETS: &[&str] = &[
     "jshint.min.js",
 ];
 
-/// Ferrofin's "Replace Jellyfin logo" checkbox for that page: a fragment of
+/// Ferrofin's "Use Ferrofin branding" checkbox for that page: a fragment of
 /// its own beside the vendored files, which a refresh does not overwrite.
 const JAVASCRIPT_INJECTOR_LOGO_SETTING: &str = "ferrofin-logo-setting.html";
 
@@ -136,7 +136,7 @@ fn main() {
     insert_javascript_injector_logo_setting(&manifest, &out_dir);
 }
 
-/// Inserts Ferrofin's logo checkbox into the staged JavaScript Injector page,
+/// Inserts Ferrofin's branding checkbox into the staged JavaScript Injector page,
 /// after the `<div>` that holds [`JAVASCRIPT_INJECTOR_LOGO_ANCHOR`]. The
 /// vendored file is left as upstream ships it. Fails the build when a page
 /// lacks the anchor, so a refresh to a page without it is noticed.
@@ -153,7 +153,7 @@ fn insert_javascript_injector_logo_setting(manifest: &Path, out_dir: &Path) {
     let missing = || {
         panic!(
             "the JavaScript Injector settings page has no `{JAVASCRIPT_INJECTOR_LOGO_ANCHOR}` \
-             inside a <div>: Ferrofin's \"Replace Jellyfin logo\" checkbox goes after that block; \
+             inside a <div>: Ferrofin's \"Use Ferrofin branding\" checkbox goes after that block; \
              find its new place and change JAVASCRIPT_INJECTOR_LOGO_ANCHOR in build.rs"
         )
     };

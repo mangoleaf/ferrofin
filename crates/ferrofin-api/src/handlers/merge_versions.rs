@@ -2,10 +2,12 @@
 //!
 //! The HTTP seam of the **Merge Versions extension**
 //! (`ferrofin-extensions::merge_versions`, upstream
-//! `jellyfin-plugin-mergeversions` 12.0). Everything else — the scans, the
+//! `jellyfin-plugin-mergeversions` 12.0.1). Everything else — the scans, the
 //! eligibility filters, the config, the scheduled tasks, the settings page —
-//! lives with the extension; these handlers are the thin `[Authorize]` seam
-//! over the [`MergeVersionsManager`] trait:
+//! lives with the extension; these handlers are the thin seam over the
+//! [`MergeVersionsManager`] trait, behind the controller's
+//! `[Authorize(Policy = Policies.RequiresElevation)]` (an administrator or an
+//! API key; anyone else gets `403`):
 //! - `POST /MergeVersions/MergeMovies` — merge every duplicate movie (by `Tmdb` id)
 //! - `POST /MergeVersions/SplitMovies` — split every merged movie apart
 //! - `POST /MergeVersions/MergeEpisodes` — merge every duplicate episode
@@ -25,7 +27,7 @@ use axum::{Router, extract::State};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::merge_versions::MergeVersionsManager;
 
-use crate::auth::RequireAuth;
+use crate::auth::RequireAdmin;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -40,7 +42,7 @@ fn service(state: &AppState) -> Result<Arc<dyn MergeVersionsManager>, ApiError> 
 
 /// `POST /MergeVersions/MergeMovies` — merge every duplicate movie version.
 ///
-/// Port of `MergeVersionsController.MergeMoviesRequest`: delegates to
+/// Port of `MergeVersionsController.MergeMoviesRequestAsync`: delegates to
 /// [`MergeVersionsManager::merge_movies`].
 #[utoipa::path(
     post,
@@ -48,13 +50,14 @@ fn service(state: &AppState) -> Result<Arc<dyn MergeVersionsManager>, ApiError> 
     responses(
         (status = 204, description = "Library scan and merge completed"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden: not an administrator"),
         (status = 404, description = "Plugin disabled or not available")
     ),
     tag = "ferrofin"
 )]
 async fn merge_movies(
     State(state): State<AppState>,
-    RequireAuth(_auth): RequireAuth,
+    RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
     service(&state)?.merge_movies(None).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -62,7 +65,7 @@ async fn merge_movies(
 
 /// `POST /MergeVersions/SplitMovies` — split every merged movie apart.
 ///
-/// Port of `MergeVersionsController.SplitMoviesRequest`: delegates to
+/// Port of `MergeVersionsController.SplitMoviesRequestAsync`: delegates to
 /// [`MergeVersionsManager::split_movies`].
 #[utoipa::path(
     post,
@@ -70,13 +73,14 @@ async fn merge_movies(
     responses(
         (status = 204, description = "Library scan and split completed"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden: not an administrator"),
         (status = 404, description = "Plugin disabled or not available")
     ),
     tag = "ferrofin"
 )]
 async fn split_movies(
     State(state): State<AppState>,
-    RequireAuth(_auth): RequireAuth,
+    RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
     service(&state)?.split_movies(None).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -92,13 +96,14 @@ async fn split_movies(
     responses(
         (status = 204, description = "Library scan and merge completed"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden: not an administrator"),
         (status = 404, description = "Plugin disabled or not available")
     ),
     tag = "ferrofin"
 )]
 async fn merge_episodes(
     State(state): State<AppState>,
-    RequireAuth(_auth): RequireAuth,
+    RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
     service(&state)?.merge_episodes(None).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -114,13 +119,14 @@ async fn merge_episodes(
     responses(
         (status = 204, description = "Library scan and split completed"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden: not an administrator"),
         (status = 404, description = "Plugin disabled or not available")
     ),
     tag = "ferrofin"
 )]
 async fn split_episodes(
     State(state): State<AppState>,
-    RequireAuth(_auth): RequireAuth,
+    RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
     service(&state)?.split_episodes(None).await?;
     Ok(StatusCode::NO_CONTENT)

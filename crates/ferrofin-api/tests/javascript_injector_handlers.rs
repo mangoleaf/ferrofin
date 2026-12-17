@@ -86,6 +86,14 @@ impl JavaScriptInjectorManager for FakeInjector {
         None
     }
 
+    fn brands_web_file(&self, _web_path: &str) -> bool {
+        false
+    }
+
+    async fn rebrand_web_file(&self, _web_path: &str, _text: &str) -> Option<String> {
+        None
+    }
+
     async fn register_script(&self, _script: ScriptRegistration) -> Result<(), ServiceError> {
         Ok(())
     }

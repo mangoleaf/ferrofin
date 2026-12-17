@@ -685,7 +685,7 @@ mod tests {
                 "LDAP-Auth" => (&[], &["LdapUsers"]),
                 // Ferrofin's own key, for its anonymous search.
                 "Open Subtitles" => (&["ApiKey"], &[]),
-                // Ferrofin's own logo switch: Jellyfin's plugin has no such setting
+                // Ferrofin's own branding switch: Jellyfin's plugin has no such setting
                 // (reported when off, never written).
                 "JavaScript Injector" => (&["ReplaceJellyfinLogo"], &[]),
                 _ => (&[], &[]),

@@ -69,9 +69,6 @@ impl Latch {
 pub struct Runtime {
     /// `ScheduledTaskSemaphore`: one analysis at a time.
     pub(super) running: Latch,
-    /// `Plugin.AnalyzeAgain`: the settings changed since the last pass, so
-    /// the next one analyses again what earlier ones recorded.
-    pub(super) analyze_again: AtomicBool,
     automatic: Mutex<Automatic>,
     /// `WarningManager`'s flags (`PluginWarning`).
     warnings: AtomicU8,
@@ -89,7 +86,15 @@ pub struct Runtime {
     /// The episodes a season's analysis is working on, so a changed file's
     /// prune meanwhile is applied again once it has stored its results.
     pub(super) analyses: ferrofin_util::change_watch::ChangeWatch<Uuid>,
+    /// `WarningManager`'s fingerprint failures since the last full library
+    /// pass: the first [`MAX_FINGERPRINT_FAILURES`] descriptions, and how many
+    /// more were dropped.
+    fingerprint_failures: Mutex<(Vec<String>, usize)>,
 }
+
+/// `WarningManager.MaxFingerprintFailures`: how many fingerprint failure
+/// descriptions are kept; later ones are counted only.
+pub(super) const MAX_FINGERPRINT_FAILURES: usize = 50;
 
 /// `PluginWarning.InvalidChromaprintFingerprint`: a fingerprint failed.
 pub(super) const INVALID_CHROMAPRINT_FINGERPRINT: u8 = 2;
@@ -121,6 +126,43 @@ impl Runtime {
         } else {
             names.join(", ")
         }
+    }
+
+    /// `WarningManager.RecordFingerprintFailure`: keeps `description` (an
+    /// item id and the reason, never a path: the bundle that lists it is
+    /// pasted into public issues) and raises `InvalidChromaprintFingerprint`.
+    pub(super) fn record_fingerprint_failure(&self, description: String) {
+        let mut failures = self
+            .fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warn(INVALID_CHROMAPRINT_FINGERPRINT);
+        if failures.0.len() < MAX_FINGERPRINT_FAILURES {
+            failures.0.push(description);
+        } else {
+            failures.1 += 1;
+        }
+    }
+
+    /// `WarningManager.ResetFingerprintFailures`, as a full library pass
+    /// starts: forgets the failures and clears `InvalidChromaprintFingerprint`.
+    pub(super) fn reset_fingerprint_failures(&self) {
+        let mut failures = self
+            .fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warnings
+            .fetch_and(!INVALID_CHROMAPRINT_FINGERPRINT, Ordering::Relaxed);
+        *failures = (Vec::new(), 0);
+    }
+
+    /// `WarningManager.GetFingerprintFailures`: the kept descriptions and how
+    /// many more were dropped.
+    pub(super) fn fingerprint_failures(&self) -> (Vec<String>, usize) {
+        self.fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -234,14 +276,13 @@ impl DetectSegmentsTask {
         }
     }
 
-    /// `OnSettingsChanged`: the next pass analyses everything again.
+    /// `OnSettingsChanged`: the next read takes the saved settings. Nothing
+    /// is reopened here: each season's per-mode hash alone decides what the
+    /// next pass analyses again (PR 948 removed `AnalyzeAgain`).
     pub(super) async fn plugin_configuration_changed(&self, plugin_id: Uuid) {
         if plugin_id == EXTENSION_ID {
             *self.runtime.config.lock().await = None;
-            tracing::debug!(
-                "intro skipper: settings saved; the next pass analyses everything again"
-            );
-            self.runtime.analyze_again.store(true, Ordering::SeqCst);
+            tracing::debug!("intro skipper: settings saved");
         }
     }
 
@@ -319,6 +360,14 @@ impl DetectSegmentsTask {
             seasons = seasons.len(),
             "intro skipper: automatic analysis started"
         );
+        // An inconclusive check keeps the seasons for the next run (PR 1208);
+        // no timer, as only a restart probes Chromaprint again.
+        if !seasons.is_empty() && self.chromaprint_unsettled().await {
+            if let Ok(mut auto) = self.runtime.automatic.lock() {
+                auto.seasons.extend(seasons);
+            }
+            return;
+        }
         // `AnalyzeItemsAsync(seasonsToAnalyze)`: an empty set is nothing to do.
         if !seasons.is_empty() {
             let config = self.load_config().await;
@@ -461,10 +510,17 @@ mod tests {
         let probed = ffmpeg.take_probes();
         assert_eq!(probed.len(), 2, "{probed:?}");
         assert!(probed.iter().all(|path| !path.contains("/other/")));
-        let bundle = IntroSkipperAnalysis::support_bundle(&task).await;
+        let bundle = IntroSkipperAnalysis::support_bundle(
+            &task,
+            ferrofin_traits::intro_skipper::SupportBundleHost::default(),
+        )
+        .await;
         assert!(
-            bundle.starts_with("* Queue contents: 3 episodes, 2 seasons\n"),
-            "{bundle}"
+            bundle
+                .markdown
+                .contains("* Queue contents: `3 episodes, 2 seasons`\n"),
+            "{}",
+            bundle.markdown
         );
         assert_eq!(
             ffmpeg.take_probes(),
@@ -474,35 +530,46 @@ mod tests {
         assert!(!task.runtime.counts_stale.load(Ordering::Relaxed));
     }
 
-    /// `OnSettingsChanged` → `AnalyzeAgain`: the next pass analyses what the
-    /// last one recorded even though no hashed setting changed, and consumes
-    /// the flag. Another plugin's save is not this one's.
+    /// `OnSettingsChanged` without `AnalyzeAgain` (PR 948): a settings save
+    /// that changes no analysis setting analyses nothing again (here even
+    /// with the fingerprint cache gone); the saved settings are read by the
+    /// next pass.
     #[tokio::test]
-    async fn a_settings_save_analyses_everything_again() {
+    async fn a_settings_save_alone_analyses_nothing_again() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
         h.task
             .execute(&TaskProgress::default())
             .await
             .expect("first");
-        let erase = || std::fs::remove_dir_all(h.task.cache_dir.resolve()).expect("drop the cache");
-        erase();
+        std::fs::remove_dir_all(h.task.cache_dir.resolve()).expect("drop the cache");
         let first = h.calls.load(Ordering::SeqCst);
-        h.task
-            .plugin_configuration_changed(Uuid::from_u128(1))
-            .await;
+        h.task.plugin_configuration_changed(EXTENSION_ID).await;
+        assert!(h.task.runtime.config.lock().await.is_none(), "read again");
         h.task
             .execute(&TaskProgress::default())
             .await
             .expect("second");
         assert_eq!(h.calls.load(Ordering::SeqCst), first, "already analysed");
+    }
 
-        h.task.plugin_configuration_changed(EXTENSION_ID).await;
-        h.task
-            .execute(&TaskProgress::default())
-            .await
-            .expect("again");
-        assert!(h.calls.load(Ordering::SeqCst) > first, "analysed again");
-        assert!(!h.task.runtime.analyze_again.load(Ordering::SeqCst));
+    /// PR 1208: an automatic run whose Chromaprint check is inconclusive
+    /// (ffmpeg has the muxer the startup probe missed) analyses nothing and
+    /// keeps its seasons for the next run.
+    #[tokio::test]
+    async fn an_inconclusive_check_keeps_the_automatic_seasons() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
+                chromaprint: true,
+                ..crate::ffmpeg::FakeFfmpeg::default()
+            }),
+            ..h.task.clone()
+        };
+        task.items_changed(&[], &[EP_A], &[]).await;
+        task.run_automatic().await;
+        assert_eq!(queued(&task).0, HashSet::from([SEASON]), "kept");
+        let states = task.actions.season_states(SEASON).await.expect("states");
+        assert!(states.is_empty(), "{states:?}");
     }
 
     /// A scheduled pass cancels the automatic one (`CancelAutomaticTaskAsync`)

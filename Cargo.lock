@@ -1609,6 +1609,7 @@ dependencies = [
  "ferrofin-traits",
  "ferrofin-util",
  "futures-util",
+ "indexmap 2.14.2",
  "ldap3",
  "openidconnect",
  "percent-encoding",
