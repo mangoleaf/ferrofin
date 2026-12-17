@@ -105,9 +105,10 @@ compare with.
     hardware only while the server's ffmpeg lists the hwaccel and no session
     transcodes video, probes the file's video stream first, adds `-xerror`, and
     a hardware run that fails to start or exits nonzero is thrown away and run
-    again in software. A process that exits nonzero is logged at debug
-    (`02be00a`), and a Matroska `DURATION` tag reads as `HH:MM:SS` at any
-    fraction length (`98ee6e3`).
+    again in software;
+  - a process that exits nonzero is logged at debug (`02be00a`), and a
+    Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
+    (`98ee6e3`).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
