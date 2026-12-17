@@ -827,6 +827,9 @@ impl ScheduledTask for DetectSegmentsTask {
         // and aborts one at shutdown).
         self.cancel_automatic().await;
         let _release = self.running.acquire().await?;
+        if self.chromaprint_unsettled().await {
+            return Ok(());
+        }
         let config = self.load_config().await;
         // Run inline: the task manager queues the execution on its own spawned
         // task, so this body's runtime IS the dashboard's Running state — a
@@ -837,7 +840,45 @@ impl ScheduledTask for DetectSegmentsTask {
     }
 }
 
+/// Whether a capability check, run while no fingerprinter exists, leaves
+/// Chromaprint's availability open (`FFmpegCheckResult.IsInconclusive`, PR
+/// 1208). The fingerprinter is chosen once at startup, so a check that now
+/// finds the `chromaprint` muxer means that startup probe failed, and a probe
+/// that cannot run after ffmpeg reported its version is upstream's
+/// `unknown_error`. A missing muxer settles it, and so does an ffmpeg that
+/// cannot even report its version: without ffmpeg, chapters still analyse.
+fn chromaprint_unknown(check: &crate::ffmpeg::FfmpegCheck) -> bool {
+    match check.status {
+        "chromaprint_not_supported" => false,
+        "unknown_error" => check
+            .logs
+            .last()
+            .is_some_and(|(name, _)| *name != "version"),
+        _ => true,
+    }
+}
+
 impl DetectSegmentsTask {
+    /// Whether a pass must not run (PR 1208): Chromaprint's availability is
+    /// not established, and a pass without it would record its analysis
+    /// under hashes the next pass with it reopens. With a fingerprinter
+    /// nothing is checked (upstream keeps a successful check).
+    async fn chromaprint_unsettled(&self) -> bool {
+        if self.fingerprinter.is_some() {
+            return false;
+        }
+        let check = self.ffmpeg.check().await;
+        let unknown = chromaprint_unknown(&check);
+        if unknown {
+            tracing::warn!(
+                status = check.status,
+                "intro skipper: analysis skipped, its results kept: the ffmpeg capability check \
+                 was inconclusive; Chromaprint is probed at startup, so restart the server to retry"
+            );
+        }
+        unknown
+    }
+
     /// The whole [`Self::queue`] for a caller that reads only its ids,
     /// exclusion flags and seasons: built without `ProbeAudioDuration`, whose
     /// ffprobe per entry moves only the credits windows. Upstream probes here
@@ -1067,6 +1108,11 @@ impl DetectSegmentsTask {
     /// `ScanSeason`'s background body: `EraseSeasonAsync(eraseCache: true)`
     /// (segments, cache, republish), then `AnalyzeItemsAsync([seasonId])`.
     async fn rescan_season(&self, season_id: Uuid) {
+        // Before the erase, so an inconclusive check keeps the season's
+        // analysis for the retry (PR 1208).
+        if self.chromaprint_unsettled().await {
+            return;
+        }
         let config = self.load_config().await;
         let queue = match self.queue(&config, Some(&HashSet::from([season_id]))).await {
             Ok(queue) => queue,
@@ -1413,7 +1459,9 @@ impl DetectSegmentsTask {
     }
 
     /// `DetectBlackIntervalsAsync`: `blackdetect`'s intervals in the window,
-    /// relative to the credits window's start.
+    /// relative to the credits window's start. The cache holds them in
+    /// absolute media time, as its key names the window absolutely (PR
+    /// 1163): a moved credits window start reads them shifted correctly.
     pub(super) async fn black_intervals(
         &self,
         entry: &queue::QueuedEpisode,
@@ -1424,25 +1472,25 @@ impl DetectSegmentsTask {
         let options = ProcessOptions::new(&config.process_priority, config.process_threads);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackInterval);
         let offset = entry.credits_fingerprint_start;
-        let detect = async {
-            let found = self
-                .ffmpeg
-                .detect_black_intervals(&entry.path, window, (threshold, minimum), options)
-                .await?;
-            Ok(found
-                .into_iter()
-                .map(|i| crate::ffmpeg::BlackInterval {
-                    start: i.start - offset,
-                    end: i.end - offset,
-                })
-                .collect())
-        };
-        self.detection_cached(
-            (entry, WireMode::Credits, window),
-            (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
-            detect,
-        )
-        .await
+        let found = self
+            .detection_cached(
+                (entry, WireMode::Credits, window),
+                (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
+                self.ffmpeg.detect_black_intervals(
+                    &entry.path,
+                    window,
+                    (threshold, minimum),
+                    options,
+                ),
+            )
+            .await?;
+        Ok(found
+            .into_iter()
+            .map(|i| crate::ffmpeg::BlackInterval {
+                start: i.start - offset,
+                end: i.end - offset,
+            })
+            .collect())
     }
 
     /// `DetectKeyframeVisualsAsync`: the credits window's keyframe visuals,
@@ -1870,7 +1918,10 @@ mod tests {
                     config: config.as_bytes().to_vec(),
                 }),
                 fingerprinter,
-                ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg::default()),
+                ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
+                    chromaprint: with_fingerprinter,
+                    ..crate::ffmpeg::FakeFfmpeg::default()
+                }),
                 cache_dir: cache.path().join("introskipper").into(),
                 running: runtime.running.clone(),
                 runtime: Arc::clone(&runtime),
@@ -3254,6 +3305,104 @@ mod tests {
             ffmpeg.calls.load(Ordering::SeqCst),
             1,
             "the second read is the cache's"
+        );
+    }
+
+    /// PR 1163: black intervals are cached in media time under a key that
+    /// names the window in media time, so a credits window that starts
+    /// elsewhere reads the cached intervals relative to its own start.
+    #[tokio::test]
+    async fn black_intervals_are_cached_in_media_time() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            intervals: vec![crate::ffmpeg::BlackInterval {
+                start: 1700.0,
+                end: 1702.0,
+            }],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig::default();
+        let queued = task.queue(&config, None).await.expect("queue");
+        let read = |start| {
+            let entry = queue::QueuedEpisode {
+                credits_fingerprint_start: start,
+                ..queued[0].1[0].clone()
+            };
+            let (task, config) = (task.clone(), config.clone());
+            async move {
+                task.black_intervals(&entry, (1650.0, 1750.0), (32, 85), &config)
+                    .await
+                    .expect("intervals")
+                    .iter()
+                    .map(|i| (i.start, i.end))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(read(1500.0).await, [(200.0, 202.0)]);
+        assert_eq!(read(1600.0).await, [(100.0, 102.0)]);
+        assert_eq!(
+            ffmpeg.calls.load(Ordering::SeqCst),
+            1,
+            "the second read is the cache's"
+        );
+    }
+
+    /// `FFmpegCheckResult.IsInconclusive` without a fingerprinter (PR 1208):
+    /// only a missing muxer, or an ffmpeg that cannot report its version,
+    /// settles Chromaprint's absence.
+    #[rstest]
+    #[case::no_muxer("chromaprint_not_supported", "muxer list", false)]
+    #[case::no_ffmpeg("unknown_error", "version", false)]
+    #[case::muxer_found_now("okay", "silencedetect options", true)]
+    #[case::other_option_missing("fp_format_not_supported", "chromaprint options", true)]
+    #[case::later_probe_failed("unknown_error", "muxer list", true)]
+    fn chromaprint_unknown_cases(
+        #[case] status: &'static str,
+        #[case] last: &'static str,
+        #[case] unknown: bool,
+    ) {
+        let check = crate::ffmpeg::FfmpegCheck {
+            status,
+            logs: vec![
+                ("version", "ffmpeg version test".to_owned()),
+                (last, String::new()),
+            ],
+        };
+        assert_eq!(chromaprint_unknown(&check), unknown);
+    }
+
+    /// PR 1208: with Chromaprint's availability unknown, the scheduled pass
+    /// and a season rescan run nothing (no detection, no erase), so the
+    /// season's analysis stands for the retry.
+    #[tokio::test]
+    async fn an_inconclusive_check_skips_the_pass_and_keeps_its_analysis() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("analyse without Chromaprint");
+        let before = h.actions.season_states(SEASON).await.expect("states");
+        assert!(!before.is_empty(), "{before:?}");
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            chromaprint: true,
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        task.rescan_season(SEASON).await;
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("skipped");
+        assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), 0, "nothing detected");
+        assert_eq!(
+            h.actions.season_states(SEASON).await.expect("states"),
+            before
         );
     }
 
