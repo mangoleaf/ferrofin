@@ -220,7 +220,10 @@ Jellyfin's square logo: the toolbar and drawer, the TV layout's header, the logo
 loading splash on screens under 992 px wide (phones, for one), the browser tab, notifications,
 and the icons a phone or tablet uses for a home-screen shortcut. The two wide banners (the
 loading splash on screens 992 px wide or more, which includes most TVs and desktops, and the
-legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape.
+legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape. The page
+links its icons under a URL of Ferrofin's own, so a browser that stored Jellyfin's tab icon, before
+the upgrade or while the box was unticked, shows Ferrofin's at the next page load, not only after a
+reload.
 
 The same box puts Ferrofin's name where the web client uses "Jellyfin" for this server: the
 browser tab's title until the server's name loads, the name of the web app a phone or desktop

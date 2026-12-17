@@ -560,7 +560,8 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
         let block =
             enabled.then(|| loader::injection_block(loader::ticks(std::time::SystemTime::now())));
         let shell = if enabled && self.replaces_logo().await {
-            branding::page_shell(html)
+            let named = branding::page_shell(html);
+            logo::icon_links(named.as_deref().unwrap_or(html)).or(named)
         } else {
             None
         };

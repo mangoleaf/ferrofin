@@ -1309,6 +1309,58 @@ async fn the_page_shell_names_ferrofin_while_branding_is_on() {
     assert_eq!(service.rewrite_index(page).await, None);
 }
 
+/// B14: while branding is on, the page links its tab icon and its home-screen
+/// icon under a URL jellyfin-web never gave them: the path, then `?ferrofin=`
+/// and the hash of Ferrofin's image. Chrome keeps a page's icon by its URL and
+/// does not fetch it again when the page is opened anew (a reload does), so an
+/// icon it stored under jellyfin-web's URL (before the upgrade, or while the
+/// switch was off) would stay in the tab.
+/// Off, the links are jellyfin-web's; disabled, the page is left alone.
+#[tokio::test]
+async fn the_page_links_its_icons_under_a_url_of_ferrofins_own() {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    const FAVICON: &str = "favicon.bc8d51405ec040305a87.ico";
+    const TOUCH_ICON: &str = "touchicon.f5bbb798cb2c65908633.png";
+    // jellyfin-web 12.4's links, as its `index.html` has them.
+    let links = format!(
+        r#"<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" sizes="180x180" href="{TOUCH_ICON}"><link rel="shortcut icon" href="{FAVICON}"><link href="main.jellyfin.d0fe7ebed50c35511f89.css?e86ba4ace160c68500e9" rel="stylesheet">"#
+    );
+    let page = format!("<html><head><title>Jellyfin</title>{links}</head><body></body></html>");
+    let ferrofins = |path: &str| {
+        let digest = sha2::Sha256::digest(logo::image(path).expect("a logo file").bytes);
+        let hash = digest[..8].iter().fold(String::new(), |mut hash, byte| {
+            write!(hash, "{byte:02x}").expect("a String takes any write");
+            hash
+        });
+        format!(r#"href="{path}?ferrofin={hash}""#)
+    };
+    let (service, plugins, _dir) = wired_service();
+    for html in [page.as_str(), links.as_str()] {
+        let branded = service.rewrite_index(html).await.expect("enabled");
+        // The title is renamed on the same page.
+        assert!(!branded.contains("Jellyfin"), "{branded}");
+        assert!(branded.contains(&ferrofins(FAVICON)), "{branded}");
+        assert!(branded.contains(&ferrofins(TOUCH_ICON)), "{branded}");
+        assert!(branded.contains(r#"href="manifest.json""#), "{branded}");
+        assert!(
+            branded
+                .contains(r#"href="main.jellyfin.d0fe7ebed50c35511f89.css?e86ba4ace160c68500e9""#),
+            "{branded}"
+        );
+    }
+    assert_ne!(ferrofins(FAVICON), ferrofins(TOUCH_ICON));
+
+    save_branding(&plugins, false).await;
+    let unbranded = service.rewrite_index(&page).await.expect("loader");
+    assert!(unbranded.contains(&links), "{unbranded}");
+    assert!(!unbranded.contains("?ferrofin="), "{unbranded}");
+
+    save_branding(&plugins, true).await;
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.rewrite_index(&page).await, None);
+}
+
 /// B6: the web files are rebranded while the plugin is enabled and the switch
 /// on, from a fresh configuration on; each save and each change of the
 /// enabled flag applies at the next request.

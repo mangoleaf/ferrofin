@@ -107,7 +107,8 @@ pub trait JavaScriptInjectorManager: Send + Sync {
     /// earlier version of the plugin wrote into the file removed and, while
     /// the plugin is enabled, the loader of the two bundles inserted before
     /// the last `</body>` and, while its "Use Ferrofin branding" switch is on
-    /// too, Ferrofin's name in the page's title and application name. `None`
+    /// too, Ferrofin's name in the page's title and application name and the
+    /// links to the square logo files given a `?ferrofin=<hash>` query. `None`
     /// when the page goes out as it is.
     async fn rewrite_index(&self, html: &str) -> Option<String>;
 

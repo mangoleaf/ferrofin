@@ -904,7 +904,11 @@ compare with.
     px mark for `icon-transparent` (536 px upstream) and `notificationicon` (440 px), which the page
     scales. The two wide banners stay Jellyfin's: Ferrofin has no art of that shape (D6; the art
     they need is specified in gl-2092). The logo files go out with `Cache-Control: no-cache` whatever
-    the switch, so a change reaches a browser at its next load. Upstream has none of this.
+    the switch, so a change reaches a browser at its next load. With the box ticked, `index.html`
+    links the favicon and the touch icon under a URL of Ferrofin's own (`?ferrofin=` and the image's
+    hash, `logo::icon_links`): Chrome keeps a page's icon by its URL and does not fetch it again when
+    the page is opened anew (a reload does), so an icon it stored under jellyfin-web's URL would
+    otherwise stay in the tab. Upstream has none of this.
   - **Ferrofin's name** (the branding plan's D1 and D4). The same switch, and the plugin enabled,
     put "Ferrofin" for "Jellyfin" in what `/web` sends: `index.html`'s `<title>` and
     `application-name`, `manifest.json`'s `name` and `short_name`, and the values of the 19
