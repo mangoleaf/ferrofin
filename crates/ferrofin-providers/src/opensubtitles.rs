@@ -4,9 +4,10 @@
 //! Faithful to Jellyfin's OpenSubtitles **plugin**: the provider is a
 //! compiled-in Ferrofin plugin ([`PLUGIN_ID`] / [`PLUGIN_NAME`]) whose credentials
 //! ([`OpenSubtitlesConfig`] — account + optional API key override) are set through
-//! the dashboard plugin-configuration page (`POST /Plugins/{id}/Configuration`)
-//! and read back via the [`PluginManager`]. Jellyfin's shared application key is
-//! used by default. Downloads and automated searches still require an
+//! the plugin's own settings page ([`config_pages`]), which saves them with
+//! `POST /Plugins/{id}/Configuration`, and read back via the [`PluginManager`].
+//! Jellyfin's shared application key is used by default. Downloads and
+//! automated searches still require an
 //! OpenSubtitles account; with no account or explicit key configured, the
 //! provider remains inactive.
 //!
@@ -27,7 +28,8 @@
 //! seconds, and a request tried at most 3 times on a 429 or a 502. Once
 //! OpenSubtitles answers `426 Upgrade Required`, nothing more is sent until
 //! the server restarts: searches find nothing, and downloads and the login
-//! check fail with a message to update Ferrofin.
+//! check fail with a message to update Ferrofin. A search answered 429 finds
+//! nothing either, and says so at most once a minute.
 //!
 //! API shape (<https://opensubtitles.stoplight.io>): every call carries the
 //! `Api-Key` header and a descriptive `User-Agent`; `POST /login` exchanges the
@@ -90,6 +92,40 @@ pub const CONFIGURATION_FILE_NAME: &str = "Jellyfin.Plugin.OpenSubtitles.xml";
 /// MD5) the id namespace prefix in [`RemoteSubtitleInfo`].
 pub const PLUGIN_NAME: &str = "Open Subtitles";
 
+/// The plugin's dashboard pages, `OpenSubtitlesPlugin.GetPages`: the
+/// settings page `opensubtitles` (`Web/opensubtitles.html`) and the script it
+/// loads as `__plugin/opensubtitlesjs` (`Web/opensubtitles.js`), byte for byte
+/// from jellyfin-plugin-opensubtitles at the plugin's pin in
+/// `docs/PLUGINS_UPSTREAM.md` (`3e1ea64`; GPL-3.0). The script is served with
+/// the type its resource's name gives, as upstream's
+/// `MimeTypes.GetMimeType(EmbeddedResourcePath)` does.
+#[must_use]
+pub fn config_pages() -> [ferrofin_traits::plugins::PluginConfigPage; 2] {
+    let page =
+        |name: &str, bytes: &[u8], content_type| ferrofin_traits::plugins::PluginConfigPage {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+            enable_in_main_menu: false,
+            content_type,
+            display_name: None,
+            menu_icon: None,
+        };
+    [
+        page(
+            "opensubtitles",
+            include_bytes!("../assets/plugins/opensubtitles.html"),
+            None,
+        ),
+        page(
+            "opensubtitlesjs",
+            include_bytes!("../assets/plugins/opensubtitles.js"),
+            Some(ferrofin_model::net::mime_types::get_mime_type(
+                "opensubtitles.js",
+            )),
+        ),
+    ]
+}
+
 /// The API base URL.
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
 
@@ -103,8 +139,9 @@ const USER_AGENT: &str = ferrofin_health::USER_AGENT;
 /// (`PluginServiceRegistrator`).
 const ACCEPT_ANY: &str = "*/*";
 
-/// How often an automated search says the daily quota is spent: the
-/// plugin's `_lastRatelimitLog` interval.
+/// How often an automated search says the daily quota is spent, and a
+/// search that it is rate limited: the plugin's `_lastRatelimitLog` and
+/// `_lastSearchRatelimitLog` interval.
 const LIMIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long before its expiry a token is renewed (`_renewalMargin`).
@@ -694,7 +731,8 @@ fn imdb_number(imdb_id: Option<&str>) -> i64 {
 
 /// `Search`'s parameters: the language, the content `type`, the file's hash
 /// (and `moviehash_match=only` for a perfect match), then the IMDb id when
-/// the item has one, or else the file's name and an episode's numbers.
+/// the item has one, or else, unless only hash matches are wanted, the
+/// file's name and an episode's numbers.
 fn search_options(
     request: &SubtitleSearchRequest,
     language: String,
@@ -713,6 +751,11 @@ fn search_options(
     }
     if imdb_id != 0 {
         options.push(("imdb_id", imdb_id.to_string()));
+        return options;
+    }
+    // `moviehash_match=only` makes the API ignore them, and sending them only
+    // hurts its caching (jellyfin-plugin-opensubtitles `d2bd9d1`).
+    if request.is_perfect_match == Some(true) {
         return options;
     }
     // `Path.GetFileName`: after the platform's last separator.
@@ -808,6 +851,9 @@ pub struct OpenSubtitlesProvider {
     /// The files whose link served an empty subtitle, which automated
     /// searches skip (the plugin's `_badSubtitleIds`).
     bad_subtitle_ids: std::sync::Mutex<HashSet<i64>>,
+    /// When a search last said it was rate limited (the plugin's
+    /// `_lastSearchRatelimitLog`).
+    search_limit_logged: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl std::fmt::Debug for OpenSubtitlesProvider {
@@ -833,6 +879,7 @@ impl OpenSubtitlesProvider {
             config_saves: AtomicU64::new(0),
             languages: tokio::sync::Mutex::new(Vec::new()),
             bad_subtitle_ids: std::sync::Mutex::new(HashSet::new()),
+            search_limit_logged: std::sync::Mutex::new(None),
         }
     }
 
@@ -883,14 +930,7 @@ impl OpenSubtitlesProvider {
             .map_err(|e| LoginFailure::Request(request_err(e)))?;
         let status = resp.status();
         if !status.is_success() {
-            let reason = reason_header(&resp);
-            let mut body = resp.counted_text().await.unwrap_or_default();
-            // `ApiResponse`: a blank failed reply gives way to its `x-reason`.
-            if body.trim().is_empty()
-                && let Some(reason) = reason.filter(|reason| !reason.trim().is_empty())
-            {
-                body = reason;
-            }
+            let body = failed_reply_body(resp).await;
             return Err(LoginFailure::Rejected { status, body });
         }
         resp.counted_json()
@@ -1314,6 +1354,11 @@ impl OpenSubtitlesProvider {
                 .send_handled(&self.api)
                 .await
                 .map_err(request_err)?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                // Every page's results are dropped, as the plugin's `Search` drops them.
+                self.search_rate_limited(response).await;
+                return Ok(Vec::new());
+            }
             if !response.status().is_success() {
                 return Err(ServiceError::backend(format!(
                     "OpenSubtitles search failed: HTTP {}",
@@ -1338,6 +1383,25 @@ impl OpenSubtitlesProvider {
             current = next;
         }
         Ok(items)
+    }
+
+    /// `Search`'s rate-limited reply (jellyfin-plugin-opensubtitles `0f420c3`):
+    /// the search finds nothing, and says so at most once a
+    /// [`LIMIT_LOG_INTERVAL`] however many videos a run searches. The 429 is
+    /// the API's, or the rate limiter's own while its backoff runs.
+    async fn search_rate_limited(&self, response: reqwest::Response) {
+        {
+            let mut logged = self
+                .search_limit_logged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if logged.is_some_and(|logged| logged.elapsed() <= LIMIT_LOG_INTERVAL) {
+                return;
+            }
+            *logged = Some(std::time::Instant::now());
+        }
+        let reply = failed_reply_body(response).await;
+        tracing::warn!(%reply, "OpenSubtitles search rate limited, returning no results");
     }
 
     /// `OpenSubtitlesApi.GetSubtitleLinkAsync`: asks for `file_id`'s one-time
@@ -1492,6 +1556,17 @@ fn rejected_login_message(status: reqwest::StatusCode, body: &str) -> String {
         format!("{code} - {body}")
     } else {
         code
+    }
+}
+
+/// A failed reply's body as `ApiResponse` reads it: a blank one gives way
+/// to its `x-reason`.
+async fn failed_reply_body(response: reqwest::Response) -> String {
+    let reason = reason_header(&response);
+    let body = response.counted_text().await.unwrap_or_default();
+    match reason {
+        Some(reason) if body.trim().is_empty() && !reason.trim().is_empty() => reason,
+        _ => body,
     }
 }
 
@@ -1734,6 +1809,18 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             tracing::debug!(item_id = %request.item_id, "no media path; not searched");
             return Ok(Vec::new());
         };
+        let hash = if media_path.to_ascii_lowercase().ends_with(".strm") {
+            None
+        } else {
+            movie_hash(media_path)
+                .await
+                .map_err(|e| ServiceError::backend(format!("subtitle movie hash failed: {e}")))?
+        };
+        if request.is_perfect_match == Some(true) && hash.is_none() {
+            // Only hash matches would be kept, and nothing matches without a hash.
+            tracing::debug!(item_id = %request.item_id, "perfect match requested but the file has no hash; not searched");
+            return Ok(Vec::new());
+        }
         let Some(language) = self.search_language(request, &cfg).await? else {
             // Not searched, as upstream; at debug, since the scheduled task asks once per video.
             tracing::debug!(
@@ -1742,14 +1829,6 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 "OpenSubtitles has no code for this language"
             );
             return Ok(Vec::new());
-        };
-
-        let hash = if media_path.to_ascii_lowercase().ends_with(".strm") {
-            None
-        } else {
-            movie_hash(media_path)
-                .await
-                .map_err(|e| ServiceError::backend(format!("subtitle movie hash failed: {e}")))?
         };
         let options = search_options(request, language, hash, imdb_id, media_path);
 
@@ -1916,6 +1995,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// The vendored settings page loads its script by the name it is
+    /// registered under, the script reads and saves the configuration of this
+    /// plugin's id, and it is served as JavaScript: jellyfin-web imports it as
+    /// a module, which a browser refuses as `text/html`.
+    #[test]
+    fn the_settings_page_loads_its_script_which_addresses_this_plugin() {
+        let [page, script] = config_pages();
+        let html = std::str::from_utf8(&page.bytes).unwrap();
+        assert_eq!(page.name, "opensubtitles");
+        assert!(html.contains(&format!(r#"data-controller="__plugin/{}""#, script.name)));
+        let js = std::str::from_utf8(&script.bytes).unwrap();
+        assert!(js.contains(&format!("pluginUniqueId: '{PLUGIN_ID}'")));
+        assert_eq!(script.content_type, Some("application/javascript"));
+    }
 
     #[tokio::test]
     async fn movie_hash_uses_file_size_and_little_endian_end_blocks() {
@@ -3728,8 +3822,8 @@ mod tests {
     }
 
     /// A hashed file sends `moviehash`, and a perfect-match search adds
-    /// `moviehash_match=only` and keeps only the hash matches
-    /// (`MatchFilter`).
+    /// `moviehash_match=only`, leaves out the file name (`d2bd9d1`) and keeps
+    /// only the hash matches (`MatchFilter`).
     #[tokio::test]
     async fn a_perfect_match_search_sends_the_hash_and_keeps_its_matches() {
         let temp = tempfile::tempdir().unwrap();
@@ -3762,9 +3856,93 @@ mod tests {
         assert_eq!(
             searches(&mock),
             [
-                "GET /subtitles?languages=en&moviehash=0000000000020001&moviehash_match=only&query=movie.mkv&type=movie"
+                "GET /subtitles?languages=en&moviehash=0000000000020001&moviehash_match=only&type=movie"
             ]
         );
+    }
+
+    /// `d2bd9d1`: a perfect-match search of an episode sends its hash
+    /// without the file name or the episode's numbers. Without a hash (a
+    /// `.strm`, a file under 64 KiB) it sends nothing, not even the read of
+    /// the language list.
+    #[tokio::test]
+    async fn a_perfect_match_search_sends_only_the_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let hashed = temp.path().join("Show S02E05.mkv");
+        std::fs::write(&hashed, vec![0u8; 131_072]).unwrap();
+        let small = temp.path().join("Show S02E06.mkv");
+        std::fs::write(&small, b"too small to hash").unwrap();
+        let mock = search_api(10, &["en"], no_results()).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let perfect = |path: &std::path::Path| SubtitleSearchRequest {
+            is_perfect_match: Some(true),
+            ..episode_request(path.to_str().unwrap())
+        };
+
+        for path in [temp.path().join("Show S02E07.strm"), small] {
+            assert_eq!(provider.search(&perfect(&path)).await.expect("search"), []);
+        }
+        assert_eq!(mock.count("GET /infos/languages"), 0);
+        assert_eq!(mock.count("GET /subtitles"), 0);
+
+        provider.search(&perfect(&hashed)).await.expect("search");
+        assert_eq!(
+            searches(&mock),
+            [
+                "GET /subtitles?languages=en&moviehash=0000000000020000&moviehash_match=only&type=episode"
+            ]
+        );
+    }
+
+    /// `0f420c3`: a search answered 429 finds nothing, and a run says so
+    /// once a minute however many videos it searches. The first 429 asks
+    /// for 300 seconds, so the rate limiter answers the other searches
+    /// itself, unsent, naming the wait.
+    #[tokio::test]
+    async fn a_rate_limited_run_warns_once_a_minute() {
+        use crate::log_capture::{LogBuffer, init_log_capture};
+        use tracing::instrument::WithSubscriber as _;
+        init_log_capture();
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .finish();
+        let throttled = with_headers(
+            429,
+            "Retry-After: 300",
+            r#"{"message":"Throttle limit reached. Retry later."}"#,
+        );
+        let mock = search_api(10, &["en"], vec![throttled]).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let request = SubtitleSearchRequest {
+            is_automated: true,
+            ..movie_request("en", "/films/a.strm")
+        };
+
+        async {
+            for _ in 0..50 {
+                assert_eq!(provider.search(&request).await.expect("search"), []);
+            }
+            *provider.search_limit_logged.lock().unwrap() = std::time::Instant::now()
+                .checked_sub(LIMIT_LOG_INTERVAL + std::time::Duration::from_secs(1));
+            assert_eq!(provider.search(&request).await.expect("search"), []);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 2, "one a minute:\n{logs}");
+        assert!(warnings[0].contains("Throttle limit reached"), "{logs}");
+        assert!(
+            warnings[1].contains("Rate limited by OpenSubtitles, backing off for"),
+            "{logs}"
+        );
+        assert!(!logs.contains("ERROR"), "{logs}");
+        assert_eq!(mock.count("GET /subtitles"), 1);
     }
 
     /// `Search` reads every page and keeps a result only for a file of the

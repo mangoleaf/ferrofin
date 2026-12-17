@@ -2277,9 +2277,11 @@ pub async fn build_app_state(
     // The Tier-1 plugin manager is built here (ahead of its `with_plugins`
     // injection) so the OpenSubtitles subtitle provider can read its
     // dashboard-managed credentials through it. The OpenSubtitles plugin is
-    // registered so it appears in the dashboard and its `{ApiKey,Username,
-    // Password,CredentialsInvalid}` config is settable via
-    // `POST /Plugins/{id}/Configuration`.
+    // registered so it appears in the dashboard with the plugin's own
+    // settings page, which reads and saves its `{ApiKey,Username,Password,
+    // CredentialsInvalid}` config through `/Plugins/{id}/Configuration`.
+    let [opensubtitles_page, opensubtitles_script] =
+        ferrofin_providers::opensubtitles::config_pages();
     let mut registered_plugins = vec![
         ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
@@ -2296,7 +2298,9 @@ pub async fn build_app_state(
             },
             None,
         )
-        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec()),
+        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec())
+        .with_config_page(opensubtitles_page)
+        .with_config_page(opensubtitles_script),
     ];
     // Jellyfin's six IN-TREE provider plugins (TMDb, Studio Images, OMDb,
     // MusicBrainz, ListenBrainz, AudioDB). They are compiled into
