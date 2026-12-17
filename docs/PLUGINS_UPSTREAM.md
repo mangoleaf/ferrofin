@@ -777,7 +777,7 @@ compare with.
 
 ### JavaScript Injector
 - Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
-  (the bundles, the loader, the logo, Ferrofin's name and the registrations), the
+  (the bundles, the loader, the logo, Ferrofin's name and version, and the registrations), the
   `JavaScriptInjectorManager` trait in `crates/ferrofin-traits/src/javascript_injector.rs`, the
   routes in `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers
   (`inject_web_index`, `brand_web_file`, `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`,
@@ -872,3 +872,12 @@ compare with.
     alone, and so are `ProductName` and `Version` in the API. The manifest and the translation files
     go out whole, `no-cache`, with an `ETag` of what was sent, whatever the switch or the plugin's
     enabled flag. Upstream has none of this.
+  - **Ferrofin's version** (the branding plan's D2 and D3). The same switch, and the plugin enabled,
+    end `private.js` with a script (`VERSION_SCRIPT` in `javascript_injector/branding.rs`) that shows
+    `ferrofin_health::RELEASE_VERSION` in place of the version jellyfin-web 12.4 reads from
+    `/System/Info`, in the drawer header (`DrawerHeaderLink.tsx`) and in Dashboard → Server's "Server
+    version" row (`ServerInfoWidget.tsx`, matched by position, since its labels are translated). It
+    changes the text node in place and again after DOM mutations, at most once a frame, and leaves
+    a line that is not a version alone. It is not a registered script, so it is not under Plugin Scripts and an
+    administrator cannot switch it off apart from the box. "Web version", "Build version" and the
+    API's `Version` (12.4.0) are unchanged. Upstream has none of this.

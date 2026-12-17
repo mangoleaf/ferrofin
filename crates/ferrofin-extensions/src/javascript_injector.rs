@@ -14,8 +14,9 @@
 //! - [`JavaScriptInjectorService`] — the settings page's assets behind
 //!   `/JavaScriptInjector/vendor/{fileName}` and
 //!   `/JavaScriptInjector/Configuration/configPage.css`, and the saved scripts
-//!   as the `/JavaScriptInjector/public.js` and `private.js` bundles, kept
-//!   until the next save ([`subscribe`]), and the web client's `index.html`
+//!   as the `/JavaScriptInjector/public.js` and `private.js` bundles (the
+//!   latter ending with Ferrofin's version script while its branding is on),
+//!   kept until the next save ([`subscribe`]), and the web client's `index.html`
 //!   with the loader of those bundles added, in the response only (the
 //!   [`JavaScriptInjectorManager`] trait; the routes and the `/web` layer stay
 //!   in `ferrofin-api` and the server);
@@ -102,8 +103,9 @@ pub struct JavaScriptInjectorConfig {
     /// Whether a script may load from another host (an `http(s)` URL).
     pub allow_external_script_urls: bool,
     /// Ferrofin's own, the "Use Ferrofin branding" checkbox: whether the web
-    /// client shows Ferrofin's mark in place of Jellyfin's square logo, and
-    /// Ferrofin's name where it names this server. A configuration without it
+    /// client shows Ferrofin's mark in place of Jellyfin's square logo,
+    /// Ferrofin's name where it names this server, and Ferrofin's release
+    /// version where it shows the server's. A configuration without it
     /// does, as a fresh one does. Not exported: Jellyfin has no such setting.
     pub replace_jellyfin_logo: bool,
 }
@@ -404,8 +406,9 @@ fn page_asset(path: &str) -> Option<WebAsset> {
 /// disabling the plugin applies at once.
 pub struct JavaScriptInjectorService {
     plugins: Arc<dyn PluginManager>,
-    /// The (public, private) bundles of the saved configuration, from the
-    /// first request until the next save. Upstream builds them on every
+    /// The (public, private) bundles of the saved configuration, the private
+    /// one ending with the version script while its branding switch is on,
+    /// from the first request until the next save. Upstream builds them on every
     /// request; `public.js` is anonymous, so they are built once.
     bundles: tokio::sync::Mutex<Option<(Arc<str>, Arc<str>)>>,
     /// The "Use Ferrofin branding" switch of the saved configuration, from
@@ -541,7 +544,11 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
                 return Some(Arc::from(bundle::CONFIGURATION_NOT_LOADED));
             }
         };
-        let (public, private) = bundle::bundles(&config);
+        let (public, mut private) = bundle::bundles(&config);
+        // The same configuration's switch, so the bundle and it change together.
+        if logo::switch(&config).unwrap_or(false) {
+            private.push_str(&branding::version_script());
+        }
         let bundles = (Arc::from(public), Arc::from(private));
         let picked = pick(&bundles);
         *kept = Some(bundles);

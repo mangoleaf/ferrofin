@@ -1343,3 +1343,87 @@ async fn the_web_files_follow_the_switch_and_the_enabled_flag() {
     plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
     rebranded(true).await;
 }
+
+/// The release version as the version script writes it, a JavaScript string.
+fn shown_version() -> String {
+    format!(
+        "var version = {};",
+        bundle::json_string(ferrofin_health::RELEASE_VERSION)
+    )
+}
+
+/// B5, B6: the signed-in bundle ends with the script that shows Ferrofin's
+/// version while the switch is on, from a fresh configuration on, after the
+/// administrator's scripts; `public.js` never carries it; each save applies
+/// at the next request.
+#[tokio::test]
+async fn the_signed_in_bundle_shows_ferrofins_version_while_branding_is_on() {
+    let (service, plugins, _dir) = wired_service();
+    let bundles = || {
+        let service = Arc::clone(&service);
+        async move {
+            (
+                service.script_bundle(false).await.expect("enabled"),
+                service.script_bundle(true).await.expect("enabled"),
+            )
+        }
+    };
+    let (public, private) = bundles().await;
+    assert_eq!(&*public, "");
+    assert_eq!(
+        &*private,
+        branding::version_script(),
+        "a fresh configuration"
+    );
+
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::to_vec(&json!({ "CustomJavaScripts": [
+                { "Name": "Mine", "Script": "mine();", "RequiresAuthentication": true },
+            ]}))
+            .expect("json"),
+        )
+        .await
+        .expect("save");
+    let (public, private) = bundles().await;
+    assert!(!public.contains(&shown_version()), "{public}");
+    assert!(private.contains("mine();"), "{private}");
+    assert!(private.ends_with(&branding::version_script()), "{private}");
+
+    save_branding(&plugins, false).await;
+    let (public, private) = bundles().await;
+    assert!(!public.contains(&shown_version()) && !private.contains(&shown_version()));
+    save_branding(&plugins, true).await;
+    assert!(bundles().await.1.contains(&shown_version()));
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.script_bundle(true).await, None, "no private.js");
+}
+
+/// A switch that cannot be parsed (a hand-edited `config.json`) shows
+/// jellyfin-web's version, as it keeps Jellyfin's logo: the two read the
+/// same switch the same way.
+#[tokio::test]
+async fn an_unparseable_switch_shows_jellyfins_version() {
+    let (service, _plugins, dir) = wired_service();
+    let path = dir.path().join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&path).expect("dir");
+    std::fs::write(path.join("config.json"), br#"{"ReplaceJellyfinLogo":"x"}"#).expect("write");
+    let private = service.script_bundle(true).await.expect("enabled");
+    assert!(!private.contains(&shown_version()), "{private}");
+}
+
+/// D3: the script writes the release version as a JavaScript string, the
+/// placeholder gone, and names the two places of jellyfin-web 12.4 it
+/// changes.
+#[test]
+fn the_version_script_carries_the_escaped_release_version() {
+    let script = branding::version_script();
+    assert_eq!(script.matches(&shown_version()).count(), 1, "{script}");
+    assert!(!script.contains("$VERSION"), "{script}");
+    assert!(script.contains(r##"a[href="#/"]"##), "the drawer header");
+    assert!(
+        script.contains(r##"a[href="#/dashboard/settings"]"##),
+        "Dashboard → Server"
+    );
+}

@@ -98,7 +98,9 @@ pub trait JavaScriptInjectorManager: Send + Sync {
 
     /// The scripts bundle: `public.js` (the enabled scripts that do not
     /// require authentication) or, with `requires_authentication`,
-    /// `private.js`. `None` while the plugin is disabled.
+    /// `private.js`, which ends with the script showing Ferrofin's version
+    /// while "Use Ferrofin branding" is on. `None` while the plugin is
+    /// disabled.
     async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>>;
 
     /// The web client's `index.html` as it is to be sent: any loader block an
