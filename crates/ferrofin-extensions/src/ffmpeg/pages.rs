@@ -93,15 +93,16 @@ impl FrameHeader {
 /// measuring each frame against `threshold` (the luma under which a pixel is
 /// black). Only lines `showinfo` logged count, so its name must be one the
 /// file cannot know. A run that stops on a frame boundary, a nonzero exit
-/// included, gives the pages read so far. When the frames cannot be read
-/// `kill` runs before the error returns.
+/// included, gives the pages read so far, with whether the log held one of
+/// [`super::SLICE_STRUCTURE_ERRORS`]. When the frames cannot be read `kill`
+/// runs before the error returns.
 pub(crate) async fn read_pages(
     stdout: impl AsyncRead + Unpin,
     stderr: impl AsyncRead + Unpin,
     kill: impl FnOnce(),
     threshold: i32,
     showinfo: &FilterInstance,
-) -> Result<Vec<KeyframePage>, PipeFailure> {
+) -> Result<(Vec<KeyframePage>, bool), PipeFailure> {
     let (headers, announced) = mpsc::unbounded_channel();
     let log = read_log(stderr, headers, showinfo);
     let frames = async {
@@ -115,8 +116,9 @@ pub(crate) async fn read_pages(
     };
     // Both end: a fault on the frame side kills ffmpeg, which closes stderr.
     let (pages, log) = tokio::join!(frames, log);
-    log.map_err(|e| PipeFailure::Process(ProcessError::Failed(format!("ffmpeg log: {e}"))))?;
-    pages
+    let slice_error =
+        log.map_err(|e| PipeFailure::Process(ProcessError::Failed(format!("ffmpeg log: {e}"))))?;
+    Ok((pages?, slice_error))
 }
 
 /// `ReadFrames`: the stream decides where the scan ends, not the log. A
@@ -189,15 +191,20 @@ async fn read_frames(
 /// `ReadLog`: turns log lines into frame headers. Only the scan's `showinfo`
 /// instance logs a header or a time base; its context counts anywhere in a
 /// line, so a message from another thread in front of it changes nothing.
+/// Any line counts for a slice structure error (`be185e5`), which it returns.
 async fn read_log(
     mut stderr: impl AsyncRead + Unpin,
     headers: mpsc::UnboundedSender<FrameHeader>,
     showinfo: &FilterInstance,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut time_base = 0.0;
     let mut reset = false;
+    let mut slice_error = false;
     let mut read_line = |line: &[u8]| {
         let line = String::from_utf8_lossy(line);
+        slice_error |= super::SLICE_STRUCTURE_ERRORS
+            .iter()
+            .any(|error| line.contains(error));
         let Some(message) = showinfo.message(&line) else {
             return;
         };
@@ -248,7 +255,7 @@ async fn read_log(
         filled = end - start;
     }
     read_line(&buffer[..filled]);
-    Ok(())
+    Ok(slice_error)
 }
 
 /// `floor(hypot(u - 128, v - 128))`, `signalstats`' saturation of a chroma
@@ -410,7 +417,8 @@ mod tests {
             16,
             &showinfo(),
         )
-        .await;
+        .await
+        .map(|(pages, _)| pages);
         (pages, killed.load(Ordering::SeqCst))
     }
 
@@ -516,7 +524,30 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(pages.len(), 1);
+        assert_eq!(pages.0.len(), 1);
+    }
+
+    /// `SliceStructureErrors` are read from any line of the log, wherever
+    /// they stand in it (`be185e5`), and only those.
+    #[rstest::rstest]
+    #[case::corrupted_entry_points("[hevc @ 0x1] entry_point_offset table is corrupted\n", true)]
+    #[case::wrong_ctb_addresses("[hevc @ 0x1] WPP ctb addresses are wrong (2 2)\n", true)]
+    #[case::missing_previous_segment("[hevc @ 0x1] Previous slice segment missing\n", true)]
+    #[case::missing_independent_segment("[hevc @ 0x1] Independent slice segment missing.\n", false)]
+    #[case::none("", false)]
+    #[tokio::test]
+    async fn slice_structure_errors_are_reported(#[case] line: &str, #[case] reported: bool) {
+        let log = format!("{}{line}{}", time_base(), header("0", "4x2"));
+        let (pages, slice_error) = read_pages(
+            &frame(4, 2, 10, 128, 128)[..],
+            log.as_bytes(),
+            || {},
+            16,
+            &showinfo(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((pages.len(), slice_error), (1, reported));
     }
 
     /// A reader that hands out `text` at most `size` bytes per read.

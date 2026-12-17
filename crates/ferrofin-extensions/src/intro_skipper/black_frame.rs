@@ -7,9 +7,11 @@
 //!
 //! The legacy credits analyzer (`UseLegacyBlackFrameAnalyzer`) finds credits
 //! on a black card by bisecting the episode's tail for the first black frame,
-//! or from a chapter that starts a black run; a recap runs from the start to
-//! the last black frame before the intro (or the recap detection limit), a
-//! frame counting as black against the recap window's own darkness.
+//! or from a chapter that starts a black run; a black-frame recap runs from
+//! the start to the last black frame before the intro (or the recap detection
+//! limit), a frame counting as black against the recap window's own darkness,
+//! and a Chromaprint recap to the first black run of at least 2 s after its
+//! sting (`67c224a` PR 1076).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -40,6 +42,43 @@ const COLD_OPEN_LEAD_IN: f64 = 10.0;
 /// credits.
 const MAX_CHAPTER_OFFSET_FROM_BLACK_RUN_START: f64 = 15.0;
 
+/// `RecapDetectionHelper.MinimumEndingBlackRun`: seconds of black that end a
+/// Chromaprint or subtitle recap. Both recap end tokens of the analysis hash
+/// name it (`|stingEnd=black2`, `|subtitleRecapEnd=black2`), so changing it
+/// bumps both.
+pub(super) const MINIMUM_ENDING_BLACK_RUN: f64 = 2.0;
+
+/// `RecapDetectionHelper.FirstBlackRunStart`: the start of the first black
+/// run of at least `minimum` seconds that starts in `[earliest, latest]`. A
+/// run is black frames with consecutive frame numbers (the recap scan numbers
+/// every decoded frame); a run of n frames lasts n frame intervals, so 48
+/// frames at 23.976 fps make 2.002 s, and a single frame never counts.
+#[allow(clippy::cast_precision_loss)] // frame counts
+pub(super) fn first_black_run_start(
+    frames: &[BlackFrame],
+    minimum: f64,
+    earliest: f64,
+    latest: f64,
+) -> Option<f64> {
+    let mut first = 0;
+    for next in 1..=frames.len() {
+        if next < frames.len() && frames[next].frame == frames[next - 1].frame + 1 {
+            continue;
+        }
+        let start = frames[first].time;
+        let count = (next - first) as f64;
+        if start >= earliest
+            && start <= latest
+            && count > 1.0
+            && (frames[next - 1].time - start) * count / (count - 1.0) >= minimum
+        {
+            return Some(start);
+        }
+        first = next;
+    }
+    None
+}
+
 /// `LatestBlackFrameTime`: the latest black frame in `[minimum, maximum]`.
 fn latest_black_frame(frames: &[BlackFrame], minimum: f64, maximum: f64) -> Option<f64> {
     let mut latest: Option<f64> = None;
@@ -64,10 +103,13 @@ pub(super) fn recap_from_black_frames(
     latest_black_frame(frames, minimum, maximum).map(|t| (0.0, t))
 }
 
-/// `BuildRecapFromSting` (PR 955): a recap around a shared Chromaprint
-/// sting, ending at the latest black frame before the boundary, as the
-/// black-frame fallback's. It starts at 0 unless `anchor` is on and the sting
-/// starts after [`COLD_OPEN_START_THRESHOLD`]: then at the latest black frame
+/// `BuildRecapFromSting` (PR 955, `67c224a` PR 1076): a recap around a
+/// shared Chromaprint sting, ending at the start of the first black run of at
+/// least [`MINIMUM_ENDING_BLACK_RUN`] that starts after the sting and
+/// `minimum`, no later than the boundary (the latest black frame there,
+/// where the black-frame fallback ends, often lies in a dark cold open). It
+/// starts at 0 unless `anchor` is on and the sting starts after
+/// [`COLD_OPEN_START_THRESHOLD`]: then at the latest black frame
 /// [`COLD_OPEN_LEAD_IN`] before the sting, or at the sting, and an anchored
 /// recap shorter than `minimum` is none. The time adjustment still snaps a
 /// start near 0 to 0.
@@ -78,12 +120,13 @@ fn recap_from_sting(
     boundary: f64,
     anchor: bool,
 ) -> Option<(f64, f64)> {
-    let recap = recap_from_black_frames(frames, minimum.max(sting.1.ceil()), boundary)?;
+    let earliest = minimum.max(sting.1.ceil());
+    let end = first_black_run_start(frames, MINIMUM_ENDING_BLACK_RUN, earliest, boundary)?;
     if !anchor || sting.0 <= COLD_OPEN_START_THRESHOLD {
-        return Some(recap);
+        return Some((0.0, end));
     }
     let start = latest_black_frame(frames, sting.0 - COLD_OPEN_LEAD_IN, sting.0).unwrap_or(sting.0);
-    (recap.1 - start >= minimum).then_some((start, recap.1))
+    (end - start >= minimum).then_some((start, end))
 }
 
 impl DetectSegmentsTask {
@@ -324,7 +367,8 @@ impl DetectSegmentsTask {
     }
 
     /// `BuildRecapFromChromaprintCandidateAsync`: a shared recap card (`card`)
-    /// becomes a recap to the last black frame after it, before the boundary
+    /// becomes a recap to the first black run of at least
+    /// [`MINIMUM_ENDING_BLACK_RUN`] after it, before the boundary
     /// ([`recap_from_sting`]). `frames` caches each item's black frames for
     /// the pass. A scan that timed out ends the season's pass, as upstream's
     /// escaping `TimeoutException`; one that failed finds no frames.
@@ -471,9 +515,10 @@ mod tests {
         assert_eq!(recap_from_black_frames(frames, 5.0, maximum), expected);
     }
 
-    /// `TestRecapDetection.BuildRecapFromSting_StartsAtColdOpenFadeOnlyWhenAnchored`:
-    /// black frames at 28 s (the fade after a cold open), 50 s (inside the
-    /// recap) and 90 s (the montage end); a 5 s sting; the scan ends at 120 s.
+    /// `TestRecapDetection.BuildRecapFromSting_StartsAtColdOpenFadeOnlyWhenAnchored`
+    /// over [`recap_black_frames`] (the fade after a cold open at 28 s, the
+    /// black that ends the recap at 90 s); a 5 s sting; the scan ends at
+    /// 120 s.
     #[rstest::rstest]
     #[case(true, 35.0, 28.0)]
     #[case(false, 35.0, 0.0)]
@@ -484,11 +529,7 @@ mod tests {
         #[case] sting_start: f64,
         #[case] expected_start: f64,
     ) {
-        let frames = [
-            frame(100, 28.0, 0),
-            frame(100, 50.0, 1),
-            frame(100, 90.0, 2),
-        ];
+        let frames = recap_black_frames();
         assert_eq!(
             recap_from_sting(
                 (sting_start, sting_start + 5.0),
@@ -502,15 +543,15 @@ mod tests {
     }
 
     /// `BuildRecapFromSting_ReturnsNull_WhenNoBlackFrameClosesTheRecap` and
-    /// `…_WhenAnchoredRecapIsShorterThanMinimum`: black frames at 28 and 41
-    /// close a 0–41 recap, but anchoring it at 28 leaves 13 s, under the
-    /// minimum.
+    /// `…_WhenAnchoredRecapIsShorterThanMinimum` (`67c224a`'s form): a black
+    /// frame at 28 s closes nothing, and with a black run from 41 s it closes
+    /// a 0–41 recap, but anchoring it at 28 leaves 13 s, under the minimum.
     #[rstest::rstest]
-    #[case(&[frame(100, 28.0, 0)])]
-    #[case(&[frame(100, 28.0, 0), frame(100, 41.0, 1)])]
-    fn an_anchored_recap_needs_its_end_and_its_minimum(#[case] frames: &[BlackFrame]) {
+    #[case(dense(28.0, 28.0))]
+    #[case([dense(28.0, 28.0), dense(41.0, 43.5)].concat())]
+    fn an_anchored_recap_needs_its_end_and_its_minimum(#[case] frames: Vec<BlackFrame>) {
         assert_eq!(
-            recap_from_sting((35.0, 40.0), frames, 15.0, 120.0, true),
+            recap_from_sting((35.0, 40.0), &frames, 15.0, 120.0, true),
             None
         );
     }
@@ -615,5 +656,80 @@ mod tests {
         assert!(frames.is_empty(), "{frames:?}");
         assert_eq!(recap, None);
         assert_eq!(scans.len(), 1);
+    }
+
+    /// `BlackFrameFixtures.CreateDenseFrames`: two frames a second from
+    /// `start` to `end`, numbered from `start * 2`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn dense(start: f64, end: f64) -> Vec<BlackFrame> {
+        let mut frames = Vec::new();
+        let (mut time, mut number) = (start, (start * 2.0) as i64);
+        while time <= end {
+            frames.push(frame(100, time, number));
+            time += 0.5;
+            number += 1;
+        }
+        frames
+    }
+
+    /// `BlackFrameFixtures.RecapBlackFrames`: a 3 s ident at 8 s, a fade at
+    /// 28 s, a 1 s cut at 50 s, the 3 s black that ends the recap at 90 s and
+    /// a dark frame at 105 s.
+    fn recap_black_frames() -> Vec<BlackFrame> {
+        [
+            dense(8.0, 10.5),
+            dense(28.0, 28.0),
+            dense(50.0, 50.5),
+            dense(90.0, 92.5),
+            dense(105.0, 105.0),
+        ]
+        .concat()
+    }
+
+    /// `TestRecapDetection.BuildRecapFromSting_EndsAtTheFirstLongBlackRunAfterTheSting`:
+    /// a 5 s sting and a 15 s minimum ([`DetectSegmentsTask::recap_from_card`]'s
+    /// earliest end).
+    #[rstest::rstest]
+    #[case(0.0, 120.0, Some(90.0))]
+    #[case(88.0, 120.0, None)]
+    #[case(35.0, 89.0, None)]
+    fn a_sting_recap_ends_at_the_first_long_black_run(
+        #[case] sting_start: f64,
+        #[case] boundary: f64,
+        #[case] expected: Option<f64>,
+    ) {
+        let earliest = 15f64.max((sting_start + 5.0).ceil());
+        assert_eq!(
+            first_black_run_start(
+                &recap_black_frames(),
+                MINIMUM_ENDING_BLACK_RUN,
+                earliest,
+                boundary
+            ),
+            expected
+        );
+    }
+
+    /// `FirstBlackRunStart`: a run of n frames lasts n frame intervals; a
+    /// single frame never counts; a run must start inside the range.
+    #[rstest::rstest]
+    #[case(&[frame(100, 10.0, 20), frame(100, 10.5, 21), frame(100, 11.0, 22)], 1.5, 0.0, 60.0, Some(10.0))]
+    #[case(&[frame(100, 10.0, 20), frame(100, 10.5, 21), frame(100, 11.0, 22)], 1.6, 0.0, 60.0, None)]
+    #[case(&[frame(100, 10.0, 20)], 0.0, 0.0, 60.0, None)]
+    #[case(&[frame(100, 10.0, 20), frame(100, 10.5, 22)], 0.5, 0.0, 60.0, None)]
+    #[case(&[frame(100, 10.0, 20), frame(100, 10.5, 21)], 1.0, 10.5, 60.0, None)]
+    #[case(&[frame(100, 10.0, 20), frame(100, 10.5, 21)], 1.0, 0.0, 10.0, Some(10.0))]
+    #[case(&[], 0.0, 0.0, 60.0, None)]
+    fn black_runs(
+        #[case] frames: &[BlackFrame],
+        #[case] minimum: f64,
+        #[case] earliest: f64,
+        #[case] latest: f64,
+        #[case] expected: Option<f64>,
+    ) {
+        assert_eq!(
+            first_black_run_start(frames, minimum, earliest, latest),
+            expected
+        );
     }
 }

@@ -9,12 +9,17 @@
 //! run is bounded: a scan by `ScanTimeoutSeconds`, a probe by its own limit,
 //! killed when it is past it (`2c676a2`, `6e0cb17`). The keyframe scan reads
 //! raw pages down a pipe (`pages`, `d77a08d` PR 1171), and a cut decode
-//! measures every frame of one keyframe gap (`4669212` PR 1127). The chapters
-//! embedded in a file are read with ffprobe ([`chapters`]).
+//! measures every frame of one keyframe gap (`4669212` PR 1127). The keyframe
+//! scans follow the codec of the stream they decode: VP9 selects packet
+//! keyframes, HEVC decodes with slice threads (`c5ed86d`, `159001d`,
+//! `b9347eb`, `be185e5`). The chapters embedded in a file are read with
+//! ffprobe ([`chapters`]), and its text subtitles and sidecars with ffprobe
+//! and ffmpeg ([`subtitles`]).
 
 pub mod chapters;
 pub mod hardware;
 mod pages;
+pub mod subtitles;
 
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,6 +347,24 @@ pub trait FfmpegService: Send + Sync {
         options: ProcessOptions,
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>>;
 
+    /// The embedded subtitle streams of `path` that subtitle detection reads,
+    /// in `languages` (`ProbeTextSubtitleStreamsAsync`); `None` when ffprobe
+    /// cannot list them.
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing>;
+
+    /// `ExtractSubtitleCuesAsync`: the cues of the request's streams around
+    /// its window, and of its sidecars, in start order.
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan;
+
     /// `CheckFFmpegVersionAsync`: whether this ffmpeg can fingerprint, with
     /// each check's output.
     async fn check(&self) -> FfmpegCheck;
@@ -589,14 +612,15 @@ impl Ffmpeg {
     }
 
     /// One run of the keyframe scan's page pipe at the options' priority,
-    /// killed at their limit: its pages and whether ffmpeg exited 0.
+    /// killed at their limit: its pages, whether ffmpeg exited 0 and whether
+    /// its log held a slice structure error.
     async fn page_pipe(
         &self,
         args: &[String],
         threshold: i32,
         showinfo: &FilterInstance,
         options: ProcessOptions,
-    ) -> Result<(Vec<KeyframePage>, bool), PipeFailure> {
+    ) -> Result<(Vec<KeyframePage>, bool, bool), PipeFailure> {
         let threads = options.threads.to_string();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let args = process_args(&args, &threads, "info");
@@ -618,7 +642,7 @@ impl Ffmpeg {
             return Err(failed(format!("{program}: no output pipes")));
         };
         let run = async {
-            let pages = pages::read_pages(
+            let (pages, slice_error) = pages::read_pages(
                 stdout,
                 stderr,
                 || {
@@ -635,7 +659,7 @@ impl Ffmpeg {
             if !status.success() {
                 tracing::debug!(program, %status, "intro skipper: process exited nonzero");
             }
-            Ok((pages, status.success()))
+            Ok((pages, status.success(), slice_error))
         };
         match options.timeout {
             Some(limit) => tokio::time::timeout(limit, run).await.map_err(|_| {
@@ -656,7 +680,11 @@ impl Ffmpeg {
     /// `ProbeVideoStreamAsync`: the video stream a scan decodes, read from
     /// the stream mapping of an ffmpeg run that decodes no frame (ffmpeg's
     /// choice of stream, which no ffprobe rule copies); `None` when the file
-    /// has none.
+    /// has none, an error when the run fails to start or times out (under
+    /// the scan's limit, `b9347eb`), which fails a keyframe scan and leaves
+    /// any other scan in software ([`Self::hardware_input`]). It runs only
+    /// when the scan does, so a scan served from the detection cache probes
+    /// nothing (`159001d`).
     async fn probe_video_stream(
         &self,
         path: &str,
@@ -692,6 +720,10 @@ impl Ffmpeg {
     /// run then gets a full timeout of its own. A software run's output
     /// stands whatever its exit code. `args` builds the scan's own arguments
     /// for the run it is given the input of.
+    ///
+    /// A run with HEVC slice threads that logs a slice structure error is
+    /// decoded again with frame threads, in software, and that run is the
+    /// scan (`RunCachedScanAsync`, `be185e5`).
     async fn decode(
         &self,
         path: &str,
@@ -699,20 +731,86 @@ impl Ffmpeg {
         args: impl Fn(Option<&hardware::HardwareInput>) -> Vec<String>,
         options: ProcessOptions,
     ) -> Result<Output, ProcessError> {
-        if let Some(input) = hardware {
-            let scan = args(Some(input));
-            let run: Vec<&str> = input.args.iter().chain(&scan).map(String::as_str).collect();
-            let failure = match ffmpeg(&self.ffmpeg, &run, options).await {
-                Ok(out) if out.status.success() => return Ok(out),
-                Ok(out) => format!("exited with {}", out.status),
-                Err(err) => err.to_string(),
-            };
-            hardware_decode_failed(path, &failure);
+        let software = args(None);
+        let out = 'run: {
+            if let Some(input) = hardware {
+                let scan = args(Some(input));
+                let run: Vec<&str> = input.args.iter().chain(&scan).map(String::as_str).collect();
+                let failure = match ffmpeg(&self.ffmpeg, &run, options).await {
+                    Ok(out) if out.status.success() => break 'run out,
+                    Ok(out) => format!("exited with {}", out.status),
+                    Err(err) => err.to_string(),
+                };
+                hardware_decode_failed(path, &failure);
+            }
+            let run: Vec<&str> = software.iter().map(String::as_str).collect();
+            ffmpeg(&self.ffmpeg, &run, options).await?
+        };
+        let Some(frame_threaded) = without_slice_threads(&software) else {
+            return Ok(out);
+        };
+        let log = String::from_utf8_lossy(&out.stderr);
+        if !SLICE_STRUCTURE_ERRORS
+            .iter()
+            .any(|error| log.contains(error))
+        {
+            return Ok(out);
         }
-        let scan = args(None);
-        let run: Vec<&str> = scan.iter().map(String::as_str).collect();
+        let path = ferrofin_util::source_url::redact_url(path);
+        tracing::debug!(
+            path,
+            "intro skipper: HEVC slice errors, decoding again with frame threads"
+        );
+        let run: Vec<&str> = frame_threaded.iter().map(String::as_str).collect();
         ffmpeg(&self.ffmpeg, &run, options).await
     }
+}
+
+/// `KeyframeSelect`: VP9's decoder ignores `-skip_frame nokey`, so a VP9
+/// keyframe scan selects packet keyframes in front of its filters
+/// (`c5ed86d`).
+const KEYFRAME_SELECT: &str = "select=eq(key\\,1)";
+
+/// `HevcKeyframeThreads` (`be185e5`): a keyframe-only decode with frame
+/// threads runs one keyframe at a time once keyframes sit further apart than
+/// the frame-thread window, as they do in episodes. x265 codes HEVC with
+/// wavefronts by default, and slice threads decode a keyframe's wavefront
+/// rows on several cores. On a well-formed stream the thread type never
+/// changes the decoded pixels.
+const HEVC_KEYFRAME_THREADS: [&str; 2] = ["-thread_type", "slice"];
+
+/// `SliceStructureErrors`, verbatim: HEVC decoder errors of the wavefront
+/// path, which slice threads use. It trusts each slice header's entry points,
+/// and a stream whose slice segments don't match them decodes as black with
+/// exit 0. "Independent slice segment missing." is not among them: healthy
+/// streams with dependent slices log it on every skipped frame.
+const SLICE_STRUCTURE_ERRORS: [&str; 3] = [
+    "entry_point_offset table is corrupted",
+    "WPP ctb addresses are wrong",
+    "Previous slice segment missing",
+];
+
+/// `KeyframeInput`: the input of a keyframe-only decode of `path` from
+/// `from`, for a file whose mapped video stream (the one ffmpeg decodes,
+/// [`Ffmpeg::probe_video_stream`]) has `codec`.
+fn keyframe_input<'a>(codec: Option<&str>, from: &'a str, path: &'a str) -> Vec<&'a str> {
+    let mut input = vec!["-skip_frame", "nokey"];
+    if codec == Some("hevc") {
+        input.extend(HEVC_KEYFRAME_THREADS);
+    }
+    input.extend(["-ss", from, "-i", path]);
+    input
+}
+
+/// `WithoutSliceThreads`: the arguments with [`HEVC_KEYFRAME_THREADS`]
+/// taken out, or `None` when they don't hold it.
+fn without_slice_threads(args: &[String]) -> Option<Vec<String>> {
+    let at = args
+        .windows(2)
+        .position(|pair| *pair == HEVC_KEYFRAME_THREADS)?;
+    let mut args = args.to_vec();
+    args.drain(at..at + 2);
+    Some(args)
 }
 
 /// A hardware run failed and the scan decodes again in software: one
@@ -741,12 +839,22 @@ fn hardware_decode_failed(path: &str, failure: &str) {
 /// 8 bits rounds otherwise than the `yuv420p10le` a software decode gives,
 /// so such a run converts through `yuv420p10le` first, then to the `yuv420p`
 /// software's `blackframe` and `format=yuv420p` take (`ReadRawPagesAsync`).
-fn keyframe_filters(hardware: Option<&hardware::HardwareInput>, filters: &str) -> String {
-    if hardware.is_some_and(|input| input.ten_bit) {
+/// A VP9 stream's filters start with [`KEYFRAME_SELECT`] (`KeyframeFilters`).
+fn keyframe_filters(
+    codec: Option<&str>,
+    hardware: Option<&hardware::HardwareInput>,
+    filters: &str,
+) -> String {
+    let filters = if hardware.is_some_and(|input| input.ten_bit) {
         let filters = filters.strip_prefix("format=yuv420p,").unwrap_or(filters);
         format!("format=yuv420p10le,format=yuv420p,{filters}")
     } else {
         filters.to_owned()
+    };
+    if codec == Some("vp9") {
+        format!("{KEYFRAME_SELECT},{filters}")
+    } else {
+        filters
     }
 }
 
@@ -788,29 +896,21 @@ impl FfmpegService for Ffmpeg {
     ) -> Result<Vec<f64>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let showinfo = FilterInstance::draw("showinfo");
-        let out = ffmpeg(
-            &self.ffmpeg,
-            &[
-                "-skip_frame",
-                "nokey",
-                "-ss",
-                &from,
-                "-i",
-                path,
-                "-to",
-                &to,
-                "-an",
-                "-dn",
-                "-sn",
-                "-vf",
-                showinfo.name(),
-                "-f",
-                "null",
-                "-",
-            ],
-            options,
-        )
-        .await?;
+        // A failed probe fails the scan (`b9347eb`), which never decodes on
+        // hardware.
+        let codec = self
+            .probe_video_stream(path, options)
+            .await?
+            .map(|stream| stream.codec);
+        let filters = keyframe_filters(codec.as_deref(), None, showinfo.name());
+        let args = |_: Option<&hardware::HardwareInput>| {
+            let mut args = keyframe_input(codec.as_deref(), &from, path);
+            args.extend([
+                "-to", &to, "-an", "-dn", "-sn", "-vf", &filters, "-f", "null", "-",
+            ]);
+            owned(&args)
+        };
+        let out = self.decode(path, None, args, options).await?;
         Ok(parse_keyframes(
             &String::from_utf8_lossy(&out.stderr),
             &showinfo,
@@ -886,6 +986,23 @@ impl FfmpegService for Ffmpeg {
         options: ProcessOptions,
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
         chapters::probe(&self.ffprobe, path, (runtime_ticks, name_format), options).await
+    }
+
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing> {
+        subtitles::probe_streams(&self.ffprobe, path, languages, options).await
+    }
+
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan {
+        subtitles::extract(&self.ffmpeg, request, options).await
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -969,6 +1086,7 @@ impl FfmpegService for Ffmpeg {
             }
             None => None,
         };
+        let codec = stream.as_ref().map(|stream| stream.codec.as_str());
         let from = start.to_string();
         let showinfo = FilterInstance::draw("showinfo");
         let filters = format!("format=yuv420p,{}=checksum=0", showinfo.name());
@@ -978,13 +1096,8 @@ impl FfmpegService for Ffmpeg {
         let args = |hardware: Option<&hardware::HardwareInput>, before_input: &[&str]| {
             let mut args = hardware.map_or_else(Vec::new, |input| input.args.clone());
             args.extend(owned(before_input));
+            args.extend(owned(&keyframe_input(codec, &from, path)));
             args.extend(owned(&[
-                "-skip_frame",
-                "nokey",
-                "-ss",
-                &from,
-                "-i",
-                path,
                 "-an",
                 "-dn",
                 "-sn",
@@ -992,64 +1105,79 @@ impl FfmpegService for Ffmpeg {
                 "passthrough",
                 "-noautoscale",
                 "-vf",
-                &keyframe_filters(hardware, &filters),
+                &keyframe_filters(codec, hardware, &filters),
                 "-f",
                 "rawvideo",
                 "-",
             ]));
             args
         };
-        // `DecodeAsync`: a hardware run that exits nonzero, times out or
-        // breaks the pipe (a device lost partway through a frame) is thrown
-        // away with everything it wrote.
-        if let Some(input) = hardware.as_ref() {
-            let failure = match self
-                .page_pipe(&args(Some(input), &[]), threshold, &showinfo, options)
-                .await
-            {
-                Ok((pages, true)) => return Ok(pages),
-                Ok((_, false)) => "exited nonzero".to_owned(),
-                Err(err) => ProcessError::from(err).to_string(),
-            };
-            hardware_decode_failed(path, &failure);
-        }
-        // A software run's pages stand whatever its exit code.
-        match self
-            .page_pipe(&args(None, &[]), threshold, &showinfo, options)
-            .await
-        {
-            Ok((pages, _)) => Ok(pages),
-            Err(PipeFailure::Protocol(reason))
-                if stream.as_ref().is_some_and(|s| s.codec == "hevc") =>
-            {
-                // ffmpeg leaves the log context out of a message that follows
-                // another thread's unfinished line, and the HEVC decoder logs
-                // such a line for Dolby Vision metadata it can't parse, so a
-                // header can be lost. Per file, so at debug (upstream: information).
-                tracing::debug!(
-                    path = %ferrofin_util::source_url::redact_url(path),
-                    reason,
-                    "intro skipper: keyframe scan failed, decoding again without Dolby Vision metadata"
-                );
-                match self
-                    .page_pipe(
-                        &args(None, &WITHOUT_DOLBY_VISION_METADATA),
-                        threshold,
-                        &showinfo,
-                        options,
-                    )
+        let mut software = args(None, &[]);
+        let (pages, slice_error) = 'run: {
+            // `DecodeAsync`: a hardware run that exits nonzero, times out or
+            // breaks the pipe (a device lost partway through a frame) is
+            // thrown away with everything it wrote.
+            if let Some(input) = hardware.as_ref() {
+                let failure = match self
+                    .page_pipe(&args(Some(input), &[]), threshold, &showinfo, options)
                     .await
                 {
-                    // A run that failed before its first frame, as when
-                    // ffmpeg has no such filter, must not be cached: the
-                    // first run's error stands.
-                    Ok((pages, success)) if success || !pages.is_empty() => Ok(pages),
-                    Ok(_) => Err(ProcessError::Failed(reason)),
-                    Err(err) => Err(err.into()),
-                }
+                    Ok((pages, true, slice_error)) => break 'run (pages, slice_error),
+                    Ok((_, false, _)) => "exited nonzero".to_owned(),
+                    Err(err) => ProcessError::from(err).to_string(),
+                };
+                hardware_decode_failed(path, &failure);
             }
-            Err(err) => Err(err.into()),
+            // A software run's pages stand whatever its exit code.
+            match self
+                .page_pipe(&software, threshold, &showinfo, options)
+                .await
+            {
+                Ok((pages, _, slice_error)) => (pages, slice_error),
+                Err(PipeFailure::Protocol(reason)) if codec == Some("hevc") => {
+                    // ffmpeg leaves the log context out of a message that
+                    // follows another thread's unfinished line, and the HEVC
+                    // decoder logs such a line for Dolby Vision metadata it
+                    // can't parse, so a header can be lost. Per file, so at
+                    // debug (upstream: information).
+                    tracing::debug!(
+                        path = %ferrofin_util::source_url::redact_url(path),
+                        reason,
+                        "intro skipper: keyframe scan failed, decoding again without Dolby Vision metadata"
+                    );
+                    software = args(None, &WITHOUT_DOLBY_VISION_METADATA);
+                    match self
+                        .page_pipe(&software, threshold, &showinfo, options)
+                        .await
+                    {
+                        // A run that failed before its first frame, as when
+                        // ffmpeg has no such filter, must not be cached: the
+                        // first run's error stands.
+                        Ok((pages, success, slice_error)) if success || !pages.is_empty() => {
+                            (pages, slice_error)
+                        }
+                        Ok(_) => return Err(ProcessError::Failed(reason)),
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        // `be185e5`: slice threads decode an HEVC stream whose slice segments
+        // don't match their wavefront entry points as black, so a run that
+        // logs a slice structure error decodes again with frame threads, in
+        // software, and that run's pages stand.
+        if slice_error && let Some(frame_threaded) = without_slice_threads(&software) {
+            tracing::debug!(
+                path = %ferrofin_util::source_url::redact_url(path),
+                "intro skipper: HEVC slice errors, decoding again with frame threads"
+            );
+            let (pages, _, _) = self
+                .page_pipe(&frame_threaded, threshold, &showinfo, options)
+                .await?;
+            return Ok(pages);
         }
+        Ok(pages)
     }
 
     async fn detect_black_intervals(
@@ -1465,6 +1593,9 @@ pub(crate) struct FakeFfmpeg {
     pub fail_keyframe_scan: bool,
     /// The keyframe scan's error instead of its keyframes.
     pub keyframes_error: Option<ProcessError>,
+    /// Only a path holding this fails the keyframe scan (every path when
+    /// unset).
+    pub keyframes_error_in: Option<&'static str>,
     /// Every range black-frame scan's error instead of its frames.
     pub black_frames_error: Option<ProcessError>,
     /// It has the `chromaprint` muxer: the capability check passes.
@@ -1474,6 +1605,10 @@ pub(crate) struct FakeFfmpeg {
     /// Each path's embedded chapters; a path absent here cannot be read.
     pub embedded:
         std::collections::HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>>,
+    /// The subtitle scan of each path ending in a key (the longest such key
+    /// wins; `""` is every path); a path no key ends has no subtitles (a
+    /// complete, empty scan).
+    pub subtitles: std::collections::HashMap<String, subtitles::SubtitleScan>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -1530,7 +1665,11 @@ impl FfmpegService for FakeFfmpeg {
         options: ProcessOptions,
     ) -> Result<Vec<f64>, ProcessError> {
         self.record(("keyframes", path, start, end, 0, options));
-        if let Some(err) = &self.keyframes_error {
+        if let Some(err) = &self.keyframes_error
+            && self
+                .keyframes_error_in
+                .is_none_or(|part| path.contains(part))
+        {
             return Err(err.clone());
         }
         Ok(self.keyframes.clone())
@@ -1559,6 +1698,42 @@ impl FfmpegService for FakeFfmpeg {
     ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
         self.record(("chapters", path, 0.0, 0.0, 0, options));
         self.embedded.get(path).cloned()
+    }
+
+    async fn subtitle_streams(
+        &self,
+        path: &str,
+        _languages: &subtitles::Languages,
+        options: ProcessOptions,
+    ) -> Option<subtitles::SubtitleStreamListing> {
+        self.record(("subtitle-streams", path, 0.0, 0.0, 0, options));
+        Some(subtitles::SubtitleStreamListing::default())
+    }
+
+    async fn subtitle_cues(
+        &self,
+        request: &subtitles::ExtractRequest<'_>,
+        options: ProcessOptions,
+    ) -> subtitles::SubtitleScan {
+        self.record((
+            "subtitles",
+            request.path,
+            request.window.0,
+            request.window.1,
+            0,
+            options,
+        ));
+        self.subtitles
+            .iter()
+            .filter(|(key, _)| request.path.ends_with(key.as_str()))
+            .max_by_key(|(key, _)| key.len())
+            .map_or(
+                subtitles::SubtitleScan {
+                    cues: Vec::new(),
+                    complete: true,
+                },
+                |(_, scan)| scan.clone(),
+            )
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -2605,6 +2780,98 @@ mod tests {
         );
     }
 
+    /// `DetectKeyFramesAsync_ListsOnlyKeyframesOfVp9Sources` (`c5ed86d`):
+    /// VP9 ignores `-skip_frame nokey`, so the keyframe scans must select
+    /// packet keyframes. The default VP9 stream is smaller than the
+    /// non-default FFV1 stream before it, so a probe that picks the largest
+    /// stream reads FFV1; ffmpeg decodes the VP9 stream, so the probe must
+    /// name VP9. Needs libvpx-vp9.
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_vp9_keyframe_scans_list_only_keyframes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("vp9.mkv").to_string_lossy().into_owned();
+        let made = output(
+            "ffmpeg",
+            &[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=25:d=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=32x32:r=25:d=6",
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-c:v:0",
+                "ffv1",
+                "-disposition:v:0",
+                "0",
+                "-c:v:1",
+                "libvpx-vp9",
+                "-g:v:1",
+                "50",
+                "-keyint_min:v:1",
+                "50",
+                "-deadline:v:1",
+                "realtime",
+                "-disposition:v:1",
+                "default",
+                &path,
+            ],
+            ProcessOptions::default(),
+        )
+        .await
+        .expect("ffmpeg");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let service = Ffmpeg::new("ffmpeg", "ffprobe");
+        let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
+        let keyframes = service
+            .detect_keyframes(&path, 0.0, 6.0, options)
+            .await
+            .expect("keyframes");
+        assert_eq!(keyframes, [0.0, 2.0, 4.0]);
+        let pages = service
+            .scan_keyframes(&path, 0.0, 32, options)
+            .await
+            .expect("pages");
+        let times: Vec<f64> = pages.iter().map(|page| page.time).collect();
+        assert_eq!(times, [0.0, 2.0, 4.0]);
+    }
+
+    /// `KeyframeScan_DecodesBrokenHevcWavefrontsAgainWithFrameThreads`
+    /// (`be185e5`): slice threads decode an HEVC stream whose slice segments
+    /// don't match their wavefront entry points as black, with exit 0. ffmpeg
+    /// logs the bad slices, so the scan decodes again with frame threads and
+    /// reads the picture. Upstream's fixture (`testdata/`).
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_broken_hevc_wavefronts_decode_again_with_frame_threads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/intro_skipper/testdata/hevc-broken-wavefronts.mkv"
+        );
+        // Slice threads take the wavefront path only with more than one
+        // thread.
+        let options = ProcessOptions::new("Idle", 2, DEFAULT_SCAN_TIMEOUT_SECONDS);
+        let pages = Ffmpeg::new("ffmpeg", "ffprobe")
+            .scan_keyframes(path, 0.0, 32, options)
+            .await
+            .expect("pages");
+        assert_ne!(pages, []);
+        assert!(pages.iter().all(|p| p.black_percentage == 0), "{pages:?}");
+    }
+
     /// `RecapBlackFrameScan_FallsBackToSoftwareWhenTheDeviceIsMissing`: a
     /// hardware decode whose device cannot be opened exits before the first
     /// frame, and the scan runs again in software and finds what a software
@@ -2826,7 +3093,16 @@ mod tests {
 
     /// The scans `Scans_DecodeOnHardwareOnlyWhereItApplies` names.
     async fn scan(ffmpeg: &Ffmpeg, which: &str, options: ProcessOptions) {
-        let _ = match which {
+        let _ = run_scan(ffmpeg, which, options).await;
+    }
+
+    /// [`scan`], with its result.
+    async fn run_scan(
+        ffmpeg: &Ffmpeg,
+        which: &str,
+        options: ProcessOptions,
+    ) -> Result<(), ProcessError> {
+        match which {
             "intervals" => ffmpeg
                 .detect_black_intervals("e.mkv", (5.0, 35.0), (32, 85), options)
                 .await
@@ -2848,14 +3124,14 @@ mod tests {
                 .await
                 .map(drop),
             _ => unreachable!("{which}"),
-        };
+        }
     }
 
     /// `Scans_DecodeOnHardwareOnlyWhereItApplies`: the keyframe scan, the
     /// black interval probe and a black-frame scan that asks (the recap's)
     /// start on hardware, each after one probe; the keyframe time scan and the
     /// silence scan stay in software, and with the setting off every scan
-    /// does, without a probe.
+    /// does. Only a keyframe scan probes in software, for its codec.
     #[cfg(unix)]
     #[rstest::rstest]
     #[case("intervals", true, true)]
@@ -2883,11 +3159,16 @@ mod tests {
             hardware,
             "{scans:?}"
         );
-        // The keyframe scan probes in software too: the codec decides its
-        // Dolby Vision rerun.
+        // The keyframe scans probe in software too: the codec decides their
+        // input and filters, and the page scan's Dolby Vision rerun.
         let probes = fake.runs().len() - scans.len();
-        let expected = usize::from(hardware || which == "keyframe pages");
-        assert_eq!(probes, expected, "{:?}", fake.runs());
+        let keyframes = which.starts_with("keyframe");
+        assert_eq!(
+            probes,
+            usize::from(hardware || keyframes),
+            "{:?}",
+            fake.runs()
+        );
     }
 
     /// `Scans_FollowJellyfinsHardwareGates` and B20: with the setting on and
@@ -3250,6 +3531,175 @@ mod tests {
             .expect("pages");
         assert_eq!(pages.iter().map(|p| p.time).collect::<Vec<_>>(), [1.0]);
         assert_eq!(pipe_runs(&runs).len(), 1);
+    }
+
+    /// An ffmpeg in `dir` that logs each command line to `dir/log`, then runs
+    /// the `case "$*" in` arms `arms`, under [`nvenc`]'s gates.
+    #[cfg(unix)]
+    fn ffmpeg_script(dir: &std::path::Path, arms: &str) -> Ffmpeg {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("ffmpeg");
+        let log = dir.join("log");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{arms}\nesac\n",
+                log.display()
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Ffmpeg::new(script.to_string_lossy(), "ffprobe").with_hardware_decode(Arc::new(nvenc()))
+    }
+
+    /// `KeyframeScan_UsesSliceThreadsOnlyForHevc` and the VP9 select
+    /// (`c5ed86d`, `be185e5`): each keyframe scan reads the codec of the
+    /// stream ffmpeg maps, decodes HEVC with slice threads and puts a
+    /// keyframe select in front of VP9's filters; other codecs, and a file
+    /// whose probe maps no video stream, keep ffmpeg's defaults. A scan that
+    /// logs no slice error runs once.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn keyframe_scans_follow_the_mapped_codec(
+        #[values("keyframe times", "keyframe pages")] which: &str,
+        #[values("h264", "hevc", "vp9", "none")] codec: &str,
+    ) {
+        let probe = if codec == "none" {
+            "Output file does not contain any stream\n".to_owned()
+        } else {
+            probe_log(codec, "yuv420p")
+        };
+        let fake = FakeScript::new(nvenc(), &probe, ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS);
+        scan(&fake.ffmpeg, which, options).await;
+        let runs = fake.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs[0].contains("-frames:v 0"), "{runs:?}");
+        let scan = &runs[1];
+        assert_eq!(
+            scan.contains("-skip_frame nokey -thread_type slice -ss 5 -i e.mkv "),
+            codec == "hevc",
+            "{scan}"
+        );
+        assert!(
+            codec == "hevc" || scan.contains("-skip_frame nokey -ss 5 -i e.mkv "),
+            "{scan}"
+        );
+        // The select's `\,` is left out: some shells' `echo` reads it.
+        assert_eq!(scan.contains("-vf select=eq(key"), codec == "vp9", "{scan}");
+    }
+
+    /// `KeyframeFilters`: VP9's select goes in front of everything, the
+    /// hardware conversion included; `WithoutSliceThreads` takes the slice
+    /// threads out wherever they are.
+    #[test]
+    fn keyframe_filters_and_slice_threads() {
+        let ten_bit = hardware::HardwareInput {
+            args: Vec::new(),
+            ten_bit: true,
+        };
+        assert_eq!(
+            keyframe_filters(Some("vp9"), Some(&ten_bit), "format=yuv420p,entropy"),
+            "select=eq(key\\,1),format=yuv420p10le,format=yuv420p,entropy"
+        );
+        assert_eq!(keyframe_filters(Some("hevc"), None, "showinfo"), "showinfo");
+        assert_eq!(keyframe_filters(None, None, "showinfo"), "showinfo");
+        let args = owned(&keyframe_input(Some("hevc"), "5", "e.mkv"));
+        assert_eq!(
+            without_slice_threads(&args),
+            Some(owned(&["-skip_frame", "nokey", "-ss", "5", "-i", "e.mkv"]))
+        );
+        assert_eq!(
+            without_slice_threads(&owned(&keyframe_input(Some("h264"), "5", "e.mkv"))),
+            None
+        );
+    }
+
+    /// `KeyframeScan_StillFailsWhenTheCodecProbeFailsUnderHardwareDecode`
+    /// (`b9347eb`): a keyframe scan whose codec probe times out fails with
+    /// it, hardware decode on or off, and decodes nothing. Other scans run
+    /// in software after such a probe.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_keyframe_scan_fails_with_its_codec_probe(
+        #[values("keyframe times", "keyframe pages")] which: &str,
+        #[values(true, false)] hardware: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        let ffmpeg = ffmpeg_script(dir.path(), "*'-frames:v 0'*) exec sleep 30 ;;");
+        let options = ProcessOptions {
+            timeout: Some(Duration::from_millis(500)),
+            ..ProcessOptions::default().with_hardware_decoding(hardware)
+        };
+        let err = run_scan(&ffmpeg, which, options)
+            .await
+            .expect_err("the probe timed out");
+        assert!(matches!(err, ProcessError::TimedOut(_)), "{err:?}");
+        let runs = std::fs::read_to_string(dir.path().join("log")).expect("log");
+        assert_eq!(runs.lines().count(), 1, "{runs}");
+    }
+
+    /// `KeyframeScan_DecodesBrokenHevcWavefrontsAgainWithFrameThreads`
+    /// (`be185e5`): a slice-threaded HEVC scan that logs a slice structure
+    /// error decodes again with frame threads, in software, after a
+    /// hardware run too.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_slice_error_decodes_again_with_frame_threads(
+        #[values("keyframe times", "keyframe pages")] which: &str,
+        #[values(
+            "entry_point_offset table is corrupted",
+            "WPP ctb addresses are wrong",
+            "Previous slice segment missing"
+        )]
+        error: &str,
+        #[values(true, false)] hardware: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("probe"), probe_log("hevc", "yuv420p")).expect("probe");
+        let ffmpeg = ffmpeg_script(
+            dir.path(),
+            &format!(
+                "*'-frames:v 0'*) cat '{}' >&2 ;;\n\
+                 *-thread_type*) echo '[hevc @ 0x1] {error}' >&2 ;;",
+                dir.path().join("probe").display()
+            ),
+        );
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+            .with_hardware_decoding(hardware);
+        run_scan(&ffmpeg, which, options).await.expect("scan");
+        let runs = std::fs::read_to_string(dir.path().join("log")).expect("log");
+        let scans: Vec<(bool, bool)> = runs
+            .lines()
+            .skip(1)
+            .map(|run| (run.contains("-hwaccel"), run.contains("-thread_type slice")))
+            .collect();
+        let hardware_run = which != "keyframe times" && hardware;
+        let expected: &[(bool, bool)] = if hardware_run {
+            &[(true, true), (false, false)]
+        } else {
+            &[(false, true), (false, false)]
+        };
+        assert_eq!(scans, expected, "{runs}");
+    }
+
+    /// A slice structure error in a scan without slice threads (here H.264)
+    /// changes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slice_error_without_slice_threads_decodes_once() {
+        let fake = FakeScript::new(
+            nvenc(),
+            &probe_log("h264", "yuv420p"),
+            ("", 0),
+            "[hevc @ 0x1] entry_point_offset table is corrupted\n",
+        );
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS);
+        scan(&fake.ffmpeg, "keyframe pages", options).await;
+        assert_eq!(fake.scans().len(), 1, "{:?}", fake.runs());
     }
 
     /// `KeyframeScan_ConvertsA10BitHardwareFrameThrough10BitFirst`: the

@@ -30,7 +30,7 @@ async fn a_populated_tier_keeps_its_segments_and_the_previous_versions_queries()
         ),
         ..sqlx::migrate!("./migrations")
     };
-    before.run(&pool).await.expect("migrations through 0056");
+    before.run(&pool).await.expect("migrations before 0057");
 
     // The previous version's insert, as `update_timestamp` wrote it: a
     // user's intro and analysed credits.

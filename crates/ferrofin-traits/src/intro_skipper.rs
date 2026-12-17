@@ -26,6 +26,12 @@ use uuid::Uuid;
 use crate::error::ServiceError;
 use crate::media_segments::MediaSegmentManager;
 
+pub mod editing;
+pub use editing::{
+    EditOutcome, EditPlan, EditorSegment, ImageSegment, ItemRows, SegmentChange, SegmentEdit,
+    plan_edit, segment_id, ticks,
+};
+
 /// The plugin's name (`Plugin.ProviderName`), from which Jellyfin derives its
 /// media-segment provider id.
 pub const PROVIDER_NAME: &str = "Intro Skipper";
@@ -74,6 +80,10 @@ pub struct SeasonState {
     pub episode_ids: HashSet<Uuid>,
     /// The configuration hash they were analysed under.
     pub config_hash: String,
+    /// The keep hash they were written or last confirmed under
+    /// (`ConfigHasher.Keep`): `None` until a pass writes or confirms one,
+    /// empty once a re-check request found it `None`.
+    pub keep_hash: Option<String>,
     /// The episodes the last settled-season reanalysis covered.
     pub settled_episode_ids: HashSet<Uuid>,
 }
@@ -277,37 +287,26 @@ pub fn segment_mode(kind: MediaSegmentType) -> Option<AnalysisMode> {
     }
 }
 
-/// `SegmentProvider.GetMediaSegments`: in start order, every valid
-/// ([`is_valid`]) segment, one per mode except Commercial, as media segments.
+/// 12.0's `SegmentDtoFactory.CreateAsync`: in start order, every valid
+/// ([`is_valid`]) segment as a media segment under its [`segment_id`], the id
+/// the editor routes show it by.
 #[must_use]
 pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentDto> {
     let mut ordered: Vec<&StoredSegment> = segments.iter().collect();
     ordered.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut seen = HashSet::new();
     ordered
         .into_iter()
         .filter_map(|segment| {
             let kind = segment_type(segment.mode)?;
-            if !is_valid(segment.start, segment.end)
-                || (segment.mode != AnalysisMode::Commercial && !seen.insert(segment.mode))
-            {
-                return None;
-            }
-            Some(MediaSegmentDto {
-                id: Uuid::nil(),
+            is_valid(segment.start, segment.end).then(|| MediaSegmentDto {
+                id: segment_id(segment),
                 item_id,
                 type_: kind,
-                start_ticks: seconds_to_ticks(segment.start),
-                end_ticks: seconds_to_ticks(segment.end),
+                start_ticks: ticks(segment.start),
+                end_ticks: ticks(segment.end),
             })
         })
         .collect()
-}
-
-/// `(long)(seconds * TimeSpan.TicksPerSecond)`.
-#[allow(clippy::cast_possible_truncation)]
-fn seconds_to_ticks(seconds: f64) -> i64 {
-    (seconds * 10_000_000.0) as i64
 }
 
 /// `MediaSegmentRefreshService.RefreshAsync`: replaces the plugin's published
@@ -422,6 +421,20 @@ pub trait IntroSkipperStore: Send + Sync {
     /// Every stored segment of the item (`GetSegmentsAsync`).
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError>;
 
+    /// The item's segments and tombstones, in one read (12.0's
+    /// `GetSegmentsAsync(includeSuppressed: true)`).
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError>;
+
+    /// Changes the item's rows as `plan` works out from them, in one
+    /// transaction (12.0's `ApplyChangeAsync`): `plan` sees the rows as they
+    /// stand, and what it returns is applied before anything else writes
+    /// them. The rows it saw.
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError>;
+
     /// Every valid ([`is_valid`]) stored segment of the items, by item, in one
     /// read (the segment half of `GetSeasonQueueSnapshotAsync`); items without
     /// one are absent.
@@ -507,15 +520,37 @@ pub trait IntroSkipperStore: Send + Sync {
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError>;
 
-    /// Records the episodes `mode` analysed and the hash they were analysed
-    /// under, keeping the action (`SetEpisodeIdsAsync`).
+    /// Records the episodes `mode` analysed and the configuration and keep
+    /// hashes they were analysed under, keeping the action
+    /// (`SetEpisodeIdsAsync`, `MarkItemsAnalyzedAsync`).
     async fn set_episode_ids(
         &self,
         season_id: Uuid,
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError>;
+
+    /// Stores `keep_hash` on the season's `mode` state while it still holds
+    /// `config_hash`, the hash verification judged it under, so a state
+    /// rewritten in between keeps its own (`ConfirmKeepHashesAsync`).
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError>;
+
+    /// The current re-check request, empty when none was ever made
+    /// (`GetAnalysisRecheckRequestAsync`).
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError>;
+
+    /// Stores a new re-check request and gives every season state without a
+    /// keep hash an empty one, together (`RequestAnalysisRecheckAsync`): the
+    /// next pass over each season judges it by its configuration hash.
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError>;
 
     /// Drops `episode_ids` from the season's analysed lists — of `mode`, or of
     /// every mode (`RemoveEpisodeIdAsync`, `ClearExcludedTimestampsAsync`);
@@ -737,9 +772,48 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn settings(&self) -> IntroSkipperSettings {
         IntroSkipperSettings::default()
     }
+
+    /// The season (or movie) the plugin's dashboard shows under `key`
+    /// (`SeasonResolver.ResolveDisplayed`): `None` unless `key` is a movie, or
+    /// a season of a series the server knows, in a library the plugin is not
+    /// disabled for. A known season with nothing to show is an empty one.
+    /// Defaults to `None`, for an analysis with nothing behind it.
+    async fn displayed_season(&self, _key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::displayed_season`] resolves `key`
+    /// (`SeasonResolver.IsKnownKey`), without reading its episodes. Defaults
+    /// to asking [`Self::displayed_season`].
+    async fn is_known_season(&self, key: Uuid) -> Result<bool, ServiceError> {
+        Ok(self.displayed_season(key).await?.is_some())
+    }
+
+    /// The season (a movie's own id) the analysis takes `item_id` in
+    /// (`SeasonResolver.Place`): its own season, or for an in-season special
+    /// or an episode not attached to a season yet the season of its number.
+    /// `None` when no season the analysis takes holds it, and by default.
+    /// Upstream keeps an item's analysis records per item; here they are the
+    /// season's, so the segment routes reopen and re-arm the item there.
+    async fn analysis_season(&self, _item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        Ok(None)
+    }
 }
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
+
+/// A season (or movie) as the plugin's dashboard shows it (`DisplayedSeason`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayedSeason {
+    /// The series it belongs to (a movie's own id).
+    pub series_id: Uuid,
+    /// The episodes Jellyfin shows under it, virtual ones included, with
+    /// their names (`ShownEpisodes`); a movie shows itself.
+    pub shown: Vec<(Uuid, String)>,
+    /// Those of them the analysis takes (`Episodes`): not virtual, with a
+    /// path, probed and not excluded. An erase or a manual scan acts on these.
+    pub episodes: Vec<Uuid>,
+}
 
 /// One season's manual scan as the dashboard polls it (`ScanStatusResponse`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -839,6 +913,7 @@ struct Memory {
     segments: Vec<StoredSegment>,
     tombstones: Vec<StoredSegment>,
     disabled: HashSet<(Uuid, Uuid)>,
+    recheck_request: String,
     overrides: HashMap<Uuid, SeasonOverrides>,
     preview_setting_migrated: bool,
     read_only: bool,
@@ -1040,6 +1115,50 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .filter(|s| s.item_id == item_id)
             .cloned()
             .collect())
+    }
+
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError> {
+        let memory = self.lock()?;
+        let of_item = |rows: &[StoredSegment]| {
+            rows.iter()
+                .filter(|s| s.item_id == item_id)
+                .cloned()
+                .collect()
+        };
+        Ok(ItemRows {
+            segments: of_item(&memory.segments),
+            tombstones: of_item(&memory.tombstones),
+        })
+    }
+
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError> {
+        let mut memory = self.lock()?;
+        if memory.read_only {
+            return Err(ServiceError::backend("intro skipper store is read-only"));
+        }
+        let (segments, others): (Vec<_>, Vec<_>) = std::mem::take(&mut memory.segments)
+            .into_iter()
+            .partition(|s| s.item_id == item_id);
+        let (tombstones, other_tombstones): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut memory.tombstones)
+                .into_iter()
+                .partition(|s| s.item_id == item_id);
+        let seen = ItemRows {
+            segments,
+            tombstones,
+        };
+        let mut rows = seen.clone();
+        editing::apply(&mut rows, &plan(&seen));
+        memory.segments = others.into_iter().chain(rows.segments).collect();
+        memory.tombstones = other_tombstones
+            .into_iter()
+            .chain(rows.tombstones)
+            .collect();
+        Ok(seen)
     }
 
     async fn segments_of(
@@ -1275,11 +1394,41 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError> {
         let mut memory = self.lock()?;
         let state = memory.states.entry((season_id, mode)).or_default();
         state.episode_ids = episode_ids.iter().copied().collect();
         config_hash.clone_into(&mut state.config_hash);
+        state.keep_hash = Some(keep_hash.to_owned());
+        Ok(())
+    }
+
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError> {
+        if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode))
+            && state.config_hash == config_hash
+        {
+            state.keep_hash = Some(keep_hash.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError> {
+        Ok(self.lock()?.recheck_request.clone())
+    }
+
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        memory.recheck_request = Uuid::new_v4().simple().to_string();
+        for state in memory.states.values_mut() {
+            state.keep_hash.get_or_insert_default();
+        }
         Ok(())
     }
 
@@ -1605,8 +1754,10 @@ mod tests {
         );
     }
 
+    /// 12.0's `SegmentDtoFactory`: every valid segment, two of a mode too,
+    /// each under the id the editor shows it by.
     #[test]
-    fn published_keeps_the_first_per_mode_and_every_commercial() {
+    fn published_keeps_every_valid_segment_under_its_id() {
         use AnalysisMode::{Commercial, Introduction, Recap};
         let item = Uuid::from_u128(1);
         let out = published(
@@ -1624,9 +1775,15 @@ mod tests {
             shape,
             [
                 (MediaSegmentType::Intro, 100_000_000),
+                (MediaSegmentType::Intro, 500_000_000),
                 (MediaSegmentType::Commercial, 1_000_000_000),
                 (MediaSegmentType::Commercial, 3_000_000_000),
             ]
+        );
+        assert_eq!(
+            out[1].id,
+            segment_id(&seg(Introduction, 50.0, 60.0, false)),
+            "{out:?}"
         );
     }
 
@@ -1671,7 +1828,7 @@ mod tests {
         );
         // A mode erase keeps user input and reopens the mode's lists.
         store
-            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h")
+            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h", "K")
             .await
             .unwrap();
         let kept = store
