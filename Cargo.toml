@@ -95,6 +95,9 @@ axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.7.1", features = ["fs", "trace", "cors", "compression-gzip", "compression-br"] }
 httpdate = "1.0.3"
+# The version reqwest and axum already lock: an answer OpenSubtitles' rate
+# limiter gives without sending is a `reqwest::Response` built from `http`'s.
+http = "1.5"
 # zlib/gzip: the response-compression tests' decoders (the server never decodes
 # a response it just encoded), gzipped Live TV guides (ferrofin-livetv), a
 # PDF's compressed cross-reference and object streams (ferrofin-providers books),

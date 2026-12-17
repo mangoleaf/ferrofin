@@ -142,8 +142,8 @@ pub(crate) enum SendError {
     /// A destination the policy refuses: a private address nothing exempts.
     /// The refusal's log line names the host and the address.
     Refused,
-    /// The request through the origin's limiter failed: a transport failure
-    /// or a cooldown.
+    /// The request through the origin's limiter (or the caller's sender,
+    /// [`GuardedHttp::send_with`]) failed: a transport failure or a cooldown.
     Request(RequestError),
     /// No request could be made: a URL that does not parse or whose scheme
     /// is not http or https, a redirect to another scheme, from https to
@@ -233,13 +233,31 @@ impl GuardedHttp {
     /// [`MAX_REDIRECTS`](ferrofin_util::http_client::MAX_REDIRECTS) and
     /// vetting the destination of each.
     pub(crate) async fn send(&self, url: &str) -> Result<Fetched, SendError> {
+        let label = self.kind.label;
+        self.send_with(url, |request| {
+            let limiter = limiter_for(url, label);
+            async move { request.send_limited(&limiter).await }
+        })
+        .await
+    }
+
+    /// [`send`](Self::send), each request (the first and every redirect's)
+    /// sent by `send` instead of through the origin's limiter: an
+    /// OpenSubtitles download link goes through that provider's own policy.
+    pub(crate) async fn send_with<Fut>(
+        &self,
+        url: &str,
+        send: impl Fn(reqwest::RequestBuilder) -> Fut,
+    ) -> Result<Fetched, SendError>
+    where
+        Fut: Future<Output = Result<reqwest::Response, RequestError>>,
+    {
         let mut current =
             reqwest::Url::parse(url).map_err(|_| SendError::Failed("a URL that does not parse"))?;
         // Before the limiter: a gate is only ever picked for an http or https URL.
         if !matches!(current.scheme(), "http" | "https") {
             return Err(self.kind.unsent(OTHER_SCHEME));
         }
-        let limiter = limiter_for(url, self.kind.label);
         // Every URL asked for so far, as reqwest's redirect policy sees them.
         let mut previous = vec![current.clone()];
         loop {
@@ -248,10 +266,7 @@ impl GuardedHttp {
             if let Some(agent) = self.kind.user_agent {
                 request = request.header(reqwest::header::USER_AGENT, agent);
             }
-            let response = request
-                .send_limited(&limiter)
-                .await
-                .map_err(SendError::Request)?;
+            let response = send(request).await.map_err(SendError::Request)?;
             let Some(next) = redirect_target(&response, &current) else {
                 if crate::rate_limit::is_redirect_to_follow(&response) {
                     // The limiter took it for a hop to follow.

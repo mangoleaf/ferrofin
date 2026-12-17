@@ -420,7 +420,7 @@ when the server process restarts.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_PROVIDER_TIMEOUT_SECONDS` | `20` | Default per-attempt HTTP timeout, clamped to 10–60 seconds (a value outside logs a warning). Explicit request timeouts take precedence. The `config.toml` key is `provider_timeout_seconds`. |
-| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `60` | Maximum pending pacing/quota wait before skipping a lookup, clamped to 30–300 seconds (a value outside logs a warning). Open circuits skip immediately until a probe is permitted. The `config.toml` key is `provider_max_wait_seconds`. |
+| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `60` | Maximum pending pacing/quota wait before skipping a lookup, clamped to 30–300 seconds (a value outside logs a warning). Open circuits skip immediately until a probe is permitted. OpenSubtitles waits at most 10 seconds instead, as the plugin does ([PROVIDER_RATE_LIMITING.md](PROVIDER_RATE_LIMITING.md#opensubtitles)). The `config.toml` key is `provider_max_wait_seconds`. |
 
 A change applies at the next restart, the dashboard's in-process restart included.
 See [provider rate limiting](PROVIDER_RATE_LIMITING.md) for retry and cooldown policy.
