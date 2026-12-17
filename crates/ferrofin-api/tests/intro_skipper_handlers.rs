@@ -40,9 +40,20 @@ const INTRO_SKIPPER_ID: Uuid = Uuid::from_u128(0xc83d_86bb_a1e0_4c35_a113_e210_1
 // --- Minimal working fakes for the four small managers the routes touch ------
 
 /// In-memory media-segment store: enough of the trait for erase to work.
+/// While `failing` is set, its deletes fail, so a publish does too.
 #[derive(Default)]
 struct MemSegments {
     rows: Mutex<Vec<(String, MediaSegmentDto)>>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl MemSegments {
+    fn fail(&self) -> Result<(), ServiceError> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ServiceError::backend("media segments are down"));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -68,6 +79,7 @@ impl MediaSegmentManager for MemSegments {
         Ok(dto)
     }
     async fn delete_segment(&self, segment_id: Uuid) -> Result<(), ServiceError> {
+        self.fail()?;
         self.rows
             .lock()
             .unwrap()
@@ -87,6 +99,7 @@ impl MediaSegmentManager for MemSegments {
         provider: &str,
         type_filter: Option<MediaSegmentType>,
     ) -> Result<(), ServiceError> {
+        self.fail()?;
         self.rows.lock().unwrap().retain(|(p, s)| {
             !(s.item_id == item_id && p == provider && type_filter.is_none_or(|t| t == s.type_))
         });
@@ -394,7 +407,7 @@ struct FakeAnalysis {
     /// Each excluded clear's `eraseTombstones`.
     cleared: Mutex<Vec<bool>>,
     /// `UpdateMediaSegments` turned off.
-    publish_off: bool,
+    publish_off: std::sync::atomic::AtomicBool,
     /// What the dashboard shows under each known season key.
     displayed: Mutex<HashMap<Uuid, DisplayedSeason>>,
 }
@@ -488,18 +501,12 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
-    async fn create_or_replace_segment(
-        &self,
-        _segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError> {
-        Ok(())
-    }
     /// The extension's typed settings, as its parse of the plugin config
     /// above (`SkipbuttonHideDelay` 11) gives them.
     async fn settings(&self) -> ferrofin_traits::intro_skipper::IntroSkipperSettings {
         ferrofin_traits::intro_skipper::IntroSkipperSettings {
             skip_button_hide_delay: 11,
-            update_media_segments: !self.publish_off,
+            update_media_segments: !self.publish_off.load(std::sync::atomic::Ordering::SeqCst),
         }
     }
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
@@ -2274,7 +2281,7 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
 async fn a_change_answers_accepted_while_publishing_is_off() {
     let (app, seg, _, _, [a, _], _) = with_season();
     let app = app.with_intro_skipper_analysis(Arc::new(FakeAnalysis {
-        publish_off: true,
+        publish_off: true.into(),
         ..FakeAnalysis::default()
     }));
     let (status, body) = send(
@@ -2522,4 +2529,355 @@ async fn the_editor_delete_reaches_the_segment_its_id_names() {
     assert!(rows.is_empty(), "{rows:?}");
     let rows = app.intro_skipper.item_rows(a).await.unwrap();
     assert_eq!(rows.tombstones.len(), 1, "{rows:?}");
+}
+
+/// `POST /MediaSegmentsApi/{itemId}` with a segment, as the 10.11-era editor
+/// posts one: `(status, body)`.
+async fn post_editor_segment(app: &AppState, item: Uuid, body: &str) -> (StatusCode, String) {
+    send(
+        app.clone(),
+        "POST",
+        &format!("/MediaSegmentsApi/{item}?providerId=IntroSkipper"),
+        body,
+    )
+    .await
+}
+
+/// The item's segments as `(mode, start, end, source)`, by mode then start.
+async fn tier(app: &AppState, item: Uuid) -> Vec<(String, f64, f64, String)> {
+    let (_, body) = send(app.clone(), "GET", &format!("/Episode/{item}/Segments"), "").await;
+    json(&body)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["Type"].as_str().unwrap().to_owned(),
+                row["Start"].as_f64().unwrap(),
+                row["End"].as_f64().unwrap(),
+                row["Source"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// B17, 12.0's `CreateSegmentAsync` through the change path (PR 949, additive
+/// since PR 1067): rows posted one at a time, or at the same time, are all
+/// kept and published; an analysed segment on exactly a posted range becomes
+/// the user's; a row posted again answers `200` and adds nothing. 12.0's
+/// refusals: `NotFound()` for an item that is not an episode or movie, then
+/// the bounds, then the type.
+#[tokio::test]
+async fn editor_posts_one_row_at_a_time_keep_every_row() {
+    let (app, seg, _, season, [a, _], _) = with_season();
+    app.intro_skipper
+        .update_timestamp(analysed(a, Mode::Introduction, 0.0, 10.0))
+        .await
+        .unwrap();
+    for (start, end) in [(0, 10), (20, 30), (20, 30)] {
+        let body = format!(
+            r#"{{"Type":"Intro","StartTicks":{},"EndTicks":{}}}"#,
+            start * 10_000_000,
+            end * 10_000_000
+        );
+        let (status, body) = post_editor_segment(&app, a, &body).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    }
+    let (first, second) = tokio::join!(
+        post_editor_segment(
+            &app,
+            a,
+            r#"{"Type":"Commercial","StartTicks":400000000,"EndTicks":450000000}"#
+        ),
+        post_editor_segment(
+            &app,
+            a,
+            r#"{"Type":"Commercial","StartTicks":500000000,"EndTicks":550000000}"#
+        ),
+    );
+    assert_eq!((first.0, second.0), (StatusCode::OK, StatusCode::OK));
+    let user = |mode: &str, start, end| (mode.to_owned(), start, end, "User".to_owned());
+    assert_eq!(
+        tier(&app, a).await,
+        [
+            user("Introduction", 0.0, 10.0),
+            user("Introduction", 20.0, 30.0),
+            user("Commercial", 40.0, 45.0),
+            user("Commercial", 50.0, 55.0),
+        ]
+    );
+    assert_eq!(
+        published(&seg, a),
+        [
+            (MediaSegmentType::Intro, 0),
+            (MediaSegmentType::Intro, 200_000_000),
+            (MediaSegmentType::Commercial, 400_000_000),
+            (MediaSegmentType::Commercial, 500_000_000),
+        ]
+    );
+
+    for (item, body, want) in [
+        (
+            season,
+            r#"{"Type":"Intro","StartTicks":0,"EndTicks":10}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            a,
+            r#"{"Type":"Unknown","StartTicks":10,"EndTicks":10}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _) = post_editor_segment(&app, item, body).await;
+        assert_eq!(status, want, "{body}");
+    }
+    for (body, want) in [
+        (
+            r#"{"Type":"Intro","StartTicks":-1,"EndTicks":10}"#,
+            r#""EndTicks must be after StartTicks and both must be non-negative.""#,
+        ),
+        (
+            r#"{"StartTicks":0,"EndTicks":10}"#,
+            r#""Unknown segment type 'Unknown'.""#,
+        ),
+    ] {
+        let (status, body) = post_editor_segment(&app, a, body).await;
+        assert_eq!((status, body.as_str()), (StatusCode::BAD_REQUEST, want));
+    }
+    assert_eq!(tier(&app, a).await.len(), 4);
+}
+
+/// PR 949's `UpdateTimestampsAsync_*`: each slot replaces every segment of
+/// its mode with the user's (`CommercialSlot_ReplacesAllStoredCommercials`),
+/// other modes untouched; no valid slot changes nothing; publishing skipped
+/// (`MirrorDisabled_StoresSegmentWithoutJellyfinWrite`) or failed
+/// (`MirrorFailure_ReportsAcceptedPending_AndKeepsStoredSegment`) answers
+/// `202`, the segment stored; a season is `NotFound()`.
+#[tokio::test]
+async fn the_timestamps_post_replaces_each_slots_mode() {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    for segment in [
+        analysed(a, Mode::Commercial, 300.0, 330.0),
+        analysed(a, Mode::Commercial, 600.0, 630.0),
+        analysed(a, Mode::Introduction, 10.0, 20.0),
+    ] {
+        app.intro_skipper.update_timestamp(segment).await.unwrap();
+    }
+    let post = |app: AppState, item: Uuid, body: &'static str| async move {
+        send(app, "POST", &format!("/Episode/{item}/Timestamps"), body).await
+    };
+    let (status, body) = post(app.clone(), a, r#"{"Commercial":{"Start":400,"End":430}}"#).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    let (status, _) = post(app.clone(), a, r#"{"Commercial":{"Start":400,"End":430}}"#).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "posted again");
+    assert_eq!(
+        tier(&app, a).await,
+        [
+            (
+                "Introduction".to_owned(),
+                10.0,
+                20.0,
+                "Chromaprint".to_owned()
+            ),
+            ("Commercial".to_owned(), 400.0, 430.0, "User".to_owned()),
+        ]
+    );
+    let rows = app.intro_skipper.item_rows(a).await.unwrap();
+    assert!(rows.tombstones.is_empty(), "{rows:?}");
+    assert_eq!(
+        published(&seg, a),
+        [
+            (MediaSegmentType::Intro, 100_000_000),
+            (MediaSegmentType::Commercial, 4_000_000_000),
+        ]
+    );
+    for body in [
+        "{}",
+        r#"{"Recap":{"Start":30,"End":30},"Preview":{"Start":-1,"End":5}}"#,
+    ] {
+        let (status, _) = post(app.clone(), b, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let rows = tier(&app, b).await;
+    assert!(rows.is_empty(), "{rows:?}");
+    let (status, _) = post(app.clone(), season, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = post(app.clone(), b, r#"{"Introduction":{"Start":10,"End":20}}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json(&body)["Projection"], "Skipped");
+    assert_eq!(json(&body)["Segments"][0]["Source"], "User");
+    let rows = published(&seg, b);
+    assert!(rows.is_empty(), "{rows:?}");
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    seg.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = post(app.clone(), b, r#"{"Credits":{"Start":900,"End":960}}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json(&body)["Projection"], "Pending");
+    assert_eq!(tier(&app, b).await.len(), 2, "the segment stays stored");
+}
+
+/// PR 949's `DisabledItems_RefreshFailureKeeps{Disable,Enable}_AndReportsAcceptedPending`:
+/// the toggle's flag stands whatever its publish does; a failed publish
+/// answers `202` `Pending`, one skipped while `UpdateMediaSegments` is off
+/// `202` `Skipped` with the segments the item now serves (a disabled one's
+/// user-provided ones); a toggle that changes nothing answers `204`. 10.11's
+/// `DisabledEpisodes/Update` answers the same.
+#[tokio::test]
+async fn the_toggle_keeps_its_flag_whatever_publishing_does() {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    let user = ferrofin_traits::intro_skipper::StoredSegment {
+        is_user_provided: true,
+        source: ferrofin_model::intro_skipper::SegmentSource::User,
+        ..stored(a, Mode::Recap, 0.0, 20.0)
+    };
+    for segment in [analysed(a, Mode::Credits, 900.0, 960.0), user] {
+        app.intro_skipper.update_timestamp(segment).await.unwrap();
+    }
+    let disabled = || async {
+        app.intro_skipper
+            .disabled_items(&[a, b])
+            .await
+            .unwrap()
+            .len()
+    };
+    seg.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (method, count) in [("PUT", 1), ("DELETE", 0)] {
+        let (status, body) = send(
+            app.clone(),
+            method,
+            &format!("/Intros/DisabledItems/{a}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{method}");
+        assert_eq!(json(&body)["Projection"], "Pending");
+        assert_eq!(disabled().await, count, "{method}");
+    }
+    seg.failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let off = app.clone();
+    let (status, body) = send(
+        off.clone(),
+        "PUT",
+        &format!("/Intros/DisabledItems/{a}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let accepted = json(&body);
+    assert_eq!(
+        (&accepted["ChangeStatus"], &accepted["Projection"]),
+        (&"Accepted".into(), &"Skipped".into())
+    );
+    let served = accepted["Segments"].as_array().unwrap();
+    assert_eq!(served.len(), 1, "{body}");
+    assert_eq!(served[0]["Type"], "Recap");
+    let (status, body) = send(
+        off.clone(),
+        "PUT",
+        &format!("/Intros/DisabledItems/{a}"),
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    for (disable, want) in [
+        (true, StatusCode::ACCEPTED),
+        (true, StatusCode::NO_CONTENT),
+        (false, StatusCode::ACCEPTED),
+    ] {
+        let (status, _) = send(
+            off.clone(),
+            "POST",
+            "/Intros/DisabledEpisodes/Update",
+            &format!(r#"{{"SeasonId":"{season}","EpisodeId":"{b}","Disabled":{disable}}}"#),
+        )
+        .await;
+        assert_eq!(status, want, "disable {disable}");
+    }
+    assert_eq!(disabled().await, 1);
+}
+
+/// PR 949's `DeleteSegment_Keeps*` cases: a delete stands when publishing it
+/// fails, through the plural API (`KeepsTombstone_WhenJellyfinProjectionFails`)
+/// and the editor's delete, by the id the plugin shares
+/// (`KeepsAuthoritativeDelete_WhenProjectionFails`) or by an older published
+/// row's id (`KeepsTombstone_WhenUncorrelatedJellyfinDeleteFails`): `202`
+/// `Pending`, an analysed segment left as a tombstone, no rollback.
+#[tokio::test]
+async fn a_delete_stands_when_publishing_it_fails() {
+    let (app, seg, _, _, [a, b], movie) = with_season();
+    for segment in [
+        analysed(a, Mode::Introduction, 10.0, 60.0),
+        analysed(b, Mode::Introduction, 10.0, 60.0),
+        ferrofin_traits::intro_skipper::StoredSegment {
+            is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
+            ..stored(movie, Mode::Introduction, 100.0, 160.0)
+        },
+    ] {
+        app.intro_skipper.update_timestamp(segment).await.unwrap();
+    }
+    let id_of = |item: Uuid| {
+        let app = app.clone();
+        async move {
+            let (_, body) = send(app, "GET", &format!("/Episode/{item}/Segments"), "").await;
+            json(&body)[0]["Id"].as_str().unwrap().to_owned()
+        }
+    };
+    let (plural, shared) = (id_of(a).await, id_of(movie).await);
+    // `b`'s segment published before ids were shared, under another id.
+    let older = Uuid::from_u128(0xb0);
+    seg.rows.lock().unwrap().push((
+        ferrofin_traits::intro_skipper::provider_id(),
+        MediaSegmentDto {
+            id: older,
+            item_id: b,
+            type_: MediaSegmentType::Intro,
+            start_ticks: 100_000_000,
+            end_ticks: 600_000_000,
+        },
+    ));
+    seg.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (uri, item, want) in [
+        (
+            format!("/Episode/{a}/Segments/{plural}"),
+            a,
+            StatusCode::ACCEPTED,
+        ),
+        (
+            format!("/MediaSegmentsApi/{shared}?itemId={movie}&type=Intro"),
+            movie,
+            StatusCode::ACCEPTED,
+        ),
+        (
+            format!("/MediaSegmentsApi/{older}?itemId={b}&type=Intro"),
+            b,
+            StatusCode::ACCEPTED,
+        ),
+    ] {
+        let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, want, "{uri}: {body}");
+        assert_eq!(json(&body)["Projection"], "Pending", "{uri}");
+        let rows = app.intro_skipper.item_rows(item).await.unwrap();
+        assert!(rows.segments.is_empty(), "{uri}: {rows:?}");
+        assert_eq!(
+            rows.tombstones.len(),
+            usize::from(item != movie),
+            "{uri}: {rows:?}"
+        );
+    }
 }

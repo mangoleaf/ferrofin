@@ -48,7 +48,6 @@ mod chapter_analyzer;
 mod config_hash;
 mod credits_combiner;
 mod credits_pass;
-mod editor;
 mod engine;
 mod keyframe_analyzer;
 mod keyframe_scan;
@@ -449,13 +448,6 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
 
     async fn reset_configuration(&self) -> Result<(), ServiceError> {
         DetectSegmentsTask::reset_configuration(self).await
-    }
-
-    async fn create_or_replace_segment(
-        &self,
-        segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError> {
-        editor::create_or_replace_segment(self.media_segments.as_ref(), segment).await
     }
 
     async fn clear_excluded(
@@ -2365,9 +2357,13 @@ mod tests {
         ) -> Result<Vec<u32>, ProcessError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.prints.get(path).cloned().ok_or_else(|| {
-                // A path named for a hang stands for a print past its limit.
+                // A file named for a hang stands for a print past its limit;
+                // the name, not the path, so a temporary directory's cannot match.
                 let message = format!("no canned fingerprint for {path}");
-                if path.contains("hang") {
+                if std::path::Path::new(path)
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("hang"))
+                {
                     ProcessError::TimedOut(message)
                 } else {
                     ProcessError::Failed(message)
