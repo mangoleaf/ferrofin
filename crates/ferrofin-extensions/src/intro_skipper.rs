@@ -2372,9 +2372,13 @@ mod tests {
         ) -> Result<Vec<u32>, ProcessError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.prints.get(path).cloned().ok_or_else(|| {
-                // A path named for a hang stands for a print past its limit.
+                // A file named for a hang stands for a print past its limit;
+                // the name, not the path, so a temporary directory's cannot match.
                 let message = format!("no canned fingerprint for {path}");
-                if path.contains("hang") {
+                if std::path::Path::new(path)
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("hang"))
+                {
                     ProcessError::TimedOut(message)
                 } else {
                     ProcessError::Failed(message)
