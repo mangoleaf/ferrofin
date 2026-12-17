@@ -103,7 +103,8 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`.
+/// `db09359`, with `12.0`'s `ScanTimeoutSeconds` (`6e0cb17`), without the
+/// `[XmlIgnore]` `FileTransformationPluginEnabled`.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -170,6 +171,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "SilenceDetectionMinimumDuration",
     "MaxParallelism",
     "ProcessThreads",
+    "ScanTimeoutSeconds",
     "ProcessPriority",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",

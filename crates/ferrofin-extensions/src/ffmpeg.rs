@@ -4,11 +4,14 @@
 //! `ProcessThreads`, the OS priority from `ProcessPriority`), and the
 //! detections besides Chromaprint (silence, keyframes, the audio-stream
 //! duration). Each filter scan names its filter instance and reads only that
-//! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`).
+//! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`), and every
+//! run is bounded: a scan by `ScanTimeoutSeconds`, a probe by its own limit,
+//! killed when it is past it (`2c676a2`, `6e0cb17`).
 
 use std::process::{Output, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rand::RngExt as _;
@@ -25,21 +28,60 @@ pub struct ProcessOptions {
     pub priority: Priority,
     /// `-threads` for ffmpeg (`ProcessThreads`; 0 lets ffmpeg decide).
     pub threads: i32,
+    /// How long a run may take before it is killed (`ScanTimeoutSeconds`);
+    /// `None` sets no limit.
+    pub timeout: Option<Duration>,
 }
 
 impl Default for ProcessOptions {
-    /// Upstream's defaults: `BelowNormal`, 0 threads.
+    /// Upstream's defaults: `BelowNormal`, 0 threads, 300 s.
     fn default() -> Self {
-        Self::new("BelowNormal", 0)
+        Self::new("BelowNormal", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+    }
+}
+
+/// `ScanTimeoutSeconds`' default.
+pub const DEFAULT_SCAN_TIMEOUT_SECONDS: i32 = 300;
+
+/// How long an ffprobe run may take (`ProbeAudioDurationAsync`'s `10 * 1000`).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long each capability probe may take (`ProbeFFmpegVersionAsync`'s
+/// `15000`).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `ScanTimeoutMilliseconds`: the limit of `ScanTimeoutSeconds`, none for 0 or
+/// less, and at most `int.MaxValue` milliseconds, as upstream's.
+fn scan_timeout(seconds: i32) -> Option<Duration> {
+    let seconds = u64::try_from(seconds).ok().filter(|s| *s > 0)?;
+    Some(Duration::from_millis(
+        (seconds * 1000).min(u64::from(i32::MAX.unsigned_abs())),
+    ))
+}
+
+/// Why an analysis process gave no result.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProcessError {
+    /// It did not exit within its limit and was killed (`TimeoutException`).
+    #[error("{0}")]
+    TimedOut(String),
+    /// It could not run, or what it wrote could not be used.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for ProcessError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
     }
 }
 
 impl ProcessOptions {
     /// From the plugin's `ProcessPriority` (a .NET `ProcessPriorityClass`, by
-    /// name or number; an unknown one is the default, `BelowNormal`) and
-    /// `ProcessThreads`.
+    /// name or number; an unknown one is the default, `BelowNormal`),
+    /// `ProcessThreads` and `ScanTimeoutSeconds`.
     #[must_use]
-    pub fn new(priority: &str, threads: i32) -> Self {
+    pub fn new(priority: &str, threads: i32, scan_timeout_seconds: i32) -> Self {
         let priority = match priority.trim() {
             p if p.eq_ignore_ascii_case("Idle") || p == "64" => Priority::Idle,
             p if p.eq_ignore_ascii_case("Normal") || p == "32" => Priority::Normal,
@@ -48,34 +90,53 @@ impl ProcessOptions {
             p if p.eq_ignore_ascii_case("RealTime") || p == "256" => Priority::RealTime,
             _ => Priority::BelowNormal,
         };
-        Self { priority, threads }
+        Self {
+            priority,
+            threads,
+            timeout: scan_timeout(scan_timeout_seconds),
+        }
     }
 }
 
 /// Runs `program args…` at the options' priority, capturing its output; an
-/// error only when it could not be spawned. The exit status is the caller's
-/// to judge (upstream reads whatever the process wrote).
+/// error when it could not be spawned, or when it outlived the options'
+/// limit and was killed. The exit status is the caller's to judge (upstream
+/// reads whatever the process wrote).
 pub(crate) async fn output(
     program: &str,
     args: &[&str],
     options: ProcessOptions,
-) -> Result<Output, String> {
+) -> Result<Output, ProcessError> {
     tracing::debug!(program, ?args, "intro skipper: starting process");
     let child = tokio::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // The analysis cancels by dropping this future; the process (minutes
-        // of CPU per file) must die with it.
+        // The analysis cancels by dropping this future, and a timeout drops
+        // it too; the process (minutes of CPU per file) must die with it.
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("spawn {program}: {e}"))?;
+        .map_err(|e| ProcessError::Failed(format!("spawn {program}: {e}")))?;
     set_priority(&child, options.priority);
-    child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("{program}: {e}"))
+    // The output drains while the limit runs, so a process blocked on a full
+    // pipe cannot outlive it.
+    let run = child.wait_with_output();
+    let out = match options.timeout {
+        Some(limit) => tokio::time::timeout(limit, run).await.map_err(|_| {
+            let ms = limit.as_millis();
+            tracing::debug!(
+                program,
+                timeout_ms = ms,
+                "intro skipper: process killed at its time limit"
+            );
+            ProcessError::TimedOut(format!(
+                "{program} was killed after not exiting within {ms}ms"
+            ))
+        })?,
+        None => run.await,
+    };
+    out.map_err(|e| ProcessError::Failed(format!("{program}: {e}")))
 }
 
 /// `process.PriorityClass = …`, right after the start as upstream: a
@@ -129,7 +190,7 @@ pub(crate) async fn ffmpeg(
     ffmpeg: &str,
     args: &[&str],
     options: ProcessOptions,
-) -> Result<Output, String> {
+) -> Result<Output, ProcessError> {
     let threads = options.threads.to_string();
     output(ffmpeg, &ffmpeg_args(args, &threads), options).await
 }
@@ -202,7 +263,7 @@ pub trait FfmpegService: Send + Sync {
         end: f64,
         noise: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<(f64, f64)>, String>;
+    ) -> Result<Vec<(f64, f64)>, ProcessError>;
 
     /// `DetectKeyFramesAsync`: the keyframe times in `[start, end]` of `path`.
     async fn detect_keyframes(
@@ -211,7 +272,7 @@ pub trait FfmpegService: Send + Sync {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<f64>, String>;
+    ) -> Result<Vec<f64>, ProcessError>;
 
     /// `ProbeAudioDurationAsync`: the first audio stream's duration, seconds.
     async fn probe_audio_duration(&self, path: &str, options: ProcessOptions) -> Option<f64>;
@@ -231,7 +292,7 @@ pub trait FfmpegService: Send + Sync {
         end: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String>;
+    ) -> Result<Vec<BlackFrame>, ProcessError>;
 
     /// `DetectBlackFramesAsync(episode, threshold)`: the black percentage of
     /// every keyframe from `start` to the end of `path`, times relative to
@@ -242,7 +303,7 @@ pub trait FfmpegService: Send + Sync {
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String>;
+    ) -> Result<Vec<BlackFrame>, ProcessError>;
 
     /// `DetectBlackIntervalsAsync`'s detection: `blackdetect`'s black
     /// intervals in a scan of `[start, end]`, in absolute times, as logged;
@@ -253,7 +314,7 @@ pub trait FfmpegService: Send + Sync {
         (start, end): (f64, f64),
         (threshold, minimum): (i32, i32),
         options: ProcessOptions,
-    ) -> Result<Vec<BlackInterval>, String>;
+    ) -> Result<Vec<BlackInterval>, ProcessError>;
 
     /// `DetectKeyframeVisualsAsync`'s detection: each keyframe's luma entropy
     /// and mean saturation in `[start, end]`, times relative to `start` (not
@@ -264,7 +325,7 @@ pub trait FfmpegService: Send + Sync {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, String>;
+    ) -> Result<Vec<KeyframeVisual>, ProcessError>;
 }
 
 /// A black stretch `blackdetect` reported (`BlackInterval`), seconds.
@@ -365,7 +426,7 @@ impl FfmpegService for Ffmpeg {
         end: f64,
         noise: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<(f64, f64)>, String> {
+    ) -> Result<Vec<(f64, f64)>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let filter = format!("silencedetect=noise={noise}dB:duration=0.1");
         let out = ffmpeg(
@@ -386,7 +447,7 @@ impl FfmpegService for Ffmpeg {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<f64>, String> {
+    ) -> Result<Vec<f64>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let showinfo = FilterInstance::draw("showinfo");
         let out = ffmpeg(
@@ -433,7 +494,10 @@ impl FfmpegService for Ffmpeg {
                 "csv=p=0",
                 path,
             ],
-            options,
+            ProcessOptions {
+                timeout: Some(PROBE_TIMEOUT),
+                ..options
+            },
         )
         .await
         .inspect_err(
@@ -447,12 +511,16 @@ impl FfmpegService for Ffmpeg {
         let mut logs = Vec::new();
         for (arguments, must_contain, name, missing) in REQUIREMENTS {
             let args: Vec<&str> = arguments.split(' ').collect();
-            let output = match ffmpeg(&self.ffmpeg, &args, ProcessOptions::default()).await {
+            let options = ProcessOptions {
+                timeout: Some(CHECK_TIMEOUT),
+                ..ProcessOptions::default()
+            };
+            let output = match ffmpeg(&self.ffmpeg, &args, options).await {
                 Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
                 // Upstream keeps no output for a probe that threw (the
-                // bundle has no section for it); the spawn error says more.
+                // bundle has no section for it); the error says more.
                 Err(err) => {
-                    logs.push((name, err));
+                    logs.push((name, err.to_string()));
                     return FfmpegCheck {
                         status: "unknown_error",
                         logs,
@@ -481,7 +549,7 @@ impl FfmpegService for Ffmpeg {
         end: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String> {
+    ) -> Result<Vec<BlackFrame>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let blackframe = FilterInstance::draw("blackframe");
         let filter = format!("{}=amount=50:threshold={threshold}", blackframe.name());
@@ -506,7 +574,7 @@ impl FfmpegService for Ffmpeg {
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String> {
+    ) -> Result<Vec<BlackFrame>, ProcessError> {
         let from = start.to_string();
         let blackframe = FilterInstance::draw("blackframe");
         let filter = format!("{}=amount=0:threshold={threshold}", blackframe.name());
@@ -543,7 +611,7 @@ impl FfmpegService for Ffmpeg {
         (start, end): (f64, f64),
         (threshold, minimum): (i32, i32),
         options: ProcessOptions,
-    ) -> Result<Vec<BlackInterval>, String> {
+    ) -> Result<Vec<BlackInterval>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let filter = format!(
             "blackdetect=d={BLACK_INTERVAL_MINIMUM_DURATION}:pix_th={}:pic_th={}",
@@ -588,7 +656,7 @@ impl FfmpegService for Ffmpeg {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, String> {
+    ) -> Result<Vec<KeyframeVisual>, ProcessError> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         // `format=yuv420p` keeps both measures on the 8-bit scale their
         // thresholds are tuned for, 10-bit and HDR sources included.
@@ -895,6 +963,10 @@ pub(crate) struct FakeFfmpeg {
     pub visuals: Vec<KeyframeVisual>,
     /// The keyframe black-frame scan fails.
     pub fail_keyframe_scan: bool,
+    /// The keyframe scan's error instead of its keyframes.
+    pub keyframes_error: Option<ProcessError>,
+    /// Every range black-frame scan's error instead of its frames.
+    pub black_frames_error: Option<ProcessError>,
     /// It has the `chromaprint` muxer: the capability check passes.
     pub chromaprint: bool,
     pub calls: std::sync::atomic::AtomicUsize,
@@ -940,7 +1012,7 @@ impl FfmpegService for FakeFfmpeg {
         end: f64,
         noise: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<(f64, f64)>, String> {
+    ) -> Result<Vec<(f64, f64)>, ProcessError> {
         self.record(("silence", path, start, end, noise, options));
         Ok(self.silences.clone())
     }
@@ -951,8 +1023,11 @@ impl FfmpegService for FakeFfmpeg {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<f64>, String> {
+    ) -> Result<Vec<f64>, ProcessError> {
         self.record(("keyframes", path, start, end, 0, options));
+        if let Some(err) = &self.keyframes_error {
+            return Err(err.clone());
+        }
         Ok(self.keyframes.clone())
     }
 
@@ -979,8 +1054,11 @@ impl FfmpegService for FakeFfmpeg {
         end: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String> {
+    ) -> Result<Vec<BlackFrame>, ProcessError> {
         self.record(("blackframe", path, start, end, threshold, options));
+        if let Some(err) = &self.black_frames_error {
+            return Err(err.clone());
+        }
         if let Some(frames) = &self.range_frames {
             return Ok(frames.clone());
         }
@@ -1006,10 +1084,10 @@ impl FfmpegService for FakeFfmpeg {
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, String> {
+    ) -> Result<Vec<BlackFrame>, ProcessError> {
         self.record(("keyframe-blackframes", path, start, 0.0, threshold, options));
         if self.fail_keyframe_scan {
-            return Err("keyframe scan failed".to_owned());
+            return Err("keyframe scan failed".to_owned().into());
         }
         Ok(self.keyframe_frames.clone())
     }
@@ -1020,10 +1098,10 @@ impl FfmpegService for FakeFfmpeg {
         (start, end): (f64, f64),
         (threshold, _minimum): (i32, i32),
         options: ProcessOptions,
-    ) -> Result<Vec<BlackInterval>, String> {
+    ) -> Result<Vec<BlackInterval>, ProcessError> {
         self.record(("intervals", path, start, end, threshold, options));
         if self.fail_intervals {
-            return Err("blackdetect unavailable".to_owned());
+            return Err("blackdetect unavailable".to_owned().into());
         }
         Ok(self.intervals.clone())
     }
@@ -1034,7 +1112,7 @@ impl FfmpegService for FakeFfmpeg {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, String> {
+    ) -> Result<Vec<KeyframeVisual>, ProcessError> {
         self.record(("visuals", path, start, end, 0, options));
         Ok(self.visuals.clone())
     }
@@ -1056,7 +1134,12 @@ mod tests {
     #[case("64", 19)]
     #[case("bogus", 10)]
     fn priority_classes_map_to_dotnet_nice_values(#[case] priority: &str, #[case] nice: i32) {
-        assert_eq!(ProcessOptions::new(priority, 0).priority.nice(), nice);
+        assert_eq!(
+            ProcessOptions::new(priority, 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+                .priority
+                .nice(),
+            nice
+        );
     }
 
     #[test]
@@ -1370,7 +1453,7 @@ mod tests {
             String::from_utf8_lossy(&made.stderr)
         );
         let service = Ffmpeg::new("ffmpeg", "ffprobe");
-        let options = ProcessOptions::new("Idle", 1);
+        let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
         let silences = service
             .detect_silence(clip, 1.0, 7.0, -50, options)
             .await
@@ -1465,7 +1548,7 @@ mod tests {
         let black = make("black.mkv", "color=c=black:s=64x64:r=10:d=4").await;
         let (clip, black) = (clip.as_str(), black.as_str());
         let service = Ffmpeg::new("ffmpeg", "ffprobe");
-        let options = ProcessOptions::new("Idle", 1);
+        let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
         // The credit scans: every keyframe of the card is black, and
         // `blackdetect` sees one interval (absolute times).
         let keyframes = service
@@ -1522,7 +1605,7 @@ mod tests {
         );
         let clip = black_then_white_clip(dir.path(), &title, &["-c:v", "ffv1"]).await;
         let service = Ffmpeg::new("ffmpeg", "ffprobe");
-        let options = ProcessOptions::new("Idle", 1);
+        let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
         let every = service
             .detect_keyframe_black_frames(&clip, 0.0, 32, options)
             .await
@@ -1567,7 +1650,12 @@ mod tests {
         )
         .await;
         let keyframes = Ffmpeg::new("ffmpeg", "ffprobe")
-            .detect_keyframes(&clip, 0.0, 2.0, ProcessOptions::new("Idle", 1))
+            .detect_keyframes(
+                &clip,
+                0.0,
+                2.0,
+                ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS),
+            )
             .await
             .expect("keyframes");
         // A keyframe every four frames.
@@ -1592,7 +1680,12 @@ mod tests {
         .join("\n");
         let clip = black_then_white_clip(dir.path(), &block, &["-c:v", "ffv1"]).await;
         let visuals = Ffmpeg::new("ffmpeg", "ffprobe")
-            .detect_keyframe_visuals(&clip, 0.0, 2.0, ProcessOptions::new("Idle", 1))
+            .detect_keyframe_visuals(
+                &clip,
+                0.0,
+                2.0,
+                ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS),
+            )
             .await
             .expect("visuals");
         // Every frame is flat and colourless: four black, then four white.
@@ -1614,10 +1707,56 @@ mod tests {
         let out = output(
             "sh",
             &["-c", "sleep 0.3; cut -d' ' -f19 /proc/$$/stat"],
-            ProcessOptions::new("Idle", 0),
+            ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS),
         )
         .await
         .expect("sh");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "19");
+    }
+
+    /// `TestFFmpegService.ScanTimeoutMilliseconds_ZeroDisablesTheLimit`.
+    #[rstest::rstest]
+    #[case(0, None)]
+    #[case(-5, None)]
+    #[case(300, Some(300_000))]
+    #[case(i32::MAX, Some(2_147_483_647))]
+    fn zero_disables_the_scan_timeout(#[case] seconds: i32, #[case] milliseconds: Option<u64>) {
+        assert_eq!(
+            scan_timeout(seconds),
+            milliseconds.map(Duration::from_millis)
+        );
+    }
+
+    /// `TestFFmpegService.ProcessTimeout_KillsProcessWhileDrainingOutput`: a
+    /// process past its limit is killed and reported as timed out.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_past_its_limit_is_killed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let options = ProcessOptions {
+            timeout: Some(Duration::from_millis(500)),
+            ..ProcessOptions::default()
+        };
+        let started = std::time::Instant::now();
+        let err = output("sh", &["-c", &script], options)
+            .await
+            .expect_err("killed");
+        assert!(matches!(err, ProcessError::TimedOut(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let pid = std::fs::read_to_string(&pid_file).expect("pid");
+        let stat = format!("/proc/{}/stat", pid.trim());
+        // Gone, or a zombie until the runtime reaps it.
+        for _ in 0..50 {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => return,
+                Ok(line) if line.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')) => {
+                    return;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        panic!("the timed-out process {} is still running", pid.trim());
     }
 }
