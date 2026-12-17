@@ -1958,7 +1958,7 @@ async fn verify_automatic_subtitle_constraints(
 ) {
     let original = options.clone();
     api.post(
-        "/Plugins/4a3f8e216c944d17a2b80f5e9c3d7a10/Configuration",
+        "/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
         &json!({"Username":"fixture","Password":"fixture"}),
     )
     .await;

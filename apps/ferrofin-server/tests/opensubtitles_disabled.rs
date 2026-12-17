@@ -14,7 +14,7 @@ mod boot;
 const CLIENT: &str = r#"MediaBrowser Client="opensubtitles-test", Device="fixture", DeviceId="opensubtitles-disabled", Version="1""#;
 
 /// The OpenSubtitles plugin's id, as `GET /Plugins` lists it.
-const PLUGIN: &str = "4a3f8e216c944d17a2b80f5e9c3d7a10";
+const PLUGIN: &str = "4b9ed42f518548b598036ff2989014c4";
 
 async fn send(request: reqwest::RequestBuilder) -> reqwest::Response {
     let response = request.send().await.unwrap();
@@ -65,7 +65,7 @@ async fn a_disabled_opensubtitles_is_no_subtitle_fetcher() {
     let auth = format!("{CLIENT}, Token=\"{token}\"");
     let toggle = |action: &str| {
         client
-            .post(format!("{base}/Plugins/{PLUGIN}/1.0.0/{action}"))
+            .post(format!("{base}/Plugins/{PLUGIN}/25.0.0.0/{action}"))
             .header("Authorization", &auth)
     };
 

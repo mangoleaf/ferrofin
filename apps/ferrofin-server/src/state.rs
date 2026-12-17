@@ -925,18 +925,24 @@ pub async fn build_app_state(
         // enabled flag, with its configuration): those ids are refused at
         // load, before any surface is wired. Extensions are reserved even
         // with `disable_extensions`, so the outcome never depends on it.
+        // The id OpenSubtitles had before is reserved too: its directory
+        // holds the account until the boot after the move removes it.
         .with_reserved_ids(
-            std::iter::once(ferrofin_providers::opensubtitles::PLUGIN_ID)
-                .chain(
-                    ferrofin_providers::builtin_plugins::ALL
-                        .iter()
-                        .map(|p| p.id),
-                )
-                .chain(
-                    ferrofin_extensions::builtin_extensions()
-                        .iter()
-                        .map(|extension| extension.id()),
-                ),
+            [
+                ferrofin_providers::opensubtitles::PLUGIN_ID,
+                ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID,
+            ]
+            .into_iter()
+            .chain(
+                ferrofin_providers::builtin_plugins::ALL
+                    .iter()
+                    .map(|p| p.id),
+            )
+            .chain(
+                ferrofin_extensions::builtin_extensions()
+                    .iter()
+                    .map(|extension| extension.id()),
+            ),
         );
         let wasm_dir = config.data_dir.join("plugins");
         let plugin_state_dir = plugin_state_dir.clone();
@@ -2275,8 +2281,8 @@ pub async fn build_app_state(
         ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
                 id: ferrofin_providers::opensubtitles::PLUGIN_ID,
-                name: "OpenSubtitles".to_owned(),
-                version: "1.0.0".to_owned(),
+                name: ferrofin_providers::opensubtitles::PLUGIN_NAME.to_owned(),
+                version: ferrofin_providers::opensubtitles::PLUGIN_VERSION.to_owned(),
                 description: "Download subtitles from opensubtitles.com".to_owned(),
                 enabled: true,
                 has_image: false,
@@ -2417,6 +2423,13 @@ pub async fn build_app_state(
         ferrofin_core::plugin_offered_item_repository::FerrofinPluginOfferedItemStore::new(
             db.clone(),
         ),
+    );
+    // OpenSubtitles took upstream's id (gl-2109): its account and enabled flag
+    // come across from the id it had before.
+    let opensubtitles_moved = ferrofin_core::FerrofinPluginManager::move_plugin_state(
+        &plugin_state_dir,
+        ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID,
+        ferrofin_providers::opensubtitles::PLUGIN_ID,
     );
     let plugins: Arc<dyn ferrofin_traits::plugins::PluginManager> = Arc::new(
         ferrofin_core::FerrofinPluginManager::new(registered_plugins, plugin_state_dir.clone())
@@ -2599,12 +2612,17 @@ pub async fn build_app_state(
     // come up with them at the defaults: the metadata plugins Jellyfin builds
     // in (gl-1574), Intro Skipper, Merge Versions, File Transformation and
     // OpenSubtitles (gl-1935), and JavaScript Injector (gl-2097), under the
-    // file names the export writes.
+    // file names the export writes. Not OpenSubtitles' while its settings
+    // still wait under its previous id: the next boot would remove them.
+    let adopted: Vec<_> = crate::export_cmd::plugins::adopted_documents()
+        .into_iter()
+        .filter(|d| opensubtitles_moved || d.id != ferrofin_providers::opensubtitles::PLUGIN_ID)
+        .collect();
     ferrofin_core::plugin_config_adoption::import_adopted_plugin_configs(
         &std::path::Path::new(&paths.plugins_path()).join("configurations"),
         &plugin_state_dir,
         plugins.as_ref(),
-        &crate::export_cmd::plugins::adopted_documents(),
+        &adopted,
     )
     .await;
     let intro_skipper_analysis = ferrofin_extensions::intro_skipper::analysis(&extension_cx);
