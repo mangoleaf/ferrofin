@@ -28,18 +28,14 @@ pub(super) async fn probe(
 ) -> Option<Vec<ChapterInfo>> {
     let args = ["-v", "error", "-show_chapters", "-of", "json", path];
     let redacted = || ferrofin_util::source_url::redact_url(path);
-    // A timeout drops the run, whose process dies with it (`kill_on_drop`).
-    let out = match tokio::time::timeout(TIMEOUT, output(ffprobe, &args, options)).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+    let options = ProcessOptions {
+        timeout: Some(TIMEOUT),
+        ..options
+    };
+    let out = match output(ffprobe, &args, options).await {
+        Ok(out) => out,
+        Err(err) => {
             tracing::debug!(%err, path = redacted(), "intro skipper: embedded chapters could not be read");
-            return None;
-        }
-        Err(_) => {
-            tracing::debug!(
-                path = redacted(),
-                "intro skipper: embedded chapter probe timed out"
-            );
             return None;
         }
     };

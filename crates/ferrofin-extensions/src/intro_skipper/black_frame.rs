@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::engine::Item;
 use super::queue::QueuedEpisode;
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer};
-use crate::ffmpeg::BlackFrame;
+use crate::ffmpeg::{BlackFrame, ProcessError};
 
 /// `_maximumError`: the bisection stops when its bounds are this close.
 const MAXIMUM_ERROR: f64 = 4.0;
@@ -49,7 +49,7 @@ impl DetectSegmentsTask {
     /// needing credits gets them from a chapter that starts on black
     /// (`UseChapterMarkersBlackFrame`), else by bisection, starting where the
     /// previous item's credits did. Stored as found (no time adjustment, as
-    /// upstream). A failed detection skips the item.
+    /// upstream). A failed or timed-out detection leaves the item failed.
     pub(super) async fn black_frame_analyzer(
         &self,
         items: &mut [Item],
@@ -65,7 +65,7 @@ impl DetectSegmentsTask {
             {
                 Ok(credits) => credits,
                 Err(err) => {
-                    tracing::debug!(%err, item = entry.name, "intro skipper: black frame analysis failed");
+                    item.failed(Mode::Credits, &err);
                     continue;
                 }
             };
@@ -92,7 +92,7 @@ impl DetectSegmentsTask {
         (entry, chapters): (&QueuedEpisode, &[ChapterInfo]),
         search_start: &mut f64,
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, String> {
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         if config.use_chapter_markers_black_frame
             && let Some(credits) = self.credits_from_chapters(entry, chapters, config).await?
         {
@@ -116,7 +116,7 @@ impl DetectSegmentsTask {
         entry: &QueuedEpisode,
         chapters: &[ChapterInfo],
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, String> {
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         let latest = entry.duration - f64::from(config.minimum_credits_duration);
         let mut starts: Vec<f64> = chapters
             .iter()
@@ -142,7 +142,7 @@ impl DetectSegmentsTask {
         &self,
         entry: &QueuedEpisode,
         config: &IntroSkipperConfig,
-    ) -> Result<f64, String> {
+    ) -> Result<f64, ProcessError> {
         let minimum = f64::from(config.minimum_credits_duration);
         let furthest = entry.duration - entry.credits_fingerprint_start;
         let mut distance = 3.0 * minimum;
@@ -169,7 +169,7 @@ impl DetectSegmentsTask {
         entry: &QueuedEpisode,
         initial: f64,
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, String> {
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         let minimum = f64::from(config.minimum_credits_duration);
         let distance = 2.0 * minimum;
         let furthest = entry.duration - entry.credits_fingerprint_start;
@@ -224,28 +224,24 @@ impl DetectSegmentsTask {
     }
 
     /// `DetectRecapUsingBlackFramesAsync`: the chapter analyzer's recap when
-    /// no chapter names one.
+    /// no chapter names one, before `boundary` ([`Self::recap_boundary`]).
     pub(super) async fn recap_from_black_frames(
         &self,
         entry: &QueuedEpisode,
+        boundary: f64,
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, ServiceError> {
-        let boundary = self.recap_boundary(entry, config).await?;
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         if boundary <= 0.0 {
             return Ok(None);
         }
-        Ok(self
+        let frames = self
             .black_frames(entry, Mode::Recap, (0.0, boundary), config)
-            .await
-            .inspect_err(|err| tracing::debug!(%err, item = entry.name, "intro skipper: recap black frames failed"))
-            .ok()
-            .and_then(|frames| {
-                recap_from_black_frames(
-                    &frames,
-                    f64::from(config.minimum_recap_detection_duration),
-                    boundary,
-                )
-            }))
+            .await?;
+        Ok(recap_from_black_frames(
+            &frames,
+            f64::from(config.minimum_recap_detection_duration),
+            boundary,
+        ))
     }
 
     /// The Chromaprint analyzer's recap step: both sides' cards become
@@ -269,7 +265,8 @@ impl DetectSegmentsTask {
     /// `BuildRecapFromChromaprintCandidateAsync`: a shared recap card (`card`)
     /// becomes a recap from the start to the last black frame after it,
     /// before the boundary. `frames` caches each item's black frames for the
-    /// pass.
+    /// pass. A scan that timed out ends the season's pass, as upstream's
+    /// escaping `TimeoutException`; one that failed finds no frames.
     pub(super) async fn recap_from_card(
         &self,
         entry: &QueuedEpisode,
@@ -287,12 +284,19 @@ impl DetectSegmentsTask {
         let frames = match frames.entry(entry.episode_id) {
             Entry::Occupied(cached) => cached.into_mut(),
             Entry::Vacant(slot) => slot.insert(
-                self.black_frames(entry, Mode::Recap, (0.0, boundary), config)
+                match self
+                    .black_frames(entry, Mode::Recap, (0.0, boundary), config)
                     .await
-                    .inspect_err(|err| {
+                {
+                    Ok(frames) => frames,
+                    Err(err @ ProcessError::TimedOut(_)) => {
+                        return Err(ServiceError::backend_source(err));
+                    }
+                    Err(err) => {
                         tracing::debug!(%err, item = entry.name, "intro skipper: recap black frames failed");
-                    })
-                    .unwrap_or_default(),
+                        Vec::new()
+                    }
+                },
             ),
         };
         // `Math.Max(MinimumRecapDetectionDuration, (int)Math.Ceiling(card.End))`.

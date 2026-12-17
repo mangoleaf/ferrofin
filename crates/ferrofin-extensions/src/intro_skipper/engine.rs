@@ -1,14 +1,17 @@
 //! The analysis engine — port of the plugin's `BaseItemAnalyzerTask`,
 //! `QueueManager.VerifyQueueAsync`, `ChromaprintAnalyzer.AnalyzeMediaFiles`
 //! and `TimeAdjustmentHelper` (intro-skipper `db09359`, with the 12.0 hash
-//! model of PR 948).
+//! model and the failure handling of PR 948).
 //!
 //! Per queued season: each item's per-mode state is read back from its stored
 //! segments and the season state (so an analysed episode is not analysed
 //! again until the settings that shaped it change, and only that change
 //! decides); a settled season can be reset and analysed afresh; then every
 //! scanned mode runs its analyzer chain, records the episodes it analysed
-//! under the configuration hash, and the season's segments are published.
+//! under the configuration hash (not those whose analysis failed: the next
+//! pass analyses them again), and the season's segments are published. A
+//! scan that times out where upstream lets it escape the analyzer ends the
+//! season's pass, retried on the next one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use uuid::Uuid;
 
 use super::queue::{Category, Queue, QueuedEpisode};
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
-use crate::ffmpeg::ProcessOptions;
+use crate::ffmpeg::ProcessError;
 use crate::fingerprint::Fingerprinter;
 
 /// One millisecond, the helpers' float tolerance (`TimeAdjustmentHelper.Epsilon`).
@@ -55,6 +58,9 @@ pub(super) enum EpisodeState {
     NoSegments,
     /// Has a user-provided segment (never re-analysed).
     UserProvided,
+    /// The analysis failed (a scan that failed or timed out): not recorded,
+    /// so the next pass analyses it again (PR 948).
+    AnalysisFailed,
 }
 
 /// A queue entry from `verify_queue`, with its per-mode states
@@ -93,6 +99,14 @@ impl Item {
         if let Some(i) = slot(mode) {
             self.states[i] = state;
         }
+    }
+
+    /// An analyzer could not analyse the item for `mode`
+    /// (`EpisodeState.AnalysisFailed`): a later analyzer of the chain may
+    /// still, else it is left out of the mode's analysed list.
+    pub(super) fn failed(&mut self, mode: Mode, err: &ProcessError) {
+        tracing::debug!(%err, item = self.entry.name, ?mode, "intro skipper: analysis failed; retried next pass");
+        self.set(mode, EpisodeState::AnalysisFailed);
     }
 
     /// `NeedsAnalysis`: neither analysed nor user-provided.
@@ -660,6 +674,16 @@ fn same_chapters(first: &[ChapterInfo], second: &[ChapterInfo]) -> bool {
             .all(|(a, b)| a.start_position_ticks == b.start_position_ticks && a.name == b.name)
 }
 
+/// Whether a season's pass ended on a scan that timed out (upstream's
+/// `TimeoutException` caught by `AnalyzeItemsAsync`).
+fn timed_out(err: &ServiceError) -> bool {
+    matches!(
+        err,
+        ServiceError::BackendSource(source)
+            if matches!(source.downcast_ref::<ProcessError>(), Some(ProcessError::TimedOut(_)))
+    )
+}
+
 /// The Chromaprint mode a plugin mode fingerprints as.
 fn print_mode(mode: Mode) -> Option<PrintMode> {
     match mode {
@@ -855,6 +879,10 @@ impl DetectSegmentsTask {
                 }
                 // Upstream's exception ends the season's pass: nothing more is
                 // recorded, so the season is retried on the next one.
+                Err(err) if timed_out(&err) => {
+                    tracing::warn!(%err, %season_id, ?mode, "intro skipper: an ffmpeg scan timed out during analysis; skipping this season. Raise ScanTimeoutSeconds in the plugin settings if this repeats");
+                    break;
+                }
                 Err(err) => {
                     tracing::error!(%err, %season_id, ?mode, "intro skipper: analysis failed; the season is retried next pass");
                     break;
@@ -1138,7 +1166,7 @@ impl DetectSegmentsTask {
         let format = self
             .localization
             .get_server_localized_string("ChapterNameValue");
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = config.process_options();
         // `TickConversions.FromSeconds(episode.Duration)`.
         #[allow(clippy::cast_possible_truncation)]
         let runtime_ticks = (entry.duration * 1e7).round() as i64;
@@ -1236,7 +1264,17 @@ impl DetectSegmentsTask {
             );
             self.anime_previews(items, &preview_hash).await?;
         }
-        let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        // `GetPersistableEpisodeIds`: a failed item stays unrecorded, so the
+        // next pass analyses it again instead of taking it for "no segments".
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| i.get(mode) != EpisodeState::AnalysisFailed)
+            .map(|i| i.entry.episode_id)
+            .collect();
+        let failed = items.len() - ids.len();
+        if failed > 0 {
+            tracing::warn!(?mode, %season_id, failed, "intro skipper: analysis failed for some episodes; they are analysed again on the next pass");
+        }
         self.actions
             .set_episode_ids(season_id, mode, &ids, &hash)
             .await?;
@@ -1290,7 +1328,7 @@ impl DetectSegmentsTask {
             );
         }
         let prints = self
-            .prints(items, &queue, mode, print, fingerprinter, config)
+            .prints(items, &queue, (mode, print), fingerprinter, config)
             .await;
         let mut found: HashMap<usize, TimeRange> = HashMap::new();
         let mut recap_frames = HashMap::new();
@@ -1364,34 +1402,46 @@ impl DetectSegmentsTask {
     }
 
     /// The queued items' prints for `mode` (cached on disk); a failed one is
-    /// empty, as upstream falls back to `[]`.
+    /// empty, as upstream falls back to `[]`, and an item it was to analyse
+    /// is left failed. A completed neighbour, queued only to be compared
+    /// with, keeps its result.
     async fn prints(
         &self,
-        items: &[Item],
+        items: &mut [Item],
         queue: &[usize],
-        mode: Mode,
-        print: PrintMode,
+        (mode, print): (Mode, PrintMode),
         fingerprinter: &dyn Fingerprinter,
         config: &IntroSkipperConfig,
     ) -> HashMap<usize, Arc<Vec<u32>>> {
         let mut prints = HashMap::new();
         for &index in queue {
-            let item = &items[index];
+            let item = &mut items[index];
             let fingerprint = match item.fingerprint_range(mode) {
-                Some((start, end)) => self
+                Some((start, end)) => match self
                     .fingerprint_cached(&item.entry, (start, end), print, fingerprinter, config)
                     .await
-                    .unwrap_or_else(|err| {
-                        // Upstream's FingerprintException message, never ffmpeg's
-                        // words, which name the file. shortcut: a spawn failure
-                        // reads "malformed" too; gl-2114 adds "timed out".
+                {
+                    Ok(fingerprint) => fingerprint,
+                    Err(err) => {
+                        // Upstream's FingerprintException message, never
+                        // ffmpeg's words, which name the file. A failure to
+                        // start it, which upstream lets fail the season,
+                        // reads "malformed" too.
+                        let what = match err {
+                            ProcessError::TimedOut(_) => "chromaprint fingerprinting timed out",
+                            ProcessError::Failed(_) => "chromaprint output was malformed",
+                        };
                         self.runtime.record_fingerprint_failure(format!(
-                            "{}: chromaprint output was malformed",
+                            "{}: {what}",
                             item.entry.episode_id.simple()
                         ));
                         tracing::debug!(%err, path = %ferrofin_util::source_url::redact_url(&item.entry.path), ?mode, "intro skipper: fingerprint failed — no segment for this window");
+                        if item.needs_analysis(mode) {
+                            item.set(mode, EpisodeState::AnalysisFailed);
+                        }
                         Vec::new()
-                    }),
+                    }
+                },
                 None => Vec::new(),
             };
             prints.insert(index, Arc::new(fingerprint));
@@ -1438,6 +1488,9 @@ impl DetectSegmentsTask {
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
     /// stored under the mode's hash, and the item marked analysed.
     /// `chapter_sourced`: the range comes from chapter marks (8b861eb PR 1118).
+    ///
+    /// A keyframe scan that timed out is an error, which ends the season's
+    /// pass as upstream's escaping `TimeoutException` does.
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
@@ -1448,7 +1501,8 @@ impl DetectSegmentsTask {
     ) -> Result<(), ServiceError> {
         let adjusted = self
             .adjust_intro_times(item, mode, found, config, chapter_sourced)
-            .await;
+            .await
+            .map_err(ServiceError::backend_source)?;
         self.store_segment(item, mode, adjusted).await
     }
 
@@ -1479,20 +1533,21 @@ impl DetectSegmentsTask {
     /// and to the nearest keyframe (`SnapToKeyframe`) within the window. A
     /// failed detection leaves the end where it is — for keyframes a
     /// deliberate divergence: upstream's spawn failure there escapes the
-    /// analyzer and fails the season, over a refinement.
+    /// analyzer and fails the season, over a refinement. A keyframe scan that
+    /// timed out is the error, as upstream's `TimeoutException`.
     ///
     /// A `chapter_sourced` range sits on authored marks (8b861eb PR 1118): it
     /// takes the offsets and the snaps to the episode start and end, but no
     /// chapter, silence or keyframe snap. Otherwise chapter snapping follows
     /// `AdjustIntroBasedOnChapters`.
-    async fn adjust_intro_times(
+    pub(super) async fn adjust_intro_times(
         &self,
         item: &Item,
         mode: Mode,
         original: (f64, f64),
         config: &IntroSkipperConfig,
         chapter_sourced: bool,
-    ) -> (f64, f64) {
+    ) -> Result<(f64, f64), ProcessError> {
         let entry = &item.entry;
         let chapters: Vec<f64> = if !chapter_sourced && config.adjust_intro_based_on_chapters {
             item.chapters
@@ -1504,9 +1559,9 @@ impl DetectSegmentsTask {
         };
         let adjusted = adjust_times(config, entry.duration, &chapters, original);
         let Some(window) = adjusted.window.filter(|_| !chapter_sourced) else {
-            return settle_times(original, adjusted.start, adjusted.end);
+            return Ok(settle_times(original, adjusted.start, adjusted.end));
         };
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = config.process_options();
         let mut end = adjusted.end;
         if config.adjust_intro_based_on_silence {
             match self.silences(entry, mode, window, config, options).await {
@@ -1526,12 +1581,13 @@ impl DetectSegmentsTask {
         if config.snap_to_keyframe {
             match self.keyframes(entry, mode, window, config, options).await {
                 Ok(keyframes) => end = nearest(keyframes.into_iter(), end),
+                Err(err @ ProcessError::TimedOut(_)) => return Err(err),
                 Err(err) => {
                     tracing::debug!(%err, item = entry.name, "intro skipper: keyframe detection failed");
                 }
             }
         }
-        settle_times(original, adjusted.start, end)
+        Ok(settle_times(original, adjusted.start, end))
     }
 
     /// `HasCachedFingerprint`: with `CacheFingerprints`, the window's print is
@@ -1697,7 +1753,8 @@ mod tests {
                 &config,
                 chapter_sourced,
             )
-            .await;
+            .await
+            .expect("adjusted");
         assert_eq!(adjusted, (60.0, end));
         assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), probes);
     }

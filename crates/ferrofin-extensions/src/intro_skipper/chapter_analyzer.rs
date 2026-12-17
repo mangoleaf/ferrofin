@@ -305,8 +305,10 @@ fn find_matching_chapter(
 
 impl DetectSegmentsTask {
     /// `ChapterAnalyzer.AnalyzeMediaFiles`: each item still needing the mode
-    /// gets its matching chapter, adjusted (without chapter snapping) and
-    /// stored.
+    /// gets its matching chapter, adjusted (offsets and episode start and end
+    /// snaps only) and stored, else a recap its black-frame fallback, adjusted
+    /// like any detected range. A recap's black-frame fallback that fails or
+    /// times out leaves the item failed (PR 948).
     pub(super) async fn chapter_analyzer(
         &self,
         items: &mut [Item],
@@ -336,14 +338,18 @@ impl DetectSegmentsTask {
             let (range, chapter_sourced) = match chapter {
                 Some(range) => (range, true),
                 None if black_frame_recap => {
-                    let Some(range) = self
-                        .recap_from_black_frames(&item.entry, config)
-                        .await?
-                        .filter(|(_, end)| *end > 0.0)
-                    else {
-                        continue;
-                    };
-                    (range, false)
+                    let boundary = self.recap_boundary(&item.entry, config).await?;
+                    match self
+                        .recap_from_black_frames(&item.entry, boundary, config)
+                        .await
+                    {
+                        Ok(Some(range)) if range.1 > 0.0 => (range, false),
+                        Ok(_) => continue,
+                        Err(err) => {
+                            item.failed(mode, &err);
+                            continue;
+                        }
+                    }
                 }
                 None => continue,
             };

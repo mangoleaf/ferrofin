@@ -22,7 +22,7 @@ use ferrofin_traits::options::InternalItemsQuery;
 use uuid::Uuid;
 
 use super::IntroSkipperConfig;
-use crate::ffmpeg::{FfmpegService, ProcessOptions};
+use crate::ffmpeg::FfmpegService;
 use crate::library_pages::{self, PAGE};
 
 /// The plugin's name, as a library's `DisabledMediaSegmentProviders` lists it.
@@ -97,6 +97,11 @@ pub(super) type Queue = Vec<(Uuid, Vec<QueuedEpisode>)>;
 /// only their series' items are read ([`restriction`]) and only their items
 /// probed.
 ///
+/// Also how many items could not be queued for want of a path
+/// (`QueueItemResult.Failed`, PR 948): the inventory is complete only
+/// without one. Items are placed in their library by their path, so one
+/// without a path counts wherever it is.
+///
 /// # Errors
 /// A library or virtual-folder read failed.
 pub(super) async fn build(
@@ -106,7 +111,7 @@ pub(super) async fn build(
     config: &IntroSkipperConfig,
     include_excluded: bool,
     only: Option<&HashSet<Uuid>>,
-) -> Result<Queue, ServiceError> {
+) -> Result<(Queue, usize), ServiceError> {
     let policy = ExclusionPolicy::from_config(config);
     let analysis_percent = f64::from(
         config
@@ -142,7 +147,7 @@ pub(super) async fn build(
         }
     }
     if enabled.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut ids = library.get_item_ids(&query).await?;
     if let Some(only) = only {
@@ -152,9 +157,17 @@ pub(super) async fn build(
     }
     let mut placed: Vec<Vec<Uuid>> = vec![Vec::new(); enabled.len()];
     let mut seen = HashSet::new();
+    let mut missing = 0;
     for page in ids.chunks(PAGE) {
         for item in library_pages::rows(library, &query, page).await? {
-            if let Ok(id) = Uuid::parse_str(&item.id)
+            if item.path.as_deref().is_none_or(str::is_empty) {
+                tracing::debug!(
+                    item = item.name.as_deref().unwrap_or_default(),
+                    id = item.id,
+                    "intro skipper: not queuing an item without a path"
+                );
+                missing += 1;
+            } else if let Ok(id) = Uuid::parse_str(&item.id)
                 && let Some(index) = enabled.iter().position(|folder| in_folder(&item, folder))
                 && seen.insert(id)
             {
@@ -198,7 +211,7 @@ pub(super) async fn build(
     if let Some(only) = only {
         queue.retain(|(season, _)| only.contains(season));
     }
-    Ok(queue)
+    Ok((queue, missing))
 }
 
 /// The items a build for the `only` seasons reads: those of every series one
@@ -486,7 +499,7 @@ async fn credits_end(
     if !config.probe_audio_duration {
         return duration;
     }
-    let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+    let options = config.process_options();
     ffmpeg
         .probe_audio_duration(path, options)
         .await
