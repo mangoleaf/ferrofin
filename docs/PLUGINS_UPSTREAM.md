@@ -45,7 +45,8 @@ compare with.
     (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
     test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
-    `FFmpegOutputParser`), `fingerprint.rs` (Chromaprint);
+    `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
+    `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
@@ -73,6 +74,17 @@ compare with.
   names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
   Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
   decode arrives with the `12.0` credits analyzer.
+  Hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
+  `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
+  the recap black-frame scan and the black interval probe decode H.264 and
+  HEVC on the hardware the server's playback uses, in the formats upstream
+  measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
+  hardware only while the server's ffmpeg lists the hwaccel and no session
+  transcodes video, probes the file's video stream first, adds `-xerror`, and
+  a hardware run that fails to start or exits nonzero is thrown away and run
+  again in software. A process that exits nonzero is logged at debug
+  (`02be00a`), and a Matroska `DURATION` tag reads as `HH:MM:SS` at any
+  fraction length (`98ee6e3`).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -99,8 +111,19 @@ compare with.
     when neither exists.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
     hash (upstream's Credits hash lets the Preview pass delete it for good);
-    Matroska `DURATION` tags parse at any fraction length (.NET's `TimeSpan`
-    stops at seven digits); a changed file is analysed again (below).
+    a changed file is analysed again (below).
+  - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
+    2026-08-26): under AMF and VideoToolbox, which upstream decodes through
+    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan is
+    still `db09359`'s two runs (black frames, then visuals) until the `12.0`
+    keyframe analyzer brings the page pipe; each run decodes on hardware and,
+    on a 10-bit 4:2:0 source, converts through `yuv420p10le` first, as the
+    pipe does. The video stream is probed for each scan (upstream: once per
+    pass). A failed hardware run warns once per run of the server and is
+    logged at debug after that (upstream: information, per file). No ffmpeg
+    run has a timeout yet (`ScanTimeoutSeconds` arrives with the failures
+    phase), so a hardware run that hangs is not cut off and run again in
+    software until then, as upstream's `DecodeAsync` does.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.

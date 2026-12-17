@@ -2561,15 +2561,26 @@ pub async fn build_app_state(
     let javascript_injector: Arc<
         dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
     > = javascript_injector_service;
+    // What the Intro Skipper's hardware decode reads when a scan starts; the
+    // sessions join once they are built, below.
+    let hardware_gates = Arc::new(
+        ferrofin_extensions::ffmpeg::hardware::ServerHardwareGates::new(
+            Arc::clone(&config_trait),
+            Arc::new(ffmpeg.capabilities.clone()),
+        ),
+    );
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
         plugins: Arc::clone(&plugins),
         fingerprinter,
-        ffmpeg: Arc::new(ferrofin_extensions::ffmpeg::Ffmpeg::new(
-            ffmpeg.ffmpeg.to_string_lossy(),
-            ffmpeg.ffprobe.to_string_lossy(),
-        )),
+        ffmpeg: Arc::new(
+            ferrofin_extensions::ffmpeg::Ffmpeg::new(
+                ffmpeg.ffmpeg.to_string_lossy(),
+                ffmpeg.ffprobe.to_string_lossy(),
+            )
+            .with_hardware_decode(Arc::clone(&hardware_gates) as _),
+        ),
         cache_dir: cache_root.child("extensions"),
         merge_versions: Arc::clone(&merge_versions),
         intro_skipper: Arc::clone(&intro_skipper),
@@ -2977,6 +2988,7 @@ pub async fn build_app_state(
         ),
     )));
     let sessions: Arc<dyn ferrofin_traits::session::SessionManager> = sessions_impl;
+    hardware_gates.set_sessions(Arc::clone(&sessions));
     // Every user-data save but a progress report reaches the user's sessions
     // as a batched `UserDataChanged` (upstream's `UserDataChangeNotifier`).
     user_data_impl.set_user_data_changed_sink(Arc::new(
