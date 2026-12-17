@@ -181,6 +181,107 @@ async fn the_intro_skipper_analyzer_choice_is_adopted_under_its_12_0_name() {
     }
 }
 
+/// Intro Skipper's settings are `12.0`'s (gl-2131, B22), against what
+/// Intro Skipper `12.0.8.0` on `jellyfin/jellyfin:12.4` serves from
+/// `GET /Plugins/{id}/Configuration`: its defaults
+/// (`testdata/IntroSkipper.defaults.json`), and, once every setting was saved
+/// away from its default, the `IntroSkipper.xml` it wrote
+/// (`testdata/IntroSkipper.xml`) adopted as what it served for it
+/// (`testdata/IntroSkipper.json`). `KeepExistingAnalysis` (`c92605a`, after
+/// `12.0.8.0`) keeps its default, and `FileTransformationPluginEnabled`, which
+/// the plugin sets itself, is on: File Transformation is compiled in.
+#[tokio::test]
+async fn intro_skipper_settings_are_12_0s_defaults_and_adopt_every_12_0_setting() {
+    use ferrofin_extensions::intro_skipper::EXTENSION_ID;
+
+    // .NET writes a whole double without its fraction (`5`, Ferrofin `5.0`).
+    fn numbers_as_f64(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Number(n) => n.as_f64().expect("a number").into(),
+            serde_json::Value::Object(members) => members
+                .into_iter()
+                .map(|(k, v)| (k, numbers_as_f64(v)))
+                .collect(),
+            other => other,
+        }
+    }
+    let theirs = |json: &str| {
+        let mut theirs: serde_json::Value = serde_json::from_str(json).expect("json");
+        theirs["FileTransformationPluginEnabled"] = true.into();
+        theirs["KeepExistingAnalysis"] = false.into();
+        numbers_as_f64(theirs)
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (_config, wired) = boot(temp.path(), &[]).await;
+    assert_eq!(
+        numbers_as_f64(configuration(&wired, EXTENSION_ID).await),
+        theirs(include_str!(
+            "../src/export_cmd/testdata/IntroSkipper.defaults.json"
+        ))
+    );
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let document = include_str!("../src/export_cmd/testdata/IntroSkipper.xml");
+    let (_config, wired) = boot(temp.path(), &[("IntroSkipper.xml", document)]).await;
+    assert_eq!(
+        numbers_as_f64(configuration(&wired, EXTENSION_ID).await),
+        theirs(include_str!("../src/export_cmd/testdata/IntroSkipper.json"))
+    );
+}
+
+/// Settings Ferrofin's `10.11` port saved are served in `12.0`'s shape
+/// (gl-2131): the settings `12.0` removed are left out, as `XmlSerializer`
+/// skips them, every `12.0` setting the file lacks is at its default (D6: the
+/// keyframe analyzer), and the saved ones are kept. The file is left as it is
+/// until the next save.
+#[tokio::test]
+async fn intro_skipper_settings_the_10_11_port_saved_read_in_the_12_0_shape() {
+    use ferrofin_extensions::intro_skipper::{EXTENSION_ID, REMOVED_SETTINGS};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp
+        .path()
+        .join("config")
+        .join("plugins")
+        .join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&dir).expect("dir");
+    let saved = r#"{"SeriesExclusions":["Old Show"],"CacheFingerprints":false,"ExcludeSeries":"Old Show","UseAlternativeBlackFrameAnalyzer":true,"MaximumIntroDuration":90}"#;
+    std::fs::write(dir.join("config.json"), saved).expect("write");
+
+    let (_config, wired) = boot(temp.path(), &[]).await;
+    let intro = configuration(&wired, EXTENSION_ID).await;
+
+    let defaults: serde_json::Value = serde_json::from_slice(
+        &ferrofin_extensions::builtin_extensions()
+            .iter()
+            .find(|e| e.id() == EXTENSION_ID)
+            .expect("registered")
+            .default_config(),
+    )
+    .expect("json");
+    let keys = |v: &serde_json::Value| {
+        v.as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&intro), keys(&defaults));
+    for setting in REMOVED_SETTINGS {
+        assert!(intro.get(setting).is_none(), "{setting}");
+    }
+    assert_eq!(intro["SeriesExclusions"], serde_json::json!(["Old Show"]));
+    assert_eq!(intro["MaximumIntroDuration"], 90);
+    assert_eq!(intro["UseLegacyBlackFrameAnalyzer"], false);
+    assert_eq!(intro["ScanTimeoutSeconds"], 300);
+    assert_eq!(intro["UseSettledSeasonChromaprintConsensus"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json")).expect("read"),
+        saved
+    );
+}
+
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
 const MERGE_VERSIONS_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">

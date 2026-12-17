@@ -587,7 +587,12 @@ compare with.
     no `config.json` yet, an adopted Jellyfin's
     `plugins/configurations/IntroSkipper.xml` comes across once
     (`crates/ferrofin-core/src/plugin_config_adoption.rs`; the owner lifted D3
-    for the settings file on 2026-11-24, gl-1935).
+    for the settings file on 2026-11-24, gl-1935). Settings the `10.11` port
+    saved read in `12.0`'s shape: the settings view and the export leave out
+    the three `12.0` removed (`CacheFingerprints`, `ExcludeSeries`,
+    `UseAlternativeBlackFrameAnalyzer`), as `XmlSerializer` skips them, and
+    every `12.0` setting the file lacks reads at its default; the file keeps
+    them until the next save.
   - **Segment editor:** a segment's id is the .NET MD5 GUID of its item,
     mode and range (`editing::segment_id`), not a stored GUID: the tier keys
     rows by an integer, and the id then needs no column. A row, its tombstone
