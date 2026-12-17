@@ -18,7 +18,7 @@ Conventions:
 | Plugin | Upstream repo | Ported rev | Upstream version | Status |
 |---|---|---|---|---|
 | Intro Skipper | https://github.com/intro-skipper/intro-skipper | `db09359` | 10.11/prerelease | ported |
-| File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `f4f01c3` | 2.5.10.0 | ported |
+| File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `2dd4279` | 3.0.0.0 | ported |
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `e6f58d6` | 12.0.0 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 | JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
@@ -61,8 +61,11 @@ compare with.
   keyframe snapping, `ProbeAudioDuration`, `ProcessPriority`/`ProcessThreads`,
   the detection cache, the Clean Intro Skipper Cache task, automatic analysis
   (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
-  support bundle. From `12.0`: the analysis hash model (`2c676a2` PR 948's hash
-  and queue parts, `6dd8c2e` PR 965, `9080fbc` PR 1163, `36faf99` PR 1208):
+  support bundle. The upstream xUnit suites are transliterated beside the code
+  they test.
+- Ported from `12.0` ahead of the pin (the re-base on `12.0` moves the pin in
+  its last phase): the analysis hash model (`2c676a2` PR 948's hash and queue
+  parts, `6dd8c2e` PR 965, `9080fbc` PR 1163, `36faf99` PR 1208):
   `AnalyzeAgain` is gone and each season's per-mode hash alone decides, with
   12.0's Credits (`v3`, `minRegion`) and Preview (`v2`, `animePreview`) inputs,
   action `None` recorded, an empty hash read as never analysed, Chromaprint
@@ -72,8 +75,16 @@ compare with.
   `pct` and `minRegion` at the defaults and moves to `bflegacy`/`bfVersion=3`),
   Recap's `v3` with its sting end and cold-open tokens, the audio stream choice,
   subtitles, the chapter source, season overrides, per-mode playback offsets
-  and the newer detection-cache versions. The upstream xUnit suites are
-  transliterated beside the code they test.
+  and the newer detection-cache versions. Each ffmpeg filter scan names its
+  `blackframe`, `showinfo` or `metadata` instance with a token drawn per scan
+  and reads only that instance's lines, and `blackdetect` intervals are clipped
+  to the probed range, in media time, when read (`d920687`, `abca8ef`). A
+  file's tags, which ffmpeg prints raw, can then forge no black frame, keyframe
+  or keyframe visual, nor an interval outside the range. `silencedetect` and
+  `blackdetect` log under their class names in jellyfin-ffmpeg 7.1.3, so
+  upstream names neither, and neither does Ferrofin. `abca8ef`'s cut-frame
+  refactor has no counterpart yet: the cut decode arrives with the `12.0`
+  credits analyzer.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -186,22 +197,34 @@ compare with.
 ### File Transformation
 - Ferrofin files: `crates/ferrofin-extensions/src/file_transformation.rs`,
   vendored assets `crates/ferrofin-extensions/assets/filetransformation/`.
-- Adoption (`f4f01c3`): on a boot where the plugin has no `config.json` yet, an adopted
+- Adoption (`2dd4279`): on a boot where the plugin has no `config.json` yet, an adopted
   Jellyfin's `plugins/configurations/Jellyfin.Plugin.FileTransformation.xml` is imported
   once (`crates/ferrofin-core/src/plugin_config_adoption.rs`): `DebugLoggingState` and the
   settings page's `Transformations`, each `PluginDefinedTransformation`'s members as text.
-- Ahead of the pin: the `/web` response for a transformed file (`transform_web_file` in
-  `apps/ferrofin-server/src/lib.rs`) follows `Infrastructure/FileTransformationMiddleware.cs`
-  @ `0900de8f1`: an `ETag` of the first 8 bytes of SHA-256 over the transformed bytes,
+- The `/web` response for a transformed file (`transform_web_file` in
+  `apps/ferrofin-server/src/lib.rs`) follows `Infrastructure/FileTransformationMiddleware.cs`:
+  an `ETag` of the first 8 bytes of SHA-256 over the transformed bytes,
   `Cache-Control: no-cache`, no `Last-Modified`, and an equal `If-None-Match` answered with
-  `304`. At `f4f01c3` the static-file middleware derived the `ETag` from the source's
-  modification time and the output's length, so a same-length change could be served stale.
+  `304`. A matched path the static server answers `404` is made from nothing: the pipeline
+  runs over an empty file, a non-empty result is served `200` with the content type
+  `FileExtensionContentTypeProvider` gives the web client's text files
+  (`application/octet-stream` for any other), and an empty one leaves the `404`.
 - Accepted divergences:
-  - **A failing callback leaves the file as it was.** The plugin writes a callback's body over
-    the file whatever its status (`TransformationHelper.ApplyTransformation`), so an error
-    page is served as the bundle, and a timeout or transport failure is an exception that
-    fails the request. Ferrofin serves the file unchanged and logs the failure once at warn,
-    then at debug until the callback works again.
+  - **A relative callback endpoint is resolved against the local access URL.** The plugin
+    calls `http://localhost:{HttpPort}{endpoint}`, which drops the server's base URL, so with
+    one set the call is redirected to the web client. Ferrofin calls the endpoint under
+    `GetApiUrlForLocalAccess()` over HTTP, base URL included, which also reaches a listener
+    pinned to one address.
+  - **Transformed files are compressed for every client that asks.** The plugin compresses a
+    transformed file itself (`br`, else `gzip`) except for loopback, same-address and private
+    IPv4 clients. Ferrofin leaves it to the server's response compression, which encodes it
+    for any client that asks, under that compression's own rules (its media types, at least
+    1400 bytes). The decoded bytes are the same.
+  - **Every matching registration runs.** The plugin runs one pipeline per file: the
+    registrations of its exact path, else those of the first regex pattern that matches
+    (`ConcurrentDictionary` keys, in no set order). Ferrofin runs every registration whose
+    pattern matches, exact or regex, in registration order, then the settings page's
+    search/replace transformations.
   - **The pipeline's output is capped at 16 MiB** (`MAX_TRANSFORMED_BYTES`). The plugin reads
     a callback's whole answer and applies every search/replace. Ferrofin reads no more than
     16 MiB of an answer, and skips a step that would grow the file past 16 MiB, because the
