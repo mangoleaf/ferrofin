@@ -117,9 +117,26 @@ compare with.
   - **Media Segment Scan** (`TaskExtractMediaSegments`) runs detection (D5),
     then every registered segment provider — the plugin's `SegmentProvider`
     publishing what detection stored, as upstream's scan runs it.
-  - **Support bundle:** the version line also names Ferrofin's; the ffmpeg
-    checks run when the bundle is asked for (upstream: at start); the bundle
-    names the Chromaprint backend. The queue counts come from the last
+  - **Support bundle** (12.0's sections, `GET /IntroSkipper/SupportBundle/Json`
+    and its Markdown on `GET /IntroSkipper/SupportBundle`, PR 919, PR 1003,
+    PR 1105): the Jellyfin version line also names Ferrofin's; the plugin
+    version has no commit suffix; "Runtime" names Rust and the target
+    (`linux-x86_64`) for .NET's framework and runtime identifier; the overview
+    also names the Chromaprint backend; "File Transformation plugin" says
+    installed when the plugin manager lists the compiled-in extension. The
+    ffmpeg checks run when the bundle is asked for (upstream: at start), and a
+    check that could not start ffmpeg shows the error as its output (upstream
+    shows no section for it). "Scan running" and "Queue contents" keep the
+    form they had before upstream's one scheduler (PR 978, PR 983), which
+    replaces them with "Queue" in its phase. The settings are listed in the
+    order Ferrofin's configuration declares them, and the legacy
+    `ExcludeSeries` (dropped upstream by PR 967) by its number of names, as
+    the lists. Every fingerprint failure reads "chromaprint output was
+    malformed": the fingerprinter has no timeout yet, and a failure to start
+    it, which upstream lets fail the season, is listed too. The settings reset
+    (`POST /IntroSkipper/Configuration/Reset`) also keeps `ExcludeSeries`, and
+    the saved settings reach the analysis through the configuration-changed
+    event, as a dashboard save does. The queue counts come from the last
     whole-library queue (the scheduled pass, Clean Intro Skipper Cache, Clear
     excluded). An automatic analysis or a season rescan queues only its
     seasons (below), so a bundle asked for after one builds the whole queue

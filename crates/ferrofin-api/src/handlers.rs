@@ -823,6 +823,10 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/sso/admin/links", "sso"),
     ("post", "/sso/admin/links", "sso"),
     ("delete", "/sso/admin/links", "sso"),
+    // Intro Skipper 12.0's troubleshooting routes outside the contract (see
+    // handlers::intro_skipper).
+    ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
+    ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
 ];
 
 /// Every path a handler registers that is neither a contract route nor in

@@ -89,7 +89,15 @@ pub struct Runtime {
     /// The episodes a season's analysis is working on, so a changed file's
     /// prune meanwhile is applied again once it has stored its results.
     pub(super) analyses: ferrofin_util::change_watch::ChangeWatch<Uuid>,
+    /// `WarningManager`'s fingerprint failures since the last full library
+    /// pass: the first [`MAX_FINGERPRINT_FAILURES`] descriptions, and how many
+    /// more were dropped.
+    fingerprint_failures: Mutex<(Vec<String>, usize)>,
 }
+
+/// `WarningManager.MaxFingerprintFailures`: how many fingerprint failure
+/// descriptions are kept; later ones are counted only.
+pub(super) const MAX_FINGERPRINT_FAILURES: usize = 50;
 
 /// `PluginWarning.InvalidChromaprintFingerprint`: a fingerprint failed.
 pub(super) const INVALID_CHROMAPRINT_FINGERPRINT: u8 = 2;
@@ -121,6 +129,43 @@ impl Runtime {
         } else {
             names.join(", ")
         }
+    }
+
+    /// `WarningManager.RecordFingerprintFailure`: keeps `description` (an
+    /// item id and the reason, never a path: the bundle that lists it is
+    /// pasted into public issues) and raises `InvalidChromaprintFingerprint`.
+    pub(super) fn record_fingerprint_failure(&self, description: String) {
+        let mut failures = self
+            .fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warn(INVALID_CHROMAPRINT_FINGERPRINT);
+        if failures.0.len() < MAX_FINGERPRINT_FAILURES {
+            failures.0.push(description);
+        } else {
+            failures.1 += 1;
+        }
+    }
+
+    /// `WarningManager.ResetFingerprintFailures`, as a full library pass
+    /// starts: forgets the failures and clears `InvalidChromaprintFingerprint`.
+    pub(super) fn reset_fingerprint_failures(&self) {
+        let mut failures = self
+            .fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warnings
+            .fetch_and(!INVALID_CHROMAPRINT_FINGERPRINT, Ordering::Relaxed);
+        *failures = (Vec::new(), 0);
+    }
+
+    /// `WarningManager.GetFingerprintFailures`: the kept descriptions and how
+    /// many more were dropped.
+    pub(super) fn fingerprint_failures(&self) -> (Vec<String>, usize) {
+        self.fingerprint_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -461,10 +506,17 @@ mod tests {
         let probed = ffmpeg.take_probes();
         assert_eq!(probed.len(), 2, "{probed:?}");
         assert!(probed.iter().all(|path| !path.contains("/other/")));
-        let bundle = IntroSkipperAnalysis::support_bundle(&task).await;
+        let bundle = IntroSkipperAnalysis::support_bundle(
+            &task,
+            ferrofin_traits::intro_skipper::SupportBundleHost::default(),
+        )
+        .await;
         assert!(
-            bundle.starts_with("* Queue contents: 3 episodes, 2 seasons\n"),
-            "{bundle}"
+            bundle
+                .markdown
+                .contains("* Queue contents: `3 episodes, 2 seasons`\n"),
+            "{}",
+            bundle.markdown
         );
         assert_eq!(
             ffmpeg.take_probes(),

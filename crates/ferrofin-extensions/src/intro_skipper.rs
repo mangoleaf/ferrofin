@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use ferrofin_chromaprint::AnalysisMode;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::intro_skipper::AnalysisMode as WireMode;
+use ferrofin_model::intro_skipper::{AnalysisMode as WireMode, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentGenerationRequest};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
@@ -51,6 +51,7 @@ mod editor;
 mod engine;
 mod platform;
 mod queue;
+mod support_bundle;
 
 use crate::{Extension, ExtensionContext};
 pub use automatic::Runtime;
@@ -305,42 +306,12 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         self.hides_intros(item_id).await
     }
 
-    async fn support_bundle(&self) -> String {
-        // An automatic run or a season rescan queued only its seasons: count
-        // the whole queue now, without ffprobe (it moves windows, not counts).
-        // The whole build clears the flag, so a failed or dropped one leaves it.
-        if self.runtime.counts_stale.load(Ordering::Relaxed) {
-            let config = self.load_config().await;
-            if let Err(err) = self.queue_unprobed(&config).await {
-                tracing::warn!(%err, "intro skipper: could not count the queue for the support bundle");
-            }
-        }
-        // `CheckFFmpegVersionAsync` (run at start upstream; here when asked).
-        let check = self.ffmpeg.check().await;
-        // Upstream's ffmpeg is its only fingerprinter; here `fpcalc` stands in
-        // for a muxer-less ffmpeg, so only no fingerprinter at all is a
-        // problem worth the warning.
-        if check.status != "okay" && self.fingerprinter.is_none() {
-            self.runtime.warn(automatic::INCOMPATIBLE_FFMPEG_BUILD);
-        }
-        let backend = self
-            .fingerprinter
-            .as_ref()
-            .map_or("none", |fingerprinter| fingerprinter.backend());
-        format!(
-            "* Queue contents: {} episodes, {} seasons\n\
-             * Warnings: `{}`\n\
-             * Chromaprint backend: {backend}\n\
-             {}",
-            self.runtime.queued.load(Ordering::Relaxed),
-            self.runtime.seasons.load(Ordering::Relaxed),
-            self.runtime.warnings(),
-            check.report(),
-        )
+    async fn support_bundle(&self, host: intro_store::SupportBundleHost) -> SupportBundle {
+        DetectSegmentsTask::support_bundle(self, host).await
     }
 
-    fn operating_system(&self) -> String {
-        platform::operating_system()
+    async fn reset_configuration(&self) -> Result<(), ServiceError> {
+        DetectSegmentsTask::reset_configuration(self).await
     }
 
     async fn create_or_replace_segment(
@@ -898,6 +869,8 @@ impl DetectSegmentsTask {
     /// out of analysis keeps its seasons' settings.
     #[tracing::instrument(name = "extension_run", skip_all, fields(extension = "intro_skipper"))]
     async fn run_analysis(&self, progress: &TaskProgress, config: &IntroSkipperConfig) {
+        // The bundle lists the failures since the last full pass.
+        self.runtime.reset_fingerprint_failures();
         let queue = match self.queue(config, None).await {
             Ok(queue) => queue,
             Err(err) => {
@@ -3720,42 +3693,190 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// The support bundle's analysis half: the last queue's counts, the
-    /// warnings raised, the backend and the ffmpeg checks.
+    /// The bundle's facts from the server.
+    fn host() -> intro_store::SupportBundleHost {
+        intro_store::SupportBundleHost {
+            jellyfin_version: "12.4.0 (Ferrofin 1.6.1)".to_owned(),
+            plugin_version: "1.2.3".to_owned(),
+            ..intro_store::SupportBundleHost::default()
+        }
+    }
+
+    /// An entry of the bundle's overview.
+    fn overview<'a>(bundle: &'a SupportBundle, label: &str) -> &'a str {
+        bundle.sections[0]
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.label == label)
+            .map_or_else(
+                || panic!("no {label} in {bundle:?}"),
+                |entry| entry.value.as_str(),
+            )
+    }
+
+    /// The support bundle (`BuildSupportBundle`): the server's facts, the
+    /// last queue's counts, the warnings, the settings and each ffmpeg
+    /// check's output, in upstream's sections. A full pass forgets earlier
+    /// fingerprint failures.
     #[tokio::test]
     async fn the_support_bundle_reports_queue_warnings_and_ffmpeg() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let h = harness(&TWO_EPISODES, true, r#"{"MaxParallelism":3}"#, true).await;
+        h.task
+            .runtime
+            .record_fingerprint_failure("before the pass".to_owned());
         h.task.execute(&TaskProgress::default()).await.expect("run");
-        let bundle = IntroSkipperAnalysis::support_bundle(&h.task).await;
-        assert!(
-            bundle.starts_with("* Queue contents: 2 episodes, 1 seasons\n"),
-            "{bundle}"
+        let bundle = IntroSkipperAnalysis::support_bundle(&h.task, host()).await;
+        let titles: Vec<_> = bundle.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Overview",
+                "Changed settings",
+                "All settings",
+                "Fingerprint failures since the last full scan",
+                "FFmpeg version",
+            ]
         );
-        assert!(bundle.contains("* Warnings: `None`\n"), "{bundle}");
-        assert!(bundle.contains("* FFmpeg: `okay`\n"), "{bundle}");
-        assert!(
-            bundle.contains("FFmpeg version:\n```\nffmpeg version test\n```"),
-            "{bundle}"
+        assert_eq!(
+            overview(&bundle, "Jellyfin version"),
+            "12.4.0 (Ferrofin 1.6.1)"
         );
+        assert_eq!(overview(&bundle, "Plugin version"), "1.2.3");
+        assert_eq!(overview(&bundle, "FFmpeg"), "okay");
+        assert_eq!(overview(&bundle, "FFmpeg path"), "unknown");
+        assert_eq!(overview(&bundle, "Chromaprint backend"), "fingerprinter");
+        assert_eq!(overview(&bundle, "Last scan"), "unknown");
+        assert_eq!(overview(&bundle, "Scan running"), "no");
+        assert_eq!(overview(&bundle, "Queue contents"), "2 episodes, 1 seasons");
+        assert_eq!(overview(&bundle, "Warnings"), "None");
+        assert_eq!(
+            overview(&bundle, "File Transformation plugin"),
+            "installed, disabled in settings"
+        );
+        assert!(
+            bundle
+                .markdown
+                .contains("**Changed settings**\n\n* MaxParallelism: `3 (default 2)`\n\n"),
+            "{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle.markdown.contains(
+                "<summary>Fingerprint failures since the last full scan</summary>\n\nNone\n"
+            ),
+            "{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle.markdown.ends_with(
+                "<details>\n<summary>FFmpeg version</summary>\n\n```\nffmpeg version test\n```\n\n</details>\n"
+            ),
+            "{}",
+            bundle.markdown
+        );
+    }
 
-        // `InvalidChromaprintFingerprint`: a fingerprint failed.
-        let fresh = harness(&TWO_EPISODES, true, "{}", true).await;
+    /// `InvalidChromaprintFingerprint` and the failures behind it, each
+    /// named by its item's id: no media path or exclusion list reaches the
+    /// bundle, though the fingerprinter's error names the file (PR 1105).
+    #[tokio::test]
+    async fn the_support_bundle_lists_failures_without_media_paths() {
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"SeriesExclusions":["PrivateShowMarker"],"PathExclusions":["/srv/PrivateShowMarker"]}"#,
+            true,
+        )
+        .await;
         let failing = DetectSegmentsTask {
             fingerprinter: Some(Arc::new(FakeFingerprinter {
                 prints: HashMap::new(),
-                calls: Arc::clone(&fresh.calls),
+                calls: Arc::clone(&h.calls),
             })),
-            ..fresh.task.clone()
+            ..h.task.clone()
         };
         failing
             .execute(&TaskProgress::default())
             .await
             .expect("run");
-        let bundle = IntroSkipperAnalysis::support_bundle(&fresh.task).await;
-        assert!(
-            bundle.contains("* Warnings: `InvalidChromaprintFingerprint`\n"),
-            "{bundle}"
+        let bundle = IntroSkipperAnalysis::support_bundle(&h.task, host()).await;
+        assert_eq!(
+            overview(&bundle, "Warnings"),
+            "InvalidChromaprintFingerprint"
         );
+        let failures = bundle.sections[3].text.as_deref().expect("failures");
+        for id in [EP_A, EP_B] {
+            assert!(
+                failures.contains(&format!(
+                    "{}: chromaprint output was malformed",
+                    id.simple()
+                )),
+                "{failures}"
+            );
+        }
+        let json = serde_json::to_string(&bundle).expect("json");
+        for private in ["s01e0", "/media", "PrivateShowMarker"] {
+            assert!(!json.contains(private), "{private} in {json}");
+        }
+        assert!(
+            bundle
+                .markdown
+                .contains("* SeriesExclusions: `1 (default 0)`\n"),
+            "{}",
+            bundle.markdown
+        );
+    }
+
+    /// `ResetConfiguration`: every setting back to its default, saved; the
+    /// exclusion lists (the legacy one too) and the File Transformation flag
+    /// kept.
+    #[tokio::test]
+    async fn resetting_the_settings_keeps_the_exclusion_lists() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins = Arc::new(ferrofin_core::FerrofinPluginManager::new(
+            crate::registered_plugins(&crate::builtin_extensions()),
+            dir.path().to_path_buf(),
+        ));
+        plugins
+            .set_plugin_configuration(
+                EXTENSION_ID,
+                br#"{"MaxParallelism":7,"ScanRecap":false,"ExcludeSeries":"Old","SeriesExclusions":["A"],"MovieExclusions":["B"],"PathExclusions":["/c"],"FileTransformationPluginEnabled":false}"#
+                    .to_vec(),
+            )
+            .await
+            .expect("save");
+        let task = DetectSegmentsTask {
+            plugins: Arc::clone(&plugins) as Arc<dyn PluginManager>,
+            ..h.task.clone()
+        };
+        IntroSkipperAnalysis::reset_configuration(&task)
+            .await
+            .expect("reset");
+        let saved: IntroSkipperConfig = serde_json::from_slice(
+            &plugins
+                .get_plugin_configuration(EXTENSION_ID)
+                .await
+                .expect("read"),
+        )
+        .expect("json");
+        assert_eq!(saved.max_parallelism, 2);
+        assert!(saved.scan_recap);
+        assert_eq!(saved.exclude_series, "Old");
+        assert_eq!(
+            (
+                saved.series_exclusions,
+                saved.movie_exclusions,
+                saved.path_exclusions
+            ),
+            (
+                vec!["A".to_owned()],
+                vec!["B".to_owned()],
+                vec!["/c".to_owned()]
+            )
+        );
+        assert!(!saved.file_transformation_plugin_enabled);
     }
 
     // ---- the Clean Intro Skipper Cache task ---------------------------------
