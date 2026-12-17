@@ -1654,9 +1654,11 @@ async fn delete_alternate_sources_ok() {
 }
 
 /// The four parameterless `MergeVersions`-plugin routes each drive their bulk
-/// manager op and return `204`.
+/// manager op and return `204` for an administrator, and refuse anyone else
+/// with `403` before anything runs: the controller is
+/// `[Authorize(Policy = Policies.RequiresElevation)]` since upstream `23eee6a`.
 #[tokio::test]
-async fn merge_versions_plugin_routes_drive_bulk_ops() {
+async fn merge_versions_plugin_routes_drive_bulk_ops_for_an_administrator_only() {
     let cases = [
         ("/MergeVersions/MergeMovies", "merge_movies"),
         ("/MergeVersions/SplitMovies", "split_movies"),
@@ -1664,16 +1666,25 @@ async fn merge_versions_plugin_routes_drive_bulk_ops() {
         ("/MergeVersions/SplitEpisodes", "split_episodes"),
     ];
     for (route, expected) in cases {
-        let (_dir, path) = temp_media();
-        let h = state(&path, no_subtitles());
-        let bulk = h.bulk.clone();
-        let router = create_router(h.app);
-        let resp = router
-            .oneshot(authed("POST", route))
-            .await
-            .expect("response");
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "{route}");
-        assert_eq!(bulk.lock().unwrap().as_slice(), [expected], "{route}");
+        for (elevated, status, ran) in [
+            (false, StatusCode::FORBIDDEN, &[][..]),
+            (true, StatusCode::NO_CONTENT, &[expected][..]),
+        ] {
+            let (_dir, path) = temp_media();
+            let h = if elevated {
+                elevated_state(&path, no_subtitles())
+            } else {
+                state(&path, no_subtitles())
+            };
+            let bulk = h.bulk.clone();
+            let router = create_router(h.app);
+            let resp = router
+                .oneshot(authed("POST", route))
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), status, "{route}");
+            assert_eq!(bulk.lock().unwrap().as_slice(), ran, "{route}");
+        }
     }
 }
 
@@ -1688,8 +1699,14 @@ async fn merge_versions_routes_404_when_plugin_unavailable() {
         "/MergeVersions/MergeEpisodes",
         "/MergeVersions/SplitEpisodes",
     ] {
-        // A fake state with no `with_merge_versions` — merge_versions stays None.
-        let router = create_router(ferrofin_api::test_support::authed_fake_state());
+        // A fake state with no `with_merge_versions` — merge_versions stays
+        // None — signed in as an administrator, past the routes' gate.
+        let router = create_router(ferrofin_api::test_support::authed_fake_state_with_policy(
+            ferrofin_model::users::UserPolicy {
+                is_administrator: true,
+                ..Default::default()
+            },
+        ));
         let resp = router
             .oneshot(authed("POST", route))
             .await

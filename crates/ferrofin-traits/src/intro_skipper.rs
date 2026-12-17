@@ -14,8 +14,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
+use ferrofin_model::intro_skipper::{
+    AnalysisMode, AnalyzerAction, SupportBundle, SupportBundleEntry, SupportBundleSection,
+};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
+use ferrofin_model::tasks::TaskInfo;
 use uuid::Uuid;
 
 use crate::error::ServiceError;
@@ -457,13 +460,29 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     /// `SkipFirstEpisode`).
     async fn hides_intros(&self, item_id: Uuid) -> bool;
 
-    /// The analysis half of the plugin's support bundle (queue contents,
-    /// warnings, the ffmpeg checks' output), as Markdown lines.
-    async fn support_bundle(&self) -> String;
+    /// The plugin's support bundle (`TroubleshootingController.BuildSupportBundle`),
+    /// with the facts the server holds from `host`. Defaults to an overview of
+    /// those facts alone, for an analysis with nothing behind it.
+    async fn support_bundle(&self, host: SupportBundleHost) -> SupportBundle {
+        SupportBundle::new(vec![SupportBundleSection::entries(
+            "Overview",
+            vec![
+                SupportBundleEntry::new("Jellyfin version", host.jellyfin_version),
+                SupportBundleEntry::new("Plugin version", host.plugin_version),
+                SupportBundleEntry::new("Analysis", "not attached"),
+            ],
+        )])
+    }
 
-    /// The platform the support bundle names
-    /// (`Helper.OperatingSystem.DetermineOperatingSystem`).
-    fn operating_system(&self) -> String;
+    /// Resets every setting to its default and saves the configuration,
+    /// keeping the exclusion lists (user data, not tuning)
+    /// (`TroubleshootingController.ResetConfiguration`). Defaults to a backend
+    /// error, for an analysis with no configuration behind it.
+    async fn reset_configuration(&self) -> Result<(), ServiceError> {
+        Err(ServiceError::backend(
+            "the intro skipper extension is not attached",
+        ))
+    }
 
     /// Publishes a segment entered in the plugin's segment editor under the
     /// plugin's provider id (`MediaSegmentEditorService.CreateOrReplaceSegmentAsync`):
@@ -486,6 +505,21 @@ pub trait IntroSkipperAnalysis: Send + Sync {
 }
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
+
+/// The support bundle's facts the server holds, not the analysis.
+#[derive(Debug, Clone, Default)]
+pub struct SupportBundleHost {
+    /// The server version (`IApplicationHost.ApplicationVersionString`).
+    pub jellyfin_version: String,
+    /// The plugin's version.
+    pub plugin_version: String,
+    /// The ffmpeg the server runs (`EncodingOptions.EncoderAppPathDisplay`),
+    /// when one is set.
+    pub ffmpeg_path: Option<String>,
+    /// The detection task (`DetectSegmentsTask`) as the task manager reports
+    /// it, when registered.
+    pub detect_task: Option<TaskInfo>,
+}
 
 /// What clearing the excluded items' data removed
 /// (`ClearExcludedTimestampsResponse`).
@@ -542,15 +576,6 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
 
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         false
-    }
-
-    async fn support_bundle(&self) -> String {
-        "* The intro skipper extension is not attached\n".to_owned()
-    }
-
-    // Nothing probes the platform here: upstream's answer for one it does not know.
-    fn operating_system(&self) -> String {
-        "Unknown".to_owned()
     }
 
     async fn create_or_replace_segment(

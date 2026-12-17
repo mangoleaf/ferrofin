@@ -7,8 +7,14 @@
 //! as the C# converter writes them — the name, or the bare number when no
 //! member names it. Discriminants are copied from the plugin's sources; these
 //! enums are absent from Jellyfin's core assembly reflection inventory.
+//!
+//! Also the plugin's support bundle ([`SupportBundle`]).
 
 use serde::{Deserialize, Serialize, Serializer};
+
+mod support_bundle;
+
+pub use support_bundle::{SupportBundle, SupportBundleEntry, SupportBundleSection};
 
 /// Implements the converter traits for an analyzer enum.
 macro_rules! analyzer_enum {

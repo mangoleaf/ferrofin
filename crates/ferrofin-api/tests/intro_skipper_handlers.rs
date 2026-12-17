@@ -138,7 +138,11 @@ struct MemTasks {
 #[async_trait]
 impl TaskManager for MemTasks {
     async fn get_tasks(&self) -> Result<Vec<TaskInfo>, ServiceError> {
-        Ok(Vec::new())
+        let mut tasks = Vec::new();
+        for key in ["RefreshLibrary", "IntroSkipperDetectSegmentsTask"] {
+            tasks.extend(self.get_task(key).await?);
+        }
+        Ok(tasks)
     }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskInfo>, ServiceError> {
         Ok(Some(TaskInfo {
@@ -353,6 +357,9 @@ struct FakeAnalysis {
     running: std::sync::atomic::AtomicBool,
     rescans: Mutex<Vec<Uuid>>,
     erased: Mutex<Vec<CacheErase>>,
+    /// The server's facts each support bundle was built with.
+    bundles: Mutex<Vec<ferrofin_traits::intro_skipper::SupportBundleHost>>,
+    resets: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -391,11 +398,24 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
     async fn task_completed(&self, _key: &str, _completed: bool) {}
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
-    async fn support_bundle(&self) -> String {
-        String::new()
+    async fn support_bundle(
+        &self,
+        host: ferrofin_traits::intro_skipper::SupportBundleHost,
+    ) -> ferrofin_model::intro_skipper::SupportBundle {
+        self.bundles.lock().unwrap().push(host);
+        ferrofin_model::intro_skipper::SupportBundle::new(vec![
+            ferrofin_model::intro_skipper::SupportBundleSection::entries(
+                "Overview",
+                vec![ferrofin_model::intro_skipper::SupportBundleEntry::new(
+                    "FFmpeg", "okay",
+                )],
+            ),
+        ])
     }
-    fn operating_system(&self) -> String {
-        String::new()
+    async fn reset_configuration(&self) -> Result<(), ServiceError> {
+        self.resets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
     async fn create_or_replace_segment(
         &self,
@@ -571,20 +591,72 @@ async fn plugin_metadata_and_support_bundle() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, r#"{"version":"1.2.3"}"#);
 
+    // Detached (no extension): the server's facts alone.
     let (status, body) = send(app, "GET", "/IntroSkipper/SupportBundle", "").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Plugin version: 1.2.3"));
-    assert!(body.contains("Runs on:"));
-    // The analysis reports the rest (the detached seam says it is absent).
-    assert!(body.contains("Jellyfin version: "), "{body}");
-    assert!(
-        body.contains(&format!("(Ferrofin {})", ferrofin_health::RELEASE_VERSION)),
-        "{body}"
+    assert_eq!(
+        body,
+        format!(
+            // The fake server reports no version.
+            "**Overview**\n\n* Jellyfin version: `unknown (Ferrofin {})`\n* Plugin version: `1.2.3`\n* Analysis: `not attached`\n",
+            ferrofin_health::RELEASE_VERSION
+        )
     );
-    assert!(
-        body.ends_with("* The intro skipper extension is not attached\n"),
-        "{body}"
+}
+
+/// `GetSupportBundleJson` answers the sections and their Markdown, and
+/// `GetSupportBundle` the same Markdown; both hand the analysis the server's
+/// facts: the versions and the detection task (`DetectSegmentsTask`).
+#[tokio::test]
+async fn the_support_bundle_routes_answer_json_and_markdown() {
+    let analysis = Arc::new(FakeAnalysis::default());
+    let app = with_analysis(&analysis);
+    let (status, body) = send(app.clone(), "GET", "/IntroSkipper/SupportBundle/Json", "").await;
+    assert_eq!(status, StatusCode::OK);
+    let markdown = "**Overview**\n\n* FFmpeg: `okay`\n";
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "Sections": [{"Title": "Overview", "Collapsed": false, "Entries": [{"Label": "FFmpeg", "Value": "okay"}]}],
+            "Markdown": markdown,
+        })
     );
+    let (status, body) = send(app, "GET", "/IntroSkipper/SupportBundle", "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, markdown));
+
+    let hosts = analysis.bundles.lock().unwrap();
+    assert_eq!(hosts.len(), 2);
+    let host = &hosts[0];
+    assert_eq!(
+        host.jellyfin_version,
+        format!("unknown (Ferrofin {})", ferrofin_health::RELEASE_VERSION)
+    );
+    assert_eq!(host.plugin_version, "1.2.3");
+    assert_eq!(host.ffmpeg_path, None);
+    assert_eq!(
+        host.detect_task
+            .as_ref()
+            .and_then(|task| task.key.as_deref()),
+        Some("IntroSkipperDetectSegmentsTask")
+    );
+}
+
+/// `ResetConfiguration` answers 204 once the analysis has reset the
+/// settings; without the extension it is a server error.
+#[tokio::test]
+async fn the_configuration_reset_answers_no_content() {
+    let analysis = Arc::new(FakeAnalysis::default());
+    let (status, body) = send(
+        with_analysis(&analysis),
+        "POST",
+        "/IntroSkipper/Configuration/Reset",
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(analysis.resets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (status, _) = send(state().1, "POST", "/IntroSkipper/Configuration/Reset", "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
@@ -845,6 +917,8 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("POST", "/SkipButtonCss/UpdateSkipDuration".to_owned()),
         ("GET", "/IntroSkipper".to_owned()),
         ("GET", "/IntroSkipper/SupportBundle".to_owned()),
+        ("GET", "/IntroSkipper/SupportBundle/Json".to_owned()),
+        ("POST", "/IntroSkipper/Configuration/Reset".to_owned()),
         ("GET", format!("/Intros/AnalyzerActions/{id}")),
         ("POST", "/Intros/AnalyzerActions/UpdateSeason".to_owned()),
         ("GET", format!("/Intros/Show/{id}/{id}")),
