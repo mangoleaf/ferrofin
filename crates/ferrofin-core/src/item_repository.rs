@@ -5626,6 +5626,114 @@ mod tests {
         assert!(rows.iter().all(|child| !child.linked));
     }
 
+    /// A folder's children are found through `IX_BaseItems_ParentId` and the
+    /// links' parent index, never a scan of every `BaseItems` row: a folder
+    /// with no physical folders of its own (a box set, a playlist) and a
+    /// library root over several, with and without links (gl-2149).
+    #[tokio::test]
+    async fn folder_children_seek_the_parent_index_never_scan_every_item() {
+        let db = test_db().await;
+        let folders = [Uuid::from_u128(0xB1), Uuid::from_u128(0xB2)];
+        for (physical, include_linked) in [
+            (&[][..], true),
+            (&[][..], false),
+            (&folders[..], true),
+            (&folders[..], false),
+        ] {
+            let plan = crate::latest_tv_repository::explain(
+                &db,
+                crate::translate_query::build_folder_children_query(
+                    Uuid::from_u128(0xB0),
+                    physical,
+                    include_linked,
+                ),
+            )
+            .await;
+            assert!(
+                plan.contains("SEARCH bi USING INDEX IX_BaseItems_ParentId (ParentId=?)"),
+                "{plan}"
+            );
+            // `linked` is the materialized set of this one parent's links.
+            assert!(
+                !plan
+                    .split(" | ")
+                    .any(|step| step.starts_with("SCAN") && step != "SCAN linked"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// The children's rows and order do not depend on the plan: physical
+    /// children by `SortName` with ties in the order the rows were stored
+    /// (as the former scan of `BaseItems` returned them, not by id), and a
+    /// playlist's links in their saved order (gl-2149).
+    #[tokio::test]
+    async fn folder_children_order_physical_only_and_linked_only() {
+        use ferrofin_traits::persistence::LinkedChildrenService;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let user = Arc::new(seed_user_with_defaults(&db, Uuid::new_v4()).await);
+        let folder = Uuid::from_u128(0xC0);
+        let playlist = Uuid::from_u128(0xD0);
+        seed_folder_item(&db, folder, BaseItemKind::Folder, "Folder", None).await;
+        seed_named_item(&db, playlist, BaseItemKind::Playlist, "Playlist").await;
+        // The tied pair is stored higher id first.
+        for (id, name, sort_name) in [
+            (0xC4, "Zulu", "zulu"),
+            (0xC3, "Tie stored first", "tie"),
+            (0xC1, "Tie stored second", "tie"),
+            (0xC2, "Alpha", "alpha"),
+        ] {
+            let id = Uuid::from_u128(id);
+            seed_named_item(&db, id, BaseItemKind::Movie, name).await;
+            let mut row = repository.retrieve_item(id).await.unwrap().unwrap();
+            row.sort_name = Some(sort_name.to_owned());
+            row.parent_id = Some(guid_to_db(folder));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let links = crate::linked_children_service::FerrofinLinkedChildrenService::new(db.clone());
+        for id in [0xC4, 0xC2, 0xC1] {
+            links
+                .upsert_linked_child(playlist, Uuid::from_u128(id), 0)
+                .await
+                .unwrap();
+        }
+        let children = |parent_id| {
+            let query = InternalItemsQuery {
+                parent_id,
+                user: Some(Arc::clone(&user)),
+                ..Default::default()
+            };
+            let repository = &repository;
+            async move {
+                repository
+                    .get_folder_children(&query)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|child| (child.item.name.unwrap_or_default(), child.linked))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            children(folder).await,
+            [
+                ("Alpha".to_owned(), false),
+                ("Tie stored first".to_owned(), false),
+                ("Tie stored second".to_owned(), false),
+                ("Zulu".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            children(playlist).await,
+            [
+                ("Zulu".to_owned(), true),
+                ("Alpha".to_owned(), true),
+                ("Tie stored second".to_owned(), true),
+            ]
+        );
+    }
+
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,

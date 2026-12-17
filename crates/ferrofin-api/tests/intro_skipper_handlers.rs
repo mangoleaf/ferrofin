@@ -3,6 +3,7 @@
 //! Library-backed routes (timestamps, season episodes) are exercised end-to-end
 //! against a running server; here we drive the rest through a fake `AppState`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use ferrofin_model::tasks::{TaskInfo, TaskState};
 use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::intro_skipper::DisplayedSeason;
 use ferrofin_traits::media_segments::{MediaSegmentManager, MediaSegmentProviderInfo};
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
 use ferrofin_traits::system::ServerApplicationPaths;
@@ -406,6 +408,35 @@ struct FakeAnalysis {
     cleared: Mutex<Vec<bool>>,
     /// `UpdateMediaSegments` turned off.
     publish_off: std::sync::atomic::AtomicBool,
+    /// What the dashboard shows under each known season key.
+    displayed: Mutex<HashMap<Uuid, DisplayedSeason>>,
+}
+
+impl FakeAnalysis {
+    /// One that shows `season` of `series` with its `episodes` (all
+    /// analysed), and `movie` as its own season.
+    fn of_season(series: Uuid, season: Uuid, episodes: [Uuid; 2], movie: Uuid) -> Self {
+        let analysis = Self::default();
+        analysis.displayed.lock().unwrap().extend([
+            (
+                season,
+                DisplayedSeason {
+                    series_id: series,
+                    shown: episodes.iter().map(|&id| (id, "item".to_owned())).collect(),
+                    episodes: episodes.to_vec(),
+                },
+            ),
+            (
+                movie,
+                DisplayedSeason {
+                    series_id: movie,
+                    shown: vec![(movie, "item".to_owned())],
+                    episodes: vec![movie],
+                },
+            ),
+        ]);
+        analysis
+    }
 }
 
 #[async_trait]
@@ -413,12 +444,18 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     fn is_running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::SeqCst)
     }
-    async fn rescan(&self, season_id: Uuid) -> Result<bool, ServiceError> {
-        if self.running.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return Ok(false);
+    fn scan_status(&self, season_id: Uuid) -> ferrofin_traits::intro_skipper::ScanStatus {
+        ferrofin_traits::intro_skipper::ScanStatus {
+            is_running: self.is_running(),
+            is_queued: self.rescans.lock().unwrap().contains(&season_id),
+            failed: false,
         }
+    }
+    async fn rescan(&self, season_id: Uuid) -> Result<(), ServiceError> {
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.rescans.lock().unwrap().push(season_id);
-        Ok(true)
+        Ok(())
     }
     async fn erase_cache(
         &self,
@@ -444,7 +481,6 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     }
     // The routes never drive automatic analysis.
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
-    async fn task_completed(&self, _key: &str, _completed: bool) {}
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
     async fn support_bundle(
         &self,
@@ -475,6 +511,20 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     }
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         false
+    }
+    async fn displayed_season(&self, key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
+        Ok(self.displayed.lock().unwrap().get(&key).cloned())
+    }
+
+    /// The season whose analysed episodes hold the item.
+    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        Ok(self
+            .displayed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, season)| season.episodes.contains(&item_id))
+            .map(|(key, _)| *key))
     }
 }
 
@@ -514,26 +564,262 @@ fn with_analysis(analysis: &Arc<FakeAnalysis>) -> AppState {
     app.with_intro_skipper_analysis(Arc::clone(analysis) as _)
 }
 
-/// `ScanStatus` is the plugin's `ScheduledTaskSemaphore.IsBusy`, and
-/// `ScanSeason` takes it: 202 and a rescan of that season, or 409 while a pass
-/// runs.
+/// `ScanSeason` queues a manual scan (PR 983): 202, again while one runs
+/// (no 409), and 404 unless the id is a season of the series in the route or
+/// a movie under its own id (PR 978). Both status routes report it: 10.11's
+/// `ScanStatus` and 12.0's `ScanStatus/{SeasonId}`.
 #[tokio::test]
-async fn scan_season_takes_the_scan_lock_and_status_reports_it() {
-    let analysis = Arc::new(FakeAnalysis::default());
-    let (status, body) = send(with_analysis(&analysis), "GET", "/Intros/ScanStatus", "").await;
+async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
+    let (app, _seg, series, season, episodes, movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, episodes, movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    let (status, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, r#"{"isRunning":false}"#);
+    let season_status = format!("/Intros/ScanStatus/{season}");
+    let (status, body) = send(app.clone(), "GET", &season_status, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        r#"{"isRunning":false,"isQueued":false,"failed":false}"#
+    );
 
-    let (series, season) = (Uuid::new_v4(), Uuid::new_v4());
     let uri = format!("/Intros/ScanSeason/{series}/{season}");
-    let (status, _) = send(with_analysis(&analysis), "POST", &uri, "").await;
+    for _ in 0..2 {
+        let (status, _) = send(app.clone(), "POST", &uri, "").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        &format!("/Intros/ScanSeason/{movie}/{movie}"),
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(analysis.rescans.lock().unwrap().as_slice(), [season]);
+    assert_eq!(
+        analysis.rescans.lock().unwrap().as_slice(),
+        [season, season, movie]
+    );
 
-    let (_, body) = send(with_analysis(&analysis), "GET", "/Intros/ScanStatus", "").await;
+    let (_, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(body, r#"{"isRunning":true}"#);
-    let (status, _) = send(with_analysis(&analysis), "POST", &uri, "").await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, body) = send(app.clone(), "GET", &season_status, "").await;
+    assert_eq!(body, r#"{"isRunning":true,"isQueued":true,"failed":false}"#);
+
+    // Not a season of that series, a movie under another id, unknown ids.
+    for uri in [
+        format!("/Intros/ScanSeason/{movie}/{season}"),
+        format!("/Intros/ScanSeason/{series}/{movie}"),
+        format!("/Intros/ScanSeason/{series}/{}", Uuid::new_v4()),
+    ] {
+        let (status, _) = send(app.clone(), "POST", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert_eq!(analysis.rescans.lock().unwrap().len(), 3);
+}
+
+/// [`with_season`]'s app, whose analysis shows `a` and `b` under the season
+/// but analyses `a` only (`b` virtual, unprobed or excluded), and knows an
+/// `empty` season of the series. Each episode holds a Credits segment.
+/// `(app, series, season, empty, movie, [a, b])`.
+async fn shown_season() -> (AppState, Uuid, Uuid, Uuid, Uuid, [Uuid; 2]) {
+    let (app, _seg, series, season, [a, b], movie) = with_season();
+    let empty = Uuid::from_u128(0x75);
+    let analysis = FakeAnalysis::of_season(series, season, [a, b], movie);
+    {
+        let mut displayed = analysis.displayed.lock().unwrap();
+        displayed.get_mut(&season).unwrap().episodes = vec![a];
+        displayed.insert(
+            empty,
+            DisplayedSeason {
+                series_id: series,
+                ..DisplayedSeason::default()
+            },
+        );
+    }
+    let app = app.with_intro_skipper_analysis(Arc::new(analysis));
+    for item in [a, b] {
+        app.intro_skipper
+            .update_timestamp(stored(item, Mode::Credits, 900.0, 960.0))
+            .await
+            .unwrap();
+    }
+    (app, series, season, empty, movie, [a, b])
+}
+
+/// 12.0's `GetSeasonEpisodes` (PR 978) lists the season the dashboard shows
+/// (`ResolveDisplayed`), 404 unless the id is a season of the series in the
+/// route or a movie under its own id; a known season with nothing to show
+/// is an empty list. `EraseSeasonAsync` has the same 404s, and
+/// `AnalyzerActions` knows the same keys (`IsKnownKey`).
+#[tokio::test]
+async fn show_lists_the_season_the_dashboard_shows() {
+    let (app, series, season, empty, movie, [a, b]) = shown_season().await;
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await }
+    };
+    let listed = |ids: &[Uuid]| {
+        let items: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"Id":"{}","Name":"item"}}"#, id.simple()))
+            .collect();
+        (StatusCode::OK, format!("[{}]", items.join(",")))
+    };
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{season}")).await,
+        listed(&[a, b])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{empty}")).await,
+        listed(&[])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{movie}/{movie}")).await,
+        listed(&[movie])
+    );
+    for (method, uri) in [
+        ("GET", format!("/Intros/Show/{movie}/{season}")),
+        ("GET", format!("/Intros/Show/{series}/{movie}")),
+        ("GET", format!("/Intros/Show/{series}/{a}")),
+        ("GET", format!("/Intros/Show/{series}/{}", Uuid::new_v4())),
+        (
+            "DELETE",
+            format!("/Intros/Show/{}/{season}", Uuid::new_v4()),
+        ),
+        (
+            "DELETE",
+            format!("/Intros/Show/{series}/{}", Uuid::new_v4()),
+        ),
+        ("GET", format!("/Intros/AnalyzerActions/{}", Uuid::new_v4())),
+    ] {
+        let (status, _) = send(app.clone(), method, &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    for key in [season, empty, movie] {
+        let (status, _) = get(format!("/Intros/AnalyzerActions/{key}")).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+    }
+}
+
+/// 12.0's `EraseSeasonAsync` (PR 978) erases the episodes the analysis takes
+/// among those shown, and a known season with nothing to erase is a no-op;
+/// `DisabledItems` filters the episodes shown.
+#[tokio::test]
+async fn show_erases_only_what_the_analysis_takes() {
+    let (app, series, season, empty, _movie, [a, b]) = shown_season().await;
+    for key in [empty, season] {
+        let uri = format!("/Intros/Show/{series}/{key}");
+        let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap(), []);
+    assert_eq!(
+        app.intro_skipper.segments(b).await.unwrap().len(),
+        1,
+        "not analysed, kept"
+    );
+    app.intro_skipper
+        .set_excluded(season, b, true)
+        .await
+        .unwrap();
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await.1 }
+    };
+    assert_eq!(
+        get(format!("/Intros/DisabledItems/{season}")).await,
+        format!(r#"["{}"]"#, b.simple())
+    );
+    assert_eq!(get(format!("/Intros/DisabledItems/{empty}")).await, "[]");
+}
+
+/// `GET`/`POST /Intros/AnalysisOverrides` (PR 994, PR 995, PR 1180): 404
+/// unless the id is a season key (`IsKnownKey`: a season of a known series,
+/// or a movie), 400
+/// for a percentage outside 1–50 or a length limit under 1; a saved season
+/// reads its overrides back, null members left out, and no other season's
+/// change; a save without a preview choice keeps the stored one; before the
+/// preview-setting migration a season without a choice reads the plugin-wide
+/// switch's (the detached analysis: off).
+#[tokio::test]
+async fn analysis_overrides_are_saved_per_season() {
+    let (app, _seg, _series, season, _, movie) = with_season();
+    let read = async |id: Uuid| {
+        send(
+            app.clone(),
+            "GET",
+            &format!("/Intros/AnalysisOverrides/{id}"),
+            "",
+        )
+        .await
+    };
+    let save = async |body: String| {
+        send(
+            app.clone(),
+            "POST",
+            "/Intros/AnalysisOverrides/UpdateSeason",
+            &body,
+        )
+        .await
+    };
+    assert_eq!(
+        read(season).await,
+        (
+            StatusCode::OK,
+            r#"{"PreviewFromCreditsEnd":false,"PreviewFromCreditsEndRecommended":false}"#
+                .to_owned()
+        )
+    );
+    let (status, _) = save(format!(
+        r#"{{"id":"{season}","analysisPercent":40,"analysisLengthLimit":8,"previewFromCreditsEnd":true,"subtitleRecapDetection":false,"subtitlePreviewDetection":null}}"#
+    ))
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(season).await.1,
+        r#"{"AnalysisPercent":40,"AnalysisLengthLimit":8,"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false,"SubtitleRecapDetection":false}"#
+    );
+    assert_eq!(
+        read(movie).await.1,
+        r#"{"PreviewFromCreditsEnd":false,"PreviewFromCreditsEndRecommended":false}"#,
+        "another season's change"
+    );
+    // The earlier nullable contract: no preview choice keeps the stored one.
+    let (status, _) = save(format!(r#"{{"Id":"{movie}","AnalysisPercent":1}}"#)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = save(format!(r#"{{"Id":"{season}","AnalysisLengthLimit":1}}"#)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(season).await.1,
+        r#"{"AnalysisLengthLimit":1,"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false}"#
+    );
+    for body in [
+        format!(r#"{{"Id":"{season}","AnalysisPercent":0}}"#),
+        format!(r#"{{"Id":"{season}","AnalysisPercent":51}}"#),
+        format!(r#"{{"Id":"{season}","AnalysisLengthLimit":0}}"#),
+    ] {
+        assert_eq!(
+            save(body.clone()).await,
+            (
+                StatusCode::BAD_REQUEST,
+                r#""Analysis overrides are outside the supported range.""#.to_owned()
+            ),
+            "{body}"
+        );
+    }
+    let unknown = Uuid::new_v4();
+    let (status, problem) = read(unknown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(problem.contains(r#""title":"Not Found""#), "{problem}");
+    for body in [
+        format!(r#"{{"Id":"{unknown}","AnalysisPercent":0}}"#),
+        r#"{"AnalysisPercent":10}"#.to_owned(),
+    ] {
+        let (status, _) = save(body.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
 }
 
 /// `eraseCache` erases the mode's cached fingerprints — only for
@@ -711,6 +997,23 @@ async fn the_configuration_reset_answers_no_content() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// `RecheckAnalysis_StoresANewRequest` (PR 1197): 204, and the store holds
+/// a new re-check request; the route queues no pass.
+#[tokio::test]
+async fn the_analysis_recheck_stores_a_new_request() {
+    let analysis = Arc::new(FakeAnalysis::default());
+    let app = with_analysis(&analysis);
+    let before = app.intro_skipper.analysis_recheck_request().await.unwrap();
+    let (status, body) = send(app.clone(), "POST", "/Intros/RecheckAnalysis", "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    let after = app.intro_skipper.analysis_recheck_request().await.unwrap();
+    assert_ne!(after, before);
+    assert!(
+        analysis.rescans.lock().unwrap().is_empty(),
+        "no pass queued"
+    );
+}
+
 #[tokio::test]
 async fn no_op_success_routes() {
     let (_seg, app) = state();
@@ -832,7 +1135,10 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
             episode
         })
         .collect();
-    items.push(item(season, BaseItemKind::Season));
+    let mut season_item = item(season, BaseItemKind::Season);
+    season_item.series_id = Some(series.to_string());
+    items.push(season_item);
+    items.push(item(series, BaseItemKind::Series));
     items.push(item(movie, BaseItemKind::Movie));
     let app = build_app_over(
         Arc::new(ferrofin_api::test_support::ItemsLibrary(items)),
@@ -843,8 +1149,97 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
         }),
         Arc::new(MemConfig::default()),
         Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
-    );
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series, season, episodes, movie,
+    )));
     (app, seg, series, season, episodes, movie)
+}
+
+/// The segment routes keep an item's analysis state in the season the
+/// analysis takes it in: a change to an in-season special, stored under its
+/// Specials season, reopens and re-arms it in its host season's list.
+#[tokio::test]
+async fn a_hosted_specials_change_reopens_its_host_season() {
+    use ferrofin_model::data::BaseItemKind;
+    let (series, host, specials, special, sibling) = (
+        Uuid::from_u128(0x80),
+        Uuid::from_u128(0x81),
+        Uuid::from_u128(0x82),
+        Uuid::from_u128(0x83),
+        Uuid::from_u128(0x84),
+    );
+    let episode = |id: Uuid, season: Uuid| {
+        let mut row = ferrofin_api::test_support::minimal_base_item(
+            id,
+            "item",
+            BaseItemKind::Episode
+                .stored_type_name()
+                .expect("stored name"),
+        );
+        row.season_id = Some(season.to_string());
+        row
+    };
+    let seg = Arc::new(MemSegments::default());
+    let app = build_app_over(
+        Arc::new(ferrofin_api::test_support::ItemsLibrary(vec![
+            episode(special, specials),
+            episode(sibling, host),
+        ])),
+        seg.clone(),
+        Arc::new(MemTasks {
+            running: false,
+            started: Mutex::new(Vec::new()),
+        }),
+        Arc::new(MemConfig::default()),
+        Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series,
+        host,
+        [special, sibling],
+        Uuid::from_u128(0x85),
+    )));
+    app.intro_skipper
+        .update_timestamp(analysed(special, Mode::Introduction, 10.0, 60.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(host, Mode::Introduction, &[special, sibling], "h", "K")
+        .await
+        .unwrap();
+    let listed = || async {
+        app.intro_skipper.season_states(host).await.unwrap()[&Mode::Introduction]
+            .episode_ids
+            .clone()
+    };
+    let (status, body) = send(
+        app.clone(),
+        "GET",
+        &format!("/Episode/{special}/Segments"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let intro = json(&body)[0]["Id"].as_str().unwrap().to_owned();
+    let segment = format!("/Episode/{special}/Segments/{intro}");
+    let (status, _) = send(app.clone(), "DELETE", &segment, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(listed().await, std::collections::HashSet::from([sibling]));
+    let (status, _) = send(app.clone(), "POST", &format!("{segment}/Restore"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed().await,
+        std::collections::HashSet::from([special, sibling])
+    );
+    assert!(
+        app.intro_skipper
+            .season_states(specials)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing kept under the special's Specials season"
+    );
 }
 
 /// The plugin's published rows of `item`, as `(type, start ticks)`.
@@ -880,7 +1275,7 @@ async fn user_segments_survive_disabling_and_erases() {
         app.intro_skipper.update_timestamp(segment).await.unwrap();
     }
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
         .await
         .unwrap();
 
@@ -964,7 +1359,7 @@ async fn a_deleted_analysed_segment_stays_deleted_until_an_erase() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
         .await
         .unwrap();
     ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
@@ -1237,7 +1632,7 @@ async fn deleting_another_providers_segment_keeps_the_plugins() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[item], "h")
+        .set_episode_ids(season, Mode::Introduction, &[item], "h", "K")
         .await
         .unwrap();
     let (status, _) = send(
@@ -1361,6 +1756,7 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("POST", format!("/Episode/{id}/Timestamps")),
         ("POST", "/Intros/EraseTimestamps".to_owned()),
         ("POST", "/Intros/RebuildDatabase".to_owned()),
+        ("POST", "/Intros/RecheckAnalysis".to_owned()),
         ("GET", "/MediaSegmentsApi".to_owned()),
         ("POST", format!("/MediaSegmentsApi/{id}")),
         ("DELETE", format!("/MediaSegmentsApi/{id}")),
@@ -1376,6 +1772,9 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("DELETE", format!("/Intros/Show/{id}/{id}")),
         ("POST", format!("/Intros/ScanSeason/{id}/{id}")),
         ("GET", "/Intros/ScanStatus".to_owned()),
+        ("GET", format!("/Intros/ScanStatus/{id}")),
+        ("GET", format!("/Intros/AnalysisOverrides/{id}")),
+        ("POST", "/Intros/AnalysisOverrides/UpdateSeason".to_owned()),
         (
             "POST",
             "/FileTransformation/RegisterTransformation".to_owned(),
@@ -1414,7 +1813,7 @@ fn admin_without_remote_access() -> FixedAuth {
     })
 }
 
-/// `SkipIntroController` is `[Authorize]` too, so its three elevated writes
+/// `SkipIntroController` is `[Authorize]` too, so its four elevated writes
 /// also run the default policy: an administrator who may not connect remotely
 /// is refused them from a remote address. Bare elevation, as on
 /// `TroubleshootingController`, does not check remote access.
@@ -1445,6 +1844,11 @@ async fn skip_intro_writes_check_remote_access_as_upstream() {
         (
             "POST",
             "/Intros/RebuildDatabase".to_owned(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            "/Intros/RecheckAnalysis".to_owned(),
             StatusCode::FORBIDDEN,
         ),
         ("GET", "/IntroSkipper".to_owned(), StatusCode::OK),
@@ -1653,7 +2057,7 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
         .await
         .unwrap();
     let get = |uri: String| {
@@ -1827,6 +2231,12 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
     assert_eq!(restored["Suppressed"], false);
     assert_eq!(restored["Id"], intro.as_str());
     assert_eq!(listed().await, std::collections::HashSet::from([a, b]));
+    let rearmed = &app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction];
+    assert_eq!(
+        (rearmed.config_hash.as_str(), rearmed.keep_hash.as_deref()),
+        ("h", Some("K")),
+        "the re-arm keeps the season's hashes"
+    );
     for uri in [
         restore.clone(),
         format!("/Episode/{a}/Segments/{recap}/Restore"),
@@ -1918,7 +2328,7 @@ async fn the_editor_image_is_replaced_under_its_revision() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Credits, &[a, b], "h")
+        .set_episode_ids(season, Mode::Credits, &[a, b], "h", "K")
         .await
         .unwrap();
     app.intro_skipper
@@ -2245,8 +2655,8 @@ async fn editor_posts_one_row_at_a_time_keep_every_row() {
 /// `202`, the segment stored; a season is `NotFound()`.
 #[tokio::test]
 async fn the_timestamps_post_replaces_each_slots_mode() {
-    let (app, seg, _, season, [a, b], _) = with_season();
-    let analysis = Arc::new(FakeAnalysis::default());
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
     let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
     for segment in [
         analysed(a, Mode::Commercial, 300.0, 330.0),
@@ -2322,8 +2732,8 @@ async fn the_timestamps_post_replaces_each_slots_mode() {
 /// `DisabledEpisodes/Update` answers the same.
 #[tokio::test]
 async fn the_toggle_keeps_its_flag_whatever_publishing_does() {
-    let (app, seg, _, season, [a, b], _) = with_season();
-    let analysis = Arc::new(FakeAnalysis::default());
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
     let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
     let user = ferrofin_traits::intro_skipper::StoredSegment {
         is_user_provided: true,

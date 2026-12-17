@@ -1001,7 +1001,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 /// OpenSubtitles credentials the dashboard is about to save.
 ///
 /// Ports the OpenSubtitles plugin's login-check action
-/// (`OpenSubtitlesController.ValidateLoginInfo`, plugin v25), which the
+/// (`OpenSubtitlesController.ValidateLoginInfo`, plugin @ `3e1ea64`), which the
 /// controller's `[Authorize(Policy = Policies.SubtitleManagement)]` gates: the
 /// posted `{ApiKey,Username,Password}` body is validated by attempting a real
 /// login via the provider, which logs the session out again. `200

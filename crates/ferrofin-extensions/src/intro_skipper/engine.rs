@@ -1,47 +1,75 @@
 //! The analysis engine — port of the plugin's `BaseItemAnalyzerTask`,
 //! `QueueManager.VerifyQueueAsync`, `ChromaprintAnalyzer.AnalyzeMediaFiles`
 //! and `TimeAdjustmentHelper` (intro-skipper `db09359`, with the 12.0 hash
-//! model of PR 948).
+//! model and the failure handling of PR 948, and `KeepExistingAnalysis` of
+//! PR 1197).
 //!
 //! Per queued season: each item's per-mode state is read back from its stored
 //! segments and the season state (so an analysed episode is not analysed
 //! again until the settings that shaped it change, and only that change
-//! decides); a settled season can be reset and analysed afresh; then every
-//! scanned mode runs its analyzer chain, records the episodes it analysed
-//! under the configuration hash, and the season's segments are published.
+//! decides, or with `KeepExistingAnalysis` until the season's own inputs
+//! change or a re-check is requested); a settled season can be reset and
+//! analysed afresh; then every scanned mode runs its analyzer chain (credits
+//! their credits pass, [`super::credits_pass`]), records the episodes it
+//! analysed under the configuration and keep hashes (not those whose analysis
+//! failed: the next pass analyses them again), and the season's segments are
+//! published. A scan that times out where upstream lets it escape the
+//! analyzer ends the season's pass, retried on the next one.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
-use ferrofin_chromaprint::{AnalysisMode as PrintMode, CompareConfig, TimeRange, compare_episodes};
+use ferrofin_chromaprint::{
+    AnalysisMode as PrintMode, CompareConfig, SAMPLE_DURATION, TimeRange, compare_episodes,
+    search_inverted_index,
+};
 use ferrofin_model::entities_media::ChapterInfo;
 use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction, SegmentSource};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::{self as intro_store, SeasonState, StoredSegment};
+use ferrofin_traits::intro_skipper::{
+    self as intro_store, SeasonOverrides, SeasonState, StoredSegment,
+};
 use ferrofin_traits::tasks::TaskProgress;
 use ferrofin_util::change_watch::Watch;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
 
+use super::audio_stream::AudioStreamSelection;
+use super::config_hash::SeasonInputs;
 use super::queue::{Category, Queue, QueuedEpisode};
-use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
-use crate::ffmpeg::ProcessOptions;
+use super::subtitle_analyzer::SubtitleOutcome;
+use super::{
+    DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash, credits_combiner,
+    preview_deriver,
+};
+use crate::ffmpeg::ProcessError;
+use crate::ffmpeg::subtitles::SubtitleStreamListing;
 use crate::fingerprint::Fingerprinter;
 
 /// One millisecond, the helpers' float tolerance (`TimeAdjustmentHelper.Epsilon`).
 const EPSILON: f64 = 1e-3;
 /// A recap card's minimum match length (`ChromaprintAnalyzer.RecapCardMinimumDuration`).
 const RECAP_CARD_MINIMUM: f64 = 3.0;
-/// How close an anime preview must already be to be left alone
-/// (`AnimePreviewStartTolerance`).
-const ANIME_PREVIEW_TOLERANCE: f64 = 0.5;
 /// A settled-season reanalysis needs at least this many episodes
 /// (`SeasonReanalysisPlanner.MinimumEpisodes`).
 const SETTLED_MINIMUM_EPISODES: usize = 3;
 /// `PluginConfiguration.MaximumSettledSeasonDelayHours`.
 const MAXIMUM_SETTLED_DELAY_HOURS: i32 = 87_600;
+/// A consensus compares each episode with this many fingerprinted episodes
+/// numbered after it (`ConsensusNeighborRadius`): a local window lets an
+/// opening change mid-season without one theme ruling the season.
+const CONSENSUS_NEIGHBOR_RADIUS: usize = 2;
+/// Two of an episode's ranges join one group when they overlap by this share
+/// of the longer (`ConsensusMinimumRangeOverlap`).
+const CONSENSUS_MINIMUM_RANGE_OVERLAP: f64 = 0.8;
+/// A group this share of the fingerprinted episodes holds qualifies below the
+/// target (`ConsensusSupermajorityNumerator`/`Denominator`).
+const CONSENSUS_SUPERMAJORITY: (usize, usize) = (3, 4);
+/// The fewest episodes a consensus group has
+/// (`MinimumSettledSeasonChromaprintConsensusEpisodes`, PR 1113).
+const CONSENSUS_MINIMUM_EPISODES: usize = 2;
 
 /// Where an item stands for one mode (`EpisodeState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +83,9 @@ pub(super) enum EpisodeState {
     NoSegments,
     /// Has a user-provided segment (never re-analysed).
     UserProvided,
+    /// The analysis failed (a scan that failed or timed out): not recorded,
+    /// so the next pass analyses it again (PR 948).
+    AnalysisFailed,
 }
 
 /// A queue entry from `verify_queue`, with its per-mode states
@@ -65,15 +96,48 @@ pub(super) struct Item {
     pub entry: QueuedEpisode,
     states: [EpisodeState; 5],
     /// The hash the current mode is analysed under (`AnalysisConfigHash`).
-    config_hash: String,
+    pub(super) config_hash: String,
+    /// The audio stream its fingerprints take, once probed this pass
+    /// (`EpisodeProbeMemo`, PR 1090): every mode of the pass reads one
+    /// probe, and a failed probe keeps nothing, so the next one probes again.
+    pub audio_stream: OnceLock<AudioStreamSelection>,
+    /// The item's chapters, read once by the season pass from the chapter
+    /// source before any mode runs (`QueuedEpisode.Chapters`, fe9e4dc PR
+    /// 1093); the analyzers read only these.
+    pub(super) chapters: Vec<ChapterInfo>,
+    /// Whether the pass has read them (`ChaptersSource` set).
+    chapters_read: bool,
+    /// What the subtitle analyzer left for the rest of the chain to settle,
+    /// per mode (`SetSubtitleOutcome`).
+    subtitle_outcomes: [SubtitleOutcome; 5],
+    /// The embedded subtitle streams, listed once per pass for both modes
+    /// (`EpisodeProbeMemo`); a failed listing is not kept.
+    pub(super) subtitle_streams: Option<SubtitleStreamListing>,
 }
 
 impl Item {
-    fn new(entry: QueuedEpisode) -> Self {
+    pub(super) fn new(entry: QueuedEpisode) -> Self {
         Self {
             entry,
             states: [EpisodeState::NotAnalyzed; 5],
             config_hash: String::new(),
+            audio_stream: OnceLock::new(),
+            chapters: Vec::new(),
+            chapters_read: false,
+            subtitle_outcomes: [SubtitleOutcome::None; 5],
+            subtitle_streams: None,
+        }
+    }
+
+    /// `GetSubtitleOutcome`.
+    pub(super) fn subtitle_outcome(&self, mode: Mode) -> SubtitleOutcome {
+        slot(mode).map_or(SubtitleOutcome::None, |i| self.subtitle_outcomes[i])
+    }
+
+    /// `SetSubtitleOutcome`.
+    pub(super) fn set_subtitle_outcome(&mut self, mode: Mode, outcome: SubtitleOutcome) {
+        if let Some(i) = slot(mode) {
+            self.subtitle_outcomes[i] = outcome;
         }
     }
 
@@ -81,10 +145,23 @@ impl Item {
         slot(mode).map_or(EpisodeState::NotAnalyzed, |i| self.states[i])
     }
 
-    fn set(&mut self, mode: Mode, state: EpisodeState) {
+    pub(super) fn set(&mut self, mode: Mode, state: EpisodeState) {
         if let Some(i) = slot(mode) {
             self.states[i] = state;
         }
+    }
+
+    /// An analyzer could not analyse the item for `mode`
+    /// (`EpisodeState.AnalysisFailed`): a later analyzer of the chain may
+    /// still, else it is left out of the mode's analysed list.
+    pub(super) fn failed(&mut self, mode: Mode, err: &ProcessError) {
+        tracing::debug!(%err, item = self.entry.name, ?mode, "intro skipper: analysis failed; retried next pass");
+        self.set(mode, EpisodeState::AnalysisFailed);
+    }
+
+    /// The hash the current mode is analysed under.
+    pub(super) fn config_hash(&self) -> &str {
+        &self.config_hash
     }
 
     /// `NeedsAnalysis`: neither analysed nor user-provided.
@@ -137,44 +214,43 @@ pub(super) fn modes(c: &IntroSkipperConfig) -> Vec<Mode> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Analyzer {
     Chapter,
-    BlackFrame,
+    /// `SubtitleAnalyzer` (`e5f447b` PR 1072).
+    Subtitle,
+    /// The chapter analyzer's recap black-frame fallback, on its own after
+    /// the subtitle analyzer (`7a9b3b7` PR 1075).
+    RecapBlackFrame,
     Chromaprint,
 }
 
-/// `AnalyzeItemsAsync`'s chain for `mode`: the chapter analyzer first, then
-/// the mode's own, with the season's action (or `PreferChromaprint`)
-/// promoting one to the front.
+/// `RunAnalyzerChainAsync`'s first-wins chain for `mode`, every mode but
+/// credits (the credits pass, `a3428a9` PR 958): the chapter analyzer first,
+/// then the subtitle analyzer while it has items (`subtitles`), so a chapter
+/// match outranks a subtitle one, then the recap black-frame fallback
+/// (`recap_black_frames`), then the mode's own, with the season's action (or
+/// `PreferChromaprint`) promoting one to the front.
 fn analyzer_chain(
     mode: Mode,
     category: Category,
     ffmpeg_valid: bool,
     action: AnalyzerAction,
-    prefer_chromaprint: bool,
+    (prefer_chromaprint, subtitles, recap_black_frames): (bool, bool, bool),
 ) -> Vec<Analyzer> {
-    let movie = category == Category::Movie;
     let mut chain = vec![Analyzer::Chapter];
-    match mode {
-        Mode::Credits if category == Category::AnimeEpisode => {
-            if ffmpeg_valid {
-                chain.push(Analyzer::Chromaprint);
-            }
-            chain.push(Analyzer::BlackFrame);
-        }
-        Mode::Credits => {
-            chain.push(Analyzer::BlackFrame);
-            if !movie && ffmpeg_valid {
-                chain.push(Analyzer::Chromaprint);
-            }
-        }
-        Mode::Introduction | Mode::Recap if !movie && ffmpeg_valid => {
-            chain.push(Analyzer::Chromaprint);
-        }
-        _ => {}
+    if subtitles {
+        chain.push(Analyzer::Subtitle);
+    }
+    if mode == Mode::Recap && recap_black_frames {
+        chain.push(Analyzer::RecapBlackFrame);
+    }
+    if matches!(mode, Mode::Introduction | Mode::Recap)
+        && category != Category::Movie
+        && ffmpeg_valid
+    {
+        chain.push(Analyzer::Chromaprint);
     }
     let promote = match action {
         AnalyzerAction::Chapter => Some(Analyzer::Chapter),
         AnalyzerAction::Chromaprint => Some(Analyzer::Chromaprint),
-        AnalyzerAction::BlackFrame => Some(Analyzer::BlackFrame),
         _ if prefer_chromaprint && ffmpeg_valid => Some(Analyzer::Chromaprint),
         _ => None,
     };
@@ -232,14 +308,37 @@ fn settle_modes(
             let action = state.map_or(AnalyzerAction::Default, |s| s.action);
             action != AnalyzerAction::None
                 && can_settle_run(*mode, action, ffmpeg_valid)
-                && state.is_none_or(|s| {
-                    s.settled_episode_ids.len() != episode_ids.len()
-                        || episode_ids
-                            .iter()
-                            .any(|id| !s.settled_episode_ids.contains(id))
-                })
+                && state.is_none_or(|s| !settled_over(s, episode_ids))
         })
         .collect()
+}
+
+/// Whether the mode's last settled run covered exactly these episodes
+/// (`SettledReanalysisEpisodeIds.SetEquals`).
+fn settled_over(state: &SeasonState, episode_ids: &[Uuid]) -> bool {
+    state.settled_episode_ids.len() == episode_ids.len()
+        && episode_ids
+            .iter()
+            .all(|id| state.settled_episode_ids.contains(id))
+}
+
+/// Whether the mode's Chromaprint results need the local consensus
+/// (`BaseItemAnalyzerTask`'s `useLocalConsensus`, PR 1099): the setting is on
+/// and the mode is reanalysed for a settled season, now (`reset`) or still,
+/// some episode of the season it settled over needing analysis again.
+fn uses_consensus(
+    c: &IntroSkipperConfig,
+    mode: Mode,
+    (settled_now, reset): (bool, &[Mode]),
+    state: Option<&SeasonState>,
+    items: &[Item],
+) -> bool {
+    let episode_ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+    c.use_settled_season_chromaprint_consensus
+        && (reset.contains(&mode)
+            || (settled_now
+                && state.is_some_and(|s| settled_over(s, &episode_ids))
+                && items.iter().any(|i| i.needs_analysis(mode))))
 }
 
 /// `CanSettleReanalysisRun`: an intro can only be settled through Chromaprint
@@ -277,39 +376,107 @@ struct ModeCheck {
     action: AnalyzerAction,
     stored: String,
     expected: String,
+    /// The keep hash a pass records with the mode (`ConfigHasher.Keep`).
+    keep: String,
+    /// Settled by `KeepExistingAnalysis` although the stored hash is not
+    /// current (a kept result): the keep hash the state stands under, its
+    /// own when it is current, or the one it is confirmed under when it has
+    /// none yet.
+    kept: Option<String>,
+    /// The keep hash to confirm on the stored state, which settles the mode
+    /// under another or none (`KeepConfirmations`).
+    confirm: Option<String>,
+    /// The current hash, when the stored one is what these settings give the
+    /// other chapter source: the mode is settled until the season pass's
+    /// chapter source check re-stamps it with this one or reopens it
+    /// (`ChapterSourceCheck`, fe9e4dc PR 1093).
+    source_check: Option<String>,
 }
 
 impl ModeCheck {
+    /// Whether the stored state settles the mode: its hash is current (or
+    /// the other chapter source's), or its result is kept.
     fn matches(&self) -> bool {
         self.reason == Reason::None
     }
 }
 
-/// `VerifyQueueAsync`'s comparison for one mode (PR 947/948). A state row
-/// the analyzer-action editor created carries an empty hash: never analysed,
-/// not analysed under other settings. Chromaprint availability invalidates
-/// upward only: gaining it reopens what settled without it, losing it does
-/// not discard what it produced.
+/// `VerifyQueueAsync`'s comparison for one mode (PR 947/948), with
+/// `QueueVerifier.Judge`'s kept results (PR 1197). A state row the
+/// analyzer-action editor created carries an empty hash: never analysed, not
+/// analysed under other settings. Chromaprint availability invalidates upward
+/// only: gaining it reopens what settled without it, losing it does not
+/// discard what it produced. With `KeepExistingAnalysis` on, a state whose
+/// keep hash is current (or is, with Chromaprint available, while the probe
+/// fails) settles too and keeps its hash, and so does one without a keep
+/// hash, which is confirmed under the keep hash with Chromaprint available,
+/// so it still holds once a failed probe recovers. Otherwise a hash these
+/// settings give the other chapter source settles the mode too, flagged for
+/// the chapter source check (`IsOtherSourceHash`, PR 1093), except under a
+/// None action, which re-records at no cost; one recorded with Chromaprint
+/// settles while it is unavailable, unchecked, since the chain could not
+/// reproduce what a check would discard. `recheck` is the re-check request
+/// the pass read.
 fn check_mode(
     c: &IntroSkipperConfig,
     mode: Mode,
     state: Option<&SeasonState>,
     ffmpeg_valid: bool,
+    (season, recheck): (&SeasonInputs, &str),
 ) -> ModeCheck {
     let action = state.map_or(AnalyzerAction::Default, |s| s.action);
     let stored = state
         .map(|s| s.config_hash.as_str())
         .filter(|hash| !hash.is_empty());
-    let mut expected = config_hash::analysis(c, mode, action, ffmpeg_valid);
-    let mut matches = stored == Some(expected.as_str());
-    if !matches
+    let stored_keep = state.and_then(|s| s.keep_hash.as_deref());
+    let keep_of = |available| config_hash::keep(mode, action, available, season, recheck);
+    let keep = keep_of(ffmpeg_valid);
+    let mut expected = config_hash::analysis(c, mode, action, ffmpeg_valid, season);
+    // The keep hash of the hashes the stored one matched (`TryCurrent`).
+    let mut matched_keep = (stored == Some(expected.as_str())).then(|| keep.clone());
+    if matched_keep.is_none()
         && !ffmpeg_valid
         && let Some(stored) = stored
     {
-        let with_chromaprint = config_hash::analysis(c, mode, action, true);
+        let with_chromaprint = config_hash::analysis(c, mode, action, true, season);
         if stored == with_chromaprint {
-            matches = true;
+            matched_keep = Some(keep_of(true));
             expected = with_chromaprint;
+        }
+    }
+    let current = matched_keep.is_some();
+    let (kept, confirm) = match (stored, matched_keep) {
+        (Some(_), Some(current_keep)) => (None, Some(current_keep)),
+        (Some(_), None) if c.keep_existing_analysis => match stored_keep {
+            None => {
+                let available = keep_of(true);
+                (Some(available.clone()), Some(available))
+            }
+            Some(stored_keep) => (
+                (stored_keep == keep || (!ffmpeg_valid && stored_keep == keep_of(true)))
+                    .then(|| stored_keep.to_owned()),
+                None,
+            ),
+        },
+        _ => (None, None),
+    };
+    let mut matches = current || kept.is_some();
+    let mut source_check = None;
+    if !matches
+        && action != AnalyzerAction::None
+        && let Some(stored) = stored
+    {
+        let other = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: !c.use_embedded_chapters_for_analysis,
+            ..c.clone()
+        };
+        if stored == config_hash::analysis(&other, mode, action, ffmpeg_valid, season) {
+            matches = true;
+            source_check = Some(expected.clone());
+        } else if !ffmpeg_valid
+            && stored == config_hash::analysis(&other, mode, action, true, season)
+        {
+            matches = true;
         }
     }
     let reason = match (stored, matches) {
@@ -322,6 +489,26 @@ fn check_mode(
         action,
         stored: stored.unwrap_or_default().to_owned(),
         expected,
+        keep,
+        kept,
+        confirm: confirm.filter(|confirm| stored_keep != Some(confirm.as_str())),
+        source_check,
+    }
+}
+
+/// The configuration and keep hashes a mode's pass records, and stores its
+/// finds under: the stored hash and the keep hash it stands under while it
+/// keeps a result an item still holds, so that result keeps the hashes it was
+/// made and kept under (a re-check, turning the option off, or Chromaprint
+/// returning to a result kept while it failed, then reruns the season's mode
+/// with it), otherwise the `current` hash and the current keep hash. Ferrofin
+/// records a season, where upstream records each episode under its own.
+fn record_hash(check: &ModeCheck, items: &[Item], mode: Mode, current: &str) -> (String, String) {
+    match &check.kept {
+        Some(kept) if items.iter().any(|i| i.get(mode) == EpisodeState::Analyzed) => {
+            (check.stored.clone(), kept.clone())
+        }
+        _ => (current.to_owned(), check.keep.clone()),
     }
 }
 
@@ -374,7 +561,7 @@ fn log_reasons(
                 stored_hash = check.stored,
                 expected_hash = check.expected,
                 chromaprint_available =
-                    if matches!(mode, Mode::Introduction | Mode::Credits | Mode::Recap) {
+                    if config_hash::carries_chromaprint_availability(mode) {
                         if ffmpeg_valid { "true" } else { "false" }
                     } else {
                         "n/a"
@@ -396,9 +583,15 @@ fn log_reasons(
 }
 
 /// `VerifyQueueAsync`'s per-item states: a user-provided segment of a mode
-/// always counts; an automatic one only under the current hash; an analysis
-/// without a result (the item is in the mode's analysed list) only under the
-/// current hash too.
+/// always counts; an automatic one only under the current hash, the season's
+/// and its own (an item that sat out a pass keeps segments of the hash before:
+/// upstream's per-item record); an analysis without a result (the item is in
+/// the mode's analysed list) only under the current hash too. A preview
+/// derived from the credits carries their hash, not Preview's, so only the
+/// list settles it (Analyzed, as it has a segment), and so does a row carrying
+/// no hash: one a restore brought back, which drops the row's hash and
+/// re-arms the item in the list (`RestoreSegmentCoreAsync`), so the next pass
+/// leaves it alone. A None action keeps whatever segments there are.
 fn derive_states(
     item: &mut Item,
     segments: &[StoredSegment],
@@ -407,51 +600,91 @@ fn derive_states(
     checks: &HashMap<Mode, ModeCheck>,
 ) {
     for &mode in modes {
-        let matches = checks.get(&mode).is_some_and(ModeCheck::matches);
+        let check = checks.get(&mode);
+        let matches = check.is_some_and(ModeCheck::matches);
         let of_mode: Vec<&StoredSegment> = segments.iter().filter(|s| s.mode == mode).collect();
-        if !of_mode.is_empty() {
-            if of_mode.iter().any(|s| s.is_user_provided) {
-                item.set(mode, EpisodeState::UserProvided);
-            } else if matches {
-                item.set(mode, EpisodeState::Analyzed);
-            }
-        } else if matches
-            && states
+        let id = item.entry.episode_id;
+        let listed = || {
+            states
                 .get(&mode)
-                .is_some_and(|s| s.episode_ids.contains(&item.entry.episode_id))
+                .is_some_and(|s| s.episode_ids.contains(&id))
+        };
+        let derived = of_mode
+            .iter()
+            .all(|s| s.source == SegmentSource::CreditsDerived);
+        if of_mode.is_empty() {
+            if matches && listed() {
+                item.set(mode, EpisodeState::NoSegments);
+            }
+        } else if of_mode.iter().any(|s| s.is_user_provided) {
+            item.set(mode, EpisodeState::UserProvided);
+        } else if matches
+            && check.is_some_and(|c| {
+                c.action == AnalyzerAction::None
+                    || if derived {
+                        listed()
+                    } else {
+                        of_mode.iter().all(|s| {
+                            s.config_hash == c.stored || (s.config_hash.is_empty() && listed())
+                        })
+                    }
+            })
         {
-            item.set(mode, EpisodeState::NoSegments);
+            item.set(mode, EpisodeState::Analyzed);
         }
     }
 }
 
-/// `ExpandSettledResetModesForDerivedSegments`: an anime preview derived from
-/// the credits is reset with them.
-fn expand_settled(mut modes: Vec<Mode>, anime_preview_from_credits_end: bool) -> Vec<Mode> {
-    if anime_preview_from_credits_end
-        && modes.contains(&Mode::Credits)
-        && !modes.contains(&Mode::Preview)
-    {
-        modes.push(Mode::Preview);
+/// The season's hash inputs as `AnalyzeSeasonAsync` sets them on its
+/// episodes: its overrides, and its preview choice — stored, or before the
+/// preview-setting migration the removed plugin-wide switch's for a season
+/// with an anime episode (`LegacyPreviewFromCreditsEnd`, PR 1180).
+fn season_inputs(
+    overrides: &SeasonOverrides,
+    entries: &[QueuedEpisode],
+    c: &IntroSkipperConfig,
+) -> SeasonInputs {
+    SeasonInputs {
+        analysis_percent: overrides.analysis_percent,
+        analysis_length_limit: overrides.analysis_length_limit,
+        preview_from_credits_end: overrides.preview_from_credits_end.unwrap_or_else(|| {
+            c.anime_preview_from_credits_end
+                && entries.iter().any(|e| e.category == Category::AnimeEpisode)
+        }),
+        subtitle_recap_detection: overrides.subtitle_recap_detection,
+        subtitle_preview_detection: overrides.subtitle_preview_detection,
     }
-    modes
 }
 
-/// `ComputeAnimePreviewFromCredits`: from the end of valid credits to the end
-/// of the episode, unless such a preview is already there.
-fn anime_preview(duration: f64, timestamps: &HashMap<Mode, StoredSegment>) -> Option<(f64, f64)> {
-    let credits = timestamps.get(&Mode::Credits).filter(|c| c.end > 0.0)?;
-    if credits.end >= duration {
-        return None;
-    }
-    if timestamps.get(&Mode::Preview).is_some_and(|p| {
-        p.end > 0.0
-            && (p.start - credits.end).abs() <= ANIME_PREVIEW_TOLERANCE
-            && (p.end - duration).abs() <= ANIME_PREVIEW_TOLERANCE
-    }) {
-        return None;
-    }
-    Some((credits.end, duration))
+/// How many of the `episodes` (id, runtime) have a tail after their last
+/// automatic credits segment of at least the derived preview minimum
+/// (`AnimePreviewDeriver.MinimumDuration`) and at most
+/// `MaximumPreviewDuration` — the count
+/// `RefreshPreviewFromCreditsEndRecommendationAsync` recommends on.
+fn recurring_preview_tails(
+    episodes: &[(Uuid, f64)],
+    segments: &HashMap<Uuid, Vec<StoredSegment>>,
+    c: &IntroSkipperConfig,
+) -> usize {
+    let minimum = f64::from(preview_deriver::minimum_duration(
+        c.minimum_preview_duration,
+    ));
+    let maximum = f64::from(c.maximum_preview_duration);
+    episodes
+        .iter()
+        .filter(|(id, duration)| {
+            let last_credits_end = segments
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.mode == Mode::Credits && !s.is_user_provided)
+                .map(|s| s.end)
+                .reduce(f64::max);
+            *duration > 0.0
+                && last_credits_end
+                    .is_some_and(|end| (minimum..=maximum).contains(&(duration - end)))
+        })
+        .count()
 }
 
 /// `GetMaximumSegmentDuration` (C# `int` truncation kept).
@@ -467,20 +700,552 @@ fn maximum_duration(entry: &QueuedEpisode, mode: Mode, c: &IntroSkipperConfig) -
 }
 
 /// The comparison settings (`GetMinimumRegionDuration`: a recap card's 3 s,
-/// otherwise `MinimumIntroDuration` — for credits too, as upstream). `None`
-/// when nothing can match: upstream rejects a point whose differing bits
-/// exceed `MaximumFingerprintPointDifferences`, so a negative one rejects all.
+/// `MinimumCreditsDuration` for credits (`52daa3a`), otherwise
+/// `MinimumIntroDuration`). `None` when nothing can match: upstream rejects a
+/// point whose differing bits exceed `MaximumFingerprintPointDifferences`, so
+/// a negative one rejects all.
 fn compare_config(c: &IntroSkipperConfig, mode: Mode) -> Option<CompareConfig> {
     Some(CompareConfig {
         inverted_index_shift: c.inverted_index_shift,
         max_bit_diff: u32::try_from(c.maximum_fingerprint_point_differences).ok()?,
         max_time_skip: c.maximum_time_skip,
-        min_region_duration: if mode == Mode::Recap {
-            RECAP_CARD_MINIMUM
-        } else {
-            f64::from(c.minimum_intro_duration)
+        min_region_duration: match mode {
+            Mode::Recap => RECAP_CARD_MINIMUM,
+            Mode::Credits => f64::from(c.minimum_credits_duration),
+            _ => f64::from(c.minimum_intro_duration),
         },
+        max_intro_duration: f64::from(c.maximum_intro_duration),
     })
+}
+
+/// Whether a comparison found no region, or one longer than the mode's
+/// maximum. A real region discarded for its length is logged, so an overlong
+/// opening is not taken for a failed match (PR 1048).
+fn rejected(
+    mode: Mode,
+    items: &[Item],
+    (lhs, rhs): (usize, usize),
+    region: TimeRange,
+    maximum: f64,
+) -> bool {
+    if region.end <= 0.0 {
+        return true;
+    }
+    let too_long = region.duration() > maximum;
+    if too_long {
+        tracing::debug!(
+            ?mode,
+            item_id = %items[rhs].entry.episode_id,
+            compared_with = %items[lhs].entry.episode_id,
+            duration = region.duration(),
+            maximum,
+            "intro skipper: discarding the shared region: it exceeds the maximum"
+        );
+    }
+    too_long
+}
+
+/// `TimeAdjustmentHelper.IsWithinStartSnapThreshold`: a start this close to
+/// the episode start snaps to 0.
+fn snaps_to_start(start: f64, end_snap_threshold: f64) -> bool {
+    start <= end_snap_threshold + EPSILON
+}
+
+/// `ChromaprintAnalyzer.IsBetterCandidate` (PR 955): whether a region found
+/// in a later pair replaces the one kept for the episode. Longer wins, except
+/// in an anchored recap: its candidates share their end, so one whose start
+/// survives the start snap holds the sting after a cold open, and beats one
+/// that snaps to 0:00 however long that is.
+fn is_better(candidate: TimeRange, saved: TimeRange, mode: Mode, c: &IntroSkipperConfig) -> bool {
+    if mode == Mode::Recap && c.anchor_recap_to_cold_open {
+        let snaps = snaps_to_start(candidate.start, c.end_snap_threshold);
+        if snaps != snaps_to_start(saved.start, c.end_snap_threshold) {
+            return !snaps;
+        }
+    }
+    candidate.duration() > saved.duration()
+}
+
+/// Keeps each found region that beats the one kept for its item.
+fn keep_better(
+    found: &mut HashMap<usize, TimeRange>,
+    pair: [(usize, TimeRange); 2],
+    mode: Mode,
+    c: &IntroSkipperConfig,
+) {
+    for (index, range) in pair {
+        if found
+            .get(&index)
+            .is_none_or(|kept| is_better(range, *kept, mode, c))
+        {
+            found.insert(index, range);
+        }
+    }
+}
+
+/// How many episodes, the ones numbered nearest, a credits candidate that
+/// leaves no room for a derived preview is compared with again
+/// (`PreviewVotePartners`), and how many of them must share its credits audio
+/// for their ends to outvote it (`PreviewVoteMinimum`).
+const PREVIEW_VOTE_PARTNERS: usize = 8;
+const PREVIEW_VOTE_MINIMUM: usize = 3;
+
+/// `ChromaprintCandidates`: each compared item's shared region, in file
+/// seconds and in the order the items left the queue; the items still
+/// needing analysis whose print failed; and the items whose credits the
+/// shared-preview vote shortened (`PreviewBoundaryChanges`).
+#[derive(Debug, Default)]
+pub(super) struct ChromaprintMatches {
+    pub found: Vec<(usize, TimeRange)>,
+    pub failures: HashSet<usize>,
+    pub preview_boundaries: HashSet<usize>,
+}
+
+/// One episode of the shared-preview vote: its item index and number, its
+/// print, its maximum credits duration, where its print starts in the file,
+/// where its credits window ends and its hard boundaries on its print's
+/// clock.
+struct VoteEpisode {
+    index: usize,
+    number: i64,
+    print: Arc<Vec<u32>>,
+    maximum: f64,
+    offset: f64,
+    window_end: f64,
+    bounds: Vec<f64>,
+}
+
+/// `ChromaprintAnalyzer.EndBeforeSharedPreviews` (PR 1180): in a season that
+/// derives previews from the credits end, a credits candidate whose tail is
+/// under `minimum_tail` is compared again with up to
+/// [`PREVIEW_VOTE_PARTNERS`] episodes numbered nearest to it. Within a story
+/// arc consecutive episodes can close on the same next-episode preview
+/// music, so their pair matches the ending and the preview as one region to
+/// the end of the file, while the rest of the season shares only the ending.
+/// Each partner whose match overlaps the candidate by at least
+/// `minimum_credits` votes with its match's end; with
+/// [`PREVIEW_VOTE_MINIMUM`] votes the candidate ends at the latest end a
+/// strict majority reach, when that leaves a tail between `minimum_tail` and
+/// `maximum_preview` and at least `minimum_credits` of credits. Only the
+/// prints already made are compared. The items whose candidate moved.
+fn end_before_shared_previews(
+    episodes: &[VoteEpisode],
+    candidates: &mut HashMap<usize, TimeRange>,
+    (minimum_tail, minimum_credits, maximum_preview): (f64, f64, f64),
+    (print, cmp): (PrintMode, &CompareConfig),
+) -> HashSet<usize> {
+    let usable: Vec<&VoteEpisode> = episodes.iter().filter(|e| !e.print.is_empty()).collect();
+    let mut changed = HashSet::new();
+    for episode in &usable {
+        let Some(candidate) = candidates.get(&episode.index).copied() else {
+            continue;
+        };
+        if episode.window_end - candidate.end >= minimum_tail {
+            continue;
+        }
+        let mut partners: Vec<&&VoteEpisode> =
+            usable.iter().filter(|p| p.index != episode.index).collect();
+        partners.sort_by_key(|p| ((p.number - episode.number).abs(), p.number));
+        let mut ends: Vec<f64> = partners
+            .iter()
+            .take(PREVIEW_VOTE_PARTNERS)
+            .filter_map(|partner| {
+                let bounds = (&episode.bounds[..], &partner.bounds[..]);
+                let (shared, _) =
+                    compare_prints(&episode.print, &partner.print, (print, cmp), bounds);
+                let shared = shared.filter(|m| m.end - m.start <= episode.maximum)?;
+                let (start, end) = (shared.start + episode.offset, shared.end + episode.offset);
+                (end.min(candidate.end) - start.max(candidate.start) >= minimum_credits)
+                    .then_some(end)
+            })
+            .collect();
+        if ends.len() < PREVIEW_VOTE_MINIMUM {
+            continue;
+        }
+        // Latest first: the end at n/2 is reached by n/2 + 1 votes.
+        ends.sort_by(|a, b| b.total_cmp(a));
+        let majority = ends[ends.len() / 2];
+        let tail = episode.window_end - majority;
+        if tail >= minimum_tail
+            && tail <= maximum_preview
+            && majority - candidate.start >= minimum_credits
+        {
+            tracing::debug!(
+                shared_end = candidate.end,
+                end = majority,
+                votes = ends.len(),
+                "intro skipper: credits end where most neighbours end their match; the rest is a preview only some share"
+            );
+            candidates.insert(episode.index, TimeRange::new(candidate.start, majority));
+            changed.insert(episode.index);
+        }
+    }
+    changed
+}
+
+/// [`end_before_shared_previews`] over the compared items, off the async
+/// workers: the candidates, some shortened, and the items it shortened.
+async fn vote_shared_previews(
+    items: &[Item],
+    (queue, prints, boundaries): (&[usize], &Prints, &HashMap<usize, Vec<f64>>),
+    mut found: HashMap<usize, TimeRange>,
+    (print, cmp): (PrintMode, CompareConfig),
+    config: &IntroSkipperConfig,
+) -> Result<(HashMap<usize, TimeRange>, HashSet<usize>), ServiceError> {
+    let episodes: Vec<VoteEpisode> = queue
+        .iter()
+        .map(|&index| {
+            let item = &items[index];
+            VoteEpisode {
+                index,
+                number: item.entry.episode_number,
+                print: Arc::clone(&prints[&index]),
+                maximum: maximum_duration(&item.entry, Mode::Credits, config),
+                offset: item.entry.credits_fingerprint_start,
+                window_end: item.fingerprint_range(Mode::Credits).map_or(0.0, |r| r.1),
+                bounds: boundaries.get(&index).cloned().unwrap_or_default(),
+            }
+        })
+        .collect();
+    let limits = (
+        f64::from(preview_deriver::minimum_duration(
+            config.minimum_preview_duration,
+        )),
+        f64::from(config.minimum_credits_duration),
+        f64::from(config.maximum_preview_duration),
+    );
+    tokio::task::spawn_blocking(move || {
+        let changed = end_before_shared_previews(&episodes, &mut found, limits, (print, &cmp));
+        (found, changed)
+    })
+    .await
+    .map_err(|e| ServiceError::backend(e.to_string()))
+}
+
+/// One compared episode of a consensus: its item index, number and id (the
+/// order), its print, its mode's maximum, where its print starts in the file
+/// (the credits window) and its hard boundaries on its print's clock.
+struct ConsensusEpisode {
+    index: usize,
+    number: i64,
+    id: Uuid,
+    print: Arc<Vec<u32>>,
+    maximum: f64,
+    offset: f64,
+    bounds: Vec<f64>,
+}
+
+/// The compared items' prints, by item index.
+type Prints = HashMap<usize, Arc<Vec<u32>>>;
+
+/// An episode's range in whole seconds (`ConsensusRangeKey`, C#'s
+/// `MidpointRounding.AwayFromZero`, as `f64::round`).
+type RangeKey = (usize, i64, i64);
+
+#[allow(clippy::cast_possible_truncation)] // whole seconds of a media file
+fn range_key(index: usize, range: TimeRange) -> RangeKey {
+    (index, range.start.round() as i64, range.end.round() as i64)
+}
+
+/// `ConfirmLocalConsensus` (PR 1099, with PR 1113's minimum): keeps a
+/// season comparison's candidate only when its range belongs to a local
+/// group of matches across enough distinct episodes. Each fingerprinted
+/// episode, in episode order, is compared with the next
+/// [`CONSENSUS_NEIGHBOR_RADIUS`]; a pair whose two regions are valid joins
+/// them, and an episode's ranges that overlap by
+/// [`CONSENSUS_MINIMUM_RANGE_OVERLAP`] of the longer join too. A group needs
+/// `target` episodes (at most the fingerprinted ones); comparably large
+/// groups (half the largest) lower it to the smallest of them, a group of
+/// three quarters of the episodes qualifies at its size, and no group of one
+/// episode does. Returns the confirmed candidates and that minimum.
+fn confirm_local_consensus(
+    episodes: &[ConsensusEpisode],
+    candidates: &HashMap<usize, TimeRange>,
+    target: usize,
+    print: PrintMode,
+    cmp: &CompareConfig,
+) -> (HashMap<usize, TimeRange>, usize) {
+    if candidates.is_empty() {
+        return (HashMap::new(), 0);
+    }
+    let mut ordered: Vec<&ConsensusEpisode> =
+        episodes.iter().filter(|e| !e.print.is_empty()).collect();
+    ordered.sort_by(|a, b| a.number.cmp(&b.number).then(a.id.cmp(&b.id)));
+    let maximum_group = target.min(ordered.len());
+
+    let mut local: HashMap<RangeKey, TimeRange> = HashMap::new();
+    let mut neighbours: HashMap<RangeKey, HashSet<RangeKey>> = HashMap::new();
+    let keep = |local: &mut HashMap<RangeKey, TimeRange>, index: usize, range: TimeRange| {
+        let kept = local.entry(range_key(index, range)).or_insert(range);
+        if range.duration() > kept.duration() {
+            *kept = range;
+        }
+    };
+    let join = |neighbours: &mut HashMap<RangeKey, HashSet<RangeKey>>, a: RangeKey, b: RangeKey| {
+        neighbours.entry(a).or_default().insert(b);
+        neighbours.entry(b).or_default().insert(a);
+    };
+    for (position, left) in ordered.iter().enumerate() {
+        for right in ordered
+            .iter()
+            .skip(position + 1)
+            .take(CONSENSUS_NEIGHBOR_RADIUS)
+        {
+            let bounds = (&left.bounds[..], &right.bounds[..]);
+            let (l, r) = compare_prints(&left.print, &right.print, (print, cmp), bounds);
+            let valid = |range: Option<TimeRange>, e: &ConsensusEpisode| {
+                range
+                    .filter(|x| x.end > 0.0 && x.duration() <= e.maximum)
+                    .map(|x| TimeRange::new(x.start + e.offset, x.end + e.offset))
+            };
+            let (l, r) = (valid(l, left), valid(r, right));
+            if let Some(range) = l {
+                keep(&mut local, left.index, range);
+            }
+            if let Some(range) = r {
+                keep(&mut local, right.index, range);
+            }
+            if let (Some(l), Some(r)) = (l, r) {
+                join(
+                    &mut neighbours,
+                    range_key(left.index, l),
+                    range_key(right.index, r),
+                );
+            }
+        }
+    }
+    // The consensus confirms the season's own picks: it adds no range a
+    // pair found that the season comparison did not choose.
+    for (&index, &range) in candidates {
+        keep(&mut local, index, range);
+    }
+    // Pairs find slightly different ends for one opening; an episode's
+    // ranges that mostly overlap are one, so a longer cold open does not
+    // borrow the support of a shorter intro that starts with it.
+    let mut by_episode: HashMap<usize, Vec<(RangeKey, TimeRange)>> = HashMap::new();
+    for (&key, &range) in &local {
+        by_episode.entry(key.0).or_default().push((key, range));
+    }
+    for ranges in by_episode.values() {
+        for (i, &(a, left)) in ranges.iter().enumerate() {
+            for &(b, right) in &ranges[i + 1..] {
+                let overlap = (left.end.min(right.end) - left.start.max(right.start)).max(0.0);
+                let longer = left.duration().max(right.duration());
+                if longer > 0.0 && overlap / longer >= CONSENSUS_MINIMUM_RANGE_OVERLAP {
+                    join(&mut neighbours, a, b);
+                }
+            }
+        }
+    }
+
+    let groups = connected_groups(&neighbours);
+    let episodes_in = |group: &[RangeKey]| group.iter().map(|k| k.0).collect::<HashSet<_>>().len();
+    let sizes: Vec<usize> = groups.iter().map(|g| episodes_in(g)).collect();
+    let minimum = group_minimum(&sizes, maximum_group, ordered.len());
+    let supported: HashSet<RangeKey> = groups
+        .iter()
+        .zip(&sizes)
+        .filter(|(_, size)| **size >= minimum)
+        .flat_map(|(group, _)| group.iter().copied())
+        .collect();
+    let confirmed = candidates
+        .iter()
+        .filter(|&(&index, &range)| supported.contains(&range_key(index, range)))
+        .map(|(&index, &range)| (index, range))
+        .collect();
+    (confirmed, minimum)
+}
+
+/// The connected groups of ranges the consensus joined.
+fn connected_groups(neighbours: &HashMap<RangeKey, HashSet<RangeKey>>) -> Vec<Vec<RangeKey>> {
+    let mut groups = Vec::new();
+    let mut visited = HashSet::new();
+    for &start in neighbours.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut group = Vec::new();
+        let mut pending = vec![start];
+        while let Some(key) = pending.pop() {
+            group.push(key);
+            for &next in &neighbours[&key] {
+                if visited.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// The episodes a consensus group needs, from the groups' sizes in episodes:
+/// `maximum_group`, lowered to the smallest of several comparable groups
+/// (half the largest or more) and to a group holding three quarters of the
+/// `usable` episodes, and never under [`CONSENSUS_MINIMUM_EPISODES`].
+fn group_minimum(sizes: &[usize], maximum_group: usize, usable: usize) -> usize {
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let comparable: Vec<usize> = sizes
+        .iter()
+        .copied()
+        .filter(|&n| n * 2 >= largest)
+        .collect();
+    let mut minimum = match comparable.iter().min() {
+        Some(&smallest) if comparable.len() > 1 => maximum_group.min(smallest),
+        _ => maximum_group,
+    };
+    let (numerator, denominator) = CONSENSUS_SUPERMAJORITY;
+    if largest >= (usable * numerator).div_ceil(denominator) {
+        minimum = minimum.min(largest);
+    }
+    minimum.max(CONSENSUS_MINIMUM_EPISODES)
+}
+
+/// `FindCandidatesAsync`'s neighbours (`76e0241`, PR 1179): every open
+/// episode is compared with all the episodes numbered next to it, cached or
+/// not. Settled siblings without a cached print are otherwise left out, so
+/// two open episodes far apart (one without a credits chapter, a finale whose
+/// credits chapter story follows) would meet only each other. No cap: which
+/// prints succeed is known only later, and unnumbered episodes all count as
+/// 0. They join `queue` in season order, without duplicates.
+fn add_neighbours(items: &[Item], queue: &mut Vec<usize>, mode: Mode) {
+    let open: Vec<i64> = queue
+        .iter()
+        .filter(|&&i| items[i].needs_analysis(mode))
+        .map(|&i| items[i].entry.episode_number)
+        .collect();
+    let compared: HashSet<usize> = queue.iter().copied().collect();
+    queue.extend((0..items.len()).filter(|i| {
+        !compared.contains(i)
+            && open
+                .iter()
+                .any(|number| (items[*i].entry.episode_number - number).abs() <= 1)
+    }));
+}
+
+/// `ChromaprintAnalyzer.StartSnapSeconds`: a shared region starting this
+/// close to its fingerprint's start starts at it.
+const START_SNAP_SECONDS: f64 = 5.0;
+
+/// `CompareEpisodes` for credits: the shared regions of every alignment
+/// ([`search_inverted_index`]) and the pair [`credits_shared_region`] makes
+/// of them, within `MaximumRegionDuration` (the shorter print's length less
+/// 1 s, the bound the comparison later applies).
+#[allow(clippy::cast_precision_loss)] // a print is far shorter than 2^52 points
+fn compare_credits(
+    lhs: &[u32],
+    rhs: &[u32],
+    cmp: &CompareConfig,
+    boundaries: (&[f64], &[f64]),
+) -> (Option<TimeRange>, Option<TimeRange>) {
+    let (lhs_ranges, rhs_ranges) = search_inverted_index(lhs, rhs, PrintMode::Credits, cmp);
+    let maximum = lhs.len().min(rhs.len()) as f64 * SAMPLE_DURATION - 1.0;
+    credits_shared_region(&lhs_ranges, &rhs_ranges, maximum, boundaries)
+        .map_or((None, None), |(l, r)| (Some(l), Some(r)))
+}
+
+/// `CompareEpisodes`: credits through [`compare_credits`], told the two
+/// prints' hard boundaries, the other modes through the crate's
+/// [`compare_episodes`]. The season comparison, the shared-preview vote and
+/// the consensus all compare this way, as upstream's all call it.
+fn compare_prints(
+    lhs: &[u32],
+    rhs: &[u32],
+    (print, cmp): (PrintMode, &CompareConfig),
+    boundaries: (&[f64], &[f64]),
+) -> (Option<TimeRange>, Option<TimeRange>) {
+    if print == PrintMode::Credits {
+        compare_credits(lhs, rhs, cmp, boundaries)
+    } else {
+        compare_episodes(lhs, rhs, print, cmp)
+    }
+}
+
+/// `SelectSharedRegion` for credits (`4985fa6` PR 1150, `54d4aa1` PR 1154):
+/// the longest pair, picked by its left range, the first on a tie; `None`
+/// when there is none. An end-title sequence whose styled part runs a few
+/// seconds longer in one episode matches on one alignment and the roll after
+/// it on another, so a region of another alignment joins it when it lies past
+/// the same edge of the longest region in both episodes, before its start or
+/// after its end, and lies within the combiner's merge gap of the region
+/// joined so far: the combiner would merge the two were both its candidates.
+/// The side is read against the longest region and the reach against the
+/// joined one, so the order of the alignments does not matter; longer regions
+/// are tried first, which decides only between two joins that fit `maximum`
+/// apart but not together. A join that would pass `maximum` (measured from
+/// the snapped start), or change the hard boundary the combiner caps the
+/// region's start at on either side, is refused. A start within 5 s of the
+/// fingerprint's start then snaps to it.
+///
+/// The ranges are index-aligned pairs from the same shift, on each print's
+/// clock, as are the `boundaries`.
+fn credits_shared_region(
+    lhs: &[TimeRange],
+    rhs: &[TimeRange],
+    maximum: f64,
+    (lhs_bounds, rhs_bounds): (&[f64], &[f64]),
+) -> Option<(TimeRange, TimeRange)> {
+    let count = lhs.len().min(rhs.len());
+    let selected = (0..count).reduce(|selected, i| {
+        if lhs[i].duration() > lhs[selected].duration() {
+            i
+        } else {
+            selected
+        }
+    })?;
+    let (seed_lhs, seed_rhs) = (lhs[selected], rhs[selected]);
+    let (mut joined_lhs, mut joined_rhs) = (seed_lhs, seed_rhs);
+    let mut others: Vec<usize> = (0..count).filter(|&i| i != selected).collect();
+    others.sort_by(|&a, &b| {
+        lhs[b]
+            .duration()
+            .total_cmp(&lhs[a].duration())
+            .then(lhs[a].start.total_cmp(&lhs[b].start))
+    });
+    let snapped = |range: TimeRange| {
+        range.end
+            - if range.start <= START_SNAP_SECONDS {
+                0.0
+            } else {
+                range.start
+            }
+    };
+    // A region joins once, so the passes end.
+    let mut joined = true;
+    while joined {
+        joined = false;
+        for i in others.clone() {
+            let (other_lhs, other_rhs) = (lhs[i], rhs[i]);
+            let before = other_lhs.start < seed_lhs.start
+                && other_rhs.start < seed_rhs.start
+                && credits_combiner::within_merge_gap(other_lhs.end, joined_lhs.start)
+                && credits_combiner::within_merge_gap(other_rhs.end, joined_rhs.start);
+            let after = other_lhs.end > seed_lhs.end
+                && other_rhs.end > seed_rhs.end
+                && credits_combiner::within_merge_gap(joined_lhs.end, other_lhs.start)
+                && credits_combiner::within_merge_gap(joined_rhs.end, other_rhs.start);
+            if !before && !after {
+                continue;
+            }
+            let union =
+                |a: TimeRange, b: TimeRange| TimeRange::new(a.start.min(b.start), a.end.max(b.end));
+            let (l, r) = (union(joined_lhs, other_lhs), union(joined_rhs, other_rhs));
+            if snapped(l).max(snapped(r)) <= maximum
+                && credits_combiner::same_cap(lhs_bounds, l.start, joined_lhs.start)
+                && credits_combiner::same_cap(rhs_bounds, r.start, joined_rhs.start)
+            {
+                (joined_lhs, joined_rhs) = (l, r);
+                others.retain(|&o| o != i);
+                joined = true;
+            }
+        }
+    }
+    for range in [&mut joined_lhs, &mut joined_rhs] {
+        if range.start <= START_SNAP_SECONDS {
+            range.start = 0.0;
+        }
+    }
+    Some((joined_lhs, joined_rhs))
 }
 
 /// `TimeAdjustmentHelper`'s nearest-candidate pick.
@@ -565,7 +1330,7 @@ fn adjust_times(
         };
     }
     let (start_offset, end_offset) = playback_offsets(c, mode);
-    let snap_to_start = start < 0.0 || start <= c.end_snap_threshold + EPSILON;
+    let snap_to_start = start < 0.0 || snaps_to_start(start, c.end_snap_threshold);
     let mut adjusted_start = if snap_to_start {
         0.0
     } else if chapters.is_empty() {
@@ -632,6 +1397,25 @@ fn silence_end(silences: &[(f64, f64)], window: (f64, f64), minimum: f64, end: f
         .map_or(end, |(start, _)| *start)
 }
 
+/// `SameChapters`: start and name are all the analyzers read from a chapter.
+fn same_chapters(first: &[ChapterInfo], second: &[ChapterInfo]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.start_position_ticks == b.start_position_ticks && a.name == b.name)
+}
+
+/// Whether a season's pass ended on a scan that timed out (upstream's
+/// `TimeoutException` caught by `AnalyzeItemsAsync`).
+fn timed_out(err: &ServiceError) -> bool {
+    matches!(
+        err,
+        ServiceError::BackendSource(source)
+            if matches!(source.downcast_ref::<ProcessError>(), Some(ProcessError::TimedOut(_)))
+    )
+}
+
 /// The Chromaprint mode a plugin mode fingerprints as.
 fn print_mode(mode: Mode) -> Option<PrintMode> {
     match mode {
@@ -645,16 +1429,21 @@ fn print_mode(mode: Mode) -> Option<PrintMode> {
 impl DetectSegmentsTask {
     /// `AnalyzeItemsAsync(progress, seasonsToAnalyze)`: the non-excluded items
     /// of each season in the queue (`seasons`), `MaxParallelism` seasons at a
-    /// time; how many items were newly analysed.
+    /// time; how many items were newly analysed, and how many seasons failed.
+    /// A season that fails is logged and skipped, and the pass goes on to the
+    /// others (`TryAnalyzeSeasonAsync`, PR 1028); a scoped pass then fails
+    /// itself (PR 1111).
     ///
     /// The queue is taken whole and filtered in place, so the pass holds one
-    /// copy of it, which shrinks as each season's task ends.
+    /// copy of it, which shrinks as each season's task ends. `recheck` is the
+    /// re-check request, read before `config` (see [`Self::recheck_request`]).
     pub(super) async fn analyze_queue(
         &self,
         mut seasons: Queue,
         config: &IntroSkipperConfig,
+        recheck: &str,
         progress: &TaskProgress,
-    ) -> usize {
+    ) -> (usize, usize) {
         let modes = modes(config);
         seasons.retain_mut(|(_, entries)| {
             entries.retain(|e| !e.is_excluded);
@@ -665,7 +1454,7 @@ impl DetectSegmentsTask {
             tracing::info!(
                 "intro skipper: no libraries selected for analysis (library options › media segment providers)"
             );
-            return 0;
+            return (0, 0);
         }
         let count = seasons.len();
         tracing::info!(seasons = count, "intro skipper: analysis started");
@@ -684,27 +1473,33 @@ impl DetectSegmentsTask {
                 self.analyze_season_queue(
                     season,
                     entries,
-                    config,
+                    (config, recheck),
                     &modes,
                     (progress, &processed, total),
                 )
             })
             .buffer_unordered(parallelism)
-            .fold(0, |sum, n| async move { sum + n })
+            .fold((0, 0), |(sum, failed), (n, ok)| async move {
+                (sum + n, failed + usize::from(!ok))
+            })
             .await
     }
 
-    /// One season of `AnalyzeItemsAsync`. The season's whole share of the
-    /// progress is reported however it ends.
+    /// One season of `AnalyzeItemsAsync` (`TryAnalyzeSeasonAsync`): how many
+    /// items it newly analysed, and whether it did not fail. The season's
+    /// whole share of the progress is reported however it ends.
     async fn analyze_season_queue(
         &self,
         season_id: Uuid,
         entries: Vec<QueuedEpisode>,
-        config: &IntroSkipperConfig,
+        (config, recheck): (&IntroSkipperConfig, &str),
         modes: &[Mode],
         (progress, processed, total): (&TaskProgress, &AtomicUsize, usize),
-    ) -> usize {
+    ) -> (usize, bool) {
         let share = entries.len() * modes.len();
+        let (series, season) = entries.first().map_or_else(Default::default, |e| {
+            (e.series_name.clone(), e.season_number)
+        });
         // Before the season's state is read: a changed file's prune while
         // this runs is applied again after, or the old file's analysis this
         // stores would stand for the new file (gl-1694).
@@ -713,7 +1508,7 @@ impl DetectSegmentsTask {
             watches.push(self.runtime.analyses.watch(entry.episode_id).await);
         }
         let analyzed = self
-            .analyze_season_items(season_id, entries, config, modes)
+            .analyze_season_items(season_id, entries, (config, recheck), modes)
             .await;
         // shortcut: a pass dropped here (a stop it did not answer, shutdown)
         // keeps what it stored after a prune; run this from a drop guard if
@@ -722,7 +1517,13 @@ impl DetectSegmentsTask {
         let done = processed.fetch_add(share, Ordering::Relaxed) + share;
         #[allow(clippy::cast_precision_loss)]
         progress.report(100.0 * done as f64 / total.max(1) as f64);
-        analyzed
+        match analyzed {
+            Ok(analyzed) => (analyzed, true),
+            Err(err) => {
+                tracing::error!(%err, series, season, key = %season_id, "intro skipper: failed to analyze the season; skipping it this pass");
+                (0, false)
+            }
+        }
     }
 
     /// Forgets again each watched episode whose file changed while its season
@@ -746,50 +1547,113 @@ impl DetectSegmentsTask {
         }
     }
 
+    /// `AnalyzeSeasonAsync`: one season's verification, settled reanalysis,
+    /// chapter read and modes; how many items it newly analysed. An error
+    /// fails the season (after what it already stored is published); a scan
+    /// that times out only ends it (upstream catches `TimeoutException`).
+    #[allow(clippy::too_many_lines)] // upstream's `AnalyzeSeasonAsync`, step by step
     async fn analyze_season_items(
         &self,
         season_id: Uuid,
         entries: Vec<QueuedEpisode>,
-        config: &IntroSkipperConfig,
+        (config, recheck): (&IntroSkipperConfig, &str),
         modes: &[Mode],
-    ) -> usize {
+    ) -> Result<usize, ServiceError> {
+        let failed =
+            |what: &str, err: ServiceError| ServiceError::backend(format!("{what}: {err}"));
         let fingerprinter = self.fingerprinter.as_deref();
         let ffmpeg_valid = fingerprinter.is_some();
-        let states = match self.actions.season_states(season_id).await {
-            Ok(states) => states,
-            Err(err) => {
-                tracing::error!(%err, %season_id, "intro skipper: could not read the season state");
-                return 0;
-            }
-        };
-        let mut items = match self
-            .verify_queue(entries, modes, &states, config, ffmpeg_valid)
+        let states = self
+            .actions
+            .season_states(season_id)
             .await
-        {
-            Ok(items) => items,
-            Err(err) => {
-                tracing::error!(%err, %season_id, "intro skipper: could not read the season's segments");
-                return 0;
-            }
-        };
-        if items.is_empty() {
-            return 0;
-        }
+            .map_err(|err| failed("could not read the season state", err))?;
+        let overrides = self
+            .actions
+            .analysis_overrides(season_id)
+            .await
+            .map_err(|err| failed("could not read the season's overrides", err))?;
+        let season = season_inputs(&overrides, &entries, config);
+        // The recommendation reads every episode the season resolved to,
+        // verified or not, as upstream's `season.Episodes`.
+        let resolved: Vec<(Uuid, f64)> =
+            entries.iter().map(|e| (e.episode_id, e.duration)).collect();
+        let recommended = overrides.preview_from_credits_end_recommended;
+        let zero_opted_out = entries
+            .first()
+            .is_some_and(|e| season_zero_opted_out(e, config));
+        let (mut items, checks) = self
+            .verify_queue(
+                entries,
+                modes,
+                &states,
+                config,
+                ffmpeg_valid,
+                (&season, recheck),
+            )
+            .await
+            .map_err(|err| failed("could not verify the season's items", err))?;
+        // `ShouldCreateCreditsDerivedPreview` (PR 1112).
+        let derives_previews = config.scan_preview && season.preview_from_credits_end;
         let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        // A season that creates no derived previews loses the ones it has,
+        // even with nothing to analyse (`fe9ada2`), and a Preview pass of
+        // this one analyses those episodes again.
         let mut update = false;
+        if !derives_previews {
+            let cleared = self
+                .actions
+                .clear_derived_previews(&ids)
+                .await
+                .map_err(|err| failed("could not clear the season's derived previews", err))?;
+            update = !cleared.is_empty();
+            if config.scan_preview && modes.contains(&Mode::Preview) {
+                for item in &mut items {
+                    if cleared.contains(&item.entry.episode_id)
+                        && item.get(Mode::Preview) != EpisodeState::UserProvided
+                    {
+                        item.set(Mode::Preview, EpisodeState::NotAnalyzed);
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            self.recommend_previews(season_id, (&resolved, recommended), config)
+                .await;
+            return Ok(0);
+        }
+        // `ConfirmKeepHashesAsync`: the modes the verification settled under
+        // another keep hash, or none, carry the current one from now on. A
+        // failure fails the season, as upstream's throw does, so the next
+        // pass judges it again.
+        for &mode in modes {
+            let check = &checks[&mode];
+            if let Some(keep) = &check.confirm {
+                self.actions
+                    .confirm_keep_hash(season_id, mode, &check.stored, keep)
+                    .await
+                    .map_err(|err| failed("could not confirm the season's analysis", err))?;
+            }
+        }
+        for item in &mut items {
+            super::queue::season_intro_window(&mut item.entry, &season, config);
+        }
         // A settled season is analysed again from scratch, so segments first
         // derived from part of it are recomputed against all of it (from the
         // cached fingerprints: only the comparison re-runs).
         let mut settled = Vec::new();
-        if is_settled(&items, config, Utc::now()) {
+        let settled_now = is_settled(&items, config, Utc::now());
+        if settled_now {
             settled = settle_modes(&states, &ids, modes, ffmpeg_valid);
             if !settled.is_empty() {
-                let reset = expand_settled(settled.clone(), config.anime_preview_from_credits_end);
+                // A Credits reset never reopens Preview (`c0ce71d`): the
+                // derive after the credits retires a derived preview they no
+                // longer give.
+                let reset = settled.clone();
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
-                if let Err(err) = self.actions.reset_season(season_id, &ids, &reset).await {
-                    tracing::error!(%err, %season_id, "intro skipper: could not reset the settled season");
-                    return 0;
-                }
+                self.reset_settled(season_id, &ids, &reset)
+                    .await
+                    .map_err(|err| failed("could not reset the settled season", err))?;
                 for item in &mut items {
                     for mode in &reset {
                         if item.get(*mode) != EpisodeState::UserProvided {
@@ -801,14 +1665,27 @@ impl DetectSegmentsTask {
                 update = true;
             }
         }
+        // An item whose chapters cannot be read sits out the modes, but the
+        // settled-season record keeps the full set (`ids`), so one failed read
+        // does not reset the season again on the next pass.
+        self.read_chapters(season_id, &mut items, modes, &checks, config)
+            .await
+            .map_err(|err| failed("could not read the season's chapters", err))?;
         let mut analyzed_total = 0;
+        let mut failure = None;
+        let mut ended = false;
         let mut completed = Vec::new();
+        // Read before any mode runs: a mode changes only its own states.
+        let consensus: Vec<Mode> = (modes.iter().copied())
+            .filter(|&m| uses_consensus(config, m, (settled_now, &settled), states.get(&m), &items))
+            .collect();
         for &mode in modes {
+            let of = (mode, &season, consensus.contains(&mode), &checks[&mode]);
             match self
                 .analyze_mode(
                     season_id,
                     &mut items,
-                    mode,
+                    of,
                     &states,
                     config,
                     fingerprinter,
@@ -825,24 +1702,35 @@ impl DetectSegmentsTask {
                 }
                 // Upstream's exception ends the season's pass: nothing more is
                 // recorded, so the season is retried on the next one.
+                Err(err) if timed_out(&err) => {
+                    tracing::warn!(%err, %season_id, ?mode, "intro skipper: an ffmpeg scan timed out during analysis; skipping this season. Raise ScanTimeoutSeconds in the plugin settings if this repeats");
+                    ended = true;
+                    break;
+                }
                 Err(err) => {
-                    tracing::error!(%err, %season_id, ?mode, "intro skipper: analysis failed; the season is retried next pass");
+                    failure = Some(failed(&format!("{mode:?} analysis failed"), err));
                     break;
                 }
             }
         }
-        if update && config.update_media_segments {
-            for &item_id in &ids {
-                if let Err(err) = intro_store::refresh(
-                    self.actions.as_ref(),
-                    self.media_segments.as_ref(),
-                    item_id,
-                )
+        if completed.contains(&Mode::Credits) && derives_previews {
+            let action = states
+                .get(&Mode::Credits)
+                .map_or(AnalyzerAction::Default, |s| s.action);
+            let credits_hash =
+                config_hash::analysis(config, Mode::Credits, action, ffmpeg_valid, &season);
+            match self
+                .refresh_derived_previews(&mut items, &credits_hash, config)
                 .await
-                {
-                    tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
+            {
+                Ok(changed) => update |= changed,
+                Err(err) => {
+                    tracing::warn!(%err, %season_id, "intro skipper: could not derive the previews of a settled season");
                 }
             }
+        }
+        if update && config.update_media_segments {
+            self.publish(&ids).await;
         }
         if !completed.is_empty()
             && let Err(err) = self
@@ -852,13 +1740,116 @@ impl DetectSegmentsTask {
         {
             tracing::warn!(%err, %season_id, "intro skipper: could not record the settled reanalysis");
         }
-        analyzed_total
+        // Upstream's pass returns early for an opted-out Season 0, and a
+        // failure or a timeout escapes it, before the recommendation.
+        if failure.is_none() && !ended && !zero_opted_out {
+            self.recommend_previews(season_id, (&resolved, recommended), config)
+                .await;
+        }
+        failure.map_or(Ok(analyzed_total), Err)
+    }
+
+    /// `RefreshPreviewFromCreditsEndRecommendationAsync` (PR 1180): the
+    /// season is recommended to derive previews when at least three of its
+    /// episodes have a tail after their last automatic credits segment
+    /// between the derived preview minimum and `MaximumPreviewDuration`.
+    /// Advice for the dashboard only: the season's choice is never changed.
+    /// Written only when it differs from the `stored` advice (upstream writes
+    /// it on every pass; here that would be a write per season per pass). A
+    /// failure is logged; the advice waits for the next pass.
+    async fn recommend_previews(
+        &self,
+        season_id: Uuid,
+        (episodes, stored): (&[(Uuid, f64)], bool),
+        config: &IntroSkipperConfig,
+    ) {
+        let ids: Vec<Uuid> = episodes.iter().map(|(id, _)| *id).collect();
+        let segments = match self.actions.segments_of(&ids).await {
+            Ok(segments) => segments,
+            Err(err) => {
+                tracing::warn!(%err, %season_id, "intro skipper: could not read the season's credits for the preview recommendation");
+                return;
+            }
+        };
+        let recommended = recurring_preview_tails(episodes, &segments, config) >= 3;
+        if recommended == stored {
+            return;
+        }
+        if let Err(err) = self
+            .actions
+            .set_preview_recommendation(season_id, recommended)
+            .await
+        {
+            tracing::warn!(%err, %season_id, "intro skipper: could not store the preview recommendation");
+        }
+    }
+
+    /// The settled-season reset: the automatic credits rows stay as
+    /// fallbacks until the credits pass settles each episode, so a failed
+    /// scan does not blank them, and only the mode's analysed list is
+    /// emptied (`c0ce71d`, PR 1096); every other mode loses its automatic
+    /// rows with its list.
+    pub(super) async fn reset_settled(
+        &self,
+        season_id: Uuid,
+        ids: &[Uuid],
+        modes: &[Mode],
+    ) -> Result<(), ServiceError> {
+        let others: Vec<Mode> = modes
+            .iter()
+            .copied()
+            .filter(|m| *m != Mode::Credits)
+            .collect();
+        if !others.is_empty() {
+            self.actions.reset_season(season_id, ids, &others).await?;
+        }
+        if modes.contains(&Mode::Credits) {
+            self.actions
+                .clear_episode_ids(season_id, Some(&[Mode::Credits]))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// After a settled Credits reset, once every mode ran, the previews
+    /// derived from the credits are derived again (`c0ce71d`, PR 1096): with
+    /// every credits result the user's, the Credits mode runs no analyzer and
+    /// derives nothing. A settled episode derives under `credits_hash`; a
+    /// failed or unread one from the automatic credits rows it kept, under
+    /// their hash. Whether anything changed.
+    async fn refresh_derived_previews(
+        &self,
+        items: &mut [Item],
+        credits_hash: &str,
+        config: &IntroSkipperConfig,
+    ) -> Result<bool, ServiceError> {
+        let mut selected = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let keeps_credits = match item.get(Mode::Credits) {
+                EpisodeState::Analyzed | EpisodeState::NoSegments | EpisodeState::UserProvided => {
+                    true
+                }
+                EpisodeState::NotAnalyzed | EpisodeState::AnalysisFailed => self
+                    .actions
+                    .segments(item.entry.episode_id)
+                    .await?
+                    .iter()
+                    .any(|s| s.mode == Mode::Credits && !s.is_user_provided),
+            };
+            if keeps_credits {
+                selected.push(index);
+            }
+        }
+        let minimum = preview_deriver::minimum_duration(config.minimum_preview_duration);
+        self.derive_previews((items, &selected), (credits_hash, minimum), true)
+            .await
     }
 
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
     /// snapshot of the season, and items whose file is gone are dropped when
     /// the pass can act on them: a mode still to analyse, or settled
-    /// reanalysis on.
+    /// reanalysis on. With each mode's comparison, which the chapter source
+    /// check, the keep hash confirmations and the mode's pass read.
     async fn verify_queue(
         &self,
         entries: Vec<QueuedEpisode>,
@@ -866,7 +1857,8 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         ffmpeg_valid: bool,
-    ) -> Result<Vec<Item>, ServiceError> {
+        season: (&SeasonInputs, &str),
+    ) -> Result<(Vec<Item>, HashMap<Mode, ModeCheck>), ServiceError> {
         // The hash depends on the season's action and the mode, not on the
         // episode: compared once per mode.
         let checks: HashMap<Mode, ModeCheck> = modes
@@ -874,7 +1866,7 @@ impl DetectSegmentsTask {
             .map(|&mode| {
                 (
                     mode,
-                    check_mode(config, mode, states.get(&mode), ffmpeg_valid),
+                    check_mode(config, mode, states.get(&mode), ffmpeg_valid, season),
                 )
             })
             .collect();
@@ -891,30 +1883,249 @@ impl DetectSegmentsTask {
                 item
             })
             .collect();
-        // gl-1326: with no mode left to analyse and no settled reanalysis,
-        // the season's pass uses no item, so which files exist changes
-        // nothing; skip the `stat` per file a network library pays for.
+        // gl-1326: with no mode left to analyse, no chapter source check and
+        // no settled reanalysis, the season's pass uses no item, so which
+        // files exist changes nothing; skip the `stat` per file a network
+        // library pays for.
         if !config.reanalyze_settled_seasons
-            && !modes.iter().any(|&mode| has_uncached_work(&items, mode))
+            && !modes.iter().any(|&mode| {
+                has_uncached_work(&items, mode)
+                    || checks.get(&mode).is_some_and(|c| c.source_check.is_some())
+            })
         {
-            return Ok(items);
+            return Ok((items, checks));
+        }
+        // Each item is read again (PR 978, PR 1162): its season may have
+        // waited behind others since the queue was built, and one removed,
+        // replaced or not yet probed meanwhile must not be analysed under a
+        // stale path or runtime.
+        let mut rows = HashMap::new();
+        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
+            let query = ferrofin_traits::options::InternalItemsQuery {
+                item_ids: chunk.to_vec(),
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            };
+            for row in self.library.get_item_list(&query).await? {
+                if let Ok(id) = Uuid::parse_str(&row.id) {
+                    rows.insert(id, row);
+                }
+            }
         }
         let mut verified = Vec::with_capacity(items.len());
-        for item in items {
-            if !tokio::fs::try_exists(&item.entry.path)
-                .await
-                .unwrap_or(false)
-            {
+        for mut item in items {
+            let available = rows
+                .get(&item.entry.episode_id)
+                .is_some_and(|row| super::queue::refresh(&mut item.entry, row, config))
+                && tokio::fs::try_exists(&item.entry.path)
+                    .await
+                    .unwrap_or(false);
+            if !available {
                 tracing::debug!(
                     item = item.entry.name,
-                    "intro skipper: skipping, the file is gone"
+                    "intro skipper: skipping, the file is not found or not probed yet"
                 );
                 continue;
             }
             verified.push(item);
         }
         log_reasons(&verified, modes, &checks, ffmpeg_valid, config);
-        Ok(verified)
+        Ok((verified, checks))
+    }
+
+    /// `ReadChaptersAsync` (fe9e4dc PR 1093): settles the chapter source
+    /// checks, then reads each item's chapters from the chapter source into
+    /// [`Item::chapters`], before any mode runs. A checked item whose two
+    /// sources hold the same chapters keeps its analysis, re-stamped with the
+    /// current hash; one whose sources differ, or whose other source cannot be
+    /// read, is analysed again in that mode. The mode's season state moves to
+    /// the current hash only when no item reopened: otherwise the mode's run
+    /// records it. Beyond the checks, nothing is read unless some mode will run
+    /// an analyzer over the season. An item whose embedded chapters ffprobe
+    /// cannot read sits out the pass: it is dropped from `items`, so no mode
+    /// analyses, writes or records it, and it keeps its rows; it is retried on
+    /// the next pass. A failed read of the server's chapter table is an error,
+    /// which fails the season.
+    async fn read_chapters(
+        &self,
+        season_id: Uuid,
+        items: &mut Vec<Item>,
+        modes: &[Mode],
+        checks: &HashMap<Mode, ModeCheck>,
+        config: &IntroSkipperConfig,
+    ) -> Result<(), ServiceError> {
+        let mut unreadable = HashSet::new();
+        let checked: Vec<(Mode, &ModeCheck, &str)> = modes
+            .iter()
+            .filter_map(|&mode| {
+                let check = checks.get(&mode)?;
+                Some((mode, check, check.source_check.as_deref()?))
+            })
+            .collect();
+        if !checked.is_empty() {
+            self.check_chapter_sources(season_id, items, &checked, config, &mut unreadable)
+                .await?;
+        }
+        let opted_out = items
+            .first()
+            .is_some_and(|i| season_zero_opted_out(&i.entry, config));
+        let analyzer_runs = !opted_out
+            && modes.iter().any(|mode| {
+                checks
+                    .get(mode)
+                    .map_or(AnalyzerAction::Default, |c| c.action)
+                    != AnalyzerAction::None
+                    && has_uncached_work(items, *mode)
+            });
+        if analyzer_runs {
+            for item in items.iter_mut() {
+                if !item.chapters_read
+                    && !unreadable.contains(&item.entry.episode_id)
+                    && !self.read_item_chapters(item, config).await?
+                {
+                    unreadable.insert(item.entry.episode_id);
+                }
+            }
+        }
+        if !unreadable.is_empty() {
+            // Once per season, not per episode (LOGGING.md); upstream warns
+            // per episode.
+            tracing::warn!(
+                %season_id,
+                episodes = unreadable.len(),
+                "intro skipper: embedded chapters could not be read; those episodes are skipped until the next pass"
+            );
+        }
+        items.retain(|i| !unreadable.contains(&i.entry.episode_id));
+        Ok(())
+    }
+
+    /// The chapter source check of [`Self::read_chapters`] over the `checked`
+    /// modes (`(mode, its check, the current hash)`); an item whose chapters
+    /// cannot be read joins `unreadable`.
+    async fn check_chapter_sources(
+        &self,
+        season_id: Uuid,
+        items: &mut [Item],
+        checked: &[(Mode, &ModeCheck, &str)],
+        config: &IntroSkipperConfig,
+        unreadable: &mut HashSet<Uuid>,
+    ) -> Result<(), ServiceError> {
+        let embedded = config.use_embedded_chapters_for_analysis;
+        let (mut kept, mut reopened) = (0, 0);
+        let mut keep: HashMap<Mode, Vec<Uuid>> = HashMap::new();
+        let mut reopens = HashSet::new();
+        for item in items.iter_mut() {
+            // An earlier step of the pass may have reset the mode already.
+            let pending: Vec<Mode> = checked
+                .iter()
+                .map(|(mode, ..)| *mode)
+                .filter(|&mode| {
+                    matches!(
+                        item.get(mode),
+                        EpisodeState::Analyzed | EpisodeState::NoSegments
+                    )
+                })
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let id = item.entry.episode_id;
+            if !self.read_item_chapters(item, config).await? {
+                unreadable.insert(id);
+                continue;
+            }
+            let other = self.source_chapters(&item.entry, !embedded, config).await?;
+            let same = other.is_some_and(|other| same_chapters(&item.chapters, &other));
+            for mode in pending {
+                if same {
+                    keep.entry(mode).or_default().push(id);
+                } else {
+                    item.set(mode, EpisodeState::NotAnalyzed);
+                    reopens.insert(mode);
+                }
+            }
+            if same {
+                kept += 1;
+            } else {
+                reopened += 1;
+            }
+        }
+        let sitting_out: Vec<Uuid> = unreadable.iter().copied().collect();
+        for (mode, check, current) in checked {
+            let ids = keep.remove(mode).unwrap_or_default();
+            let season = (!reopens.contains(mode)).then_some(season_id);
+            // Under the current hash, an item that sat out has analysed
+            // nothing yet. Dropped first: should the re-stamp then fail,
+            // the next pass checks the season again.
+            if season.is_some() && !sitting_out.is_empty() {
+                self.actions
+                    .remove_episode_ids(season, Some(*mode), &sitting_out)
+                    .await?;
+            }
+            if season.is_some() || !ids.is_empty() {
+                self.actions
+                    .restamp_analysis(season, *mode, &ids, &check.stored, current)
+                    .await?;
+            }
+        }
+        if let Some(first) = items.first().map(|i| &i.entry) {
+            tracing::info!(
+                series_name = first.series_name,
+                season_number = first.season_number,
+                %season_id,
+                kept,
+                reopened,
+                "intro skipper: chapter source check: episodes whose two chapter sources agree keep their analysis, the rest are analysed again"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Reads the item's chapters from the chapter source in effect; false when
+    /// ffprobe cannot read its embedded ones.
+    async fn read_item_chapters(
+        &self,
+        item: &mut Item,
+        config: &IntroSkipperConfig,
+    ) -> Result<bool, ServiceError> {
+        let embedded = config.use_embedded_chapters_for_analysis;
+        let Some(chapters) = self.source_chapters(&item.entry, embedded, config).await? else {
+            tracing::debug!(
+                item = item.entry.name,
+                item_id = %item.entry.episode_id,
+                "intro skipper: the episode's embedded chapters could not be read; it is skipped until the next pass"
+            );
+            return Ok(false);
+        };
+        item.chapters = chapters;
+        item.chapters_read = true;
+        Ok(true)
+    }
+
+    /// One chapter source's chapters of the item: the server's chapter table,
+    /// or with `embedded` the file's (`None` when ffprobe cannot read it),
+    /// whose untitled chapters take the server's `ChapterNameValue`.
+    async fn source_chapters(
+        &self,
+        entry: &QueuedEpisode,
+        embedded: bool,
+        config: &IntroSkipperConfig,
+    ) -> Result<Option<Vec<ChapterInfo>>, ServiceError> {
+        if !embedded {
+            return self.chapters.get_chapters(entry.episode_id).await.map(Some);
+        }
+        let format = self
+            .localization
+            .get_server_localized_string("ChapterNameValue");
+        let options = config.process_options();
+        // `TickConversions.FromSeconds(episode.Duration)`.
+        #[allow(clippy::cast_possible_truncation)]
+        let runtime_ticks = (entry.duration * 1e7).round() as i64;
+        Ok(self
+            .ffmpeg
+            .embedded_chapters(&entry.path, runtime_ticks, &format, options)
+            .await)
     }
 
     /// One mode of a season (`AnalyzeItemsAsync(plugin, items, mode)`): how
@@ -923,11 +2134,12 @@ impl DetectSegmentsTask {
     /// `republish` is set when it cleared stored segments, so the season's
     /// published ones follow even when nothing replaces them.
     #[allow(clippy::too_many_arguments)] // the season's state, threaded through
+    #[allow(clippy::too_many_lines)] // upstream's `AnalyzeItemsAsync`, step by step
     async fn analyze_mode(
         &self,
         season_id: Uuid,
         items: &mut [Item],
-        mode: Mode,
+        (mode, season, consensus, check): (Mode, &SeasonInputs, bool, &ModeCheck),
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
@@ -948,7 +2160,8 @@ impl DetectSegmentsTask {
         let action_of = |m: Mode| states.get(&m).map_or(AnalyzerAction::Default, |s| s.action);
         let action = action_of(mode);
         let ffmpeg_valid = fingerprinter.is_some();
-        let hash = config_hash::analysis(config, mode, action, ffmpeg_valid);
+        let current = config_hash::analysis(config, mode, action, ffmpeg_valid, season);
+        let (hash, keep) = record_hash(check, items, mode, &current);
         if action == AnalyzerAction::None {
             tracing::debug!(?mode, %season_id, "intro skipper: mode skipped by the season's analyzer action");
             // The action is part of the hash: record it, or the season
@@ -956,7 +2169,7 @@ impl DetectSegmentsTask {
             // Existing segments stay; another action re-analyses them.
             let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
             self.actions
-                .set_episode_ids(season_id, mode, &ids, &hash)
+                .set_episode_ids(season_id, mode, &ids, &hash, &keep)
                 .await?;
             return Ok(0);
         }
@@ -964,57 +2177,128 @@ impl DetectSegmentsTask {
         for item in items.iter_mut() {
             hash.clone_into(&mut item.config_hash);
         }
-        let automatic: Vec<Uuid> = items
-            .iter()
-            .filter(|i| i.get(mode) != EpisodeState::UserProvided)
-            .map(|i| i.entry.episode_id)
-            .collect();
-        // 12.0's store mirrors this delete into the published segments.
-        *republish |= self
-            .actions
-            .clean_stale_automatic(&automatic, mode, &hash)
-            .await?
-            > 0;
-        for analyzer in analyzer_chain(
-            mode,
-            category,
-            ffmpeg_valid,
-            action,
-            config.prefer_chromaprint,
-        ) {
-            match analyzer {
-                Analyzer::Chromaprint => {
-                    if let Some(fingerprinter) = fingerprinter {
-                        self.chromaprint(items, mode, config, fingerprinter).await?;
+        let mut subtitle_items: Vec<usize> = Vec::new();
+        if mode == Mode::Credits {
+            // `SetCreditsWindowsAsync`: every item of the season, settled
+            // ones too, since the comparison reads their cached prints under
+            // the same window.
+            for item in items.iter_mut() {
+                super::queue::set_credits_window(self.ffmpeg.as_ref(), &mut item.entry, config)
+                    .await;
+            }
+            // The season derives its previews from the credits end, so
+            // credits keep the tail a short preview needs.
+            let derives_preview = season.preview_from_credits_end;
+            // 12.0's store mirrors the pass's stale-row delete into the
+            // published segments.
+            *republish |= self
+                .credits_pass(
+                    items,
+                    (action, &hash),
+                    config,
+                    fingerprinter,
+                    (derives_preview, consensus),
+                )
+                .await?;
+        } else {
+            let subtitle_pattern =
+                config.active_subtitle_pattern(mode, season.subtitle_detection(mode));
+            // Only the items this pass analyses (12.0's `cleanableItems`): one
+            // an earlier pass settled keeps its rows, a kept result's too.
+            // With subtitle detection active the chain cleans up after itself
+            // instead ([`Self::settle_subtitle_outcomes`], `67c224a` PR 1076).
+            let cleanable: Vec<Uuid> = items
+                .iter()
+                .filter(|i| subtitle_pattern.is_none() && i.needs_analysis(mode))
+                .map(|i| i.entry.episode_id)
+                .collect();
+            // 12.0's store mirrors this delete into the published segments.
+            *republish |= self
+                .actions
+                .clean_stale_automatic(&cleanable, mode, &hash)
+                .await?
+                > 0;
+            subtitle_items = (0..items.len())
+                .filter(|&i| subtitle_pattern.is_some() && items[i].needs_analysis(mode))
+                .collect();
+            let chain = (
+                config.prefer_chromaprint,
+                !subtitle_items.is_empty(),
+                config.detect_recap_using_black_frames,
+            );
+            for analyzer in analyzer_chain(mode, category, ffmpeg_valid, action, chain) {
+                match analyzer {
+                    Analyzer::Chromaprint => {
+                        if let Some(fingerprinter) = fingerprinter {
+                            self.chromaprint(items, (mode, consensus), config, fingerprinter)
+                                .await?;
+                        }
+                    }
+                    Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
+                    Analyzer::Subtitle => {
+                        if let Some(expression) = subtitle_pattern {
+                            self.subtitle_analyzer(items, mode, expression, config)
+                                .await?;
+                        }
+                    }
+                    Analyzer::RecapBlackFrame => {
+                        self.recap_black_frame_analyzer(items, config).await?;
                     }
                 }
-                Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
-                Analyzer::BlackFrame if config.use_alternative_black_frame_analyzer => {
-                    self.credit_scene_analyzer(items, config).await?;
-                }
-                Analyzer::BlackFrame => self.black_frame_analyzer(items, config).await?,
+            }
+            if !subtitle_items.is_empty() {
+                *republish |= self
+                    .settle_subtitle_outcomes(items, &subtitle_items, mode, &hash)
+                    .await?;
             }
         }
-        if mode == Mode::Credits
-            && category == Category::AnimeEpisode
-            && config.anime_preview_from_credits_end
+        // `ShouldCreateCreditsDerivedPreview`: the season's choice, any
+        // category (PR 995), and only while previews are scanned (PR 1112).
+        // Derived after the credits settle, and in the Preview mode for the
+        // episodes no preview analyzer settled: a season whose credits are
+        // all the user's never runs the credits pass.
+        if config.scan_preview
+            && season.preview_from_credits_end
+            && matches!(mode, Mode::Credits | Mode::Preview)
         {
-            // Stored under the Preview mode's hash, not the Credits one
-            // upstream uses: Preview's own stale-segment cleanup (it runs
-            // next, `ScanPreview` being on by default) deletes a preview
-            // under any other hash, after which the analysed credits never
-            // recreate it — an upstream bug not ported.
-            let preview_hash = config_hash::analysis(
-                config,
-                Mode::Preview,
-                action_of(Mode::Preview),
-                ffmpeg_valid,
-            );
-            self.anime_previews(items, &preview_hash).await?;
+            // The current Credits hash, a kept one's too (upstream's
+            // `creditsHashes`): it stands only for a user's credits, whose
+            // rows carry none.
+            let credits_hash = if mode == Mode::Credits {
+                current.clone()
+            } else {
+                let credits = action_of(Mode::Credits);
+                config_hash::analysis(config, Mode::Credits, credits, ffmpeg_valid, season)
+            };
+            // Subtitle detection in the Preview mode later in this pass can
+            // still supersede the derived preview, so the derive after
+            // Credits leaves the Preview state to it.
+            let subtitle_preview = season.subtitle_detection(Mode::Preview);
+            let subtitle_preview_will_run = config
+                .active_subtitle_pattern(Mode::Preview, subtitle_preview)
+                .is_some();
+            let settle = mode != Mode::Credits || !subtitle_preview_will_run;
+            *republish |= self
+                .derive_after_mode(items, (mode, &credits_hash), settle, config)
+                .await?;
         }
-        let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        if !subtitle_items.is_empty() {
+            self.unrecord_unresolved(items, &subtitle_items, mode, &hash)
+                .await?;
+        }
+        // `GetPersistableEpisodeIds`: a failed item stays unrecorded, so the
+        // next pass analyses it again instead of taking it for "no segments".
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| i.get(mode) != EpisodeState::AnalysisFailed)
+            .map(|i| i.entry.episode_id)
+            .collect();
+        let failed = items.len() - ids.len();
+        if failed > 0 {
+            tracing::warn!(?mode, %season_id, failed, "intro skipper: analysis failed for some episodes; they are analysed again on the next pass");
+        }
         self.actions
-            .set_episode_ids(season_id, mode, &ids, &hash)
+            .set_episode_ids(season_id, mode, &ids, &hash, &keep)
             .await?;
         Ok(total
             - items
@@ -1023,26 +2307,110 @@ impl DetectSegmentsTask {
                 .count())
     }
 
-    /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: fingerprint the items still
-    /// needing analysis (and analysed ones whose prints are cached), then walk
-    /// them as a queue — each compared with the rest until its first valid
-    /// match — keeping each episode's longest shared region, adjusted and
-    /// stored as it leaves the queue.
+    /// The derive after a mode (`AnalyzeItemsAsync`): after Credits, of the
+    /// episodes whose credits settled, settling their Preview with `settle`;
+    /// in the Preview mode, of those no preview analyzer settled, under the
+    /// season's Credits hash. Whether anything changed.
+    async fn derive_after_mode(
+        &self,
+        items: &mut [Item],
+        (mode, credits_hash): (Mode, &str),
+        settle: bool,
+        config: &IntroSkipperConfig,
+    ) -> Result<bool, ServiceError> {
+        let states = if mode == Mode::Credits {
+            [
+                EpisodeState::Analyzed,
+                EpisodeState::NoSegments,
+                EpisodeState::UserProvided,
+            ]
+        } else {
+            [
+                EpisodeState::NotAnalyzed,
+                EpisodeState::NoSegments,
+                EpisodeState::AnalysisFailed,
+            ]
+        };
+        let selected: Vec<usize> = (0..items.len())
+            .filter(|&i| states.contains(&items[i].get(mode)))
+            .collect();
+        let minimum = preview_deriver::minimum_duration(config.minimum_preview_duration);
+        self.derive_previews((items, &selected), (credits_hash, minimum), settle)
+            .await
+    }
+
+    /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: the shared regions
+    /// ([`Self::chromaprint_matches`]) adjusted and stored, except on an
+    /// analysed item holding a segment of the mode from another source (PR
+    /// 1108), which keeps it; the items whose print failed left failed.
     async fn chromaprint(
         &self,
         items: &mut [Item],
-        mode: Mode,
+        (mode, consensus): (Mode, bool),
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
     ) -> Result<(), ServiceError> {
+        let ChromaprintMatches {
+            found, failures, ..
+        } = self
+            .chromaprint_matches(
+                items,
+                (mode, consensus, false),
+                config,
+                fingerprinter,
+                &HashMap::new(),
+            )
+            .await?;
+        for index in failures {
+            items[index].set(mode, EpisodeState::AnalysisFailed);
+        }
+        for (index, range) in found {
+            if self.settled_by_another_source(&items[index], mode).await? {
+                continue;
+            }
+            let found = (range.start, range.end);
+            let source = SegmentSource::Chromaprint;
+            self.store_found(&mut items[index], mode, found, config, false, source)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// `ChromaprintAnalyzer.FindCandidatesAsync` (`a3428a9`, PR 958):
+    /// fingerprint the items still needing analysis (and analysed ones whose
+    /// prints are cached), with every episode numbered next to one of those
+    /// still needing it (`76e0241`, PR 1179), then walk them as a queue —
+    /// each compared with the rest until its first valid match (an anchored
+    /// recap with all of them, PR 955) — keeping each episode's best shared
+    /// region ([`is_better`], in file seconds), in the order the items leave
+    /// the queue, without adjusting or storing. A credits region joins the
+    /// regions of other alignments ([`credits_shared_region`]) without moving
+    /// its start back across one of the item's `boundaries` (by item index,
+    /// on its fingerprint's clock), in every comparison here. With
+    /// `consensus`, a settled season's intros and credits keep only the
+    /// regions their neighbours share ([`confirm_local_consensus`], PR 1099);
+    /// before it, with `derives_preview`, credits that leave no room for a
+    /// derived preview are put to a vote ([`end_before_shared_previews`]).
+    /// Also the items still needing analysis whose print failed, their state
+    /// left to the caller, and the items the vote shortened.
+    #[allow(clippy::too_many_lines)] // upstream's `FindCandidatesAsync`, step by step
+    pub(super) async fn chromaprint_matches(
+        &self,
+        items: &[Item],
+        (mode, consensus, derives_preview): (Mode, bool, bool),
+        config: &IntroSkipperConfig,
+        fingerprinter: &dyn Fingerprinter,
+        boundaries: &HashMap<usize, Vec<f64>>,
+    ) -> Result<ChromaprintMatches, ServiceError> {
+        let none = || Ok(ChromaprintMatches::default());
         let Some(print) = print_mode(mode) else {
-            return Ok(());
+            return none();
         };
         let mut queue: Vec<usize> = Vec::new();
         for (index, item) in items.iter().enumerate() {
             if item.needs_analysis(mode)
                 || (item.get(mode) == EpisodeState::Analyzed
-                    && self.has_cached_print(item, mode, config).await)
+                    && self.has_cached_print(item, mode).await)
             {
                 queue.push(index);
             }
@@ -1052,42 +2420,39 @@ impl DetectSegmentsTask {
                 .iter()
                 .all(|&i| items[i].get(mode) == EpisodeState::Analyzed)
         {
-            return Ok(());
+            return none();
         }
         let Some(cmp) = compare_config(config, mode) else {
-            return Ok(());
+            return none();
         };
-        // At least two prints: a lone episode is compared with its neighbours.
-        if let [lone] = queue[..] {
-            let number = items[lone].entry.episode_number;
-            queue.extend(
-                (0..items.len())
-                    .filter(|&i| i != lone && (items[i].entry.episode_number - number).abs() <= 1),
-            );
-        }
-        let prints = self
-            .prints(items, &queue, mode, print, fingerprinter, config)
+        add_neighbours(items, &mut queue, mode);
+        let (prints, failures) = self
+            .prints(items, &queue, (mode, print), fingerprinter, config)
             .await;
         let mut found: HashMap<usize, TimeRange> = HashMap::new();
         let mut recap_frames = HashMap::new();
-        while !queue.is_empty() {
-            let current = queue.remove(0);
-            for &remaining in &queue {
+        for (position, &current) in queue.iter().enumerate() {
+            for &remaining in &queue[position + 1..] {
                 // CPU-bound: off the async workers, so parallel seasons
                 // compare in parallel.
                 let (lhs, rhs) = (
                     Arc::clone(&prints[&current]),
                     Arc::clone(&prints[&remaining]),
                 );
-                let (lhs, rhs) =
-                    tokio::task::spawn_blocking(move || compare_episodes(&lhs, &rhs, print, &cmp))
-                        .await
-                        .map_err(|e| ServiceError::backend(e.to_string()))?;
+                let bounds = (
+                    boundaries.get(&current).cloned().unwrap_or_default(),
+                    boundaries.get(&remaining).cloned().unwrap_or_default(),
+                );
+                let (lhs, rhs) = tokio::task::spawn_blocking(move || {
+                    compare_prints(&lhs, &rhs, (print, &cmp), (&bounds.0, &bounds.1))
+                })
+                .await
+                .map_err(|e| ServiceError::backend(e.to_string()))?;
                 let (Some(mut lhs), Some(mut rhs)) = (lhs, rhs) else {
                     continue;
                 };
                 let maximum = maximum_duration(&items[remaining].entry, mode, config);
-                if rhs.end <= 0.0 || rhs.duration() > maximum {
+                if rejected(mode, items, (current, remaining), rhs, maximum) {
                     continue;
                 }
                 // A shared recap card is the recap's start; its end is the
@@ -1115,107 +2480,169 @@ impl DetectSegmentsTask {
                     lhs = TimeRange::new(lhs.start + l, lhs.end + l);
                     rhs = TimeRange::new(rhs.start + r, rhs.end + r);
                 }
-                for (index, range) in [(current, lhs), (remaining, rhs)] {
-                    if found
-                        .get(&index)
-                        .is_none_or(|kept| range.duration() > kept.duration())
-                    {
-                        found.insert(index, range);
-                    }
+                keep_better(&mut found, [(current, lhs), (remaining, rhs)], mode, config);
+                // An anchored recap keeps comparing: the first pair may share
+                // an opening logo at 0:00, a later one the sting after the
+                // cold open, which `is_better` prefers.
+                if mode != Mode::Recap || !config.anchor_recap_to_cold_open {
+                    break;
                 }
-                break;
-            }
-            if let Some(range) = found.get(&current).copied() {
-                let snap_to_chapters = config.adjust_intro_based_on_chapters;
-                self.store_found(
-                    &mut items[current],
-                    mode,
-                    (range.start, range.end),
-                    config,
-                    snap_to_chapters,
-                    SegmentSource::Chromaprint,
-                )
-                .await?;
             }
         }
-        Ok(())
+        // Before the consensus, so it confirms the voted range.
+        let mut preview_boundaries = HashSet::new();
+        if derives_preview && mode == Mode::Credits {
+            (found, preview_boundaries) = vote_shared_previews(
+                items,
+                (&queue, &prints, boundaries),
+                found,
+                (print, cmp),
+                config,
+            )
+            .await?;
+        }
+        if consensus && matches!(mode, Mode::Introduction | Mode::Credits) {
+            found = self
+                .consensus(
+                    items,
+                    &queue,
+                    (&prints, &found, boundaries),
+                    (mode, print, cmp),
+                    config,
+                )
+                .await?;
+        }
+        // An item's region is final once it leaves the queue.
+        let found = queue
+            .iter()
+            .filter_map(|&index| found.get(&index).map(|range| (index, *range)))
+            .collect();
+        Ok(ChromaprintMatches {
+            found,
+            failures,
+            preview_boundaries,
+        })
+    }
+
+    /// Whether Chromaprint leaves an analysed item alone (`34a9647`, PR
+    /// 1108): a settled sibling is re-derived only from a Chromaprint result;
+    /// one holding a segment of the mode from another source keeps it, and
+    /// was compared only for its print.
+    async fn settled_by_another_source(
+        &self,
+        item: &Item,
+        mode: Mode,
+    ) -> Result<bool, ServiceError> {
+        if item.needs_analysis(mode) {
+            return Ok(false);
+        }
+        let segments = self.actions.segments(item.entry.episode_id).await?;
+        Ok(segments
+            .iter()
+            .any(|s| s.mode == mode && s.source != SegmentSource::Chromaprint))
+    }
+
+    /// [`confirm_local_consensus`] over the compared items, off the async
+    /// workers (it compares up to two pairs per episode); the candidates it
+    /// removes are logged.
+    async fn consensus(
+        &self,
+        items: &[Item],
+        queue: &[usize],
+        (prints, found, boundaries): (
+            &Prints,
+            &HashMap<usize, TimeRange>,
+            &HashMap<usize, Vec<f64>>,
+        ),
+        (mode, print, cmp): (Mode, PrintMode, CompareConfig),
+        config: &IntroSkipperConfig,
+    ) -> Result<HashMap<usize, TimeRange>, ServiceError> {
+        let episodes: Vec<ConsensusEpisode> = queue
+            .iter()
+            .map(|&index| {
+                let entry = &items[index].entry;
+                ConsensusEpisode {
+                    index,
+                    number: entry.episode_number,
+                    id: entry.episode_id,
+                    print: Arc::clone(&prints[&index]),
+                    maximum: maximum_duration(entry, mode, config),
+                    offset: if mode == Mode::Credits {
+                        entry.credits_fingerprint_start
+                    } else {
+                        0.0
+                    },
+                    bounds: boundaries.get(&index).cloned().unwrap_or_default(),
+                }
+            })
+            .collect();
+        let candidates = found.clone();
+        let target = usize::try_from(config.settled_consensus_episodes()).unwrap_or(1);
+        let (confirmed, minimum) = tokio::task::spawn_blocking(move || {
+            confirm_local_consensus(&episodes, &candidates, target, print, &cmp)
+        })
+        .await
+        .map_err(|e| ServiceError::backend(e.to_string()))?;
+        let removed = found.len() - confirmed.len();
+        if removed > 0 {
+            tracing::debug!(
+                ?mode,
+                removed,
+                minimum,
+                confirmed = confirmed.len(),
+                "intro skipper: the Chromaprint consensus removed candidates no local group of episodes supports"
+            );
+        }
+        Ok(confirmed)
     }
 
     /// The queued items' prints for `mode` (cached on disk); a failed one is
-    /// empty, as upstream falls back to `[]`.
+    /// empty, as upstream falls back to `[]`, and an item it was to analyse
+    /// is reported failed. A completed neighbour, queued only to be compared
+    /// with, keeps its result.
     async fn prints(
         &self,
         items: &[Item],
         queue: &[usize],
-        mode: Mode,
-        print: PrintMode,
+        (mode, print): (Mode, PrintMode),
         fingerprinter: &dyn Fingerprinter,
         config: &IntroSkipperConfig,
-    ) -> HashMap<usize, Arc<Vec<u32>>> {
+    ) -> (HashMap<usize, Arc<Vec<u32>>>, HashSet<usize>) {
         let mut prints = HashMap::new();
+        let mut failures = HashSet::new();
         for &index in queue {
             let item = &items[index];
             let fingerprint = match item.fingerprint_range(mode) {
-                Some((start, end)) => self
-                    .fingerprint_cached(&item.entry, (start, end), print, fingerprinter, config)
+                Some((start, end)) => match self
+                    .fingerprint_cached(item, (start, end), print, fingerprinter, config)
                     .await
-                    .unwrap_or_else(|err| {
-                        // Upstream's FingerprintException message, never ffmpeg's
-                        // words, which name the file. shortcut: a spawn failure
-                        // reads "malformed" too; gl-2114 adds "timed out".
+                {
+                    Ok(fingerprint) => fingerprint,
+                    Err(err) => {
+                        // Upstream's FingerprintException message, never
+                        // ffmpeg's words, which name the file. A failure to
+                        // start it, which upstream lets fail the season,
+                        // reads "malformed" too.
+                        let what = match err {
+                            ProcessError::TimedOut(_) => "chromaprint fingerprinting timed out",
+                            ProcessError::Failed(_) => "chromaprint output was malformed",
+                        };
                         self.runtime.record_fingerprint_failure(format!(
-                            "{}: chromaprint output was malformed",
+                            "{}: {what}",
                             item.entry.episode_id.simple()
                         ));
                         tracing::debug!(%err, path = %ferrofin_util::source_url::redact_url(&item.entry.path), ?mode, "intro skipper: fingerprint failed — no segment for this window");
+                        if item.needs_analysis(mode) {
+                            failures.insert(index);
+                        }
                         Vec::new()
-                    }),
+                    }
+                },
                 None => Vec::new(),
             };
             prints.insert(index, Arc::new(fingerprint));
         }
-        prints
-    }
-
-    /// `CreateAnimePreviewFromCreditsAsync` (under the Preview hash, see the
-    /// caller).
-    async fn anime_previews(
-        &self,
-        items: &mut [Item],
-        preview_hash: &str,
-    ) -> Result<(), ServiceError> {
-        for item in items.iter_mut() {
-            let id = item.entry.episode_id;
-            let segments = self.actions.segments(id).await?;
-            if segments
-                .iter()
-                .any(|s| s.mode == Mode::Preview && s.is_user_provided)
-            {
-                continue;
-            }
-            let Some((start, end)) =
-                anime_preview(item.entry.duration, &intro_store::timestamps(&segments))
-            else {
-                continue;
-            };
-            // A higher-ranked preview (a chapter's) or a deleted range refuses it.
-            let stored = self
-                .actions
-                .update_timestamp(StoredSegment {
-                    item_id: id,
-                    mode: Mode::Preview,
-                    start,
-                    end,
-                    is_user_provided: false,
-                    source: SegmentSource::CreditsDerived,
-                    config_hash: preview_hash.to_owned(),
-                })
-                .await?;
-            if stored {
-                item.set(Mode::Preview, EpisodeState::Analyzed);
-            }
-        }
-        Ok(())
+        (prints, failures)
     }
 
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
@@ -1223,19 +2650,31 @@ impl DetectSegmentsTask {
     /// analysed when the store takes it ([`Self::store_segment`]). A range
     /// the adjustment leaves empty deletes the item's automatic segment of
     /// the mode instead (republishing the item, with `UpdateMediaSegments`)
-    /// and marks it as having none.
+    /// and marks it as having none. `chapter_sourced`: the range comes from
+    /// chapter marks (8b861eb PR 1118).
+    ///
+    /// An adjustment that fails (a keyframe scan that timed out) fails only
+    /// this item, retried next pass, as the Chromaprint and chapter
+    /// analyzers' catches do (`b9347eb`).
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
         mode: Mode,
         found: (f64, f64),
         config: &IntroSkipperConfig,
-        snap_to_chapters: bool,
+        chapter_sourced: bool,
         source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        let (start, end) = self
-            .adjust_intro_times(&item.entry, mode, found, config, snap_to_chapters)
-            .await;
+        let (start, end) = match self
+            .adjust_intro_times(item, mode, found, config, chapter_sourced)
+            .await
+        {
+            Ok(adjusted) => adjusted,
+            Err(err) => {
+                item.failed(mode, &err);
+                return Ok(());
+            }
+        };
         if intro_store::is_valid(start, end) {
             return self.store_segment(item, mode, (start, end), source).await;
         }
@@ -1252,14 +2691,23 @@ impl DetectSegmentsTask {
         let item_id = item.entry.episode_id;
         self.actions.delete_automatic(item_id, mode).await?;
         item.set(mode, EpisodeState::NoSegments);
-        if config.update_media_segments
-            && let Err(err) =
-                intro_store::refresh(self.actions.as_ref(), self.media_segments.as_ref(), item_id)
-                    .await
-        {
-            tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
+        if config.update_media_segments {
+            self.publish(&[item_id]).await;
         }
         Ok(())
+    }
+
+    /// The items' segments published to `MediaSegments` again; a failure is
+    /// logged and the rest are still published.
+    async fn publish(&self, ids: &[Uuid]) {
+        for &item_id in ids {
+            if let Err(err) =
+                intro_store::refresh(self.actions.as_ref(), self.media_segments.as_ref(), item_id)
+                    .await
+            {
+                tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
+            }
+        }
     }
 
     /// A find stored as it is, under the mode's hash with its `source`, and
@@ -1296,26 +2744,36 @@ impl DetectSegmentsTask {
     /// to the episode end moved to the next silence (`AdjustIntroBasedOnSilence`)
     /// and to the nearest keyframe (`SnapToKeyframe`) within the window. A
     /// failed detection leaves the end where it is — for keyframes a
-    /// deliberate divergence: upstream's spawn failure there escapes the
-    /// analyzer and fails the season, over a refinement.
-    async fn adjust_intro_times(
+    /// deliberate divergence: upstream fails the episode there (`b9347eb`),
+    /// over a refinement. A keyframe scan that timed out is the error, as
+    /// upstream's `TimeoutException`.
+    ///
+    /// A `chapter_sourced` range sits on authored marks (8b861eb PR 1118): it
+    /// takes the offsets and the snaps to the episode start and end, but no
+    /// chapter, silence or keyframe snap. Otherwise chapter snapping follows
+    /// `AdjustIntroBasedOnChapters`.
+    pub(super) async fn adjust_intro_times(
         &self,
-        entry: &QueuedEpisode,
+        item: &Item,
         mode: Mode,
         original: (f64, f64),
         config: &IntroSkipperConfig,
-        use_chapters: bool,
-    ) -> (f64, f64) {
-        let chapters = if use_chapters {
-            self.chapter_starts(entry.episode_id).await
+        chapter_sourced: bool,
+    ) -> Result<(f64, f64), ProcessError> {
+        let entry = &item.entry;
+        let chapters: Vec<f64> = if !chapter_sourced && config.adjust_intro_based_on_chapters {
+            item.chapters
+                .iter()
+                .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
+                .collect()
         } else {
             Vec::new()
         };
         let adjusted = adjust_times(config, mode, entry.duration, &chapters, original);
-        let Some(window) = adjusted.window else {
-            return (adjusted.start, adjusted.end);
+        let Some(window) = adjusted.window.filter(|_| !chapter_sourced) else {
+            return Ok((adjusted.start, adjusted.end));
         };
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = config.process_options();
         let mut end = adjusted.end;
         if config.adjust_intro_based_on_silence {
             match self.silences(entry, mode, window, config, options).await {
@@ -1335,47 +2793,31 @@ impl DetectSegmentsTask {
         if config.snap_to_keyframe {
             match self.keyframes(entry, mode, window, config, options).await {
                 Ok(keyframes) => end = nearest(keyframes.into_iter(), end),
+                Err(err @ ProcessError::TimedOut(_)) => return Err(err),
                 Err(err) => {
                     tracing::debug!(%err, item = entry.name, "intro skipper: keyframe detection failed");
                 }
             }
         }
-        (adjusted.start, end)
+        Ok((adjusted.start, end))
     }
 
-    /// The item's chapter starts (seconds).
-    async fn chapter_starts(&self, item_id: Uuid) -> Vec<f64> {
-        self.item_chapters(item_id)
-            .await
-            .iter()
-            .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
-            .collect()
-    }
-
-    /// The item's chapters; none when they cannot be read.
-    pub(super) async fn item_chapters(&self, item_id: Uuid) -> Vec<ChapterInfo> {
-        self.chapters
-            .get_chapters(item_id)
-            .await
-            .inspect_err(
-                |err| tracing::debug!(%err, %item_id, "intro skipper: chapters unreadable"),
-            )
-            .unwrap_or_default()
-    }
-
-    /// `HasCachedFingerprint`: with `CacheFingerprints`, the window's print is
-    /// on disk.
-    async fn has_cached_print(&self, item: &Item, mode: Mode, config: &IntroSkipperConfig) -> bool {
+    /// `HasCachedFingerprint`: the window's print is on disk, under the key
+    /// it shares (a recap's is the introduction's) or one an older version
+    /// wrote under its own (PR 954). A print of any
+    /// stream counts: whether it is still the item's audio is decided when it
+    /// is read, and a mismatch costs one fresh print, not the item's place in
+    /// the comparison (PR 971).
+    async fn has_cached_print(&self, item: &Item, mode: Mode) -> bool {
         let (Some((start, end)), Some(print)) = (item.fingerprint_range(mode), print_mode(mode))
         else {
             return false;
         };
-        if !config.cache_fingerprints {
-            return false;
-        }
-        tokio::fs::try_exists(self.print_path(item.entry.episode_id, start, end, print))
-            .await
-            .unwrap_or(false)
+        let exists =
+            |key| tokio::fs::try_exists(self.print_path(item.entry.episode_id, start, end, key));
+        let shared = super::fingerprint_cache_mode(print);
+        exists(shared).await.unwrap_or(false)
+            || (shared != print && exists(print).await.unwrap_or(false))
     }
 }
 
@@ -1449,46 +2891,122 @@ mod tests {
 
     #[test]
     fn the_chain_follows_analyze_items_async() {
-        use Analyzer::{BlackFrame as B, Chapter as C, Chromaprint as P};
+        use Analyzer::{Chapter as C, Chromaprint as P, RecapBlackFrame as R, Subtitle as S};
         use Category::{AnimeEpisode, Episode, Movie};
         let d = AnalyzerAction::Default;
+        let plain = (false, false, false);
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Episode, true, d, false),
+            analyzer_chain(Mode::Introduction, Episode, true, d, plain),
             [C, P]
         );
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Movie, true, d, false),
+            analyzer_chain(Mode::Recap, AnimeEpisode, true, d, plain),
+            [C, P]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Introduction, Movie, true, d, plain),
             [C]
         );
+        assert_eq!(analyzer_chain(Mode::Preview, Episode, true, d, plain), [C]);
+        // Promotion: PreferChromaprint, and the action over it.
         assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, false),
-            [C, B, P]
-        );
-        assert_eq!(
-            analyzer_chain(Mode::Credits, AnimeEpisode, true, d, false),
-            [C, P, B]
-        );
-        assert_eq!(analyzer_chain(Mode::Credits, Movie, true, d, false), [C, B]);
-        assert_eq!(analyzer_chain(Mode::Preview, Episode, true, d, false), [C]);
-        // Promotion: the action wins over PreferChromaprint.
-        assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, true),
-            [P, C, B]
+            analyzer_chain(Mode::Introduction, Episode, true, d, (true, false, false)),
+            [P, C]
         );
         assert_eq!(
             analyzer_chain(
-                Mode::Credits,
+                Mode::Introduction,
                 Episode,
                 true,
-                AnalyzerAction::BlackFrame,
-                true
+                AnalyzerAction::Chapter,
+                (true, false, false)
             ),
-            [B, C, P]
+            [C, P]
         );
         assert_eq!(
-            analyzer_chain(Mode::Introduction, Episode, false, d, true),
+            analyzer_chain(Mode::Introduction, Episode, false, d, (true, false, false)),
             [C]
         );
+        // `RunAnalyzerChainAsync` (`7a9b3b7` PR 1075): the subtitle analyzer
+        // right after the chapter one, the recap black-frame fallback after
+        // both, Chromaprint last unless promoted.
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (false, true, true)),
+            [C, S, R, P]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (false, false, true)),
+            [C, R, P]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Episode, true, d, (true, true, true)),
+            [P, C, S, R]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Recap, Movie, true, d, (false, true, false)),
+            [C, S]
+        );
+        assert_eq!(
+            analyzer_chain(Mode::Preview, Episode, true, d, (false, true, true)),
+            [C, S]
+        );
+    }
+
+    /// `TestTimeAdjustmentHelper`'s chapter-sourced cases (8b861eb PR 1118):
+    /// an intro from 60 s to a chapter mark at 90 s, with silence at 88.9 to
+    /// 89.5 s and keyframes at 89.1 and 90.2 s. A chapter-sourced end stays on
+    /// the mark (or takes only the end offset) and probes nothing; any other
+    /// end moves to the silence, then to the keyframe nearest it.
+    #[rstest::rstest]
+    #[case::stays_on_the_mark(true, 0, 90.0, 0)]
+    #[case::takes_the_end_offset(true, 3, 87.0, 0)]
+    #[case::off_mark_end_moves(false, 0, 89.1, 2)]
+    #[tokio::test]
+    async fn a_chapter_sourced_end_stays_on_the_mark(
+        #[case] chapter_sourced: bool,
+        #[case] intro_end_offset: i32,
+        #[case] end: f64,
+        #[case] probes: usize,
+    ) {
+        use crate::intro_skipper::tests::{TWO_EPISODES, harness};
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            silences: vec![(88.9, 89.5)],
+            keyframes: vec![89.1, 90.2],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn crate::ffmpeg::FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig {
+            intro_end_offset,
+            ..cfg()
+        };
+        let mut item = Item::new(QueuedEpisode {
+            duration: 1500.0,
+            ..entry(1)
+        });
+        // A chapter at 88 s, which a snapped end moves to first.
+        item.chapters = [0, 60, 88]
+            .into_iter()
+            .map(|seconds| ChapterInfo {
+                start_position_ticks: seconds * 10_000_000,
+                ..ChapterInfo::default()
+            })
+            .collect();
+        let adjusted = task
+            .adjust_intro_times(
+                &item,
+                Mode::Introduction,
+                (60.0, 90.0),
+                &config,
+                chapter_sourced,
+            )
+            .await
+            .expect("adjusted");
+        assert_eq!(adjusted, (60.0, end));
+        assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), probes);
     }
 
     #[test]
@@ -1522,10 +3040,12 @@ mod tests {
         let entry = entry(1);
         assert_eq!(maximum_duration(&entry, Mode::Credits, &cfg()), 449.0);
         assert_eq!(maximum_duration(&entry, Mode::Introduction, &cfg()), 120.0);
-        // Credits take MinimumIntroDuration as their minimum match, as upstream.
+        // `GetMinimumRegionDuration` (`52daa3a`): credits match at least
+        // MinimumCreditsDuration, intros MinimumIntroDuration, recaps a card.
         let c = IntroSkipperConfig {
             minimum_intro_duration: 15,
             minimum_credits_duration: 40,
+            maximum_intro_duration: 90,
             ..cfg()
         };
         let min = |mode| {
@@ -1533,8 +3053,16 @@ mod tests {
                 .expect("comparable")
                 .min_region_duration
         };
-        assert_eq!(min(Mode::Credits), 15.0);
+        assert_eq!(min(Mode::Introduction), 15.0);
+        assert_eq!(min(Mode::Credits), 40.0);
         assert_eq!(min(Mode::Recap), 3.0);
+        // A joined intro run stays within MaximumIntroDuration (PR 1129).
+        assert_eq!(
+            compare_config(&c, Mode::Introduction)
+                .expect("comparable")
+                .max_intro_duration,
+            90.0
+        );
         // A negative MaximumFingerprintPointDifferences rejects every point.
         let none = IntroSkipperConfig {
             maximum_fingerprint_point_differences: -1,
@@ -1543,8 +3071,74 @@ mod tests {
         assert!(compare_config(&none, Mode::Introduction).is_none());
     }
 
+    /// `RefreshPreviewFromCreditsEndRecommendationAsync` (PR 1180): a tail
+    /// after the last automatic credits segment counts when it is at least
+    /// the preview minimum capped at 5 s and at most `MaximumPreviewDuration`;
+    /// a user's credits, an episode without credits or a runtime count none.
     #[test]
-    fn settled_seasons_and_anime_previews() {
+    fn recurring_preview_tails_count_as_upstream() {
+        let c = cfg();
+        let id = Uuid::from_u128;
+        let automatic = |end: f64| seg(Mode::Credits, end - 60.0, end);
+        let user = StoredSegment {
+            is_user_provided: true,
+            ..automatic(1400.0)
+        };
+        let segments = HashMap::from([
+            (id(1), vec![automatic(1300.0), automatic(1430.0)]),
+            (id(2), vec![automatic(1435.0)]),
+            (id(3), vec![automatic(1300.0)]),
+            (id(4), vec![user]),
+            (id(5), Vec::new()),
+            (id(6), vec![automatic(1400.0)]),
+        ]);
+        let episodes: Vec<(Uuid, f64)> = (1..=6)
+            .map(|n| (id(n), if n == 6 { 0.0 } else { 1440.0 }))
+            .collect();
+        // 1: 10 s after the last run; 2: 5 s, the cap; 3: 140 s, over the
+        // default 120 s maximum.
+        assert_eq!(recurring_preview_tails(&episodes, &segments, &c), 2);
+        let short_minimum = IntroSkipperConfig {
+            minimum_preview_duration: 2,
+            maximum_preview_duration: 200,
+            ..cfg()
+        };
+        assert_eq!(
+            recurring_preview_tails(&episodes, &segments, &short_minimum),
+            3
+        );
+    }
+
+    /// The season's preview choice (PR 1180): stored, or before the copy of
+    /// the plugin-wide switch that switch's for a season with an anime
+    /// episode.
+    #[test]
+    fn a_seasons_preview_choice_falls_back_to_the_switch_for_anime() {
+        let switch_on = IntroSkipperConfig {
+            anime_preview_from_credits_end: true,
+            ..cfg()
+        };
+        let anime = QueuedEpisode {
+            category: Category::AnimeEpisode,
+            ..entry(1)
+        };
+        let derives = |o: SeasonOverrides, e: &[QueuedEpisode], c: &IntroSkipperConfig| {
+            season_inputs(&o, e, c).preview_from_credits_end
+        };
+        let unset = SeasonOverrides::default();
+        assert!(derives(unset, &[entry(1), anime.clone()], &switch_on));
+        assert!(!derives(unset, &[entry(1)], &switch_on));
+        assert!(!derives(unset, std::slice::from_ref(&anime), &cfg()));
+        let stored = |choice| SeasonOverrides {
+            preview_from_credits_end: Some(choice),
+            ..SeasonOverrides::default()
+        };
+        assert!(!derives(stored(false), &[anime], &switch_on));
+        assert!(derives(stored(true), &[entry(1)], &cfg()));
+    }
+
+    #[test]
+    fn settled_seasons() {
         let state = SeasonState {
             settled_episode_ids: [Uuid::from_u128(1), Uuid::from_u128(2)].into(),
             ..SeasonState::default()
@@ -1560,16 +3154,385 @@ mod tests {
         // Without Chromaprint an intro can only be settled through chapters.
         let found = settle_modes(&states, &ids, &modes, false);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// `TestRecapDetection.IsBetterCandidate_PrefersAnchoredRecapOnlyWhenAnchoring`:
+    /// an anchored recap (start 28) and a 0:00 one share their end at 90.
+    #[rstest::rstest]
+    #[case(Mode::Recap, true, 28.0, 0.0, true)]
+    #[case(Mode::Recap, true, 0.0, 28.0, false)]
+    #[case(Mode::Recap, false, 28.0, 0.0, false)]
+    #[case(Mode::Introduction, true, 28.0, 0.0, false)]
+    fn an_anchored_recap_is_preferred_only_when_anchoring(
+        #[case] mode: Mode,
+        #[case] anchor: bool,
+        #[case] candidate_start: f64,
+        #[case] saved_start: f64,
+        #[case] expected: bool,
+    ) {
+        let c = IntroSkipperConfig {
+            anchor_recap_to_cold_open: anchor,
+            end_snap_threshold: 2.0,
+            ..cfg()
+        };
         assert_eq!(
-            expand_settled(vec![Mode::Credits], true),
-            [Mode::Credits, Mode::Preview]
+            is_better(
+                TimeRange::new(candidate_start, 90.0),
+                TimeRange::new(saved_start, 90.0),
+                mode,
+                &c
+            ),
+            expected
         );
-        let credits = HashMap::from([(Mode::Credits, seg(Mode::Credits, 1300.0, 1400.0))]);
-        assert_eq!(anime_preview(1440.0, &credits), Some((1400.0, 1440.0)));
-        let mut both = credits.clone();
-        both.insert(Mode::Preview, seg(Mode::Preview, 1400.2, 1440.0));
-        assert_eq!(anime_preview(1440.0, &both), None);
-        assert_eq!(anime_preview(1400.0, &credits), None);
+    }
+
+    /// `IsBetterCandidate_PrefersOnlyAnchorsThatSurviveStartSnapping`: the
+    /// candidate preferred is the one whose start the time adjustment keeps.
+    #[rstest::rstest]
+    #[case(2.0, 1.0, 0.0, false, 0.0)]
+    #[case(2.0, 0.0, 1.0, true, 0.0)]
+    #[case(2.0, 2.0, 0.0, false, 0.0)]
+    #[case(2.0, 2.001, 0.0, false, 0.0)]
+    #[case(2.0, 2.002, 0.0, true, 2.002)]
+    #[case(2.0, 0.0, 2.002, false, 2.002)]
+    #[case(5.0, 4.0, 0.0, false, 0.0)]
+    #[case(0.0, 0.001, 0.0, false, 0.0)]
+    #[case(0.0, 0.002, 0.0, true, 0.002)]
+    #[case(2.0, 28.0, 1.0, true, 28.0)]
+    #[case(2.0, 1.0, 28.0, false, 28.0)]
+    #[case(2.0, 28.0, 35.0, true, 28.0)]
+    #[case(2.0, 35.0, 28.0, false, 28.0)]
+    fn only_anchors_that_survive_the_start_snap_are_preferred(
+        #[case] snap_threshold: f64,
+        #[case] candidate_start: f64,
+        #[case] saved_start: f64,
+        #[case] expected_better: bool,
+        #[case] expected_start: f64,
+    ) {
+        let c = IntroSkipperConfig {
+            anchor_recap_to_cold_open: true,
+            end_snap_threshold: snap_threshold,
+            adjust_intro_based_on_chapters: false,
+            adjust_intro_based_on_silence: false,
+            snap_to_keyframe: false,
+            intro_start_offset: 0,
+            intro_end_offset: 0,
+            ..cfg()
+        };
+        let (candidate, saved) = (
+            TimeRange::new(candidate_start, 90.0),
+            TimeRange::new(saved_start, 90.0),
+        );
+        let better = is_better(candidate, saved, Mode::Recap, &c);
+        let kept = if better { candidate } else { saved };
+        assert_eq!(better, expected_better);
+        assert_eq!(
+            adjusted(&c, 300.0, &[], (kept.start, kept.end)),
+            (expected_start, 90.0)
+        );
+    }
+
+    /// Chromaprint points at 1365/11025 s each, `count` of them from `base`.
+    fn points(count: u32, base: u32, step: u32) -> Vec<u32> {
+        (0..count)
+            .map(|i| base.wrapping_add(i.wrapping_mul(step)))
+            .collect()
+    }
+
+    fn consensus_episode(
+        index: usize,
+        number: i64,
+        print: Vec<u32>,
+        maximum: f64,
+    ) -> ConsensusEpisode {
+        ConsensusEpisode {
+            index,
+            number,
+            id: Uuid::from_u128(u128::try_from(number).expect("number")),
+            print: Arc::new(print),
+            maximum,
+            offset: 0.0,
+            bounds: Vec::new(),
+        }
+    }
+
+    fn consensus(
+        episodes: &[ConsensusEpisode],
+        candidates: &[(usize, TimeRange)],
+    ) -> HashMap<usize, TimeRange> {
+        let c = cfg();
+        let cmp = compare_config(&c, Mode::Credits).expect("compare");
+        confirm_local_consensus(
+            episodes,
+            &candidates.iter().copied().collect(),
+            usize::try_from(c.settled_consensus_episodes()).expect("target"),
+            PrintMode::Credits,
+            &cmp,
+        )
+        .0
+    }
+
+    /// `TestAudioFingerprinting.LocalConsensus_RejectsGroupsSupportedByOnlyOneEpisode`
+    /// (PR 1113): episodes 1 and 2 share one pattern, 3 and 4 another, but
+    /// episodes 2 and 3 are too short for credits that long, so each pattern
+    /// is supported by one episode alone, and neither candidate stands.
+    /// Upstream's candidates join no range; the second pair nearly repeats
+    /// each episode's own pair range, so two groups of one episode each form,
+    /// which only the two-episode minimum rejects.
+    #[test]
+    fn a_group_of_one_episode_confirms_nothing() {
+        let durations = [1800.0, 15.0, 15.0, 1800.0];
+        let first = points(251, 0x4000_0000 + 200 * 7919, 7919);
+        let second = points(251, 0x6000_0000 + 200 * 6151, 6151);
+        let episodes: Vec<ConsensusEpisode> = (1..=4u32)
+            .map(|number| {
+                let mut print = points(1200, 0x8000_0000 + number * 104_729, 3571);
+                let pattern = if number <= 2 { &first } else { &second };
+                print[200..451].copy_from_slice(pattern);
+                let index = usize::try_from(number).expect("index") - 1;
+                // `GetMaximumSegmentDuration` for credits.
+                let maximum = (durations[index] - 1.0_f64).trunc();
+                consensus_episode(index, i64::from(number), print, maximum)
+            })
+            .collect();
+        for candidates in [
+            [
+                (0, TimeRange::new(0.0, 32.0)),
+                (3, TimeRange::new(0.0, 32.0)),
+            ],
+            [
+                (0, TimeRange::new(24.0, 55.0)),
+                (3, TimeRange::new(24.0, 55.0)),
+            ],
+        ] {
+            assert!(
+                consensus(&episodes, &candidates).is_empty(),
+                "{candidates:?}"
+            );
+        }
+    }
+
+    /// `TestCreditsPass`'s season for the shared-preview vote: 1000 s
+    /// episodes whose 450 s credits window holds 3600 points, sharing an
+    /// ending from point 1600 to `ending_last`; the `sharers` also share the
+    /// preview after it from point 3330 to the end, as a story arc's
+    /// episodes do (`EndingThenArcPreview`).
+    fn arc_season(count: i64, ending_last: u32, sharers: &[i64]) -> Vec<VoteEpisode> {
+        (1..=count)
+            .map(|number| {
+                let own = u32::try_from(number)
+                    .expect("number")
+                    .wrapping_mul(0x9E37_79B9);
+                let print: Vec<u32> = (0..3600u32)
+                    .map(|i| {
+                        if (1600..=ending_last).contains(&i) {
+                            0x4000_0000u32.wrapping_add(i.wrapping_mul(7919))
+                        } else if i >= 3330 && sharers.contains(&number) {
+                            0x6000_0000u32.wrapping_add(i.wrapping_mul(6151))
+                        } else {
+                            i.wrapping_mul(2_654_435_761) ^ own
+                        }
+                    })
+                    .collect();
+                VoteEpisode {
+                    index: usize::try_from(number - 1).expect("index"),
+                    number,
+                    print: Arc::new(print),
+                    maximum: 999.0,
+                    offset: 550.0,
+                    window_end: 1000.0,
+                    bounds: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    /// Each episode's candidate as the comparison keeps it: the longest
+    /// region any partner shares with it, in file seconds.
+    fn longest_shared(episodes: &[VoteEpisode]) -> HashMap<usize, TimeRange> {
+        let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+        let mut found: HashMap<usize, TimeRange> = HashMap::new();
+        for episode in episodes {
+            for partner in episodes.iter().filter(|p| p.index != episode.index) {
+                let (Some(shared), _) =
+                    compare_episodes(&episode.print, &partner.print, PrintMode::Credits, &cmp)
+                else {
+                    continue;
+                };
+                let shared = TimeRange::new(shared.start + 550.0, shared.end + 550.0);
+                if found
+                    .get(&episode.index)
+                    .is_none_or(|f| shared.end - shared.start > f.end - f.start)
+                {
+                    found.insert(episode.index, shared);
+                }
+            }
+        }
+        found
+    }
+
+    fn vote(episodes: &[VoteEpisode], found: &mut HashMap<usize, TimeRange>) -> HashSet<usize> {
+        let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+        end_before_shared_previews(
+            episodes,
+            found,
+            (5.0, 15.0, 120.0),
+            (PrintMode::Credits, &cmp),
+        )
+    }
+
+    /// `PreviewMusicSharedByOneArc_StaysOutOfTheCreditsInAPreviewSeason`:
+    /// episodes 2 and 3 share the preview music, so their pair matches the
+    /// ending and the preview as one region to the end; the neighbours
+    /// outvote it and their credits end where the ending does.
+    #[test]
+    fn a_preview_one_arc_shares_is_voted_out_of_the_credits() {
+        let episodes = arc_season(5, 3300, &[2, 3]);
+        let mut found = longest_shared(&episodes);
+        let ending_end = 550.0 + 3300.0 * ferrofin_chromaprint::SAMPLE_DURATION;
+        assert!(found[&1].end > 995.0, "{found:?}");
+        let changed = vote(&episodes, &mut found);
+        assert_eq!(changed, HashSet::from([1, 2]));
+        for (index, range) in &found {
+            assert!((range.end - ending_end).abs() <= 0.5, "{index}: {range:?}");
+        }
+    }
+
+    /// `EndingToTheEndOfEveryEpisode_InAPreviewSeason_KeepsTheCreditsToTheEnd`
+    /// and `PreviewMusicSharedByOneArc_WithTooFewVotes_KeepsTheLongestMatch`:
+    /// every neighbour reaching the end keeps the credits there, and two
+    /// partners are under the three votes a cut needs.
+    #[rstest::rstest]
+    #[case::ending_to_the_end(5, 3599, &[])]
+    #[case::too_few_votes(3, 3300, &[1, 2])]
+    fn the_vote_keeps_credits_without_a_majority_before_the_end(
+        #[case] count: i64,
+        #[case] ending_last: u32,
+        #[case] sharers: &[i64],
+    ) {
+        let episodes = arc_season(count, ending_last, sharers);
+        let before = longest_shared(&episodes);
+        let mut found = before.clone();
+        assert!(vote(&episodes, &mut found).is_empty());
+        assert_eq!(found, before);
+        assert!(found[&0].end > 995.0, "{found:?}");
+    }
+
+    /// The consensus keeps what neighbouring episodes share, a mid-season
+    /// theme change included (two comparable groups lower the target to the
+    /// smaller), and drops a region only one neighbour shares beside a group
+    /// of three quarters of the season.
+    #[test]
+    fn a_local_group_confirms_its_candidates() {
+        let (opening, theme) = (
+            points(201, 0x4000_0000, 7919),
+            points(201, 0x6000_0000, 6151),
+        );
+        let other = points(151, 0x2000_0000, 5003);
+        let season = |patterns: &[&[(usize, &Vec<u32>)]]| -> Vec<ConsensusEpisode> {
+            patterns
+                .iter()
+                .zip(1..)
+                .map(|(shared, number)| {
+                    let mut print = points(1200, 0x8000_0000 + number * 104_729, 3571);
+                    for (at, pattern) in *shared {
+                        print[*at..*at + pattern.len()].copy_from_slice(pattern);
+                    }
+                    let index = usize::try_from(number).expect("index") - 1;
+                    consensus_episode(index, i64::from(number), print, 600.0)
+                })
+                .collect()
+        };
+        let shared = |episodes: &[ConsensusEpisode], pairs: &[(usize, usize)]| {
+            let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+            let mut found = Vec::new();
+            for &(left, right) in pairs {
+                let (a, b) = compare_episodes(
+                    &episodes[left].print,
+                    &episodes[right].print,
+                    PrintMode::Credits,
+                    &cmp,
+                );
+                found.push((left, a.expect("shared")));
+                found.push((right, b.expect("shared")));
+            }
+            found
+        };
+        // A theme change after episode 2: both themes stand.
+        let changed = season(&[
+            &[(200, &opening)],
+            &[(200, &opening)],
+            &[(200, &theme)],
+            &[(200, &theme)],
+        ]);
+        let candidates = shared(&changed, &[(0, 1), (2, 3)]);
+        assert_eq!(consensus(&changed, &candidates).len(), 4);
+        // Five of six share the opening; the sixth shares another region
+        // only with the fifth.
+        let both = [(200, &opening), (700, &other)];
+        let (first, sixth) = ([(200, &opening)], [(700, &other)]);
+        let lone = season(&[&first, &first, &first, &first, &both, &sixth]);
+        let candidates = shared(&lone, &[(0, 1), (2, 3), (3, 4), (4, 5)]);
+        let mut by_episode: HashMap<usize, TimeRange> = HashMap::new();
+        for (index, range) in candidates {
+            if by_episode
+                .get(&index)
+                .is_none_or(|kept| range.duration() > kept.duration())
+            {
+                by_episode.insert(index, range);
+            }
+        }
+        let candidates: Vec<(usize, TimeRange)> = by_episode.into_iter().collect();
+        let confirmed = consensus(&lone, &candidates);
+        assert_eq!(confirmed.len(), 5, "{confirmed:?}");
+        assert!(!confirmed.contains_key(&5));
+    }
+
+    /// `useLocalConsensus`: on for a mode reset for a settled season, and for
+    /// one the last settled run covered that still has an episode to analyse;
+    /// never with the setting off.
+    #[test]
+    fn the_consensus_runs_for_a_settled_reanalysis() {
+        let items: Vec<Item> = (1..=3).map(|n| Item::new(entry(n))).collect();
+        let ids: HashSet<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        let covered = SeasonState {
+            settled_episode_ids: ids,
+            ..SeasonState::default()
+        };
+        let on = cfg();
+        let off = IntroSkipperConfig {
+            use_settled_season_chromaprint_consensus: false,
+            ..cfg()
+        };
+        let intro = Mode::Introduction;
+        assert!(uses_consensus(&on, intro, (true, &[intro]), None, &items));
+        assert!(!uses_consensus(&off, intro, (true, &[intro]), None, &items));
+        assert!(uses_consensus(
+            &on,
+            intro,
+            (true, &[]),
+            Some(&covered),
+            &items
+        ));
+        assert!(!uses_consensus(
+            &on,
+            intro,
+            (false, &[]),
+            Some(&covered),
+            &items
+        ));
+        assert!(!uses_consensus(&on, intro, (true, &[]), None, &items));
+        let mut analysed = items;
+        for item in &mut analysed {
+            item.set(intro, EpisodeState::Analyzed);
+        }
+        assert!(!uses_consensus(
+            &on,
+            intro,
+            (true, &[]),
+            Some(&covered),
+            &analysed
+        ));
     }
 
     /// `TestTimeAdjustmentHelper.StartAndEndOffsets` (intro-skipper
@@ -1667,36 +3630,6 @@ mod tests {
         );
     }
 
-    /// `TestAnimePreviewRefresh`: credits and an existing preview (`(0, 0)` is
-    /// an invalid, default segment) on a 22-minute episode.
-    #[rstest::rstest]
-    #[case::new_preview(Some((1200.0, 1260.0)), None, 1320.0, Some((1260.0, 1320.0)))]
-    #[case::credits_end_shifts(Some((1200.0, 1260.0)), Some((1080.0, 1320.0)), 1320.0, Some((1260.0, 1320.0)))]
-    #[case::idempotent(Some((1200.0, 1260.0)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::sub_second_drift(Some((1200.0, 1260.3)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::exact_boundary_drift(Some((1200.0, 1260.5)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::duration_changes(Some((1200.0, 1260.0)), Some((1260.0, 1320.0)), 1380.0, Some((1260.0, 1380.0)))]
-    #[case::drift_beyond_tolerance(Some((1200.0, 1260.0)), Some((1259.0, 1320.0)), 1320.0, Some((1260.0, 1320.0)))]
-    #[case::no_credits(None, None, 1320.0, None)]
-    #[case::invalid_credits(Some((0.0, 0.0)), None, 1320.0, None)]
-    #[case::credits_reach_the_end(Some((1200.0, 1320.0)), None, 1320.0, None)]
-    #[case::invalid_existing_preview(Some((1200.0, 1260.0)), Some((0.0, 0.0)), 1320.0, Some((1260.0, 1320.0)))]
-    fn anime_preview_refresh_cases(
-        #[case] credits: Option<(f64, f64)>,
-        #[case] preview: Option<(f64, f64)>,
-        #[case] duration: f64,
-        #[case] expected: Option<(f64, f64)>,
-    ) {
-        let mut timestamps = HashMap::new();
-        if let Some((start, end)) = credits {
-            timestamps.insert(Mode::Credits, seg(Mode::Credits, start, end));
-        }
-        if let Some((start, end)) = preview {
-            timestamps.insert(Mode::Preview, seg(Mode::Preview, start, end));
-        }
-        assert_eq!(anime_preview(duration, &timestamps), expected);
-    }
-
     /// `TestSeasonReanalysis.Season`: `count` episodes, the newest added at
     /// `newest`, each earlier one an hour before.
     fn season(
@@ -1778,15 +3711,6 @@ mod tests {
         assert_eq!(can_settle_run(mode, action, ffmpeg_valid), expected);
     }
 
-    #[test]
-    fn expand_settled_reset_modes_for_derived_segments() {
-        assert_eq!(expand_settled(vec![Mode::Credits], false), [Mode::Credits]);
-        assert_eq!(
-            expand_settled(vec![Mode::Credits, Mode::Preview], true),
-            [Mode::Credits, Mode::Preview]
-        );
-    }
-
     /// `HasUncachedAnalysisWork_*`.
     #[rstest::rstest]
     #[case::not_analyzed(&[EpisodeState::NotAnalyzed], true)]
@@ -1829,6 +3753,10 @@ mod tests {
             action: AnalyzerAction::Default,
             stored: "STORED".to_owned(),
             expected: "EXPECTED".to_owned(),
+            keep: "KEEP".to_owned(),
+            kept: None,
+            confirm: None,
+            source_check: None,
         };
         let derive = |segments: &[StoredSegment], matches: bool| {
             let mut derived = Item::new(item.clone());
@@ -1836,7 +3764,15 @@ mod tests {
             derive_states(&mut derived, segments, &modes, &states, &checks);
             derived.get(Mode::Introduction)
         };
-        let automatic = [seg(Mode::Introduction, 0.0, 30.0)];
+        let automatic = [StoredSegment {
+            config_hash: "STORED".to_owned(),
+            ..seg(Mode::Introduction, 0.0, 30.0)
+        }];
+        // An item that sat out the pass that recorded the season's hash.
+        let sat_out = [StoredSegment {
+            config_hash: "BEFORE".to_owned(),
+            ..seg(Mode::Introduction, 0.0, 30.0)
+        }];
         let user = [StoredSegment {
             is_user_provided: true,
             source: ferrofin_model::intro_skipper::SegmentSource::User,
@@ -1846,7 +3782,16 @@ mod tests {
         assert_eq!(derive(&[], false), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&automatic, true), EpisodeState::Analyzed);
         assert_eq!(derive(&automatic, false), EpisodeState::NotAnalyzed);
+        assert_eq!(derive(&sat_out, true), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&user, false), EpisodeState::UserProvided);
+        // A restored row carries no hash: the list (its re-arm) settles it.
+        let restored = [seg(Mode::Introduction, 0.0, 30.0)];
+        assert!(restored[0].config_hash.is_empty());
+        assert_eq!(derive(&restored, true), EpisodeState::Analyzed);
+        assert_eq!(derive(&restored, false), EpisodeState::NotAnalyzed);
+        // Beside a row of another hash it does not settle the item.
+        let mixed = [restored[0].clone(), sat_out[0].clone()];
+        assert_eq!(derive(&mixed, true), EpisodeState::NotAnalyzed);
         // Not in the mode's analysed list: never analysed.
         let mut other = Item::new(entry(2));
         let checks = HashMap::from([(Mode::Introduction, check(true))]);
@@ -1873,8 +3818,15 @@ mod tests {
         #[case] expected_with_chromaprint: bool,
     ) {
         let c = cfg();
-        let hash =
-            |valid| config_hash::analysis(&c, Mode::Introduction, AnalyzerAction::Default, valid);
+        let hash = |valid| {
+            config_hash::analysis(
+                &c,
+                Mode::Introduction,
+                AnalyzerAction::Default,
+                valid,
+                &SeasonInputs::default(),
+            )
+        };
         // `changed`: a hash of other settings.
         let stored = match stored_with_chromaprint {
             Some(true) => hash(true),
@@ -1886,20 +3838,83 @@ mod tests {
             config_hash: stored.clone(),
             ..SeasonState::default()
         };
-        let checked = check_mode(&c, Mode::Introduction, Some(&state), ffmpeg_valid);
+        let inputs = (&SeasonInputs::default(), "");
+        let checked = check_mode(&c, Mode::Introduction, Some(&state), ffmpeg_valid, inputs);
         assert_eq!(
-            checked,
-            ModeCheck {
+            (
+                checked.reason,
+                checked.action,
+                checked.stored,
+                checked.expected,
+                checked.source_check
+            ),
+            (
                 reason,
-                action: AnalyzerAction::Default,
+                AnalyzerAction::Default,
                 stored,
-                expected: hash(expected_with_chromaprint),
-            }
+                hash(expected_with_chromaprint),
+                None
+            )
         );
+        assert_eq!(checked.kept, None, "the option is off");
         // No state row at all reads as an empty one.
         assert_eq!(
-            check_mode(&c, Mode::Introduction, None, ffmpeg_valid).reason,
+            check_mode(&c, Mode::Introduction, None, ffmpeg_valid, inputs).reason,
             Reason::NoStoredState
+        );
+    }
+
+    /// `VerifyQueueAsync_RecordFromTheOtherChapterSource_SettlesPendingTheCheck`
+    /// and `…_NoneAction_HasNoChapterSourceCheck` (PR 1093): a hash these
+    /// settings give the other chapter source settles the mode, flagged for the
+    /// check with the current hash; one recorded with Chromaprint settles while
+    /// it is unavailable, unchecked; a None action is not checked.
+    #[rstest::rstest]
+    #[case::checked(AnalyzerAction::Default, true, true, Reason::None, true)]
+    #[case::chromaprint_lost(AnalyzerAction::Default, true, false, Reason::None, false)]
+    #[case::still_without(AnalyzerAction::Default, false, false, Reason::None, true)]
+    #[case::none_action(AnalyzerAction::None, true, true, Reason::ConfigHashChanged, false)]
+    fn a_record_from_the_other_chapter_source_settles_pending_the_check(
+        #[case] action: AnalyzerAction,
+        #[case] stored_with_chromaprint: bool,
+        #[case] ffmpeg_valid: bool,
+        #[case] reason: Reason,
+        #[case] checked: bool,
+    ) {
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..cfg()
+        };
+        let table_hash = config_hash::analysis(
+            &cfg(),
+            Mode::Introduction,
+            action,
+            stored_with_chromaprint,
+            &SeasonInputs::default(),
+        );
+        let state = SeasonState {
+            action,
+            config_hash: table_hash.clone(),
+            ..SeasonState::default()
+        };
+        let check = check_mode(
+            &embedded,
+            Mode::Introduction,
+            Some(&state),
+            ffmpeg_valid,
+            (&SeasonInputs::default(), ""),
+        );
+        assert_eq!(check.reason, reason);
+        assert_eq!(check.stored, table_hash);
+        assert_eq!(
+            check.source_check,
+            checked.then(|| config_hash::analysis(
+                &embedded,
+                Mode::Introduction,
+                action,
+                ffmpeg_valid,
+                &SeasonInputs::default()
+            ))
         );
     }
 
@@ -1936,9 +3951,16 @@ mod tests {
         if change_a_setting {
             config.minimum_intro_duration += 1;
         }
-        let items = h
+        let (items, _) = h
             .task
-            .verify_queue(entries, &modes(&config), &states, &config, true)
+            .verify_queue(
+                entries,
+                &modes(&config),
+                &states,
+                &config,
+                true,
+                (&SeasonInputs::default(), ""),
+            )
             .await
             .expect("verify");
         assert_eq!(items.len(), verified);
@@ -2008,14 +4030,19 @@ mod tests {
     #[rstest::rstest]
     #[case::unrelated(|c: &mut IntroSkipperConfig| c.skip_first_episode = !c.skip_first_episode, &[])]
     #[case::credits(|c: &mut IntroSkipperConfig| c.maximum_credits_duration += 1, &[Mode::Credits])]
-    #[case::preview(|c: &mut IntroSkipperConfig| c.maximum_preview_duration += 1, &[Mode::Preview])]
-    #[case::anime_preview(
+    // The preview limits decide whether story follows a credits chapter
+    // (`f9762a6`, PR 1116).
+    #[case::preview(|c: &mut IntroSkipperConfig| c.maximum_preview_duration += 1, &[Mode::Credits, Mode::Preview])]
+    // PR 1180: the removed plugin-wide switch decides only an anime season's
+    // previews (and only until the migration copies it); this one is not.
+    #[case::anime_preview_switch(
         |c: &mut IntroSkipperConfig| c.anime_preview_from_credits_end = !c.anime_preview_from_credits_end,
-        &[Mode::Credits, Mode::Preview]
+        &[]
     )]
+    // PR 1102: credits read `MinimumCreditsDuration`, not the intro minimum.
     #[case::minimum_intro(
         |c: &mut IntroSkipperConfig| c.minimum_intro_duration += 1,
-        &[Mode::Introduction, Mode::Credits]
+        &[Mode::Introduction]
     )]
     #[tokio::test]
     async fn a_settings_change_reopens_only_the_modes_it_changes(
@@ -2041,9 +4068,10 @@ mod tests {
         let modes = modes(&config);
         assert_eq!(modes.len(), 5, "every mode scanned");
         change(&mut config);
-        let items = h
+        let inputs = season_inputs(&SeasonOverrides::default(), &entries, &config);
+        let (items, _) = h
             .task
-            .verify_queue(entries, &modes, &states, &config, true)
+            .verify_queue(entries, &modes, &states, &config, true, (&inputs, ""))
             .await
             .expect("verify");
         let open: Vec<Mode> = modes
@@ -2082,7 +4110,13 @@ mod tests {
         let intro = &states[&Mode::Introduction];
         assert_eq!(
             intro.config_hash,
-            config_hash::analysis(&config, Mode::Introduction, AnalyzerAction::None, true)
+            config_hash::analysis(
+                &config,
+                Mode::Introduction,
+                AnalyzerAction::None,
+                true,
+                &SeasonInputs::default()
+            )
         );
         assert_eq!(intro.episode_ids.len(), 2);
         assert_eq!(intros_of(&h.segments, EP_A).await, intros, "kept");
@@ -2093,12 +4127,317 @@ mod tests {
             .expect("queue")
             .pop()
             .expect("one season");
-        let items = h
+        let (items, _) = h
             .task
-            .verify_queue(entries, &modes(&config), &states, &config, true)
+            .verify_queue(
+                entries,
+                &modes(&config),
+                &states,
+                &config,
+                true,
+                (&SeasonInputs::default(), ""),
+            )
             .await
             .expect("verify");
         assert!(!has_uncached_work(&items, Mode::Introduction));
+    }
+
+    /// `TestQueueVerifier.Season` (PR 1197): what a season's hashes take.
+    #[derive(Debug, Clone, Copy)]
+    struct KeepSeason {
+        action: AnalyzerAction,
+        inputs: SeasonInputs,
+        request: &'static str,
+        ffmpeg_valid: bool,
+    }
+
+    impl Default for KeepSeason {
+        fn default() -> Self {
+            Self {
+                action: AnalyzerAction::Default,
+                inputs: SeasonInputs::default(),
+                request: "",
+                ffmpeg_valid: true,
+            }
+        }
+    }
+
+    impl KeepSeason {
+        fn with(change: fn(&mut Self)) -> Self {
+            let mut season = Self::default();
+            change(&mut season);
+            season
+        }
+
+        fn keep(self, mode: Mode, available: bool) -> String {
+            config_hash::keep(mode, self.action, available, &self.inputs, self.request)
+        }
+
+        /// The `mode` state a pass of this season writes under `c`
+        /// (`Season.Record`).
+        fn record(self, c: &IntroSkipperConfig, mode: Mode) -> SeasonState {
+            SeasonState {
+                action: self.action,
+                episode_ids: [entry(1).episode_id].into(),
+                config_hash: config_hash::analysis(
+                    c,
+                    mode,
+                    self.action,
+                    self.ffmpeg_valid,
+                    &self.inputs,
+                ),
+                keep_hash: Some(self.keep(mode, self.ffmpeg_valid)),
+                ..SeasonState::default()
+            }
+        }
+
+        /// `Season.Verify`: the state checked under this season's action
+        /// and inputs.
+        fn verify(self, c: &IntroSkipperConfig, mode: Mode, mut state: SeasonState) -> ModeCheck {
+            state.action = self.action;
+            check_mode(
+                c,
+                mode,
+                Some(&state),
+                self.ffmpeg_valid,
+                (&self.inputs, self.request),
+            )
+        }
+    }
+
+    /// `OtherPluginWideSettings`: a plugin-wide change every mode's hash
+    /// reads.
+    fn other_plugin_wide_settings() -> IntroSkipperConfig {
+        IntroSkipperConfig {
+            full_length_chapters: !cfg().full_length_chapters,
+            ..cfg()
+        }
+    }
+
+    /// `TestQueueVerifier`'s kept-result cases (PR 1197) that a season's
+    /// state has: whether `KeepExistingAnalysis` is on, the season that
+    /// wrote the state (under `OtherPluginWideSettings` or not, with or
+    /// without a keep hash), the season that verifies it, whether that
+    /// settles it, and whether it is confirmed under the verifying season's
+    /// keep hash with Chromaprint available. The settled state leaves an
+    /// item with a segment `Analyzed`, one without `NoSegments`.
+    #[rstest::rstest]
+    #[case::keep_settles_stale_record_with_current_keep_hash(true, (KeepSeason::default(), true, true), KeepSeason::default(), true, false)]
+    #[case::keep_off_reopens_the_stale_record(false, (KeepSeason::default(), true, true), KeepSeason::default(), false, false)]
+    #[case::keep_reopens_when_the_action_changed_to_chapter(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.action = AnalyzerAction::Chapter), false, false)]
+    #[case::keep_reopens_when_the_action_changed_to_none(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.action = AnalyzerAction::None), false, false)]
+    #[case::keep_reopens_when_the_preview_choice_changed(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.inputs.preview_from_credits_end = true), false, false)]
+    #[case::keep_reopens_result_made_without_chromaprint_once_it_is_available(true, (KeepSeason::with(|s| s.ffmpeg_valid = false), true, true), KeepSeason::default(), false, false)]
+    #[case::keep_failed_probe_keeps_result_made_with_chromaprint(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.ffmpeg_valid = false), true, false)]
+    #[case::keep_recheck_request_sends_stale_record_back(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.request = "r1"), false, false)]
+    #[case::recheck_confirms_current_record_without_reopening(false, (KeepSeason::default(), false, true), KeepSeason::with(|s| s.request = "r1"), true, true)]
+    #[case::confirmation_uses_the_available_pair_while_the_probe_fails(true, (KeepSeason::default(), false, true), KeepSeason::with(|s| { s.request = "r1"; s.ffmpeg_valid = false; }), true, true)]
+    #[case::keep_keeps_record_without_keep_hash_under_the_available_keep_hash(true, (KeepSeason::default(), true, false), KeepSeason::with(|s| s.ffmpeg_valid = false), true, true)]
+    #[case::keep_off_record_without_keep_hash_is_judged_by_config_hash(false, (KeepSeason::default(), true, false), KeepSeason::default(), false, false)]
+    fn kept_results_follow_the_queue_verifier(
+        #[case] keep_existing_analysis: bool,
+        #[case] (recorder, other_settings, with_keep_hash): (KeepSeason, bool, bool),
+        #[case] verifier: KeepSeason,
+        #[case] settled: bool,
+        #[case] confirmed: bool,
+    ) {
+        let mode = Mode::Introduction;
+        let recorded_under = if other_settings {
+            other_plugin_wide_settings()
+        } else {
+            cfg()
+        };
+        let mut state = recorder.record(&recorded_under, mode);
+        if !with_keep_hash {
+            state.keep_hash = None;
+        }
+        let c = IntroSkipperConfig {
+            keep_existing_analysis,
+            ..cfg()
+        };
+        let check = verifier.verify(&c, mode, state.clone());
+        assert_eq!(check.matches(), settled, "{check:?}");
+        // A kept state stands under its own keep hash, or the one it is
+        // confirmed under.
+        assert_eq!(
+            check.kept,
+            (settled && other_settings).then(|| {
+                (state.keep_hash.clone()).unwrap_or_else(|| verifier.keep(mode, true))
+            }),
+            "{check:?}"
+        );
+        assert_eq!(
+            check.confirm,
+            confirmed.then(|| verifier.keep(mode, true)),
+            "{check:?}"
+        );
+        let mut automatic = seg(mode, 0.0, 30.0);
+        automatic.config_hash.clone_from(&state.config_hash);
+        let checks = HashMap::from([(mode, check)]);
+        let states = HashMap::from([(mode, state)]);
+        for (segments, when_settled) in [
+            (vec![automatic], EpisodeState::Analyzed),
+            (Vec::new(), EpisodeState::NoSegments),
+        ] {
+            let mut item = Item::new(entry(1));
+            derive_states(&mut item, &segments, &[mode], &states, &checks);
+            let expected = if settled {
+                when_settled
+            } else {
+                EpisodeState::NotAnalyzed
+            };
+            assert_eq!(item.get(mode), expected);
+        }
+    }
+
+    /// `Keep_ReopensWhenASeasonOverrideChanged`: a Recap result kept under
+    /// other plugin-wide settings reopens once the season sets an override
+    /// or changes its preview choice.
+    #[rstest::rstest]
+    #[case::percent(KeepSeason::with(|s| s.inputs.analysis_percent = Some(30)))]
+    #[case::limit(KeepSeason::with(|s| s.inputs.analysis_length_limit = Some(12)))]
+    #[case::derive(KeepSeason::with(|s| s.inputs.preview_from_credits_end = true))]
+    #[case::subtitle_recap(KeepSeason::with(|s| s.inputs.subtitle_recap_detection = Some(false)))]
+    #[case::subtitle_preview(KeepSeason::with(|s| s.inputs.subtitle_preview_detection = Some(true)))]
+    fn keep_reopens_when_a_season_override_changed(#[case] edited: KeepSeason) {
+        let state = KeepSeason::default().record(&other_plugin_wide_settings(), Mode::Recap);
+        let c = IntroSkipperConfig {
+            keep_existing_analysis: true,
+            ..cfg()
+        };
+        let check = edited.verify(&c, Mode::Recap, state);
+        assert_eq!(check.reason, Reason::ConfigHashChanged, "{check:?}");
+    }
+
+    /// `ChapterSourceSwitch_ChecksOnlyWithKeepOff`: a state recorded under
+    /// the other chapter source settles either way, and gets the chapter
+    /// source check only with the option off (with it on, `Judge` keeps it
+    /// first); and `Confirmation_SkipsKeptOtherSourceAndUserProvidedRecords`:
+    /// neither is confirmed, whatever keep hash the other-source one holds.
+    #[rstest::rstest]
+    #[case::keep(true)]
+    #[case::keep_off(false)]
+    fn a_chapter_source_switch_is_checked_only_with_keep_off(#[case] keep: bool) {
+        let season = KeepSeason::default();
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..cfg()
+        };
+        let mut state = season.record(&embedded, Mode::Introduction);
+        if !keep {
+            state.keep_hash = Some("old".to_owned());
+        }
+        let c = IntroSkipperConfig {
+            keep_existing_analysis: keep,
+            ..cfg()
+        };
+        let check = season.verify(&c, Mode::Introduction, state);
+        assert!(check.matches(), "{check:?}");
+        assert_eq!(check.kept.is_some(), keep, "{check:?}");
+        assert_eq!(check.source_check.is_some(), !keep, "{check:?}");
+        assert_eq!(check.confirm, None, "{check:?}");
+    }
+
+    /// A mode records the hashes it kept while an item still holds a kept
+    /// result, so that result keeps the hash it was made under and the keep
+    /// hash it stands under (the one with Chromaprint available, kept while
+    /// the probe fails, too); with none left (a rescan, a settled-season
+    /// reset), or with nothing kept, the current ones.
+    #[rstest::rstest]
+    #[case::kept_with_a_result(true, EpisodeState::Analyzed, ("STORED", "KEPT"))]
+    #[case::kept_without_one(true, EpisodeState::NoSegments, ("CURRENT", "KEEP"))]
+    #[case::not_kept(false, EpisodeState::Analyzed, ("CURRENT", "KEEP"))]
+    fn a_mode_records_the_kept_hash_while_a_kept_result_stands(
+        #[case] kept: bool,
+        #[case] state: EpisodeState,
+        #[case] expected: (&str, &str),
+    ) {
+        let check = ModeCheck {
+            reason: Reason::None,
+            action: AnalyzerAction::Default,
+            stored: "STORED".to_owned(),
+            expected: "CURRENT".to_owned(),
+            keep: "KEEP".to_owned(),
+            kept: kept.then(|| "KEPT".to_owned()),
+            confirm: None,
+            source_check: None,
+        };
+        let mut items = [Item::new(entry(1)), Item::new(entry(2))];
+        items[0].set(Mode::Introduction, state);
+        let (hash, keep) = record_hash(&check, &items, Mode::Introduction, "CURRENT");
+        assert_eq!((hash.as_str(), keep.as_str()), expected);
+    }
+
+    /// B12 (PR 1197): with `KeepExistingAnalysis` on, a settings change
+    /// reruns nothing that has results, and the season keeps the hash they
+    /// were made under; a re-check request then reruns the modes the change
+    /// touched (here even with the fingerprint cache gone) and confirms the
+    /// others under the new request.
+    #[tokio::test]
+    async fn kept_analysis_survives_a_settings_change_until_a_recheck() {
+        use crate::intro_skipper::tests::{SEASON, TWO_EPISODES, harness};
+        use ferrofin_core::ScheduledTask as _;
+        use std::sync::atomic::Ordering::SeqCst;
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"KeepExistingAnalysis":true}"#,
+            true,
+        )
+        .await;
+        let progress = TaskProgress::default();
+        let pass = || h.task.execute(&progress);
+        pass().await.expect("analyse");
+        let analysed = h.task.actions.season_states(SEASON).await.expect("states");
+        let mut config = (*h.task.load_config().await).clone();
+        config.minimum_intro_duration += 1;
+        *h.task.runtime.config.lock().await = Some(Arc::new(config.clone()));
+        std::fs::remove_dir_all(h.task.cache_dir.resolve()).expect("drop the cache");
+        let first = h.calls.load(SeqCst);
+
+        pass().await.expect("kept");
+        assert_eq!(h.calls.load(SeqCst), first, "nothing analysed again");
+        let kept = h.task.actions.season_states(SEASON).await.expect("states");
+        assert_eq!(kept, analysed, "kept as it was");
+
+        h.task
+            .actions
+            .request_analysis_recheck()
+            .await
+            .expect("request");
+        pass().await.expect("rechecked");
+        assert!(h.calls.load(SeqCst) > first, "the changed mode ran again");
+        let request = h
+            .task
+            .actions
+            .analysis_recheck_request()
+            .await
+            .expect("request");
+        let season = SeasonInputs::default();
+        let rechecked = h.task.actions.season_states(SEASON).await.expect("states");
+        for mode in modes(&config) {
+            let state = &rechecked[&mode];
+            let current = config_hash::analysis(&config, mode, state.action, true, &season);
+            assert_eq!(state.config_hash, current, "{mode:?}");
+            assert_eq!(
+                state.keep_hash,
+                Some(config_hash::keep(
+                    mode,
+                    state.action,
+                    true,
+                    &season,
+                    &request
+                )),
+                "{mode:?}"
+            );
+            // Only Introduction reads the minimum intro: the credits pass
+            // keeps its default's literal (`9696ff5`).
+            assert_eq!(
+                state.config_hash != analysed[&mode].config_hash,
+                mode == Mode::Introduction,
+                "{mode:?}"
+            );
+        }
     }
 
     /// `AdjustIntroEndBasedOnSilenceAsync`: the first silence that overlaps
@@ -2128,5 +4467,355 @@ mod tests {
             adjust_times(&c, Mode::Introduction, 1800.0, &[], (10.0, 1799.0)).window,
             None
         );
+    }
+
+    /// A print canned for every window, recording the stream each call maps.
+    #[derive(Default)]
+    struct Canned {
+        streams: std::sync::Mutex<Vec<Option<u32>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fingerprinter for Canned {
+        async fn fingerprint(
+            &self,
+            _path: &str,
+            _start: f64,
+            _end: f64,
+            stream: Option<u32>,
+            _options: crate::ffmpeg::ProcessOptions,
+        ) -> Result<Vec<u32>, ProcessError> {
+            self.streams.lock().expect("streams").push(stream);
+            Ok(vec![7, 8, 9])
+        }
+    }
+
+    /// `TestCacheOperations`' fingerprint cases: a print older than stream
+    /// selection is ffmpeg's pick, read while that is the stream (PR 904, PR
+    /// 924), also for a language on that stream; another stream's print is
+    /// not reused (PR 971); a recap reads the introduction's print, and one an
+    /// older version cached under the recap's own key, which it copies under
+    /// the shared key (PR 954); and any print of the window keeps an item in
+    /// the comparison, one of another window none.
+    #[tokio::test]
+    async fn cached_prints_follow_the_stream_and_share_the_opening() {
+        use crate::ffmpeg::{AudioStream, FakeFfmpeg};
+        use crate::intro_skipper::tests::{TWO_EPISODES, harness};
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let stream = |index, channels, language: &str, default| AudioStream {
+            index,
+            channels,
+            language: Some(language.to_owned()),
+            default,
+        };
+        let task = DetectSegmentsTask {
+            // ffmpeg's pick is the default English stereo stream.
+            ffmpeg: Arc::new(FakeFfmpeg {
+                audio_streams: Some(vec![stream(1, 2, "eng", true), stream(2, 6, "ger", false)]),
+                ..FakeFfmpeg::default()
+            }),
+            ..h.task.clone()
+        };
+        let canned = Canned::default();
+        let calls = || std::mem::take(&mut *canned.streams.lock().expect("streams"));
+        let language = |language: &str| IntroSkipperConfig {
+            preferred_audio_language: language.to_owned(),
+            ..cfg()
+        };
+        let (old, new) = (entry(1), entry(2));
+        let dir = task.cache_dir.resolve();
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        let print = |id, mode| task.print_path(id, 0.0, 450.0, mode);
+        // Raw points, as every version before stream selection wrote them.
+        std::fs::write(
+            print(old.episode_id, PrintMode::Introduction),
+            [1u8, 0, 0, 0],
+        )
+        .expect("seed");
+        std::fs::write(print(new.episode_id, PrintMode::Recap), [2u8, 0, 0, 0]).expect("seed");
+
+        let read = |entry: &QueuedEpisode, mode, config: IntroSkipperConfig| {
+            let (task, canned) = (&task, &canned);
+            let item = Item::new(entry.clone());
+            async move {
+                task.fingerprint_cached(&item, (0.0, 450.0), mode, canned, &config)
+                    .await
+                    .expect("print")
+            }
+        };
+        assert_eq!(read(&old, PrintMode::Introduction, cfg()).await, [1]);
+        assert_eq!(read(&old, PrintMode::Recap, cfg()).await, [1]);
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("eng")).await,
+            [1]
+        );
+        assert_eq!(calls(), []);
+
+        // The German stream is not ffmpeg's pick: mapped, and cached as its own.
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("ger")).await,
+            [7, 8, 9]
+        );
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("ger")).await,
+            [7, 8, 9]
+        );
+        assert_eq!(calls(), [Some(2)]);
+        // …so ffmpeg's pick is fingerprinted again, unmapped.
+        assert_eq!(read(&old, PrintMode::Introduction, cfg()).await, [7, 8, 9]);
+        assert_eq!(calls(), [None]);
+
+        // A recap print an older version cached under its own key.
+        let item = Item::new(new.clone());
+        assert!(task.has_cached_print(&item, Mode::Recap).await);
+        assert!(!task.has_cached_print(&item, Mode::Introduction).await);
+        assert_eq!(read(&new, PrintMode::Recap, cfg()).await, [2]);
+        assert_eq!(read(&new, PrintMode::Introduction, cfg()).await, [2]);
+        assert_eq!(calls(), []);
+        assert!(task.has_cached_print(&item, Mode::Introduction).await);
+
+        // A print of any stream keeps an item in the comparison; one of
+        // another window does not.
+        let german = Item::new(old.clone());
+        assert!(task.has_cached_print(&german, Mode::Recap).await);
+        let longer = Item::new(QueuedEpisode {
+            intro_fingerprint_end: 900.0,
+            ..old.clone()
+        });
+        assert!(!task.has_cached_print(&longer, Mode::Introduction).await);
+    }
+
+    /// `TestCacheOperations.AnalyzeMediaFiles_KeepsChapterIntroOfSettledSibling`
+    /// (`34a9647`, PR 1108): new episodes reopen the comparison, which pulls
+    /// in the settled siblings through their cached prints. Episode 3 shares
+    /// its intro only with episode 1, settled by its chapters, which keeps its
+    /// chapter intro but still supplies the match; episode 4 shares its intro
+    /// only with episode 2, settled by Chromaprint, which is re-derived.
+    /// Episode 1's segment stored before provenance was (`Unknown`) stays
+    /// too, as upstream's legacy-imported rows do.
+    #[rstest::rstest]
+    #[case::chapter(SegmentSource::Chapter)]
+    #[case::stored_before_provenance(SegmentSource::Unknown)]
+    #[tokio::test]
+    async fn chromaprint_keeps_another_sources_intro_of_a_settled_sibling(
+        #[case] first: SegmentSource,
+    ) {
+        use crate::intro_skipper::tests::{FakeFingerprinter, TWO_EPISODES, harness};
+        use SegmentSource::Chromaprint;
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let config = IntroSkipperConfig {
+            minimum_intro_duration: 1,
+            maximum_fingerprint_point_differences: 0,
+            maximum_time_skip: 0.2,
+            inverted_index_shift: 0,
+            adjust_intro_based_on_chapters: false,
+            adjust_intro_based_on_silence: false,
+            snap_to_keyframe: false,
+            ..cfg()
+        };
+        let mut items = Vec::new();
+        let mut prints = HashMap::new();
+        for (number, intro, unique, settled_by) in [
+            (1, 0x1000, 0x2000, Some(first)),
+            (2, 0x5000, 0x3000, Some(Chromaprint)),
+            (3, 0x1000, 0x4000, None),
+            (4, 0x5000, 0x6000, None),
+        ] {
+            let mut item = Item::new(QueuedEpisode {
+                path: format!("/e{number}.mkv"),
+                ..entry(number)
+            });
+            if let Some(source) = settled_by {
+                item.set(Mode::Introduction, EpisodeState::Analyzed);
+                let stored = h
+                    .task
+                    .actions
+                    .update_timestamp(StoredSegment {
+                        item_id: item.entry.episode_id,
+                        mode: Mode::Introduction,
+                        start: 30.0,
+                        end: 60.0,
+                        is_user_provided: false,
+                        source,
+                        config_hash: String::new(),
+                    })
+                    .await
+                    .expect("seed");
+                assert!(stored);
+            }
+            // Twenty shared intro points (about 2.5 s), then twenty points
+            // unique to the episode.
+            let print = (0..20)
+                .map(|i| intro + i)
+                .chain((0..20).map(|i| unique + i));
+            prints.insert(item.entry.path.clone(), print.collect());
+            items.push(item);
+        }
+        let fingerprinter = FakeFingerprinter {
+            prints,
+            calls: Arc::default(),
+        };
+        // The settled episodes' prints are cached, which queues them.
+        for item in &items[..2] {
+            let window = (0.0, item.entry.intro_fingerprint_end);
+            h.task
+                .fingerprint_cached(
+                    item,
+                    window,
+                    PrintMode::Introduction,
+                    &fingerprinter,
+                    &config,
+                )
+                .await
+                .expect("print");
+        }
+
+        h.task
+            .chromaprint(
+                &mut items,
+                (Mode::Introduction, false),
+                &config,
+                &fingerprinter,
+            )
+            .await
+            .expect("analysis");
+
+        let expected = [first, Chromaprint, Chromaprint, Chromaprint];
+        for (item, source) in items.iter().zip(expected) {
+            let segments = h.task.actions.segments(item.entry.episode_id).await;
+            let segments = segments.expect("tier");
+            let [segment] = &segments[..] else {
+                panic!("one segment: {segments:?}");
+            };
+            let start = if source == first { 30.0 } else { 0.0 };
+            assert_eq!(
+                (segment.source, segment.start),
+                (source, start),
+                "episode {}",
+                item.entry.episode_number
+            );
+        }
+    }
+
+    /// [`credits_shared_region`] over the roll at 130-290 s and 135-295 s
+    /// (the longest region) and the regions of other alignments, each
+    /// `(lhs start, lhs end, rhs start, rhs end)` in list order: the joined
+    /// `(lhs, rhs)`.
+    fn joined(
+        others: &[[f64; 4]],
+        maximum: f64,
+        boundaries: (&[f64], &[f64]),
+    ) -> ((f64, f64), (f64, f64)) {
+        let lhs: Vec<TimeRange> = std::iter::once(TimeRange::new(130.0, 290.0))
+            .chain(others.iter().map(|o| TimeRange::new(o[0], o[1])))
+            .collect();
+        let rhs: Vec<TimeRange> = std::iter::once(TimeRange::new(135.0, 295.0))
+            .chain(others.iter().map(|o| TimeRange::new(o[2], o[3])))
+            .collect();
+        let (l, r) = credits_shared_region(&lhs, &rhs, maximum, boundaries).expect("a pair");
+        ((l.start, l.end), (r.start, r.end))
+    }
+
+    /// `SelectSharedRegion_JoinsCreditsRegionsOfTwoAlignmentsWithinTheMergeGap`:
+    /// a styled end-title sequence of a different length per episode matches
+    /// on another alignment than the roll. (Its Introduction row has no
+    /// counterpart: only credits reach the join.)
+    #[rstest::rstest]
+    #[case::gaps_of_5_and_15_s_before(20.0, 125.0, 15.0, 120.0, 1000.0, (20.0, 290.0), (15.0, 295.0))]
+    #[case::gaps_of_10_and_15_s_after(300.0, 340.0, 310.0, 350.0, 1000.0, (130.0, 340.0), (135.0, 350.0))]
+    #[case::a_25_s_gap_in_one_episode(20.0, 125.0, 5.0, 110.0, 1000.0, (130.0, 290.0), (135.0, 295.0))]
+    #[case::gaps_of_25_s_after(315.0, 340.0, 320.0, 345.0, 1000.0, (130.0, 290.0), (135.0, 295.0))]
+    #[case::before_in_one_after_in_the_other(20.0, 125.0, 300.0, 405.0, 1000.0, (130.0, 290.0), (135.0, 295.0))]
+    #[case::past_the_maximum(20.0, 125.0, 15.0, 120.0, 250.0, (130.0, 290.0), (135.0, 295.0))]
+    #[case::past_the_maximum_once_its_start_snaps(6.0, 125.0, 2.0, 120.0, 294.0, (130.0, 290.0), (135.0, 295.0))]
+    fn credits_regions_of_two_alignments_join_within_the_merge_gap(
+        #[case] lhs_start: f64,
+        #[case] lhs_end: f64,
+        #[case] rhs_start: f64,
+        #[case] rhs_end: f64,
+        #[case] maximum: f64,
+        #[case] lhs: (f64, f64),
+        #[case] rhs: (f64, f64),
+    ) {
+        assert_eq!(
+            joined(
+                &[[lhs_start, lhs_end, rhs_start, rhs_end]],
+                maximum,
+                (&[], &[])
+            ),
+            (lhs, rhs)
+        );
+    }
+
+    /// `SelectSharedRegion_JoinsCreditsRegionsWhateverTheirOrder`.
+    #[rstest::rstest]
+    #[case::the_far_region_after_the_near_one(&[[60.0, 100.0, 55.0, 95.0], [105.0, 125.0, 100.0, 120.0]], 1000.0, (60.0, 290.0), (55.0, 295.0))]
+    #[case::a_fragment_first(&[[112.0, 120.0, 117.0, 125.0], [40.0, 118.0, 45.0, 123.0]], 1000.0, (40.0, 290.0), (45.0, 295.0))]
+    #[case::the_fragment_last(&[[40.0, 118.0, 45.0, 123.0], [112.0, 120.0, 117.0, 125.0]], 1000.0, (40.0, 290.0), (45.0, 295.0))]
+    #[case::starts_that_cross(&[[110.0, 180.0, 120.0, 190.0], [120.0, 190.0, 110.0, 180.0]], 1000.0, (110.0, 290.0), (110.0, 295.0))]
+    #[case::starts_that_cross_the_other_way(&[[120.0, 190.0, 110.0, 180.0], [110.0, 180.0, 120.0, 190.0]], 1000.0, (110.0, 290.0), (110.0, 295.0))]
+    #[case::the_longer_of_two_joins_that_fit_apart(&[[295.0, 320.0, 300.0, 325.0], [60.0, 125.0, 65.0, 130.0]], 240.0, (60.0, 290.0), (65.0, 295.0))]
+    #[case::the_same_the_other_way_round(&[[60.0, 125.0, 65.0, 130.0], [295.0, 320.0, 300.0, 325.0]], 240.0, (60.0, 290.0), (65.0, 295.0))]
+    fn credits_regions_join_whatever_their_order(
+        #[case] others: &[[f64; 4]],
+        #[case] maximum: f64,
+        #[case] lhs: (f64, f64),
+        #[case] rhs: (f64, f64),
+    ) {
+        assert_eq!(joined(others, maximum, (&[], &[])), (lhs, rhs));
+    }
+
+    /// `SelectSharedRegion_NeverMovesACreditsStartBackAcrossAHardBoundary`:
+    /// a start moved back across a boundary would lose what lies after it; a
+    /// region after the roll may still reach past one.
+    #[rstest::rstest]
+    #[case::a_boundary_in_the_first_episode([20.0, 125.0, 15.0, 120.0], &[127.0], &[], (130.0, 290.0), (135.0, 295.0))]
+    #[case::a_boundary_in_the_second([20.0, 125.0, 15.0, 120.0], &[], &[128.0], (130.0, 290.0), (135.0, 295.0))]
+    #[case::a_boundary_before_the_joined_start([20.0, 125.0, 15.0, 120.0], &[10.0], &[], (20.0, 290.0), (15.0, 295.0))]
+    #[case::a_region_after_the_roll([300.0, 340.0, 310.0, 350.0], &[295.0], &[297.0], (130.0, 340.0), (135.0, 350.0))]
+    fn a_credits_start_never_moves_back_across_a_hard_boundary(
+        #[case] other: [f64; 4],
+        #[case] lhs_bounds: &[f64],
+        #[case] rhs_bounds: &[f64],
+        #[case] lhs: (f64, f64),
+        #[case] rhs: (f64, f64),
+    ) {
+        assert_eq!(
+            joined(&[other], 1000.0, (lhs_bounds, rhs_bounds)),
+            (lhs, rhs)
+        );
+    }
+
+    /// `SelectSharedRegion_PrefersTheLongerOfTwoJoinsThatOnlyFitApart`: the
+    /// leading titles, the longer region, join whichever order the
+    /// alignments came in.
+    #[rstest::rstest]
+    #[case::leading_first(true)]
+    #[case::trailing_first(false)]
+    fn the_longer_of_two_joins_that_only_fit_apart(#[case] leading_first: bool) {
+        let leading = (TimeRange::new(0.0, 125.0), TimeRange::new(0.0, 125.0));
+        let trailing = (TimeRange::new(265.0, 299.8), TimeRange::new(264.5, 299.3));
+        let others = if leading_first {
+            [leading, trailing]
+        } else {
+            [trailing, leading]
+        };
+        let lhs: Vec<TimeRange> = std::iter::once(TimeRange::new(130.0, 260.0))
+            .chain(others.iter().map(|o| o.0))
+            .collect();
+        let rhs: Vec<TimeRange> = std::iter::once(TimeRange::new(131.0, 261.0))
+            .chain(others.iter().map(|o| o.1))
+            .collect();
+        let (l, r) = credits_shared_region(&lhs, &rhs, 299.0, (&[], &[])).expect("a pair");
+        assert_eq!(
+            ((l.start, l.end), (r.start, r.end)),
+            ((0.0, 260.0), (0.0, 261.0))
+        );
+    }
+
+    /// No pair, no region.
+    #[test]
+    fn no_shared_region_without_a_pair() {
+        assert_eq!(credits_shared_region(&[], &[], 1000.0, (&[], &[])), None);
     }
 }

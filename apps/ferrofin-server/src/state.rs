@@ -2277,9 +2277,11 @@ pub async fn build_app_state(
     // The Tier-1 plugin manager is built here (ahead of its `with_plugins`
     // injection) so the OpenSubtitles subtitle provider can read its
     // dashboard-managed credentials through it. The OpenSubtitles plugin is
-    // registered so it appears in the dashboard and its `{ApiKey,Username,
-    // Password,CredentialsInvalid}` config is settable via
-    // `POST /Plugins/{id}/Configuration`.
+    // registered so it appears in the dashboard with the plugin's own
+    // settings page, which reads and saves its `{ApiKey,Username,Password,
+    // CredentialsInvalid}` config through `/Plugins/{id}/Configuration`.
+    let [opensubtitles_page, opensubtitles_script] =
+        ferrofin_providers::opensubtitles::config_pages();
     let mut registered_plugins = vec![
         ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
@@ -2296,7 +2298,9 @@ pub async fn build_app_state(
             },
             None,
         )
-        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec()),
+        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec())
+        .with_config_page(opensubtitles_page)
+        .with_config_page(opensubtitles_script),
     ];
     // Jellyfin's six IN-TREE provider plugins (TMDb, Studio Images, OMDb,
     // MusicBrainz, ListenBrainz, AudioDB). They are compiled into
@@ -2592,6 +2596,9 @@ pub async fn build_app_state(
         intro_skipper_runtime: Arc::default(),
         virtual_folders: Arc::clone(&virtual_folders),
         chapters: Arc::clone(&chapters),
+        localization: Arc::clone(&localization),
+        server_config: Arc::clone(&config_trait),
+        paths: Some(Arc::clone(&path_manager)),
         users: Arc::clone(&users),
         external_identities: Arc::new(
             ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
@@ -3891,9 +3898,9 @@ fn subscribe_opensubtitles(
 
 /// Feeds the Intro Skipper's automatic analysis from the event bus (its
 /// `Entrypoint` subscribes to `ILibraryManager.ItemAdded`/`ItemUpdated`/
-/// `ItemRemoved`, `ITaskManager.TaskCompleted` and the plugin's
-/// `ConfigurationChanged`). Each event is handed over on its own task, so the
-/// publisher never waits on analysis bookkeeping.
+/// `ItemRemoved`, and the plugin to its `ConfigurationChanged`). Each event is
+/// handed over on its own task, so the publisher never waits on analysis
+/// bookkeeping.
 fn subscribe_intro_skipper(
     bus: &FerrofinEventManager,
     analysis: &Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperAnalysis>,
@@ -3921,26 +3928,6 @@ fn subscribe_intro_skipper(
                 );
                 tokio::spawn(tracing::Instrument::in_current_span(async move {
                     analysis.items_changed(&added, &updated, &removed).await;
-                }));
-            }
-            ferrofin_core::event_manager::consumer_done()
-        }),
-    );
-    let tasks = Arc::clone(analysis);
-    bus.subscribe(
-        "TaskCompleted",
-        Arc::new(move |payload: &str| {
-            let result = serde_json::from_str::<ferrofin_model::tasks::TaskResult>(payload);
-            if let Err(err) = &result {
-                tracing::debug!(%err, "intro skipper: unreadable TaskCompleted payload");
-            }
-            if let Ok(result) = result {
-                let analysis = Arc::clone(&tasks);
-                let completed =
-                    result.status == ferrofin_model::tasks::TaskCompletionStatus::Completed;
-                let key = result.key.unwrap_or_default();
-                tokio::spawn(tracing::Instrument::in_current_span(async move {
-                    analysis.task_completed(&key, completed).await;
                 }));
             }
             ferrofin_core::event_manager::consumer_done()
@@ -4287,8 +4274,8 @@ mod tests {
         async fn rescan(
             &self,
             _season_id: uuid::Uuid,
-        ) -> Result<bool, ferrofin_traits::error::ServiceError> {
-            Ok(false)
+        ) -> Result<(), ferrofin_traits::error::ServiceError> {
+            Ok(())
         }
         async fn erase_cache(
             &self,
@@ -4316,12 +4303,6 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(format!("items {added:?} {updated:?} {removed:?}"));
-        }
-        async fn task_completed(&self, key: &str, completed: bool) {
-            self.0
-                .lock()
-                .expect("lock")
-                .push(format!("task {key} {completed}"));
         }
         async fn plugin_configuration_changed(&self, plugin_id: uuid::Uuid) {
             self.0
@@ -4355,18 +4336,6 @@ mod tests {
         )
         .await
         .expect("items");
-        let result = ferrofin_model::tasks::TaskResult {
-            key: Some("RefreshLibrary".to_owned()),
-            status: ferrofin_model::tasks::TaskCompletionStatus::Completed,
-            ..serde_json::from_str(r#"{"StartTimeUtc":"2026-10-08T00:00:00Z","EndTimeUtc":"2026-10-08T00:00:01Z","Status":"Failed"}"#)
-                .expect("task result")
-        };
-        bus.publish(
-            "TaskCompleted",
-            &serde_json::to_string(&result).expect("json"),
-        )
-        .await
-        .expect("task");
         bus.publish(
             ferrofin_core::plugin_manager::PLUGIN_CONFIGURATION_CHANGED,
             &format!(r#"{{"Id":"{}"}}"#, id.simple()),
@@ -4374,7 +4343,7 @@ mod tests {
         .await
         .expect("settings");
         for _ in 0..50 {
-            if heard.0.lock().expect("lock").len() == 3 {
+            if heard.0.lock().expect("lock").len() == 2 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4383,11 +4352,7 @@ mod tests {
         heard.sort();
         assert_eq!(
             heard,
-            [
-                format!("items [{id}] [] []"),
-                format!("settings {id}"),
-                "task RefreshLibrary true".to_owned(),
-            ]
+            [format!("items [{id}] [] []"), format!("settings {id}")]
         );
     }
 

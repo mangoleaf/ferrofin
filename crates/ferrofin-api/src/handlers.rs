@@ -814,6 +814,18 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
     ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
     ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
+    ("post", "/Intros/RecheckAnalysis", "intro-skipper"),
+    ("get", "/Intros/ScanStatus/{SeasonId}", "intro-skipper"),
+    (
+        "get",
+        "/Intros/AnalysisOverrides/{SeasonId}",
+        "intro-skipper",
+    ),
+    (
+        "post",
+        "/Intros/AnalysisOverrides/UpdateSeason",
+        "intro-skipper",
+    ),
     // 12.0's segment editor: the plural segments API (`SegmentsController`)
     // and the editor image of `SegmentEditorController`, whose path the
     // contract's `/MediaSegmentsApi/{segmentId}` rows share.
@@ -8083,7 +8095,7 @@ pub const VERIFIED: &[Verified] = &[
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
-               v25 @ 60d2c74d, with its login, 426 check and request policy at 3e1ea64: [] at \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: [] at \
                once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
                OpenSubtitlesAuthenticator's GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
                minutes before its exp, or for 23 hours when that is not more than 5 minutes \
@@ -8096,11 +8108,15 @@ pub const VERIFIED: &[Verified] = &[
                (logged at debug) or with the quota spent, a manual one searching without a \
                login; the [] for an episode without its numbers or series name and for \
                a video without a path; \
+               the movie hash, and for an isPerfectMatch search without one [] (logged at \
+               debug) before the language is looked up; \
                GetLanguage's zh-CN and pt-PT checked against the /infos/languages list, read \
                once, a regioned code falling back to its language and no search for a language \
-               the list or the culture lacks; the movie hash; type, then imdb_id or else the \
-               file name as query with an episode's numbers; AddQueryString's sorted, lowercased \
-               query; every page of SearchSubtitlesAsync; BadSubtitleFilter, with the files a \
+               the list or the culture lacks; type, then imdb_id or else, unless \
+               isPerfectMatch, the file name as query with an episode's numbers; \
+               AddQueryString's sorted, lowercased query; every page of SearchSubtitlesAsync, \
+               and [] for a 429 on any page (the API's or the handler's own), warned at most \
+               once a minute (_lastSearchRatelimitLog); BadSubtitleFilter, with the files a \
                download found empty, MediaFilter and MatchFilter; the order by hash match, \
                downloads, rating and trusted uploader; one candidate per result, its first \
                file's id, with ProviderName \"Open Subtitles\" (the plugin's Name, also the \
