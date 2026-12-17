@@ -225,6 +225,81 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     );
 }
 
+/// B10b (gl-2109): OpenSubtitles reports upstream's id, name and version, and
+/// the account and enabled flag an earlier version stored under its previous
+/// id are its own at boot, ahead of the adopted Jellyfin document. The old
+/// directory survives that boot, for the previous version beside it, and the
+/// next boot removes it.
+#[tokio::test]
+async fn opensubtitles_keeps_the_settings_stored_under_its_previous_id() {
+    use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let state = temp.path().join("config").join("plugins");
+    let old = state.join(LEGACY_PLUGIN_ID.to_string());
+    std::fs::create_dir_all(&old).expect("dir");
+    std::fs::write(
+        old.join("config.json"),
+        r#"{"ApiKey":"","Username":"saved-in-ferrofin","Password":"pw"}"#,
+    )
+    .expect("write");
+    std::fs::write(
+        state.join("state.json"),
+        serde_json::json!({ "enabled": { LEGACY_PLUGIN_ID.to_string(): false } }).to_string(),
+    )
+    .expect("write");
+    let documents = [(
+        ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME,
+        OPENSUBTITLES_XML,
+    )];
+
+    let (_, wired) = boot(temp.path(), &documents).await;
+    let plugin = wired
+        .state
+        .plugins
+        .get_plugin(PLUGIN_ID)
+        .await
+        .expect("plugins")
+        .expect("listed under upstream's id");
+    assert_eq!(
+        PLUGIN_ID.to_string(),
+        "4b9ed42f-5185-48b5-9803-6ff2989014c4"
+    );
+    assert_eq!(
+        (
+            plugin.name.as_str(),
+            plugin.version.as_str(),
+            plugin.enabled
+        ),
+        ("Open Subtitles", "25.0.0.0", false)
+    );
+    assert_eq!(
+        configuration(&wired, PLUGIN_ID).await["Username"],
+        "saved-in-ferrofin"
+    );
+    assert!(
+        wired
+            .state
+            .plugins
+            .get_plugin(LEGACY_PLUGIN_ID)
+            .await
+            .expect("plugins")
+            .is_none()
+    );
+    assert!(
+        old.join("config.json").is_file(),
+        "the previous version reads it"
+    );
+    drop(wired);
+
+    let (_, wired) = boot(temp.path(), &documents).await;
+    assert!(!old.exists());
+    assert_eq!(
+        configuration(&wired, PLUGIN_ID).await["Username"],
+        "saved-in-ferrofin"
+    );
+}
+
 /// `Jellyfin.Plugin.JavaScriptInjector.xml` in the shape `XmlSerializer` writes
 /// JavaScript Injector `4.2.0.0`'s `PluginConfiguration` (read off its classes,
 /// not captured from a server): two scripts of the admin's, the second with

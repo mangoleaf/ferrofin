@@ -407,7 +407,7 @@ pub fn adopted_documents() -> Vec<AdoptedDocument> {
 fn registered() -> Vec<(Uuid, String, Vec<u8>)> {
     let mut plugins = vec![(
         ferrofin_providers::opensubtitles::PLUGIN_ID,
-        "OpenSubtitles".to_owned(),
+        ferrofin_providers::opensubtitles::PLUGIN_NAME.to_owned(),
         crate::state::OPENSUBTITLES_DEFAULT_CONFIG.to_vec(),
     )];
     plugins.extend(ferrofin_providers::builtin_plugins::ALL.iter().map(|p| {
@@ -527,21 +527,33 @@ pub(super) async fn export(
 
 /// The settings files [`export`] writes as XML wherever one exists, so the
 /// copy leaves them out (gl-1949): the `config.json` of each registered
-/// plugin with a counterpart, in `config`'s plugin directory. A later adoption
-/// by Ferrofin reads a plugin's XML only while that file is absent.
+/// plugin with a counterpart, in `config`'s plugin directory, and the one
+/// OpenSubtitles may still hold under its previous id, which a start would
+/// move over the XML. A later adoption by Ferrofin reads a plugin's XML only
+/// while that file is absent.
 pub(super) fn exported_sources(config: &Config) -> Vec<PathBuf> {
     let (state, registered) = (config.config_dir.join("plugins"), registered());
     counterparts()
         .iter()
         .filter(|counterpart| registered.iter().any(|(id, ..)| *id == counterpart.id))
         .map(|counterpart| settings_file(&state, counterpart.id))
+        .chain([state
+            .join(ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID.to_string())
+            .join("config.json")])
         .collect()
 }
 
 /// The settings file the plugin manager keeps for the plugin `id` in its
 /// directory `state` (`FerrofinPluginManager::get_plugin_configuration`).
+/// OpenSubtitles' is under its previous id until a start moves it
+/// (`FerrofinPluginManager::move_plugin_state`).
 fn settings_file(state: &Path, id: Uuid) -> PathBuf {
-    state.join(id.to_string()).join("config.json")
+    use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+    let file = state.join(id.to_string()).join("config.json");
+    if id == PLUGIN_ID && file.try_exists().is_ok_and(|exists| !exists) {
+        return settings_file(state, LEGACY_PLUGIN_ID);
+    }
+    file
 }
 
 /// Applies the server settings that outrank a bundled plugin's own
@@ -618,7 +630,10 @@ async fn without_counterpart(
                 .await
                 .with_context(|| format!("could not check {}", file.display()))?;
         }
-        if !saved || counterparts.contains(&id) {
+        if !saved
+            || counterparts.contains(&id)
+            || id == ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID
+        {
             continue;
         }
         found.push(
@@ -675,7 +690,7 @@ mod tests {
                 // The uid map is kept in the identity store, and filled at export.
                 "LDAP-Auth" => (&[], &["LdapUsers"]),
                 // Ferrofin's own key, for its anonymous search.
-                "OpenSubtitles" => (&["ApiKey"], &[]),
+                "Open Subtitles" => (&["ApiKey"], &[]),
                 // Ferrofin's own logo switch: Jellyfin's plugin has no such setting
                 // (reported when off, never written).
                 "JavaScript Injector" => (&["ReplaceJellyfinLogo"], &[]),
@@ -871,6 +886,63 @@ mod tests {
             "{:?}",
             export.files.not_exported
         );
+    }
+
+    /// OpenSubtitles' settings under its previous id (gl-2109), on a data
+    /// directory no start has moved them on, are the ones written, and its
+    /// old directory is no plugin without a counterpart; once moved, the new
+    /// id's are written, and neither file is copied as it is.
+    #[tokio::test]
+    async fn opensubtitles_settings_under_the_previous_id_are_exported() {
+        use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let state = config.config_dir.join("plugins");
+        let write = |id: Uuid, user: &str| {
+            std::fs::create_dir_all(state.join(id.to_string())).expect("dir");
+            std::fs::write(
+                state.join(id.to_string()).join("config.json"),
+                serde_json::json!({ "Username": user }).to_string(),
+            )
+            .expect("write");
+        };
+        let exported_user = |export: &PluginsExport| {
+            let file = export
+                .files
+                .files
+                .iter()
+                .find(|f| f.path.ends_with("Jellyfin.Plugin.OpenSubtitles.xml"))
+                .expect("written");
+            members(&file.contents)["Username"].clone()
+        };
+
+        write(LEGACY_PLUGIN_ID, "before the move");
+        let before = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+        assert_eq!(exported_user(&before), "before the move");
+        assert!(
+            before.without_counterpart.is_empty(),
+            "{:?}",
+            before.without_counterpart
+        );
+
+        write(PLUGIN_ID, "after the move");
+        let after = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+        assert_eq!(exported_user(&after), "after the move");
+        assert!(
+            after.without_counterpart.is_empty(),
+            "{:?}",
+            after.without_counterpart
+        );
+        let skipped = exported_sources(&config);
+        for id in [PLUGIN_ID, LEGACY_PLUGIN_ID] {
+            let file = state.join(id.to_string()).join("config.json");
+            assert!(skipped.contains(&file), "{}", file.display());
+        }
     }
 
     /// MusicBrainz's settings are written with the server setting in effect,

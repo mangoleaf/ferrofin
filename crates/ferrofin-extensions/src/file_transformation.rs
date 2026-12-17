@@ -35,7 +35,6 @@ use ferrofin_traits::plugins::{
 };
 use ferrofin_traits::system::LocalApiAccess;
 use ferrofin_traits::tasks::ScheduledTask;
-use ferrofin_util::http_client::HTTP_CLIENT_DEFAULT_TIMEOUT;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -67,7 +66,7 @@ impl Extension for FileTransformationExtension {
             name: "File Transformation".to_owned(),
             // The upstream plugin version the port (and its vendored settings
             // page) tracks.
-            version: "2.5.0.0".to_owned(),
+            version: "3.0.0.0".to_owned(),
             description: "Provides a pipeline that transforms served web-client files, so \
                           plugins can patch the web UI without modifying it on disk."
                 .to_owned(),
@@ -183,6 +182,10 @@ const MAX_ENDPOINT_LEN: usize = 2048;
 /// whole answer and applies every search/replace.
 const MAX_TRANSFORMED_BYTES: usize = 16 * 1024 * 1024;
 
+/// How long an HTTP-callback exchange may take, body included: the plugin's
+/// shared client's `Timeout` (`TransformationHelper.s_sharedHttpClient`).
+const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Whether a registration may be admitted, given the registry's current
 /// contents. Refusals are logged and dropped (the upstream controller always
 /// answers `Ok()`, so refusing must not change the HTTP status).
@@ -285,9 +288,8 @@ pub struct WebFileTransformationService {
     /// for resolving relative HTTP-callback endpoints.
     local_api: Arc<dyn LocalApiAccess>,
     http: reqwest::Client,
-    /// How long an HTTP-callback exchange may take, body included: the
-    /// plugin's `new HttpClient()` keeps .NET's default `Timeout`
-    /// ([`HTTP_CLIENT_DEFAULT_TIMEOUT`]; a test shortens it).
+    /// How long an HTTP-callback exchange may take ([`ENDPOINT_TIMEOUT`]; a
+    /// test shortens it).
     endpoint_timeout: Duration,
     /// The registrations, by `(id, pattern)`, whose last callback failed.
     /// The pipeline runs on every matching `/web` request, so a failure
@@ -311,14 +313,14 @@ impl WebFileTransformationService {
             registrations: RwLock::new(Vec::new()),
             plugins,
             local_api,
-            // The plugin's `new HttpClient()` decodes no compressed body.
+            // The plugin's shared `HttpClient` decodes no compressed body.
             http: reqwest::Client::builder()
                 .no_gzip()
                 .no_brotli()
                 .no_deflate()
                 .build()
                 .unwrap_or_default(),
-            endpoint_timeout: HTTP_CLIENT_DEFAULT_TIMEOUT,
+            endpoint_timeout: ENDPOINT_TIMEOUT,
             failing: Mutex::default(),
             configured: tokio::sync::Mutex::new(None),
         }
@@ -373,17 +375,22 @@ impl WebFileTransformationService {
     /// unchanged). Port of the endpoint branch of
     /// `TransformationHelper.ApplyTransformation`.
     ///
-    /// A relative endpoint is a path on this server. The plugin sends it to
-    /// the server's `PublishedServerUrl` when one is set, else to
-    /// `http://localhost:{HttpPort}`; Ferrofin resolves it against the local
-    /// access URL over HTTP instead, which carries the base URL (without it
-    /// the request is redirected to the web client) and reaches a listener
-    /// pinned to one address. Plain HTTP, like the plugin's, because the
-    /// server's own certificate need not be one this client trusts. With
-    /// Require HTTPS on, the callback is redirected to HTTPS like any request,
-    /// as the plugin's is.
+    /// An endpoint is absolute only when it starts with `http://` or
+    /// `https://`, in any case; any other is a path on this server. The
+    /// plugin sends that to `http://localhost:{HttpPort}{endpoint}`; Ferrofin
+    /// resolves it against the local access URL over HTTP instead, which
+    /// carries the base URL (without it the request is redirected to the web
+    /// client) and reaches a listener pinned to one address. Plain HTTP, like
+    /// the plugin's, because the server's own certificate need not be one
+    /// this client trusts. With Require HTTPS on, the callback is redirected
+    /// to HTTPS like any request, as the plugin's is.
     async fn call_endpoint(&self, endpoint: &str, contents: &str) -> Result<String, String> {
-        let url = if endpoint.starts_with("http") {
+        let absolute = |scheme: &str| {
+            endpoint
+                .get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        };
+        let url = if absolute("http://") || absolute("https://") {
             endpoint.to_owned()
         } else {
             let base = self
@@ -403,9 +410,6 @@ impl WebFileTransformationService {
             .send()
             .await;
         match response {
-            // The plugin writes the body whatever the status; an error
-            // answer's body never replaces the file here (a plugin bug, not
-            // ported).
             Ok(resp) if !resp.status().is_success() => {
                 Err(format!("answered {}", resp.status().as_u16()))
             }
@@ -1628,10 +1632,8 @@ mod tests {
     }
 
     /// A callback that answers with an error status leaves the file as it
-    /// was: its error body never replaces a served web file. The plugin at
-    /// `f4f01c3` writes the body whatever the status
-    /// (`TransformationHelper.ApplyTransformation`); serving a callback's error
-    /// page as a bundle is a plugin bug, not ported.
+    /// was: its error body never replaces a served web file, as the plugin's
+    /// `TransformationHelper.ApplyTransformation` returns before writing.
     #[tokio::test]
     async fn an_endpoint_error_leaves_the_contents_unchanged() {
         let (base, seen) = spawn_callback("500 Internal Server Error", "oops");
@@ -1850,10 +1852,10 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// The plugin's `new HttpClient()` keeps .NET's 100 s `Timeout` over the
-    /// whole `PostAsync` (the body is read before it returns), so a callback
-    /// that never answers, or stops part-way through its body, leaves the file
-    /// as it was instead of holding the request for ever.
+    /// The plugin's shared client has a 15 s `Timeout` over the whole
+    /// `PostAsync` (the body is read before it returns), so a callback that
+    /// never answers, or stops part-way through its body, leaves the file as
+    /// it was instead of holding the request for ever.
     #[tokio::test]
     async fn a_callback_that_never_finishes_leaves_the_contents_unchanged() {
         for head in [
@@ -1878,6 +1880,46 @@ mod tests {
                 "the callback must give up ({head:?})"
             );
         }
+    }
+
+    /// A callback gives up after the plugin's 15 s (`s_sharedHttpClient`).
+    #[test]
+    fn a_callback_times_out_after_15_seconds() {
+        assert_eq!(
+            service_with("{}", true).endpoint_timeout,
+            Duration::from_secs(15)
+        );
+    }
+
+    /// Only an endpoint starting `http://` or `https://`, in any case, is
+    /// absolute (`TransformationHelper.ApplyTransformation`); any other, even
+    /// one starting `http`, is a path on this server.
+    #[rstest::rstest]
+    #[case::relative_starting_http("httpfoo/bar", "POST /jellyfin/httpfoo/bar HTTP/1.1")]
+    #[case::upper_case_scheme("HTTP://{addr}/cb", "POST /cb HTTP/1.1")]
+    #[case::mixed_case_scheme("hTtP://{addr}/cb", "POST /cb HTTP/1.1")]
+    #[tokio::test]
+    async fn only_an_http_or_https_scheme_makes_an_endpoint_absolute(
+        #[case] endpoint: &str,
+        #[case] request_line: &str,
+    ) {
+        let (base, seen) = spawn_callback("200 OK", "patched");
+        let svc = service_at("{}", true, &format!("{base}/jellyfin"));
+        let addr = base.trim_start_matches("http://");
+        svc.add_endpoint_transformation(
+            Uuid::from_u128(1),
+            "main.js",
+            &endpoint.replace("{addr}", addr),
+        )
+        .await;
+
+        let out = svc
+            .run_transformation("main.js", "original".to_owned())
+            .await;
+
+        assert_eq!(out, "patched");
+        let seen = seen.lock().expect("lock");
+        assert!(seen[0].starts_with(request_line), "{}", seen[0]);
     }
 
     /// A relative endpoint is a path on this server, called through its local

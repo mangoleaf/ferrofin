@@ -1786,9 +1786,12 @@ fn mount_web(
 /// no step would change now goes to the static `ServeDir` with `no-cache`, and
 /// all other requests pass through to it untouched.
 ///
-/// Port of the File Transformation plugin's static-file middleware: it reads
-/// the matched file, runs the pipeline over its text, and responds with the
-/// transformed contents (binary or unreadable files fall through untouched).
+/// Port of the File Transformation plugin's `FileTransformationMiddleware`: it
+/// reads the matched file, runs the pipeline over its text, and responds with
+/// the transformed contents (binary files fall through untouched). A matched
+/// path the static server answers `404` is made from nothing: the pipeline
+/// runs over an empty file, and what it makes is served as that file, typed
+/// by its extension; when it makes nothing, the `404` stands.
 async fn transform_web_file(
     transformations: &Arc<dyn ferrofin_traits::plugins::FileTransformationService>,
     web_root: &Path,
@@ -1832,35 +1835,62 @@ async fn transform_web_file(
             );
             return response;
         }
-        if let Ok(bytes) = tokio::fs::read(web_root.join(rel)).await
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            let transformed = transformations.run_transformation(rel, text).await;
-            // The plugin's validator (`FileTransformationMiddleware` @ 0900de8f1,
-            // ahead of the ported rev): an `ETag` over the transformed bytes and
-            // `no-cache`, and no `Last-Modified` (so no `If-Modified-Since` to
-            // answer). A changed transform revalidates to a `200`, never stale.
-            let etag = content_etag(transformed.as_bytes());
-            let validators = [
-                (axum::http::header::ETAG, etag.as_str()),
-                (axum::http::header::CACHE_CONTROL, "no-cache"),
-            ];
-            if req
-                .headers()
-                .get(axum::http::header::IF_NONE_MATCH)
-                .is_some_and(|v| v.as_bytes() == etag.as_bytes())
-            {
-                return (axum::http::StatusCode::NOT_MODIFIED, validators).into_response();
+        let if_none_match = req
+            .headers()
+            .get(axum::http::header::IF_NONE_MATCH)
+            .cloned();
+        let rel = rel.to_owned();
+        let Ok(bytes) = tokio::fs::read(web_root.join(&rel)).await else {
+            // Not a file this process can read: the static server answers,
+            // and only its `404` is made from nothing.
+            let response = next.run(req).await;
+            if response.status() != axum::http::StatusCode::NOT_FOUND {
+                return response;
             }
-            return (
-                [(axum::http::header::CONTENT_TYPE, web_file_mime(rel))],
-                validators,
-                transformed,
-            )
-                .into_response();
+            let made = transformations
+                .run_transformation(&rel, String::new())
+                .await;
+            if made.is_empty() {
+                tracing::debug!(
+                    path = rel,
+                    "file transformations made nothing for a missing web file"
+                );
+                return response;
+            }
+            return transformed_web_file(&rel, made, if_none_match.as_ref());
+        };
+        if let Ok(text) = String::from_utf8(bytes) {
+            let transformed = transformations.run_transformation(&rel, text).await;
+            return transformed_web_file(&rel, transformed, if_none_match.as_ref());
         }
     }
     next.run(req).await
+}
+
+/// The pipeline's answer for `/web` file `rel`: `contents`, typed by the
+/// file's extension, with the plugin's validators: an `ETag` over the
+/// transformed bytes and `no-cache`, and no `Last-Modified` (so no
+/// `If-Modified-Since` to answer); an equal `If-None-Match` gets a `304`. A
+/// changed transform revalidates to a `200`, never stale.
+fn transformed_web_file(
+    rel: &str,
+    contents: String,
+    if_none_match: Option<&axum::http::HeaderValue>,
+) -> Response {
+    let etag = content_etag(contents.as_bytes());
+    let validators = [
+        (axum::http::header::ETAG, etag.as_str()),
+        (axum::http::header::CACHE_CONTROL, "no-cache"),
+    ];
+    if if_none_match.is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
+        return (axum::http::StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    (
+        [(axum::http::header::CONTENT_TYPE, web_file_mime(rel))],
+        validators,
+        contents,
+    )
+        .into_response()
 }
 
 /// Adds the JavaScript Injector's loader to `/web`'s `index.html`, and removes
@@ -2025,16 +2055,28 @@ fn content_etag(contents: &[u8]) -> String {
     format!("\"{:016x}\"", u64::from_be_bytes(first))
 }
 
-/// The MIME type for a transformed web file, from its extension (the plain
-/// `ServeDir` path normally derives this; a transformed response must match).
+/// The MIME type for a transformed web file, from its extension, as ASP.NET's
+/// `FileExtensionContentTypeProvider` maps the web client's text types, which
+/// the static server (`ServeDir`) gives them too; `application/octet-stream`
+/// for any other, as the plugin types a file it makes. HTML says it is UTF-8,
+/// which the pipeline's output always is.
 fn web_file_mime(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or_default() {
-        "js" | "mjs" => "application/javascript",
-        "css" => "text/css",
-        "html" => "text/html; charset=utf-8",
-        "json" => "application/json",
-        "svg" => "image/svg+xml",
-        _ => "text/plain; charset=utf-8",
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("htm" | "html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("json") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
+        Some("map" | "txt") => "text/plain",
+        Some("xml") => "text/xml",
+        Some("csv") => "text/csv",
+        Some("md") => "text/markdown",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
     }
 }
 
@@ -3628,7 +3670,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hit.status(), StatusCode::OK);
-        assert_eq!(hit.headers()["content-type"], "application/javascript");
+        assert_eq!(hit.headers()["content-type"], "text/javascript");
         let body = axum::body::to_bytes(hit.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -3814,6 +3856,152 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"<BODY></BODY>", "index transform ran on /web/");
+    }
+
+    /// A test transformer that makes its text whatever it is given.
+    struct Makes(&'static str);
+    #[async_trait::async_trait]
+    impl ferrofin_traits::plugins::FileTransformer for Makes {
+        async fn transform(&self, _path: &str, _contents: &str) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+
+    /// B5 (gl-2105): a matched `/web` path with no file on disk is made from
+    /// nothing, as the plugin's `FileTransformationMiddleware` synthesizes a
+    /// `404`: what the transforms make is served `200`, typed by its
+    /// extension, with the pipeline's validators; when they make nothing, the
+    /// `404` stands.
+    #[tokio::test]
+    async fn a_missing_web_file_is_made_by_its_transforms() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>ferrofin").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/index.html"), "sub").unwrap();
+        let service = transformations(dir.path());
+        service
+            .add_transformation(
+                uuid::Uuid::from_u128(21),
+                "virtual.html",
+                Arc::new(Makes("<p>x</p>")),
+            )
+            .await;
+        service
+            .add_transformation(uuid::Uuid::from_u128(22), "empty.html", Arc::new(Makes("")))
+            .await;
+        service
+            .add_transformation(
+                uuid::Uuid::from_u128(23),
+                "untouched.js",
+                Arc::new(Identity),
+            )
+            .await;
+        service
+            .add_transformation(
+                uuid::Uuid::from_u128(24),
+                "LICENSE",
+                Arc::new(Makes("text")),
+            )
+            .await;
+        // A regex registration over missing files, and one over a directory,
+        // which the static server answers with a redirect, not a `404`.
+        service
+            .add_transformation(
+                uuid::Uuid::from_u128(25),
+                r"^made/.*\.js$",
+                Arc::new(Makes("let x;")),
+            )
+            .await;
+        service
+            .add_transformation(uuid::Uuid::from_u128(26), "^sub$", Arc::new(Makes("dir")))
+            .await;
+        let app = mount_web(
+            Router::new(),
+            dir.path(),
+            Arc::clone(&service),
+            &ferrofin_api::test_support::fake_state(),
+        );
+        let get = |uri: &str, if_none_match: Option<&str>| {
+            let mut request = Request::builder().uri(uri);
+            if let Some(etag) = if_none_match {
+                request = request.header("if-none-match", etag);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+
+        let made = get("/web/virtual.html", None).await.unwrap();
+        assert_eq!(made.status(), StatusCode::OK);
+        assert_eq!(made.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(made.headers()["cache-control"], "no-cache");
+        let etag = made.headers()["etag"].to_str().unwrap().to_owned();
+        let body = axum::body::to_bytes(made.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"<p>x</p>");
+
+        let revalidated = get("/web/virtual.html", Some(&etag)).await.unwrap();
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(revalidated.headers()["etag"], etag.as_str());
+
+        let regex = get("/web/made/a.js", None).await.unwrap();
+        assert_eq!(regex.status(), StatusCode::OK);
+        assert_eq!(regex.headers()["content-type"], "text/javascript");
+        let body = axum::body::to_bytes(regex.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"let x;");
+
+        let directory = get("/web/sub", None).await.unwrap();
+        assert!(
+            directory.status().is_redirection(),
+            "{}",
+            directory.status()
+        );
+
+        let unknown = get("/web/LICENSE", None).await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        assert_eq!(
+            unknown.headers()["content-type"],
+            "application/octet-stream"
+        );
+
+        for nothing in [
+            "/web/empty.html",
+            "/web/untouched.js",
+            "/web/unmatched.html",
+        ] {
+            let missing = get(nothing, None).await.unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{nothing}");
+            let body = axum::body::to_bytes(missing.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body.is_empty(), "{nothing}");
+        }
+    }
+
+    /// A transformed or made web file is typed as ASP.NET's
+    /// `FileExtensionContentTypeProvider` types the web client's text files,
+    /// whatever the extension's case, and `application/octet-stream` without a
+    /// known extension.
+    #[rstest::rstest]
+    #[case::html("virtual.html", "text/html; charset=utf-8")]
+    #[case::htm("plugins/page.HTM", "text/html; charset=utf-8")]
+    #[case::js("main.jellyfin.bundle.js", "text/javascript")]
+    #[case::mjs("a.Mjs", "text/javascript")]
+    #[case::css("themes/dark/theme.css", "text/css")]
+    #[case::json("config.json", "application/json")]
+    #[case::manifest("manifest.webmanifest", "application/manifest+json")]
+    #[case::map("main.js.map", "text/plain")]
+    #[case::txt("robots.txt", "text/plain")]
+    #[case::xml("a.xml", "text/xml")]
+    #[case::csv("a.csv", "text/csv")]
+    #[case::markdown("README.md", "text/markdown")]
+    #[case::svg("assets/img/icon.svg", "image/svg+xml")]
+    #[case::no_extension("LICENSE", "application/octet-stream")]
+    #[case::dot_in_directory("dir.v2/file", "application/octet-stream")]
+    #[case::unknown("a.unknownext", "application/octet-stream")]
+    fn web_files_are_typed_by_extension(#[case] path: &str, #[case] expected: &str) {
+        assert_eq!(super::web_file_mime(path), expected);
     }
 
     #[tokio::test]
