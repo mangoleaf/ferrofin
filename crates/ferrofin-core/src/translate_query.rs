@@ -308,7 +308,13 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
     };
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
-    if let Some(uid) = in_progress_leaves_user(filter) {
+    let leaves_user = in_progress_leaves_user(filter);
+    let candidates_user = if leaves_user.is_none() {
+        resume_user(filter)
+    } else {
+        None
+    };
+    if let Some(uid) = leaves_user {
         // `CROSS JOIN` and `INDEXED BY`: plan pins. The rows are the user's
         // in-progress items ([`push_in_progress_ids`]), a handful, each read
         // by its primary key (`sqlite_autoindex_BaseItems_1`: `Id` is the
@@ -338,6 +344,19 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         push_in_progress_ids(&mut qb, &uid);
         qb.push(
             r#") AS resumed
+            CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
+            ON bi."Id" = resumed."ItemId" WHERE "#,
+        );
+    } else if let Some(uid) = &candidates_user {
+        // Any other resume query can match a series or a season as well, so
+        // the rows are every id [`push_resume_candidates`] lists, each read by
+        // its primary key as above, and the whole predicate still decides
+        // which of them match. Left to itself the planner walks every item of
+        // the libraries (the same `OR`), and a counted page walks them twice.
+        qb.push(" FROM ");
+        push_resume_candidates(&mut qb, uid);
+        qb.push(
+            r#" AS resumed
             CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
             ON bi."Id" = resumed."ItemId" WHERE "#,
         );
@@ -387,6 +406,9 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
             if page_movie_keys {
                 qb.push(r#", bi."Id" ASC"#);
             }
+            if candidates_user.is_some() {
+                qb.push(RESUME_CANDIDATE_TIES);
+            }
             append_paging(&mut qb, filter);
         }
     }
@@ -418,6 +440,17 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
     qb
 }
 
+/// The last sort keys of a resume query read from
+/// [`push_resume_candidates`]. Rows that tie on every key before them (a
+/// series or a season has no played date of its own, and a season 1 sorts as
+/// "0001") reach the sorter in the order the statement reads them; before the
+/// candidates drove it, a request without kinds or media types read them in
+/// the order of `IX_BaseItems_TopParentId_Type_IsVirtualItem_DateCreated`, its
+/// key then the row, and these keys keep that order. Upstream sorts them by no
+/// further key.
+pub(crate) const RESUME_CANDIDATE_TIES: &str =
+    r#", bi."TopParentId", bi."Type", bi."IsVirtualItem", bi."DateCreated", bi.rowid"#;
+
 /// The column of a grouped movie page ([`pages_movie_keys`]) that holds the
 /// total [`QueryShape::GroupedCount`] would count for the same filter.
 pub(crate) const MOVIE_PAGE_TOTAL: &str = "MoviePageTotal";
@@ -431,12 +464,20 @@ pub(crate) const MOVIE_PAGE_TOTAL: &str = "MoviePageTotal";
 /// it), so every match is a non-folder with an in-progress `UserData` row.
 /// With no user the query has no resumable predicate at all.
 fn in_progress_leaves_user(filter: &InternalItemsQuery) -> Option<String> {
-    if filter.is_resumable != Some(true)
-        || filter.media_types.is_empty()
+    if filter.media_types.is_empty()
         || filter
             .media_types
             .contains(&ferrofin_model::data::MediaType::Unknown)
     {
+        return None;
+    }
+    resume_user(filter)
+}
+
+/// The stored id of the user whose resumable items `filter` asks for, or
+/// `None` when it is no resume query or has no user.
+fn resume_user(filter: &InternalItemsQuery) -> Option<String> {
+    if filter.is_resumable != Some(true) {
         return None;
     }
     filter.user_id().map(guid_to_db)
@@ -2881,6 +2922,24 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
         .push(r#" AND ud."PlaybackPositionTicks" > 0)"#);
 }
 
+/// Every id [`push_resumable_predicate`]'s `want == true` arm can match, once
+/// each: the user's in-progress items (its non-folder arm), and the
+/// `AncestorIds` parents of the user's in-progress leaves and of the leaves
+/// [`push_played_leaf_ids`] lists (the two arms of
+/// [`push_folder_is_resumable`], less the tests on the leaf and on the
+/// folder's kind). Read from the user's history and, for the played version
+/// groups, the alternate versions ([`push_played_groups`]), so it never walks
+/// the library's items.
+fn push_resume_candidates(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
+    qb.push(r#"(SELECT ip."ItemId" FROM "#);
+    push_in_progress_ids(qb, uid);
+    qb.push(r#" ip UNION SELECT a."ParentItemId" FROM "#);
+    push_in_progress_ids(qb, uid);
+    qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION SELECT a."ParentItemId" FROM "#);
+    push_played_leaf_ids(qb, uid);
+    qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId")"#);
+}
+
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
 /// real leaf media — neither a folder nor a virtual (missing / unaired) item —
 /// on the `l` alias.
@@ -3015,8 +3074,11 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &I
 /// `+`: the same plan pin as [`push_is_played`] on the two `IsFolder`
 /// disjuncts of each `want` arm, so a browse of three or more kinds keeps its
 /// `(Type, TopParentId)` seek instead of a `MULTI-INDEX OR` over every row of
-/// every library in scope. The `want == true` dedupe term needs none: its
-/// other disjuncts are not indexable, so it can never become an index OR.
+/// every library in scope. ([`build_query`] reads a `want == true` page with
+/// a user from its candidates instead, so the pin on that arm serves the
+/// statements built elsewhere from [`append_predicates`].) The `want == true`
+/// dedupe term needs none: its other disjuncts are not indexable, so it can
+/// never become an index OR.
 fn push_resumable_predicate(
     qb: &mut QueryBuilder<Sqlite>,
     uid: &str,
@@ -4731,10 +4793,14 @@ mod tests {
 
     /// `push_resumable_predicate`'s `IsFolder` disjuncts, both arms, on a
     /// three-kind browse over two libraries: the page keeps its
-    /// `(Type, TopParentId)` seek, and nothing is scanned but the page's own
-    /// subquery and the played-leaf list. Unpinned, three kinds turn the disjuncts
-    /// into a `MULTI-INDEX OR` over `IX_BaseItems_TopParentId_IsFolder_…`,
-    /// whose two halves are every row of every library in scope.
+    /// `(Type, TopParentId)` seek, and so does a resume statement built from
+    /// `append_predicates` outside `build_query` (which reads a resume page
+    /// from its user's candidates by primary key instead,
+    /// `push_resume_candidates`); nothing is scanned but the page's own
+    /// subquery, the played-leaf list and the candidates. Unpinned, three
+    /// kinds turn the disjuncts into a `MULTI-INDEX OR` over
+    /// `IX_BaseItems_TopParentId_IsFolder_…`, whose two halves are every row
+    /// of every library in scope.
     #[tokio::test]
     async fn the_resumable_filter_keeps_the_type_seek_over_three_kinds() {
         use sqlx::{Execute, Row};
@@ -4753,12 +4819,22 @@ mod tests {
             limit: Some(100),
             ..Default::default()
         };
-        for want in [false, true] {
+        for (want, elsewhere) in [(false, false), (true, false), (true, true)] {
             let filter = InternalItemsQuery {
                 is_resumable: Some(want),
                 ..browse.clone()
             };
-            let mut builder = build_query(&filter, QueryShape::FullRows);
+            let mut builder = if elsewhere {
+                let mut qb = sqlx::QueryBuilder::new(
+                    r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
+                );
+                qb.push_bind(super::PLACEHOLDER_ID);
+                super::append_predicates(&mut qb, &filter);
+                qb
+            } else {
+                build_query(&filter, QueryShape::FullRows)
+            };
+            let candidates = want && !elsewhere;
             let mut query = builder.build();
             let args = query.take_arguments().expect("arguments").expect("binds");
             let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
@@ -4770,18 +4846,22 @@ mod tests {
                 .map(|row| row.get::<String, _>("detail"))
                 .collect();
             assert!(
-                plan.iter().any(|d| d
-                    .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
-                    && d.contains("(Type=? AND TopParentId=?)")),
-                "IsResumable={want}: {plan:#?}"
+                plan.iter().any(|d| if candidates {
+                    d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"
+                } else {
+                    d.starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
+                        && d.contains("(Type=? AND TopParentId=?)")
+                }),
+                "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
             );
             assert!(
                 plan.iter().all(|d| !d.contains("MULTI-INDEX OR")
                     && !d.contains("IX_BaseItems_TopParentId_IsFolder_")
                     && (!d.starts_with("SCAN")
                         || d.starts_with("SCAN (subquery-")
-                        || d == "SCAN pl")),
-                "IsResumable={want}: {plan:#?}"
+                        || d == "SCAN pl"
+                        || (candidates && d == "SCAN resumed"))),
+                "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
             );
         }
     }
@@ -5099,8 +5179,9 @@ mod tests {
     /// in-progress rows and reads each item by its primary key
     /// (`in_progress_leaves_user`), over one library as over several. With no
     /// media type, or with `Unknown` among them, a series or a season can
-    /// match, and the statement is the one that tests every row; so it is
-    /// with no user and without `IsResumable`.
+    /// match, and it starts from the wider candidate list instead
+    /// (`push_resume_candidates`); with no user and without `IsResumable` the
+    /// statement is the one that tests every row.
     #[tokio::test]
     async fn a_resume_query_by_media_type_starts_from_the_users_progress() {
         use ferrofin_model::data::MediaType;
@@ -5152,13 +5233,24 @@ mod tests {
             assert!(!plan.contains("SCAN bi"), "{libraries} libraries: {plan}");
         }
 
-        let video = || filter(1, vec![MediaType::Video]);
         for (why, other) in [
             ("no media type", filter(1, vec![])),
             (
                 "Unknown",
                 filter(1, vec![MediaType::Video, MediaType::Unknown]),
             ),
+        ] {
+            let sql = build_query(&other, QueryShape::FullRows)
+                .into_sql()
+                .as_str()
+                .to_owned();
+            assert!(
+                sql.contains("AS resumed") && !sql.contains("has_media"),
+                "{why}: {sql}"
+            );
+        }
+        let video = || filter(1, vec![MediaType::Video]);
+        for (why, other) in [
             (
                 "no user",
                 InternalItemsQuery {
@@ -5179,6 +5271,70 @@ mod tests {
                 .as_str()
                 .to_owned();
             assert!(!sql.contains("AS resumed"), "{why}: {sql}");
+        }
+    }
+
+    /// A resume query that can match a series or a season (no media type,
+    /// `Unknown` among them, kinds instead of media types) starts from the ids
+    /// its user's history lists (`push_resume_candidates`) and reads each by
+    /// its primary key, the page and its total alike: never a walk of the
+    /// libraries' items.
+    #[tokio::test]
+    async fn a_resume_query_without_a_media_type_starts_from_the_users_history() {
+        use ferrofin_model::data::MediaType;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8711)).await;
+        let filter = |libraries: u128| InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user.clone())),
+            is_resumable: Some(true),
+            is_virtual_item: Some(false),
+            recursive: true,
+            top_parent_ids: (0..libraries)
+                .map(|n| uuid::Uuid::from_u128(0x8712 + n))
+                .collect(),
+            order_by: vec![(ItemSortBy::DatePlayed, SortOrder::Descending)],
+            limit: Some(12),
+            ..InternalItemsQuery::default()
+        };
+        for libraries in [0, 1, 2, 6] {
+            for (why, query) in [
+                ("no media type", filter(libraries)),
+                (
+                    "Unknown",
+                    InternalItemsQuery {
+                        media_types: vec![MediaType::Video, MediaType::Unknown],
+                        ..filter(libraries)
+                    },
+                ),
+                (
+                    "kinds",
+                    InternalItemsQuery {
+                        include_item_types: vec![BaseItemKind::Series, BaseItemKind::Episode],
+                        ..filter(libraries)
+                    },
+                ),
+            ] {
+                for shape in [QueryShape::FullRows, QueryShape::Count] {
+                    let plan =
+                        crate::latest_tv_repository::explain(&db, build_query(&query, shape)).await;
+                    let steps: Vec<&str> = plan.split(" | ").collect();
+                    let at = |start: &str| steps.iter().position(|step| step.starts_with(start));
+                    let (resumed, bi) = (at("SCAN resumed"), at("SEARCH bi USING"));
+                    assert!(
+                        resumed.is_some() && resumed < bi,
+                        "{why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
+                    assert_eq!(
+                        bi,
+                        at("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                        "{why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
+                    assert!(
+                        !plan.contains("SCAN bi"),
+                        "{why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
+                }
+            }
         }
     }
 

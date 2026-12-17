@@ -1540,7 +1540,7 @@ fn presentation_key_groups_sql() -> &'static str {
 /// Until gl-441 the arm joined the user's `UserData` rows instead, and that
 /// join had to be a `CROSS JOIN` (SQLite's join-order pin): as a plain `JOIN`,
 /// `ud."UserId" = ? AND ud."Played" = 1` drove the statement from
-/// `FerrofinIX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
+/// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
 /// played row the user owns, probing the closure per row per parent. On the
 /// adopted bench database (93,818 ancestor edges, 4,886 played rows) that
 /// cost, alone, one season 1.05 ms against 0.01 driven from the page, the
@@ -1677,7 +1677,7 @@ macro_rules! whole_server_roots {
 /// `UserData` per row (`SEARCH bi USING INDEX IX_BaseItems_IsFolder_… (IsFolder=?)` +
 /// `CORRELATED SCALAR SUBQUERY`), measured 15.9 ms against the join's 1.6 on the
 /// adopted bench database. The join keeps SQLite seeding from
-/// `FerrofinIX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)` — only the
+/// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)` — only the
 /// rows this user actually played — and probing `BaseItems` by id; the
 /// `DISTINCT` adds one temp b-tree over those few thousand ids and 0.30 ms
 /// (`bench`) / 0.05 ms (`viewer`), against a `total` arm that already costs
@@ -4794,7 +4794,7 @@ mod tests {
     /// The `played` arm must keep the branches the OUTERMOST loop: each leaf's
     /// `UserData` is probed by `ItemId`, and its version links by `ParentId`
     /// with each linked version's rows by `ItemId`. Driven from
-    /// `FerrofinIX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`,
+    /// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`,
     /// every played row the user owns, a 16-album page of the adopted bench
     /// database cost 9.9 ms against 0.1.
     #[tokio::test]
@@ -5724,7 +5724,7 @@ mod tests {
     /// `IsFolder = 0` as the only driving term and SQLite walks every leaf row
     /// on the server, probing `UserData` per row — 15.9 ms against 1.6 on the
     /// adopted bench database. Driven from
-    /// `FerrofinIX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)` it
+    /// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)` it
     /// touches only the rows this user played, and finds the primary a played
     /// version credits by the version's `(ChildId, ChildType)` links.
     #[tokio::test]
