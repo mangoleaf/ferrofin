@@ -338,9 +338,9 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         if ids.is_empty() {
             return Ok(intro_store::ExcludedClear::default());
         }
-        let removed_segments = self.actions.delete_items(&ids).await?;
-        // Out of every season's analysed lists, as upstream edits each state.
-        self.actions.remove_episode_ids(None, None, &ids).await?;
+        // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
+        // out of every season's analysed lists, together.
+        let removed_segments = self.actions.forget_items(&ids).await?;
         let removed_cache_entries = self.erase_cache_files(Some(&ids), None).await?;
         if config.update_media_segments {
             for &item_id in &ids {
@@ -615,15 +615,23 @@ pub struct IntroSkipperConfig {
     pub enable_sponsor_block_chapter_detection: bool,
 
     // ---- FFmpeg -----------------------------------------------------------
-    /// Maximum simultaneous episode-analysis operations.
+    /// The maximum number of seasons analysed concurrently (`f0de806`).
     pub max_parallelism: i32,
-    /// ffmpeg process priority (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
+    /// The relative priority of analysis ffmpeg processes
+    /// (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
     pub process_priority: String,
-    /// ffmpeg threads (0 = auto).
+    /// The codec worker threads of each ffmpeg process; 0 lets ffmpeg choose.
+    /// It does not limit how many processes run: `MaxParallelism` does.
     pub process_threads: i32,
     /// Seconds a fingerprint or detection scan may run before its ffmpeg is
     /// killed (0 = no limit).
     pub scan_timeout_seconds: i32,
+    /// Decode H.264 and HEVC for the keyframe scan, the recap black-frame
+    /// scan and the black interval probe on the hardware the server's
+    /// playback uses (NVENC, VAAPI or QSV), in software while a session
+    /// transcodes video (`12.0`, `3050644`). In no hash: the scans measure
+    /// the same either way.
+    pub use_hardware_decoding: bool,
     /// Probe the audio-stream duration for credits fingerprinting.
     pub probe_audio_duration: bool,
     /// Detection-cache compression (`NoCompression`/`Fastest`/`Optimal`/`SmallestSize`).
@@ -733,6 +741,7 @@ impl Default for IntroSkipperConfig {
             process_priority: "BelowNormal".to_owned(),
             process_threads: 0,
             scan_timeout_seconds: crate::ffmpeg::DEFAULT_SCAN_TIMEOUT_SECONDS,
+            use_hardware_decoding: false,
             probe_audio_duration: false,
             cache_compression_level: "Optimal".to_owned(),
             // Advanced matching
@@ -1146,12 +1155,9 @@ impl DetectSegmentsTask {
             return;
         };
         let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
-        if let Err(err) = self.actions.delete_items(&ids).await {
+        // 12.0's `EraseItemsAsync`: user segments stay (PR 1091).
+        if let Err(err) = self.actions.forget_items(&ids).await {
             tracing::error!(%err, %season_id, "intro skipper: could not erase the season to rescan");
-            return;
-        }
-        if let Err(err) = self.actions.clear_episode_ids(season_id, None).await {
-            tracing::error!(%err, %season_id, "intro skipper: could not reset the season to rescan");
             return;
         }
         if let Err(err) = self.erase_cache_files(Some(&ids), None).await {
@@ -1420,7 +1426,11 @@ impl DetectSegmentsTask {
         minimum: i32,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
-        let options = config.process_options();
+        // Only the recap scan decodes on hardware: upstream never measured
+        // the legacy analyzer's scans there.
+        let options = config
+            .process_options()
+            .with_hardware_decoding(config.use_hardware_decoding && mode == WireMode::Recap);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackFrame(mode));
         let frames = self
             .detection_cached(
@@ -1448,7 +1458,9 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
-        let options = config.process_options();
+        let options = config
+            .process_options()
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(
             config,
             config_hash::Detection::BlackFrame(WireMode::Credits),
@@ -1479,7 +1491,9 @@ impl DetectSegmentsTask {
         (threshold, minimum): (i32, i32),
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackInterval>, ProcessError> {
-        let options = config.process_options();
+        let options = config
+            .process_options()
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackInterval);
         let offset = entry.credits_fingerprint_start;
         let found = self
@@ -1521,7 +1535,9 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, ProcessError> {
-        let options = config.process_options();
+        let options = config
+            .process_options()
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframeVisual);
         let start = entry.credits_fingerprint_start;
         let end = if entry.credits_fingerprint_end > 0.0 {
@@ -2350,9 +2366,10 @@ mod tests {
         assert_eq!(h.actions.segments(EP_A).await.expect("read").len(), 1);
     }
 
-    /// `ScanSeason`: the season is erased (segments + cache) and analysed again
-    /// in the background under the scan lock; a second request while it runs
-    /// is refused.
+    /// `ScanSeason`: the season's automatic segments and cache are erased and
+    /// it is analysed again in the background under the scan lock; a second
+    /// request while it runs is refused. A user's segment stays (12.0, PR
+    /// 1091).
     #[tokio::test]
     async fn a_rescan_erases_then_reanalyses_the_season() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -2361,7 +2378,6 @@ mod tests {
             .await
             .expect("detect");
         let calls = h.calls.load(Ordering::SeqCst);
-        // A user edit is erased too: the rescan starts the season over.
         h.actions
             .update_timestamp(StoredSegment {
                 item_id: EP_A,
@@ -2400,7 +2416,7 @@ mod tests {
             .map(|s| s.mode)
             .collect();
         assert!(
-            modes.contains(&WireMode::Introduction) && !modes.contains(&WireMode::Recap),
+            modes.contains(&WireMode::Introduction) && modes.contains(&WireMode::Recap),
             "{modes:?}"
         );
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
@@ -2769,7 +2785,8 @@ mod tests {
     }
 
     /// `ClearExcludedTimestampsAsync`: the items the exclusion policy now
-    /// matches lose their stored segments and cache, and are republished.
+    /// matches lose their automatic segments and cache, and are republished;
+    /// a user's segment stays and is not counted (12.0, PR 1091).
     #[tokio::test]
     async fn clearing_excluded_items_removes_their_data() {
         // Detect first, then exclude the series.
@@ -2782,19 +2799,36 @@ mod tests {
             h.task.clear_excluded().await.expect("nothing excluded"),
             intro_store::ExcludedClear::default()
         );
-        let segments = h.actions.stored_item_ids().await.expect("ids").len();
+        let segments = h.actions.segments_of(&[EP_A, EP_B]).await.expect("read");
+        let automatic: usize = segments.values().map(Vec::len).sum();
         let cache = cache_files(&h, EP_A).len() + cache_files(&h, EP_B).len();
-        assert!(segments == 2 && cache > 0);
+        assert!(segments.len() == 2 && cache > 0);
+        let user = StoredSegment {
+            item_id: EP_B,
+            mode: WireMode::Recap,
+            start: 0.0,
+            end: 5.0,
+            is_user_provided: true,
+            config_hash: String::new(),
+        };
+        h.actions
+            .update_timestamp(user.clone())
+            .await
+            .expect("store");
         let excluding = configured(&h, r#"{"SeriesExclusions":["show"]}"#);
         let cleared = excluding.clear_excluded().await.expect("clear");
         assert_eq!(cleared.affected_items, 2);
-        assert!(cleared.removed_segments >= 2);
+        assert_eq!(
+            usize::try_from(cleared.removed_segments).unwrap(),
+            automatic
+        );
         assert_eq!(
             usize::try_from(cleared.removed_cache_entries).unwrap(),
             cache
         );
-        let stored_item_ids = h.actions.stored_item_ids().await.expect("ids");
-        assert!(stored_item_ids.is_empty(), "{stored_item_ids:?}");
+        let left = h.actions.segments(EP_A).await.expect("read");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(h.actions.segments(EP_B).await.expect("read"), [user]);
         assert!(
             intros_of(&h.segments, EP_A).await.is_empty(),
             "republished as empty"
@@ -3382,6 +3416,60 @@ mod tests {
             ffmpeg.calls.load(Ordering::SeqCst),
             1,
             "the second read is the cache's"
+        );
+    }
+
+    /// `UseHardwareDecoding` reaches the scans upstream decodes on hardware:
+    /// the keyframe scan, the black interval probe and the recap's black-frame
+    /// scan, not the credits' (the legacy analyzer's).
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn the_video_scans_ask_for_hardware_decode_as_upstream(#[case] enabled: bool) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg::default());
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig {
+            use_hardware_decoding: enabled,
+            ..IntroSkipperConfig::default()
+        };
+        let queued = task.queue(&config, None).await.expect("queue");
+        let entry = &queued[0].1[0];
+        task.black_frames(entry, WireMode::Recap, (0.0, 30.0), &config)
+            .await
+            .expect("recap");
+        task.black_frames(entry, WireMode::Credits, (10.0, 12.0), &config)
+            .await
+            .expect("credits");
+        task.keyframe_black_frames(entry, &config)
+            .await
+            .expect("keyframes");
+        task.keyframe_visuals(entry, &config)
+            .await
+            .expect("visuals");
+        task.black_intervals(entry, (10.0, 12.0), (32, 85), &config)
+            .await
+            .expect("intervals");
+        let asked: Vec<(&str, bool)> = ffmpeg
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .map(|call| (call.0, call.5.hardware_decoding))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("blackframe", enabled),
+                ("blackframe", false),
+                ("keyframe-blackframes", enabled),
+                ("visuals", enabled),
+                ("intervals", enabled),
+            ]
         );
     }
 

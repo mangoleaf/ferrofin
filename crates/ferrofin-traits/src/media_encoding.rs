@@ -273,11 +273,18 @@ pub trait MediaEncoder: Send + Sync {
 fn _assert_object_safe_media_encoder(_: &dyn MediaEncoder) {}
 
 /// The encoders the probed ffmpeg build has, as the playback negotiation
-/// reads them (`IMediaEncoder.SupportsEncoder`).
+/// reads them (`IMediaEncoder.SupportsEncoder`), and its hwaccels, as the
+/// Intro Skipper's hardware decode reads them (`IMediaEncoder.SupportsHwaccel`).
 pub trait EncoderSupport: Send + Sync {
     /// Whether the encoder named `encoder` (an ffmpeg encoder name such as
     /// `libopus`) is available, compared ignoring case.
     fn supports_encoder(&self, encoder: &str) -> bool;
+
+    /// Whether `-hwaccels` lists `hwaccel` (such as `vaapi`), compared
+    /// ignoring case. The default lists none.
+    fn supports_hwaccel(&self, _hwaccel: &str) -> bool {
+        false
+    }
 }
 
 /// Compile-time assertion that [`EncoderSupport`] is object-safe.

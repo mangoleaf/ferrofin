@@ -103,8 +103,9 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, with `12.0`'s `ScanTimeoutSeconds` (`6e0cb17`), without the
-/// `[XmlIgnore]` `FileTransformationPluginEnabled`.
+/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
+/// with `12.0`'s `ScanTimeoutSeconds` (`6e0cb17`) and `e29a760`'s
+/// `UseHardwareDecoding`.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -173,6 +174,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "ProcessThreads",
     "ScanTimeoutSeconds",
     "ProcessPriority",
+    "UseHardwareDecoding",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",
     "EnableMainMenu",
@@ -362,7 +364,8 @@ fn counterparts() -> [Counterpart; 12] {
                 ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME,
                 &["Username", "Password", "CredentialsInvalid"],
                 &[],
-                // Set by the plugin when a sign-in fails; it starts false.
+                // Set by the plugin when the API refuses the account; settings
+                // saved before Ferrofin kept it lack it, and it starts false.
                 &["CredentialsInvalid"],
             ),
         },
@@ -375,7 +378,8 @@ fn counterparts() -> [Counterpart; 12] {
 /// whose document also holds the uid map and has an import of its own
 /// (`ferrofin_extensions::ldap_auth::adoption`). JavaScript Injector's script
 /// entries hold flags, read as such, and its registered scripts are not
-/// imported.
+/// imported. Nor is OpenSubtitles' `CredentialsInvalid`: the first login finds
+/// a refused account again.
 #[must_use]
 pub fn adopted_documents() -> Vec<AdoptedDocument> {
     use ferrofin_extensions::javascript_injector::{CustomJavaScriptEntry, EXTENSION_ID};
@@ -391,6 +395,9 @@ pub fn adopted_documents() -> Vec<AdoptedDocument> {
                     serde_json::to_value(CustomJavaScriptEntry::default()).unwrap_or_default();
                 document.entries = vec![(JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS, entry)];
                 document.skipped = &[JAVASCRIPT_INJECTOR_REGISTERED];
+            }
+            if c.id == ferrofin_providers::opensubtitles::PLUGIN_ID {
+                document.skipped = &["CredentialsInvalid"];
             }
             document
         })

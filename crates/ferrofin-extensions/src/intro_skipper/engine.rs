@@ -1173,8 +1173,9 @@ impl DetectSegmentsTask {
                             "{}: {what}",
                             item.entry.episode_id.simple()
                         ));
+                        tracing::debug!(%err, path = %ferrofin_util::source_url::redact_url(&item.entry.path), ?mode, "intro skipper: fingerprint failed — no segment for this window");
                         if item.needs_analysis(mode) {
-                            item.failed(mode, &err);
+                            item.set(mode, EpisodeState::AnalysisFailed);
                         }
                         Vec::new()
                     }
