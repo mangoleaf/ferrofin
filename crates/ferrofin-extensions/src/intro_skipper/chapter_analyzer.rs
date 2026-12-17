@@ -78,10 +78,7 @@ fn compile(expression: &str) -> Option<Regex> {
     if expression.trim().is_empty() {
         return None;
     }
-    match RegexBuilder::new(&dotnet_pattern(expression))
-        .case_insensitive(true)
-        .build()
-    {
+    match dotnet_regex(expression) {
         Ok(regex) => Some(regex),
         Err(err) => {
             if first_report(&format!("invalid {expression}")) {
@@ -92,9 +89,18 @@ fn compile(expression: &str) -> Option<Regex> {
     }
 }
 
+/// A .NET pattern compiled as the plugin compiles its chapter and subtitle
+/// patterns, `RegexOptions.IgnoreCase | RegexOptions.CultureInvariant`,
+/// through [`dotnet_pattern`]; the error when it is not a valid pattern.
+pub(super) fn dotnet_regex(expression: &str) -> Result<Regex, fancy_regex::Error> {
+    RegexBuilder::new(&dotnet_pattern(expression))
+        .case_insensitive(true)
+        .build()
+}
+
 /// Whether this is the first report of `what` in this run of the server: a
 /// pattern's problem is logged once, not once per chapter or pass.
-fn first_report(what: &str) -> bool {
+pub(super) fn first_report(what: &str) -> bool {
     static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     REPORTED.lock().map_or(true, |mut reported| {
         reported.get_or_insert_default().insert(what.to_owned())
@@ -108,14 +114,18 @@ fn first_report(what: &str) -> bool {
 /// multiline mode inline (`(?m)`) is left as it is, `$` then meaning a line
 /// end in both. .NET's `\w` is `[\p{L}\p{Mn}\p{Nd}\p{Pc}]`, Rust's also holds
 /// letter numbers (`Ⅷ`) and the other marks, so `\w` and `\W` are spelled
-/// out. Inside a class, .NET reads `[`, `&&` and `~~` as characters, the
-/// regex crate as a nested class and set operations, so they are escaped.
-/// shortcut: .NET's class subtraction (`[a-z-[aeiou]]`) and its `\b` (whose
-/// word characters are .NET's) are not translated; no default uses them, so
-/// translate them if a chapter pattern ever needs it.
+/// out. .NET's `\b` and `\B` (outside a class) look for its own word
+/// characters, which for a boundary also take the zero-width joiner and
+/// non-joiner (`IsBoundaryWordChar`), so they are spelled out as lookarounds.
+/// Inside a class, .NET reads `[`, `&&` and `~~` as characters, the regex
+/// crate as a nested class and set operations, so they are escaped.
+/// shortcut: .NET's class subtraction (`[a-z-[aeiou]]`) is not translated;
+/// no default uses it, so translate it if a pattern ever needs it.
 fn dotnet_pattern(expression: &str) -> Cow<'_, str> {
     const END: &str = r"(?=\n?\z)";
     const WORD: &str = r"\p{L}\p{Mn}\p{Nd}\p{Pc}";
+    const BOUNDARY: &str = r"(?:(?<=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])|(?<![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}]))";
+    const NOT_BOUNDARY: &str = r"(?:(?<=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])|(?<![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}]))";
     let mut out = String::with_capacity(expression.len() + 8);
     let mut chars = expression.chars().peekable();
     // Inside `[…]`, and whether a `]` there would be the class's first
@@ -126,6 +136,8 @@ fn dotnet_pattern(expression: &str) -> Cow<'_, str> {
         match c {
             '\\' => match chars.next() {
                 Some('Z') if !in_class => out.push_str(END),
+                Some('b') if !in_class => out.push_str(BOUNDARY),
+                Some('B') if !in_class => out.push_str(NOT_BOUNDARY),
                 Some('w') if in_class => out.push_str(WORD),
                 Some('w') => out.extend(["[", WORD, "]"]),
                 // Inside a class, a nested one: the regex crate's union.
@@ -406,11 +418,10 @@ impl<'a> CreditsChapters<'a> {
 }
 
 impl DetectSegmentsTask {
-    /// `ChapterAnalyzer.AnalyzeMediaFiles`: each item still needing the mode
-    /// gets its matching chapter, adjusted (offsets and episode start and end
-    /// snaps only) and stored, else a recap its black-frame fallback, adjusted
-    /// like any detected range. A recap's black-frame fallback that fails or
-    /// times out leaves the item failed (PR 948).
+    /// `ChapterAnalyzer.AnalyzeMediaFiles` with chapter detection only
+    /// (`enableRecapBlackFrameFallback: false`, `7a9b3b7` PR 1075): each item
+    /// still needing the mode gets its matching chapter, adjusted (offsets
+    /// and episode start and end snaps only) and stored.
     pub(super) async fn chapter_analyzer(
         &self,
         items: &mut [Item],
@@ -419,45 +430,55 @@ impl DetectSegmentsTask {
     ) -> Result<(), ServiceError> {
         let sponsor_block = config.enable_sponsor_block_chapter_detection;
         let expression = pattern(config, mode);
-        // A recap no chapter names falls back to black frames.
-        let black_frame_recap = mode == Mode::Recap && config.detect_recap_using_black_frames;
-        if expression.trim().is_empty() && !sponsor_block && !black_frame_recap {
+        if expression.trim().is_empty() && !sponsor_block {
             return Ok(());
         }
         let regex = compile(expression);
         for item in items.iter_mut().filter(|i| i.needs_analysis(mode)) {
-            let chapter = find_matching_chapter(
+            let Some(range) = find_matching_chapter(
                 &item.entry,
                 &item.chapters,
                 regex.as_ref(),
                 mode,
                 (config, sponsor_block),
             )
-            .filter(|(_, end)| *end > 0.0);
-            // A chapter range sits on authored marks: no chapter, silence or
-            // keyframe snap. A black-frame recap is adjusted like any
-            // detected range (8b861eb PR 1118).
-            let (range, chapter_sourced, source) = match chapter {
-                Some(range) => (range, true, SegmentSource::Chapter),
-                None if black_frame_recap => {
-                    let boundary = self.recap_boundary(&item.entry, config).await?;
-                    match self
-                        .recap_from_black_frames(&item.entry, boundary, config)
-                        .await
-                    {
-                        Ok(Some(range)) if range.1 > 0.0 => {
-                            (range, false, SegmentSource::BlackFrame)
-                        }
-                        Ok(_) => continue,
-                        Err(err) => {
-                            item.failed(mode, &err);
-                            continue;
-                        }
-                    }
-                }
-                None => continue,
+            .filter(|(_, end)| *end > 0.0) else {
+                continue;
             };
-            self.store_found(item, mode, range, config, chapter_sourced, source)
+            // A chapter range sits on authored marks: no chapter, silence or
+            // keyframe snap (8b861eb PR 1118).
+            self.store_found(item, mode, range, config, true, SegmentSource::Chapter)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// `ChapterAnalyzer.AnalyzeMediaFiles` with the recap black-frame
+    /// fallback only (`enableChapterDetection: false`, `7a9b3b7` PR 1075),
+    /// the analyzer after the chapter one (and the subtitle one, when it
+    /// runs): each item still needing a recap gets one from black frames
+    /// (`DetectRecapUsingBlackFrames`), adjusted like any detected range. A
+    /// fallback that fails or times out leaves the item failed (PR 948).
+    pub(super) async fn recap_black_frame_analyzer(
+        &self,
+        items: &mut [Item],
+        config: &IntroSkipperConfig,
+    ) -> Result<(), ServiceError> {
+        for item in items.iter_mut().filter(|i| i.needs_analysis(Mode::Recap)) {
+            let boundary = self.recap_boundary(&item.entry, config).await?;
+            let range = match self
+                .recap_from_black_frames(&item.entry, boundary, config)
+                .await
+            {
+                Ok(Some(range)) if range.1 > 0.0 => range,
+                Ok(_) => continue,
+                Err(err) => {
+                    item.failed(Mode::Recap, &err);
+                    continue;
+                }
+            };
+            let source = SegmentSource::BlackFrame;
+            self.store_found(item, Mode::Recap, range, config, false, source)
                 .await?;
         }
         Ok(())
@@ -752,6 +773,7 @@ mod tests {
     #[case(r"[a&&b~~c]", r"[a\&\&b\~\~c]")]
     #[case(r"a&&b~~", r"a&&b~~")]
     #[case(r"(?im:a$)", r"(?im:a$)")]
+    #[case(r"[\b]", r"[\b]")]
     fn dotnet_ends_are_translated(#[case] expression: &str, #[case] translated: &str) {
         assert_eq!(dotnet_pattern(expression), translated);
     }

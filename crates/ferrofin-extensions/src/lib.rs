@@ -80,6 +80,13 @@ pub struct ExtensionContext {
     /// The server's localized strings: the Intro Skipper names an untitled
     /// embedded chapter with `ChapterNameValue`, as the server's probe does.
     pub localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
+    /// The server configuration: the Intro Skipper's dashboard shows a
+    /// season's episodes by Jellyfin's `DisplaySpecialsWithinSeasons`.
+    pub server_config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
+    /// The server's paths: the Intro Skipper's subtitle detection also reads
+    /// the subtitles saved in an item's metadata folder. `None` where the
+    /// server keeps none (tests), so only the media folder is read.
+    pub paths: Option<Arc<dyn ferrofin_traits::system::PathManager>>,
     /// The user accounts: an authentication provider looks up and provisions
     /// the users it signs in through them. Such a provider is registered with
     /// this same manager ([`register_auth_providers`]), so each holds the
@@ -334,6 +341,44 @@ mod tests {
         }
     }
 
+    /// A server configuration that is the defaults but for
+    /// `DisplaySpecialsWithinSeasons` (its field); nothing else is read.
+    pub(crate) struct SpecialsWithinSeasons(pub bool);
+
+    #[async_trait]
+    impl ferrofin_traits::configuration::ServerConfigurationManager for SpecialsWithinSeasons {
+        fn application_paths(&self) -> Arc<dyn ferrofin_traits::system::ServerApplicationPaths> {
+            unreachable!("not read")
+        }
+        async fn configuration(
+            &self,
+        ) -> Result<Arc<ferrofin_model::configuration::ServerConfiguration>, ServiceError> {
+            Ok(Arc::new(
+                ferrofin_model::configuration::ServerConfiguration {
+                    display_specials_within_seasons: self.0,
+                    ..ferrofin_model::configuration::ServerConfiguration::default()
+                },
+            ))
+        }
+        async fn update_configuration(
+            &self,
+            _configuration: &ferrofin_model::configuration::ServerConfiguration,
+        ) -> Result<(), ServiceError> {
+            unreachable!("not written")
+        }
+        async fn get_branding(
+            &self,
+        ) -> Result<ferrofin_model::branding::BrandingOptions, ServiceError> {
+            unreachable!("not read")
+        }
+        async fn update_branding(
+            &self,
+            _branding: &ferrofin_model::branding::BrandingOptions,
+        ) -> Result<(), ServiceError> {
+            unreachable!("not written")
+        }
+    }
+
     /// A [`ferrofin_traits::chapters::ChapterManager`] with no chapters, for
     /// the extension contexts these tests build without the chapter store.
     pub(crate) struct NoChapters;
@@ -450,6 +495,8 @@ mod tests {
             ),
             chapters: Arc::new(NoChapters),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             users: Arc::clone(&users) as Arc<dyn UserManager>,
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(

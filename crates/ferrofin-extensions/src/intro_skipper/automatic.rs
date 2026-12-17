@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::tasks::TaskProgress;
 use uuid::Uuid;
 
@@ -273,15 +272,20 @@ impl DetectSegmentsTask {
 
     /// The library pass (`AnalyzeItemsAsync` over every enabled library),
     /// stopped by its task's token. An inconclusive Chromaprint check skips
-    /// it, logged, not failed (PR 1208, see [`Self::chromaprint_unsettled`]).
+    /// it, logged, not failed (PR 1208, see [`Self::chromaprint_unsettled`]);
+    /// an unreadable re-check request fails it.
     async fn library_pass(&self, progress: &TaskProgress) -> Outcome {
         if self.chromaprint_unsettled().await {
             return Outcome::Completed;
         }
+        let recheck = match self.recheck_request().await {
+            Ok(recheck) => recheck,
+            Err(err) => return Outcome::Failed(err.to_string()),
+        };
         let config = self.load_config().await;
         match progress
             .cancel_token()
-            .unless_cancelled(Box::pin(self.run_analysis(progress, &config)))
+            .unless_cancelled(Box::pin(self.run_analysis(progress, &config, &recheck)))
             .await
         {
             Some(()) => Outcome::Completed,
@@ -306,19 +310,32 @@ impl DetectSegmentsTask {
         }
     }
 
-    /// The changed items' pass: their seasons, resolved now, analysed. An
-    /// inconclusive Chromaprint check holds the items for the next change
-    /// (PR 1208, [`Outcome::Held`]); a season that fails fails the pass once
-    /// the others have run (PR 1111).
+    /// The changed items' pass: the seasons they are analysed in, resolved
+    /// now (`SeasonsInScope`: a season holding one of them, so a hosted
+    /// special runs its host season), analysed. A new episode is attached to
+    /// its season after its `ItemAdded`; one with no season yet joins its
+    /// numbered siblings' or waits for the save that attaches it, which
+    /// queues it again. An inconclusive Chromaprint check holds the items for
+    /// the next change (PR 1208, [`Outcome::Held`]); a season that fails
+    /// fails the pass once the others have run (PR 1111), and an unreadable
+    /// re-check request before any.
     async fn changed_items_pass(&self, items: &HashSet<Uuid>) -> Outcome {
         if !self.enabled().await {
             return Outcome::Completed;
         }
-        let seasons = match self.seasons_of(items).await {
-            Ok(seasons) => seasons,
+        let recheck = match self.recheck_request().await {
+            Ok(recheck) => recheck,
             Err(err) => return Outcome::Failed(err.to_string()),
         };
-        if seasons.is_empty() {
+        let config = self.load_config().await;
+        let queue = match self.queue(&config, Some(items)).await {
+            Ok(queue) => queue,
+            Err(err) => return Outcome::Failed(err.to_string()),
+        };
+        if !queue
+            .iter()
+            .any(|(_, entries)| entries.iter().any(|e| !e.is_excluded))
+        {
             tracing::info!(
                 items = items.len(),
                 "intro skipper: none of the requested items resolved to a season to analyze"
@@ -328,60 +345,14 @@ impl DetectSegmentsTask {
         if self.chromaprint_unsettled().await {
             return Outcome::Held;
         }
-        let config = self.load_config().await;
         tracing::info!(
-            seasons = seasons.len(),
+            seasons = queue.len(),
             "intro skipper: automatic analysis started"
         );
-        let queue = match self.queue(&config, Some(&seasons)).await {
-            Ok(queue) => queue,
-            Err(err) => return Outcome::Failed(err.to_string()),
-        };
         let (_, failed) = self
-            .analyze_queue(queue, &config, &TaskProgress::default())
+            .analyze_queue(queue, &config, &recheck, &TaskProgress::default())
             .await;
         failed_seasons(failed)
-    }
-
-    /// The seasons (a movie's own id) the changed `items` are analysed in,
-    /// read now: a new episode is attached to its season after its
-    /// `ItemAdded`. An episode with no season yet waits for the save that
-    /// attaches it, which queues it again.
-    async fn seasons_of(&self, items: &HashSet<Uuid>) -> Result<HashSet<Uuid>, ServiceError> {
-        let ids: Vec<Uuid> = items.iter().copied().collect();
-        let mut seasons = HashSet::new();
-        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let query = ferrofin_traits::options::InternalItemsQuery {
-                item_ids: chunk.to_vec(),
-                include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
-                is_virtual_item: Some(false),
-                ..ferrofin_traits::options::InternalItemsQuery::default()
-            };
-            for item in self.library.get_item_list(&query).await? {
-                match queue::kind(&item) {
-                    Some(BaseItemKind::Episode) => {
-                        if let Some(season) = item
-                            .season_id
-                            .as_deref()
-                            .and_then(|id| Uuid::parse_str(id).ok())
-                            .filter(|id| !id.is_nil())
-                        {
-                            seasons.insert(season);
-                        } else {
-                            tracing::debug!(
-                                item_id = item.id,
-                                "intro skipper: not analysing an episode yet: it has no season"
-                            );
-                        }
-                    }
-                    Some(BaseItemKind::Movie) => {
-                        seasons.extend(Uuid::parse_str(&item.id).ok());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(seasons)
     }
 }
 
@@ -402,12 +373,13 @@ mod tests {
 
     use async_trait::async_trait;
     use ferrofin_core::ScheduledTask as _;
+    use ferrofin_traits::error::ServiceError;
     use ferrofin_traits::intro_skipper::IntroSkipperAnalysis;
 
     use super::*;
     use crate::intro_skipper::scheduler::Status;
     use crate::intro_skipper::tests::{
-        EP_A, SEASON, TWO_EPISODES, cache_files, harness, intros_of, wait_idle,
+        EP_A, SEASON, SERIES, TWO_EPISODES, cache_files, harness, intros_of, wait_idle,
     };
 
     /// `h.task` over a queue whose quiet period is `quiet`.
@@ -568,36 +540,98 @@ mod tests {
         assert!(states.is_empty(), "{states:?}");
     }
 
-    /// An episode with no season yet waits: nothing resolves, nothing runs.
+    /// An episode with no season yet waits when no numbered sibling's season
+    /// takes it: nothing resolves, nothing runs.
     #[tokio::test]
     async fn an_episode_without_a_season_waits() {
         use ferrofin_traits::persistence::ItemPersistenceService as _;
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
         let loose = Uuid::from_u128(0xC1);
+        let path = h.cache.path().join("media/loose.mkv");
+        std::fs::write(&path, b"").expect("media file");
         h.persistence
             .save_items(&[ferrofin_db::entities::base_items::BaseItemEntity {
                 id: ferrofin_db::store::guid_to_db(loose),
                 type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Episode)
                     .expect("type")
                     .to_owned(),
-                path: Some("/media/loose.mkv".to_owned()),
+                path: Some(path.to_string_lossy().into_owned()),
                 run_time_ticks: Some(1_800 * 10_000_000),
                 ..Default::default()
             }])
             .await
             .expect("a loose episode");
         assert_eq!(
-            h.task
-                .seasons_of(&HashSet::from([loose, EP_A]))
-                .await
-                .expect("read"),
-            HashSet::from([SEASON])
-        );
-        assert_eq!(
             h.task.changed_items_pass(&HashSet::from([loose])).await,
             Outcome::Completed
         );
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `SeasonsInScope` (PR 978): a changed in-season special runs the season
+    /// it is analysed in, its host, not the Specials season it is stored
+    /// under.
+    #[tokio::test]
+    async fn a_changed_hosted_special_runs_its_host_season() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let (specials, special) = (Uuid::from_u128(0x5ea5_0000), Uuid::from_u128(0xC2));
+        let path = h.cache.path().join("media/show/s00e01.mkv");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        std::fs::write(&path, b"").expect("media file");
+        let stored = |kind| {
+            ferrofin_core::item_type_lookup::stored_type_name(kind)
+                .expect("type")
+                .to_owned()
+        };
+        h.persistence
+            .save_items(&[
+                ferrofin_db::entities::base_items::BaseItemEntity {
+                    id: ferrofin_db::store::guid_to_db(specials),
+                    type_: stored(BaseItemKind::Season),
+                    index_number: Some(0),
+                    series_id: Some(ferrofin_db::store::guid_to_db(SERIES)),
+                    ..Default::default()
+                },
+                ferrofin_db::entities::base_items::BaseItemEntity {
+                    id: ferrofin_db::store::guid_to_db(special),
+                    type_: stored(BaseItemKind::Episode),
+                    path: Some(path.to_string_lossy().into_owned()),
+                    run_time_ticks: Some(1_800 * 10_000_000),
+                    season_id: Some(ferrofin_db::store::guid_to_db(specials)),
+                    series_id: Some(ferrofin_db::store::guid_to_db(SERIES)),
+                    series_name: Some("Show".to_owned()),
+                    parent_index_number: Some(0),
+                    index_number: Some(1),
+                    data: Some(r#"{"AirsBeforeSeasonNumber":1}"#.to_owned()),
+                    ..Default::default()
+                },
+            ])
+            .await
+            .expect("a hosted special");
+        h.persistence
+            .set_ancestors(special, &[SERIES, specials])
+            .await
+            .expect("ancestors");
+        assert_eq!(
+            h.task.changed_items_pass(&HashSet::from([special])).await,
+            Outcome::Completed
+        );
+        assert!(
+            h.calls.load(Ordering::SeqCst) >= TWO_EPISODES.len(),
+            "the host season was fingerprinted"
+        );
+        let states = h.task.actions.season_states(SEASON).await.expect("states");
+        assert!(!states.is_empty(), "the host season ran");
+        assert!(
+            h.task
+                .actions
+                .season_states(specials)
+                .await
+                .expect("states")
+                .is_empty(),
+            "not the Specials season"
+        );
     }
 
     /// A pass after the plugin was turned off does nothing.

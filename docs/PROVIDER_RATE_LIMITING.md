@@ -142,6 +142,8 @@ language reads, the searches, the download-link POST and the GET of the link.
 - A `426 Upgrade Required` stops every OpenSubtitles request until the server
   restarts, logged once at error: searches find nothing, and downloads and the
   login check fail with a message to update Ferrofin.
+- A search answered 429, sent or not, finds nothing. It is logged at warn at
+  most once a minute however many videos a run searches (`0f420c3`).
 
 From the shared limiter it keeps the per-attempt timeout
 (`FERROFIN_PROVIDER_TIMEOUT_SECONDS`), the request metrics

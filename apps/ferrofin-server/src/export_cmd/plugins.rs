@@ -105,10 +105,12 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
 /// and the `12.0` (`e29a760`) settings ported so far, in its order
-/// (`ScanTimeoutSeconds` (`6e0cb17`), `UseSettledSeasonChromaprintConsensus`,
+/// (`KeepExistingAnalysis` (PR 1197), `ScanTimeoutSeconds` (`6e0cb17`),
+/// `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
 /// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
-/// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`, the
+/// subtitle detection settings (`e5f447b` PR 1072, `67c224a` PR 1076),
 /// `b29a799`'s `FirstEpisodeIntroMode`, `UseLegacyBlackFrameAnalyzer`
 /// (`300a240`) for `UseAlternativeBlackFrameAnalyzer`, and
 /// `EnhanceChapterCredits` (`a3428a9`) where `12.0` declares it);
@@ -119,6 +121,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "MovieExclusions",
     "PathExclusions",
     "AutoDetectIntros",
+    "KeepExistingAnalysis",
     "ReanalyzeSettledSeasons",
     "UseSettledSeasonChromaprintConsensus",
     "SettledSeasonChromaprintConsensusEpisodes",
@@ -145,6 +148,8 @@ const INTRO_SKIPPER: &[&str] = &[
     "SkipFirstEpisode",
     "SkipFirstEpisodeAnime",
     "AnimePreviewFromCreditsEnd",
+    "EnableSubtitleRecapDetection",
+    "EnableSubtitlePreviewDetection",
     "MinimumIntroDuration",
     "MaximumIntroDuration",
     "MinimumCreditsDuration",
@@ -177,6 +182,9 @@ const INTRO_SKIPPER: &[&str] = &[
     "ChapterAnalyzerPreviewPattern",
     "ChapterAnalyzerRecapPattern",
     "ChapterAnalyzerCommercialPattern",
+    "SubtitleRecapPattern",
+    "SubtitlePreviewPattern",
+    "SubtitleLanguages",
     "IntroEndOffset",
     "CreditsEndOffset",
     "IncludeCreditsEndOffsetWhenSnapping",

@@ -1,11 +1,13 @@
-//! The Intro Skipper's analysis queue — port of the plugin's `QueueManager`
-//! (`GetMediaItems`), `ExclusionPolicy` and `SeriesHelper` (intro-skipper
-//! `db09359`).
+//! The Intro Skipper's analysis queue — port of intro-skipper `12.0`'s
+//! `SeasonResolver` (PR 978, at `e29a760`), `ExclusionPolicy` and
+//! `SeriesHelper`.
 //!
 //! For every library whose `DisabledMediaSegmentProviders` does not name the
-//! plugin, each Episode and Movie with a path is queued under its season (a
-//! movie under its own id), unless an exclusion matches. In-season specials
-//! join the season they aired in; each entry carries its fingerprint windows.
+//! plugin, each Episode and Movie with a path is queued under the season it
+//! is analysed in (a movie under its own id), unless an exclusion matches. An
+//! in-season special joins the season it aired in; each entry carries its
+//! fingerprint windows. The dashboard's view of a season ([`displayed`])
+//! follows Jellyfin's own season view.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -14,9 +16,10 @@ use chrono::{DateTime, Utc};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
-use ferrofin_model::entities_media::{VirtualFolderInfo, airs_numbers};
+use ferrofin_model::entities_media::{VirtualFolderInfo, airs_numbers, owning_library};
 use ferrofin_model::live_tv::ItemSortBy;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::intro_skipper::DisplayedSeason;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::options::InternalItemsQuery;
 use uuid::Uuid;
@@ -83,19 +86,20 @@ pub(super) struct QueuedEpisode {
 /// ascending).
 pub(super) type Queue = Vec<(Uuid, Vec<QueuedEpisode>)>;
 
-/// Builds the queue (`QueueManager.GetMediaItems(includeExcluded)`).
+/// Builds the queue (`SeasonResolver.ResolveLibrary(includeExcluded)`).
 ///
 /// Each item is queued under the first enabled library one of whose
 /// locations holds its file, the libraries in order and each in the query's
-/// order. Upstream holds each library's list whole; here the rows are read a
+/// order. Upstream resolves one series at a time; here the rows are read a
 /// page at a time from a snapshot of the ids ([`crate::library_pages`]), so
-/// a first pass places each id in its library and a second queues them,
-/// library by library, in that same order.
+/// a first pass places each id in its library and a second reads them,
+/// library by library, in that same order. Every row is read before any is
+/// placed, so the season a number resolves to is the same whatever the
+/// order of the series ([`Draft::place`]).
 ///
-/// With `only`, the queue holds just those seasons (and movies), as the whole
-/// queue filtered to them would (upstream's `AnalyzeItemsAsync` filters it):
-/// only their series' items are read ([`restriction`]) and only their items
-/// probed.
+/// With `scope`, the queue holds just the seasons (and movies) keyed by one
+/// of its ids or holding one of them, not excluded and probed
+/// (`SeasonsInScope`): only their series' items are read ([`restriction`]).
 ///
 /// Also how many items could not be queued for want of a path
 /// (`QueueItemResult.Failed`, PR 948): the inventory is complete only
@@ -106,11 +110,10 @@ pub(super) type Queue = Vec<(Uuid, Vec<QueuedEpisode>)>;
 /// A library or virtual-folder read failed.
 pub(super) async fn build(
     library: &dyn LibraryManager,
-    ffmpeg: &dyn FfmpegService,
     folders: &[VirtualFolderInfo],
     config: &IntroSkipperConfig,
     include_excluded: bool,
-    only: Option<&HashSet<Uuid>>,
+    scope: Option<&HashSet<Uuid>>,
 ) -> Result<(Queue, usize), ServiceError> {
     let policy = ExclusionPolicy::from_config(config);
     let analysis_percent = analysis_percent(config);
@@ -129,11 +132,7 @@ pub(super) async fn build(
     // was selected."
     let mut enabled: Vec<&VirtualFolderInfo> = Vec::new();
     for folder in folders {
-        if folder.library_options.as_ref().is_some_and(|o| {
-            o.disabled_media_segment_providers
-                .iter()
-                .any(|p| p == PLUGIN_NAME)
-        }) {
+        if plugin_disabled_in(folder) {
             tracing::debug!(
                 library = folder.name.as_deref().unwrap_or_default(),
                 "intro skipper: library disabled for analysis"
@@ -146,9 +145,9 @@ pub(super) async fn build(
         return Ok((Vec::new(), 0));
     }
     let mut ids = library.get_item_ids(&query).await?;
-    if let Some(only) = only {
+    if let Some(scope) = scope {
         // A subsequence of the whole snapshot, so the order holds.
-        let keep = restriction(library, &query, only).await?;
+        let keep = restriction(library, &query, scope).await?;
         ids.retain(|id| keep.contains(id));
     }
     let mut placed: Vec<Vec<Uuid>> = vec![Vec::new(); enabled.len()];
@@ -171,51 +170,53 @@ pub(super) async fn build(
             }
         }
     }
-    let mut queue = QueueBuilder {
-        queue: Vec::new(),
-        positions: HashMap::new(),
-        anime: HashMap::new(),
-        only,
-    };
+    let mut drafts = Vec::new();
+    let mut hosts = Hosts::new();
     for ids in &placed {
         for page in ids.chunks(PAGE) {
             for item in library_pages::rows(library, &query, page).await? {
-                match kind(&item) {
+                let draft = match kind(&item) {
                     Some(BaseItemKind::Episode) => {
-                        queue
-                            .episode(
-                                (library, ffmpeg),
-                                &item,
-                                &policy,
-                                config,
-                                analysis_percent,
-                                include_excluded,
-                            )
-                            .await;
+                        Draft::episode(&item, &policy, (config, analysis_percent), include_excluded)
                     }
                     Some(BaseItemKind::Movie) => {
-                        queue
-                            .movie(ffmpeg, &item, &policy, config, include_excluded)
-                            .await;
+                        Draft::movie(&item, &policy, config, include_excluded)
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(draft) = draft {
+                    draft.seed(&mut hosts);
+                    drafts.push(draft);
                 }
             }
         }
     }
+    let mut queue = QueueBuilder {
+        queue: Vec::new(),
+        positions: HashMap::new(),
+        anime: HashMap::new(),
+    };
+    for draft in drafts {
+        queue.push(library, draft, &hosts).await;
+    }
     let mut queue = queue.queue;
-    if let Some(only) = only {
-        queue.retain(|(season, _)| only.contains(season));
+    if let Some(scope) = scope {
+        queue.retain(|(season, entries)| {
+            scope.contains(season)
+                || entries
+                    .iter()
+                    .any(|e| !e.is_excluded && e.duration > 0.0 && scope.contains(&e.episode_id))
+        });
     }
     Ok((queue, missing))
 }
 
-/// The items a build for the `only` seasons reads: those of every series one
-/// of them belongs to, and the `only` ids themselves (a movie is queued under
-/// its own id). A season's entries depend on nothing outside its series (an
-/// in-season special joins a season of its own series, and a season's first
-/// entry or its series decides the category), so they come out as the whole
-/// build makes them. A series' items are found by ancestry: an episode's
+/// The items a build for `scope` reads: those of every series one of its ids
+/// belongs to (a season's, an episode's), and the ids themselves (a movie is
+/// queued under its own id). A season's entries depend on nothing outside
+/// its series (an in-season special joins a season of its own series, and
+/// the series decides the category), so they come out as the whole build
+/// makes them. A series' items are found by ancestry: an episode's
 /// `AncestorIds` hold its `SeriesId` (the scanner's `EpisodeHome::parent`;
 /// Jellyfin's `GetAncestorIds` walks up to the series). The seasons are
 /// ancestors too, for one whose series is unknown.
@@ -266,6 +267,17 @@ fn in_folder(item: &BaseItemEntity, folder: &VirtualFolderInfo) -> bool {
     })
 }
 
+/// `PluginDisabledIn`: the library's `DisabledMediaSegmentProviders` names
+/// the plugin.
+fn plugin_disabled_in(folder: &VirtualFolderInfo) -> bool {
+    folder.library_options.as_ref().is_some_and(|options| {
+        options
+            .disabled_media_segment_providers
+            .iter()
+            .any(|p| p == PLUGIN_NAME)
+    })
+}
+
 /// The stored type's kind (the last dotted segment of the CLR name).
 pub(super) fn kind(item: &BaseItemEntity) -> Option<BaseItemKind> {
     match item.type_.rsplit('.').next() {
@@ -295,23 +307,322 @@ fn aired_season_number(item: &BaseItemEntity) -> Option<i64> {
     after_season.or(before_season).or(item.parent_index_number)
 }
 
+/// `SeasonResolver.ResolveDisplayed`: what the dashboard shows under `key`.
+/// A movie shows itself; a season shows the episodes of its series that
+/// Jellyfin's season view lists there ([`is_shown_in`]), virtual ones
+/// included, and lists those the analysis takes, wherever each is analysed:
+/// not virtual, with a path, probed and not excluded. `None` unless `key` is
+/// a movie, or a season of a series the server knows, in a library that
+/// does not disable the plugin (`FindItem`, `FindSeries`).
+///
+/// # Errors
+/// A library read failed.
+pub(super) async fn displayed(
+    library: &dyn LibraryManager,
+    folders: &[VirtualFolderInfo],
+    config: &IntroSkipperConfig,
+    specials_within_seasons: bool,
+    key: Uuid,
+) -> Result<Option<DisplayedSeason>, ServiceError> {
+    let Some((item, series_id)) = find_key(library, folders, key).await? else {
+        return Ok(None);
+    };
+    let policy = ExclusionPolicy::from_config(config);
+    match BaseItemKind::from_stored_type_name(&item.type_) {
+        Some(BaseItemKind::Movie) => {
+            let analysed = Draft::movie(&item, &policy, config, false)
+                .is_some_and(|draft| draft.entry.duration > 0.0);
+            Ok(Some(DisplayedSeason {
+                series_id,
+                shown: vec![(key, item.name.clone().unwrap_or_default())],
+                episodes: if analysed { vec![key] } else { Vec::new() },
+            }))
+        }
+        Some(BaseItemKind::Season) => {
+            let query = InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Episode],
+                recursive: true,
+                ancestor_ids: vec![series_id],
+                order_by: vec![
+                    (ItemSortBy::ParentIndexNumber, SortOrder::Descending),
+                    (ItemSortBy::IndexNumber, SortOrder::Ascending),
+                ],
+                ..InternalItemsQuery::default()
+            };
+            let percent = analysis_percent(config);
+            let mut seen = HashSet::new();
+            let mut shown = Vec::new();
+            let mut hosts = Hosts::new();
+            let mut candidates = Vec::new();
+            for row in library.get_item_list(&query).await? {
+                let Ok(id) = Uuid::parse_str(&row.id) else {
+                    continue;
+                };
+                // The library has returned the same item twice.
+                if !seen.insert(id) {
+                    continue;
+                }
+                let is_shown = is_shown_in(&row, &item, key, specials_within_seasons);
+                if is_shown {
+                    shown.push((id, row.name.clone().unwrap_or_default()));
+                }
+                if row.is_virtual_item {
+                    continue;
+                }
+                if let Some(draft) = Draft::episode(&row, &policy, (config, percent), false)
+                    .filter(|draft| draft.entry.duration > 0.0)
+                {
+                    draft.seed(&mut hosts);
+                    candidates.push((draft, is_shown));
+                }
+            }
+            let episodes = candidates
+                .into_iter()
+                .filter(|(draft, is_shown)| *is_shown && draft.place(&hosts).is_some())
+                .map(|(draft, _)| draft.entry.episode_id)
+                .collect();
+            Ok(Some(DisplayedSeason {
+                series_id,
+                shown,
+                episodes,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `SeasonResolver.IsKnownKey`: whether [`displayed`] resolves `key`,
+/// without reading its series' episodes.
+///
+/// # Errors
+/// A library read failed.
+pub(super) async fn is_known_key(
+    library: &dyn LibraryManager,
+    folders: &[VirtualFolderInfo],
+    key: Uuid,
+) -> Result<bool, ServiceError> {
+    Ok(find_key(library, folders, key).await?.is_some())
+}
+
+/// `FindItem` and `FindSeries`: the movie or season `key` names, in a library
+/// that does not disable the plugin, with its series (a movie's own id); a
+/// season only when the server knows its series.
+async fn find_key(
+    library: &dyn LibraryManager,
+    folders: &[VirtualFolderInfo],
+    key: Uuid,
+) -> Result<Option<(BaseItemEntity, Uuid)>, ServiceError> {
+    if key.is_nil() {
+        return Ok(None);
+    }
+    let Some(item) = library.get_item_by_id(key).await? else {
+        return Ok(None);
+    };
+    let library_of = owning_library(folders, item.top_parent_id.as_deref(), item.path.as_deref());
+    if library_of.is_some_and(plugin_disabled_in) {
+        return Ok(None);
+    }
+    match BaseItemKind::from_stored_type_name(&item.type_) {
+        Some(BaseItemKind::Movie) => Ok(Some((item, key))),
+        Some(BaseItemKind::Season) => {
+            let series_id = guid(item.series_id.as_deref());
+            if series_id.is_nil() {
+                return Ok(None);
+            }
+            let is_series = library
+                .get_item_by_id(series_id)
+                .await?
+                .is_some_and(|series| {
+                    BaseItemKind::from_stored_type_name(&series.type_) == Some(BaseItemKind::Series)
+                });
+            Ok(is_series.then_some((item, series_id)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `SeasonResolver.IsShownIn`, Jellyfin's season view rule
+/// (`Series.FilterEpisodesBySeason`): Season 0 shows every special; a
+/// numbered season shows the episodes numbered with it and, when the server
+/// shows specials within seasons, the in-season specials airing within it;
+/// an episode stored under the season is shown there whatever its numbers.
+fn is_shown_in(
+    episode: &BaseItemEntity,
+    season: &BaseItemEntity,
+    season_id: Uuid,
+    specials_within_seasons: bool,
+) -> bool {
+    let with_specials =
+        specials_within_seasons && season.index_number.is_some_and(|number| number != 0);
+    let number = if with_specials {
+        aired_season_number(episode)
+    } else {
+        episode.parent_index_number
+    };
+    (number.is_some() && number == season.index_number)
+        || guid(episode.season_id.as_deref()) == season_id
+}
+
+/// The season each number resolves to, per series (`seasonsByNumber`).
+type Hosts = HashMap<(Uuid, i64), Uuid>;
+
+/// An entry read but not yet placed: its season is known once every row of
+/// its series has been read (`PlaceEpisodes`).
+struct Draft {
+    /// The entry, its season and category not settled yet for an episode.
+    entry: QueuedEpisode,
+    /// `SeasonId` (nil when Jellyfin has not attached it to a season; a
+    /// movie's own id).
+    season: Uuid,
+    /// `ParentIndexNumber`.
+    number: Option<i64>,
+    /// `AiredSeasonNumber`.
+    aired: i64,
+}
+
+impl Draft {
+    /// An episode's entry (`QueueEpisodes`), when it has a path and is not
+    /// excluded (unless asked to keep those, flagged).
+    fn episode(
+        item: &BaseItemEntity,
+        policy: &ExclusionPolicy,
+        (config, analysis_percent): (&IntroSkipperConfig, f64),
+        include_excluded: bool,
+    ) -> Option<Self> {
+        let path = item.path.clone().filter(|p| !p.is_empty())?;
+        let episode_id = Uuid::parse_str(&item.id).ok()?;
+        let series_name = item.series_name.clone().unwrap_or_default();
+        let excluded = policy.series(&series_name, &path);
+        if excluded && !include_excluded {
+            tracing::debug!(
+                item = item.name.as_deref().unwrap_or_default(),
+                "intro skipper: excluded"
+            );
+            return None;
+        }
+        let duration = duration(item);
+        let (intro_end, credits_start, credits_end) =
+            episode_windows(duration, duration, analysis_percent, config);
+        Some(Self {
+            entry: QueuedEpisode {
+                series_name,
+                season_number: 0,
+                series_id: guid(item.series_id.as_deref()),
+                season_id: Uuid::nil(),
+                episode_number: item.index_number.unwrap_or(0),
+                episode_id,
+                name: item.name.clone().unwrap_or_default(),
+                category: Category::Episode,
+                is_excluded: excluded,
+                path,
+                duration,
+                date_added: item.date_created.or(item.date_last_saved),
+                intro_fingerprint_end: intro_end,
+                credits_fingerprint_start: credits_start,
+                credits_fingerprint_end: credits_end,
+            },
+            season: guid(item.season_id.as_deref()),
+            number: item.parent_index_number,
+            aired: aired_season_number(item).unwrap_or(0),
+        })
+    }
+
+    /// A movie's entry (`ResolveMovie`): queued under its own id, credits
+    /// only, when it has a path and is not excluded (unless asked to keep
+    /// those, flagged).
+    fn movie(
+        item: &BaseItemEntity,
+        policy: &ExclusionPolicy,
+        config: &IntroSkipperConfig,
+        include_excluded: bool,
+    ) -> Option<Self> {
+        let path = item.path.clone().filter(|p| !p.is_empty())?;
+        let movie_id = Uuid::parse_str(&item.id).ok()?;
+        let name = item.name.clone().unwrap_or_default();
+        let excluded = policy.movie(&name, &path);
+        if excluded && !include_excluded {
+            tracing::debug!(item = name, "intro skipper: excluded");
+            return None;
+        }
+        let duration = duration(item);
+        Some(Self {
+            entry: QueuedEpisode {
+                series_name: name.clone(),
+                season_number: 0,
+                series_id: movie_id,
+                season_id: movie_id,
+                episode_number: 0,
+                episode_id: movie_id,
+                name,
+                category: Category::Movie,
+                is_excluded: excluded,
+                path,
+                duration,
+                date_added: None,
+                intro_fingerprint_end: 0.0,
+                credits_fingerprint_start: movie_credits_start(duration, config),
+                credits_fingerprint_end: duration,
+            },
+            season: movie_id,
+            number: None,
+            aired: 0,
+        })
+    }
+
+    /// Seeds the season its number resolves to, unless an earlier episode of
+    /// its series did: only an episode kept for analysis (not excluded,
+    /// probed) and attached to a numbered season, so a season whose episodes
+    /// are all excluded hosts nothing, and with episodes listed by season
+    /// number descending, episode ascending, two season folders sharing a
+    /// number resolve to the one holding the lowest episode. A flagged build
+    /// seeds as the analysis does too: the analysis runs on it, excluded
+    /// entries dropped, where upstream resolves without them.
+    fn seed(&self, hosts: &mut Hosts) {
+        if let Some(number) = self.number
+            && !self.season.is_nil()
+            && !self.entry.is_excluded
+            && self.entry.duration > 0.0
+        {
+            hosts
+                .entry((self.entry.series_id, number))
+                .or_insert(self.season);
+        }
+    }
+
+    /// `SeasonResolver.Place`: the season an episode is analysed in, with
+    /// that season's number. An in-season special (season 0 that aired within
+    /// a season) joins the season of that number when one resolves;
+    /// otherwise an episode stays in its own season, numbered by its own
+    /// season number (so the Specials opt-out applies to an unhosted
+    /// special). One with no season yet joins its numbered siblings' season,
+    /// or waits (`None`) for the save that attaches it. A movie is its own.
+    fn place(&self, hosts: &Hosts) -> Option<(Uuid, i64)> {
+        let host = |number: i64| hosts.get(&(self.entry.series_id, number)).copied();
+        if self.number == Some(0)
+            && self.aired != 0
+            && let Some(key) = host(self.aired)
+        {
+            return Some((key, self.aired));
+        }
+        let number = self.number.unwrap_or(0);
+        if self.season.is_nil() {
+            self.number.and_then(host).map(|key| (key, number))
+        } else {
+            Some((self.season, number))
+        }
+    }
+}
+
 /// The queue under construction, with the anime lookups it caches per series.
-struct QueueBuilder<'a> {
+struct QueueBuilder {
     queue: Queue,
     /// Each season's index in `queue`, so a large library's queue builds in
     /// linear time (the queue keeps upstream's insertion order).
     positions: HashMap<Uuid, usize>,
     anime: HashMap<Uuid, bool>,
-    /// The seasons kept, when not all ([`build`]'s `only`).
-    only: Option<&'a HashSet<Uuid>>,
 }
 
-impl QueueBuilder<'_> {
-    /// Whether entries queued under `season` are kept: only those are probed.
-    fn keeps(&self, season: Uuid) -> bool {
-        self.only.is_none_or(|only| only.contains(&season))
-    }
-
+impl QueueBuilder {
     fn season(&mut self, id: Uuid) -> &mut Vec<QueuedEpisode> {
         let queue = &mut self.queue;
         let index = *self.positions.entry(id).or_insert_with(|| {
@@ -321,103 +632,25 @@ impl QueueBuilder<'_> {
         &mut self.queue[index].1
     }
 
-    /// `QueueManager.QueueEpisode`.
-    async fn episode(
-        &mut self,
-        (library, ffmpeg): (&dyn LibraryManager, &dyn FfmpegService),
-        item: &BaseItemEntity,
-        policy: &ExclusionPolicy,
-        config: &IntroSkipperConfig,
-        analysis_percent: f64,
-        include_excluded: bool,
-    ) {
-        let Some(path) = item.path.clone().filter(|p| !p.is_empty()) else {
-            return;
-        };
-        let Ok(episode_id) = Uuid::parse_str(&item.id) else {
-            return;
-        };
-        let series_name = item.series_name.clone().unwrap_or_default();
-        let series_id = guid(item.series_id.as_deref());
-        let excluded = policy.series(&series_name, &path);
-        if excluded && !include_excluded {
+    /// Queues `draft` under the season it is analysed in, or leaves it
+    /// waiting for one.
+    async fn push(&mut self, library: &dyn LibraryManager, mut draft: Draft, hosts: &Hosts) {
+        let Some((season_id, season_number)) = draft.place(hosts) else {
             tracing::debug!(
-                item = item.name.as_deref().unwrap_or_default(),
-                "intro skipper: excluded"
-            );
-            return;
-        }
-        let Some((season_id, season_number)) = self.place(item, series_id) else {
-            tracing::debug!(
-                item = item.name.as_deref().unwrap_or_default(),
-                id = item.id,
+                item = draft.entry.name,
+                id = %draft.entry.episode_id,
                 "intro skipper: not analysing an episode yet: it has no season"
             );
             return;
         };
-        let duration = duration(item);
-        let credits_duration = if excluded || !self.keeps(season_id) {
-            duration
-        } else {
-            credits_end(ffmpeg, &path, duration, config).await
-        };
-        let (intro_end, credits_start, credits_end) =
-            episode_windows(duration, credits_duration, analysis_percent, config);
-        let category = self.category(library, series_id, season_id).await;
-        self.season(season_id).push(QueuedEpisode {
-            series_name,
-            season_number,
-            series_id,
-            season_id,
-            episode_number: item.index_number.unwrap_or(0),
-            episode_id,
-            name: item.name.clone().unwrap_or_default(),
-            category,
-            is_excluded: excluded,
-            path,
-            duration,
-            date_added: item.date_created.or(item.date_last_saved),
-            intro_fingerprint_end: intro_end,
-            credits_fingerprint_start: credits_start,
-            credits_fingerprint_end: credits_end,
-        });
-    }
-
-    /// `SeasonResolver.Place` (PR 978): the season an episode is analysed
-    /// in, with that season's number. An in-season special (season 0 that
-    /// aired within a season) joins the series' season of that number when
-    /// one with an episode not excluded is already queued; otherwise an
-    /// episode stays in its own season, numbered by its own season number
-    /// (so the Specials opt-out applies to an unhosted special). One with no
-    /// season yet joins its numbered siblings' season, or waits (`None`) for
-    /// the save that attaches it.
-    fn place(&self, item: &BaseItemEntity, series_id: Uuid) -> Option<(Uuid, i64)> {
-        let host = |number: i64| {
-            self.queue.iter().find_map(|(key, episodes)| {
-                let first = episodes.first()?;
-                (first.category != Category::Movie
-                    && first.series_id == series_id
-                    && first.season_number == number
-                    && episodes.iter().any(|e| !e.is_excluded))
-                .then_some(*key)
-            })
-        };
-        let aired = aired_season_number(item).unwrap_or(0);
-        if item.parent_index_number == Some(0)
-            && aired != 0
-            && let Some(key) = host(aired)
-        {
-            return Some((key, aired));
+        if draft.entry.category != Category::Movie {
+            draft.entry.category = self
+                .category(library, draft.entry.series_id, season_id)
+                .await;
+            draft.entry.season_id = season_id;
+            draft.entry.season_number = season_number;
         }
-        let number = item.parent_index_number.unwrap_or(0);
-        let season = guid(item.season_id.as_deref());
-        if season.is_nil() {
-            item.parent_index_number
-                .and_then(host)
-                .map(|key| (key, number))
-        } else {
-            Some((season, number))
-        }
+        self.season(season_id).push(draft.entry);
     }
 
     /// `ResolveEpisodeCategory`: the season's first entry decides, else the
@@ -449,52 +682,6 @@ impl QueueBuilder<'_> {
         } else {
             Category::Episode
         }
-    }
-
-    /// `QueueManager.QueueMovieAsync`: queued under its own id, credits only.
-    async fn movie(
-        &mut self,
-        ffmpeg: &dyn FfmpegService,
-        item: &BaseItemEntity,
-        policy: &ExclusionPolicy,
-        config: &IntroSkipperConfig,
-        include_excluded: bool,
-    ) {
-        let Some(path) = item.path.clone().filter(|p| !p.is_empty()) else {
-            return;
-        };
-        let Ok(movie_id) = Uuid::parse_str(&item.id) else {
-            return;
-        };
-        let name = item.name.clone().unwrap_or_default();
-        let excluded = policy.movie(&name, &path);
-        if excluded && !include_excluded {
-            tracing::debug!(item = name, "intro skipper: excluded");
-            return;
-        }
-        let duration = duration(item);
-        let credits_duration = if excluded || !self.keeps(movie_id) {
-            duration
-        } else {
-            credits_end(ffmpeg, &path, duration, config).await
-        };
-        self.season(movie_id).push(QueuedEpisode {
-            series_name: name.clone(),
-            season_number: 0,
-            series_id: movie_id,
-            season_id: movie_id,
-            episode_number: 0,
-            episode_id: movie_id,
-            name,
-            category: Category::Movie,
-            is_excluded: excluded,
-            path,
-            duration,
-            date_added: None,
-            intro_fingerprint_end: 0.0,
-            credits_fingerprint_start: movie_credits_start(credits_duration, config),
-            credits_fingerprint_end: credits_duration,
-        });
     }
 }
 
@@ -532,8 +719,6 @@ pub(super) fn refresh(
     }
     entry.path = path;
     if runtime.to_bits() != entry.duration.to_bits() {
-        // shortcut: a probed shorter audio end is dropped for the new
-        // runtime; probe it here if ProbeAudioDuration users report it.
         entry.duration = runtime;
         (
             entry.intro_fingerprint_end,
@@ -548,24 +733,31 @@ pub(super) fn refresh(
     true
 }
 
-/// `ResolveCreditsFingerprintEndAsync`: with `ProbeAudioDuration`, the audio
-/// stream's end when it is shorter than the runtime (a file whose video
-/// outlasts its audio), else the runtime.
-async fn credits_end(
+/// `SetCreditsWindowsAsync`: the credits window ends where the credits can
+/// end. With `ProbeAudioDuration`, that is the audio stream's end when it is
+/// shorter than the runtime (a file whose video outlasts its audio), else
+/// the runtime. The audio is probed only here, as the credits pass starts, so
+/// a pass that settles a season without credits work spawns no ffprobe.
+pub(super) async fn set_credits_window(
     ffmpeg: &dyn FfmpegService,
-    path: &str,
-    duration: f64,
+    entry: &mut QueuedEpisode,
     config: &IntroSkipperConfig,
-) -> f64 {
-    if !config.probe_audio_duration {
-        return duration;
+) {
+    let mut end = entry.duration;
+    if config.probe_audio_duration
+        && let Some(audio) = ffmpeg
+            .probe_audio_duration(&entry.path, config.process_options())
+            .await
+            .filter(|audio| *audio > 0.0 && *audio < entry.duration)
+    {
+        end = audio;
     }
-    let options = config.process_options();
-    ffmpeg
-        .probe_audio_duration(path, options)
-        .await
-        .filter(|audio| *audio > 0.0 && *audio < duration)
-        .unwrap_or(duration)
+    entry.credits_fingerprint_start = if entry.category == Category::Movie {
+        movie_credits_start(end, config)
+    } else {
+        episode_windows(entry.duration, end, analysis_percent(config), config).1
+    };
+    entry.credits_fingerprint_end = end;
 }
 
 /// An episode's fingerprint windows, `(intro end, credits start, credits end)`,
@@ -799,6 +991,59 @@ mod tests {
             episode_windows(400.0, 400.0, 0.25, &cfg),
             (100.0, 0.0, 400.0)
         );
+    }
+
+    /// `SetCreditsWindowsAsync`: with `ProbeAudioDuration`, the credits
+    /// window ends at a shorter audio stream, the window's start following
+    /// it; without it, nothing is probed and it ends at the runtime.
+    #[tokio::test]
+    async fn the_credits_window_ends_at_a_shorter_audio_stream() {
+        let entry = |category| QueuedEpisode {
+            series_name: String::new(),
+            season_number: 1,
+            series_id: Uuid::nil(),
+            season_id: Uuid::nil(),
+            episode_number: 1,
+            episode_id: Uuid::nil(),
+            name: String::new(),
+            category,
+            is_excluded: false,
+            path: "/media/a.mkv".to_owned(),
+            duration: 3_600.0,
+            date_added: None,
+            intro_fingerprint_end: 0.0,
+            credits_fingerprint_start: 0.0,
+            credits_fingerprint_end: 0.0,
+        };
+        let ffmpeg = crate::ffmpeg::FakeFfmpeg {
+            audio_duration: Some(3_000.0),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        let probing = config(r#"{"ProbeAudioDuration":true}"#);
+        let mut episode = entry(Category::Episode);
+        set_credits_window(&ffmpeg, &mut episode, &probing).await;
+        let start = episode_windows(3_600.0, 3_000.0, analysis_percent(&probing), &probing).1;
+        assert_eq!(
+            (
+                episode.credits_fingerprint_start,
+                episode.credits_fingerprint_end
+            ),
+            (start, 3_000.0)
+        );
+        let mut movie = entry(Category::Movie);
+        set_credits_window(&ffmpeg, &mut movie, &probing).await;
+        assert_eq!(
+            (
+                movie.credits_fingerprint_start,
+                movie.credits_fingerprint_end
+            ),
+            (3_000.0 - 900.0, 3_000.0)
+        );
+        assert_eq!(ffmpeg.take_probes().len(), 2);
+        let mut runtime = entry(Category::Episode);
+        set_credits_window(&ffmpeg, &mut runtime, &IntroSkipperConfig::default()).await;
+        assert_eq!(runtime.credits_fingerprint_end, 3_600.0);
+        assert_eq!(ffmpeg.take_probes(), Vec::<String>::new());
     }
 
     /// PR 994: a season's percentage and length limit replace the settings

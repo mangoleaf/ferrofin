@@ -91,11 +91,13 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 /// `ExclusionList`s as `<string>` entries, enums by name, a double, a
 /// `CacheFingerprints` turned off, the recap chapter pattern it saved as its
 /// default, a legacy `ExcludeSeries` (12.0 dropped it, `f04deaa`); and
-/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `PreferredAudioLanguage`,
-/// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
-/// `UseEmbeddedChaptersForAnalysis`, `UseSettledSeasonChromaprintConsensus`,
+/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `KeepExistingAnalysis`,
+/// `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
+/// `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen`,
-/// `EnhanceChapterCredits` and the playback settings.
+/// `EnhanceChapterCredits`, the playback settings and the subtitle detection
+/// settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries>Old Show</ExcludeSeries>
@@ -108,6 +110,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <string>/media/tv/kids</string>
   </PathExclusions>
   <AutoDetectIntros>false</AutoDetectIntros>
+  <KeepExistingAnalysis>true</KeepExistingAnalysis>
   <UseSettledSeasonChromaprintConsensus>false</UseSettledSeasonChromaprintConsensus>
   <SettledSeasonChromaprintConsensusEpisodes>6</SettledSeasonChromaprintConsensusEpisodes>
   <CacheFingerprints>false</CacheFingerprints>
@@ -115,6 +118,10 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <UseHardwareDecoding>true</UseHardwareDecoding>
   <EnhanceChapterCredits>true</EnhanceChapterCredits>
   <UseEmbeddedChaptersForAnalysis>true</UseEmbeddedChaptersForAnalysis>
+  <EnableSubtitleRecapDetection>true</EnableSubtitleRecapDetection>
+  <EnableSubtitlePreviewDetection>false</EnableSubtitlePreviewDetection>
+  <SubtitleRecapPattern>\bpreviously\s+on|^\W*zuvor\s+bei</SubtitleRecapPattern>
+  <SubtitleLanguages>ger, eng</SubtitleLanguages>
   <ChapterAnalyzerRecapPattern>(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)</ChapterAnalyzerRecapPattern>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
@@ -209,6 +216,7 @@ const OPENSUBTITLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </PluginConfiguration>"#;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one assertion per adopted setting, plugin by plugin
 async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (_config, wired) = boot(
@@ -237,10 +245,25 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         serde_json::json!(["/media/tv/kids"])
     );
     assert_eq!(intro["AutoDetectIntros"], false);
+    assert_eq!(intro["KeepExistingAnalysis"], true);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
     assert_eq!(intro["EnhanceChapterCredits"], true);
     assert_eq!(intro["UseEmbeddedChaptersForAnalysis"], true);
+    assert_eq!(intro["EnableSubtitleRecapDetection"], true);
+    assert_eq!(intro["EnableSubtitlePreviewDetection"], false);
+    assert_eq!(
+        intro["SubtitleRecapPattern"],
+        r"\bpreviously\s+on|^\W*zuvor\s+bei"
+    );
+    assert_eq!(intro["SubtitleLanguages"], "ger, eng");
+    assert!(
+        intro["SubtitlePreviewPattern"]
+            .as_str()
+            .is_some_and(|p| p.ends_with(r"next\s+time\b")),
+        "a member left out keeps its default: {}",
+        intro["SubtitlePreviewPattern"]
+    );
     // The old default reads as 12.0's, as upstream's `UpgradeLegacyDefaults`.
     assert!(
         intro["ChapterAnalyzerRecapPattern"]

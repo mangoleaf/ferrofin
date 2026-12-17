@@ -16,8 +16,8 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource}
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    IntroSkipperStore, SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState, StoredSegment,
-    UpdateDecision, decide_update, within_deleted_range,
+    IntroSkipperStore, ItemRows, SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState,
+    SegmentChange, StoredSegment, UpdateDecision, decide_update, within_deleted_range,
 };
 use uuid::Uuid;
 
@@ -50,6 +50,10 @@ type SegmentRow = (String, i32, f64, f64, bool, i32, String);
 /// The `FerrofinMeta` key recording that the plugin-wide preview choice was
 /// copied into the seasons (upstream's `preview-from-credits-end-migrated`).
 const PREVIEW_SETTING_MIGRATED: &str = "intro_skipper_preview_from_credits_end_migrated";
+
+/// The `FerrofinMeta` key of Intro Skipper's re-check request (upstream's
+/// `PluginMetadata` key `analysis-recheck-request`).
+const RECHECK_REQUEST_KEY: &str = "intro_skipper_analysis_recheck_request";
 
 /// The columns [`SegmentRow`] reads.
 const SEGMENT_COLUMNS: &str =
@@ -166,6 +170,51 @@ async fn reopen_preview(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<
     .execute(conn)
     .await
     .map_err(db_err)?;
+    Ok(())
+}
+
+/// The item's segments and tombstones, read on `conn`.
+async fn read_item_rows(
+    conn: &mut sqlx::SqliteConnection,
+    item_id: Uuid,
+) -> Result<ItemRows, ServiceError> {
+    let mut read = async |table: &str, columns: &str| {
+        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"SELECT {columns} FROM "{table}" WHERE "ItemId" = ?1"#
+        )))
+        .bind(item_id.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok::<Vec<StoredSegment>, ServiceError>(rows.into_iter().filter_map(to_segment).collect())
+    };
+    let segments = read("FerrofinIntroSkipperSegments", SEGMENT_COLUMNS).await?;
+    let tombstones = read("FerrofinIntroSkipperTombstones", TOMBSTONE_COLUMNS).await?;
+    Ok(ItemRows {
+        segments,
+        tombstones,
+    })
+}
+
+/// Runs `sql`, whose `WHERE` is [`RANGE_MATCH`], for each segment's item,
+/// mode and range.
+async fn for_each_range(
+    conn: &mut sqlx::SqliteConnection,
+    sql: &str,
+    segments: &[StoredSegment],
+) -> Result<(), ServiceError> {
+    for segment in segments {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .bind(segment.item_id.to_string())
+            .bind(segment.mode.value())
+            .bind(true)
+            .bind(segment.start)
+            .bind(segment.end)
+            .bind(SEGMENT_COMPARISON_EPSILON)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -452,6 +501,55 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         Ok(rows.into_iter().filter_map(to_segment).collect())
+    }
+
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError> {
+        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        read_item_rows(&mut conn, item_id).await
+    }
+
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError> {
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let rows = read_item_rows(&mut tx, item_id).await?;
+        let change = plan(&rows);
+        // A tombstone keeps its row's id, which AUTOINCREMENT never hands out again.
+        for_each_range(
+            &mut tx,
+            &format!(
+                r#"INSERT INTO "FerrofinIntroSkipperTombstones"
+                   ("Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash")
+                   SELECT "Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash"
+                   FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH} AND "IsUserProvided" = 0"#
+            ),
+            &change.tombstone,
+        )
+        .await?;
+        // Rows match by item, mode and range within the epsilon, as the plan
+        // matched them; it never holds two rows that close.
+        let delete = format!(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH}"#);
+        for_each_range(&mut tx, &delete, &change.tombstone).await?;
+        for_each_range(&mut tx, &delete, &change.remove).await?;
+        for_each_range(
+            &mut tx,
+            &format!(r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#),
+            &change.drop_tombstones,
+        )
+        .await?;
+        for segment in &change.insert {
+            insert_segment(&mut tx, segment).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(rows)
     }
 
     async fn segments_of(
@@ -773,8 +871,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        let rows: Vec<(i32, i32, String, String, String)> = sqlx::query_as(
-            r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "SettledReanalysisEpisodeIds"
+        let rows: Vec<(i32, i32, String, String, Option<String>, String)> = sqlx::query_as(
+            r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "KeepHash",
+                      "SettledReanalysisEpisodeIds"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
         )
         .bind(season_id.to_string())
@@ -783,17 +882,20 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .map(|(mode, action, episodes, config_hash, settled)| {
-                (
-                    AnalysisMode::from_discriminant(mode),
-                    SeasonState {
-                        action: AnalyzerAction::from_discriminant(action),
-                        episode_ids: id_set(&episodes),
-                        config_hash,
-                        settled_episode_ids: id_set(&settled),
-                    },
-                )
-            })
+            .map(
+                |(mode, action, episodes, config_hash, keep_hash, settled)| {
+                    (
+                        AnalysisMode::from_discriminant(mode),
+                        SeasonState {
+                            action: AnalyzerAction::from_discriminant(action),
+                            episode_ids: id_set(&episodes),
+                            config_hash,
+                            keep_hash,
+                            settled_episode_ids: id_set(&settled),
+                        },
+                    )
+                },
+            )
             .collect())
     }
 
@@ -803,21 +905,77 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError> {
         sqlx::query(
-            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "EpisodeIds", "ConfigHash")
-               VALUES (?1, ?2, ?3, ?4)
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
+                   ("SeasonId", "Type", "EpisodeIds", "ConfigHash", "KeepHash")
+               VALUES (?1, ?2, ?3, ?4, ?5)
                ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
-                   "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash""#,
+                   "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash",
+                   "KeepHash" = excluded."KeepHash""#,
         )
         .bind(season_id.to_string())
         .bind(mode.value())
         .bind(json_ids(episode_ids)?)
         .bind(config_hash)
+        .bind(keep_hash)
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ?4
+               WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
+        )
+        .bind(season_id.to_string())
+        .bind(mode.value())
+        .bind(config_hash)
+        .bind(keep_hash)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError> {
+        Ok(self
+            .db
+            .meta_get(RECHECK_REQUEST_KEY)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        sqlx::query(
+            r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
+               ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
+        )
+        .bind(RECHECK_REQUEST_KEY)
+        .bind(Uuid::new_v4().simple().to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        // An empty keep hash matches none, so a state no pass has confirmed
+        // yet is not kept as it stands under the new request either.
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ''
+               WHERE "KeepHash" IS NULL"#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
     }
 
     async fn remove_episode_ids(
@@ -1469,6 +1627,58 @@ mod tests {
         assert!(segments.is_empty(), "{segments:?}");
     }
 
+    /// PR 1197's facade: a state's keep hash is written with it, confirmed
+    /// only while it holds the hash verification judged, and a re-check
+    /// request replaces the token and gives every state without one an
+    /// empty keep hash, which matches none.
+    #[tokio::test]
+    async fn keep_hashes_and_the_recheck_request() {
+        use AnalysisMode::{Credits, Introduction, Recap};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let season = Uuid::from_u128(9);
+        assert_eq!(store.analysis_recheck_request().await.unwrap(), "");
+        store
+            .set_episode_ids(season, Introduction, &[Uuid::from_u128(1)], "H1", "K1")
+            .await
+            .unwrap();
+        store
+            .set_episode_ids(season, Credits, &[], "H2", "K2")
+            .await
+            .unwrap();
+        // An action alone makes a state without a keep hash.
+        store
+            .set_analyzer_actions(season, &[(Recap, AnalyzerAction::Chapter)])
+            .await
+            .unwrap();
+        let keep =
+            |states: &HashMap<AnalysisMode, SeasonState>, mode| states[&mode].keep_hash.clone();
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K1"));
+        assert_eq!(keep(&states, Recap), None);
+
+        store
+            .confirm_keep_hash(season, Introduction, "H1", "K3")
+            .await
+            .unwrap();
+        // Rewritten since it was judged: left as it is.
+        store
+            .confirm_keep_hash(season, Credits, "OLD", "K3")
+            .await
+            .unwrap();
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&states, Credits).as_deref(), Some("K2"));
+
+        store.request_analysis_recheck().await.unwrap();
+        let first = store.analysis_recheck_request().await.unwrap();
+        assert_eq!(first.len(), 32, "{first}");
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&states, Recap).as_deref(), Some(""));
+        store.request_analysis_recheck().await.unwrap();
+        assert_ne!(store.analysis_recheck_request().await.unwrap(), first);
+    }
+
     #[tokio::test]
     async fn season_state_tracks_analysed_episodes() {
         use AnalysisMode::{Credits, Introduction};
@@ -1480,11 +1690,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Introduction, &[a, b, c], "H1")
+            .set_episode_ids(season, Introduction, &[a, b, c], "H1", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Credits, &[a, b], "H2")
+            .set_episode_ids(season, Credits, &[a, b], "H2", "K")
             .await
             .unwrap();
         let states = store.season_states(season).await.unwrap();
@@ -1549,7 +1759,7 @@ mod tests {
         // A reset deletes the automatic segments of its modes and empties
         // their lists, together.
         store
-            .set_episode_ids(season, Credits, &[c], "h1")
+            .set_episode_ids(season, Credits, &[c], "h1", "K")
             .await
             .unwrap();
         store
@@ -1587,7 +1797,7 @@ mod tests {
             store.update_timestamp(segment).await.unwrap();
         }
         store
-            .set_episode_ids(season, Introduction, &[a, b], "h1")
+            .set_episode_ids(season, Introduction, &[a, b], "h1", "K")
             .await
             .unwrap();
         // Segments only: the season's record waits for the mode's run.
@@ -1683,7 +1893,7 @@ mod tests {
         }
         for (season, mode) in [(s1, Introduction), (s2, Introduction), (s1, Credits)] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1")
+                .set_episode_ids(season, mode, &[a, b], "h1", "K")
                 .await
                 .unwrap();
         }
@@ -1728,12 +1938,12 @@ mod tests {
         }
         for mode in [Introduction, Credits] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1")
+                .set_episode_ids(season, mode, &[a, b], "h1", "K")
                 .await
                 .unwrap();
         }
         store
-            .set_episode_ids(other, Introduction, &[b], "h1")
+            .set_episode_ids(other, Introduction, &[b], "h1", "K")
             .await
             .unwrap();
 
@@ -2154,7 +2364,7 @@ mod tests {
         };
         for mode in [Credits, Preview] {
             store
-                .set_episode_ids(season, mode, &all, "h")
+                .set_episode_ids(season, mode, &all, "h", "K")
                 .await
                 .unwrap();
         }
@@ -2249,6 +2459,88 @@ mod tests {
             &ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default(),
         )
         .await;
+    }
+
+    /// The segment editor's changes (12.0's `ApplyChangeAsync`): one plan
+    /// over the item's rows, applied in its transaction. A re-type keeps the
+    /// analysed segment's range as a tombstone under its row's id, a restore
+    /// brings it back analysed with its source, and other items are untouched.
+    #[tokio::test]
+    async fn an_editor_change_applies_to_the_rows_it_was_planned_on() {
+        use AnalysisMode::{Commercial, Introduction, Recap};
+        use ferrofin_traits::intro_skipper::{EditOutcome, SegmentEdit, plan_edit, segment_id};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(1);
+        for segment in [
+            seg(1, Introduction, 10.0, 60.0, false),
+            seg(1, Commercial, 100.0, 120.0, false),
+            seg(2, Introduction, 10.0, 60.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        let id: i64 = sqlx::query_scalar(
+            r#"SELECT "Id" FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = 0"#,
+        )
+        .bind(item.to_string())
+        .fetch_one(store.db.pool())
+        .await
+        .unwrap();
+        let intro = seg(1, Introduction, 10.0, 60.0, false);
+        let retype = SegmentEdit::Update {
+            id: segment_id(&intro),
+            mode: Some(Recap),
+            start: 10.0,
+            end: 60.0,
+        };
+        let seen = store
+            .change_segments(item, &|rows| plan_edit(rows, item, &retype).change)
+            .await
+            .unwrap();
+        assert_eq!(seen.segments.len(), 2, "{seen:?}");
+        let rows = store.item_rows(item).await.unwrap();
+        assert_eq!(rows.tombstones, std::slice::from_ref(&intro));
+        let mut kept: Vec<_> = rows
+            .segments
+            .iter()
+            .map(|s| (s.mode, s.is_user_provided, s.source))
+            .collect();
+        kept.sort_by_key(|k| k.0.value());
+        assert_eq!(
+            kept,
+            [
+                (Recap, true, SegmentSource::User),
+                (Commercial, false, SegmentSource::Chromaprint)
+            ]
+        );
+        let tombstone_id: i64 =
+            sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinIntroSkipperTombstones""#)
+                .fetch_one(store.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(tombstone_id, id, "a tombstone keeps its row's id");
+
+        let restore = SegmentEdit::Restore {
+            id: segment_id(&intro),
+        };
+        let seen = store
+            .change_segments(item, &|rows| plan_edit(rows, item, &restore).change)
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan_edit(&seen, item, &restore).outcome,
+            EditOutcome::Changed(_)
+        ));
+        let rows = store.item_rows(item).await.unwrap();
+        assert!(rows.tombstones.is_empty(), "{rows:?}");
+        assert!(rows.segments.contains(&StoredSegment {
+            config_hash: String::new(),
+            ..intro
+        }));
+        assert_eq!(rows.segments.len(), 3);
+        assert_eq!(
+            store.segments(Uuid::from_u128(2)).await.unwrap(),
+            [seg(2, Introduction, 10.0, 60.0, false)]
+        );
     }
 
     /// A row the version before 0057 stored names no `Source`: a user's reads
@@ -2535,7 +2827,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Introduction, &[episode, other], "H")
+            .set_episode_ids(season, Introduction, &[episode, other], "H", "K")
             .await
             .unwrap();
         store
@@ -2716,11 +3008,11 @@ mod tests {
         }
         store.set_excluded(lost_season, loser, true).await.unwrap();
         store
-            .set_episode_ids(kept_season, Introduction, &[loser, kept], "H")
+            .set_episode_ids(kept_season, Introduction, &[loser, kept], "H", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Introduction, &[loser], "old")
+            .set_episode_ids(lost_season, Introduction, &[loser], "old", "K")
             .await
             .unwrap();
         store
@@ -2728,7 +3020,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Credits, &[loser], "C")
+            .set_episode_ids(lost_season, Credits, &[loser], "C", "K")
             .await
             .unwrap();
 
@@ -2934,7 +3226,7 @@ mod tests {
         seed_item(&db, season, BaseItemKind::Season).await;
         // A list naming the season's id (no list does): not rewritten.
         store
-            .set_episode_ids(holder, Introduction, &[season], "H")
+            .set_episode_ids(holder, Introduction, &[season], "H", "K")
             .await
             .unwrap();
         let done = rekey_rows(
