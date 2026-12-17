@@ -243,8 +243,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     ) -> Result<Vec<StoredSegment>, ServiceError> {
         let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" = ?1 AND NOT EXISTS (
-                   SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#
+               WHERE "ItemId" = ?1 AND ("IsUserProvided" <> 0 OR NOT EXISTS (
+                   SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1))"#
         )))
         .bind(item_id.to_string())
         .fetch_all(self.db.pool())
@@ -280,13 +280,36 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(result.rows_affected())
     }
 
-    async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError> {
-        let result = sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#)
-            .bind(mode.value())
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
-        Ok(result.rows_affected())
+    async fn delete_mode(&self, mode: AnalysisMode) -> Result<Vec<Uuid>, ServiceError> {
+        // One transaction: an erased mode is never left recorded as analysed,
+        // which would settle its items as having no segments.
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        sqlx::query(
+            r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "IsUserProvided" = 0"#,
+        )
+        .bind(mode.value())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]' WHERE "Type" = ?1"#,
+        )
+        .bind(mode.value())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let kept: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#,
+        )
+        .bind(mode.value())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(kept
+            .into_iter()
+            .filter_map(|(id,)| Uuid::parse_str(&id).ok())
+            .collect())
     }
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
@@ -315,21 +338,40 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .collect())
     }
 
+    async fn disabled_items(&self, item_ids: &[Uuid]) -> Result<HashSet<Uuid>, ServiceError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT DISTINCT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes"
+               WHERE "EpisodeId" IN (SELECT value FROM json_each(?1))"#,
+        )
+        .bind(json_ids(item_ids)?)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id,)| Uuid::parse_str(&id).ok())
+            .collect())
+    }
+
     async fn set_excluded(
         &self,
         season_id: Uuid,
         episode_id: Uuid,
         excluded: bool,
     ) -> Result<(), ServiceError> {
-        let sql = if excluded {
-            r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
-               VALUES (?1, ?2)"#
-        } else {
-            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
-               WHERE "SeasonId" = ?1 AND "EpisodeId" = ?2"#
-        };
-        sqlx::query(sql)
+        let query = if excluded {
+            sqlx::query(
+                r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
+                   VALUES (?1, ?2)"#,
+            )
             .bind(season_id.to_string())
+        } else {
+            // Enabling clears the item under every season.
+            sqlx::query(
+                r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1"#,
+            )
+        };
+        query
             .bind(episode_id.to_string())
             .execute(self.db.writer())
             .await
@@ -533,22 +575,23 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         tx.commit().await.map_err(db_err)
     }
 
-    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<(), ServiceError> {
+    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
         if item_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let ids = json_ids(item_ids)?;
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let removed = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
         )
         .bind(&ids)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .rows_affected();
         sqlx::query(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
                SET "EpisodeIds" = (
@@ -561,7 +604,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        tx.commit().await.map_err(db_err)?;
+        Ok(removed)
     }
 }
 
@@ -903,17 +947,17 @@ mod tests {
         );
         assert_eq!(rows[3].config_hash, "h1");
 
-        // Excluding the episode hides it from output, not from the store.
+        // Excluding the episode hides its automatic segments from output,
+        // not from the store; what a user entered is still served.
         let season = Uuid::from_u128(9);
         store.set_excluded(season, item, true).await.unwrap();
         assert_eq!(
             store.excluded_episodes(season).await.unwrap(),
             HashSet::from([item])
         );
-        let segments_unless_excluded = store.segments_unless_excluded(item).await.unwrap();
-        assert!(
-            segments_unless_excluded.is_empty(),
-            "{segments_unless_excluded:?}"
+        assert_eq!(
+            store.segments_unless_excluded(item).await.unwrap(),
+            [seg(1, Introduction, 0.0, 30.0, true)]
         );
         store.retain_seasons(&[]).await.unwrap();
         assert_eq!(store.segments_unless_excluded(item).await.unwrap().len(), 4);
@@ -933,7 +977,10 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(store.delete_mode(Credits).await.unwrap(), 1);
+        let kept = store.delete_mode(Credits).await.unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
+        // A mode erase keeps a user's segment and names its item.
+        assert_eq!(store.delete_mode(Introduction).await.unwrap(), [item]);
         assert_eq!(store.stored_item_ids().await.unwrap(), [item]);
         assert_eq!(store.delete_items(&[item]).await.unwrap(), 2);
         let segments = store.segments(item).await.unwrap();
@@ -1041,6 +1088,75 @@ mod tests {
         );
     }
 
+    /// 12.0's disabled items: asked by item whatever season holds the flag
+    /// (`GetDisabledItemIdsAsync`), and enabling clears it under every season.
+    #[tokio::test]
+    async fn a_disabled_item_is_read_and_cleared_by_item() {
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (item, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for season in [Uuid::from_u128(8), Uuid::from_u128(9)] {
+            store.set_excluded(season, item, true).await.unwrap();
+        }
+        assert_eq!(
+            store.disabled_items(&[item, other]).await.unwrap(),
+            HashSet::from([item])
+        );
+        store
+            .set_excluded(Uuid::from_u128(9), item, false)
+            .await
+            .unwrap();
+        let disabled = store.disabled_items(&[item]).await.unwrap();
+        assert!(disabled.is_empty(), "{disabled:?}");
+        let listed = store.excluded_episodes(Uuid::from_u128(8)).await.unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
+    }
+
+    /// A mode erase (12.0's `DeleteSegmentsByModeAsync`, PR 1091): the
+    /// mode's automatic segments go and its analysed lists empty in every
+    /// season, so the next pass detects it again; a user's segment, the other
+    /// modes and their lists stay.
+    #[tokio::test]
+    async fn erasing_a_mode_reopens_it_and_keeps_user_input() {
+        use AnalysisMode::{Credits, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (s1, s2) = (Uuid::from_u128(9), Uuid::from_u128(10));
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for segment in [
+            seg(1, Introduction, 0.0, 30.0, false),
+            seg(2, Introduction, 5.0, 35.0, true),
+            seg(1, Credits, 900.0, 960.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        for (season, mode) in [(s1, Introduction), (s2, Introduction), (s1, Credits)] {
+            store
+                .set_episode_ids(season, mode, &[a, b], "h1")
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.delete_mode(Introduction).await.unwrap(), [b]);
+
+        assert_eq!(
+            store.segments(a).await.unwrap(),
+            [seg(1, Credits, 900.0, 960.0, false)]
+        );
+        assert_eq!(
+            store.segments(b).await.unwrap(),
+            [seg(2, Introduction, 5.0, 35.0, true)]
+        );
+        for season in [s1, s2] {
+            let states = store.season_states(season).await.unwrap();
+            let listed = &states[&Introduction].episode_ids;
+            assert!(listed.is_empty(), "{listed:?}");
+            assert_eq!(states[&Introduction].config_hash, "h1");
+        }
+        assert_eq!(
+            store.season_states(s1).await.unwrap()[&Credits].episode_ids,
+            HashSet::from([a, b])
+        );
+    }
+
     /// A changed file: the item's automatic segments go and it leaves every
     /// season's and mode's analysed list; its user-provided segment and the
     /// other items stay.
@@ -1068,7 +1184,7 @@ mod tests {
             .await
             .unwrap();
 
-        store.forget_items(&[a]).await.unwrap();
+        assert_eq!(store.forget_items(&[a]).await.unwrap(), 1, "rows deleted");
 
         assert_eq!(
             store.segments(a).await.unwrap(),

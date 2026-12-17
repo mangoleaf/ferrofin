@@ -4,11 +4,14 @@
 //! `ProcessThreads`, the OS priority from `ProcessPriority`), and the
 //! detections besides Chromaprint (silence, keyframes, the audio-stream
 //! duration). Each filter scan names its filter instance and reads only that
-//! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`).
+//! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`), and
+//! the video scans can decode on hardware ([`hardware`], `3050644`).
+
+pub mod hardware;
 
 use std::process::{Output, Stdio};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use rand::RngExt as _;
@@ -25,6 +28,9 @@ pub struct ProcessOptions {
     pub priority: Priority,
     /// `-threads` for ffmpeg (`ProcessThreads`; 0 lets ffmpeg decide).
     pub threads: i32,
+    /// The scan may decode on hardware (`UseHardwareDecoding`, for a scan
+    /// upstream decodes there); only the video scans read it.
+    pub hardware_decoding: bool,
 }
 
 impl Default for ProcessOptions {
@@ -48,7 +54,20 @@ impl ProcessOptions {
             p if p.eq_ignore_ascii_case("RealTime") || p == "256" => Priority::RealTime,
             _ => Priority::BelowNormal,
         };
-        Self { priority, threads }
+        Self {
+            priority,
+            threads,
+            hardware_decoding: false,
+        }
+    }
+
+    /// These options with [`Self::hardware_decoding`] set to `on`.
+    #[must_use]
+    pub fn with_hardware_decoding(self, on: bool) -> Self {
+        Self {
+            hardware_decoding: on,
+            ..self
+        }
     }
 }
 
@@ -60,7 +79,7 @@ pub(crate) async fn output(
     args: &[&str],
     options: ProcessOptions,
 ) -> Result<Output, String> {
-    tracing::debug!(program, ?args, "intro skipper: starting process");
+    tracing::debug!(program, args = %shown_args(args), "intro skipper: starting process");
     let child = tokio::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -72,10 +91,24 @@ pub(crate) async fn output(
         .spawn()
         .map_err(|e| format!("spawn {program}: {e}"))?;
     set_priority(&child, options.priority);
-    child
+    let out = child
         .wait_with_output()
         .await
-        .map_err(|e| format!("{program}: {e}"))
+        .map_err(|e| format!("{program}: {e}"))?;
+    // Observed only, as upstream (`02be00a`): callers parse whatever was
+    // written, and a nonzero exit does not say the output is unusable.
+    if !out.status.success() {
+        tracing::debug!(program, args = %shown_args(args), status = %out.status, "intro skipper: process exited nonzero");
+    }
+    Ok(out)
+}
+
+/// A command line as the log shows it: a `.strm` item's path is its target
+/// URL, whose credentials stay out (`docs/conventions/LOGGING.md`). The
+/// analysis passes no `-user_agent`, `-referer` or `-headers`, the values the
+/// transcode's `shown_argument_line` also hides.
+fn shown_args(args: &[&str]) -> String {
+    ferrofin_util::source_url::redact_urls_in(&args.join(" ")).into_owned()
 }
 
 /// `process.PriorityClass = …`, right after the start as upstream: a
@@ -110,16 +143,24 @@ fn ffmpeg_args<'a>(args: &[&'a str], threads: &'a str) -> Vec<&'a str> {
         .iter()
         .any(|filter| a.contains(filter))
     });
+    process_args(args, threads, if info { "info" } else { "warning" })
+}
+
+/// `ProcessArgs`: `-hide_banner -threads N -loglevel level args…`.
+fn process_args<'a>(args: &[&'a str], threads: &'a str, level: &'a str) -> Vec<&'a str> {
     let mut out = vec!["-hide_banner"];
     // `IsInfoQuery`: ffmpeg takes a `-threads` before `-version`, `-muxers`
-    // or `-h` as a trailing option, and warns about it.
-    if !args.first().is_some_and(|a| {
-        a.starts_with("-version") || a.starts_with("-muxers") || a.starts_with("-h")
-    }) {
+    // or `-h` as a trailing option, and warns about it. The whole argument,
+    // not `db09359`'s prefix: a hardware scan starts with `-hwaccel` (`12.0`
+    // passes the query flag instead of reading it from the arguments).
+    if !args
+        .first()
+        .is_some_and(|a| matches!(*a, "-version" | "-muxers" | "-h"))
+    {
         out.extend(["-threads", threads]);
     }
     out.push("-loglevel");
-    out.push(if info { "info" } else { "warning" });
+    out.push(level);
     out.extend_from_slice(args);
     out
 }
@@ -224,7 +265,8 @@ pub trait FfmpegService: Send + Sync {
     /// in `[start, end]` of `path` at least `amount` percent black under
     /// `threshold` (`blackframe`'s `amount`; 0 reports every frame), with
     /// times relative to `start` (the caller keeps those at its own minimum
-    /// percentage).
+    /// percentage). Decodes on hardware when `options` ask (the recap's
+    /// scan; the legacy analyzer's stay in software).
     async fn detect_black_frames(
         &self,
         path: &str,
@@ -237,7 +279,8 @@ pub trait FfmpegService: Send + Sync {
 
     /// `DetectBlackFramesAsync(episode, threshold)`: the black percentage of
     /// every keyframe from `start` to the end of `path`, times relative to
-    /// `start`.
+    /// `start`. Part of the keyframe scan: decodes on hardware when `options`
+    /// ask.
     async fn detect_keyframe_black_frames(
         &self,
         path: &str,
@@ -249,6 +292,7 @@ pub trait FfmpegService: Send + Sync {
     /// `DetectBlackIntervalsAsync`'s detection: `blackdetect`'s black
     /// intervals in a scan of `[start, end]`, in absolute times, as logged;
     /// the reader clips them to the range (a file's tags can print one).
+    /// Decodes on hardware when `options` ask.
     async fn detect_black_intervals(
         &self,
         path: &str,
@@ -259,7 +303,8 @@ pub trait FfmpegService: Send + Sync {
 
     /// `DetectKeyframeVisualsAsync`'s detection: each keyframe's luma entropy
     /// and mean saturation in `[start, end]`, times relative to `start` (not
-    /// clipped: ffmpeg may report keyframes past `end`).
+    /// clipped: ffmpeg may report keyframes past `end`). Part of the keyframe
+    /// scan: decodes on hardware when `options` ask.
     async fn detect_keyframe_visuals(
         &self,
         path: &str,
@@ -341,21 +386,167 @@ pub struct BlackFrame {
 }
 
 /// The real [`FfmpegService`] over the server's ffmpeg and ffprobe.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+#[allow(clippy::struct_field_names)] // the two binaries, named for what they are
 pub struct Ffmpeg {
     ffmpeg: String,
     ffprobe: String,
+    hardware: Option<Arc<dyn hardware::HardwareDecodeGates>>,
 }
 
 impl Ffmpeg {
-    /// Uses these binaries.
+    /// Uses these binaries, decoding every scan in software.
     #[must_use]
     pub fn new(ffmpeg: impl Into<String>, ffprobe: impl Into<String>) -> Self {
         Self {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
+            hardware: None,
         }
     }
+
+    /// With hardware decode for the scans that ask for it
+    /// ([`ProcessOptions::hardware_decoding`]), under the server's `gates`.
+    #[must_use]
+    pub fn with_hardware_decode(self, gates: Arc<dyn hardware::HardwareDecodeGates>) -> Self {
+        Self {
+            hardware: Some(gates),
+            ..self
+        }
+    }
+
+    /// `HardwareDecodeInputAsync`: the scan's hardware input under the
+    /// server's current encoding options, or `None` for software. The file is
+    /// probed only when a method passes the server's gates, and a probe that
+    /// fails leaves the scan in software.
+    async fn hardware_input(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Option<hardware::HardwareInput> {
+        if !options.hardware_decoding {
+            return None;
+        }
+        let gates = self.hardware.as_ref()?;
+        let encoding = gates.encoding_options().await?;
+        let method = hardware::hardware_decode_method(&encoding);
+        // The gates are read when the scan starts: a transcode starting later
+        // shares the decoder with it until it ends.
+        if !gates.supports_hwaccel(hardware::hwaccel(&method)?) || gates.transcodes_video().await {
+            return None;
+        }
+        // shortcut: probed for each scan, where upstream keeps one probe per
+        // pass; worth a memo if the extra opens of a file ever show.
+        let stream = self
+            .probe_video_stream(path, options)
+            .await
+            .inspect_err(|err| {
+                let path = ferrofin_util::source_url::redact_url(path);
+                tracing::debug!(%err, path, "intro skipper: could not probe for hardware decode, scanning in software");
+            })
+            .ok()?;
+        hardware::HardwareInput::of(&encoding, method, stream.as_ref())
+    }
+
+    /// `ProbeVideoStreamAsync`: the video stream a scan decodes, read from
+    /// the stream mapping of an ffmpeg run that decodes no frame (ffmpeg's
+    /// choice of stream, which no ffprobe rule copies); `None` when the file
+    /// has none.
+    async fn probe_video_stream(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Result<Option<hardware::VideoStream>, String> {
+        let threads = options.threads.to_string();
+        let args = [
+            "-i",
+            path,
+            "-an",
+            "-dn",
+            "-sn",
+            "-frames:v",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ];
+        let out = output(
+            &self.ffmpeg,
+            &process_args(&args, &threads, "info"),
+            options,
+        )
+        .await?;
+        Ok(hardware::parse_mapped_video_stream(
+            &String::from_utf8_lossy(&out.stderr),
+        ))
+    }
+
+    /// `DecodeAsync`: the scan under `hardware` when it holds an input, and
+    /// in software when it holds none or the hardware run fails to start or
+    /// exits nonzero, whose output is thrown away. A software run's output
+    /// stands whatever its exit code. `args` builds the scan's own arguments
+    /// for the run it is given the input of.
+    async fn decode(
+        &self,
+        path: &str,
+        hardware: Option<&hardware::HardwareInput>,
+        args: impl Fn(Option<&hardware::HardwareInput>) -> Vec<String>,
+        options: ProcessOptions,
+    ) -> Result<Output, String> {
+        if let Some(input) = hardware {
+            let scan = args(Some(input));
+            let run: Vec<&str> = input.args.iter().chain(&scan).map(String::as_str).collect();
+            let failure = match ffmpeg(&self.ffmpeg, &run, options).await {
+                Ok(out) if out.status.success() => return Ok(out),
+                Ok(out) => format!("exited with {}", out.status),
+                Err(err) => err,
+            };
+            hardware_decode_failed(path, &failure);
+        }
+        let scan = args(None);
+        let run: Vec<&str> = scan.iter().map(String::as_str).collect();
+        ffmpeg(&self.ffmpeg, &run, options).await
+    }
+}
+
+/// A hardware run failed and the scan decodes again in software: one
+/// warning per run of the server (a broken device fails every scan), each
+/// file at debug.
+fn hardware_decode_failed(path: &str, failure: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let path = ferrofin_util::source_url::redact_url(path);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(
+            path,
+            failure,
+            "intro skipper: hardware decode failed, decoding again in software"
+        );
+    } else {
+        tracing::warn!(
+            path,
+            failure,
+            "intro skipper: hardware decode failed, decoding again in software (UseHardwareDecoding); later failures are logged at debug"
+        );
+    }
+}
+
+/// The keyframe scan's filters `filters` on the run with `hardware`'s input:
+/// the device returns a 10-bit 4:2:0 frame as `p010`, which a conversion to
+/// 8 bits rounds otherwise than the `yuv420p10le` a software decode gives,
+/// so such a run converts through `yuv420p10le` first, then to the `yuv420p`
+/// software's `blackframe` and `format=yuv420p` take (`ReadRawPagesAsync`).
+fn keyframe_filters(hardware: Option<&hardware::HardwareInput>, filters: &str) -> String {
+    if hardware.is_some_and(|input| input.ten_bit) {
+        let filters = filters.strip_prefix("format=yuv420p,").unwrap_or(filters);
+        format!("format=yuv420p10le,format=yuv420p,{filters}")
+    } else {
+        filters.to_owned()
+    }
+}
+
+/// Owned arguments, for [`Ffmpeg::decode`]'s builders.
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|&arg| arg.to_owned()).collect()
 }
 
 #[async_trait]
@@ -438,9 +629,10 @@ impl FfmpegService for Ffmpeg {
             options,
         )
         .await
-        .inspect_err(
-            |err| tracing::debug!(%err, path, "intro skipper: audio duration probe failed"),
-        )
+        .inspect_err(|err| {
+            let path = ferrofin_util::source_url::redact_url(path);
+            tracing::debug!(%err, path, "intro skipper: audio duration probe failed");
+        })
         .ok()?;
         parse_audio_duration(&String::from_utf8_lossy(&out.stdout))
     }
@@ -491,15 +683,14 @@ impl FfmpegService for Ffmpeg {
             "{}=amount={amount}:threshold={threshold}",
             blackframe.name()
         );
-        let out = ffmpeg(
-            &self.ffmpeg,
-            &[
+        let hardware = self.hardware_input(path, options).await;
+        let args = |_: Option<&hardware::HardwareInput>| {
+            owned(&[
                 "-ss", &from, "-i", path, "-to", &to, "-an", "-dn", "-sn", "-vf", &filter, "-f",
                 "null", "-",
-            ],
-            options,
-        )
-        .await?;
+            ])
+        };
+        let out = self.decode(path, hardware.as_ref(), args, options).await?;
         Ok(parse_black_frames(
             &String::from_utf8_lossy(&out.stderr),
             &blackframe,
@@ -516,9 +707,9 @@ impl FfmpegService for Ffmpeg {
         let from = start.to_string();
         let blackframe = FilterInstance::draw("blackframe");
         let filter = format!("{}=amount=0:threshold={threshold}", blackframe.name());
-        let out = ffmpeg(
-            &self.ffmpeg,
-            &[
+        let hardware = self.hardware_input(path, options).await;
+        let args = |hardware: Option<&hardware::HardwareInput>| {
+            owned(&[
                 "-skip_frame",
                 "nokey",
                 "-ss",
@@ -529,14 +720,13 @@ impl FfmpegService for Ffmpeg {
                 "-dn",
                 "-sn",
                 "-vf",
-                &filter,
+                &keyframe_filters(hardware, &filter),
                 "-f",
                 "null",
                 "-",
-            ],
-            options,
-        )
-        .await?;
+            ])
+        };
+        let out = self.decode(path, hardware.as_ref(), args, options).await?;
         Ok(parse_black_frames(
             &String::from_utf8_lossy(&out.stderr),
             &blackframe,
@@ -556,9 +746,9 @@ impl FfmpegService for Ffmpeg {
             pixel_threshold(threshold),
             picture_threshold(minimum)
         );
-        let out = ffmpeg(
-            &self.ffmpeg,
-            &[
+        let hardware = self.hardware_input(path, options).await;
+        let args = |_: Option<&hardware::HardwareInput>| {
+            owned(&[
                 "-ss",
                 &from,
                 "-skip_frame",
@@ -575,10 +765,9 @@ impl FfmpegService for Ffmpeg {
                 "-f",
                 "null",
                 "-",
-            ],
-            options,
-        )
-        .await?;
+            ])
+        };
+        let out = self.decode(path, hardware.as_ref(), args, options).await?;
         Ok(parse_black_intervals(&String::from_utf8_lossy(&out.stderr))
             .into_iter()
             .map(|i| BlackInterval {
@@ -603,9 +792,9 @@ impl FfmpegService for Ffmpeg {
             "format=yuv420p,entropy,signalstats,{}=print",
             metadata.name()
         );
-        let out = ffmpeg(
-            &self.ffmpeg,
-            &[
+        let hardware = self.hardware_input(path, options).await;
+        let args = |hardware: Option<&hardware::HardwareInput>| {
+            owned(&[
                 "-skip_frame",
                 "nokey",
                 "-ss",
@@ -618,14 +807,13 @@ impl FfmpegService for Ffmpeg {
                 "-dn",
                 "-sn",
                 "-vf",
-                &filter,
+                &keyframe_filters(hardware, &filter),
                 "-f",
                 "null",
                 "-",
-            ],
-            options,
-        )
-        .await?;
+            ])
+        };
+        let out = self.decode(path, hardware.as_ref(), args, options).await?;
         Ok(parse_keyframe_visuals(
             &String::from_utf8_lossy(&out.stderr),
             &metadata,
@@ -800,10 +988,7 @@ fn parse_keyframes(raw: &str, showinfo: &FilterInstance, range_start: f64) -> Ve
 }
 
 /// `ProbeAudioDurationAsync`'s parse: the first positive field of the first
-/// line, as seconds or as a `[d.]hh:mm:ss[.f]` duration (Matroska's
-/// `DURATION` tag; parsed whatever its fraction length — .NET's
-/// `TimeSpan.TryParse` stops at seven digits, which would reject the nine
-/// Matroska writes).
+/// line, as seconds or as a Matroska `DURATION` tag ([`timespan_seconds`]).
 fn parse_audio_duration(output: &str) -> Option<f64> {
     output
         .trim()
@@ -820,19 +1005,17 @@ fn parse_audio_duration(output: &str) -> Option<f64> {
         })
 }
 
-/// `[d.]hh:mm:ss[.f]` as seconds.
+/// A Matroska `DURATION` tag, `HH:MM:SS` with nine fractional digits, as
+/// seconds: whole hours and minutes, the seconds at any fraction length
+/// (`98ee6e3`; `TimeSpan.TryParse` stopped at seven digits).
 fn timespan_seconds(value: &str) -> Option<f64> {
     let mut parts = value.split(':');
-    let (head, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
-    let (days, hours) = match head.split_once('.') {
-        Some((d, h)) => (d.parse::<f64>().ok()?, h.parse::<f64>().ok()?),
-        None => (0.0, head.parse::<f64>().ok()?),
-    };
-    let (minutes, seconds) = (minutes.parse::<f64>().ok()?, seconds.parse::<f64>().ok()?);
-    Some(((days * 24.0 + hours) * 60.0 + minutes) * 60.0 + seconds)
+    let (hours, minutes) = (hours.parse::<i32>().ok()?, minutes.parse::<i32>().ok()?);
+    Some(f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds.parse::<f64>().ok()?)
 }
 
 /// `BlackThenWhiteClipAsync`: a 2 s clip at 4 fps in `dir`, black for its
@@ -1106,6 +1289,11 @@ mod tests {
             ffmpeg_args(&["-i", "x", "-f", "chromaprint"], "0")[..5],
             ["-hide_banner", "-threads", "0", "-loglevel", "warning"]
         );
+        // A hardware scan is no info query.
+        assert_eq!(
+            ffmpeg_args(&["-hwaccel", "cuda", "-i", "x", "-vf", "blackdetect"], "2")[..5],
+            ["-hide_banner", "-threads", "2", "-loglevel", "info"]
+        );
         // The visual scan's named `metadata` instance prints at `info`.
         assert_eq!(
             ffmpeg_args(&["-vf", "signalstats,metadata@Ab3dE5gH=print"], "0")[..5],
@@ -1337,7 +1525,9 @@ mod tests {
     #[rstest::rstest]
     #[case("1402.5\n", Some(1402.5))]
     #[case("N/A,00:23:22.500000000\n", Some(1402.5))]
-    #[case("1.00:00:01\n", Some(86_401.0))]
+    #[case("25:00:01.000000000\n", Some(90_001.0))]
+    // `TimeSpan`'s day form is no tag's: `98ee6e3` reads whole hours.
+    #[case("1.00:00:01\n", None)]
     #[case("N/A,N/A\n", None)]
     #[case("0,\n", None)]
     #[case("", None)]
@@ -1628,6 +1818,47 @@ mod tests {
         assert_eq!(visuals, expected);
     }
 
+    /// `RecapBlackFrameScan_FallsBackToSoftwareWhenTheDeviceIsMissing`: a
+    /// hardware decode whose device cannot be opened exits before the first
+    /// frame, and the scan runs again in software and finds what a software
+    /// scan finds. Linux only: no other platform takes the VAAPI method.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_a_hardware_run_without_its_device_falls_back_to_software() {
+        let dir = tempfile::tempdir().expect("dir");
+        let clip = black_then_white_clip(dir.path(), "x", &["-c:v", "libx264"]).await;
+        let options = ProcessOptions::new("Idle", 1).with_hardware_decoding(true);
+        let software = Ffmpeg::new("ffmpeg", "ffprobe")
+            .detect_black_frames(&clip, 0.0, 2.0, 0, 32, options)
+            .await
+            .expect("software");
+        let gates = Gates {
+            encoding: Some(ferrofin_model::configuration::EncodingOptions {
+                hardware_acceleration_type:
+                    ferrofin_model::entities::HardwareAccelerationType::vaapi,
+                vaapi_device: Some("/dev/dri/renderD199".to_owned()),
+                hardware_decoding_codecs: vec!["h264".to_owned()],
+                ..ferrofin_model::configuration::EncodingOptions::default()
+            }),
+            hwaccels: &["vaapi"],
+            transcoding: false,
+        };
+        let hardware = Ffmpeg::new("ffmpeg", "ffprobe")
+            .with_hardware_decode(Arc::new(gates))
+            .detect_black_frames(&clip, 0.0, 2.0, 0, 32, options)
+            .await
+            .expect("hardware");
+        assert_ne!(software, [] as [BlackFrame; 0]);
+        let times = |frames: &[BlackFrame]| {
+            frames
+                .iter()
+                .map(|f| (f.time, f.percentage))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&hardware), times(&software));
+    }
+
     /// The process runs at the priority's nice value (lowering it needs no
     /// privileges). Read back from `/proc` once the priority is set.
     #[cfg(target_os = "linux")]
@@ -1641,5 +1872,364 @@ mod tests {
         .await
         .expect("sh");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "19");
+    }
+
+    /// The server's answers for hardware decode, as given.
+    struct Gates {
+        encoding: Option<ferrofin_model::configuration::EncodingOptions>,
+        hwaccels: &'static [&'static str],
+        transcoding: bool,
+    }
+
+    #[async_trait]
+    impl hardware::HardwareDecodeGates for Gates {
+        async fn encoding_options(&self) -> Option<ferrofin_model::configuration::EncodingOptions> {
+            self.encoding.clone()
+        }
+        fn supports_hwaccel(&self, hwaccel: &str) -> bool {
+            self.hwaccels.contains(&hwaccel)
+        }
+        async fn transcodes_video(&self) -> bool {
+            self.transcoding
+        }
+    }
+
+    /// NVENC with H.264 and HEVC decoded on hardware, 10-bit HEVC too, and
+    /// every gate open.
+    fn nvenc() -> Gates {
+        Gates {
+            encoding: Some(ferrofin_model::configuration::EncodingOptions {
+                hardware_acceleration_type:
+                    ferrofin_model::entities::HardwareAccelerationType::nvenc,
+                hardware_decoding_codecs: vec!["h264".to_owned(), "hevc".to_owned()],
+                enable_decoding_color_depth10_hevc: true,
+                ..ferrofin_model::configuration::EncodingOptions::default()
+            }),
+            hwaccels: &["cuda", "vaapi"],
+            transcoding: false,
+        }
+    }
+
+    /// A zero-frame run's log for a file whose video stream has `codec` at
+    /// `pixel_format`.
+    fn probe_log(codec: &str, pixel_format: &str) -> String {
+        format!(
+            "  Stream #0:0: Video: {codec}, {pixel_format}(tv, progressive), 64x64, 25 fps\n\
+             Stream mapping:\n  Stream #0:0 -> #0:0 ({codec} (native) -> wrapped_avframe (native))\n"
+        )
+    }
+
+    /// `blackdetect`'s line for an interval.
+    fn interval_log(start: f64, end: f64) -> String {
+        format!(
+            "[blackdetect @ 0x1] black_start:{start} black_end:{end} black_duration:{}\n",
+            end - start
+        )
+    }
+
+    /// `FakeFfmpegScript`: an ffmpeg that logs each command line, prints
+    /// `probe` for a zero-frame run, and for a scan `hardware` and exits
+    /// `hardware_exit` when it holds `-hwaccel`, and prints `software`
+    /// otherwise, all on standard error.
+    struct FakeScript {
+        dir: tempfile::TempDir,
+        ffmpeg: Ffmpeg,
+    }
+
+    impl FakeScript {
+        #[cfg(unix)]
+        fn new(
+            gates: Gates,
+            probe: &str,
+            (hardware, hardware_exit): (&str, i32),
+            software: &str,
+        ) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().expect("dir");
+            let file = |name: &str, text: &str| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).expect("write");
+                path.to_string_lossy().into_owned()
+            };
+            let (probe, hardware, software) = (
+                file("probe", probe),
+                file("hardware", hardware),
+                file("software", software),
+            );
+            let log = dir.path().join("log").to_string_lossy().into_owned();
+            let script = file(
+                "ffmpeg",
+                &format!(
+                    "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$*\" in\n\
+                     *'-frames:v 0'*) cat '{probe}' >&2 ;;\n\
+                     *-hwaccel*) cat '{hardware}' >&2; exit {hardware_exit} ;;\n\
+                     *) cat '{software}' >&2 ;;\nesac\n"
+                ),
+            );
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            let ffmpeg = Ffmpeg::new(script, "ffprobe").with_hardware_decode(Arc::new(gates));
+            Self { dir, ffmpeg }
+        }
+
+        /// The command lines run, in order.
+        fn runs(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The scans run, without the probes.
+        fn scans(&self) -> Vec<String> {
+            self.runs()
+                .into_iter()
+                .filter(|run| !run.contains("-frames:v 0"))
+                .collect()
+        }
+    }
+
+    /// The scans `Scans_DecodeOnHardwareOnlyWhereItApplies` names.
+    async fn scan(ffmpeg: &Ffmpeg, which: &str, options: ProcessOptions) {
+        let _ = match which {
+            "intervals" => ffmpeg
+                .detect_black_intervals("e.mkv", (5.0, 35.0), (32, 85), options)
+                .await
+                .map(drop),
+            "black frames" => ffmpeg
+                .detect_black_frames("e.mkv", 0.0, 30.0, 0, 32, options)
+                .await
+                .map(drop),
+            "keyframe black frames" => ffmpeg
+                .detect_keyframe_black_frames("e.mkv", 5.0, 32, options)
+                .await
+                .map(drop),
+            "keyframe visuals" => ffmpeg
+                .detect_keyframe_visuals("e.mkv", 5.0, 35.0, options)
+                .await
+                .map(drop),
+            "keyframe times" => ffmpeg
+                .detect_keyframes("e.mkv", 5.0, 35.0, options)
+                .await
+                .map(drop),
+            "silence" => ffmpeg
+                .detect_silence("e.mkv", 5.0, 35.0, -50, options)
+                .await
+                .map(drop),
+            _ => unreachable!("{which}"),
+        };
+    }
+
+    /// `Scans_DecodeOnHardwareOnlyWhereItApplies`: the keyframe scan, the
+    /// black interval probe and a black-frame scan that asks (the recap's)
+    /// start on hardware, each after one probe; the keyframe time scan and the
+    /// silence scan stay in software, and with the setting off every scan
+    /// does, without a probe.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case("intervals", true, true)]
+    #[case("black frames", true, true)]
+    #[case("keyframe black frames", true, true)]
+    #[case("keyframe visuals", true, true)]
+    #[case("keyframe times", true, false)]
+    #[case("silence", true, false)]
+    #[case("intervals", false, false)]
+    #[case("black frames", false, false)]
+    #[case("keyframe black frames", false, false)]
+    #[case("keyframe visuals", false, false)]
+    #[tokio::test]
+    async fn scans_decode_on_hardware_only_where_it_applies(
+        #[case] which: &str,
+        #[case] enabled: bool,
+        #[case] hardware: bool,
+    ) {
+        let fake = FakeScript::new(nvenc(), &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0).with_hardware_decoding(enabled);
+        scan(&fake.ffmpeg, which, options).await;
+        let scans = fake.scans();
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert_eq!(
+            scans[0].contains("-hwaccel cuda -xerror "),
+            hardware,
+            "{scans:?}"
+        );
+        let probes = fake.runs().len() - scans.len();
+        assert_eq!(probes, usize::from(hardware), "{:?}", fake.runs());
+    }
+
+    /// `Scans_FollowJellyfinsHardwareGates` and B20: with the setting on and
+    /// VAAPI configured, the interval probe's arguments carry the hwaccel
+    /// options on the configured device. A closed gate (the hwaccel missing
+    /// from the server's ffmpeg, a session transcoding video, the encoding
+    /// options unreadable, a stream not decoded on hardware) keeps it in
+    /// software, and the first three decide before the file is probed.
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::open("open", true, 1)]
+    #[case::unsupported("unsupported", false, 0)]
+    #[case::video_transcode("video transcode", false, 0)]
+    #[case::no_options("no options", false, 0)]
+    #[case::not_ticked("not ticked", false, 1)]
+    #[tokio::test]
+    async fn vaapi_scans_follow_the_servers_gates(
+        #[case] situation: &str,
+        #[case] hardware: bool,
+        #[case] probes: usize,
+    ) {
+        let encoding = ferrofin_model::configuration::EncodingOptions {
+            hardware_acceleration_type: ferrofin_model::entities::HardwareAccelerationType::vaapi,
+            vaapi_device: Some("/dev/dri/renderD128".to_owned()),
+            hardware_decoding_codecs: if situation == "not ticked" {
+                vec!["hevc".to_owned()]
+            } else {
+                vec!["h264".to_owned()]
+            },
+            ..ferrofin_model::configuration::EncodingOptions::default()
+        };
+        let gates = Gates {
+            encoding: (situation != "no options").then_some(encoding),
+            hwaccels: if situation == "unsupported" {
+                &["cuda"]
+            } else {
+                &["vaapi"]
+            },
+            transcoding: situation == "video transcode",
+        };
+        let fake = FakeScript::new(gates, &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0).with_hardware_decoding(true);
+        scan(&fake.ffmpeg, "intervals", options).await;
+        let scans = fake.scans();
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert_eq!(
+            scans[0].starts_with(
+                "-hide_banner -threads 0 -loglevel info -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -xerror -ss 5 "
+            ),
+            hardware,
+            "{scans:?}"
+        );
+        assert!(hardware || !scans[0].contains("-hwaccel"), "{scans:?}");
+        assert_eq!(fake.runs().len() - scans.len(), probes, "{:?}", fake.runs());
+    }
+
+    /// `RecapBlackFrameScan_DecodesInSoftwareAfterAFailedHardwareRun` and
+    /// `KeyframeScan_UsesAndCachesASuccessfulHardwareRun`: a hardware run that
+    /// exits nonzero is thrown away with what it found, and the scan decodes
+    /// once more in software, whose result stands; one that exits 0 is the
+    /// scan.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::fails(1, 10.0)]
+    #[case::succeeds(0, 20.0)]
+    #[tokio::test]
+    async fn a_failed_hardware_run_decodes_again_in_software(
+        #[case] hardware_exit: i32,
+        #[case] found: f64,
+    ) {
+        let fake = FakeScript::new(
+            nvenc(),
+            &probe_log("hevc", "yuv420p"),
+            (&interval_log(15.0, 16.0), hardware_exit),
+            &interval_log(5.0, 6.0),
+        );
+        let options = ProcessOptions::new("Idle", 0).with_hardware_decoding(true);
+        let intervals = fake
+            .ffmpeg
+            .detect_black_intervals("e.mkv", (5.0, 35.0), (32, 85), options)
+            .await
+            .expect("intervals");
+        assert_eq!(
+            intervals,
+            [BlackInterval {
+                start: found,
+                end: found + 1.0
+            }]
+        );
+        let scans = fake.scans();
+        let hardware: Vec<bool> = scans
+            .iter()
+            .map(|run| run.contains("-hwaccel cuda -xerror "))
+            .collect();
+        let expected: &[bool] = if hardware_exit == 0 {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        assert_eq!(hardware, expected, "{scans:?}");
+    }
+
+    /// `Scans_RunInSoftwareWhenTheHardwareGatesCodecProbeFails`: a probe that
+    /// reads no stream leaves the scan in software, after that one probe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_probe_leaves_the_scan_in_software() {
+        let fake = FakeScript::new(
+            nvenc(),
+            "Output file does not contain any stream\n",
+            ("", 0),
+            "",
+        );
+        let options = ProcessOptions::new("Idle", 0).with_hardware_decoding(true);
+        scan(&fake.ffmpeg, "black frames", options).await;
+        let runs = fake.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(
+            runs[0].contains("-loglevel info -i e.mkv -an -dn -sn -frames:v 0 -f null -"),
+            "{runs:?}"
+        );
+        assert!(!runs[1].contains("-hwaccel"), "{runs:?}");
+    }
+
+    /// `KeyframeScan_ConvertsA10BitHardwareFrameThrough10BitFirst`: the
+    /// device returns a 10-bit 4:2:0 frame as `p010`, so a hardware run of the
+    /// keyframe scan on such a source converts through `yuv420p10le` first.
+    /// Other sources, and every software run, keep their filters.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case(
+        "keyframe visuals",
+        "yuv420p10le",
+        "-vf format=yuv420p10le,format=yuv420p,entropy,",
+        "-vf format=yuv420p,entropy,"
+    )]
+    #[case(
+        "keyframe visuals",
+        "yuv420p",
+        "-vf format=yuv420p,entropy,",
+        "-vf format=yuv420p,entropy,"
+    )]
+    #[case(
+        "keyframe black frames",
+        "yuv420p10le",
+        "-vf format=yuv420p10le,format=yuv420p,blackframe@",
+        "-vf blackframe@"
+    )]
+    #[case(
+        "keyframe black frames",
+        "yuv420p",
+        "-vf blackframe@",
+        "-vf blackframe@"
+    )]
+    #[tokio::test]
+    async fn a_10_bit_hardware_keyframe_scan_converts_through_10_bit_first(
+        #[case] which: &str,
+        #[case] pixel_format: &str,
+        #[case] hardware_filters: &str,
+        #[case] software_filters: &str,
+    ) {
+        // The hardware run fails, so the software run follows it.
+        let fake = FakeScript::new(nvenc(), &probe_log("hevc", pixel_format), ("", 1), "");
+        let options = ProcessOptions::new("Idle", 0).with_hardware_decoding(true);
+        scan(&fake.ffmpeg, which, options).await;
+        let scans = fake.scans();
+        assert_eq!(scans.len(), 2, "{scans:?}");
+        assert!(
+            scans[0].contains("-hwaccel cuda -xerror ") && scans[0].contains(hardware_filters),
+            "{scans:?}"
+        );
+        assert!(
+            !scans[1].contains("-hwaccel") && scans[1].contains(software_filters),
+            "{scans:?}"
+        );
     }
 }
