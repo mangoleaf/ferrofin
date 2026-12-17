@@ -236,7 +236,7 @@ url = "2.5.9"
 # on it with no chrono-free release: deny.toml ignores that advisory, and gl-1860 tracks removing it.
 chrono = { version = "0.4", features = ["serde"] }
 unicode-normalization = "0.1.26"
-rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core)
+rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core), Intro Skipper's filter instance tokens (ferrofin-extensions)
 # Legacy text encodings (subtitles, playlist files) — C# `UtfUnknown`.
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"

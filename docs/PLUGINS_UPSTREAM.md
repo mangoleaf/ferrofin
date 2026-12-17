@@ -63,6 +63,16 @@ compare with.
   (`Entrypoint`) and `AnalyzeAgain`, `MediaSegmentsFirstEpisodeFilter`, the task
   identities and the support bundle. The upstream xUnit suites are
   transliterated beside the code they test.
+- Ported from `12.0` ahead of the pin (the re-base on `12.0` moves the pin in
+  its last phase): each ffmpeg filter scan names its `blackframe`, `showinfo`
+  or `metadata` instance with a token drawn per scan and reads only that
+  instance's lines, and `blackdetect` intervals are clipped to the probed range
+  when read (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw, can
+  then forge no black frame, keyframe or keyframe visual, nor an interval
+  outside the range. `silencedetect` and `blackdetect` log under their class
+  names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
+  Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
+  decode arrives with the `12.0` credits analyzer.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
