@@ -232,11 +232,12 @@ Wired and working, with a documented limitation or lighter verification:
   that runs in jellyfin-web, on upstream's settings page with its code editor (Dashboard → JS
   Injector): scripts for everyone or only after sign-in, inline or from a URL, exported and imported
   as a file, applied at the next page load. Ferrofin adds its own logo in place of Jellyfin's square
-  one, with a checkbox to turn that off; the two wide banners stay Jellyfin's. An adopted Jellyfin's
+  one, and its name where the web client names this server, with one checkbox to turn both off; the
+  two wide banners stay Jellyfin's. An adopted Jellyfin's
   scripts come across, and the export writes the administrator's scripts into Jellyfin's settings
   file for the plugin; Jellyfin's plugin reading them is not tested ([`EXPORT.md`](EXPORT.md)).
-  Compared against the plugin's C# and run from jellyfin-web 12.4; native apps never load the
-  scripts, as on Jellyfin. The accepted divergences (nothing written to the web directory,
+  Compared against the plugin's C# and run from jellyfin-web 12.4; apps with their own interface
+  never load the scripts, as on Jellyfin. The accepted divergences (nothing written to the web directory,
   `DisableScriptInjectionMiddleware` stored with no effect, registration as a trait for compiled-in
   extensions, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).

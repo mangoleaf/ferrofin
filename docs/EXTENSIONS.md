@@ -119,7 +119,7 @@ every user's browser, in [JavaScript Injector](#javascript-injector).
 | **File Transformation** | [IAmParadox27/jellyfin-plugin-file-transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) | `f4f01c3` | Transform-on-serve hook other extensions build on |
 | **Merge Versions** | [danieladov/jellyfin-plugin-mergeversions](https://github.com/danieladov/jellyfin-plugin-mergeversions) | `e6f58d6` | Bulk-merge duplicate movie/episode versions into one item, two 24h tasks |
 | **LDAP-Auth** | [jellyfin/jellyfin-plugin-ldapauth](https://github.com/jellyfin/jellyfin-plugin-ldapauth) | `d11c86a` | Sign users in against an LDAP directory: accounts created on first sign-in, the admin filter, password changes and reset links, profile pictures, referrals, and an adopted Jellyfin's settings imported |
-| **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo in place of Jellyfin's |
+| **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo and name in place of Jellyfin's |
 
 **Accepted divergences** (not bugs — do not "fix" them during an upstream sync): Ferrofin
 models version groups solely through the `PrimaryVersionId` pointer rather than Jellyfin's
@@ -204,7 +204,8 @@ script URL is a root-relative path, or an `http`/`https` URL only while **Allow 
 URLs** is ticked. `public.js` and the page's assets (`/JavaScriptInjector/vendor/{fileName}`,
 `/JavaScriptInjector/Configuration/configPage.css`) are anonymous, as upstream's are. While the
 plugin is disabled the routes answer `404` (an anonymous `private.js` stays `401`) and no loader
-is added. Only clients that load jellyfin-web from the server run the scripts: native apps
+is added. Only clients that load jellyfin-web from the server run the scripts: browsers, and apps
+that show the server's web client, such as the Android phone app. Apps with their own interface
 (Android TV, Wholphin, Swiftfin and the like) never see them, as on Jellyfin.
 
 **An injected script runs in every user's browser, with that user's session.** It can do anything
@@ -213,16 +214,30 @@ plugin. Only an administrator can save one (the plugin configuration routes are 
 bundles themselves are readable by anyone (`public.js`) or by any signed-in user (`private.js`),
 so a script is no place for a secret.
 
-**Ferrofin's logo.** While the plugin is enabled and **Replace Jellyfin logo** (on its page,
-ticked by default) is on, the web client shows Ferrofin's mark wherever jellyfin-web 12.4 shows
+**Ferrofin's logo and name.** While the plugin is enabled and **Use Ferrofin branding** (on its
+page, ticked by default) is on, the web client shows Ferrofin's mark wherever jellyfin-web 12.4 shows
 Jellyfin's square logo: the toolbar and drawer, the TV layout's header, the logo screensaver, the
 loading splash on screens under 992 px wide (phones, for one), the browser tab, notifications,
 and the icons a phone or tablet uses for a home-screen shortcut. The two wide banners (the
 loading splash on screens 992 px wide or more, which includes most TVs and desktops, and the
-legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape. The name
-"Jellyfin" in the tab title and the web app manifest is not changed: only the logo is replaced.
-Unticking the box, or disabling the plugin, brings Jellyfin's logo back at the next page load.
-The files on disk are not changed. That checkbox is Ferrofin's own, added to upstream's page at
+legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape.
+
+The same box puts Ferrofin's name where the web client uses "Jellyfin" for this server: the
+browser tab's title until the server's name loads, the name of the web app a phone or desktop
+installs, and the 19 messages that name the server, such as the startup wizard's "Welcome to
+Ferrofin!" and "Are you sure you wish to restart Ferrofin?", in every language that writes the
+name in Latin letters ("Jellyfint" becomes "Ferrofint"). Left as they are: "Translating Jellyfin
+is an ongoing project" (it means Jellyfin's translation project), "Would you like to shut Jellyfin
+down on …?" (it means the app on that device), a translation that writes the name another way
+(Irish "jellyfin", Danish "JellyFin"), the example host
+`jellyfin.example.com`, the name in other scripts, mentions that only some translations add, the
+`ProductName` and `Version` the API reports (clients check them), and apps with their own
+interface (Android TV, Wholphin, Swiftfin and the like), which do not load jellyfin-web. An app that
+shows the server's web client, such as the Android phone app, shows the name as a browser does.
+
+Unticking the box, or disabling the plugin, brings Jellyfin's logo and name back at the next page
+load. The files on disk are not changed: `index.html`, `manifest.json` and the translation files
+are rewritten as they are served. That checkbox is Ferrofin's own, added to upstream's page at
 build time.
 
 Compiled-in extensions can hand the plugin scripts of their own through
