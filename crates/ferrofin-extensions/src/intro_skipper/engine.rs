@@ -588,8 +588,10 @@ fn log_reasons(
 /// upstream's per-item record); an analysis without a result (the item is in
 /// the mode's analysed list) only under the current hash too. A preview
 /// derived from the credits carries their hash, not Preview's, so only the
-/// list settles it (Analyzed, as it has a segment). A None action keeps
-/// whatever segments there are.
+/// list settles it (Analyzed, as it has a segment), and so does a row carrying
+/// no hash: one a restore brought back, which drops the row's hash and
+/// re-arms the item in the list (`RestoreSegmentCoreAsync`), so the next pass
+/// leaves it alone. A None action keeps whatever segments there are.
 fn derive_states(
     item: &mut Item,
     segments: &[StoredSegment],
@@ -622,7 +624,9 @@ fn derive_states(
                     || if derived {
                         listed()
                     } else {
-                        of_mode.iter().all(|s| s.config_hash == c.stored)
+                        of_mode.iter().all(|s| {
+                            s.config_hash == c.stored || (s.config_hash.is_empty() && listed())
+                        })
                     }
             })
         {
@@ -3780,6 +3784,14 @@ mod tests {
         assert_eq!(derive(&automatic, false), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&sat_out, true), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&user, false), EpisodeState::UserProvided);
+        // A restored row carries no hash: the list (its re-arm) settles it.
+        let restored = [seg(Mode::Introduction, 0.0, 30.0)];
+        assert!(restored[0].config_hash.is_empty());
+        assert_eq!(derive(&restored, true), EpisodeState::Analyzed);
+        assert_eq!(derive(&restored, false), EpisodeState::NotAnalyzed);
+        // Beside a row of another hash it does not settle the item.
+        let mixed = [restored[0].clone(), sat_out[0].clone()];
+        assert_eq!(derive(&mixed, true), EpisodeState::NotAnalyzed);
         // Not in the mode's analysed list: never analysed.
         let mut other = Item::new(entry(2));
         let checks = HashMap::from([(Mode::Introduction, check(true))]);
