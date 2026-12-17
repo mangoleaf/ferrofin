@@ -131,8 +131,9 @@ const FILE_TRANSFORMATION_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </PluginConfiguration>"#;
 
 /// `Jellyfin.Plugin.OpenSubtitles.xml` as OpenSubtitles `23d00cb` writes it
-/// after a refused sign-in. `CredentialsInvalid` has no Ferrofin member (the
-/// refusal is kept per process), and Ferrofin's `ApiKey` no upstream one.
+/// after a refused sign-in. `CredentialsInvalid` is not imported (the first
+/// login finds a refused account again), and Ferrofin's `ApiKey` has no
+/// upstream member.
 const OPENSUBTITLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Username>basement</Username>
@@ -204,7 +205,12 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     let subtitles = configuration(&wired, ferrofin_providers::opensubtitles::PLUGIN_ID).await;
     assert_eq!(
         subtitles,
-        serde_json::json!({"ApiKey": "", "Username": "basement", "Password": "hunter2"})
+        serde_json::json!({
+            "ApiKey": "",
+            "Username": "basement",
+            "Password": "hunter2",
+            "CredentialsInvalid": false
+        })
     );
 }
 
