@@ -5934,6 +5934,8 @@ mod tests {
     /// Plan pin for the resumable roll-up's played arm: driven from the
     /// materialized played-leaf list through the leaf's primary key, then its
     /// closure by `ItemId` — never a scan of every leaf or every closure row.
+    /// The same list, each leaf's closure read by its key, also feeds the
+    /// statement's candidates (`push_resume_candidates`).
     #[tokio::test]
     async fn resumable_played_arm_drives_from_the_played_leaf_list() {
         use sqlx::{Execute, Row};
@@ -5955,14 +5957,19 @@ mod tests {
             .iter()
             .map(|row| row.get::<String, _>("detail"))
             .collect::<Vec<_>>();
-        let pl = plan
+        let after_pl: Vec<&str> = plan
             .iter()
-            .position(|d| d == "SCAN pl")
-            .unwrap_or_else(|| panic!("the played leaves drive the arm: {plan:#?}"));
+            .zip(plan.iter().skip(1))
+            .filter(|(d, _)| *d == "SCAN pl")
+            .map(|(_, next)| next.as_str())
+            .collect();
         assert_eq!(
-            plan[pl + 1],
-            "SEARCH l USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
-            "{plan:#?}"
+            after_pl,
+            [
+                "SEARCH a USING COVERING INDEX sqlite_autoindex_AncestorIds_1 (ItemId=?)",
+                "SEARCH l USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
+            ],
+            "the played leaves drive the candidates and the arm: {plan:#?}"
         );
         assert!(
             !plan
@@ -5972,7 +5979,7 @@ mod tests {
         );
         assert!(
             plan.iter()
-                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl"),
+                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl" || d == "SCAN resumed"),
             "{plan:#?}"
         );
     }
@@ -11620,13 +11627,15 @@ mod tests {
 
     /// A resume query that names its media types is read from the user's
     /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
-    /// statement that tests every row lists (the same query with `Unknown`
-    /// among its media types, which also lets a series in progress through):
+    /// same query with `Unknown` among its media types lists (which also lets
+    /// a series in progress through, and which
+    /// `untyped_resume_lists_what_the_row_by_row_statement_lists` compares
+    /// with the statement that tests every row):
     /// an item with two in-progress `UserData` rows once, and nothing another
     /// user is watching, nothing without progress, nothing outside the
     /// library. The total behind a capped page counts the same rows.
     #[tokio::test]
-    async fn resume_by_media_type_lists_what_the_row_by_row_statement_lists() {
+    async fn resume_by_media_type_lists_the_leaves_the_untyped_query_lists() {
         use crate::test_support::{fetch_item, save_item, seed_named_user};
         use ferrofin_model::data::MediaType;
         let db = test_db().await;
@@ -11730,6 +11739,269 @@ mod tests {
                 ),
                 "{media_types:?}"
             );
+        }
+    }
+
+    /// A resume query that can match a series or a season (no media type,
+    /// `Unknown` among them, kinds instead of media types) is read from the
+    /// candidates its user's history lists (`push_resume_candidates`), and
+    /// lists the rows, in the order, and to the total, of the statement that
+    /// tests every row of the library: an in-progress item once however many
+    /// rows it has, the most recently played of two in-progress versions, a
+    /// series and its season through an episode in progress, through a played
+    /// and an unplayed episode, and through a play recorded on a hidden
+    /// alternate version that has no `AncestorIds` of its own; nothing a fully
+    /// played series, another user's history, a stopped item or another
+    /// library holds. The three seasons tie on every sort key (no played date
+    /// of their own, `SortName` "0001"), and are stored in one order, created
+    /// in another, and have ids in a third: they keep the order the library's
+    /// walk gave them (`RESUME_CANDIDATE_TIES`). Asked by kind, the old
+    /// statement walked another index, which ordered them its own way, so
+    /// there only those ties may differ.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
+    async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
+        use crate::test_support::{fetch_item, link_alternate_version, save_item, seed_named_user};
+        use ferrofin_model::data::MediaType;
+        use ferrofin_model::dto::SortOrder;
+        use ferrofin_model::live_tv::ItemSortBy;
+        async fn ids(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Vec<String> {
+            qb.build()
+                .fetch_all(db.pool())
+                .await
+                .expect("ids")
+                .iter()
+                .map(|row| row.get("Id"))
+                .collect()
+        }
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9F00 + n);
+        let (library, elsewhere) = (id(0x10), id(0x11));
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let other = seed_named_user(&db, id(0x21), "other").await;
+        // Seasons first, in falling id order, so that the order the library's
+        // rows are stored in is not their id order, nor the order they were
+        // created in.
+        let (watching, partway, through_version, done, others) =
+            (id(1), id(2), id(3), id(4), id(5));
+        let seasons = [
+            (id(0x0E), through_version),
+            (id(0x0D), partway),
+            (id(0x0C), watching),
+        ];
+        let created = HashMap::from([(id(0x0D), day(1)), (id(0x0E), day(2)), (id(0x0C), day(3))]);
+        let mut rows = Vec::new();
+        for (season, series) in seasons {
+            rows.push((
+                season,
+                BaseItemKind::Season,
+                "0001".to_owned(),
+                library,
+                Some(series),
+            ));
+        }
+        for (series, name) in [
+            (watching, "watching"),
+            (partway, "partway"),
+            (through_version, "through a version"),
+            (done, "done"),
+            (others, "others"),
+        ] {
+            rows.push((series, BaseItemKind::Series, name.to_owned(), library, None));
+        }
+        let leaves = [
+            // (leaf, kind, top parent, season or series above it)
+            (id(0x31), BaseItemKind::Episode, library, Some(id(0x0C))),
+            (id(0x32), BaseItemKind::Episode, library, Some(id(0x0D))),
+            (id(0x33), BaseItemKind::Episode, library, Some(id(0x0D))),
+            (id(0x34), BaseItemKind::Episode, library, Some(id(0x0E))),
+            (id(0x35), BaseItemKind::Episode, library, None),
+            (id(0x36), BaseItemKind::Episode, library, Some(id(0x0E))),
+            (id(0x37), BaseItemKind::Episode, library, Some(done)),
+            (id(0x38), BaseItemKind::Episode, library, Some(others)),
+            (id(0x39), BaseItemKind::Episode, library, Some(others)),
+            (id(0x41), BaseItemKind::Movie, library, None),
+            (id(0x42), BaseItemKind::Movie, library, None),
+            (id(0x43), BaseItemKind::Movie, library, None),
+            (id(0x44), BaseItemKind::Movie, library, None),
+            (id(0x45), BaseItemKind::Movie, library, None),
+            (id(0x46), BaseItemKind::Movie, elsewhere, None),
+        ];
+        for (leaf, kind, top, parent) in leaves {
+            rows.push((leaf, kind, format!("leaf {leaf}"), top, parent));
+        }
+        for (item, kind, sort_name, top, _) in &rows {
+            seed_top_parented_item(&db, *item, *kind, sort_name, *top).await;
+            let mut row = fetch_item(&db, *item).await;
+            row.is_folder = matches!(kind, BaseItemKind::Season | BaseItemKind::Series);
+            row.media_type = Some(if row.is_folder { "Unknown" } else { "Video" }.to_owned());
+            row.sort_name = Some(sort_name.clone());
+            row.date_created = created.get(item).copied();
+            save_item(&db, &row).await;
+        }
+        // `0x35` is the hidden alternate of `0x34`, with no closure of its
+        // own; `0x42` and `0x43` are two versions of one movie.
+        link_alternate_version(&db, id(0x35), id(0x34)).await;
+        link_alternate_version(&db, id(0x43), id(0x42)).await;
+        let season_series: HashMap<Uuid, Uuid> = seasons.into_iter().collect();
+        for (item, _, _, _, parent) in &rows {
+            let Some(parent) = parent else { continue };
+            for ancestor in [Some(*parent), season_series.get(parent).copied()]
+                .into_iter()
+                .flatten()
+            {
+                sqlx::query(
+                    r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
+                )
+                .bind(guid_to_db(*item))
+                .bind(guid_to_db(ancestor))
+                .execute(db.writer())
+                .await
+                .expect("ancestor");
+            }
+        }
+        let user_data = [
+            // (item, user, position, played, day of the last play)
+            (id(0x31), &user, 42, false, 3),
+            (id(0x32), &user, 0, true, 1),
+            (id(0x35), &user, 0, true, 1),
+            (id(0x37), &user, 0, true, 1),
+            (id(0x38), &other, 42, false, 6),
+            (id(0x39), &other, 0, true, 6),
+            (id(0x41), &user, 42, false, 5),
+            (id(0x42), &user, 42, false, 2),
+            (id(0x43), &user, 42, false, 4),
+            (id(0x44), &other, 42, false, 6),
+            (id(0x45), &user, 0, false, 6),
+            (id(0x46), &user, 42, false, 6),
+        ];
+        for (item, who, position, played, last_played) in user_data {
+            let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
+            sqlx::query(
+                r#"INSERT INTO "UserData"
+                   ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                    "PlaybackPositionTicks", "Played", "LastPlayedDate")
+                   VALUES (?1, ?2, ?1, 0, 0, ?3, ?4, ?5)"#,
+            )
+            .bind(guid_to_db(item))
+            .bind(&who.id)
+            .bind(position)
+            .bind(played)
+            .bind(last_played)
+            .execute(db.writer())
+            .await
+            .expect("user data");
+        }
+        // `0x41` again, under another custom data key.
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'another key', 0, 0, 7, 0)"#,
+        )
+        .bind(guid_to_db(id(0x41)))
+        .bind(&user.id)
+        .execute(db.writer())
+        .await
+        .expect("second row");
+
+        let resume = InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            recursive: true,
+            is_resumable: Some(true),
+            is_virtual_item: Some(false),
+            include_owned_items: true,
+            top_parent_ids: vec![library],
+            order_by: vec![(ItemSortBy::DatePlayed, SortOrder::Descending)],
+            ..InternalItemsQuery::default()
+        };
+        let folders = [
+            watching,
+            partway,
+            through_version,
+            id(0x0C),
+            id(0x0D),
+            id(0x0E),
+        ];
+        for (why, same_walk, filter, mut expected) in [
+            (
+                "no media type",
+                true,
+                resume.clone(),
+                [&folders[..], &[id(0x31), id(0x41), id(0x43)]].concat(),
+            ),
+            (
+                "Unknown",
+                true,
+                InternalItemsQuery {
+                    media_types: vec![MediaType::Video, MediaType::Unknown],
+                    ..resume.clone()
+                },
+                [&folders[..], &[id(0x31), id(0x41), id(0x43)]].concat(),
+            ),
+            (
+                "kinds",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Season, BaseItemKind::Episode],
+                    ..resume.clone()
+                },
+                vec![id(0x0C), id(0x0D), id(0x0E), id(0x31)],
+            ),
+        ] {
+            expected.sort();
+            for limit in [None, Some(4), Some(12)] {
+                let filter = InternalItemsQuery {
+                    limit,
+                    ..filter.clone()
+                };
+                let mut every_row =
+                    QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
+                every_row.push_bind(PLACEHOLDER_ID);
+                append_predicates(&mut every_row, &filter);
+                crate::translate_query::append_order_by(&mut every_row, &filter);
+                if !same_walk {
+                    every_row.push(crate::translate_query::RESUME_CANDIDATE_TIES);
+                }
+                if let Some(limit) = limit {
+                    every_row.push(" LIMIT ").push(limit);
+                }
+                let every_row = ids(&db, every_row).await;
+                assert_eq!(
+                    ids(&db, build_query(&filter, QueryShape::IdsOnly)).await,
+                    every_row,
+                    "{why}, {limit:?}"
+                );
+                let page = repository.get_items(&filter).await.expect("page");
+                assert_eq!(
+                    page.items.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                    every_row,
+                    "{why}, {limit:?}"
+                );
+                let mut all = ids(
+                    &db,
+                    build_query(
+                        &InternalItemsQuery {
+                            limit: None,
+                            ..filter.clone()
+                        },
+                        QueryShape::IdsOnly,
+                    ),
+                )
+                .await;
+                all.sort();
+                assert_eq!(
+                    all,
+                    expected.iter().copied().map(guid_to_db).collect::<Vec<_>>(),
+                    "{why}"
+                );
+                assert_eq!(
+                    usize::try_from(page.total_record_count).ok(),
+                    Some(expected.len()),
+                    "{why}, {limit:?}"
+                );
+            }
         }
     }
 

@@ -4697,8 +4697,12 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/items.rs get_resume_items (active_session_item_ids → \
                ferrofin-core session_manager.rs get_session_summaries) → ferrofin-core \
                item_repository.rs get_items → translate_query.rs (push_resumable_predicate, \
-               push_order_expression DatePlayed)",
-        date: "2026-10-30",
+               push_order_expression DatePlayed); the rows read from the user's in-progress \
+               items (in_progress_leaves_user) or, when a series or a season can match, from \
+               push_resume_candidates (rows tied on DatePlayed and SortName then ordered by \
+               RESUME_CANDIDATE_TIES, where ApplyOrder adds no further key), the predicate \
+               still applied to each row",
+        date: "2026-12-17",
         divergences: RESUME_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
