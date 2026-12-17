@@ -1593,8 +1593,9 @@ pub(crate) struct FakeFfmpeg {
     pub fail_keyframe_scan: bool,
     /// The keyframe scan's error instead of its keyframes.
     pub keyframes_error: Option<ProcessError>,
-    /// Only a path holding this fails the keyframe scan (every path when
-    /// unset).
+    /// Only a file whose name holds this fails the keyframe scan (every file
+    /// when unset); the name, not the path, so a temporary directory's name
+    /// cannot match.
     pub keyframes_error_in: Option<&'static str>,
     /// Every range black-frame scan's error instead of its frames.
     pub black_frames_error: Option<ProcessError>,
@@ -1666,9 +1667,11 @@ impl FfmpegService for FakeFfmpeg {
     ) -> Result<Vec<f64>, ProcessError> {
         self.record(("keyframes", path, start, end, 0, options));
         if let Some(err) = &self.keyframes_error
-            && self
-                .keyframes_error_in
-                .is_none_or(|part| path.contains(part))
+            && self.keyframes_error_in.is_none_or(|part| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(part))
+            })
         {
             return Err(err.clone());
         }

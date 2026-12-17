@@ -194,6 +194,13 @@ pub enum SegmentEdit {
         /// The complete image.
         segments: Vec<ImageSegment>,
     },
+    /// Make each mode's segments the one user's segment its slot gives
+    /// (`WriteUserTimestampsIntent`, PR 949), as `(mode, start, end)` in
+    /// seconds, one slot per mode.
+    Timestamps {
+        /// The slots.
+        slots: Vec<(AnalysisMode, f64, f64)>,
+    },
 }
 
 /// What came of an edit (12.0's `SegmentChangeOutcome`, before publishing).
@@ -369,6 +376,7 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
             }
         }
         SegmentEdit::Replace { segments } => replace(rows, item_id, segments),
+        SegmentEdit::Timestamps { slots } => timestamps(rows, item_id, slots),
     };
     if let EditOutcome::Changed(affected) = &plan.outcome
         && affected
@@ -496,6 +504,51 @@ fn replace(rows: &ItemRows, item_id: Uuid, requested: &[ImageSegment]) -> EditPl
     let mut plan = EditPlan::new(EditOutcome::Changed(survivors), change);
     plan.reopen = AnalysisMode::ALL.to_vec();
     plan
+}
+
+/// The `WriteUserTimestampsIntent` arm with `ReplaceUserSegmentsCoreAsync`
+/// (PR 949): each slot's mode keeps one user's segment on the slot's range
+/// (the row on exactly that range, a tombstone too, becomes the user's) and
+/// its other segments are deleted for good, analysed ones too. Unchanged
+/// (`UserImageAlreadyExists`) when each slot's mode already holds only the
+/// user's segment on its range.
+fn timestamps(rows: &ItemRows, item_id: Uuid, slots: &[(AnalysisMode, f64, f64)]) -> EditPlan {
+    let mut change = SegmentChange::default();
+    let mut survivors = Vec::new();
+    let mut held = true;
+    for &(mode, start, end) in slots {
+        let of_mode: Vec<&StoredSegment> =
+            rows.segments.iter().filter(|s| s.mode == mode).collect();
+        let exact = of_mode.iter().find(|s| on(s, mode, start, end));
+        held &= of_mode.len() == 1 && exact.is_some_and(|s| s.is_user_provided);
+        let kept = if let Some(row) = exact {
+            if !row.is_user_provided {
+                change.remove.push((*row).clone());
+                change.insert.push(promoted(row));
+            }
+            promoted(row)
+        } else if let Some(tombstone) = rows.tombstones.iter().find(|t| on(t, mode, start, end)) {
+            change.drop_tombstones.push(tombstone.clone());
+            change.insert.push(promoted(tombstone));
+            promoted(tombstone)
+        } else {
+            change.insert.push(user(item_id, mode, start, end));
+            user(item_id, mode, start, end)
+        };
+        change.remove.extend(
+            of_mode
+                .into_iter()
+                .filter(|s| !on(s, mode, start, end))
+                .cloned(),
+        );
+        survivors.push(EditorSegment::active(kept));
+    }
+    let outcome = if held {
+        EditOutcome::Unchanged(survivors)
+    } else {
+        EditOutcome::Changed(survivors)
+    };
+    EditPlan::new(outcome, change)
 }
 
 /// Applies `change` to rows held in memory (the in-memory store's
@@ -950,6 +1003,103 @@ mod tests {
         let (_, after, gone) = run(&analysed, &SegmentEdit::Replace { segments: vec![] });
         assert!(after.is_empty(), "{after:?}");
         assert_eq!(gone, [(Introduction, 10.0, 20.0)]);
+    }
+
+    /// PR 949's `UpdateTimestampsAsync_CommercialSlot_ReplacesAllStoredCommercials`
+    /// and `WriteUserTimestampsIntent`: a slot replaces every segment of its
+    /// mode with the user's, analysed ones for good (no tombstone), and leaves
+    /// other modes alone; the row or tombstone on exactly the slot's range
+    /// becomes the user's; posted again, it is unchanged; a Credits slot
+    /// reopens Preview.
+    #[test]
+    fn timestamps_replace_each_slots_mode_with_the_users() {
+        let before = rows(
+            vec![
+                auto(Commercial, 300.0, 330.0),
+                auto(Commercial, 600.0, 630.0),
+                auto(Introduction, 10.0, 20.0),
+            ],
+            vec![],
+        );
+        let slots = |slots: &[(AnalysisMode, f64, f64)]| SegmentEdit::Timestamps {
+            slots: slots.to_vec(),
+        };
+        let (plan, after, gone) = run(&before, &slots(&[(Commercial, 400.0, 430.0)]));
+        assert_eq!(
+            affected(&plan),
+            [(Commercial, 400.0, 430.0, SegmentSource::User, false)]
+        );
+        assert!(matches!(plan.outcome, EditOutcome::Changed(_)));
+        assert_eq!(
+            after,
+            [
+                (Introduction, 10.0, 20.0, false),
+                (Commercial, 400.0, 430.0, true)
+            ]
+        );
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(plan.reopen.is_empty(), "{:?}", plan.reopen);
+
+        let mut written = before;
+        apply(&mut written, &plan.change);
+        let plan = plan_edit(&written, ITEM, &slots(&[(Commercial, 400.0, 430.0)]));
+        assert!(
+            matches!(plan.outcome, EditOutcome::Unchanged(_)),
+            "{plan:?}"
+        );
+        assert_eq!(plan.change, SegmentChange::default());
+
+        let kept = rows(
+            vec![
+                auto(Introduction, 10.0, 20.0),
+                auto(Introduction, 30.0, 40.0),
+            ],
+            vec![auto(Credits, 900.0, 960.0)],
+        );
+        let (plan, after, gone) = run(
+            &kept,
+            &slots(&[(Introduction, 10.0, 20.0), (Credits, 900.0, 960.0)]),
+        );
+        assert_eq!(
+            after,
+            [
+                (Introduction, 10.0, 20.0, true),
+                (Credits, 900.0, 960.0, true)
+            ]
+        );
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(plan.reopen, [Preview]);
+    }
+
+    /// PR 949's `IgnoredIdempotentAddAndUpdate_ReportTheExistingRow`: an add
+    /// of a user's segment already there, and an update to the values the
+    /// segment has, are unchanged and answer with that segment.
+    #[test]
+    fn an_idempotent_add_and_update_answer_with_the_existing_segment() {
+        let mut item = ItemRows::default();
+        let add = SegmentEdit::Add {
+            mode: Introduction,
+            start: 10.0,
+            end: 20.0,
+        };
+        let first = plan_edit(&item, ITEM, &add);
+        let EditOutcome::Changed(added) = &first.outcome else {
+            panic!("{first:?}")
+        };
+        apply(&mut item, &first.change);
+        let again = plan_edit(&item, ITEM, &add);
+        assert_eq!(again.outcome, EditOutcome::Unchanged(added.clone()));
+        let same = plan_edit(
+            &item,
+            ITEM,
+            &SegmentEdit::Update {
+                id: added[0].id,
+                mode: None,
+                start: 10.0,
+                end: 20.0,
+            },
+        );
+        assert_eq!(same.outcome, EditOutcome::Unchanged(added.clone()));
     }
 
     #[test]

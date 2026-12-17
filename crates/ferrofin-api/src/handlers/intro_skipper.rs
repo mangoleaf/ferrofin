@@ -41,7 +41,7 @@ use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
     self as intro_store, DisplayedSeason, EditOutcome, EditorSegment, ItemRows, SeasonOverrides,
-    SegmentEdit, StoredSegment, SupportBundleHost,
+    SegmentEdit, SupportBundleHost,
 };
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
@@ -196,18 +196,6 @@ struct CreateSegmentQuery {
     provider_id: Option<String>,
 }
 
-/// Request body for `POST /MediaSegmentsApi/{itemId}` — a segment to create. The
-/// item id comes from the path, and `Id` is server-assigned, so both default;
-/// only `Type`/`StartTicks`/`EndTicks` are meaningful.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SegmentInput {
-    #[serde(rename = "Type")]
-    type_: MediaSegmentType,
-    start_ticks: i64,
-    end_ticks: i64,
-}
-
 /// Query for `POST /Intros/EraseTimestamps` — the mode to erase.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,53 +325,49 @@ async fn timestamps_for(state: &AppState, item_id: Uuid) -> Result<TimeStamps, A
 
 /// `POST /Episode/{Id}/Timestamps` — replace an episode/movie's user timestamps.
 ///
-/// Port of `SkipIntroController.UpdateTimestampsAsync`: each present, valid
-/// (`End > 0`, after `Start`) mode replaces that provider/type's stored segment. 404 when the
-/// item is not an Episode or Movie.
+/// Port of `SkipIntroController.UpdateTimestampsAsync` as PR 949 (`9c6f278`)
+/// left it, through the change path ([`apply_edit`]): each slot whose bounds
+/// are whole ticks from 0 with the end after the start replaces every segment
+/// of its mode with the user's ([`SegmentEdit::Timestamps`]); `204`, or `202`
+/// while publishing is skipped or failed. No such slot changes nothing
+/// (`204`). `NotFound()` for an item that is not an episode or movie.
 async fn update_timestamps(
     State(state): State<AppState>,
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Path(DotnetGuid(id)): Path<DotnetGuid>,
     JsonBody(timestamps): JsonBody<TimeStamps>,
-) -> Result<StatusCode, ApiError> {
-    let Some(item) = state.library.get_item_by_id(id).await? else {
-        return Err(ApiError::NotFound(format!("item {id}")));
-    };
-    if !is_episode_or_movie(&item) {
-        return Err(ApiError::NotFound(format!(
-            "item {id} is not an episode/movie"
-        )));
-    }
-
-    // `UpdateTimestampsAsync`: each valid (`End > 0`, after `Start`) mode is stored as
-    // user-provided — analysis never replaces it — then published.
-    let modes = [
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, id).await?;
+    let slots: Vec<(AnalysisMode, f64, f64)> = [
         (AnalysisMode::Introduction, timestamps.introduction),
         (AnalysisMode::Credits, timestamps.credits),
         (AnalysisMode::Recap, timestamps.recap),
         (AnalysisMode::Preview, timestamps.preview),
         (AnalysisMode::Commercial, timestamps.commercial),
-    ];
-    for (mode, segment) in modes {
-        let Some(seg) = segment.filter(|s| intro_store::is_valid(s.start, s.end)) else {
-            continue;
-        };
-        state
-            .intro_skipper
-            .update_timestamp(StoredSegment {
-                item_id: id,
-                mode,
-                start: seg.start,
-                end: seg.end,
-                is_user_provided: true,
-                source: SegmentSource::User,
-                config_hash: String::new(),
-            })
-            .await?;
+    ]
+    .into_iter()
+    .filter_map(|(mode, slot)| {
+        let (start, end) = slot.and_then(|s| seconds_range(s.start, s.end))?;
+        Some((mode, start, end))
+    })
+    .collect();
+    if slots.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    publish(&state, &[id]).await;
-
-    Ok(StatusCode::NO_CONTENT)
+    let edit = SegmentEdit::Timestamps { slots };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), id).await?,
+        id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    let no_content = |_: &[EditorSegment]| StatusCode::NO_CONTENT.into_response();
+    Ok(answer(changed, no_content, no_content))
 }
 
 /// `GET /Episode/{Id}/Timestamps` — an episode/movie's stored timestamps.
@@ -524,58 +508,57 @@ async fn segment_editor_metadata(
     Json(serde_json::json!({ "version": plugin_version(&state).await }))
 }
 
-/// `POST /MediaSegmentsApi/{itemId}` — create/replace a segment for an item.
+/// `POST /MediaSegmentsApi/{itemId}` — add a user's segment to an item.
 ///
-/// Port of `SegmentEditorController.CreateSegmentAsync`: the segment is stored
-/// as user-provided in the plugin's tier (`UpdateTimestampAsync`), then
-/// `MediaSegmentEditorService.CreateOrReplaceSegmentAsync` writes it under the
-/// plugin's provider id — replacing the item's other segments of that type
-/// (any provider), or, for a Commercial, skipping an identical one; an item
-/// that is not a video or audio keeps the tier row and publishes nothing. The
-/// `providerId` query is `[Required]` (400 when absent) but not used for the
-/// write.
+/// Port of 12.0's `SegmentEditorController.CreateSegmentAsync` (PR 949,
+/// additive since PR 1067): the segment is added as the plural API adds one
+/// ([`SegmentEdit::Add`]), beside the mode's others, so a client posting one
+/// row at a time keeps them all; `200`, or `202` while publishing is skipped
+/// or failed, a segment already there answering as added. `NotFound()` for an
+/// item that is not an episode or movie; `400` for bounds that are not ticks
+/// from 0 with the end after the start, then for a type without a mode. The
+/// `providerId` query is `[Required]` (400 when absent) but not used.
 async fn create_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     Query(query): Query<CreateSegmentQuery>,
-    JsonBody(segment): JsonBody<SegmentInput>,
-) -> Result<StatusCode, ApiError> {
+    JsonBody(segment): JsonBody<ImageSegmentInput>,
+) -> Result<Response, ApiError> {
     if query.provider_id.is_none() {
         return Err(ApiError::BadRequest("providerId is required".to_owned()));
     }
-    if state.library.get_item_by_id(item_id).await?.is_none() {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+    let item = supported_item(&state, item_id).await?;
+    if !valid_ticks(segment.start_ticks, segment.end_ticks) {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            "EndTicks must be after StartTicks and both must be non-negative.",
+        ));
     }
     let Some(mode) = intro_store::segment_mode(segment.type_) else {
-        return Err(ApiError::BadRequest(format!(
-            "segment type {:?} has no analysis mode",
-            segment.type_
-        )));
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown segment type '{}'.", type_name(segment.type_)),
+        ));
     };
-    state
-        .intro_skipper
-        .update_timestamp(StoredSegment {
-            item_id,
-            mode,
-            start: ticks_to_secs(segment.start_ticks),
-            end: ticks_to_secs(segment.end_ticks),
-            is_user_provided: true,
-            source: SegmentSource::User,
-            config_hash: String::new(),
-        })
-        .await?;
-    state
-        .intro_skipper_analysis
-        .create_or_replace_segment(&MediaSegmentDto {
-            id: Uuid::nil(),
-            item_id,
-            type_: segment.type_,
-            start_ticks: segment.start_ticks,
-            end_ticks: segment.end_ticks,
-        })
-        .await?;
-    Ok(StatusCode::OK)
+    let edit = SegmentEdit::Add {
+        mode,
+        start: ticks_to_secs(segment.start_ticks),
+        end: ticks_to_secs(segment.end_ticks),
+    };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
+    Ok(answer(changed, ok, ok))
 }
 
 /// Query for `DELETE /MediaSegmentsApi/{segmentId}` (both `[Required]`).
@@ -643,10 +626,11 @@ async fn delete_own_segment(
 /// the matching row of
 /// the plugin's tier goes first (by type, and by the published segment's
 /// bounds when it exists; a Commercial needs them), an analysed one kept as a
-/// tombstone so analysis does not store it again (12.0, `1390a29`), then the
-/// published segment.
-/// Then the episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`),
-/// so the next analysis treats it as not analysed. Another provider's
+/// tombstone so analysis does not store it again (12.0, `1390a29`), and the
+/// episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`), so the
+/// next analysis treats it as not analysed; then the published segment goes.
+/// If that fails, the tier's delete stands and the answer is `202` `Pending`
+/// (PR 949, which dropped the rollback). Another provider's
 /// published segment is deleted on its own: it says nothing about the
 /// plugin's rows or analysis (12.0, `8d2b7a5`).
 async fn delete_segment(
@@ -706,9 +690,9 @@ async fn delete_segment(
     // Resolved before anything changes: a failed lookup refuses the delete.
     let item = state.library.get_item_by_id(item_id).await?;
     let season_id = state_season(&state, item.as_ref(), item_id).await?;
-    // The tier row goes first; if the published delete then fails, it is put
-    // back as it was, its tombstone gone, as upstream rolls back.
-    let removed: Vec<StoredSegment> = state
+    // The tier's delete stands whatever the published delete does (PR 949: no
+    // rollback); a failed one answers `202` `Pending`.
+    let removed: Vec<EditorSegment> = state
         .intro_skipper
         .segments(item_id)
         .await?
@@ -720,22 +704,36 @@ async fn delete_segment(
                         && (s.end - end).abs() <= intro_store::SEGMENT_COMPARISON_EPSILON
                 })
         })
+        .map(|segment| EditorSegment {
+            id: intro_store::segment_id(&segment),
+            suppressed: !segment.is_user_provided,
+            segment,
+        })
         .collect();
     state
         .intro_skipper
         .delete_timestamp(item_id, mode, range)
         .await?;
-    if let Err(err) = state.media_segments.delete_segment(segment_id).await {
-        if let Err(restore) = state.intro_skipper.undelete(&removed).await {
-            tracing::error!(%restore, %item_id, "intro skipper: could not restore a segment after a failed delete");
-        }
-        return Err(err.into());
-    }
     state
         .intro_skipper
         .remove_episode_ids(Some(season_id), Some(mode), &[item_id])
         .await?;
-    Ok(StatusCode::OK.into_response())
+    let projection = match state.media_segments.delete_segment(segment_id).await {
+        Ok(()) => Projection::Applied,
+        Err(err) => {
+            tracing::warn!(%err, %item_id, "intro skipper: deleting a published segment failed; its item's next refresh drops it");
+            Projection::Pending
+        }
+    };
+    let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
+    Ok(answer(
+        ChangeResult {
+            outcome: EditOutcome::Changed(removed),
+            projection,
+        },
+        ok,
+        ok,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -827,8 +825,8 @@ struct UpdateSegmentRequest {
     type_: Option<AnalysisMode>,
 }
 
-/// One element of `PUT /MediaSegmentsApi/{itemId}`'s body: a Jellyfin
-/// `MediaSegmentDto`, every member defaulting as the C# class's do.
+/// The body of `POST /MediaSegmentsApi/{itemId}` and one element of `PUT`'s:
+/// a Jellyfin `MediaSegmentDto`, every member defaulting as the C# class's do.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ImageSegmentInput {
@@ -1900,16 +1898,13 @@ struct UpdateEpisodeMediaSegmentRequest {
 /// replaced it with `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`, over the
 /// same flag): 404 unless the episode belongs to the season
 /// (`IsEpisodeInSeason`'s library arm: an `Episode` whose `SeasonId` is it);
-/// the flag is stored, then the episode is republished from what it now
-/// serves — a disabled one keeps its user-provided segments, as 12.0's
-/// toggle does (not gated on `UpdateMediaSegments`, as 10.11's was not).
-/// The stored segments stay, so re-including restores them without
-/// re-analysis.
+/// then the flag changes as 12.0's toggle changes it ([`toggle`]). The
+/// stored segments stay, so re-including restores them without re-analysis.
 async fn update_disabled_episode(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     JsonBody(request): JsonBody<UpdateEpisodeMediaSegmentRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let in_season = state
         .library
         .get_item_by_id(request.episode_id)
@@ -1928,17 +1923,13 @@ async fn update_disabled_episode(
             request.episode_id, request.season_id
         )));
     }
-    state
-        .intro_skipper
-        .set_excluded(request.season_id, request.episode_id, request.disabled)
-        .await?;
-    intro_store::refresh(
-        state.intro_skipper.as_ref(),
-        state.media_segments.as_ref(),
+    toggle(
+        &state,
+        request.season_id,
         request.episode_id,
+        request.disabled,
     )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
+    .await
 }
 
 /// `GET /Intros/DisabledItems/{SeasonId}` — the disabled items among those
@@ -1976,7 +1967,7 @@ async fn disable_item(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     set_item_disabled(&state, item_id, true).await
 }
 
@@ -1986,42 +1977,63 @@ async fn enable_item(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     set_item_disabled(&state, item_id, false).await
 }
 
-/// 12.0's `SetItemDisabledAsync`: 404 unless the id is an episode or a movie
-/// (`MediaItemHelper.FindSupported`); the flag is stored under the item's
-/// season (a movie under its own id), where `GET /Intros/DisabledEpisodes`
-/// reads it too, then the item is republished from what it now serves (its
-/// user-provided segments always pass), a repeated request included, which
-/// heals a diverged mirror. Upstream journals that projection and answers 202
-/// while `UpdateMediaSegments` is off; there is no journal here, so it is
-/// published at once, as the `DisabledEpisodes` route always was.
+/// 12.0's `SetItemDisabledAsync`: `NotFound()` unless the id is an episode or
+/// a movie (`MediaItemHelper.FindSupported`); the flag is stored under the
+/// item's season (a movie, or an episode without one, under its own id),
+/// where `GET /Intros/DisabledEpisodes` reads it too, as [`toggle`] stores it.
 async fn set_item_disabled(
     state: &AppState,
     item_id: Uuid,
     disabled: bool,
-) -> Result<StatusCode, ApiError> {
-    let Some(item) = state
-        .library
-        .get_item_by_id(item_id)
-        .await?
-        .filter(is_episode_or_movie)
-    else {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
-    };
-    state
+) -> Result<Response, ApiError> {
+    let item = supported_item(state, item_id).await?;
+    toggle(state, season_key(&item, item_id), item_id, disabled).await
+}
+
+/// 12.0's `SegmentVisibilityChangeIntent` (PR 949): the flag is stored, then
+/// the item is published from what it now serves (its user-provided segments
+/// always pass), a request that changed nothing included, which heals a
+/// diverged mirror. `204`; a change whose publishing is skipped
+/// (`UpdateMediaSegments` off) or failed answers `202` with the segments the
+/// item now serves, and the flag stays.
+async fn toggle(
+    state: &AppState,
+    season: Uuid,
+    item_id: Uuid,
+    disabled: bool,
+) -> Result<Response, ApiError> {
+    // Read first, so a failed read changes nothing; the flag does not change the rows.
+    let served: Vec<EditorSegment> = state
         .intro_skipper
-        .set_excluded(season_key(&item, item_id), item_id, disabled)
+        .item_rows(item_id)
+        .await?
+        .editor_view(false)
+        .into_iter()
+        .filter(|row| !disabled || row.segment.is_user_provided)
+        .collect();
+    let changed = state
+        .intro_skipper
+        .set_excluded(season, item_id, disabled)
         .await?;
-    intro_store::refresh(
-        state.intro_skipper.as_ref(),
-        state.media_segments.as_ref(),
-        item_id,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let outcome = if changed {
+        EditOutcome::Changed(served)
+    } else {
+        EditOutcome::Unchanged(served)
+    };
+    let projection = project(state, item_id).await;
+    let no_content = |_: &[EditorSegment]| StatusCode::NO_CONTENT.into_response();
+    Ok(answer(
+        ChangeResult {
+            outcome,
+            projection,
+        },
+        no_content,
+        no_content,
+    ))
 }
 
 /// `ClearExcludedTimestampsResponse` (PascalCase, as the dashboard reads it).

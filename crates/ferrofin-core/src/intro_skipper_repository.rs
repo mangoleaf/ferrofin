@@ -631,26 +631,6 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(deleted)
     }
 
-    async fn undelete(&self, segments: &[StoredSegment]) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        for segment in segments {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#
-            )))
-            .bind(segment.item_id.to_string())
-            .bind(segment.mode.value())
-            .bind(true)
-            .bind(segment.start)
-            .bind(segment.end)
-            .bind(SEGMENT_COMPARISON_EPSILON)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            insert_segment(&mut tx, segment).await?;
-        }
-        tx.commit().await.map_err(db_err)
-    }
-
     async fn delete_automatic(
         &self,
         item_id: Uuid,
@@ -766,7 +746,21 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         season_id: Uuid,
         episode_id: Uuid,
         excluded: bool,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let was: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#,
+        )
+        .bind(episode_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let query = if excluded {
             sqlx::query(
                 r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
@@ -781,10 +775,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         };
         query
             .bind(episode_id.to_string())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        Ok(())
+        tx.commit().await.map_err(db_err)?;
+        Ok(was != excluded)
     }
 
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
@@ -1852,22 +1847,31 @@ mod tests {
     }
 
     /// 12.0's disabled items: asked by item whatever season holds the flag
-    /// (`GetDisabledItemIdsAsync`), and enabling clears it under every season.
+    /// (`GetDisabledItemIdsAsync`), and enabling clears it under every season;
+    /// only a write that flips the item's flag reports a change
+    /// (`SetItemDisabledCoreAsync`).
     #[tokio::test]
     async fn a_disabled_item_is_read_and_cleared_by_item() {
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let (item, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut changed = Vec::new();
         for season in [Uuid::from_u128(8), Uuid::from_u128(9)] {
-            store.set_excluded(season, item, true).await.unwrap();
+            changed.push(store.set_excluded(season, item, true).await.unwrap());
         }
+        assert_eq!(changed, [true, false]);
         assert_eq!(
             store.disabled_items(&[item, other]).await.unwrap(),
             HashSet::from([item])
         );
-        store
-            .set_excluded(Uuid::from_u128(9), item, false)
-            .await
-            .unwrap();
+        for flipped in [true, false] {
+            assert_eq!(
+                store
+                    .set_excluded(Uuid::from_u128(9), item, false)
+                    .await
+                    .unwrap(),
+                flipped
+            );
+        }
         let disabled = store.disabled_items(&[item]).await.unwrap();
         assert!(disabled.is_empty(), "{disabled:?}");
         let listed = store.excluded_episodes(Uuid::from_u128(8)).await.unwrap();
@@ -2129,7 +2133,7 @@ mod tests {
             source: SegmentSource::BlackFrame,
             ..seg(1, Introduction, 10.0, 60.0, false)
         };
-        store.update_timestamp(blackframe.clone()).await.unwrap();
+        store.update_timestamp(blackframe).await.unwrap();
         store
             .update_timestamp(seg(1, Credits, 1200.0, 1260.0, true))
             .await
@@ -2174,17 +2178,6 @@ mod tests {
         assert_eq!(written, stored);
         let active = store.segments(item).await.unwrap();
         assert_eq!(active.len(), usize::from(stored), "{active:?}");
-
-        // Put back after a failed publish, the segment is analysed's again.
-        store
-            .delete_timestamp(item, Introduction, None)
-            .await
-            .unwrap();
-        store
-            .undelete(std::slice::from_ref(&blackframe))
-            .await
-            .unwrap();
-        assert_eq!(store.segments(item).await.unwrap(), [blackframe]);
     }
 
     /// `ModeErase_KeptTombstoneKeepsRefusingReDetections_UserSegmentsStayEitherWay`,
