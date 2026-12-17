@@ -442,21 +442,34 @@ impl Default for IntroSkipperSettings {
     }
 }
 
-/// The plugin's analysis runtime: its one-pass-at-a-time lock
-/// (`ScheduledTaskSemaphore`), on-demand season rescans and the detection
-/// cache, plus the services its routes call (the segment editor, the support
-/// bundle's probes) — implemented by the Intro Skipper extension, so the
-/// routes reach them without depending on it.
+/// The plugin's analysis runtime: its analysis queue (`AnalysisScheduler`),
+/// on-demand season rescans and the detection cache, plus the services its
+/// routes call (the segment editor, the support bundle's probes) —
+/// implemented by the Intro Skipper extension, so the routes reach them
+/// without depending on it.
 #[async_trait]
 pub trait IntroSkipperAnalysis: Send + Sync {
-    /// Whether an analysis pass is running (any of them: the scheduled
-    /// detection, the Media Segment Scan or a rescan).
+    /// Whether a scan is running as the dashboard counts it
+    /// (`AnalysisSchedulerStatus.IsRunning`): a pass in flight, or a manual
+    /// scan or library pass waiting. Changed items waiting out their quiet
+    /// period do not count.
     fn is_running(&self) -> bool;
 
-    /// Starts, in the background, erasing the season (or movie) — segments
-    /// and cache — then analysing only it (`VisualizationController.ScanSeason`).
-    /// `false` when a pass is already running.
-    async fn rescan(&self, season_id: Uuid) -> Result<bool, ServiceError>;
+    /// The season's (or movie's) manual scan (`AnalysisScheduler.ScanStatus`),
+    /// with [`Self::is_running`]. Defaults to [`Self::is_running`] alone, for
+    /// an analysis with no queue behind it.
+    fn scan_status(&self, _season_id: Uuid) -> ScanStatus {
+        ScanStatus {
+            is_running: self.is_running(),
+            ..ScanStatus::default()
+        }
+    }
+
+    /// Queues a manual scan of the season (or movie) — erasing its segments
+    /// and cache, then analysing only it (`VisualizationController.ScanSeason`):
+    /// its own pass, once any pass in flight has finished. A repeat joins the
+    /// season's pending scan; one made while its scan runs queues another.
+    async fn rescan(&self, season_id: Uuid) -> Result<(), ServiceError>;
 
     /// Deletes cached analysis data of `items` (every item when `None`) for
     /// `mode` (every mode when `None`) — the plugin's `DeleteForItem` /
@@ -472,13 +485,9 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn clear_excluded(&self) -> Result<ExcludedClear, ServiceError>;
 
     /// Items were added, updated or removed (the plugin `Entrypoint`'s
-    /// `ItemAdded`/`ItemUpdated`/`ItemRemoved`): their seasons are queued for
-    /// automatic analysis, a removed item's cache deleted.
+    /// `ItemAdded`/`ItemUpdated`/`ItemRemoved`): the episodes and movies are
+    /// queued for automatic analysis, a removed item's cache deleted.
     async fn items_changed(&self, added: &[Uuid], updated: &[Uuid], removed: &[Uuid]);
-
-    /// A scheduled task finished (`ITaskManager.TaskCompleted`); `completed`
-    /// when it succeeded.
-    async fn task_completed(&self, key: &str, completed: bool);
 
     /// A plugin's configuration was saved (`ConfigurationChanged`).
     async fn plugin_configuration_changed(&self, plugin_id: Uuid);
@@ -534,6 +543,17 @@ pub trait IntroSkipperAnalysis: Send + Sync {
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
 
+/// One season's manual scan as the dashboard polls it (`ScanStatusResponse`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStatus {
+    /// Whether any scan is running ([`IntroSkipperAnalysis::is_running`]).
+    pub is_running: bool,
+    /// Whether the season's own manual scan is pending or running.
+    pub is_queued: bool,
+    /// Whether the season's most recent completed manual scan failed.
+    pub failed: bool,
+}
+
 /// The support bundle's facts the server holds, not the analysis.
 #[derive(Debug, Clone, Default)]
 pub struct SupportBundleHost {
@@ -573,7 +593,7 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
         false
     }
 
-    async fn rescan(&self, _season_id: Uuid) -> Result<bool, ServiceError> {
+    async fn rescan(&self, _season_id: Uuid) -> Result<(), ServiceError> {
         Err(ServiceError::backend(
             "the intro skipper extension is not attached",
         ))
@@ -597,8 +617,6 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
 
     // Without the extension there is nothing to analyse.
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
-
-    async fn task_completed(&self, _key: &str, _completed: bool) {}
 
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
 

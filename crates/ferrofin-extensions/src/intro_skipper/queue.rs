@@ -113,11 +113,7 @@ pub(super) async fn build(
     only: Option<&HashSet<Uuid>>,
 ) -> Result<(Queue, usize), ServiceError> {
     let policy = ExclusionPolicy::from_config(config);
-    let analysis_percent = f64::from(
-        config
-            .analysis_percent
-            .clamp(ANALYSIS_PERCENT.0, ANALYSIS_PERCENT.1),
-    ) / 100.0;
+    let analysis_percent = analysis_percent(config);
     let query = InternalItemsQuery {
         include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
         recursive: true,
@@ -351,8 +347,14 @@ impl QueueBuilder<'_> {
             );
             return;
         }
-        let aired_season = aired_season_number(item).unwrap_or(0);
-        let season_id = self.season_id(item, episode_id, series_id, aired_season);
+        let Some((season_id, season_number)) = self.place(item, series_id) else {
+            tracing::debug!(
+                item = item.name.as_deref().unwrap_or_default(),
+                id = item.id,
+                "intro skipper: not analysing an episode yet: it has no season"
+            );
+            return;
+        };
         let duration = duration(item);
         let credits_duration = if excluded || !self.keeps(season_id) {
             duration
@@ -364,7 +366,7 @@ impl QueueBuilder<'_> {
         let category = self.category(library, series_id, season_id).await;
         self.season(season_id).push(QueuedEpisode {
             series_name,
-            season_number: aired_season,
+            season_number,
             series_id,
             season_id,
             episode_number: item.index_number.unwrap_or(0),
@@ -381,30 +383,41 @@ impl QueueBuilder<'_> {
         });
     }
 
-    /// `QueueManager.GetSeasonId`: an in-season special (season 0 that aired
-    /// within a season) joins that season's queue when one is already there.
-    /// A missing season id falls back to the episode's own (upstream first
-    /// re-runs a metadata refresh; Ferrofin's scanner always assigns one, so
-    /// only a broken row gets here).
-    fn season_id(
-        &self,
-        item: &BaseItemEntity,
-        episode_id: Uuid,
-        series_id: Uuid,
-        aired_season: i64,
-    ) -> Uuid {
-        if item.parent_index_number == Some(0) && aired_season != 0 {
-            for (key, episodes) in &self.queue {
-                if let Some(first) = episodes.first()
+    /// `SeasonResolver.Place` (PR 978): the season an episode is analysed
+    /// in, with that season's number. An in-season special (season 0 that
+    /// aired within a season) joins the series' season of that number when
+    /// one with an episode not excluded is already queued; otherwise an
+    /// episode stays in its own season, numbered by its own season number
+    /// (so the Specials opt-out applies to an unhosted special). One with no
+    /// season yet joins its numbered siblings' season, or waits (`None`) for
+    /// the save that attaches it.
+    fn place(&self, item: &BaseItemEntity, series_id: Uuid) -> Option<(Uuid, i64)> {
+        let host = |number: i64| {
+            self.queue.iter().find_map(|(key, episodes)| {
+                let first = episodes.first()?;
+                (first.category != Category::Movie
                     && first.series_id == series_id
-                    && first.season_number == aired_season
-                {
-                    return *key;
-                }
-            }
+                    && first.season_number == number
+                    && episodes.iter().any(|e| !e.is_excluded))
+                .then_some(*key)
+            })
+        };
+        let aired = aired_season_number(item).unwrap_or(0);
+        if item.parent_index_number == Some(0)
+            && aired != 0
+            && let Some(key) = host(aired)
+        {
+            return Some((key, aired));
         }
+        let number = item.parent_index_number.unwrap_or(0);
         let season = guid(item.season_id.as_deref());
-        if season.is_nil() { episode_id } else { season }
+        if season.is_nil() {
+            item.parent_index_number
+                .and_then(host)
+                .map(|key| (key, number))
+        } else {
+            Some((season, number))
+        }
     }
 
     /// `ResolveEpisodeCategory`: the season's first entry decides, else the
@@ -479,12 +492,60 @@ impl QueueBuilder<'_> {
             duration,
             date_added: None,
             intro_fingerprint_end: 0.0,
-            credits_fingerprint_start: (credits_duration
-                - f64::from(config.maximum_movie_credits_duration))
-            .max(0.0),
+            credits_fingerprint_start: movie_credits_start(credits_duration, config),
             credits_fingerprint_end: credits_duration,
         });
     }
+}
+
+/// `AnalysisPercent` as a fraction, within its bounds.
+fn analysis_percent(config: &IntroSkipperConfig) -> f64 {
+    f64::from(
+        config
+            .analysis_percent
+            .clamp(ANALYSIS_PERCENT.0, ANALYSIS_PERCENT.1),
+    ) / 100.0
+}
+
+/// A movie's credits window start: its last `MaximumMovieCreditsDuration`
+/// seconds before `credits_duration`.
+fn movie_credits_start(credits_duration: f64, config: &IntroSkipperConfig) -> f64 {
+    (credits_duration - f64::from(config.maximum_movie_credits_duration)).max(0.0)
+}
+
+/// `VerifyQueueAsync`'s refresh (PR 978, PR 1162): `entry`'s path and
+/// runtime from its `row`, read again as its season starts; a changed
+/// runtime moves its windows. `false` when the row has no path, or no
+/// runtime yet (Jellyfin has not probed it, PR 1028): the item waits for the
+/// save that probes it.
+pub(super) fn refresh(
+    entry: &mut QueuedEpisode,
+    row: &BaseItemEntity,
+    config: &IntroSkipperConfig,
+) -> bool {
+    let Some(path) = row.path.clone().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let runtime = duration(row);
+    if runtime <= 0.0 {
+        return false;
+    }
+    entry.path = path;
+    if runtime.to_bits() != entry.duration.to_bits() {
+        // shortcut: a probed shorter audio end is dropped for the new
+        // runtime; probe it here if ProbeAudioDuration users report it.
+        entry.duration = runtime;
+        (
+            entry.intro_fingerprint_end,
+            entry.credits_fingerprint_start,
+            entry.credits_fingerprint_end,
+        ) = if entry.category == Category::Movie {
+            (0.0, movie_credits_start(runtime, config), runtime)
+        } else {
+            episode_windows(runtime, runtime, analysis_percent(config), config)
+        };
+    }
+    true
 }
 
 /// `ResolveCreditsFingerprintEndAsync`: with `ProbeAudioDuration`, the audio
@@ -556,9 +617,7 @@ pub(super) struct ExclusionPolicy {
 }
 
 impl ExclusionPolicy {
-    /// `ExclusionPolicy.FromConfiguration`, with the legacy comma-separated
-    /// `ExcludeSeries` folded in while `SeriesExclusions` is empty
-    /// (`Plugin.MigrateLegacyExcludeSeries`).
+    /// `ExclusionPolicy.FromConfiguration`.
     pub(super) fn from_config(config: &IntroSkipperConfig) -> Self {
         let names = |entries: &mut dyn Iterator<Item = &str>| -> HashSet<String> {
             entries
@@ -566,11 +625,6 @@ impl ExclusionPolicy {
                 .filter(|e| !e.is_empty())
                 .map(str::to_lowercase)
                 .collect()
-        };
-        let series = if config.series_exclusions.is_empty() {
-            names(&mut config.exclude_series.split(','))
-        } else {
-            names(&mut config.series_exclusions.iter().map(String::as_str))
         };
         let mut roots: Vec<String> = Vec::new();
         for root in config.path_exclusions.iter().map(|p| normalize(p)) {
@@ -586,7 +640,7 @@ impl ExclusionPolicy {
             );
         }
         Self {
-            series,
+            series: names(&mut config.series_exclusions.iter().map(String::as_str)),
             movies: names(&mut config.movie_exclusions.iter().map(String::as_str)),
             roots,
         }
@@ -670,15 +724,18 @@ mod tests {
         assert!(!policy.movie("Other", ""));
     }
 
+    /// PR 967: the legacy `ExcludeSeries` string is gone; a saved one is
+    /// ignored. The lists take arrays only (nulls skipped): the legacy
+    /// comma-separated string is refused.
     #[test]
-    fn the_legacy_exclude_series_string_still_excludes() {
+    fn the_legacy_exclude_series_string_no_longer_excludes() {
         let policy = ExclusionPolicy::from_config(&config(r#"{"ExcludeSeries":"A, B ,"}"#));
-        assert!(policy.series("a", "/x") && policy.series("B", "/x"));
-        // Superseded once the list has entries.
-        let policy = ExclusionPolicy::from_config(&config(
-            r#"{"ExcludeSeries":"A","SeriesExclusions":["C"]}"#,
-        ));
-        assert!(!policy.series("A", "/x") && policy.series("c", "/x"));
+        assert!(!policy.series("a", "/x") && !policy.series("B", "/x"));
+        let lists = config(r#"{"SeriesExclusions":["C",null]}"#);
+        assert_eq!(lists.series_exclusions, ["C"]);
+        assert!(
+            serde_json::from_str::<IntroSkipperConfig>(r#"{"SeriesExclusions":"A,B"}"#).is_err()
+        );
     }
 
     #[test]

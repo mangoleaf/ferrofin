@@ -20,7 +20,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use ferrofin_chromaprint::AnalysisMode;
@@ -51,6 +50,7 @@ mod editor;
 mod engine;
 mod platform;
 mod queue;
+mod scheduler;
 mod support_bundle;
 
 use crate::{Extension, ExtensionContext};
@@ -300,9 +300,9 @@ impl MediaSegmentProvider for SegmentProvider {
     }
 }
 
-/// The detection pass over `cx`. Every instance shares the context's latch, so
-/// the scheduled tasks and the routes' [`analysis`] handle run one pass at a
-/// time between them (the plugin's `ScheduledTaskSemaphore`).
+/// The detection pass over `cx`. Every instance shares the context's runtime,
+/// so the scheduled tasks, the library watcher and the routes' [`analysis`]
+/// handle run their passes through one analysis queue (`AnalysisScheduler`).
 fn detector(cx: &ExtensionContext) -> DetectSegmentsTask {
     DetectSegmentsTask {
         library: Arc::clone(&cx.library),
@@ -311,7 +311,6 @@ fn detector(cx: &ExtensionContext) -> DetectSegmentsTask {
         fingerprinter: cx.fingerprinter.clone(),
         ffmpeg: Arc::clone(&cx.ffmpeg),
         cache_dir: cx.cache_dir.child("introskipper"),
-        running: cx.intro_skipper_runtime.running.clone(),
         runtime: Arc::clone(&cx.intro_skipper_runtime),
         actions: Arc::clone(&cx.intro_skipper),
         virtual_folders: Arc::clone(&cx.virtual_folders),
@@ -330,10 +329,19 @@ pub fn analysis(cx: &ExtensionContext) -> Arc<dyn IntroSkipperAnalysis> {
 #[async_trait]
 impl IntroSkipperAnalysis for DetectSegmentsTask {
     fn is_running(&self) -> bool {
-        self.running.is_busy()
+        self.runtime.scheduler.status().is_running()
     }
 
-    async fn rescan(&self, season_id: Uuid) -> Result<bool, ServiceError> {
+    fn scan_status(&self, season_id: Uuid) -> intro_store::ScanStatus {
+        let (is_queued, failed) = self.runtime.scheduler.scan_status(season_id);
+        intro_store::ScanStatus {
+            is_running: self.is_running(),
+            is_queued,
+            failed,
+        }
+    }
+
+    async fn rescan(&self, season_id: Uuid) -> Result<(), ServiceError> {
         // A disabled .NET plugin is not loaded, so upstream's route 404s; a
         // stale dashboard tab must not erase a season or start ffmpeg here.
         if !self.enabled().await {
@@ -341,25 +349,13 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
                 "Intro Skipper is disabled".to_owned(),
             ));
         }
-        let Some(lease) = self.running.try_acquire() else {
-            return Ok(false);
-        };
-        // Background, not bound to the request, as upstream's `Task.Run`.
-        let task = self.clone();
-        tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                let _release = lease;
-                tracing::info!("intro skipper: rescanning a season");
-                task.rescan_season(season_id).await;
-            },
-            tracing::info_span!(
-                parent: None,
-                "intro_skipper_rescan",
-                item_id = %season_id,
-                trigger = "api"
-            ),
-        ));
-        Ok(true)
+        // `ScanAsync`: the request has already returned when the pass runs,
+        // which logs its own failure.
+        tracing::info!(%season_id, "intro skipper: queued a manual scan");
+        if self.runtime.scheduler.scan(season_id) {
+            self.start_worker();
+        }
+        Ok(())
     }
 
     async fn erase_cache(
@@ -372,10 +368,6 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
 
     async fn items_changed(&self, added: &[Uuid], updated: &[Uuid], removed: &[Uuid]) {
         DetectSegmentsTask::items_changed(self, added, updated, removed).await;
-    }
-
-    async fn task_completed(&self, key: &str, completed: bool) {
-        DetectSegmentsTask::task_completed(self, key, completed).await;
     }
 
     async fn plugin_configuration_changed(&self, plugin_id: Uuid) {
@@ -524,34 +516,23 @@ impl ScheduledTask for CleanCacheTask {
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
         if self.detect.enabled().await {
-            self.detect.clean_cache().await?;
+            settle(progress, self.detect.request_library(progress, true).await)?;
         }
         progress.report(100.0);
         Ok(())
     }
 }
 
-/// `ExclusionListJsonConverter`: an array of strings (nulls skipped), or the
-/// legacy comma-separated string (trimmed, empties dropped). Anything else is
-/// refused, as upstream throws.
+/// `ExclusionListJsonConverter`: an array of strings, nulls skipped. Anything
+/// else is refused, as upstream throws (PR 967 dropped the legacy
+/// comma-separated string).
 fn exclusion_list<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum List {
-        Legacy(String),
-        Items(Vec<Option<String>>),
-    }
-    Ok(match List::deserialize(deserializer)? {
-        List::Legacy(text) => text
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        List::Items(items) => items.into_iter().flatten().collect(),
-    })
+    Ok(Vec::<Option<String>>::deserialize(deserializer)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 /// The Intro Skipper's configuration — the full schema of the upstream plugin
@@ -578,8 +559,6 @@ pub struct IntroSkipperConfig {
     pub settled_season_delay_hours: i32,
     /// Update missing media segments during a library scan.
     pub update_media_segments: bool,
-    /// Legacy comma-separated excluded series (superseded by `SeriesExclusions`).
-    pub exclude_series: String,
     /// Series excluded from analysis (exact, case-insensitive names).
     #[serde(deserialize_with = "exclusion_list")]
     pub series_exclusions: Vec<String>,
@@ -766,7 +745,6 @@ impl Default for IntroSkipperConfig {
             reanalyze_settled_seasons: false,
             settled_season_delay_hours: 24,
             update_media_segments: true,
-            exclude_series: String::new(),
             series_exclusions: Vec::new(),
             movie_exclusions: Vec::new(),
             path_exclusions: Vec::new(),
@@ -858,9 +836,7 @@ struct DetectSegmentsTask {
     /// Silence and keyframe detection, the audio duration probe.
     ffmpeg: Arc<dyn FfmpegService>,
     cache_dir: ferrofin_util::directory_path::DirectoryPath,
-    /// Held while an analysis pass is running (the runtime's latch).
-    running: automatic::Latch,
-    /// The shared run state.
+    /// The shared run state, with the analysis queue.
     runtime: Arc<Runtime>,
     /// The per-season analyzer actions (`POST /Intros/AnalyzerActions/UpdateSeason`).
     actions: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
@@ -912,23 +888,24 @@ impl ScheduledTask for DetectSegmentsTask {
                  to enable intro/credits detection"
             );
         }
-        // The automatic analysis gives way, then this waits its turn for the
-        // one-pass latch (`ScheduledTaskSemaphore.AcquireAsync`) — a rescan
-        // may hold it. The guard releases it even if the run is dropped
-        // mid-await (the task manager drops a run that does not stop in time,
-        // and aborts one at shutdown).
-        self.cancel_automatic().await;
-        let _release = self.running.acquire().await?;
-        if self.chromaprint_unsettled().await {
-            return Ok(());
+        // `RunLibraryAsync`: the pass runs on the analysis queue once any
+        // pass in flight and every pending manual scan have run, and this
+        // waits for it, so the dashboard shows the task running for as long
+        // as its pass does. It cancels no other pass.
+        settle(progress, self.request_library(progress, false).await)
+    }
+}
+
+/// A scheduled task's result from its pass: a stopped pass is recorded as
+/// cancelled, a failed one fails the run.
+fn settle(progress: &TaskProgress, outcome: scheduler::Outcome) -> Result<(), ServiceError> {
+    match outcome {
+        scheduler::Outcome::Completed | scheduler::Outcome::Held => Ok(()),
+        scheduler::Outcome::Cancelled => {
+            progress.stopped();
+            Ok(())
         }
-        let config = self.load_config().await;
-        // Run inline: the task manager queues the execution on its own spawned
-        // task, so this body's runtime IS the dashboard's Running state — a
-        // fire-and-forget here would flip the task back to Idle in
-        // milliseconds and the run button would appear to do nothing.
-        self.run_analysis(progress, &config).await;
-        Ok(())
+        scheduler::Outcome::Failed(err) => Err(ServiceError::backend(err)),
     }
 }
 
@@ -1005,7 +982,7 @@ impl DetectSegmentsTask {
         only: Option<&HashSet<Uuid>>,
     ) -> Result<(queue::Queue, usize), ServiceError> {
         let folders = self.virtual_folders.get_virtual_folders().await?;
-        let (queue, missing) = queue::build(
+        queue::build(
             self.library.as_ref(),
             self.ffmpeg.as_ref(),
             &folders,
@@ -1013,25 +990,7 @@ impl DetectSegmentsTask {
             true,
             only,
         )
-        .await?;
-        if only.is_some() {
-            // No whole-library count: the support bundle makes one.
-            self.runtime.counts_stale.store(true, Ordering::Relaxed);
-            return Ok((queue, missing));
-        }
-        // `TotalQueued` / `TotalSeasons`, for the support bundle.
-        let queued = queue
-            .iter()
-            .map(|(_, entries)| entries.iter().filter(|e| !e.is_excluded).count())
-            .sum();
-        self.runtime.queued.store(queued, Ordering::Relaxed);
-        let seasons = queue
-            .iter()
-            .filter(|(_, entries)| entries.iter().any(|e| !e.is_excluded))
-            .count();
-        self.runtime.seasons.store(seasons, Ordering::Relaxed);
-        self.runtime.counts_stale.store(false, Ordering::Relaxed);
-        Ok((queue, missing))
+        .await
     }
 
     /// The background analysis pass (`DetectSegmentsTask` →
@@ -1050,9 +1009,15 @@ impl DetectSegmentsTask {
                 return;
             }
         };
-        let stored = self.analyze_queue(queue, config, progress).await;
+        // A full pass skips a failed season and goes on (PR 1028): each is
+        // logged, and analysed again on the next pass.
+        let (stored, failed) = self.analyze_queue(queue, config, progress).await;
         progress.report(100.0);
-        tracing::info!(analyzed = stored, "intro skipper: analysis complete");
+        tracing::info!(
+            analyzed = stored,
+            failed_seasons = failed,
+            "intro skipper: analysis complete"
+        );
     }
 
     /// `MediaSegmentsFirstEpisodeFilter`: with `SkipFirstEpisode`, the Intro
@@ -1130,14 +1095,13 @@ impl DetectSegmentsTask {
         }
     }
 
-    /// `CleanCacheTask.ExecuteAsync`, holding the analysis latch (waiting
-    /// out a running pass): upstream takes no lock, so a pass analysing a new
-    /// episode between the clean's queue snapshot and its delete could lose
-    /// that episode's segments — an accepted divergence. An incomplete queue
-    /// removes nothing (PR 948): every removal below starts from what is not
-    /// in it.
-    async fn clean_cache(&self) -> Result<(), ServiceError> {
-        let _release = self.running.acquire().await?;
+    /// `CleanCacheTask.ExecuteAsync`, run as a pass of the analysis queue
+    /// (waiting out a running pass): upstream takes no lock, so a pass
+    /// analysing a new episode between the clean's queue snapshot and its
+    /// delete could lose that episode's segments — an accepted divergence. An
+    /// incomplete or empty queue removes nothing (PR 948, PR 847): every
+    /// removal below starts from what is not in it.
+    pub(super) async fn clean_cache(&self) -> Result<(), ServiceError> {
         let config = self.load_config().await;
         // Excluded items keep their state: only leaving a library is stale.
         let (queue, missing) = self.queue_unprobed(&config).await?;
@@ -1152,6 +1116,12 @@ impl DetectSegmentsTask {
             .iter()
             .flat_map(|(_, entries)| entries.iter().map(|e| e.episode_id))
             .collect();
+        if live.is_empty() {
+            tracing::warn!(
+                "intro skipper: skipping cache cleanup: no episodes or movies were found in enabled libraries. To erase Intro Skipper data intentionally, use the erase actions on the plugin configuration page"
+            );
+            return Ok(());
+        }
         let stale: Vec<Uuid> = self
             .actions
             .stored_item_ids()
@@ -1218,23 +1188,28 @@ impl DetectSegmentsTask {
         removed
     }
 
-    /// `ScanSeason`'s background body: `EraseSeasonAsync(eraseCache: true)`
-    /// (segments, cache, republish), then `AnalyzeItemsAsync([seasonId])`.
-    async fn rescan_season(&self, season_id: Uuid) {
-        // Before the erase, so an inconclusive check keeps the season's
-        // analysis for the retry (PR 1208).
+    /// A manual scan's pass (`AnalysisScheduler.RunScanAsync`): the season is
+    /// resolved now, its queued (not excluded) items' automatic segments and
+    /// cache erased and republished (`EraseItemsAsync(eraseCache: true)`),
+    /// then only it analysed (`AnalyzeItemsAsync(itemIds, manualScan: true)`),
+    /// Season 0 included while `AnalyzeSeasonZero` is off (PR 1106). An
+    /// inconclusive Chromaprint check fails it before the erase, which keeps
+    /// the season's analysis (PR 1208); so does a failed erase, and a season
+    /// that fails to analyse fails it (PR 1111). A key that no longer
+    /// resolves to queued items completes without running.
+    async fn rescan_season(&self, season_id: Uuid) -> Result<(), ServiceError> {
         if self.chromaprint_unsettled().await {
-            return;
+            return Err(ServiceError::backend(
+                "the ffmpeg capability check was inconclusive",
+            ));
         }
-        let config = self.load_config().await;
-        let queue = match self.queue(&config, Some(&HashSet::from([season_id]))).await {
-            Ok(queue) => queue,
-            Err(err) => {
-                tracing::error!(%err, %season_id, "intro skipper: could not enumerate the season to rescan");
-                return;
-            }
+        let config = IntroSkipperConfig {
+            analyze_season_zero: true,
+            ..(*self.load_config().await).clone()
         };
-        // `EraseSeasonAsync` works on the queued (not excluded) items.
+        let queue = self
+            .queue(&config, Some(&HashSet::from([season_id])))
+            .await?;
         let Some(entries) = queue
             .into_iter()
             .find(|(key, _)| *key == season_id)
@@ -1246,15 +1221,12 @@ impl DetectSegmentsTask {
             })
             .filter(|entries| !entries.is_empty())
         else {
-            tracing::info!(%season_id, "intro skipper: the season to rescan has no queued items");
-            return;
+            tracing::info!(%season_id, "intro skipper: skipping the manual scan: the season has no items to analyse");
+            return Ok(());
         };
         let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
         // 12.0's `EraseItemsAsync`: user segments stay (PR 1091).
-        if let Err(err) = self.actions.forget_items(&ids).await {
-            tracing::error!(%err, %season_id, "intro skipper: could not erase the season to rescan");
-            return;
-        }
+        self.actions.forget_items(&ids).await?;
         if let Err(err) = self.erase_cache_files(Some(&ids), None).await {
             tracing::warn!(%err, %season_id, "intro skipper: could not erase the season's cache");
         }
@@ -1271,8 +1243,7 @@ impl DetectSegmentsTask {
                 }
             }
         }
-        // `AnalyzeItemsAsync(seasonsToAnalyze: [seasonId])`.
-        let stored = self
+        let (stored, failed) = self
             .analyze_queue(
                 vec![(season_id, entries)],
                 &config,
@@ -1280,6 +1251,10 @@ impl DetectSegmentsTask {
             )
             .await;
         tracing::info!(%season_id, analyzed = stored, "intro skipper: season rescanned");
+        if failed > 0 {
+            return Err(ServiceError::backend("the season could not be analysed"));
+        }
+        Ok(())
     }
 
     /// Forgets what was detected in an item's old file, so the next pass
@@ -1790,7 +1765,7 @@ fn decode_points(bytes: &[u8]) -> Option<Vec<u32>> {
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compares on deterministic window/tick math
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ferrofin_traits::persistence::ItemPersistenceService;
     use rstest::rstest;
@@ -1923,7 +1898,7 @@ mod tests {
         actions: Arc<ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore>,
         pub(super) calls: Arc<AtomicUsize>,
         pub(super) persistence: Arc<ferrofin_core::FerrofinItemPersistenceService>,
-        cache: tempfile::TempDir,
+        pub(super) cache: tempfile::TempDir,
     }
 
     /// The season the harness episodes are children of.
@@ -2060,7 +2035,6 @@ mod tests {
                     ..crate::ffmpeg::FakeFfmpeg::default()
                 }),
                 cache_dir: cache.path().join("introskipper").into(),
-                running: runtime.running.clone(),
                 runtime: Arc::clone(&runtime),
                 virtual_folders: Arc::new(MediaLibrary(media.to_string_lossy().into_owned())),
                 chapters: Arc::new(crate::tests::NoChapters),
@@ -2442,6 +2416,17 @@ mod tests {
         assert!(cache_files(&h, EP_A).is_empty() && cache_files(&h, EP_B).is_empty());
     }
 
+    /// Waits for the analysis queue to run everything pending.
+    pub(super) async fn wait_idle(task: &DetectSegmentsTask) {
+        for _ in 0..500 {
+            if task.runtime.scheduler.status() == scheduler::Status::default() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the analysis queue is still busy");
+    }
+
     /// With the plugin disabled a rescan is refused and erases nothing.
     #[tokio::test]
     async fn a_rescan_is_refused_while_disabled() {
@@ -2464,9 +2449,9 @@ mod tests {
     }
 
     /// `ScanSeason`: the season's automatic segments and cache are erased and
-    /// it is analysed again in the background under the scan lock; a second
-    /// request while it runs is refused. A user's segment stays (12.0, PR
-    /// 1091).
+    /// it is analysed again in the background, as a pass of the analysis
+    /// queue, which reports it queued until it has run. A user's segment
+    /// stays (12.0, PR 1091).
     #[tokio::test]
     async fn a_rescan_erases_then_reanalyses_the_season() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -2486,19 +2471,13 @@ mod tests {
             })
             .await
             .expect("store");
-        let held = h.task.running.acquire().await.expect("latch");
-        assert!(!h.task.rescan(SEASON).await.expect("busy"));
-        drop(held);
-        assert!(h.task.rescan(SEASON).await.expect("started"));
-        for _ in 0..200 {
-            if !h.task.is_running() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            !h.task.is_running(),
-            "the rescan finished and released the lock"
+        h.task.rescan(SEASON).await.expect("queued");
+        assert!(h.task.scan_status(SEASON).is_queued);
+        wait_idle(&h.task).await;
+        assert_eq!(
+            h.task.scan_status(SEASON),
+            intro_store::ScanStatus::default(),
+            "the rescan ran and did not fail"
         );
         assert!(
             h.calls.load(Ordering::SeqCst) > calls,
@@ -2531,16 +2510,10 @@ mod tests {
                 .with_ansi(false)
                 .finish(),
         );
-        let started =
-            tracing::Instrument::instrument(h.task.rescan(SEASON), tracing::info_span!("request"))
-                .await;
-        assert!(started.expect("started"));
-        for _ in 0..200 {
-            if !h.task.is_running() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        tracing::Instrument::instrument(h.task.rescan(SEASON), tracing::info_span!("request"))
+            .await
+            .expect("queued");
+        wait_idle(&h.task).await;
         let text = logs.text();
         let line = text
             .lines()
@@ -2613,7 +2586,7 @@ mod tests {
             },
         ];
         let config: IntroSkipperConfig =
-            serde_json::from_str(r#"{"SeriesExclusions":"Other"}"#).expect("legacy string list");
+            serde_json::from_str(r#"{"SeriesExclusions":["Other"]}"#).expect("config");
         let (queue, missing) = queue::build(
             h.task.library.as_ref(),
             h.task.ffmpeg.as_ref(),
@@ -4092,7 +4065,8 @@ mod tests {
 
     /// PR 1208: with Chromaprint's availability unknown, the scheduled pass
     /// and a season rescan run nothing (no detection, no erase), so the
-    /// season's analysis stands for the retry.
+    /// season's analysis stands for the retry; the rescan fails (12.0's
+    /// manual scan throws before its erase).
     #[tokio::test]
     async fn an_inconclusive_check_skips_the_pass_and_keeps_its_analysis() {
         let h = harness(&TWO_EPISODES, true, "{}", false).await;
@@ -4110,7 +4084,7 @@ mod tests {
             ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
             ..h.task.clone()
         };
-        task.rescan_season(SEASON).await;
+        task.rescan_season(SEASON).await.expect_err("inconclusive");
         task.execute(&TaskProgress::default())
             .await
             .expect("skipped");
@@ -4387,7 +4361,7 @@ mod tests {
             queue
         };
         let progress = TaskProgress::default();
-        let run = |queue| h.task.analyze_queue(queue, &config, &progress);
+        let run = |queue| async { h.task.analyze_queue(queue, &config, &progress).await.0 };
         assert_eq!(run(excluding(&[EP_A, EP_B])).await, 0);
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
         run(excluding(&[EP_B])).await;
@@ -4517,21 +4491,66 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// A scheduled pass waits its turn behind one in flight (a rescan, say),
-    /// as upstream's `ScheduledTaskSemaphore.AcquireAsync`, then runs.
+    /// A scheduled pass waits on the analysis queue behind the pass in
+    /// flight and every pending manual scan, then runs (`RunLibraryAsync`);
+    /// the task stays running until its pass has.
     #[tokio::test]
     async fn a_scheduled_pass_waits_for_the_one_in_flight() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        let held = h.task.running.acquire().await.expect("latch");
+        // A pass in flight, as the worker marks one.
+        assert!(h.task.runtime.scheduler.scan(SEASON));
+        let scheduler::Next::Run(scheduler::Job::ManualScan(_)) = h.task.runtime.scheduler.next()
+        else {
+            panic!("the scan runs first");
+        };
         let task = h.task.clone();
         let pass = tokio::spawn(async move { task.execute(&TaskProgress::default()).await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!pass.is_finished());
+        assert!(h.task.runtime.scheduler.status().library_pending);
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
-        drop(held);
+        // The pass in flight ends; the worker takes the library request.
+        h.task
+            .runtime
+            .scheduler
+            .finish(&scheduler::Outcome::Completed);
+        h.task.start_worker();
         pass.await.expect("join").expect("run");
         assert!(h.calls.load(Ordering::SeqCst) > 0);
         assert!(!h.task.is_running(), "released after");
+    }
+
+    /// A scheduled task's run follows its pass: a stopped pass is recorded as
+    /// cancelled, a failed one fails the run.
+    #[test]
+    fn a_task_run_follows_its_pass() {
+        let progress = TaskProgress::default();
+        settle(&progress, scheduler::Outcome::Completed).expect("completed");
+        assert!(!progress.was_stopped());
+        settle(&progress, scheduler::Outcome::Cancelled).expect("cancelled");
+        assert!(progress.was_stopped());
+        let failed = scheduler::Outcome::Failed("a season failed".to_owned());
+        assert!(settle(&TaskProgress::default(), failed).is_err());
+    }
+
+    /// A stopped scheduled pass is withdrawn while it waits, and recorded as
+    /// cancelled.
+    #[tokio::test]
+    async fn a_stopped_scheduled_pass_is_withdrawn_while_it_waits() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        h.task.runtime.scheduler.scan(SEASON);
+        let _ = h.task.runtime.scheduler.next();
+        let progress = TaskProgress::default();
+        let run = {
+            let (task, progress) = (h.task.clone(), progress.clone());
+            tokio::spawn(async move { task.execute(&progress).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        progress.cancel_token().cancel();
+        run.await.expect("join").expect("stopped");
+        assert!(progress.was_stopped());
+        assert!(!h.task.runtime.scheduler.status().library_pending);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -4779,7 +4798,7 @@ mod tests {
     }
 
     /// The support bundle (`BuildSupportBundle`): the server's facts, the
-    /// last queue's counts, the warnings, the settings and each ffmpeg
+    /// analysis queue's state, the warnings, the settings and each ffmpeg
     /// check's output, in upstream's sections. A full pass forgets earlier
     /// fingerprint failures.
     #[tokio::test]
@@ -4811,7 +4830,7 @@ mod tests {
         assert_eq!(overview(&bundle, "Chromaprint backend"), "fingerprinter");
         assert_eq!(overview(&bundle, "Last scan"), "unknown");
         assert_eq!(overview(&bundle, "Scan running"), "no");
-        assert_eq!(overview(&bundle, "Queue contents"), "2 episodes, 1 seasons");
+        assert_eq!(overview(&bundle, "Queue"), "empty");
         assert_eq!(overview(&bundle, "Warnings"), "None");
         assert_eq!(
             overview(&bundle, "File Transformation plugin"),
@@ -4892,8 +4911,7 @@ mod tests {
     }
 
     /// `ResetConfiguration`: every setting back to its default, saved; the
-    /// exclusion lists (the legacy one too) and the File Transformation flag
-    /// kept.
+    /// exclusion lists and the File Transformation flag kept.
     #[tokio::test]
     async fn resetting_the_settings_keeps_the_exclusion_lists() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -4905,7 +4923,7 @@ mod tests {
         plugins
             .set_plugin_configuration(
                 EXTENSION_ID,
-                br#"{"MaxParallelism":7,"ScanRecap":false,"ExcludeSeries":"Old","SeriesExclusions":["A"],"MovieExclusions":["B"],"PathExclusions":["/c"],"FileTransformationPluginEnabled":false}"#
+                br#"{"MaxParallelism":7,"ScanRecap":false,"SeriesExclusions":["A"],"MovieExclusions":["B"],"PathExclusions":["/c"],"FileTransformationPluginEnabled":false}"#
                     .to_vec(),
             )
             .await
@@ -4926,7 +4944,6 @@ mod tests {
         .expect("json");
         assert_eq!(saved.max_parallelism, 2);
         assert!(saved.scan_recap);
-        assert_eq!(saved.exclude_series, "Old");
         assert_eq!(
             (
                 saved.series_exclusions,

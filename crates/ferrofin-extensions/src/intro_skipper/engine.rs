@@ -697,7 +697,10 @@ fn print_mode(mode: Mode) -> Option<PrintMode> {
 impl DetectSegmentsTask {
     /// `AnalyzeItemsAsync(progress, seasonsToAnalyze)`: the non-excluded items
     /// of each season in the queue (`seasons`), `MaxParallelism` seasons at a
-    /// time; how many items were newly analysed.
+    /// time; how many items were newly analysed, and how many seasons failed.
+    /// A season that fails is logged and skipped, and the pass goes on to the
+    /// others (`TryAnalyzeSeasonAsync`, PR 1028); a scoped pass then fails
+    /// itself (PR 1111).
     ///
     /// The queue is taken whole and filtered in place, so the pass holds one
     /// copy of it, which shrinks as each season's task ends.
@@ -706,7 +709,7 @@ impl DetectSegmentsTask {
         mut seasons: Queue,
         config: &IntroSkipperConfig,
         progress: &TaskProgress,
-    ) -> usize {
+    ) -> (usize, usize) {
         let modes = modes(config);
         seasons.retain_mut(|(_, entries)| {
             entries.retain(|e| !e.is_excluded);
@@ -717,7 +720,7 @@ impl DetectSegmentsTask {
             tracing::info!(
                 "intro skipper: no libraries selected for analysis (library options › media segment providers)"
             );
-            return 0;
+            return (0, 0);
         }
         let count = seasons.len();
         tracing::info!(seasons = count, "intro skipper: analysis started");
@@ -742,12 +745,15 @@ impl DetectSegmentsTask {
                 )
             })
             .buffer_unordered(parallelism)
-            .fold(0, |sum, n| async move { sum + n })
+            .fold((0, 0), |(sum, failed), (n, ok)| async move {
+                (sum + n, failed + usize::from(!ok))
+            })
             .await
     }
 
-    /// One season of `AnalyzeItemsAsync`. The season's whole share of the
-    /// progress is reported however it ends.
+    /// One season of `AnalyzeItemsAsync` (`TryAnalyzeSeasonAsync`): how many
+    /// items it newly analysed, and whether it did not fail. The season's
+    /// whole share of the progress is reported however it ends.
     async fn analyze_season_queue(
         &self,
         season_id: Uuid,
@@ -755,8 +761,11 @@ impl DetectSegmentsTask {
         config: &IntroSkipperConfig,
         modes: &[Mode],
         (progress, processed, total): (&TaskProgress, &AtomicUsize, usize),
-    ) -> usize {
+    ) -> (usize, bool) {
         let share = entries.len() * modes.len();
+        let (series, season) = entries.first().map_or_else(Default::default, |e| {
+            (e.series_name.clone(), e.season_number)
+        });
         // Before the season's state is read: a changed file's prune while
         // this runs is applied again after, or the old file's analysis this
         // stores would stand for the new file (gl-1694).
@@ -774,7 +783,13 @@ impl DetectSegmentsTask {
         let done = processed.fetch_add(share, Ordering::Relaxed) + share;
         #[allow(clippy::cast_precision_loss)]
         progress.report(100.0 * done as f64 / total.max(1) as f64);
-        analyzed
+        match analyzed {
+            Ok(analyzed) => (analyzed, true),
+            Err(err) => {
+                tracing::error!(%err, series, season, key = %season_id, "intro skipper: failed to analyze the season; skipping it this pass");
+                (0, false)
+            }
+        }
     }
 
     /// Forgets again each watched episode whose file changed while its season
@@ -798,34 +813,32 @@ impl DetectSegmentsTask {
         }
     }
 
+    /// `AnalyzeSeasonAsync`: one season's verification, settled reanalysis,
+    /// chapter read and modes; how many items it newly analysed. An error
+    /// fails the season (after what it already stored is published); a scan
+    /// that times out only ends it (upstream catches `TimeoutException`).
     async fn analyze_season_items(
         &self,
         season_id: Uuid,
         entries: Vec<QueuedEpisode>,
         config: &IntroSkipperConfig,
         modes: &[Mode],
-    ) -> usize {
+    ) -> Result<usize, ServiceError> {
+        let failed =
+            |what: &str, err: ServiceError| ServiceError::backend(format!("{what}: {err}"));
         let fingerprinter = self.fingerprinter.as_deref();
         let ffmpeg_valid = fingerprinter.is_some();
-        let states = match self.actions.season_states(season_id).await {
-            Ok(states) => states,
-            Err(err) => {
-                tracing::error!(%err, %season_id, "intro skipper: could not read the season state");
-                return 0;
-            }
-        };
-        let (mut items, checks) = match self
+        let states = self
+            .actions
+            .season_states(season_id)
+            .await
+            .map_err(|err| failed("could not read the season state", err))?;
+        let (mut items, checks) = self
             .verify_queue(entries, modes, &states, config, ffmpeg_valid)
             .await
-        {
-            Ok(verified) => verified,
-            Err(err) => {
-                tracing::error!(%err, %season_id, "intro skipper: could not read the season's segments");
-                return 0;
-            }
-        };
+            .map_err(|err| failed("could not verify the season's items", err))?;
         if items.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
         let mut update = false;
@@ -838,10 +851,10 @@ impl DetectSegmentsTask {
             if !settled.is_empty() {
                 let reset = expand_settled(settled.clone(), config.anime_preview_from_credits_end);
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
-                if let Err(err) = self.actions.reset_season(season_id, &ids, &reset).await {
-                    tracing::error!(%err, %season_id, "intro skipper: could not reset the settled season");
-                    return 0;
-                }
+                self.actions
+                    .reset_season(season_id, &ids, &reset)
+                    .await
+                    .map_err(|err| failed("could not reset the settled season", err))?;
                 for item in &mut items {
                     for mode in &reset {
                         if item.get(*mode) != EpisodeState::UserProvided {
@@ -856,14 +869,11 @@ impl DetectSegmentsTask {
         // An item whose chapters cannot be read sits out the modes, but the
         // settled-season record keeps the full set (`ids`), so one failed read
         // does not reset the season again on the next pass.
-        if let Err(err) = self
-            .read_chapters(season_id, &mut items, modes, &checks, config)
+        self.read_chapters(season_id, &mut items, modes, &checks, config)
             .await
-        {
-            tracing::error!(%err, %season_id, "intro skipper: could not read the season's chapters; the season is retried next pass");
-            return 0;
-        }
+            .map_err(|err| failed("could not read the season's chapters", err))?;
         let mut analyzed_total = 0;
+        let mut failure = None;
         let mut completed = Vec::new();
         for &mode in modes {
             match self
@@ -884,7 +894,7 @@ impl DetectSegmentsTask {
                     break;
                 }
                 Err(err) => {
-                    tracing::error!(%err, %season_id, ?mode, "intro skipper: analysis failed; the season is retried next pass");
+                    failure = Some(failed(&format!("{mode:?} analysis failed"), err));
                     break;
                 }
             }
@@ -910,7 +920,7 @@ impl DetectSegmentsTask {
         {
             tracing::warn!(%err, %season_id, "intro skipper: could not record the settled reanalysis");
         }
-        analyzed_total
+        failure.map_or(Ok(analyzed_total), Err)
     }
 
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
@@ -962,15 +972,34 @@ impl DetectSegmentsTask {
         {
             return Ok((items, checks));
         }
+        // Each item is read again (PR 978, PR 1162): its season may have
+        // waited behind others since the queue was built, and one removed,
+        // replaced or not yet probed meanwhile must not be analysed under a
+        // stale path or runtime.
+        let mut rows = HashMap::new();
+        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
+            let query = ferrofin_traits::options::InternalItemsQuery {
+                item_ids: chunk.to_vec(),
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            };
+            for row in self.library.get_item_list(&query).await? {
+                if let Ok(id) = Uuid::parse_str(&row.id) {
+                    rows.insert(id, row);
+                }
+            }
+        }
         let mut verified = Vec::with_capacity(items.len());
-        for item in items {
-            if !tokio::fs::try_exists(&item.entry.path)
-                .await
-                .unwrap_or(false)
-            {
+        for mut item in items {
+            let available = rows
+                .get(&item.entry.episode_id)
+                .is_some_and(|row| super::queue::refresh(&mut item.entry, row, config))
+                && tokio::fs::try_exists(&item.entry.path)
+                    .await
+                    .unwrap_or(false);
+            if !available {
                 tracing::debug!(
                     item = item.entry.name,
-                    "intro skipper: skipping, the file is gone"
+                    "intro skipper: skipping, the file is not found or not probed yet"
                 );
                 continue;
             }
@@ -2204,9 +2233,10 @@ mod tests {
         |c: &mut IntroSkipperConfig| c.anime_preview_from_credits_end = !c.anime_preview_from_credits_end,
         &[Mode::Credits, Mode::Preview]
     )]
+    // PR 1102: credits read `MinimumCreditsDuration`, not the intro minimum.
     #[case::minimum_intro(
         |c: &mut IntroSkipperConfig| c.minimum_intro_duration += 1,
-        &[Mode::Introduction, Mode::Credits]
+        &[Mode::Introduction]
     )]
     #[tokio::test]
     async fn a_settings_change_reopens_only_the_modes_it_changes(

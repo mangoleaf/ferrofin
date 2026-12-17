@@ -1,84 +1,35 @@
 //! Automatic analysis — port of the plugin's `Entrypoint` (intro-skipper
-//! `db09359`): seasons whose items are added or updated are queued, and
-//! analysed once the library has been quiet for a while; a library scan's end
-//! starts the same wait. A removed item's cache is deleted. Gated by
-//! `AutoDetectIntros`.
+//! `12.0` `e29a760`, the library watcher of PR 983): added and updated
+//! episodes and movies go to the analysis queue ([`super::scheduler`]), which
+//! analyses their seasons once the library has been quiet for a while; a
+//! removed item's cache is deleted. Gated by `AutoDetectIntros`. Also the
+//! passes the queue's worker runs: changed items, a manual scan, a library
+//! pass.
 //!
 //! The events arrive through the server's event bus (owner decision D8): the
-//! library-change notifier's in-process `ItemsChanged`, the task manager's
-//! `TaskCompleted` and the plugin manager's `PluginConfigurationChanged`.
+//! library-change notifier's in-process `ItemsChanged` and the plugin
+//! manager's `PluginConfigurationChanged`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::tasks::TaskProgress;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::scheduler::{Job, Outcome, Scheduler};
 use super::{DetectSegmentsTask, EXTENSION_ID, queue};
-
-/// The wait after an item is added (`OnItemChanged`, `UpdateReason == 0`).
-const ADDED_DELAY: Duration = Duration::from_secs(120);
-/// The wait after an item is updated, a library scan ends, or a run ended with
-/// more queued (`StartTimer`'s default).
-const UPDATED_DELAY: Duration = Duration::from_secs(60);
-
-/// `ScheduledTaskSemaphore`: one analysis pass at a time. Waiters take it in
-/// turn as it is released, and a permit releases it when dropped, so an
-/// aborted (cancelled) run cannot leave it held.
-#[derive(Debug, Clone)]
-pub(super) struct Latch(Arc<Semaphore>);
-
-impl Default for Latch {
-    fn default() -> Self {
-        Self(Arc::new(Semaphore::new(1)))
-    }
-}
-
-impl Latch {
-    /// `IsBusy`.
-    pub(super) fn is_busy(&self) -> bool {
-        self.0.available_permits() == 0
-    }
-
-    /// `TryAcquireAsync`: the latch, unless a pass holds it.
-    pub(super) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.0).try_acquire_owned().ok()
-    }
-
-    /// `AcquireAsync`: waits for the latch.
-    ///
-    /// # Errors
-    /// The semaphore was closed, which nothing does.
-    pub(super) async fn acquire(&self) -> Result<OwnedSemaphorePermit, ServiceError> {
-        Arc::clone(&self.0)
-            .acquire_owned()
-            .await
-            .map_err(|err| ServiceError::backend(format!("intro skipper latch: {err}")))
-    }
-}
 
 /// The Intro Skipper's run state, shared by every handle on it (the plugin's
 /// statics and `Plugin.Instance` flags).
 #[derive(Debug, Default)]
 pub struct Runtime {
-    /// `ScheduledTaskSemaphore`: one analysis at a time.
-    pub(super) running: Latch,
-    automatic: Mutex<Automatic>,
+    /// `AnalysisScheduler`: every analysis pass, one at a time.
+    pub(super) scheduler: Scheduler,
     /// `WarningManager`'s flags (`PluginWarning`).
     warnings: AtomicU8,
-    /// `TotalQueued` / `TotalSeasons`: the last whole queue's analysable
-    /// entries and seasons.
-    pub(super) queued: AtomicUsize,
-    pub(super) seasons: AtomicUsize,
-    /// A queue for some seasons only was built since `queued`/`seasons` were
-    /// counted: the support bundle counts the whole queue again.
-    pub(super) counts_stale: AtomicBool,
     /// The parsed configuration (`Plugin.Configuration`), read once and again
     /// after each save. A tokio lock held across the read, so a save landing
     /// mid-read still ends with the cache empty, never stale.
@@ -166,46 +117,11 @@ impl Runtime {
     }
 }
 
-/// `Entrypoint`'s state.
-#[derive(Debug, Default)]
-struct Automatic {
-    /// `_seasonsToAnalyze`.
-    seasons: HashSet<Uuid>,
-    /// `_queueTimer`.
-    timer: Option<JoinHandle<()>>,
-    /// The run (`_cancellationTokenSource`): `Running` until it finishes.
-    run: Option<JoinHandle<()>>,
-    /// `_analyzeAgain`: more was queued while a run was going.
-    again: bool,
-}
-
-impl Automatic {
-    /// `AutomaticTaskState == Running`.
-    fn running(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| !run.is_finished())
-    }
-}
-
 impl DetectSegmentsTask {
-    /// `CancelAutomaticTaskAsync`: stops the automatic run, if one is going,
-    /// and waits for it to let go of the latch.
-    pub(super) async fn cancel_automatic(&self) {
-        let run = self
-            .runtime
-            .automatic
-            .lock()
-            .ok()
-            .and_then(|mut auto| auto.run.take());
-        if let Some(run) = run.filter(|run| !run.is_finished()) {
-            tracing::info!(
-                "intro skipper: cancelling the automatic analysis for the scheduled one"
-            );
-            run.abort();
-            let _ = run.await;
-        }
-    }
-
-    /// `OnItemChanged` / `OnItemRemoved`, for one change set.
+    /// `OnItemChanged` / `OnItemRemoved`, for one change set: the added and
+    /// updated episodes and movies (not virtual) are queued as changed items,
+    /// their seasons resolved when their pass starts; a removed item's cache
+    /// is deleted.
     pub(super) async fn items_changed(&self, added: &[Uuid], updated: &[Uuid], removed: &[Uuid]) {
         if !self.enabled().await || !self.load_config().await.auto_detect_intros {
             return;
@@ -215,15 +131,8 @@ impl DetectSegmentsTask {
         {
             tracing::warn!(%err, "intro skipper: removed items' cache not deleted");
         }
-        // An added item waits longer (its metadata is still arriving); one
-        // change set counts as added when any of it is.
-        let delay = if added.is_empty() {
-            UPDATED_DELAY
-        } else {
-            ADDED_DELAY
-        };
         let ids: Vec<Uuid> = added.iter().chain(updated).copied().collect();
-        let mut seasons = HashSet::new();
+        let mut changed = Vec::new();
         // One lookup per chunk, not per item: a first import announces a
         // whole library at once.
         for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
@@ -233,46 +142,27 @@ impl DetectSegmentsTask {
                 is_virtual_item: Some(false),
                 ..ferrofin_traits::options::InternalItemsQuery::default()
             };
-            let items = match self.library.get_item_list(&query).await {
-                Ok(items) => items,
+            match self.library.get_item_list(&query).await {
+                Ok(items) => changed.extend(
+                    items
+                        .iter()
+                        .filter(|item| queue::kind(item).is_some())
+                        .filter_map(|item| Uuid::parse_str(&item.id).ok()),
+                ),
                 Err(err) => {
                     tracing::warn!(%err, "intro skipper: changed items unreadable; they wait for the next pass");
-                    continue;
                 }
-            };
-            seasons.extend(items.iter().filter_map(|item| {
-                match queue::kind(item) {
-                    Some(BaseItemKind::Episode) => item
-                        .season_id
-                        .as_deref()
-                        .and_then(|s| Uuid::parse_str(s).ok()),
-                    Some(BaseItemKind::Movie) => Uuid::parse_str(&item.id).ok(),
-                    _ => None,
-                }
-            }));
+            }
         }
-        if seasons.is_empty() {
+        if changed.is_empty() {
             return;
         }
-        if let Ok(mut auto) = self.runtime.automatic.lock() {
-            auto.seasons.extend(seasons);
-        }
-        self.start_timer(delay);
-    }
-
-    /// `OnLibraryRefresh`: a completed library scan starts the wait.
-    pub(super) async fn task_completed(&self, key: &str, completed: bool) {
-        if key == "RefreshLibrary"
-            && completed
-            && self.enabled().await
-            && self.load_config().await.auto_detect_intros
-            && !self
-                .runtime
-                .automatic
-                .lock()
-                .is_ok_and(|auto| auto.running())
-        {
-            self.start_timer(UPDATED_DELAY);
+        tracing::debug!(
+            items = changed.len(),
+            "intro skipper: library changed; analysis will start soon"
+        );
+        if self.runtime.scheduler.items_changed(changed) {
+            self.start_worker();
         }
     }
 
@@ -286,134 +176,250 @@ impl DetectSegmentsTask {
         }
     }
 
-    /// `StartTimer`: (re)starts the wait, unless a run is going — then it
-    /// runs again when done.
-    fn start_timer(&self, delay: Duration) {
-        let Ok(mut auto) = self.runtime.automatic.lock() else {
-            return;
-        };
-        if auto.running() {
-            auto.again = true;
-            return;
-        }
-        tracing::debug!(
-            ?delay,
-            "intro skipper: library changed; automatic analysis queued"
-        );
-        self.schedule(&mut auto, delay);
+    /// Starts the queue's worker, which runs each pending pass in turn and
+    /// ends when none is left. Each pass logs in a span of its own.
+    pub(super) fn start_worker(&self) {
+        let task = self.clone();
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let scheduler = &task.runtime.scheduler;
+                Box::pin(scheduler.work(|job| task.run_job(job))).await;
+            },
+            tracing::Span::none(),
+        ));
     }
 
-    /// `_queueTimer.Change(delay)`: the run starts after `delay`, replacing a
-    /// pending start.
-    fn schedule(&self, auto: &mut Automatic, delay: Duration) {
-        if let Some(timer) = auto.timer.take() {
-            timer.abort();
-        }
-        let task = self.clone();
-        auto.timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            task.start_run();
-        }));
-    }
-
-    /// `OnTimerCallback`.
-    fn start_run(&self) {
-        let Ok(mut auto) = self.runtime.automatic.lock() else {
-            return;
-        };
-        if auto.running() {
-            return;
-        }
-        let task = self.clone();
-        auto.run = Some(tokio::spawn(tracing::Instrument::instrument(
-            async move { task.run_automatic().await },
-            tracing::info_span!(
+    /// `RunPassAsync`: one pass, logged in its span: a library pass in its
+    /// task's, a manual scan in an `intro_skipper_rescan` root span naming the
+    /// season, changed items in an `intro_skipper_automatic` one.
+    async fn run_job(&self, job: Job) -> Outcome {
+        let kind = job.kind();
+        // A scheduled task's failure is returned to the task manager, which
+        // logs it; nobody awaits a manual scan's or the changed items'.
+        let unawaited = matches!(job, Job::ManualScan(_) | Job::ChangedItems(_));
+        let span = match &job {
+            Job::Library(_, span) | Job::Clean(span) => span.clone(),
+            Job::ManualScan(key) => tracing::info_span!(
+                parent: None,
+                "intro_skipper_rescan",
+                item_id = %key,
+                trigger = "api"
+            ),
+            Job::ChangedItems(_) => tracing::info_span!(
                 parent: None,
                 "intro_skipper_automatic",
                 trigger = "library_change"
             ),
-        )));
+        };
+        let pass = async move {
+            tracing::info!(kind, "intro skipper: starting analysis pass");
+            let outcome = match job {
+                Job::Library(progress, _) => Box::pin(self.library_pass(&progress)).await,
+                Job::Clean(..) => match self.clean_cache().await {
+                    Ok(()) => Outcome::Completed,
+                    Err(err) => Outcome::Failed(err.to_string()),
+                },
+                Job::ManualScan(key) => self.manual_scan(key).await,
+                Job::ChangedItems(items) => self.changed_items_pass(&items).await,
+            };
+            match &outcome {
+                Outcome::Cancelled => {
+                    tracing::info!(kind, "intro skipper: analysis pass cancelled");
+                }
+                Outcome::Failed(err) if unawaited => {
+                    tracing::error!(kind, %err, "intro skipper: analysis pass failed");
+                }
+                Outcome::Failed(_) | Outcome::Completed | Outcome::Held => {}
+            }
+            outcome
+        };
+        Box::pin(tracing::Instrument::instrument(pass, span)).await
     }
 
-    /// `PerformAnalysisAsync`: analyse the queued seasons under the latch,
-    /// and again later when more was queued meanwhile.
-    async fn run_automatic(&self) {
-        let _latch = match self.running.acquire().await {
-            Ok(latch) => latch,
-            Err(err) => {
-                tracing::warn!(%err, "intro skipper: automatic analysis not run");
-                return;
+    /// `RunLibraryAsync`: queues a library pass (a cache clean with `clean`)
+    /// and waits for it. A stop (`progress`'s token) withdraws the request
+    /// while it waits, and stops a library pass once it runs (a clean runs to
+    /// its end, as before); so does dropping this future.
+    pub(super) async fn request_library(&self, progress: &TaskProgress, clean: bool) -> Outcome {
+        /// Withdraws the request if the caller stops waiting.
+        struct Withdraw<'a>(&'a Scheduler, u64);
+        impl Drop for Withdraw<'_> {
+            fn drop(&mut self) {
+                self.0.withdraw(self.1);
             }
-        };
-        // The plugin may have been turned off during the wait.
-        if !self.enabled().await {
-            return;
         }
-        let seasons = match self.runtime.automatic.lock() {
-            Ok(mut auto) => {
-                auto.again = false;
-                std::mem::take(&mut auto.seasons)
-            }
-            Err(_) => return,
+        let scheduler = &self.runtime.scheduler;
+        let (id, mut settled, start) = scheduler.library(progress, tracing::Span::current(), clean);
+        if start {
+            self.start_worker();
+        }
+        let _withdraw = Withdraw(scheduler, id);
+        tokio::select! {
+            biased;
+            outcome = &mut settled => return outcome.unwrap_or(Outcome::Cancelled),
+            () = progress.cancel_token().cancelled() => {}
+        }
+        if scheduler.withdraw(id) {
+            return Outcome::Cancelled;
+        }
+        settled.await.unwrap_or(Outcome::Cancelled)
+    }
+
+    /// The library pass (`AnalyzeItemsAsync` over every enabled library),
+    /// stopped by its task's token. An inconclusive Chromaprint check skips
+    /// it, logged, not failed (PR 1208, see [`Self::chromaprint_unsettled`]).
+    async fn library_pass(&self, progress: &TaskProgress) -> Outcome {
+        if self.chromaprint_unsettled().await {
+            return Outcome::Completed;
+        }
+        let config = self.load_config().await;
+        match progress
+            .cancel_token()
+            .unless_cancelled(Box::pin(self.run_analysis(progress, &config)))
+            .await
+        {
+            Some(()) => Outcome::Completed,
+            None => Outcome::Cancelled,
+        }
+    }
+
+    /// A manual scan's pass (`RunScanAsync`): the season is resolved, erased
+    /// and analysed now, not when it was asked for. It fails when its erase
+    /// or a season fails (PR 1111), or when the Chromaprint check is
+    /// inconclusive, before anything is erased.
+    async fn manual_scan(&self, key: Uuid) -> Outcome {
+        // A disabled .NET plugin is not loaded: nothing of it runs.
+        if !self.enabled().await {
+            tracing::info!("intro skipper: disabled; the manual scan is dropped");
+            return Outcome::Completed;
+        }
+        tracing::info!("intro skipper: rescanning a season");
+        match self.rescan_season(key).await {
+            Ok(()) => Outcome::Completed,
+            Err(err) => Outcome::Failed(err.to_string()),
+        }
+    }
+
+    /// The changed items' pass: their seasons, resolved now, analysed. An
+    /// inconclusive Chromaprint check holds the items for the next change
+    /// (PR 1208, [`Outcome::Held`]); a season that fails fails the pass once
+    /// the others have run (PR 1111).
+    async fn changed_items_pass(&self, items: &HashSet<Uuid>) -> Outcome {
+        if !self.enabled().await {
+            return Outcome::Completed;
+        }
+        let seasons = match self.seasons_of(items).await {
+            Ok(seasons) => seasons,
+            Err(err) => return Outcome::Failed(err.to_string()),
         };
+        if seasons.is_empty() {
+            tracing::info!(
+                items = items.len(),
+                "intro skipper: none of the requested items resolved to a season to analyze"
+            );
+            return Outcome::Completed;
+        }
+        if self.chromaprint_unsettled().await {
+            return Outcome::Held;
+        }
+        let config = self.load_config().await;
         tracing::info!(
             seasons = seasons.len(),
             "intro skipper: automatic analysis started"
         );
-        // An inconclusive check keeps the seasons for the next run (PR 1208);
-        // no timer, as only a restart probes Chromaprint again.
-        if !seasons.is_empty() && self.chromaprint_unsettled().await {
-            if let Ok(mut auto) = self.runtime.automatic.lock() {
-                auto.seasons.extend(seasons);
-            }
-            return;
-        }
-        // `AnalyzeItemsAsync(seasonsToAnalyze)`: an empty set is nothing to do.
-        if !seasons.is_empty() {
-            let config = self.load_config().await;
-            match self.queue(&config, Some(&seasons)).await {
-                Ok(queue) => {
-                    self.analyze_queue(queue, &config, &TaskProgress::default())
-                        .await;
+        let queue = match self.queue(&config, Some(&seasons)).await {
+            Ok(queue) => queue,
+            Err(err) => return Outcome::Failed(err.to_string()),
+        };
+        let (_, failed) = self
+            .analyze_queue(queue, &config, &TaskProgress::default())
+            .await;
+        failed_seasons(failed)
+    }
+
+    /// The seasons (a movie's own id) the changed `items` are analysed in,
+    /// read now: a new episode is attached to its season after its
+    /// `ItemAdded`. An episode with no season yet waits for the save that
+    /// attaches it, which queues it again.
+    async fn seasons_of(&self, items: &HashSet<Uuid>) -> Result<HashSet<Uuid>, ServiceError> {
+        let ids: Vec<Uuid> = items.iter().copied().collect();
+        let mut seasons = HashSet::new();
+        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
+            let query = ferrofin_traits::options::InternalItemsQuery {
+                item_ids: chunk.to_vec(),
+                include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
+                is_virtual_item: Some(false),
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            };
+            for item in self.library.get_item_list(&query).await? {
+                match queue::kind(&item) {
+                    Some(BaseItemKind::Episode) => {
+                        if let Some(season) = item
+                            .season_id
+                            .as_deref()
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                            .filter(|id| !id.is_nil())
+                        {
+                            seasons.insert(season);
+                        } else {
+                            tracing::debug!(
+                                item_id = item.id,
+                                "intro skipper: not analysing an episode yet: it has no season"
+                            );
+                        }
+                    }
+                    Some(BaseItemKind::Movie) => {
+                        seasons.extend(Uuid::parse_str(&item.id).ok());
+                    }
+                    _ => {}
                 }
-                Err(err) => {
-                    tracing::warn!(%err, "intro skipper: could not build the analysis queue");
-                }
             }
         }
-        if let Ok(mut auto) = self.runtime.automatic.lock()
-            && auto.again
-        {
-            tracing::info!(
-                "intro skipper: more changed during the automatic analysis; it runs again"
-            );
-            self.schedule(&mut auto, UPDATED_DELAY);
-        }
+        Ok(seasons)
+    }
+}
+
+/// A scoped pass's outcome from how many of its seasons failed: it fails
+/// once the others have run (`AggregateException`, PR 1111).
+pub(super) fn failed_seasons(failed: usize) -> Outcome {
+    if failed == 0 {
+        Outcome::Completed
+    } else {
+        Outcome::Failed(format!("{failed} season(s) could not be analysed"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
+    use async_trait::async_trait;
     use ferrofin_core::ScheduledTask as _;
     use ferrofin_traits::intro_skipper::IntroSkipperAnalysis;
 
     use super::*;
+    use crate::intro_skipper::scheduler::Status;
     use crate::intro_skipper::tests::{
-        EP_A, SEASON, TWO_EPISODES, cache_files, harness, intros_of,
+        EP_A, SEASON, TWO_EPISODES, cache_files, harness, intros_of, wait_idle,
     };
 
-    fn queued(task: &DetectSegmentsTask) -> (HashSet<Uuid>, bool) {
-        let auto = task.runtime.automatic.lock().expect("lock");
-        (auto.seasons.clone(), auto.timer.is_some())
+    /// `h.task` over a queue whose quiet period is `quiet`.
+    fn with_quiet_period(task: &DetectSegmentsTask, quiet: Duration) -> DetectSegmentsTask {
+        DetectSegmentsTask {
+            runtime: Arc::new(Runtime {
+                scheduler: Scheduler::with_quiet_period(quiet),
+                ..Runtime::default()
+            }),
+            ..task.clone()
+        }
     }
 
-    /// `OnItemChanged`: an added or updated episode queues its season and
-    /// starts the wait; `OnItemRemoved` deletes the item's cache. Nothing
-    /// without `AutoDetectIntros`.
+    /// `OnItemChanged`: an added or updated episode is queued as a changed
+    /// item (its quiet period running); `OnItemRemoved` deletes the item's
+    /// cache. Nothing without `AutoDetectIntros`.
     #[tokio::test]
-    async fn library_changes_queue_their_seasons() {
+    async fn library_changes_queue_their_items() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
         h.task
             .execute(&TaskProgress::default())
@@ -422,48 +428,57 @@ mod tests {
         let found = cache_files(&h, EP_A);
         assert!(!found.is_empty(), "{found:?}");
         h.task.items_changed(&[], &[EP_A], &[]).await;
-        assert_eq!(queued(&h.task), (HashSet::from([SEASON]), true));
+        assert_eq!(h.task.runtime.scheduler.status().changed_items, 1);
+        assert!(
+            !h.task.is_running(),
+            "a waiting change is not a running scan"
+        );
         IntroSkipperAnalysis::items_changed(&h.task, &[], &[], &[EP_A]).await;
         assert!(cache_files(&h, EP_A).is_empty(), "the removed item's cache");
 
         let off = harness(&TWO_EPISODES, true, r#"{"AutoDetectIntros":false}"#, true).await;
         off.task.items_changed(&[EP_A], &[], &[]).await;
-        assert_eq!(queued(&off.task), (HashSet::new(), false));
+        assert_eq!(off.task.runtime.scheduler.status(), Status::default());
     }
 
-    /// `OnLibraryRefresh`: only a completed `RefreshLibrary` starts the wait.
+    /// The changed items run once the library has been quiet: their season
+    /// is analysed, in an `intro_skipper_automatic` root span tagged with its
+    /// trigger, whatever span queued them (LOGGING.md, rule 4).
     #[tokio::test]
-    async fn a_finished_library_scan_starts_the_wait() {
+    async fn changed_items_are_analysed_after_the_quiet_period() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        h.task.task_completed("RefreshLibrary", false).await;
-        h.task
-            .task_completed("IntroSkipperDetectSegmentsTask", true)
-            .await;
-        assert!(!queued(&h.task).1);
-        h.task.task_completed("RefreshLibrary", true).await;
-        assert!(queued(&h.task).1);
-    }
-
-    /// `PerformAnalysisAsync`: the queued seasons are analysed (and taken);
-    /// none queued is nothing to do.
-    #[tokio::test]
-    async fn the_automatic_run_analyses_the_queued_seasons() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        h.task.run_automatic().await;
-        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
-        h.task.items_changed(&[EP_A], &[], &[]).await;
-        h.task.run_automatic().await;
+        let task = with_quiet_period(&h.task, Duration::from_millis(50));
+        let logs = crate::tests::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        tracing::Instrument::instrument(
+            task.items_changed(&[EP_A], &[], &[]),
+            tracing::info_span!("request"),
+        )
+        .await;
+        wait_idle(&task).await;
         assert!(h.calls.load(Ordering::SeqCst) > 0);
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
-        assert!(queued(&h.task).0.is_empty());
-        assert!(!h.task.running.is_busy());
+        let text = logs.text();
+        let started = text
+            .lines()
+            .find(|line| line.contains("automatic analysis started"))
+            .unwrap_or_else(|| panic!("no start line:\n{text}"));
+        assert!(
+            started.contains(r#" intro_skipper_automatic{trigger="library_change"}: "#),
+            "{started}"
+        );
+        assert!(!started.contains("request"), "not the request's child");
     }
 
-    /// gl-1272: the automatic run queues only the changed seasons' series, so
-    /// another series' episode is not probed (`ProbeAudioDuration` on). The
-    /// support bundle then counts the whole library itself, without ffprobe.
+    /// gl-1272: the changed items' pass queues only their seasons' series,
+    /// so another series' episode is not probed (`ProbeAudioDuration` on).
     #[tokio::test]
-    async fn an_automatic_run_probes_only_the_changed_seasons() {
+    async fn a_changed_items_pass_probes_only_their_seasons() {
         use ferrofin_traits::persistence::ItemPersistenceService as _;
         let h = harness(&TWO_EPISODES, true, r#"{"ProbeAudioDuration":true}"#, true).await;
         let media = h
@@ -497,37 +512,13 @@ mod tests {
             ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn crate::ffmpeg::FfmpegService>,
             ..h.task.clone()
         };
-        task.runtime
-            .automatic
-            .lock()
-            .expect("lock")
-            .seasons
-            .insert(SEASON);
 
-        task.run_automatic().await;
+        let outcome = task.changed_items_pass(&HashSet::from([EP_A])).await;
 
-        assert!(task.runtime.counts_stale.load(Ordering::Relaxed));
+        assert_eq!(outcome, Outcome::Completed);
         let probed = ffmpeg.take_probes();
         assert_eq!(probed.len(), 2, "{probed:?}");
         assert!(probed.iter().all(|path| !path.contains("/other/")));
-        let bundle = IntroSkipperAnalysis::support_bundle(
-            &task,
-            ferrofin_traits::intro_skipper::SupportBundleHost::default(),
-        )
-        .await;
-        assert!(
-            bundle
-                .markdown
-                .contains("* Queue contents: `3 episodes, 2 seasons`\n"),
-            "{}",
-            bundle.markdown
-        );
-        assert_eq!(
-            ffmpeg.take_probes(),
-            Vec::<String>::new(),
-            "the recount probes nothing"
-        );
-        assert!(!task.runtime.counts_stale.load(Ordering::Relaxed));
     }
 
     /// `OnSettingsChanged` without `AnalyzeAgain` (PR 948): a settings save
@@ -552,11 +543,11 @@ mod tests {
         assert_eq!(h.calls.load(Ordering::SeqCst), first, "already analysed");
     }
 
-    /// PR 1208: an automatic run whose Chromaprint check is inconclusive
+    /// PR 1208: a changed-items pass whose Chromaprint check is inconclusive
     /// (ffmpeg has the muxer the startup probe missed) analyses nothing and
-    /// keeps its seasons for the next run.
+    /// holds its items for the next change.
     #[tokio::test]
-    async fn an_inconclusive_check_keeps_the_automatic_seasons() {
+    async fn an_inconclusive_check_holds_the_changed_items() {
         let h = harness(&TWO_EPISODES, true, "{}", false).await;
         let task = DetectSegmentsTask {
             ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
@@ -565,112 +556,152 @@ mod tests {
             }),
             ..h.task.clone()
         };
-        task.items_changed(&[], &[EP_A], &[]).await;
-        task.run_automatic().await;
-        assert_eq!(queued(&task).0, HashSet::from([SEASON]), "kept");
+        let outcome = task.changed_items_pass(&HashSet::from([EP_A])).await;
+        assert_eq!(outcome, Outcome::Held);
         let states = task.actions.season_states(SEASON).await.expect("states");
         assert!(states.is_empty(), "{states:?}");
     }
 
-    /// A scheduled pass cancels the automatic one (`CancelAutomaticTaskAsync`)
-    /// rather than waiting behind it.
+    /// An episode with no season yet waits: nothing resolves, nothing runs.
     #[tokio::test]
-    async fn a_scheduled_pass_cancels_the_automatic_one() {
+    async fn an_episode_without_a_season_waits() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        let stuck = {
-            let task = h.task.clone();
-            tokio::spawn(async move {
-                let _latch = task.running.acquire().await.expect("latch");
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        h.task.runtime.automatic.lock().expect("lock").run = Some(stuck);
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            h.task.execute(&TaskProgress::default()),
-        )
-        .await
-        .expect("not stuck behind the automatic run")
-        .expect("run");
-        assert!(h.calls.load(Ordering::SeqCst) > 0);
-    }
-
-    /// gl-1327: a run waiting for the latch takes it as soon as it is
-    /// released (`SemaphoreSlim.WaitAsync`), not at its next look, so a
-    /// `ScanSeason` arriving then cannot overtake it.
-    #[tokio::test]
-    async fn a_waiting_run_takes_the_latch_on_release() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        let held = h.task.running.acquire().await.expect("latch");
-        let task = h.task.clone();
-        let waiting = tokio::spawn(async move { drop(task.running.acquire().await) });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiting.is_finished(), "waits while the latch is held");
-        drop(held);
-        assert!(h.task.running.is_busy(), "handed to the waiter");
-        assert!(h.task.running.try_acquire().is_none(), "not overtaken");
-        tokio::time::timeout(Duration::from_millis(500), waiting)
+        let loose = Uuid::from_u128(0xC1);
+        h.persistence
+            .save_items(&[ferrofin_db::entities::base_items::BaseItemEntity {
+                id: ferrofin_db::store::guid_to_db(loose),
+                type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+                    .expect("type")
+                    .to_owned(),
+                path: Some("/media/loose.mkv".to_owned()),
+                run_time_ticks: Some(1_800 * 10_000_000),
+                ..Default::default()
+            }])
             .await
-            .expect("woken on release")
-            .expect("join");
-    }
-
-    /// `StartTimer` while a run is going: no new wait, the run goes again
-    /// when done.
-    #[tokio::test]
-    async fn a_change_during_a_run_marks_it_to_run_again() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        let run = tokio::spawn(tokio::time::sleep(Duration::from_secs(3600)));
-        h.task.runtime.automatic.lock().expect("lock").run = Some(run);
-        h.task.start_timer(UPDATED_DELAY);
-        let auto = h.task.runtime.automatic.lock().expect("lock");
-        assert!(auto.again && auto.timer.is_none());
-    }
-
-    /// `_queueTimer.Change`: a later change replaces the pending wait, and the
-    /// wait's end runs the analysis.
-    #[tokio::test]
-    async fn the_wait_restarts_and_then_runs() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        h.task.items_changed(&[EP_A], &[], &[]).await;
-        {
-            let mut auto = h.task.runtime.automatic.lock().expect("lock");
-            h.task.schedule(&mut auto, Duration::from_millis(50));
-            h.task.schedule(&mut auto, Duration::from_secs(3600));
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            h.task.runtime.automatic.lock().expect("lock").run.is_none(),
-            "replaced"
+            .expect("a loose episode");
+        assert_eq!(
+            h.task
+                .seasons_of(&HashSet::from([loose, EP_A]))
+                .await
+                .expect("read"),
+            HashSet::from([SEASON])
         );
-        {
-            let mut auto = h.task.runtime.automatic.lock().expect("lock");
-            h.task.schedule(&mut auto, Duration::from_millis(50));
+        assert_eq!(
+            h.task.changed_items_pass(&HashSet::from([loose])).await,
+            Outcome::Completed
+        );
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A pass after the plugin was turned off does nothing.
+    #[tokio::test]
+    async fn a_disabled_plugin_runs_nothing() {
+        let h = harness(&TWO_EPISODES, false, "{}", true).await;
+        assert_eq!(
+            h.task.changed_items_pass(&HashSet::from([EP_A])).await,
+            Outcome::Completed
+        );
+        assert_eq!(
+            h.task.manual_scan(SEASON).await,
+            Outcome::Completed,
+            "dropped"
+        );
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Chapters that fail to read for one episode, as a locked database
+    /// would for one row.
+    struct FailFor(Uuid);
+
+    #[async_trait]
+    impl ferrofin_traits::chapters::ChapterManager for FailFor {
+        async fn supports(&self, _item_id: Uuid) -> Result<bool, ServiceError> {
+            Ok(true)
         }
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let done = h
-                .task
-                .runtime
-                .automatic
-                .lock()
-                .expect("lock")
-                .run
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished);
-            if done {
-                break;
+        async fn save_chapters(
+            &self,
+            _item_id: Uuid,
+            _chapters: &[ferrofin_model::entities_media::ChapterInfo],
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn get_chapter(
+            &self,
+            _item_id: Uuid,
+            _index: i32,
+        ) -> Result<Option<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Ok(None)
+        }
+        async fn get_chapters(
+            &self,
+            item_id: Uuid,
+        ) -> Result<Vec<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            if item_id == self.0 {
+                Err(ServiceError::backend("chapter table locked"))
+            } else {
+                Ok(Vec::new())
             }
         }
-        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        async fn delete_chapter_data(&self, _item_id: Uuid) -> Result<(), ServiceError> {
+            Ok(())
+        }
     }
 
-    /// The run logs in an `intro_skipper_automatic` root span tagged with its
-    /// trigger, whatever span started it (LOGGING.md, rule 4).
+    /// PR 1028 and PR 1111: a season that fails is logged and skipped, and
+    /// the pass goes on to the others; a scoped pass then fails. It fails
+    /// again on the next pass, and is skipped again.
     #[tokio::test]
-    async fn the_automatic_run_logs_in_a_root_span_of_its_own() {
+    async fn a_failing_season_is_skipped_and_the_pass_goes_on() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let media = h.cache.path().join("media");
+        let other = Uuid::from_u128(0xB2);
+        let (b1, b2) = (Uuid::from_u128(0xB11), Uuid::from_u128(0xB12));
+        let episode = |id: Uuid, name: &str, index: i64| {
+            let path = media.join(name);
+            std::fs::write(&path, b"").expect("media file");
+            ferrofin_db::entities::base_items::BaseItemEntity {
+                id: ferrofin_db::store::guid_to_db(id),
+                type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+                    .expect("type")
+                    .to_owned(),
+                path: Some(path.to_string_lossy().into_owned()),
+                run_time_ticks: Some(1_800 * 10_000_000),
+                season_id: Some(ferrofin_db::store::guid_to_db(other)),
+                series_id: Some(ferrofin_db::store::guid_to_db(Uuid::from_u128(0xB3))),
+                series_name: Some("Other".to_owned()),
+                parent_index_number: Some(2),
+                index_number: Some(index),
+                ..Default::default()
+            }
+        };
+        h.persistence
+            .save_items(&[
+                ferrofin_db::entities::base_items::BaseItemEntity {
+                    id: ferrofin_db::store::guid_to_db(other),
+                    type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Season)
+                        .expect("type")
+                        .to_owned(),
+                    index_number: Some(2),
+                    is_folder: true,
+                    ..Default::default()
+                },
+                episode(b1, "s02e01.mkv", 1),
+                episode(b2, "s02e02.mkv", 2),
+            ])
+            .await
+            .expect("another season");
+        for id in [b1, b2] {
+            h.persistence
+                .set_ancestors(id, &[other])
+                .await
+                .expect("ancestors");
+        }
+        let task = DetectSegmentsTask {
+            chapters: Arc::new(FailFor(EP_A)),
+            ..h.task.clone()
+        };
         let logs = crate::tests::CapturedLogs::default();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -678,32 +709,26 @@ mod tests {
                 .with_ansi(false)
                 .finish(),
         );
-        tracing::info_span!("request").in_scope(|| h.task.start_run());
-        let run = h.task.runtime.automatic.lock().expect("lock").run.take();
-        run.expect("a run").await.expect("the run");
-        let text = logs.text();
-        let started = text
-            .lines()
-            .find(|line| line.contains("automatic analysis started"))
-            .unwrap_or_else(|| panic!("no start line:\n{text}"));
-        assert!(
-            started.contains(r#" intro_skipper_automatic{trigger="library_change"}: "#),
-            "{started}"
-        );
-    }
+        let changed = HashSet::from([EP_A, b1]);
 
-    /// A run after the plugin was turned off does nothing.
-    #[tokio::test]
-    async fn a_disabled_plugin_runs_nothing() {
-        let h = harness(&TWO_EPISODES, false, "{}", true).await;
-        h.task
-            .runtime
-            .automatic
-            .lock()
-            .expect("lock")
-            .seasons
-            .insert(SEASON);
-        h.task.run_automatic().await;
-        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+        for pass in 1..=2 {
+            let outcome = task.changed_items_pass(&changed).await;
+            assert!(
+                matches!(outcome, Outcome::Failed(_)),
+                "pass {pass}: {outcome:?}"
+            );
+        }
+
+        let failures = logs
+            .text()
+            .lines()
+            .filter(|line| line.contains("failed to analyze the season; skipping it this pass"))
+            .filter(|line| line.contains(&SEASON.to_string()))
+            .count();
+        assert_eq!(failures, 2, "{}", logs.text());
+        let failed = task.actions.season_states(SEASON).await.expect("states");
+        assert!(failed.is_empty(), "nothing recorded: {failed:?}");
+        let analysed = task.actions.season_states(other).await.expect("states");
+        assert!(!analysed.is_empty(), "the other season went on");
     }
 }

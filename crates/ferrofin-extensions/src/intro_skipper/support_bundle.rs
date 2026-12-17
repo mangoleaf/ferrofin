@@ -7,8 +7,6 @@
 //! exclusion list: a list setting shows only its size, and a fingerprint
 //! failure names the item by id.
 
-use std::sync::atomic::Ordering;
-
 use ferrofin_model::intro_skipper::{SupportBundle, SupportBundleEntry, SupportBundleSection};
 use ferrofin_model::tasks::{TaskInfo, TaskState};
 use ferrofin_traits::error::ServiceError;
@@ -16,6 +14,7 @@ use ferrofin_traits::intro_skipper::SupportBundleHost;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use super::scheduler::Status;
 use super::{DetectSegmentsTask, EXTENSION_ID, IntroSkipperConfig, automatic, platform};
 
 impl DetectSegmentsTask {
@@ -24,14 +23,7 @@ impl DetectSegmentsTask {
     /// output.
     pub(super) async fn support_bundle(&self, host: SupportBundleHost) -> SupportBundle {
         let config = self.load_config().await;
-        // An automatic run or a season rescan queued only its seasons: count
-        // the whole queue now, without ffprobe (it moves windows, not counts).
-        // The whole build clears the flag, so a failed or dropped one leaves it.
-        if self.runtime.counts_stale.load(Ordering::Relaxed)
-            && let Err(err) = self.queue_unprobed(&config).await
-        {
-            tracing::warn!(%err, "intro skipper: could not count the queue for the support bundle");
-        }
+        let queue = self.runtime.scheduler.status();
         // `CheckFFmpegVersionAsync` (run at start upstream; here when asked).
         let check = self.ffmpeg.check().await;
         // Upstream's ffmpeg is its only fingerprinter; here `fpcalc` stands in
@@ -85,18 +77,8 @@ impl DetectSegmentsTask {
                 "Last scan",
                 detect_task.map_or_else(|| "unknown".to_owned(), describe_last_run),
             ),
-            SupportBundleEntry::new(
-                "Scan running",
-                describe_scan_state(self.running.is_busy(), detect_task),
-            ),
-            SupportBundleEntry::new(
-                "Queue contents",
-                format!(
-                    "{} episodes, {} seasons",
-                    self.runtime.queued.load(Ordering::Relaxed),
-                    self.runtime.seasons.load(Ordering::Relaxed)
-                ),
-            ),
+            SupportBundleEntry::new("Scan running", describe_scan_state(queue, detect_task)),
+            SupportBundleEntry::new("Queue", describe_queue(queue)),
             SupportBundleEntry::new("Warnings", self.runtime.warnings()),
             SupportBundleEntry::new(
                 "File Transformation plugin",
@@ -134,12 +116,10 @@ impl DetectSegmentsTask {
     /// `ResetConfiguration`: every setting back to its default, saved as a
     /// dashboard save is (its `PluginConfigurationChanged` follows). The
     /// series, movie and path exclusion lists are user data, not tuning, and
-    /// are kept (the legacy `ExcludeSeries` list too, while it exists), as is
-    /// the File Transformation flag, which is runtime state.
+    /// are kept, as is the File Transformation flag, which is runtime state.
     pub(super) async fn reset_configuration(&self) -> Result<(), ServiceError> {
         let current = self.load_config().await;
         let reset = IntroSkipperConfig {
-            exclude_series: current.exclude_series.clone(),
             series_exclusions: current.series_exclusions.clone(),
             movie_exclusions: current.movie_exclusions.clone(),
             path_exclusions: current.path_exclusions.clone(),
@@ -202,8 +182,8 @@ fn settings(config: &IntroSkipperConfig) -> Vec<(String, String, String)> {
         .map(|(name, value)| {
             let default = defaults
                 .get(&name)
-                .map_or_else(|| "null".to_owned(), |default| format(&name, default));
-            let value = format(&name, &value);
+                .map_or_else(|| "null".to_owned(), format);
+            let value = format(&value);
             (name, value, default)
         })
         .collect()
@@ -218,17 +198,10 @@ fn members(config: &IntroSkipperConfig) -> IndexMap<String, Value> {
 
 /// `ConfigurationReport.Format`. Lists hold media names and paths, and the
 /// bundle is pasted into public issues, so only their size is shown.
-fn format(name: &str, value: &Value) -> String {
+fn format(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
         Value::Bool(flag) => flag.to_string(),
-        // The legacy comma-separated series list (upstream drops it in PR
-        // 967): its size, as the lists.
-        Value::String(names) if name == "ExcludeSeries" => names
-            .split(',')
-            .filter(|name| !name.trim().is_empty())
-            .count()
-            .to_string(),
         Value::String(text) if text.is_empty() => "(empty)".to_owned(),
         Value::String(text) => text.clone(),
         Value::Array(list) => list.len().to_string(),
@@ -270,15 +243,12 @@ fn describe_last_run(task: &TaskInfo) -> String {
     }
 }
 
-/// `DescribeScanState` (before upstream's one scheduler): whether a pass
-/// holds the one-pass latch, with the detection task's progress.
-fn describe_scan_state(busy: bool, task: Option<&TaskInfo>) -> String {
-    let state = task.map(|task| task.state);
-    if state == Some(TaskState::Cancelling) {
-        return "cancelling".to_owned();
-    }
-    if !busy && state != Some(TaskState::Running) {
-        return "no".to_owned();
+/// `DescribeScanState`: "no", "pending" (a manual scan or library pass
+/// waits), or "yes" while a pass runs, with the detection task's progress
+/// while it is the one running.
+fn describe_scan_state(queue: Status, task: Option<&TaskInfo>) -> String {
+    if !queue.pass_running {
+        return if queue.is_running() { "pending" } else { "no" }.to_owned();
     }
     match task {
         Some(TaskInfo {
@@ -287,6 +257,28 @@ fn describe_scan_state(busy: bool, task: Option<&TaskInfo>) -> String {
             ..
         }) => format!("yes ({}%)", progress.round()),
         _ => "yes".to_owned(),
+    }
+}
+
+/// `DescribeQueue`: "2 changed items, 1 manual scan, library pass pending",
+/// or "empty".
+fn describe_queue(queue: Status) -> String {
+    let plural =
+        |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if queue.changed_items > 0 {
+        parts.push(plural(queue.changed_items, "changed item"));
+    }
+    if queue.manual_scans > 0 {
+        parts.push(plural(queue.manual_scans, "manual scan"));
+    }
+    if queue.library_pending {
+        parts.push("library pass pending".to_owned());
+    }
+    if parts.is_empty() {
+        "empty".to_owned()
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -371,18 +363,18 @@ mod tests {
         assert_eq!(value("AdjustWindowInward"), Some("5"));
         assert_eq!(value("SilenceDetectionMinimumDuration"), Some("0.33"));
         assert_eq!(value("SilenceDetectionMaximumNoise"), Some("-50"));
-        assert_eq!(value("ExcludeSeries"), Some("0"));
+        // PR 967 dropped the legacy series string.
+        assert_eq!(value("ExcludeSeries"), None);
         // Declaration order: the first setting first.
         assert_eq!(settings[0].0, "AutoDetectIntros");
     }
 
     /// `FingerprintFailuresAndSettingsReport_LeaveOutMediaNamesAndPaths`
-    /// (the settings half): no exclusion list, the legacy one included.
+    /// (the settings half): no exclusion list.
     #[test]
     fn the_settings_report_leaves_out_media_names_and_paths() {
         const MARKER: &str = "PrivateShowMarker";
         let config = IntroSkipperConfig {
-            exclude_series: format!("{MARKER}, Other"),
             series_exclusions: vec![MARKER.to_owned()],
             movie_exclusions: vec![MARKER.to_owned()],
             path_exclusions: vec![format!("/media/{MARKER}")],
@@ -399,7 +391,6 @@ mod tests {
         assert_eq!(
             counts,
             [
-                ("ExcludeSeries".to_owned(), "2".to_owned()),
                 ("SeriesExclusions".to_owned(), "1".to_owned()),
                 ("MovieExclusions".to_owned(), "1".to_owned()),
                 ("PathExclusions".to_owned(), "1".to_owned()),
@@ -493,23 +484,54 @@ mod tests {
         );
     }
 
+    fn queue(pass_running: bool, manual_scans: usize, library_pending: bool) -> Status {
+        Status {
+            pass_running,
+            changed_items: 0,
+            manual_scans,
+            library_pending,
+        }
+    }
+
+    /// `DescribeScanState` over the queue's status (PR 983).
     #[rstest]
-    #[case(false, None, "no")]
-    #[case(true, None, "yes")]
-    #[case(false, Some(task(TaskState::Idle, None, None)), "no")]
-    #[case(true, Some(task(TaskState::Idle, None, None)), "yes")]
-    #[case(false, Some(task(TaskState::Running, Some(45.5), None)), "yes (46%)")]
-    #[case(true, Some(task(TaskState::Running, None, None)), "yes")]
+    #[case(queue(false, 0, false), None, "no")]
+    #[case(queue(false, 1, false), None, "pending")]
     #[case(
-        true,
-        Some(task(TaskState::Cancelling, Some(10.0), None)),
-        "cancelling"
+        queue(false, 0, true),
+        Some(task(TaskState::Idle, None, None)),
+        "pending"
+    )]
+    #[case(queue(true, 0, false), None, "yes")]
+    #[case(queue(true, 0, false), Some(task(TaskState::Idle, None, None)), "yes")]
+    #[case(
+        queue(true, 0, false),
+        Some(task(TaskState::Running, Some(45.5), None)),
+        "yes (46%)"
+    )]
+    #[case(
+        queue(true, 0, false),
+        Some(task(TaskState::Running, None, None)),
+        "yes"
     )]
     fn the_scan_state_is_described_as_upstream(
-        #[case] busy: bool,
+        #[case] queue: Status,
         #[case] task: Option<TaskInfo>,
         #[case] expected: &str,
     ) {
-        assert_eq!(describe_scan_state(busy, task.as_ref()), expected);
+        assert_eq!(describe_scan_state(queue, task.as_ref()), expected);
+    }
+
+    /// `DescribeQueue`.
+    #[rstest]
+    #[case(Status::default(), "empty")]
+    #[case(Status { changed_items: 1, ..Status::default() }, "1 changed item")]
+    #[case(
+        Status { changed_items: 2, manual_scans: 1, library_pending: true, pass_running: true },
+        "2 changed items, 1 manual scan, library pass pending"
+    )]
+    #[case(Status { manual_scans: 3, ..Status::default() }, "3 manual scans")]
+    fn the_queue_is_described_as_upstream(#[case] queue: Status, #[case] expected: &str) {
+        assert_eq!(describe_queue(queue), expected);
     }
 }

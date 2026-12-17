@@ -138,12 +138,24 @@ struct TimeStamps {
     commercial: Option<Segment>,
 }
 
-/// Whether a detection scan is currently running (`ScanStatusResponse`). Note
+/// Whether a detection scan is running (10.11's `ScanStatusResponse`). Note
 /// the plugin serialises this one type as camelCase, unlike its others.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanStatusResponse {
     is_running: bool,
+}
+
+/// One season's scan (12.0's `ScanStatusResponse`, camelCase as 10.11's).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonScanStatusResponse {
+    /// A pass in flight, or a manual scan or library pass pending.
+    is_running: bool,
+    /// The season's own manual scan is pending or running.
+    is_queued: bool,
+    /// The season's most recent completed manual scan failed.
+    failed: bool,
 }
 
 /// An episode's id and name for the visualization list (`EpisodeVisualization`).
@@ -847,15 +859,33 @@ async fn reset_configuration(
 // Visualization controller
 // ---------------------------------------------------------------------------
 
-/// `GET /Intros/ScanStatus` — whether an analysis pass is running
-/// (`ScheduledTaskSemaphore.IsBusy`: the scheduled detection, the Media
-/// Segment Scan or a season rescan).
+/// `GET /Intros/ScanStatus` — whether a scan is running, as 10.11's
+/// dashboard polls it. 12.0 removed the route (PR 983); it keeps answering,
+/// with the analysis queue's `IsRunning`: a pass in flight, or a manual scan
+/// or library pass pending.
 async fn scan_status(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<Json<ScanStatusResponse>, ApiError> {
     Ok(Json(ScanStatusResponse {
         is_running: state.intro_skipper_analysis.is_running(),
+    }))
+}
+
+/// `GET /Intros/ScanStatus/{SeasonId}` — the season's scan
+/// (`VisualizationController.GetScanStatus`, PR 983): whether any scan is
+/// running, whether the season's own manual scan is pending or running, and
+/// whether its most recent completed one failed. Any id answers.
+async fn season_scan_status(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<SeasonScanStatusResponse>, ApiError> {
+    let scan = state.intro_skipper_analysis.scan_status(season_id);
+    Ok(Json(SeasonScanStatusResponse {
+        is_running: scan.is_running,
+        is_queued: scan.is_queued,
+        failed: scan.failed,
     }))
 }
 
@@ -1238,22 +1268,49 @@ async fn update_analyzer_actions(
 
 /// `POST /Intros/ScanSeason/{SeriesId}/{SeasonId}` — rescan one season.
 ///
-/// Port of `VisualizationController.ScanSeason`: 409 when a pass is already
-/// running; otherwise, in the background, the season's segments and cache are
-/// erased and only that season is analysed again (202).
-/// 404 while the plugin is disabled, as the route of an unloaded plugin.
+/// Port of `VisualizationController.ScanSeason` (PR 978, PR 983): 202 once a
+/// manual scan is queued — the season's segments and cache are erased and
+/// only it analysed again, as its own pass once any pass in flight has
+/// finished. 404 unless the id is a movie (its own series) or a season of
+/// the series in the route, and while the plugin is disabled, as the route of
+/// an unloaded plugin.
 async fn scan_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if state.intro_skipper_analysis.rescan(season_id).await? {
-        Ok(StatusCode::ACCEPTED)
-    } else {
-        Err(ApiError::Conflict(
-            "A scan is already in progress.".to_owned(),
-        ))
+    if !season_of_series(&state, series_id, season_id).await? {
+        return Err(ApiError::NotFound(format!(
+            "season {season_id} of series {series_id}"
+        )));
     }
+    state.intro_skipper_analysis.rescan(season_id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Whether `season_id` is a season key under `series_id`
+/// (`SeasonResolver.ResolveDisplayed(seasonId)?.SeriesId == seriesId`): a
+/// movie, keyed and "seriesed" by its own id, or a season whose series the
+/// server knows.
+async fn season_of_series(
+    state: &AppState,
+    series_id: Uuid,
+    season_id: Uuid,
+) -> Result<bool, ApiError> {
+    let Some(item) = state.library.get_item_by_id(season_id).await? else {
+        return Ok(false);
+    };
+    Ok(match kind_of(&item) {
+        Some(BaseItemKind::Movie) => series_id == season_id,
+        Some(BaseItemKind::Season) => {
+            item.series_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(series_id)
+                && state.library.get_item_by_id(series_id).await?.is_some()
+        }
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,6 +1456,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(scan_season),
         )
         .route("/Intros/ScanStatus", get(scan_status))
+        .route("/Intros/ScanStatus/{SeasonId}", get(season_scan_status))
         .route(
             "/FileTransformation/RegisterTransformation",
             post(register_transformation),

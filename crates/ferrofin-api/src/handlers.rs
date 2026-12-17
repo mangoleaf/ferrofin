@@ -814,6 +814,7 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
     ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
     ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
+    ("get", "/Intros/ScanStatus/{SeasonId}", "intro-skipper"),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),

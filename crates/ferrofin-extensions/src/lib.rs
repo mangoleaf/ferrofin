@@ -68,7 +68,7 @@ pub struct ExtensionContext {
     /// The Intro Skipper's own store (segments, season state, disabled
     /// episodes), which detection writes and honours.
     pub intro_skipper: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
-    /// The Intro Skipper's run state (its one-pass latch, the automatic
+    /// The Intro Skipper's run state (its analysis queue, the automatic
     /// analysis), shared by its scheduled tasks and the routes' analysis
     /// handle.
     pub intro_skipper_runtime: Arc<intro_skipper::Runtime>,

@@ -392,12 +392,18 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     fn is_running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::SeqCst)
     }
-    async fn rescan(&self, season_id: Uuid) -> Result<bool, ServiceError> {
-        if self.running.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return Ok(false);
+    fn scan_status(&self, season_id: Uuid) -> ferrofin_traits::intro_skipper::ScanStatus {
+        ferrofin_traits::intro_skipper::ScanStatus {
+            is_running: self.is_running(),
+            is_queued: self.rescans.lock().unwrap().contains(&season_id),
+            failed: false,
         }
+    }
+    async fn rescan(&self, season_id: Uuid) -> Result<(), ServiceError> {
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.rescans.lock().unwrap().push(season_id);
-        Ok(true)
+        Ok(())
     }
     async fn erase_cache(
         &self,
@@ -421,7 +427,6 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     }
     // The routes never drive automatic analysis.
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
-    async fn task_completed(&self, _key: &str, _completed: bool) {}
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
     async fn support_bundle(
         &self,
@@ -487,26 +492,59 @@ fn with_analysis(analysis: &Arc<FakeAnalysis>) -> AppState {
     app.with_intro_skipper_analysis(Arc::clone(analysis) as _)
 }
 
-/// `ScanStatus` is the plugin's `ScheduledTaskSemaphore.IsBusy`, and
-/// `ScanSeason` takes it: 202 and a rescan of that season, or 409 while a pass
-/// runs.
+/// `ScanSeason` queues a manual scan (PR 983): 202, again while one runs
+/// (no 409), and 404 unless the id is a season of the series in the route or
+/// a movie under its own id (PR 978). Both status routes report it: 10.11's
+/// `ScanStatus` and 12.0's `ScanStatus/{SeasonId}`.
 #[tokio::test]
-async fn scan_season_takes_the_scan_lock_and_status_reports_it() {
+async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
+    let (app, _seg, series, season, _, movie) = with_season();
     let analysis = Arc::new(FakeAnalysis::default());
-    let (status, body) = send(with_analysis(&analysis), "GET", "/Intros/ScanStatus", "").await;
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    let (status, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, r#"{"isRunning":false}"#);
+    let season_status = format!("/Intros/ScanStatus/{season}");
+    let (status, body) = send(app.clone(), "GET", &season_status, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        r#"{"isRunning":false,"isQueued":false,"failed":false}"#
+    );
 
-    let (series, season) = (Uuid::new_v4(), Uuid::new_v4());
     let uri = format!("/Intros/ScanSeason/{series}/{season}");
-    let (status, _) = send(with_analysis(&analysis), "POST", &uri, "").await;
+    for _ in 0..2 {
+        let (status, _) = send(app.clone(), "POST", &uri, "").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        &format!("/Intros/ScanSeason/{movie}/{movie}"),
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(analysis.rescans.lock().unwrap().as_slice(), [season]);
+    assert_eq!(
+        analysis.rescans.lock().unwrap().as_slice(),
+        [season, season, movie]
+    );
 
-    let (_, body) = send(with_analysis(&analysis), "GET", "/Intros/ScanStatus", "").await;
+    let (_, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(body, r#"{"isRunning":true}"#);
-    let (status, _) = send(with_analysis(&analysis), "POST", &uri, "").await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, body) = send(app.clone(), "GET", &season_status, "").await;
+    assert_eq!(body, r#"{"isRunning":true,"isQueued":true,"failed":false}"#);
+
+    // Not a season of that series, a movie under another id, unknown ids.
+    for uri in [
+        format!("/Intros/ScanSeason/{movie}/{season}"),
+        format!("/Intros/ScanSeason/{series}/{movie}"),
+        format!("/Intros/ScanSeason/{series}/{}", Uuid::new_v4()),
+    ] {
+        let (status, _) = send(app.clone(), "POST", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert_eq!(analysis.rescans.lock().unwrap().len(), 3);
 }
 
 /// `eraseCache` erases the mode's cached fingerprints — only for
@@ -804,7 +842,10 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
             episode
         })
         .collect();
-    items.push(item(season, BaseItemKind::Season));
+    let mut season_item = item(season, BaseItemKind::Season);
+    season_item.series_id = Some(series.to_string());
+    items.push(season_item);
+    items.push(item(series, BaseItemKind::Series));
     items.push(item(movie, BaseItemKind::Movie));
     let app = build_app_over(
         Arc::new(ferrofin_api::test_support::ItemsLibrary(items)),
@@ -1251,6 +1292,7 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("DELETE", format!("/Intros/Show/{id}/{id}")),
         ("POST", format!("/Intros/ScanSeason/{id}/{id}")),
         ("GET", "/Intros/ScanStatus".to_owned()),
+        ("GET", format!("/Intros/ScanStatus/{id}")),
         (
             "POST",
             "/FileTransformation/RegisterTransformation".to_owned(),

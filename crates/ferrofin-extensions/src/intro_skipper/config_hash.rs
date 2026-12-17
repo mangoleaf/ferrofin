@@ -85,12 +85,16 @@ pub(super) fn analysis(
             c.maximum_intro_duration,
             adjustment(c),
         ),
-        // v3 with `minRegion` (PR 948): Chromaprint's minimum shared region
-        // for credits is `MinimumIntroDuration`, so it re-analyses credits.
+        // v3 with `minRegion` (PR 948). The credits pass reads neither
+        // `AnalysisPercent` (its window is the last `MaximumCreditsDuration`
+        // seconds, PR 885) nor `MinimumIntroDuration` (Chromaprint's credits
+        // minimum is `MinimumCreditsDuration`), so their tokens keep the
+        // defaults' literals (PR 1102 `9696ff5`): the default configuration
+        // keeps its hash.
         AnalysisMode::Credits => format!(
             "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
-             |pct={}|maxCredits={}|maxMovie={}|probe={}\
-             |minRegion={}\
+             |pct=25|maxCredits={}|maxMovie={}|probe={}\
+             |minRegion=15\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
              |bfalt={}|bfrefine={}|bfaltVersion=2{}{fingerprint}\
              |animePreview={}{}",
@@ -98,11 +102,9 @@ pub(super) fn analysis(
             c.chapter_analyzer_end_credits_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
-            c.analysis_percent,
             c.maximum_credits_duration,
             c.maximum_movie_credits_duration,
             b(c.probe_audio_duration),
-            c.minimum_intro_duration,
             c.minimum_credits_duration,
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
@@ -299,14 +301,15 @@ mod tests {
         analysis(c, mode, AnalyzerAction::Default, true)
     }
 
-    /// `TestAnalysisConfigHash` (PR 947/948): the settings named for one mode
-    /// that change another's result. `MinimumIntroDuration` is Chromaprint's
-    /// minimum region for credits too (recaps use a card's fixed 3 s), and
+    /// `TestAnalysisConfigHash` (PR 947/948, with PR 1102): the settings
+    /// named for one mode that change another's result.
+    /// `MinimumIntroDuration` changes only Introduction (recaps use a card's
+    /// fixed 3 s, credits `MinimumCreditsDuration`), and
     /// `AnimePreviewFromCreditsEnd` writes Preview segments while credits are
     /// analysed.
     #[rstest::rstest]
     #[case::intro_minimum_intro(AnalysisMode::Introduction, true)]
-    #[case::intro_minimum_credits(AnalysisMode::Credits, true)]
+    #[case::intro_minimum_credits(AnalysisMode::Credits, false)]
     #[case::intro_minimum_recap(AnalysisMode::Recap, false)]
     fn minimum_intro_duration_changes_the_modes_chromaprint_applies_it_to(
         #[case] mode: AnalysisMode,
@@ -389,6 +392,19 @@ mod tests {
                 AnalysisMode::Credits,
                 AnalyzerAction::BlackFrame,
                 true
+            )
+        );
+        // PR 1102: the credits pass reads neither the analysis percentage nor
+        // the intro minimum, so changing one does not rerun Credits.
+        assert_eq!(
+            default_action(&defaults, AnalysisMode::Credits),
+            default_action(&with(|c| c.analysis_percent = 40), AnalysisMode::Credits)
+        );
+        assert_eq!(
+            default_action(&defaults, AnalysisMode::Credits),
+            default_action(
+                &with(|c| c.minimum_intro_duration = 30),
+                AnalysisMode::Credits
             )
         );
         // The Preview hash carries the preview minimum; Credits does not.
