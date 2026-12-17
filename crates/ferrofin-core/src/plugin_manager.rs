@@ -340,6 +340,23 @@ fn stored_image(dir: &Path) -> Option<PathBuf> {
         .min()
 }
 
+/// Copies into the directory `to`, created when missing, each entry of the
+/// directory `from` it lacks, every file synced before it is in place; what
+/// `to` holds stays ([`FerrofinPluginManager::move_plugin_state`]).
+fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_missing(&entry.path(), &target)?;
+        } else if !target.try_exists()? {
+            ferrofin_util::file_helper::atomic_write(&target, &std::fs::read(entry.path())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// The image [`stored_image`] finds in `dir`, served from its file and typed
 /// by its extension, as `GetPluginImage` serves a manifest's `ImagePath`
 /// (`PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`).
@@ -663,6 +680,116 @@ impl FerrofinPluginManager {
             );
         }
         kept
+    }
+
+    /// Moves what `plugins_dir` stores for a compiled-in plugin under the id
+    /// `from` it had before to its id `to`: its directory (configuration,
+    /// private data, image) and its enabled flag in `state.json`. Run at boot,
+    /// before [`Self::new`] reads them.
+    ///
+    /// The previous version, serving beside this one during a rolling update,
+    /// keeps reading `from`, so this copies: a boot that finds `from` and no
+    /// `to` copies the directory whole (into `{to}.partial`, renamed once
+    /// complete, so an interrupted copy is made again) and the flag; a later
+    /// boot that finds both copies what only `from` holds (a `to` something
+    /// else made after a failed copy, or a file deleted from `to` since) and
+    /// removes `from`'s, and its flag once the directory is gone. What `to`
+    /// holds is never replaced. A failure is logged and the server starts.
+    ///
+    /// Returns whether `to` holds all `from` held, or there was nothing to
+    /// copy: until then nothing else may write `to`'s configuration, which a
+    /// later boot would keep over `from`'s.
+    #[must_use]
+    pub fn move_plugin_state(plugins_dir: &Path, from: Uuid, to: Uuid) -> bool {
+        let (old, new) = (
+            plugins_dir.join(from.to_string()),
+            plugins_dir.join(to.to_string()),
+        );
+        let moved = match (old.try_exists(), new.try_exists()) {
+            (Ok(false), _) => true,
+            (Ok(true), Ok(true)) => match copy_missing(&old, &new) {
+                Ok(()) => {
+                    match std::fs::remove_dir_all(&old) {
+                        Ok(()) => tracing::info!(
+                            path = %old.display(),
+                            "removed the plugin settings left under its previous id"
+                        ),
+                        Err(error) => tracing::warn!(
+                            path = %old.display(),
+                            %error,
+                            "could not remove the plugin settings left under its previous id; the next start tries again"
+                        ),
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        %error,
+                        "could not copy the plugin settings to the plugin's new id; the next start tries again"
+                    );
+                    false
+                }
+            },
+            (Ok(true), Ok(false)) => {
+                let partial = plugins_dir.join(format!("{to}.partial"));
+                let copied = match std::fs::remove_dir_all(&partial) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => {
+                        copy_missing(&old, &partial).and_then(|()| std::fs::rename(&partial, &new))
+                    }
+                };
+                match copied {
+                    Ok(()) => tracing::info!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        "copied the plugin settings to the plugin's new id"
+                    ),
+                    Err(ref error) => tracing::warn!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        %error,
+                        "could not copy the plugin settings to the plugin's new id; it starts at its defaults and the next start tries again"
+                    ),
+                }
+                copied.is_ok()
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(
+                    from = %old.display(),
+                    to = %new.display(),
+                    %error,
+                    "could not check the plugin settings under its previous id; the next start tries again"
+                );
+                false
+            }
+        };
+        let Some(mut state) = std::fs::read(plugins_dir.join("state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
+        else {
+            return moved;
+        };
+        // The previous version saves `state.json` from its own copy, which can
+        // drop `to`'s key: the next start copies it again.
+        let old_gone = old.try_exists().is_ok_and(|exists| !exists);
+        let (from, to) = (from.to_string(), to.to_string());
+        match (
+            state.enabled.get(&from).copied(),
+            state.enabled.contains_key(&to),
+        ) {
+            (Some(enabled), false) => state.enabled.insert(to, enabled),
+            (Some(_), true) if old_gone => state.enabled.remove(&from),
+            _ => return moved,
+        };
+        if let Err(error) = Self::write_state(plugins_dir, &state) {
+            tracing::warn!(
+                %error,
+                "could not save the plugin's enabled flag under its new id; the next start tries again"
+            );
+        }
+        moved
     }
 
     /// A manager with no plugins — the null shape used before any plugin is wired.
@@ -2289,6 +2416,7 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     mod delete_on_startup;
+    mod plugin_id_move;
     mod repository_images;
 
     use super::{

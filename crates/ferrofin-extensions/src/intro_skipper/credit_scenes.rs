@@ -1148,7 +1148,8 @@ mod tests {
         #[case] expected: &[(f64, f64)],
         #[case] last_only: bool,
     ) {
-        let frames = crate::ffmpeg::parse_black_frames(raw);
+        let blackframe = crate::ffmpeg::FilterInstance::new("blackframe@TOKEN".to_owned());
+        let frames = crate::ffmpeg::parse_black_frames(raw, &blackframe);
         assert_eq!(normalize_threshold(&frames, 85), thresholds);
         let scenes: Vec<(f64, f64)> = credit_scenes(&frames, thresholds, 15, true)
             .iter()

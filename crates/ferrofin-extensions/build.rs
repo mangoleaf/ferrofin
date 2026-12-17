@@ -35,7 +35,7 @@ const INTRO_SKIPPER_ASSETS: &[&str] = &["configPage.html", "introskipper.js", "i
 const FILE_TRANSFORMATION_REPO: &str =
     "https://github.com/IAmParadox27/jellyfin-plugin-file-transformation.git";
 /// The pinned revision its vendored settings page is copied from.
-const FILE_TRANSFORMATION_REV: &str = "f4f01c361343c63b51fe7a69c6ea0625c4ad1852";
+const FILE_TRANSFORMATION_REV: &str = "2dd4279bc7aedd082de0639278f9142ead229a52";
 /// Its dashboard assets — one static page, no web build step.
 const FILE_TRANSFORMATION_ASSETS: &[&str] = &["config.html"];
 
