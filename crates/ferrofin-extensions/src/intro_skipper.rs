@@ -366,9 +366,9 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         if ids.is_empty() {
             return Ok(intro_store::ExcludedClear::default());
         }
-        let removed_segments = self.actions.delete_items(&ids).await?;
-        // Out of every season's analysed lists, as upstream edits each state.
-        self.actions.remove_episode_ids(None, None, &ids).await?;
+        // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
+        // out of every season's analysed lists, together.
+        let removed_segments = self.actions.forget_items(&ids).await?;
         let removed_cache_entries = self.erase_cache_files(Some(&ids), None).await?;
         if config.update_media_segments {
             for &item_id in &ids {
@@ -1091,12 +1091,9 @@ impl DetectSegmentsTask {
             return;
         };
         let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
-        if let Err(err) = self.actions.delete_items(&ids).await {
+        // 12.0's `EraseItemsAsync`: user segments stay (PR 1091).
+        if let Err(err) = self.actions.forget_items(&ids).await {
             tracing::error!(%err, %season_id, "intro skipper: could not erase the season to rescan");
-            return;
-        }
-        if let Err(err) = self.actions.clear_episode_ids(season_id, None).await {
-            tracing::error!(%err, %season_id, "intro skipper: could not reset the season to rescan");
             return;
         }
         if let Err(err) = self.erase_cache_files(Some(&ids), None).await {
@@ -2274,9 +2271,10 @@ mod tests {
         assert_eq!(h.actions.segments(EP_A).await.expect("read").len(), 1);
     }
 
-    /// `ScanSeason`: the season is erased (segments + cache) and analysed again
-    /// in the background under the scan lock; a second request while it runs
-    /// is refused.
+    /// `ScanSeason`: the season's automatic segments and cache are erased and
+    /// it is analysed again in the background under the scan lock; a second
+    /// request while it runs is refused. A user's segment stays (12.0, PR
+    /// 1091).
     #[tokio::test]
     async fn a_rescan_erases_then_reanalyses_the_season() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -2285,7 +2283,6 @@ mod tests {
             .await
             .expect("detect");
         let calls = h.calls.load(Ordering::SeqCst);
-        // A user edit is erased too: the rescan starts the season over.
         h.actions
             .update_timestamp(StoredSegment {
                 item_id: EP_A,
@@ -2324,7 +2321,7 @@ mod tests {
             .map(|s| s.mode)
             .collect();
         assert!(
-            modes.contains(&WireMode::Introduction) && !modes.contains(&WireMode::Recap),
+            modes.contains(&WireMode::Introduction) && modes.contains(&WireMode::Recap),
             "{modes:?}"
         );
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
@@ -2689,7 +2686,8 @@ mod tests {
     }
 
     /// `ClearExcludedTimestampsAsync`: the items the exclusion policy now
-    /// matches lose their stored segments and cache, and are republished.
+    /// matches lose their automatic segments and cache, and are republished;
+    /// a user's segment stays and is not counted (12.0, PR 1091).
     #[tokio::test]
     async fn clearing_excluded_items_removes_their_data() {
         // Detect first, then exclude the series.
@@ -2702,19 +2700,36 @@ mod tests {
             h.task.clear_excluded().await.expect("nothing excluded"),
             intro_store::ExcludedClear::default()
         );
-        let segments = h.actions.stored_item_ids().await.expect("ids").len();
+        let segments = h.actions.segments_of(&[EP_A, EP_B]).await.expect("read");
+        let automatic: usize = segments.values().map(Vec::len).sum();
         let cache = cache_files(&h, EP_A).len() + cache_files(&h, EP_B).len();
-        assert!(segments == 2 && cache > 0);
+        assert!(segments.len() == 2 && cache > 0);
+        let user = StoredSegment {
+            item_id: EP_B,
+            mode: WireMode::Recap,
+            start: 0.0,
+            end: 5.0,
+            is_user_provided: true,
+            config_hash: String::new(),
+        };
+        h.actions
+            .update_timestamp(user.clone())
+            .await
+            .expect("store");
         let excluding = configured(&h, r#"{"SeriesExclusions":["show"]}"#);
         let cleared = excluding.clear_excluded().await.expect("clear");
         assert_eq!(cleared.affected_items, 2);
-        assert!(cleared.removed_segments >= 2);
+        assert_eq!(
+            usize::try_from(cleared.removed_segments).unwrap(),
+            automatic
+        );
         assert_eq!(
             usize::try_from(cleared.removed_cache_entries).unwrap(),
             cache
         );
-        let stored_item_ids = h.actions.stored_item_ids().await.expect("ids");
-        assert!(stored_item_ids.is_empty(), "{stored_item_ids:?}");
+        let left = h.actions.segments(EP_A).await.expect("read");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(h.actions.segments(EP_B).await.expect("read"), [user]);
         assert!(
             intros_of(&h.segments, EP_A).await.is_empty(),
             "republished as empty"

@@ -197,9 +197,11 @@ fn seconds_to_ticks(seconds: f64) -> i64 {
 }
 
 /// `MediaSegmentRefreshService.RefreshAsync`: replaces the plugin's published
-/// segments of `item_id` with what the store holds (none for an excluded
-/// episode). Upstream's `RunSegmentPluginProviders(overwrite)` deletes every
-/// provider's rows of the item and re-runs the external providers; Ferrofin's
+/// segments of `item_id` with what the store serves
+/// ([`IntroSkipperStore::segments_unless_excluded`]: only the user-provided
+/// ones of a disabled item). Upstream's
+/// `RunSegmentPluginProviders(overwrite)` deletes every provider's rows of
+/// the item and re-runs the external providers; Ferrofin's
 /// other segment writers (WASM plugins) manage their own rows, so only the
 /// plugin's rows are replaced, with one `replace_producer_segments` call: the
 /// real manager runs it as one transaction (upstream's delete and inserts are
@@ -276,8 +278,9 @@ pub trait IntroSkipperStore: Send + Sync {
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<StoredSegment>>, ServiceError>;
 
-    /// The item's segments, or none when it is a disabled episode
-    /// (`GetSegmentsUnlessExcludedAsync`).
+    /// The item's segments as served to clients: its automatic ones are
+    /// withheld while it is disabled, its user-provided ones always pass
+    /// (12.0's `GetServableSegmentsAsync`).
     async fn segments_unless_excluded(
         &self,
         item_id: Uuid,
@@ -292,19 +295,29 @@ pub trait IntroSkipperStore: Send + Sync {
         range: Option<(f64, f64)>,
     ) -> Result<u64, ServiceError>;
 
-    /// Deletes every segment of `mode`, on every item (`ResetIntroTimestamps`);
-    /// how many went.
-    async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError>;
+    /// Deletes every automatic segment of `mode`, on every item, and empties
+    /// the mode's analysed lists in every season, together, so the next pass
+    /// detects them again (12.0's `DeleteSegmentsByModeAsync`). User-provided
+    /// segments stay; the items that keep one of `mode`, which settles the
+    /// mode for them.
+    async fn delete_mode(&self, mode: AnalysisMode) -> Result<Vec<Uuid>, ServiceError>;
 
-    /// Deletes every segment of the items (`DeleteTimestampsAsync`); how many
-    /// went.
+    /// Deletes every segment of the items, user-provided too: only for items
+    /// the server no longer knows (12.0's `ForgetItemsAsync`, the clean
+    /// task); how many went.
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError>;
 
     /// The season's episodes excluded from media-segment output
     /// (`GetMediaSegmentExcludedEpisodeIdsAsync`).
     async fn excluded_episodes(&self, season_id: Uuid) -> Result<HashSet<Uuid>, ServiceError>;
 
-    /// Excludes (or re-includes) an episode (`SetMediaSegmentExcludedAsync`).
+    /// Which of `item_ids` are disabled, under any season
+    /// (12.0's `GetDisabledItemIdsAsync`).
+    async fn disabled_items(&self, item_ids: &[Uuid]) -> Result<HashSet<Uuid>, ServiceError>;
+
+    /// Disables an item under `season_id` (a movie under its own id), or
+    /// enables it again, under every season (`SetMediaSegmentExcludedAsync`;
+    /// 12.0 keys a disabled item by its id alone).
     async fn set_excluded(
         &self,
         season_id: Uuid,
@@ -378,9 +391,10 @@ pub trait IntroSkipperStore: Send + Sync {
 
     /// Deletes the items' automatic segments and drops them from every
     /// season's analysed lists, together, so the next pass analyses them
-    /// again; user-provided segments stay. Used when an item's file changed;
-    /// upstream's plugin keeps the old analysis.
-    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<(), ServiceError>;
+    /// again; user-provided segments stay (12.0's `EraseItemsAsync`: the
+    /// season, movie and Clear Excluded erases, a rescan, and a changed
+    /// file). How many segments went.
+    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError>;
 
     /// Deletes every segment that is not valid (`End <= 0`) — what upstream's
     /// `RebuildDatabaseAsync` leaves behind when it restores its backup; how
@@ -690,17 +704,14 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         item_id: Uuid,
     ) -> Result<Vec<StoredSegment>, ServiceError> {
         let memory = self.lock()?;
-        if memory
+        let disabled = memory
             .disabled
             .iter()
-            .any(|(_, episode)| *episode == item_id)
-        {
-            return Ok(Vec::new());
-        }
+            .any(|(_, episode)| *episode == item_id);
         Ok(memory
             .segments
             .iter()
-            .filter(|s| s.item_id == item_id)
+            .filter(|s| s.item_id == item_id && (s.is_user_provided || !disabled))
             .cloned()
             .collect())
     }
@@ -727,11 +738,25 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok((before - memory.segments.len()) as u64)
     }
 
-    async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError> {
+    async fn delete_mode(&self, mode: AnalysisMode) -> Result<Vec<Uuid>, ServiceError> {
         let mut memory = self.lock()?;
-        let before = memory.segments.len();
-        memory.segments.retain(|s| s.mode != mode);
-        Ok((before - memory.segments.len()) as u64)
+        memory
+            .segments
+            .retain(|s| s.mode != mode || s.is_user_provided);
+        for ((_, state_mode), state) in &mut memory.states {
+            if *state_mode == mode {
+                state.episode_ids.clear();
+            }
+        }
+        let mut kept: Vec<Uuid> = memory
+            .segments
+            .iter()
+            .filter(|s| s.mode == mode)
+            .map(|s| s.item_id)
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        Ok(kept)
     }
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
@@ -751,6 +776,16 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .collect())
     }
 
+    async fn disabled_items(&self, item_ids: &[Uuid]) -> Result<HashSet<Uuid>, ServiceError> {
+        Ok(self
+            .lock()?
+            .disabled
+            .iter()
+            .map(|(_, item)| *item)
+            .filter(|item| item_ids.contains(item))
+            .collect())
+    }
+
     async fn set_excluded(
         &self,
         season_id: Uuid,
@@ -761,7 +796,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         if excluded {
             memory.disabled.insert((season_id, episode_id));
         } else {
-            memory.disabled.remove(&(season_id, episode_id));
+            memory.disabled.retain(|(_, item)| *item != episode_id);
         }
         Ok(())
     }
@@ -889,15 +924,17 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(())
     }
 
-    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<(), ServiceError> {
+    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
         let mut memory = self.lock()?;
+        let before = memory.segments.len();
         memory
             .segments
             .retain(|s| s.is_user_provided || !item_ids.contains(&s.item_id));
+        let removed = (before - memory.segments.len()) as u64;
         for state in memory.states.values_mut() {
             state.episode_ids.retain(|id| !item_ids.contains(id));
         }
-        Ok(())
+        Ok(removed)
     }
 }
 
@@ -994,15 +1031,28 @@ mod tests {
                 .await
                 .unwrap()
         );
+        store
+            .update_timestamp(seg(AnalysisMode::Credits, 900.0, 960.0, true))
+            .await
+            .unwrap();
         store.set_excluded(season, item, true).await.unwrap();
-        let segments_unless_excluded = store.segments_unless_excluded(item).await.unwrap();
-        assert!(
-            segments_unless_excluded.is_empty(),
-            "{segments_unless_excluded:?}"
+        // A disabled item serves only what a user entered.
+        let served = store.segments_unless_excluded(item).await.unwrap();
+        assert_eq!(served, [seg(AnalysisMode::Credits, 900.0, 960.0, true)]);
+        assert_eq!(store.segments(item).await.unwrap().len(), 2);
+        assert_eq!(
+            store.disabled_items(&[item, season]).await.unwrap(),
+            HashSet::from([item])
         );
-        assert_eq!(store.segments(item).await.unwrap().len(), 1);
+        // Enabling clears it under every season.
+        store
+            .set_excluded(Uuid::from_u128(8), item, true)
+            .await
+            .unwrap();
         store.set_excluded(season, item, false).await.unwrap();
-        assert_eq!(store.segments_unless_excluded(item).await.unwrap().len(), 1);
+        let disabled = store.disabled_items(&[item]).await.unwrap();
+        assert!(disabled.is_empty(), "{disabled:?}");
+        assert_eq!(store.segments_unless_excluded(item).await.unwrap().len(), 2);
         assert_eq!(
             store
                 .delete_timestamp(item, AnalysisMode::Commercial, None)
@@ -1010,9 +1060,20 @@ mod tests {
                 .unwrap(),
             0
         );
+        // A mode erase keeps user input and reopens the mode's lists.
+        store
+            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h")
+            .await
+            .unwrap();
+        let kept = store.delete_mode(AnalysisMode::Introduction).await.unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(
-            store.delete_mode(AnalysisMode::Introduction).await.unwrap(),
-            1
+            store.delete_mode(AnalysisMode::Credits).await.unwrap(),
+            [item]
         );
+        assert_eq!(store.segments(item).await.unwrap().len(), 1);
+        let states = store.season_states(season).await.unwrap();
+        let listed = &states[&AnalysisMode::Credits].episode_ids;
+        assert!(listed.is_empty(), "{listed:?}");
     }
 }

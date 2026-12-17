@@ -63,6 +63,17 @@ compare with.
   (`Entrypoint`) and `AnalyzeAgain`, `MediaSegmentsFirstEpisodeFilter`, the task
   identities and the support bundle. The upstream xUnit suites are
   transliterated beside the code they test.
+- Ported from `12.0` ahead of the pin (`e29a760`; the milestone's D5 re-bases
+  the port on it, and the pin moves with the settings page): every erase (a
+  mode, a season or movie, Clear Excluded, a season rescan) deletes automatic
+  segments only and keeps what a user entered (PR 1091); a mode erase empties
+  the mode's analysed lists with its segments, so the next pass detects it
+  again; a disabled item still serves its user-provided segments (`1390a29`,
+  `GetServableSegmentsAsync`); the editor's delete of another provider's
+  segment leaves the plugin's own (`8d2b7a5`); and disabled items through
+  `GET /Intros/DisabledItems/{SeasonId}` and
+  `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
+  `/Intros/DisabledEpisodes/*` routes keep answering over the same flags.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -109,6 +120,15 @@ compare with.
     detection keeps the end; an invalid or runaway chapter pattern matches
     nothing, reported once per pattern (upstream fails the pass); a negative
     adjustment window is logged once, not per segment.
+  - **Disabled items:** the flag is kept with the item's season, as 10.11's
+    `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
+    it by the item alone: `PUT` stores it under the item's season, `DELETE`
+    and a re-include clear it under every season, and the served segments and
+    `GET /Intros/DisabledItems` ask by item. A toggle republishes the item at once, even with
+    `UpdateMediaSegments` off, as 10.11's route did; 12.0 journals it and
+    answers `202` until the setting is turned on (there is no journal here).
+    `GET /Intros/DisabledItems/{SeasonId}` reads the episodes
+    `GET /Intros/Show/{SeriesId}/{SeasonId}` lists.
   - **Concurrency:** the clean task holds the one-pass latch (upstream takes no
     lock and can delete segments a concurrent pass just stored).
   - **Automatic analysis:** library changes arrive through the event bus (D8),

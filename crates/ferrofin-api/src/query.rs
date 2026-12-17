@@ -647,12 +647,18 @@ pub(crate) mod tests {
             }
         }
         // The ported plugins' routes outside the contract that are not a GET
-        // (LDAP-Auth's) all take a body; a GET (JavaScript Injector's) takes
-        // none. Single Sign-On is Ferrofin's own: it has no ASP.NET binder to
-        // copy, so its body files no parameter entry.
-        for (method, path, _) in crate::handlers::PLUGIN_ROUTES
-            .iter()
-            .filter(|(method, _, plugin)| *method != "get" && *plugin != "sso")
+        // (LDAP-Auth's) take a body, but Intro Skipper's `DisabledItems`
+        // writes, whose actions bind only the route; a GET (JavaScript
+        // Injector's) takes none. Single Sign-On is Ferrofin's own: it has no
+        // ASP.NET binder to copy, so its body files no parameter entry.
+        for (method, path, _) in
+            crate::handlers::PLUGIN_ROUTES
+                .iter()
+                .filter(|(method, path, plugin)| {
+                    *method != "get"
+                        && *plugin != "sso"
+                        && *path != "/Intros/DisabledItems/{ItemId}"
+                })
         {
             let operation = format!("{} {path}", method.to_ascii_uppercase());
             if !rows.contains(&shape_of(&operation)) {
