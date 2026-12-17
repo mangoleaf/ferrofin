@@ -3,6 +3,7 @@
 //! Library-backed routes (timestamps, season episodes) are exercised end-to-end
 //! against a running server; here we drive the rest through a fake `AppState`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use ferrofin_model::tasks::{TaskInfo, TaskState};
 use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::intro_skipper::DisplayedSeason;
 use ferrofin_traits::media_segments::{MediaSegmentManager, MediaSegmentProviderInfo};
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
 use ferrofin_traits::system::ServerApplicationPaths;
@@ -393,6 +395,35 @@ struct FakeAnalysis {
     cleared: Mutex<Vec<bool>>,
     /// `UpdateMediaSegments` turned off.
     publish_off: bool,
+    /// What the dashboard shows under each known season key.
+    displayed: Mutex<HashMap<Uuid, DisplayedSeason>>,
+}
+
+impl FakeAnalysis {
+    /// One that shows `season` of `series` with its `episodes` (all
+    /// analysed), and `movie` as its own season.
+    fn of_season(series: Uuid, season: Uuid, episodes: [Uuid; 2], movie: Uuid) -> Self {
+        let analysis = Self::default();
+        analysis.displayed.lock().unwrap().extend([
+            (
+                season,
+                DisplayedSeason {
+                    series_id: series,
+                    shown: episodes.iter().map(|&id| (id, "item".to_owned())).collect(),
+                    episodes: episodes.to_vec(),
+                },
+            ),
+            (
+                movie,
+                DisplayedSeason {
+                    series_id: movie,
+                    shown: vec![(movie, "item".to_owned())],
+                    episodes: vec![movie],
+                },
+            ),
+        ]);
+        analysis
+    }
 }
 
 #[async_trait]
@@ -474,6 +505,9 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         false
     }
+    async fn displayed_season(&self, key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
+        Ok(self.displayed.lock().unwrap().get(&key).cloned())
+    }
 }
 
 /// `ExcludedTimestamps/Clear` answers the dashboard's PascalCase counts.
@@ -518,8 +552,8 @@ fn with_analysis(analysis: &Arc<FakeAnalysis>) -> AppState {
 /// `ScanStatus` and 12.0's `ScanStatus/{SeasonId}`.
 #[tokio::test]
 async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
-    let (app, _seg, series, season, _, movie) = with_season();
-    let analysis = Arc::new(FakeAnalysis::default());
+    let (app, _seg, series, season, episodes, movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, episodes, movie));
     let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
     let (status, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(status, StatusCode::OK);
@@ -567,8 +601,125 @@ async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
     assert_eq!(analysis.rescans.lock().unwrap().len(), 3);
 }
 
+/// [`with_season`]'s app, whose analysis shows `a` and `b` under the season
+/// but analyses `a` only (`b` virtual, unprobed or excluded), and knows an
+/// `empty` season of the series. Each episode holds a Credits segment.
+/// `(app, series, season, empty, movie, [a, b])`.
+async fn shown_season() -> (AppState, Uuid, Uuid, Uuid, Uuid, [Uuid; 2]) {
+    let (app, _seg, series, season, [a, b], movie) = with_season();
+    let empty = Uuid::from_u128(0x75);
+    let analysis = FakeAnalysis::of_season(series, season, [a, b], movie);
+    {
+        let mut displayed = analysis.displayed.lock().unwrap();
+        displayed.get_mut(&season).unwrap().episodes = vec![a];
+        displayed.insert(
+            empty,
+            DisplayedSeason {
+                series_id: series,
+                ..DisplayedSeason::default()
+            },
+        );
+    }
+    let app = app.with_intro_skipper_analysis(Arc::new(analysis));
+    for item in [a, b] {
+        app.intro_skipper
+            .update_timestamp(stored(item, Mode::Credits, 900.0, 960.0))
+            .await
+            .unwrap();
+    }
+    (app, series, season, empty, movie, [a, b])
+}
+
+/// 12.0's `GetSeasonEpisodes` (PR 978) lists the season the dashboard shows
+/// (`ResolveDisplayed`), 404 unless the id is a season of the series in the
+/// route or a movie under its own id; a known season with nothing to show
+/// is an empty list. `EraseSeasonAsync` has the same 404s, and
+/// `AnalyzerActions` knows the same keys (`IsKnownKey`).
+#[tokio::test]
+async fn show_lists_the_season_the_dashboard_shows() {
+    let (app, series, season, empty, movie, [a, b]) = shown_season().await;
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await }
+    };
+    let listed = |ids: &[Uuid]| {
+        let items: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"Id":"{}","Name":"item"}}"#, id.simple()))
+            .collect();
+        (StatusCode::OK, format!("[{}]", items.join(",")))
+    };
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{season}")).await,
+        listed(&[a, b])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{empty}")).await,
+        listed(&[])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{movie}/{movie}")).await,
+        listed(&[movie])
+    );
+    for (method, uri) in [
+        ("GET", format!("/Intros/Show/{movie}/{season}")),
+        ("GET", format!("/Intros/Show/{series}/{movie}")),
+        ("GET", format!("/Intros/Show/{series}/{a}")),
+        ("GET", format!("/Intros/Show/{series}/{}", Uuid::new_v4())),
+        (
+            "DELETE",
+            format!("/Intros/Show/{}/{season}", Uuid::new_v4()),
+        ),
+        (
+            "DELETE",
+            format!("/Intros/Show/{series}/{}", Uuid::new_v4()),
+        ),
+        ("GET", format!("/Intros/AnalyzerActions/{}", Uuid::new_v4())),
+    ] {
+        let (status, _) = send(app.clone(), method, &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    for key in [season, empty, movie] {
+        let (status, _) = get(format!("/Intros/AnalyzerActions/{key}")).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+    }
+}
+
+/// 12.0's `EraseSeasonAsync` (PR 978) erases the episodes the analysis takes
+/// among those shown, and a known season with nothing to erase is a no-op;
+/// `DisabledItems` filters the episodes shown.
+#[tokio::test]
+async fn show_erases_only_what_the_analysis_takes() {
+    let (app, series, season, empty, _movie, [a, b]) = shown_season().await;
+    for key in [empty, season] {
+        let uri = format!("/Intros/Show/{series}/{key}");
+        let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap(), []);
+    assert_eq!(
+        app.intro_skipper.segments(b).await.unwrap().len(),
+        1,
+        "not analysed, kept"
+    );
+    app.intro_skipper
+        .set_excluded(season, b, true)
+        .await
+        .unwrap();
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await.1 }
+    };
+    assert_eq!(
+        get(format!("/Intros/DisabledItems/{season}")).await,
+        format!(r#"["{}"]"#, b.simple())
+    );
+    assert_eq!(get(format!("/Intros/DisabledItems/{empty}")).await, "[]");
+}
+
 /// `GET`/`POST /Intros/AnalysisOverrides` (PR 994, PR 995, PR 1180): 404
-/// unless the id is a season key (a season with episodes, or a movie), 400
+/// unless the id is a season key (`IsKnownKey`: a season of a known series,
+/// or a movie), 400
 /// for a percentage outside 1–50 or a length limit under 1; a saved season
 /// reads its overrides back, null members left out, and no other season's
 /// change; a save without a preview choice keeps the stored one; before the
@@ -980,7 +1131,10 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
         }),
         Arc::new(MemConfig::default()),
         Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
-    );
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series, season, episodes, movie,
+    )));
     (app, seg, series, season, episodes, movie)
 }
 

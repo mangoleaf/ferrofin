@@ -1981,6 +1981,13 @@ impl DetectSegmentsTask {
             hash.clone_into(&mut item.config_hash);
         }
         if mode == Mode::Credits {
+            // `SetCreditsWindowsAsync`: every item of the season, settled
+            // ones too, since the comparison reads their cached prints under
+            // the same window.
+            for item in items.iter_mut() {
+                super::queue::set_credits_window(self.ffmpeg.as_ref(), &mut item.entry, config)
+                    .await;
+            }
             // The season derives its previews from the credits end, so
             // credits keep the tail a short preview needs.
             let derives_preview = season.preview_from_credits_end;

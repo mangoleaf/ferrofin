@@ -332,6 +332,7 @@ fn detector(cx: &ExtensionContext) -> DetectSegmentsTask {
         virtual_folders: Arc::clone(&cx.virtual_folders),
         chapters: Arc::clone(&cx.chapters),
         localization: Arc::clone(&cx.localization),
+        server_config: Arc::clone(&cx.server_config),
     }
 }
 
@@ -404,6 +405,18 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         self.hides_intros(item_id).await
     }
 
+    async fn displayed_season(
+        &self,
+        key: Uuid,
+    ) -> Result<Option<intro_store::DisplayedSeason>, ServiceError> {
+        self.displayed(key).await
+    }
+
+    async fn is_known_season(&self, key: Uuid) -> Result<bool, ServiceError> {
+        let folders = self.virtual_folders.get_virtual_folders().await?;
+        queue::is_known_key(self.library.as_ref(), &folders, key).await
+    }
+
     async fn legacy_preview_from_credits_end(&self, season_id: Uuid) -> bool {
         self.legacy_preview_from_credits_end(season_id).await
     }
@@ -430,9 +443,8 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         let config = self.load_config().await;
         // `GetExcludedInventoryAsync`: the queue with the excluded items in.
         let mut ids: Vec<Uuid> = self
-            .queue_unprobed(&config)
+            .queue(&config, None)
             .await?
-            .0
             .into_iter()
             .flat_map(|(_, entries)| entries)
             .filter(|e| e.is_excluded)
@@ -973,6 +985,9 @@ struct DetectSegmentsTask {
     chapters: Arc<dyn ferrofin_traits::chapters::ChapterManager>,
     /// The server's `ChapterNameValue`, for untitled embedded chapters.
     localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
+    /// The server's `DisplaySpecialsWithinSeasons`, which decides what the
+    /// dashboard shows under a season.
+    server_config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
 }
 
 #[allow(clippy::unnecessary_literal_bound)]
@@ -1075,47 +1090,51 @@ impl DetectSegmentsTask {
         unknown
     }
 
-    /// The whole [`Self::queue`] for a caller that reads only its ids,
-    /// exclusion flags and seasons: built without `ProbeAudioDuration`, whose
-    /// ffprobe per entry moves only the credits windows. Upstream probes here
-    /// too.
-    async fn queue_unprobed(
-        &self,
-        config: &IntroSkipperConfig,
-    ) -> Result<(queue::Queue, usize), ServiceError> {
-        let config = IntroSkipperConfig {
-            probe_audio_duration: false,
-            ..config.clone()
-        };
-        self.inventory(&config, None).await
-    }
-
-    /// The queue (`QueueManager.GetMediaItems(includeExcluded: true)`): every
-    /// entry, excluded ones flagged; with `only`, just those seasons (and
-    /// movies), as `AnalyzeItemsAsync(seasonsToAnalyze)` filters it.
+    /// The queue (`SeasonResolver.ResolveLibrary(includeExcluded: true)`):
+    /// every entry, excluded ones flagged; with `scope`, just the seasons (and
+    /// movies) keyed by or holding one of its ids, as `SeasonsInScope`
+    /// filters a scoped pass.
     async fn queue(
         &self,
         config: &IntroSkipperConfig,
-        only: Option<&HashSet<Uuid>>,
+        scope: Option<&HashSet<Uuid>>,
     ) -> Result<queue::Queue, ServiceError> {
-        Ok(self.inventory(config, only).await?.0)
+        Ok(self.inventory(config, scope).await?.0)
     }
 
-    /// [`Self::queue`] (`GetMediaInventory`), with how many items it could
-    /// not queue for want of a path ([`queue::build`]).
+    /// [`Self::queue`], with how many items it could not queue for want of a
+    /// path ([`queue::build`]).
     async fn inventory(
         &self,
         config: &IntroSkipperConfig,
-        only: Option<&HashSet<Uuid>>,
+        scope: Option<&HashSet<Uuid>>,
     ) -> Result<(queue::Queue, usize), ServiceError> {
         let folders = self.virtual_folders.get_virtual_folders().await?;
-        queue::build(
+        queue::build(self.library.as_ref(), &folders, config, true, scope).await
+    }
+
+    /// `SeasonResolver.ResolveDisplayed` ([`queue::displayed`]), with the
+    /// server's `DisplaySpecialsWithinSeasons` (Jellyfin's default, on, when
+    /// the server configuration cannot be read).
+    async fn displayed(
+        &self,
+        key: Uuid,
+    ) -> Result<Option<intro_store::DisplayedSeason>, ServiceError> {
+        let specials_within_seasons = match self.server_config.configuration().await {
+            Ok(config) => config.display_specials_within_seasons,
+            Err(err) => {
+                tracing::warn!(%err, "intro skipper: server configuration unreadable; specials are shown within seasons");
+                true
+            }
+        };
+        let folders = self.virtual_folders.get_virtual_folders().await?;
+        let config = self.load_config().await;
+        queue::displayed(
             self.library.as_ref(),
-            self.ffmpeg.as_ref(),
             &folders,
-            config,
-            true,
-            only,
+            &config,
+            specials_within_seasons,
+            key,
         )
         .await
     }
@@ -1219,8 +1238,7 @@ impl DetectSegmentsTask {
     /// The seasons (with an anime episode) of every library, the ones the
     /// plugin is disabled in included, or `None` while an item cannot be
     /// queued for want of a path (`ResolveLibrary(includeExcluded: true,
-    /// includePluginDisabled: true, countUnresolvedItems: true)`). No audio
-    /// is probed: only the categories are read.
+    /// includePluginDisabled: true, countUnresolvedItems: true)`).
     async fn legacy_preview_seasons(
         &self,
         config: &IntroSkipperConfig,
@@ -1234,19 +1252,8 @@ impl DetectSegmentsTask {
                 .disabled_media_segment_providers
                 .retain(|p| p != queue::PLUGIN_NAME);
         }
-        let config = IntroSkipperConfig {
-            probe_audio_duration: false,
-            ..config.clone()
-        };
-        let (queue, missing) = queue::build(
-            self.library.as_ref(),
-            self.ffmpeg.as_ref(),
-            &folders,
-            &config,
-            true,
-            None,
-        )
-        .await?;
+        let (queue, missing) =
+            queue::build(self.library.as_ref(), &folders, config, true, None).await?;
         // shortcut: an episode with no season yet is skipped by the queue,
         // not counted here as upstream's `HasUnresolvedItems` does; its season
         // reads as not deriving if it first appears after the copy.
@@ -1381,7 +1388,7 @@ impl DetectSegmentsTask {
     pub(super) async fn clean_cache(&self) -> Result<(), ServiceError> {
         let config = self.load_config().await;
         // Excluded items keep their state: only leaving a library is stale.
-        let (queue, missing) = self.queue_unprobed(&config).await?;
+        let (queue, missing) = self.inventory(&config, None).await?;
         if missing > 0 {
             tracing::warn!(
                 items = missing,
@@ -1466,43 +1473,36 @@ impl DetectSegmentsTask {
     }
 
     /// A manual scan's pass (`AnalysisScheduler.RunScanAsync`): the season is
-    /// resolved now, its queued (not excluded) items' automatic segments and
-    /// cache erased and republished (`EraseItemsAsync(eraseCache: true)`),
-    /// then only it analysed (`AnalyzeItemsAsync(itemIds, manualScan: true)`),
-    /// Season 0 included while `AnalyzeSeasonZero` is off (PR 1106). An
-    /// inconclusive Chromaprint check fails it before the erase, which keeps
-    /// the season's analysis (PR 1208); so does a failed erase, and a season
-    /// that fails to analyse fails it (PR 1111). A key that no longer
-    /// resolves to queued items completes without running.
+    /// resolved now, as the dashboard shows it ([`Self::displayed`]), its
+    /// analysed items' automatic segments and cache erased and republished
+    /// (`EraseItemsAsync(eraseCache: true)`), then the seasons they are
+    /// analysed in run (`AnalyzeItemsAsync(itemIds, manualScan: true)`), so a
+    /// hosted special's scan runs its host season. Season 0 is included while
+    /// `AnalyzeSeasonZero` is off (PR 1106). An inconclusive Chromaprint check
+    /// fails it before the erase, which keeps the season's analysis
+    /// (PR 1208); so does a failed erase, and a season that fails to analyse
+    /// fails it (PR 1111). A key that no longer resolves, or resolves to
+    /// nothing to analyse, completes without running.
     async fn rescan_season(&self, season_id: Uuid) -> Result<(), ServiceError> {
         if self.chromaprint_unsettled().await {
             return Err(ServiceError::backend(
                 "the ffmpeg capability check was inconclusive",
             ));
         }
+        let Some(season) = self.displayed(season_id).await? else {
+            tracing::info!(%season_id, "intro skipper: skipping the manual scan: it no longer resolves to a season");
+            return Ok(());
+        };
+        let ids = season.episodes;
+        if ids.is_empty() {
+            tracing::info!(%season_id, "intro skipper: skipping the manual scan: the season has no items to analyse");
+            return Ok(());
+        }
         let recheck = self.recheck_request().await?;
         let config = IntroSkipperConfig {
             analyze_season_zero: true,
             ..(*self.load_config().await).clone()
         };
-        let queue = self
-            .queue(&config, Some(&HashSet::from([season_id])))
-            .await?;
-        let Some(entries) = queue
-            .into_iter()
-            .find(|(key, _)| *key == season_id)
-            .map(|(_, entries)| {
-                entries
-                    .into_iter()
-                    .filter(|e| !e.is_excluded)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|entries| !entries.is_empty())
-        else {
-            tracing::info!(%season_id, "intro skipper: skipping the manual scan: the season has no items to analyse");
-            return Ok(());
-        };
-        let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
         // 12.0's `EraseItemsAsync`: user segments stay (PR 1091); what a
         // user deleted may be found again (`eraseTombstones: true`).
         self.actions.forget_items(&ids, true).await?;
@@ -1522,13 +1522,10 @@ impl DetectSegmentsTask {
                 }
             }
         }
+        let scope: HashSet<Uuid> = ids.into_iter().collect();
+        let queue = self.queue(&config, Some(&scope)).await?;
         let (stored, failed) = self
-            .analyze_queue(
-                vec![(season_id, entries)],
-                &config,
-                &recheck,
-                &TaskProgress::default(),
-            )
+            .analyze_queue(queue, &config, &recheck, &TaskProgress::default())
             .await;
         tracing::info!(%season_id, analyzed = stored, "intro skipper: season rescanned");
         if failed > 0 {
@@ -2310,7 +2307,7 @@ mod tests {
     /// The season every harness episode belongs to.
     pub(super) const SEASON: Uuid = Uuid::from_u128(0x5ea5_0001);
     /// The series every harness episode belongs to.
-    const SERIES: Uuid = Uuid::from_u128(0x5e_0001);
+    pub(super) const SERIES: Uuid = Uuid::from_u128(0x5e_0001);
 
     pub(super) struct Harness {
         pub(super) task: DetectSegmentsTask,
@@ -2321,32 +2318,44 @@ mod tests {
         pub(super) cache: tempfile::TempDir,
     }
 
-    /// The season the harness episodes are children of.
+    /// The series and season the harness episodes are children of.
     async fn seed_season(persistence: &ferrofin_core::FerrofinItemPersistenceService) {
+        let stored = |kind| {
+            ferrofin_core::item_type_lookup::stored_type_name(kind)
+                .expect("stored type name")
+                .to_owned()
+        };
+        let series = BaseItemEntity {
+            id: guid_to_db(SERIES),
+            type_: stored(BaseItemKind::Series),
+            name: Some("Show".to_owned()),
+            is_folder: true,
+            ..BaseItemEntity::default()
+        };
         let season = BaseItemEntity {
             id: guid_to_db(SEASON),
-            type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Season)
-                .expect("stored type name")
-                .to_owned(),
+            type_: stored(BaseItemKind::Season),
             name: Some("Season 1".to_owned()),
             index_number: Some(1),
+            series_id: Some(guid_to_db(SERIES)),
             is_folder: true,
             ..BaseItemEntity::default()
         };
         persistence
-            .save_items(&[season])
+            .save_items(&[series, season])
             .await
             .expect("seed season");
     }
 
-    /// Ancestor rows so `ancestor_ids` queries find the episodes.
+    /// Ancestor rows, as the scanner links an episode to its series and
+    /// season, so `ancestor_ids` queries find the episodes.
     async fn seed_ancestors(
         persistence: &ferrofin_core::FerrofinItemPersistenceService,
         episodes: &[(Uuid, &str, f64)],
     ) {
         for &(ep_id, _, _) in episodes {
             persistence
-                .set_ancestors(ep_id, &[SEASON])
+                .set_ancestors(ep_id, &[SERIES, SEASON])
                 .await
                 .expect("seed ancestors");
         }
@@ -2459,6 +2468,7 @@ mod tests {
                 virtual_folders: Arc::new(MediaLibrary(media.to_string_lossy().into_owned())),
                 chapters: Arc::new(crate::tests::NoChapters),
                 localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+                server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
                 actions: Arc::clone(&actions)
                     as Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
             },
@@ -3069,16 +3079,9 @@ mod tests {
         ];
         let config: IntroSkipperConfig =
             serde_json::from_str(r#"{"SeriesExclusions":["Other"]}"#).expect("config");
-        let (queue, missing) = queue::build(
-            h.task.library.as_ref(),
-            h.task.ffmpeg.as_ref(),
-            &folders,
-            &config,
-            true,
-            None,
-        )
-        .await
-        .expect("queue");
+        let (queue, missing) = queue::build(h.task.library.as_ref(), &folders, &config, true, None)
+            .await
+            .expect("queue");
         assert_eq!(missing, 1, "the episode without a path");
         let find = |key: Uuid| queue.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
         let shows = find(season).expect("season 1");
@@ -3097,17 +3100,10 @@ mod tests {
         assert_eq!(movie.category, queue::Category::Movie);
         assert_eq!(movie.credits_fingerprint_start, 6_000.0 - 900.0);
         // Excluded items stay out unless asked for.
-        let strict = queue::build(
-            h.task.library.as_ref(),
-            h.task.ffmpeg.as_ref(),
-            &folders,
-            &config,
-            false,
-            None,
-        )
-        .await
-        .expect("queue")
-        .0;
+        let strict = queue::build(h.task.library.as_ref(), &folders, &config, false, None)
+            .await
+            .expect("queue")
+            .0;
         assert!(strict.iter().all(|(k, _)| *k != id(0x55)));
     }
 
@@ -3150,7 +3146,6 @@ mod tests {
     /// query's order within each.
     #[tokio::test]
     async fn the_queue_reads_the_library_a_page_at_a_time() {
-        let h = harness(&[], true, "{}", true).await;
         let (persistence, library, _) = paged_library().await;
         // More episodes than a page, one per series. The series take the
         // three roots in turn, so the query's order interleaves the libraries.
@@ -3205,7 +3200,6 @@ mod tests {
 
         let queue = queue::build(
             &library,
-            h.task.ffmpeg.as_ref(),
             &folders,
             &IntroSkipperConfig::default(),
             true,
@@ -3225,10 +3219,10 @@ mod tests {
         assert!(queue.iter().all(|(_, entries)| entries.len() == 1));
     }
 
-    /// gl-1272: a queue for some seasons (an automatic run's, a rescan's)
-    /// reads only their series' items and the movies asked for, probes only
-    /// what it keeps, and keeps those seasons as the whole queue has them,
-    /// the special that aired in one included.
+    /// gl-1272: a queue for some seasons or items (an automatic run's, a
+    /// rescan's) reads only their series' items and the movies asked for,
+    /// and keeps those seasons as the whole queue has them, the special that
+    /// aired in one included; an item keeps the season it is analysed in.
     #[tokio::test]
     async fn a_queue_for_some_seasons_reads_only_their_series() {
         let (persistence, library, items) = paged_library().await;
@@ -3291,26 +3285,21 @@ mod tests {
             locations: vec!["/media".to_owned()],
             ..Default::default()
         }];
-        let ffmpeg = crate::ffmpeg::FakeFfmpeg {
-            audio_duration: Some(1_700.0),
-            ..crate::ffmpeg::FakeFfmpeg::default()
-        };
-        let config: IntroSkipperConfig =
-            serde_json::from_str(r#"{"ProbeAudioDuration":true}"#).expect("config");
-        let (whole, _) = queue::build(&library, &ffmpeg, &folders, &config, true, None)
+        let config = IntroSkipperConfig::default();
+        let (whole, _) = queue::build(&library, &folders, &config, true, None)
             .await
             .expect("whole queue");
         items.1.lock().expect("read").clear();
-        ffmpeg.take_probes();
 
         let only = HashSet::from([season, id(0x66)]);
-        let (some, _) = queue::build(&library, &ffmpeg, &folders, &config, true, Some(&only))
+        let (some, _) = queue::build(&library, &folders, &config, true, Some(&only))
             .await
             .expect("queue for some seasons");
 
         let expected: queue::Queue = whole
-            .into_iter()
+            .iter()
             .filter(|(key, _)| only.contains(key))
+            .cloned()
             .collect();
         assert_eq!(some, expected);
         let joined = some
@@ -3323,17 +3312,399 @@ mod tests {
         for unread in [0x64, 0x67] {
             assert!(!read.contains(&guid_to_db(id(unread))), "{read:?}");
         }
-        let mut probed = ffmpeg.take_probes();
-        probed.sort();
+
+        // `SeasonsInScope`: an item id keeps the season it is analysed in, so
+        // the hosted special's keeps season 1, not its Specials season.
+        let (hosting, _) = queue::build(
+            &library,
+            &folders,
+            &config,
+            true,
+            Some(&HashSet::from([id(0x63)])),
+        )
+        .await
+        .expect("queue for the special");
+        let keys: Vec<Uuid> = hosting.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys, [season]);
+        assert_eq!(hosting[0].1.len(), 3);
+    }
+
+    /// The series of the resolver's cases.
+    const SHOW: Uuid = Uuid::from_u128(0xA0);
+
+    /// A row of `kind`.
+    fn kind_row(id: Uuid, kind: BaseItemKind) -> BaseItemEntity {
+        BaseItemEntity {
+            id: guid_to_db(id),
+            type_: ferrofin_core::item_type_lookup::stored_type_name(kind)
+                .expect("type")
+                .to_owned(),
+            ..BaseItemEntity::default()
+        }
+    }
+
+    /// A season of [`SHOW`], its folder under `/media/show`.
+    fn season_row(id: Uuid, number: i64) -> BaseItemEntity {
+        BaseItemEntity {
+            name: Some(format!("Season {number}")),
+            path: Some(format!("/media/show/{}", id.simple())),
+            index_number: Some(number),
+            series_id: Some(guid_to_db(SHOW)),
+            is_folder: true,
+            ..kind_row(id, BaseItemKind::Season)
+        }
+    }
+
+    /// A probed episode of [`SHOW`] numbered `number` (`None`: no season
+    /// number), the `index`th, stored under `season` (`None`: not attached).
+    fn episode_row(
+        id: Uuid,
+        season: Option<Uuid>,
+        number: Option<i64>,
+        index: i64,
+    ) -> BaseItemEntity {
+        BaseItemEntity {
+            name: Some(format!("E{index:02}")),
+            path: Some(format!("/media/show/{}.mkv", id.simple())),
+            run_time_ticks: Some(1_800 * 10_000_000),
+            season_id: season.map(guid_to_db),
+            series_id: Some(guid_to_db(SHOW)),
+            series_name: Some("Show".to_owned()),
+            parent_index_number: number,
+            index_number: Some(index),
+            ..kind_row(id, BaseItemKind::Episode)
+        }
+    }
+
+    /// An in-season special of [`SHOW`] (Season 0, airing before `aired`).
+    fn special_row(id: Uuid, specials: Uuid, index: i64, aired: Option<i64>) -> BaseItemEntity {
+        BaseItemEntity {
+            data: aired.map(|n| format!(r#"{{"AirsBeforeSeasonNumber":{n}}}"#)),
+            ..episode_row(id, Some(specials), Some(0), index)
+        }
+    }
+
+    /// [`SHOW`] and `rows` saved, each episode linked to the series and its
+    /// season as the scanner links them.
+    async fn seed_show(
+        rows: &[BaseItemEntity],
+    ) -> (
+        ferrofin_core::FerrofinItemPersistenceService,
+        ferrofin_core::FerrofinLibraryManager,
+    ) {
+        let (persistence, library, _) = paged_library().await;
+        let mut all = vec![BaseItemEntity {
+            name: Some("Show".to_owned()),
+            is_folder: true,
+            ..kind_row(SHOW, BaseItemKind::Series)
+        }];
+        all.extend_from_slice(rows);
+        persistence.save_items(&all).await.expect("seed");
+        for row in rows
+            .iter()
+            .filter(|r| queue::kind(r) == Some(BaseItemKind::Episode))
+        {
+            let mut parents = vec![SHOW];
+            parents.extend(
+                row.season_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+            );
+            persistence
+                .set_ancestors(Uuid::parse_str(&row.id).expect("id"), &parents)
+                .await
+                .expect("ancestors");
+        }
+        (persistence, library)
+    }
+
+    /// The one library, `/media`, with its options.
+    fn media_library(
+        options: Option<LibraryOptions>,
+    ) -> Vec<ferrofin_model::entities_media::VirtualFolderInfo> {
+        vec![ferrofin_model::entities_media::VirtualFolderInfo {
+            locations: vec!["/media".to_owned()],
+            library_options: options,
+            ..Default::default()
+        }]
+    }
+
+    /// The queue's keys, each with its items' ids and season numbers.
+    fn keyed(queue: &queue::Queue) -> Vec<(Uuid, Vec<(Uuid, i64)>)> {
+        queue
+            .iter()
+            .map(|(key, entries)| {
+                (
+                    *key,
+                    entries
+                        .iter()
+                        .map(|e| (e.episode_id, e.season_number))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// `SeasonResolver.PlaceEpisodes` (PR 978): two season folders sharing a
+    /// number each keep their episodes, and the number resolves to the one
+    /// holding the lowest episode: an in-season special and an episode not
+    /// attached to a season join it, the latter though it is listed before
+    /// any episode of that season (upstream's
+    /// `Resolve_HostsAnInSeasonSpecialWithTheSeasonOfItsFirstEpisode_WhenTwoSeasonsShareANumber`,
+    /// `Resolve_KeysEpisodeWithoutSeasonIdWithItsNumberedSiblings_ElseWaitsForJellyfin`).
+    #[tokio::test]
+    async fn a_season_number_resolves_to_the_folder_holding_its_lowest_episode() {
+        let id = Uuid::from_u128;
+        let (folder_a, folder_b, specials) = (id(0xA1), id(0xA2), id(0xA3));
+        let (loose, first, second, special, waiting) =
+            (id(0xB0), id(0xB1), id(0xB2), id(0xB3), id(0xB4));
+        let (_p, library) = seed_show(&[
+            season_row(folder_a, 1),
+            season_row(folder_b, 1),
+            season_row(specials, 0),
+            episode_row(loose, None, Some(1), 0),
+            episode_row(first, Some(folder_b), Some(1), 1),
+            episode_row(second, Some(folder_a), Some(1), 2),
+            episode_row(waiting, None, Some(5), 1),
+            special_row(special, specials, 1, Some(1)),
+        ])
+        .await;
+        let (queue, _) = queue::build(
+            &library,
+            &media_library(None),
+            &IntroSkipperConfig::default(),
+            true,
+            None,
+        )
+        .await
+        .expect("queue");
         assert_eq!(
-            probed,
+            keyed(&queue),
             [
-                "/media/61.mkv",
-                "/media/62.mkv",
-                "/media/63.mkv",
-                "/media/66.mkv"
-            ]
+                (folder_b, vec![(loose, 1), (first, 1), (special, 1)]),
+                (folder_a, vec![(second, 1)]),
+            ],
+            "the fifth season's episode waits for its season"
         );
+    }
+
+    /// Only an episode the analysis keeps seeds the season its number
+    /// resolves to: not an unprobed one, nor an excluded one, so a special
+    /// airing in a season of those stays in Specials, numbered 0
+    /// (`Resolve_KeepsInSeasonSpecialInSpecials_WhenHostSeasonIsExcluded`).
+    #[tokio::test]
+    async fn only_a_kept_episode_seeds_a_season() {
+        let id = Uuid::from_u128;
+        let (folder_a, folder_b, third, specials) = (id(0xA1), id(0xA2), id(0xA4), id(0xA3));
+        let (unprobed, probed, excluded, hosted, unhosted) =
+            (id(0xB1), id(0xB2), id(0xB5), id(0xB3), id(0xB4));
+        let (_p, library) = seed_show(&[
+            season_row(folder_a, 1),
+            season_row(folder_b, 1),
+            season_row(third, 3),
+            season_row(specials, 0),
+            BaseItemEntity {
+                run_time_ticks: None,
+                ..episode_row(unprobed, Some(folder_a), Some(1), 1)
+            },
+            episode_row(probed, Some(folder_b), Some(1), 2),
+            BaseItemEntity {
+                path: Some("/media/excluded/s03e01.mkv".to_owned()),
+                ..episode_row(excluded, Some(third), Some(3), 1)
+            },
+            special_row(hosted, specials, 1, Some(1)),
+            special_row(unhosted, specials, 2, Some(3)),
+        ])
+        .await;
+        let config: IntroSkipperConfig =
+            serde_json::from_str(r#"{"PathExclusions":["/media/excluded"]}"#).expect("config");
+        let (queue, _) = queue::build(&library, &media_library(None), &config, true, None)
+            .await
+            .expect("queue");
+        let keys = keyed(&queue);
+        assert!(
+            keys.contains(&(folder_b, vec![(probed, 1), (hosted, 1)])),
+            "{keys:?}"
+        );
+        assert!(keys.contains(&(folder_a, vec![(unprobed, 1)])), "{keys:?}");
+        assert!(keys.contains(&(specials, vec![(unhosted, 0)])), "{keys:?}");
+        // `SeasonsInScope`: an item that is not probed yet keeps no season.
+        let (scoped, _) = queue::build(
+            &library,
+            &media_library(None),
+            &config,
+            true,
+            Some(&HashSet::from([unprobed])),
+        )
+        .await
+        .expect("queue");
+        assert_eq!(keyed(&scoped), []);
+    }
+
+    /// `SeasonResolver.ResolveDisplayed` / `IsShownIn`: a season shows every
+    /// episode of its series numbered with it, from either folder of that
+    /// number, virtual and unprobed ones included, and the in-season specials
+    /// airing within it while the server shows specials within seasons;
+    /// Specials shows every special. Only the episodes the analysis takes are
+    /// erased or rescanned, wherever each is analysed
+    /// (`ResolveDisplayed_ListsTheEpisodesJellyfinShowsUnderASeason_WithTheKeyEachIsAnalyzedUnder`,
+    /// `…_ListsIneligibleEpisodesAsShown_ButNotForAnalysis`,
+    /// `…_ListsVirtualEpisodesAsShown_ButNotForAnalysis`).
+    #[rstest]
+    #[case::specials_within_seasons(true)]
+    #[case::specials_apart(false)]
+    #[tokio::test]
+    async fn the_dashboard_shows_a_season_as_jellyfin_does(#[case] within: bool) {
+        let id = Uuid::from_u128;
+        let (folder_a, folder_b, specials) = (id(0xA1), id(0xA2), id(0xA3));
+        let (first, second, missing, unprobed, excluded, hosted, plain) = (
+            id(0xB1),
+            id(0xB2),
+            id(0xB3),
+            id(0xB4),
+            id(0xB5),
+            id(0xB6),
+            id(0xB7),
+        );
+        let (_p, library) = seed_show(&[
+            season_row(folder_a, 1),
+            season_row(folder_b, 1),
+            season_row(specials, 0),
+            episode_row(first, Some(folder_b), Some(1), 1),
+            episode_row(second, Some(folder_a), Some(1), 2),
+            BaseItemEntity {
+                is_virtual_item: true,
+                path: None,
+                ..episode_row(missing, Some(folder_a), Some(1), 3)
+            },
+            BaseItemEntity {
+                run_time_ticks: None,
+                ..episode_row(unprobed, Some(folder_a), Some(1), 4)
+            },
+            BaseItemEntity {
+                path: Some("/media/excluded/s01e05.mkv".to_owned()),
+                ..episode_row(excluded, Some(folder_a), Some(1), 5)
+            },
+            special_row(hosted, specials, 1, Some(1)),
+            special_row(plain, specials, 2, None),
+        ])
+        .await;
+        let config: IntroSkipperConfig =
+            serde_json::from_str(r#"{"PathExclusions":["/media/excluded"]}"#).expect("config");
+        let folders = media_library(None);
+        let shown = |key| {
+            let (library, folders, config) = (&library, &folders, &config);
+            async move {
+                queue::displayed(library, folders, config, within, key)
+                    .await
+                    .expect("read")
+                    .expect("known")
+            }
+        };
+        let season = shown(folder_a).await;
+        assert_eq!(season.series_id, SHOW);
+        let mut expected = vec![first, second, missing, unprobed, excluded];
+        let mut analysed = vec![first, second];
+        if within {
+            expected.push(hosted);
+            analysed.push(hosted);
+        }
+        let ids: Vec<Uuid> = season.shown.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(season.shown[0].1, "E01");
+        assert_eq!(season.episodes, analysed);
+        assert_eq!(shown(folder_b).await, season, "either folder of the number");
+        let specials = shown(specials).await;
+        let ids: Vec<Uuid> = specials.shown.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [hosted, plain]);
+        assert_eq!(specials.episodes, [hosted, plain]);
+    }
+
+    /// `ResolveDisplayed` and `IsKnownKey`: a movie is its own season (not
+    /// analysed until probed); a season with nothing to show is known and
+    /// empty; a season whose series the server does not know, an episode
+    /// id, an unknown id and the nil id are not; neither is anything of a
+    /// library that disables the plugin
+    /// (`ResolveDisplayed_ResolvesMoviesAndSeasons_AndAnswersNullForUnknownIds`,
+    /// `OwnersOf_…_AndDropsUnknownIdsAndOptedOutLibraries`).
+    #[tokio::test]
+    async fn the_dashboard_knows_movies_and_seasons_of_known_series() {
+        let id = Uuid::from_u128;
+        let (season, empty, orphan, episode, movie, unprobed_movie) =
+            (id(0xA1), id(0xA2), id(0xA5), id(0xB1), id(0xC1), id(0xC2));
+        let movie_row = |id: Uuid, ticks: Option<i64>| BaseItemEntity {
+            name: Some("Film".to_owned()),
+            path: Some(format!("/media/movies/{}.mkv", id.simple())),
+            run_time_ticks: ticks,
+            ..kind_row(id, BaseItemKind::Movie)
+        };
+        let (_p, library) = seed_show(&[
+            season_row(season, 1),
+            season_row(empty, 2),
+            BaseItemEntity {
+                series_id: Some(guid_to_db(id(0xDEAD))),
+                ..season_row(orphan, 3)
+            },
+            episode_row(episode, Some(season), Some(1), 1),
+            movie_row(movie, Some(6_000 * 10_000_000)),
+            movie_row(unprobed_movie, None),
+        ])
+        .await;
+        let config = IntroSkipperConfig::default();
+        let enabled = media_library(None);
+        let resolve = |key, folders| {
+            let (library, config) = (&library, &config);
+            async move {
+                queue::displayed(library, folders, config, true, key)
+                    .await
+                    .expect("read")
+            }
+        };
+        let film = resolve(movie, &enabled).await.expect("a movie");
+        assert_eq!(film.series_id, movie);
+        assert_eq!(film.shown, [(movie, "Film".to_owned())]);
+        assert_eq!(film.episodes, [movie]);
+        assert_eq!(
+            resolve(unprobed_movie, &enabled)
+                .await
+                .expect("a movie")
+                .episodes,
+            Vec::<Uuid>::new(),
+            "not probed yet"
+        );
+        let none = resolve(empty, &enabled).await.expect("known, empty");
+        assert_eq!(none.series_id, SHOW);
+        assert!(none.shown.is_empty() && none.episodes.is_empty());
+        for unknown in [orphan, episode, id(0x7F), Uuid::nil()] {
+            assert_eq!(resolve(unknown, &enabled).await, None, "{unknown}");
+        }
+        for (key, known) in [
+            (season, true),
+            (empty, true),
+            (movie, true),
+            (orphan, false),
+            (episode, false),
+        ] {
+            assert_eq!(
+                queue::is_known_key(&library, &enabled, key)
+                    .await
+                    .expect("read"),
+                known,
+                "{key}"
+            );
+        }
+        let opted_out = media_library(Some(LibraryOptions {
+            disabled_media_segment_providers: vec!["Intro Skipper".to_owned()],
+            ..LibraryOptions::default()
+        }));
+        for key in [season, movie] {
+            assert_eq!(resolve(key, &opted_out).await, None, "{key}");
+            assert!(
+                !queue::is_known_key(&library, &opted_out, key)
+                    .await
+                    .expect("read")
+            );
+        }
     }
 
     /// `ClearExcludedTimestampsAsync`: the items the exclusion policy now
@@ -3388,15 +3759,16 @@ mod tests {
         );
     }
 
-    /// Clean cache and Clear excluded read only the queue's ids, exclusion
-    /// flags and seasons, so `ProbeAudioDuration`, which moves only the
-    /// credits windows, runs no ffprobe for them, though a queue for analysis
-    /// still probes.
+    /// `SetCreditsWindowsAsync`: the audio duration is probed only as the
+    /// credits pass starts, so building the queue, Clean cache, Clear
+    /// excluded and a pass that settles a season without credits work spawn
+    /// no ffprobe; a pass with credits work probes each item of its season.
     #[tokio::test]
-    async fn clean_cache_and_clear_excluded_run_no_audio_probe() {
+    async fn the_audio_is_probed_only_in_the_credits_pass() {
         let h = harness(&TWO_EPISODES, true, r#"{"ProbeAudioDuration":true}"#, true).await;
         let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
             audio_duration: Some(1_700.0),
+            chromaprint: true,
             ..crate::ffmpeg::FakeFfmpeg::default()
         });
         let task = DetectSegmentsTask {
@@ -3408,7 +3780,21 @@ mod tests {
         assert_eq!(ffmpeg.take_probes(), Vec::<String>::new());
         let config = task.load_config().await;
         task.queue(&config, None).await.expect("queue");
-        assert_eq!(ffmpeg.take_probes().len(), TWO_EPISODES.len());
+        assert_eq!(ffmpeg.take_probes(), Vec::<String>::new());
+        task.execute(&TaskProgress::default()).await.expect("first");
+        assert_eq!(
+            ffmpeg.take_probes().len(),
+            TWO_EPISODES.len(),
+            "the credits pass"
+        );
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled");
+        assert_eq!(
+            ffmpeg.take_probes(),
+            Vec::<String>::new(),
+            "nothing to analyse"
+        );
     }
 
     /// `VerifyQueueAsync` + the configuration hash: an analysed season is not
@@ -3612,6 +3998,7 @@ mod tests {
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3696,6 +4083,7 @@ mod tests {
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Part A", 0), ("Part B", 51)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3729,6 +4117,7 @@ mod tests {
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3762,6 +4151,7 @@ mod tests {
             ffmpeg: Arc::new(ffmpeg),
             chapters: Arc::new(FakeChapters(chapters)),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
             ..h.task.clone()
         }
     }
@@ -5046,29 +5436,6 @@ mod tests {
                 .preview_from_credits_end,
             None
         );
-    }
-
-    /// `ProbeAudioDuration`: credits end where a shorter audio stream does.
-    #[tokio::test]
-    async fn the_credits_window_ends_with_a_shorter_audio_stream() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        let task = DetectSegmentsTask {
-            ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
-                audio_duration: Some(1700.0),
-                ..crate::ffmpeg::FakeFfmpeg::default()
-            }),
-            ..h.task.clone()
-        };
-        let window = |config: &str| {
-            let config: IntroSkipperConfig = serde_json::from_str(config).expect("config");
-            let task = task.clone();
-            async move {
-                let queue = task.queue(&config, None).await.expect("queue");
-                queue[0].1[0].credits_fingerprint_end
-            }
-        };
-        assert_eq!(window("{}").await, 1800.0);
-        assert_eq!(window(r#"{"ProbeAudioDuration":true}"#).await, 1700.0);
     }
 
     /// The task over the harness with a plugin configuration.

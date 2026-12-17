@@ -40,10 +40,9 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource,
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    self as intro_store, EditOutcome, EditorSegment, ItemRows, SeasonOverrides, SegmentEdit,
-    StoredSegment, SupportBundleHost,
+    self as intro_store, DisplayedSeason, EditOutcome, EditorSegment, ItemRows, SeasonOverrides,
+    SegmentEdit, StoredSegment, SupportBundleHost,
 };
-use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -274,20 +273,20 @@ async fn plugin_version(state: &AppState) -> String {
         .map_or_else(|| "0.0.0.0".to_owned(), |d| d.version)
 }
 
-/// A season's episodes (empty if the season has none). By ancestry, not
-/// `ParentId`: an episode of a virtual season is stored under its series and
-/// has its season among its ancestors (`Episode.GetAncestorIds()`), so a
-/// series without season folders keeps its intros here.
-async fn season_episodes(
+/// The season (or movie) the dashboard shows under `season_id`, when it is
+/// one of `series_id` (`ResolveDisplayed(seasonId)?.SeriesId == seriesId`; a
+/// movie is its own series), else a 404.
+async fn season_of_series(
     state: &AppState,
+    series_id: Uuid,
     season_id: Uuid,
-) -> Result<Vec<BaseItemEntity>, ApiError> {
-    let query = InternalItemsQuery {
-        ancestor_ids: vec![season_id],
-        include_item_types: vec![BaseItemKind::Episode],
-        ..InternalItemsQuery::default()
-    };
-    Ok(state.library.get_item_list(&query).await?)
+) -> Result<DisplayedSeason, ApiError> {
+    state
+        .intro_skipper_analysis
+        .displayed_season(season_id)
+        .await?
+        .filter(|season| season.series_id == series_id)
+        .ok_or_else(|| ApiError::NotFound(format!("season {season_id} of series {series_id}")))
 }
 
 /// The item's timestamps from the plugin's tier, one per mode — the
@@ -1731,59 +1730,41 @@ async fn season_scan_status(
     }))
 }
 
-/// Projects a season's episode rows into the visualization list.
-///
-/// A row whose stored `Id` is not a Guid is **dropped** rather than listed under
-/// the nil GUID: `Id` is the key the visualization page sends straight back to
-/// fetch that episode's segments, and the nil one resolves to nothing. Upstream
-/// reads a `Guid` column here and can only ever emit real ids.
-fn episode_visualizations(episodes: Vec<BaseItemEntity>) -> Vec<EpisodeVisualization> {
-    episodes
-        .into_iter()
-        .filter_map(|e| {
-            let id = Uuid::parse_str(&e.id).ok()?;
-            Some(EpisodeVisualization {
-                id,
-                name: e.name.unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-/// `GET /Intros/Show/{SeriesId}/{SeasonId}` — the episodes of a season.
+/// `GET /Intros/Show/{SeriesId}/{SeasonId}` — the episodes Jellyfin shows
+/// under a season (12.0's `VisualizationController.GetSeasonEpisodes`): 404
+/// unless the id is a season of that series or a movie under its own id, in
+/// a library the plugin is not disabled for; a known season with nothing to
+/// show is an empty list.
 async fn get_season_episodes(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Json<Vec<EpisodeVisualization>>, ApiError> {
-    let episodes = season_episodes(&state, season_id).await?;
-    if episodes.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} has no episodes"
-        )));
-    }
-    Ok(Json(episode_visualizations(episodes)))
+    let season = season_of_series(&state, series_id, season_id).await?;
+    Ok(Json(
+        season
+            .shown
+            .into_iter()
+            .map(|(id, name)| EpisodeVisualization { id, name })
+            .collect(),
+    ))
 }
 
 /// `DELETE /Intros/Show/{SeriesId}/{SeasonId}` — erase the season's Intro
-/// Skipper segments. Port of `VisualizationController.EraseSeasonAsync`.
+/// Skipper segments. Port of 12.0's `VisualizationController.EraseSeasonAsync`:
+/// the 404s of `GET`; the episodes the analysis takes among those shown are
+/// erased, and a known season with nothing to erase is a no-op.
 async fn erase_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
     Query(query): Query<EraseSeasonQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let episodes = season_episodes(&state, season_id).await?;
-    if episodes.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} has no episodes"
-        )));
+    let season = season_of_series(&state, series_id, season_id).await?;
+    if !season.episodes.is_empty() {
+        tracing::info!(%series_id, %season_id, "intro skipper: erasing a season's timestamps at user request");
+        erase_items(&state, &season.episodes, &query).await?;
     }
-    let ids: Vec<Uuid> = episodes
-        .iter()
-        .filter_map(|e| Uuid::parse_str(&e.id).ok())
-        .collect();
-    erase_items(&state, &ids, &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1937,20 +1918,13 @@ async fn get_disabled_items(
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<GuidList>, ApiError> {
-    let mut shown: Vec<Uuid> = season_episodes(&state, season_id)
+    let shown: Vec<Uuid> = state
+        .intro_skipper_analysis
+        .displayed_season(season_id)
         .await?
-        .iter()
-        .filter_map(|e| Uuid::parse_str(&e.id).ok())
-        .collect();
-    if shown.is_empty()
-        && state
-            .library
-            .get_item_by_id(season_id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie))
-    {
-        shown.push(season_id);
-    }
+        .map_or_else(Vec::new, |season| {
+            season.shown.into_iter().map(|(id, _)| id).collect()
+        });
     let mut ids: Vec<Uuid> = state
         .intro_skipper
         .disabled_items(&shown)
@@ -2079,15 +2053,10 @@ async fn get_analyzer_actions(
     ))
 }
 
-/// `SeasonResolver.IsKnownKey`: a season with episodes, or a movie — the
-/// analysis keys a movie by its own id.
+/// `SeasonResolver.IsKnownKey`: a movie, or a season of a series the server
+/// knows, in a library the plugin is not disabled for.
 async fn is_known_key(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
-    Ok(!season_episodes(state, id).await?.is_empty()
-        || state
-            .library
-            .get_item_by_id(id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie)))
+    Ok(state.intro_skipper_analysis.is_known_season(id).await?)
 }
 
 /// A season's analysis overrides (`IntroSkipper.Data.AnalysisOverrides`),
@@ -2263,47 +2232,17 @@ async fn update_analyzer_actions(
 ///
 /// Port of `VisualizationController.ScanSeason` (PR 978, PR 983): 202 once a
 /// manual scan is queued — the season's segments and cache are erased and
-/// only it analysed again, as its own pass once any pass in flight has
-/// finished. 404 unless the id is a movie (its own series) or a season of
-/// the series in the route, and while the plugin is disabled, as the route of
-/// an unloaded plugin.
+/// it is analysed again, as its own pass once any pass in flight has
+/// finished. The 404s of `GET /Intros/Show/{SeriesId}/{SeasonId}`, and 404
+/// while the plugin is disabled, as the route of an unloaded plugin.
 async fn scan_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if !season_of_series(&state, series_id, season_id).await? {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} of series {series_id}"
-        )));
-    }
+    season_of_series(&state, series_id, season_id).await?;
     state.intro_skipper_analysis.rescan(season_id).await?;
     Ok(StatusCode::ACCEPTED)
-}
-
-/// Whether `season_id` is a season key under `series_id`
-/// (`SeasonResolver.ResolveDisplayed(seasonId)?.SeriesId == seriesId`): a
-/// movie, keyed and "seriesed" by its own id, or a season whose series the
-/// server knows.
-async fn season_of_series(
-    state: &AppState,
-    series_id: Uuid,
-    season_id: Uuid,
-) -> Result<bool, ApiError> {
-    let Some(item) = state.library.get_item_by_id(season_id).await? else {
-        return Ok(false);
-    };
-    Ok(match kind_of(&item) {
-        Some(BaseItemKind::Movie) => series_id == season_id,
-        Some(BaseItemKind::Season) => {
-            item.series_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok())
-                == Some(series_id)
-                && state.library.get_item_by_id(series_id).await?.is_some()
-        }
-        _ => false,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,11 +2432,9 @@ crate::query::query_parameters! {
 #[cfg(test)]
 mod tests {
     use super::{
-        IMPORT_STRING, episode_visualizations, find_skip_duration_span, inject_import,
-        ticks_to_secs, update_duration_value,
+        IMPORT_STRING, find_skip_duration_span, inject_import, ticks_to_secs, update_duration_value,
     };
     use ferrofin_db::entities::base_items::BaseItemEntity;
-    use uuid::Uuid;
 
     #[test]
     fn items_are_told_apart_by_their_stored_type_name() {
@@ -2513,41 +2450,6 @@ mod tests {
         assert!(super::is_episode_or_movie(&item(BaseItemKind::Episode)));
         assert!(super::is_episode_or_movie(&item(BaseItemKind::Movie)));
         assert!(!super::is_episode_or_movie(&item(BaseItemKind::Season)));
-    }
-
-    #[test]
-    fn episode_visualizations_drop_rows_whose_id_is_not_a_guid() {
-        let good = Uuid::from_u128(0x5EA5);
-        let episodes = vec![
-            BaseItemEntity {
-                id: good.to_string(),
-                name: Some("S01E01".to_owned()),
-                ..BaseItemEntity::default()
-            },
-            BaseItemEntity {
-                id: "not-a-guid".to_owned(),
-                name: Some("S01E02".to_owned()),
-                ..BaseItemEntity::default()
-            },
-        ];
-        let out = episode_visualizations(episodes);
-        // The malformed row is skipped, not published as the nil GUID — an id the
-        // page would send back to a segments lookup that can never match.
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, good);
-        assert_eq!(out[0].name, "S01E01");
-        assert!(!out.iter().any(|e| e.id.is_nil()));
-    }
-
-    #[test]
-    fn episode_visualizations_default_a_missing_name_to_empty() {
-        let out = episode_visualizations(vec![BaseItemEntity {
-            id: Uuid::from_u128(1).to_string(),
-            name: None,
-            ..BaseItemEntity::default()
-        }]);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].name, "");
     }
 
     #[test]
