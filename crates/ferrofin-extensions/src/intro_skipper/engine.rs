@@ -981,7 +981,7 @@ impl DetectSegmentsTask {
                     .await
                     .unwrap_or_else(|err| {
                         self.runtime.warn(super::automatic::INVALID_CHROMAPRINT_FINGERPRINT);
-                        tracing::debug!(%err, path = item.entry.path, ?mode, "intro skipper: fingerprint failed — no segment for this window");
+                        tracing::debug!(%err, path = %ferrofin_util::source_url::redact_url(&item.entry.path), ?mode, "intro skipper: fingerprint failed — no segment for this window");
                         Vec::new()
                     }),
                 None => Vec::new(),

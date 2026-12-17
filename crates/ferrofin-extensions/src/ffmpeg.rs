@@ -79,7 +79,7 @@ pub(crate) async fn output(
     args: &[&str],
     options: ProcessOptions,
 ) -> Result<Output, String> {
-    tracing::debug!(program, ?args, "intro skipper: starting process");
+    tracing::debug!(program, args = %shown_args(args), "intro skipper: starting process");
     let child = tokio::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -104,7 +104,9 @@ pub(crate) async fn output(
 }
 
 /// A command line as the log shows it: a `.strm` item's path is its target
-/// URL, whose credentials stay out (`docs/conventions/LOGGING.md`).
+/// URL, whose credentials stay out (`docs/conventions/LOGGING.md`). The
+/// analysis passes no `-user_agent`, `-referer` or `-headers`, the values the
+/// transcode's `shown_argument_line` also hides.
 fn shown_args(args: &[&str]) -> String {
     ferrofin_util::source_url::redact_urls_in(&args.join(" ")).into_owned()
 }
@@ -654,9 +656,10 @@ impl FfmpegService for Ffmpeg {
             options,
         )
         .await
-        .inspect_err(
-            |err| tracing::debug!(%err, path, "intro skipper: audio duration probe failed"),
-        )
+        .inspect_err(|err| {
+            let path = ferrofin_util::source_url::redact_url(path);
+            tracing::debug!(%err, path, "intro skipper: audio duration probe failed");
+        })
         .ok()?;
         parse_audio_duration(&String::from_utf8_lossy(&out.stdout))
     }
