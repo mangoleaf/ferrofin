@@ -8061,8 +8061,7 @@ pub const VERIFIED: &[Verified] = &[
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
-               v25 @ 60d2c74d, with its login, 426 check, request policy, 429 warning and \
-               hash-only parameters at 3e1ea64: [] at \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: [] at \
                once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
                OpenSubtitlesAuthenticator's GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
                minutes before its exp, or for 23 hours when that is not more than 5 minutes \

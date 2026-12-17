@@ -4,9 +4,10 @@
 //! Faithful to Jellyfin's OpenSubtitles **plugin**: the provider is a
 //! compiled-in Ferrofin plugin ([`PLUGIN_ID`] / [`PLUGIN_NAME`]) whose credentials
 //! ([`OpenSubtitlesConfig`] — account + optional API key override) are set through
-//! the dashboard plugin-configuration page (`POST /Plugins/{id}/Configuration`)
-//! and read back via the [`PluginManager`]. Jellyfin's shared application key is
-//! used by default. Downloads and automated searches still require an
+//! the plugin's own settings page ([`config_pages`]), which saves them with
+//! `POST /Plugins/{id}/Configuration`, and read back via the [`PluginManager`].
+//! Jellyfin's shared application key is used by default. Downloads and
+//! automated searches still require an
 //! OpenSubtitles account; with no account or explicit key configured, the
 //! provider remains inactive.
 //!
@@ -90,6 +91,40 @@ pub const CONFIGURATION_FILE_NAME: &str = "Jellyfin.Plugin.OpenSubtitles.xml";
 /// `SubtitleFetcherOrder` hold, each candidate's `ProviderName`, and (as its
 /// MD5) the id namespace prefix in [`RemoteSubtitleInfo`].
 pub const PLUGIN_NAME: &str = "Open Subtitles";
+
+/// The plugin's dashboard pages, `OpenSubtitlesPlugin.GetPages`: the
+/// settings page `opensubtitles` (`Web/opensubtitles.html`) and the script it
+/// loads as `__plugin/opensubtitlesjs` (`Web/opensubtitles.js`), byte for byte
+/// from jellyfin-plugin-opensubtitles at the plugin's pin in
+/// `docs/PLUGINS_UPSTREAM.md` (`3e1ea64`; GPL-3.0). The script is served with
+/// the type its resource's name gives, as upstream's
+/// `MimeTypes.GetMimeType(EmbeddedResourcePath)` does.
+#[must_use]
+pub fn config_pages() -> [ferrofin_traits::plugins::PluginConfigPage; 2] {
+    let page =
+        |name: &str, bytes: &[u8], content_type| ferrofin_traits::plugins::PluginConfigPage {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+            enable_in_main_menu: false,
+            content_type,
+            display_name: None,
+            menu_icon: None,
+        };
+    [
+        page(
+            "opensubtitles",
+            include_bytes!("../assets/plugins/opensubtitles.html"),
+            None,
+        ),
+        page(
+            "opensubtitlesjs",
+            include_bytes!("../assets/plugins/opensubtitles.js"),
+            Some(ferrofin_model::net::mime_types::get_mime_type(
+                "opensubtitles.js",
+            )),
+        ),
+    ]
+}
 
 /// The API base URL.
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
@@ -1960,6 +1995,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// The vendored settings page loads its script by the name it is
+    /// registered under, the script reads and saves the configuration of this
+    /// plugin's id, and it is served as JavaScript: jellyfin-web imports it as
+    /// a module, which a browser refuses as `text/html`.
+    #[test]
+    fn the_settings_page_loads_its_script_which_addresses_this_plugin() {
+        let [page, script] = config_pages();
+        let html = std::str::from_utf8(&page.bytes).unwrap();
+        assert_eq!(page.name, "opensubtitles");
+        assert!(html.contains(&format!(r#"data-controller="__plugin/{}""#, script.name)));
+        let js = std::str::from_utf8(&script.bytes).unwrap();
+        assert!(js.contains(&format!("pluginUniqueId: '{PLUGIN_ID}'")));
+        assert_eq!(script.content_type, Some("application/javascript"));
+    }
 
     #[tokio::test]
     async fn movie_hash_uses_file_size_and_little_endian_end_blocks() {
