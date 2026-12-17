@@ -1,6 +1,7 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)).
+//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)
+//! and `c5ed86d` (PR 1049)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -206,9 +207,13 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             "cache|v1|Silence|noise={}",
             c.silence_detection_maximum_noise
         ),
-        Detection::Keyframe => "cache|v1|Keyframe".to_owned(),
+        // v2 (`c5ed86d`): VP9 keyframe listings select packet keyframes.
+        Detection::Keyframe => "cache|v2|Keyframe".to_owned(),
+        // Credits v2 (`c5ed86d`): its keyframe scan selects VP9's packet
+        // keyframes; the recap scan reads every frame.
         Detection::BlackFrame(mode) => format!(
-            "cache|v1|BlackFrame|{}|threshold={}",
+            "cache|v{}|BlackFrame|{}|threshold={}",
+            if mode == AnalysisMode::Credits { 2 } else { 1 },
             mode_name(mode),
             c.black_frame_threshold
         ),
@@ -221,7 +226,9 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             c.black_frame_minimum_percentage,
             crate::ffmpeg::BLACK_INTERVAL_MINIMUM_DURATION
         ),
-        Detection::KeyframeVisual => "cache|v1|KeyframeVisual|Credits".to_owned(),
+        // v2 (`c5ed86d`, upstream's Credits v4): VP9 visual scans select
+        // packet keyframes.
+        Detection::KeyframeVisual => "cache|v2|KeyframeVisual|Credits".to_owned(),
     })
 }
 
@@ -423,6 +430,20 @@ mod tests {
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
+        );
+        // The keyframe scans' `c5ed86d` versions; the recap scan keeps v1.
+        assert_eq!(detection_cache(&c, Detection::Keyframe), "D3911E416274BAE9");
+        assert_eq!(
+            detection_cache(&c, Detection::BlackFrame(AnalysisMode::Credits)),
+            "FAB428BD610F7942"
+        );
+        assert_eq!(
+            detection_cache(&c, Detection::BlackFrame(AnalysisMode::Recap)),
+            "0210C49D483EBD06"
+        );
+        assert_eq!(
+            detection_cache(&c, Detection::KeyframeVisual),
+            "804020D6279551A1"
         );
     }
 

@@ -1226,8 +1226,9 @@ impl DetectSegmentsTask {
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
     /// stored under the mode's hash, and the item marked analysed.
     ///
-    /// A keyframe scan that timed out is an error, which ends the season's
-    /// pass as upstream's escaping `TimeoutException` does.
+    /// An adjustment that fails (a keyframe scan that timed out) fails only
+    /// this item, retried next pass, as the Chromaprint and chapter
+    /// analyzers' catches do (`b9347eb`).
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
@@ -1236,11 +1237,16 @@ impl DetectSegmentsTask {
         config: &IntroSkipperConfig,
         snap_to_chapters: bool,
     ) -> Result<(), ServiceError> {
-        let adjusted = self
+        match self
             .adjust_intro_times(&item.entry, mode, found, config, snap_to_chapters)
             .await
-            .map_err(ServiceError::backend_source)?;
-        self.store_segment(item, mode, adjusted).await
+        {
+            Ok(adjusted) => self.store_segment(item, mode, adjusted).await,
+            Err(err) => {
+                item.failed(mode, &err);
+                Ok(())
+            }
+        }
     }
 
     /// A find stored as it is, under the mode's hash, and the item marked
@@ -1269,9 +1275,9 @@ impl DetectSegmentsTask {
     /// to the episode end moved to the next silence (`AdjustIntroBasedOnSilence`)
     /// and to the nearest keyframe (`SnapToKeyframe`) within the window. A
     /// failed detection leaves the end where it is — for keyframes a
-    /// deliberate divergence: upstream's spawn failure there escapes the
-    /// analyzer and fails the season, over a refinement. A keyframe scan that
-    /// timed out is the error, as upstream's `TimeoutException`.
+    /// deliberate divergence: upstream fails the episode there (`b9347eb`),
+    /// over a refinement. A keyframe scan that timed out is the error, as
+    /// upstream's `TimeoutException`.
     pub(super) async fn adjust_intro_times(
         &self,
         entry: &QueuedEpisode,
