@@ -20,7 +20,7 @@ Conventions:
 
 | Plugin | Upstream repo | Ported rev | Upstream version | Status |
 |---|---|---|---|---|
-| Intro Skipper | https://github.com/intro-skipper/intro-skipper | `db09359` | 10.11/prerelease | ported |
+| Intro Skipper | https://github.com/intro-skipper/intro-skipper | `e29a760` | 12.0/prerelease (v12.0.8.0 + 21) | ported |
 | File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `2dd4279` | 3.0.0.0 | ported |
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `49ae79e` | 12.0.1 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
@@ -78,8 +78,21 @@ compare with.
   (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
   support bundle. The upstream xUnit suites are transliterated beside the code
   they test.
-- Ported from `12.0` ahead of the pin (`e29a760`; the re-base on `12.0` moves
-  the pin in its last phase, with the settings page):
+- Ported from `12.0`, the branch the port re-based on (owner decision D5),
+  at `e29a760`:
+  - the settings page: 12.0's dashboard, built from `web/` by vite at the pin
+    into `configPage.html`, `introskipper.js` and `introskipper.css` (`build.rs`;
+    the web commits from `b2ca3f9` through `ee27124`, PR 1004, PR 1005,
+    PR 1010, PR 1077 and PR 1095 among them). Every route it calls is served
+    and every setting it edits is a member of the configuration. The episode
+    list's toggle is the one `db09359` inverted: on serves the item's segments.
+    Like upstream's page, it
+    has no field for `UseLegacyBlackFrameAnalyzer` (it shows the legacy or the
+    keyframe analyzer's settings by it) and edits the two subtitle detection
+    switches per season only, reading `EnableSubtitleRecapDetection` and
+    `EnableSubtitlePreviewDetection` as a season's inherited value; those are
+    set through `POST /Plugins/{id}/Configuration` or adopted from
+    `IntroSkipper.xml`, as on Jellyfin;
   - the analysis hash model (`2c676a2` PR 948's hash and queue parts, `6dd8c2e`
     PR 965, `9080fbc` PR 1163, `36faf99` PR 1208): `AnalyzeAgain` is gone and
     each season's per-mode hash alone decides, with 12.0's Credits (`v3`,
@@ -258,6 +271,26 @@ compare with.
     `Pending`, no rollback), and `MediaSegmentEditorService` is gone, as in
     12.0. Publishing an item takes one of 32 locks by its id (12.0's
     `StripedAsyncLock`), so two publishes of one item never interleave;
+  - the editor delete of a published segment no row's id names, an older id
+    (12.0's `EditorDeleteSegmentIntent` and `DeleteExternalRowAsync` at
+    `e29a760`, gl-2160): an id that names nothing published for the item is
+    `NotFound()` and changes nothing, another item's segment too
+    (`ExternalItemMismatch`), and one of another type than the requested one
+    is `400` with 12.0's message (another provider's too). The plugin's own
+    takes its segment with it by 12.0's `FindUncorrelatedCounterpart`: the
+    one within a tick of each bound, the closest, then the lowest id; else,
+    but for Commercial, the mode's only segment. It leaves `MediaSegments`
+    when the item is published, so with `UpdateMediaSegments` off it answers
+    `202` `Skipped` and stays published until the next publish; deleting it
+    again meanwhile answers `200` and takes no other segment, as 12.0's
+    pending-operation guard answers. An unknown type is `400` with 12.0's
+    message (`Unknown segment type '…'.`). Measured on Intro Skipper
+    12.0.8.0 (`e29a760`'s editor delete) under Jellyfin 12.4: `404`, `400`,
+    `404`, then `202` `Skipped` and `200`. A JSON `null` body to
+    `POST /Episode/{Id}/Timestamps` stays a `400`: the action's
+    `timestamps == null` arm is never reached, since its non-nullable
+    `[FromBody]` parameter fails to bind first (measured on 12.0.2.0, the
+    last release with the route);
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -414,7 +447,7 @@ compare with.
     writes it. The premiere of a series without season folders is found by
     ancestry (`e72cd93` PR 1160), as the filter here already did. `18c909d`
     (PR 980), `223a086` (PR 1165) and `a6f9fc5` change only the settings
-    page, which arrives with the pin. The subtitle overrides are stored and
+    page. The subtitle overrides are stored and
     answered; the analysis hash, the keep hash and subtitle detection take
     them, with the percentage, the limit and the preview choice, from the
     same season inputs.
@@ -587,7 +620,12 @@ compare with.
     no `config.json` yet, an adopted Jellyfin's
     `plugins/configurations/IntroSkipper.xml` comes across once
     (`crates/ferrofin-core/src/plugin_config_adoption.rs`; the owner lifted D3
-    for the settings file on 2026-11-24, gl-1935).
+    for the settings file on 2026-11-24, gl-1935). Settings the `10.11` port
+    saved read in `12.0`'s shape: the settings view and the export leave out
+    the three `12.0` removed (`CacheFingerprints`, `ExcludeSeries`,
+    `UseAlternativeBlackFrameAnalyzer`), as `XmlSerializer` skips them, and
+    every `12.0` setting the file lacks reads at its default; the file keeps
+    them until the next save.
   - **Segment editor:** a segment's id is the .NET MD5 GUID of its item,
     mode and range (`editing::segment_id`), not a stored GUID: the tier keys
     rows by an integer, and the id then needs no column. A row, its tombstone
@@ -612,13 +650,16 @@ compare with.
     inside the transaction that applies the image (12.0 picks one tag against
     a read just before). `POST`'s `Location` is root-relative
     (`/Episode/{itemId}/Segments`), so the server's base URL is kept; 12.0's
-    is absolute. The editor's routes keep several segments of a mode, but
-    analysis still stores one per mode besides Commercial: a find replaces the
-    mode's analysed segments and is skipped while a user's segment holds the
-    mode, where 12.0's `ReplaceAutoSegmentsAsync` keeps several and skips only
-    a find overlapping a user's (a phase of this release, gl-2155).
-    With no journal, the disable toggle publishes the item just after it
-    stores the flag, not in that write.
+    is absolute. With no journal, the disable toggle publishes the item just
+    after it stores the flag, not in that write. The editor delete's
+    pending-operation guard (a delete of a published segment that is still
+    waiting for its item's publish answers as done) is kept in memory until
+    the item's next publish, so a restart forgets it, and editor deletes run
+    one at a time server-wide rather than per item. Another provider's
+    segment is deleted from `MediaSegments` at once, whatever
+    `UpdateMediaSegments` says, and a failure answers `500`: 12.0 journals
+    that delete and publishes it with the item (`202` `Skipped` while
+    publishing is off, `202` `Pending` on a failure).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode
@@ -654,19 +695,11 @@ compare with.
     a language that selects ffmpeg's pick is read for the default settings
     too, where upstream fingerprints again. A recap caches no print of its own
     (PR 954), so erasing the Recap cache leaves the shared print and erasing
-    the Introduction cache removes it, as upstream's shared row. The settings
-    page vendored at the pin has no field for the two stream settings; 12.0's
-    page brings them with the pin (gl-2131), and until then they are set
-    through the plugin configuration API or come across with an adopted
-    `IntroSkipper.xml`.
-  - **Derived previews, one per episode:** the store keeps one automatic
-    Preview segment per episode, so a chapter preview replaces a derived one
-    where 12.0's plural store keeps both and serves the higher-ranked; what is
-    served is the same. TODO(gl-2155): keep both once the store keeps
-    several automatic segments per mode (12.0's plural segment store). A
-    preview the version before migration `0057` derived has no provenance
-    (`Unknown`), so the Preview pass's stale cleanup takes it under the
-    Preview hash it was stored with, and the derive makes it again.
+    the Introduction cache removes it, as upstream's shared row.
+  - **Derived previews:** a preview the version before migration `0057`
+    derived has no provenance (`Unknown`), so the Preview pass's stale
+    cleanup takes it under the Preview hash it was stored with, and the
+    derive makes it again.
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
     D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
@@ -681,16 +714,6 @@ compare with.
     run warns once per run of the server and is logged at debug after that
     (upstream: information, per file); the HEVC slice-thread retry is logged
     at debug (upstream: information).
-  - **Credits parts:** the store keeps one automatic credits segment per
-    episode, so of the parts the credits pass combines its candidates into,
-    the earliest that stays valid once adjusted is stored (the part
-    `GetTimestampsAsync` would serve first); upstream stores every part. With
-    chapter and Chromaprint candidates in the pass, several parts per episode
-    are common: a credits chapter with story after it and the closing roll
-    after the epilogue, or a part before a mid-credits scene and the one
-    after it, each stored by `12.0` where Ferrofin keeps the first.
-    TODO(gl-2155): store every part once the store keeps several automatic
-    segments per mode (12.0's plural segment store).
   - **Credits pass, logging and refusals:** an
     episode whose credits analysis failed (a scan, an adjustment or a write)
     is logged at debug, the pass warns once with the first write or
@@ -701,10 +724,6 @@ compare with.
     A chapter result the store refuses whole (credits over the stored intro)
     settles the episode like any refused result, its standing rows kept
     (upstream leaves it open for the next pass).
-  - **Settings page:** the vendored `10.11` page still shows
-    `UseAlternativeBlackFrameAnalyzer`, which no longer does anything; the
-    legacy analyzer is chosen through `UseLegacyBlackFrameAnalyzer` in the
-    configuration until the `12.0` page is vendored.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -753,13 +772,6 @@ compare with.
     again once readable (upstream keeps the record). Its segments keep the
     hash they were made under, and an automatic segment counts as analysed
     only under the hash its season records.
-  - **Settings page:** the page is still `db09359`'s, which has no field for
-    `UseEmbeddedChaptersForAnalysis` or the subtitle settings
-    (`EnableSubtitleRecapDetection`, `EnableSubtitlePreviewDetection`,
-    `SubtitleRecapPattern`, `SubtitlePreviewPattern`, `SubtitleLanguages`)
-    until the last phase moves the page; they are set through
-    `POST /Plugins/{id}/Configuration` or adopted from `IntroSkipper.xml`,
-    and exported to it.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -861,7 +873,7 @@ compare with.
   mode stops at `HasUncachedAnalysisWork` and nothing is published or
   recorded, so which files exist changes nothing; only the debug line naming a
   missing file is not written.
-- **Playback settings** (ahead of the pin, from `12.0`): `AutoSkipIntro`,
+- **Playback settings** (from `12.0`): `AutoSkipIntro`,
   `AutoSkipCredits` and `SkipButtonVisibleSeconds`, applied by the skip-button
   step, whose patterns are 12.0's `Injector` (`40365df` PR 826); the credits
   offsets and `IncludeCreditsEndOffsetWhenSnapping` (`148e6f6` PR 1169); and

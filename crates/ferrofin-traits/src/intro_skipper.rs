@@ -4,8 +4,9 @@
 //! Port of the plugin's database API (intro-skipper `db09359`, `Plugin.cs`):
 //! per-season analyzer actions (`SetAnalyzerActionAsync` /
 //! `GetAllAnalyzerActionsAsync`), detected and user-provided segments
-//! (`UpdateTimestampAsync`, `GetSegmentsAsync`, `DeleteTimestamp(s)Async`) with
-//! 12.0's provenance and tombstones (`1390a29`), and episodes excluded from
+//! (12.0's plural `ReplaceAutoSegmentsAsync`, `GetSegmentsAsync`,
+//! `DeleteTimestamp(s)Async`) with 12.0's provenance and tombstones
+//! (`1390a29`), and episodes excluded from
 //! media-segment output (`DbDisabledEpisode`). Segments
 //! reach Jellyfin's `MediaSegments` only through [`refresh`], the port of the
 //! plugin's `SegmentProvider` + `MediaSegmentRefreshService`. The trait is
@@ -111,18 +112,25 @@ pub struct SeasonOverrides {
     pub subtitle_preview_detection: Option<bool>,
 }
 
-/// What `UpdateTimestampAsync` does with a new segment.
+/// What an analysis write did ([`IntroSkipperStore::replace_automatic`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// The writer's segments written or kept: 0 for a write refused whole
+    /// or one a higher-ranked segment blocks.
+    pub written: usize,
+    /// Whether the item's served segments changed, so it is published again.
+    pub changed: bool,
+}
+
+/// Why an analysed segment is refused (12.0's `AutoSegmentRejection`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateDecision {
-    /// Keep the store as it is: the segment is refused.
-    Skip,
-    /// Keep the store as it is: an equal segment is already stored, which
-    /// counts as the write (12.0 keeps an unchanged row, `kept`).
-    Keep,
-    /// Add the segment (a Commercial alongside the others).
-    Insert,
-    /// Replace the item's segments of this mode with it.
-    Replace,
+enum Rejection {
+    /// It lies within a range a user deleted ([`within_deleted_range`]).
+    Tombstone,
+    /// It overlaps a user's segment of its mode.
+    UserSegment,
+    /// Credits over an introduction.
+    Introduction,
 }
 
 /// How far past either end of a deleted automatic segment an analysed one
@@ -178,62 +186,135 @@ pub fn belongs_to_pass(mode: AnalysisMode, segment: &StoredSegment) -> bool {
     }
 }
 
-/// `Plugin.UpdateTimestampAsync`'s rules, given every stored segment of the
-/// item (its tombstones are [`within_deleted_range`]'s): a Commercial is
-/// added unless an equal one exists; otherwise an analysis result never
-/// replaces a user-provided segment, analysed credits that overlap the
-/// stored introduction are dropped, and in Recap and Preview an analysis
-/// result never replaces one of a higher-ranked source analysed under the
-/// same or no hash (12.0's `ReplaceAutoSegmentsAsync`; a preview derived from
-/// the credits compares sources alone).
-#[must_use]
-pub fn decide_update(existing: &[StoredSegment], candidate: &StoredSegment) -> UpdateDecision {
-    let StoredSegment {
-        mode,
-        start,
-        end,
-        is_user_provided,
-        source,
-        ..
-    } = *candidate;
-    let same = |s: &&StoredSegment| s.mode == mode;
-    if mode == AnalysisMode::Commercial {
-        let duplicate = existing.iter().filter(same).any(|s| {
-            (s.start - start).abs() <= SEGMENT_COMPARISON_EPSILON
-                && (s.end - end).abs() <= SEGMENT_COMPARISON_EPSILON
-        });
-        return if duplicate {
-            UpdateDecision::Keep
-        } else {
-            UpdateDecision::Insert
-        };
-    }
-    if !is_user_provided && existing.iter().filter(same).any(|s| s.is_user_provided) {
-        return UpdateDecision::Skip;
-    }
-    if mode == AnalysisMode::Credits
-        && !is_user_provided
-        && let Some(intro) = existing
+/// `AutoSegmentAdmissionPolicy.Check`: why the item's `rows` refuse an
+/// analysed `candidate`, checked in this order — it lies within a range a user
+/// deleted ([`within_deleted_range`]), it overlaps a user's segment of its
+/// mode, or it is credits overlapping an introduction (whoever entered it).
+/// Touching ends do not overlap. Automatic rows of its mode never refuse it:
+/// the write replaces them.
+fn rejection(rows: &ItemRows, candidate: &StoredSegment) -> Option<Rejection> {
+    let overlaps = |s: &StoredSegment| candidate.start < s.end && s.start < candidate.end;
+    if within_deleted_range(&rows.tombstones, candidate) {
+        Some(Rejection::Tombstone)
+    } else if rows
+        .segments
+        .iter()
+        .any(|s| s.mode == candidate.mode && s.is_user_provided && overlaps(s))
+    {
+        Some(Rejection::UserSegment)
+    } else if candidate.mode == AnalysisMode::Credits
+        && rows
+            .segments
             .iter()
-            .find(|s| s.mode == AnalysisMode::Introduction)
-        && start < intro.end
-        && intro.start < end
+            .any(|s| s.mode == AnalysisMode::Introduction && overlaps(s))
     {
-        return UpdateDecision::Skip;
+        Some(Rejection::Introduction)
+    } else {
+        None
     }
-    let rank = source_rank(mode, source);
-    if !is_user_provided
-        && existing.iter().filter(same).any(|s| {
-            !s.is_user_provided
-                && source_rank(mode, s.source) > rank
-                && (source == SegmentSource::CreditsDerived
-                    || s.config_hash.is_empty()
-                    || s.config_hash == candidate.config_hash)
-        })
-    {
-        return UpdateDecision::Skip;
+}
+
+/// 12.0's `ReplaceAutoSegmentsCoreAsync` (`1390a29`), worked out against the
+/// item's `rows`: the change that makes the automatic segments of `mode` the
+/// admitted part of `segments`, under `config_hash`, and what it did.
+///
+/// `writer` is the writing analyzer's source, which each segment takes;
+/// `None` for the credits pass's write, whose segments keep their own. In
+/// Recap and Preview a chapter outranks a subtitle, a subtitle the other
+/// analyzers, and those a preview derived from the credits; in the other
+/// modes every source ranks the same. While a higher-ranked automatic
+/// segment stands under `config_hash` or none (a derived preview, which
+/// carries the credits' hash, compares sources alone), the write changes
+/// nothing.
+///
+/// Each segment, by start, is refused where the admission policy says so
+/// (`AutoSegmentAdmissionPolicy`: within a range a user deleted, over a
+/// user's segment of its mode, or credits over an introduction) or its range
+/// is not one (a negative start, an end not after it); a repeat of an
+/// earlier one is dropped. A write whose segments were all refused leaves the
+/// standing rows. Otherwise every other automatic segment of the mode goes,
+/// except one on an accepted range, which stays and takes the writer's
+/// source and hash; an empty write clears only the writer's rank, so a chapter
+/// analyzer finding nothing keeps the derived preview. A user's segments and
+/// the tombstones are never touched.
+#[must_use]
+pub fn plan_automatic(
+    rows: &ItemRows,
+    mode: AnalysisMode,
+    segments: &[StoredSegment],
+    writer: Option<SegmentSource>,
+    config_hash: &str,
+) -> (SegmentChange, Replaced) {
+    let standing: Vec<&StoredSegment> = rows
+        .segments
+        .iter()
+        .filter(|s| s.mode == mode && !s.is_user_provided)
+        .collect();
+    // A null writer ranks with the analyzers.
+    let rank = writer.map_or(1, |w| source_rank(mode, w));
+    if standing.iter().any(|s| {
+        source_rank(mode, s.source) > rank
+            && (writer == Some(SegmentSource::CreditsDerived)
+                || s.config_hash.is_empty()
+                || s.config_hash == config_hash)
+    }) {
+        return (SegmentChange::default(), Replaced::default());
     }
-    UpdateDecision::Replace
+    let mut ordered: Vec<&StoredSegment> = segments.iter().collect();
+    ordered.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut accepted: Vec<StoredSegment> = Vec::new();
+    let mut rejected = false;
+    for segment in ordered {
+        let candidate = StoredSegment {
+            mode,
+            is_user_provided: false,
+            source: writer.unwrap_or(segment.source),
+            config_hash: config_hash.to_owned(),
+            ..segment.clone()
+        };
+        let range =
+            candidate.start >= 0.0 && candidate.end.is_finite() && candidate.end > candidate.start;
+        if !range || rejection(rows, &candidate).is_some() {
+            rejected = true;
+            continue;
+        }
+        if !accepted.iter().any(|a| same_range(a, &candidate)) {
+            accepted.push(candidate);
+        }
+    }
+    // Each refusal is a user's intent or the credits rule, not evidence the
+    // standing rows went stale (the stale cleanup's job).
+    if accepted.is_empty() && rejected {
+        return (SegmentChange::default(), Replaced::default());
+    }
+    let replaced = standing
+        .into_iter()
+        .filter(|s| !segments.is_empty() || source_rank(mode, s.source) == rank);
+    let mut change = SegmentChange::default();
+    let (mut kept, mut removed) = (0, false);
+    for row in replaced {
+        if let Some(i) = accepted.iter().position(|a| same_range(a, row)) {
+            let taken = StoredSegment {
+                source: accepted.remove(i).source,
+                config_hash: config_hash.to_owned(),
+                ..row.clone()
+            };
+            kept += 1;
+            if taken != *row {
+                change.remove.push(row.clone());
+                change.insert.push(taken);
+            }
+        } else {
+            change.remove.push(row.clone());
+            removed = true;
+        }
+    }
+    let replaced = Replaced {
+        written: kept + accepted.len(),
+        changed: removed || !accepted.is_empty(),
+    };
+    change.insert.extend(accepted);
+    (change, replaced)
 }
 
 /// `Segment.Valid`: a positive end after the start. Analysis never stores
@@ -320,7 +401,8 @@ pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentD
 /// real manager runs it as one transaction (upstream's delete and inserts are
 /// separate), so a failure part-way keeps the previous rows. Two refreshes of
 /// one item run one at a time (12.0's `StripedAsyncLock`, 32 stripes), so a
-/// slower one cannot publish what it read before the other's change.
+/// slower one cannot publish what it read before the other's change. A
+/// success forgets the item's [`note_unpublished_delete`] records.
 ///
 /// # Errors
 /// A store or media-segment failure.
@@ -343,7 +425,40 @@ pub async fn refresh(
             None,
             &published(item_id, &segments),
         )
-        .await
+        .await?;
+    unpublished_deletes().retain(|(item, ..)| *item != item_id);
+    Ok(())
+}
+
+/// The published segments of the plugin whose delete committed while their
+/// item's publish was skipped or failed, as `(item, mode, start, end)` in
+/// ticks, until a [`refresh`] of the item succeeds: 12.0's pending-operation
+/// guard (`HasJournaledExternalDeleteAsync`). A segment is still published
+/// until then, so an editor deleting it again finds it, and this is how that
+/// delete answers as done instead of matching another segment.
+/// shortcut: kept in memory, so a restart forgets it; a projection journal
+/// (12.0's `ProjectionExternalOperations`) would keep it.
+fn unpublished_deletes() -> std::sync::MutexGuard<'static, Vec<(Uuid, AnalysisMode, i64, i64)>> {
+    static DELETES: Mutex<Vec<(Uuid, AnalysisMode, i64, i64)>> = Mutex::new(Vec::new());
+    DELETES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records that the item's published segment of `mode` on `start`–`end`
+/// (ticks) was deleted while its publish was skipped or failed.
+pub fn note_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) {
+    let mut deletes = unpublished_deletes();
+    if !deletes.contains(&(item_id, mode, start, end)) {
+        deletes.push((item_id, mode, start, end));
+    }
+}
+
+/// Whether [`note_unpublished_delete`] recorded the published segment and no
+/// publish of its item has succeeded since.
+#[must_use]
+pub fn is_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) -> bool {
+    unpublished_deletes().contains(&(item_id, mode, start, end))
 }
 
 /// `MediaSegmentRefreshService.RemoveIntroSkipperSegmentsAsync`: drops the
@@ -418,13 +533,58 @@ pub trait IntroSkipperStore: Send + Sync {
         enabled: &[Uuid],
     ) -> Result<(), ServiceError>;
 
-    /// Stores a segment under [`decide_update`]'s rules
-    /// (`UpdateTimestampAsync`); whether it is stored (an equal one already
-    /// there counts). A user's Credits segment also drops the item from every
-    /// season's Preview analysed list, together, so the next pass derives its
-    /// preview from the changed credits (12.0's `ApplyChangeAsync`,
-    /// `1433a8d`).
-    async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError>;
+    /// An analysis write, in one transaction (12.0's
+    /// `ReplaceAutoSegmentsAsync`): the item's automatic segments of `mode`
+    /// become the admitted part of `segments`, as [`plan_automatic`] works it
+    /// out from the rows that stand.
+    async fn replace_automatic(
+        &self,
+        item_id: Uuid,
+        mode: AnalysisMode,
+        segments: &[StoredSegment],
+        writer: Option<SegmentSource>,
+        config_hash: &str,
+    ) -> Result<Replaced, ServiceError> {
+        let plan = |rows: &ItemRows| -> SegmentChange {
+            plan_automatic(rows, mode, segments, writer, config_hash).0
+        };
+        let seen = self.change_segments(item_id, &plan).await?;
+        Ok(plan_automatic(&seen, mode, segments, writer, config_hash).1)
+    }
+
+    /// Stores one segment; whether it is stored. An analysed one is written
+    /// as its analyzer writes it ([`Self::replace_automatic`], under its
+    /// source and hash). A user's, which only tests store this way (the
+    /// routes go through [`Self::change_segments`]), is written as the
+    /// Timestamps route writes it ([`SegmentEdit::Timestamps`]: the mode's
+    /// other segments go), and a user's Credits drop the item from every
+    /// season's Preview analysed list, so the next pass derives its preview
+    /// from them (`1433a8d`).
+    async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError> {
+        let item_id = segment.item_id;
+        if !segment.is_user_provided {
+            let written = self
+                .replace_automatic(
+                    item_id,
+                    segment.mode,
+                    std::slice::from_ref(&segment),
+                    Some(segment.source),
+                    &segment.config_hash,
+                )
+                .await?;
+            return Ok(written.written > 0);
+        }
+        let edit = SegmentEdit::Timestamps {
+            slots: vec![(segment.mode, segment.start, segment.end)],
+        };
+        let plan = |rows: &ItemRows| -> SegmentChange { plan_edit(rows, item_id, &edit).change };
+        self.change_segments(item_id, &plan).await?;
+        if segment.mode == AnalysisMode::Credits {
+            self.remove_episode_ids(None, Some(AnalysisMode::Preview), &[item_id])
+                .await?;
+        }
+        Ok(true)
+    }
 
     /// Every stored segment of the item (`GetSegmentsAsync`).
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError>;
@@ -472,11 +632,6 @@ pub trait IntroSkipperStore: Send + Sync {
         mode: AnalysisMode,
         range: Option<(f64, f64)>,
     ) -> Result<u64, ServiceError>;
-
-    /// Deletes the item's automatic segments of `mode`; user-provided ones
-    /// stay (`DeleteAutomaticTimestampAsync`).
-    async fn delete_automatic(&self, item_id: Uuid, mode: AnalysisMode)
-    -> Result<(), ServiceError>;
 
     /// Deletes every automatic segment of `mode`, on every item, and empties
     /// the mode's analysed lists in every season, together, so the next pass
@@ -575,9 +730,11 @@ pub trait IntroSkipperStore: Send + Sync {
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic segments of `mode`'s pass
-    /// ([`belongs_to_pass`]) analysed under another hash or not valid
-    /// ([`is_valid`]) (`CleanStaleAutomaticSegmentsAsync`); user-provided ones
-    /// stay.
+    /// ([`belongs_to_pass`]) analysed under another hash, or not valid
+    /// ([`is_valid`]) (`CleanStaleAutomaticSegmentsAsync`). A user's segments
+    /// stay, and so do the automatic ones beside a user's of their mode and
+    /// one with no hash, which makes no staleness claim: a restored segment
+    /// drops its hash so this cleanup keeps it.
     async fn clean_stale_automatic(
         &self,
         item_ids: &[Uuid],
@@ -1056,39 +1213,6 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(())
     }
 
-    async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError> {
-        let mut memory = self.lock()?;
-        if memory.read_only {
-            return Err(ServiceError::backend("intro skipper store is read-only"));
-        }
-        if within_deleted_range(&memory.tombstones, &segment) {
-            return Ok(false);
-        }
-        let existing: Vec<StoredSegment> = memory
-            .segments
-            .iter()
-            .filter(|s| s.item_id == segment.item_id)
-            .cloned()
-            .collect();
-        match decide_update(&existing, &segment) {
-            UpdateDecision::Skip => return Ok(false),
-            UpdateDecision::Keep => return Ok(true),
-            UpdateDecision::Replace => memory
-                .segments
-                .retain(|s| !(s.item_id == segment.item_id && s.mode == segment.mode)),
-            UpdateDecision::Insert => {}
-        }
-        // A user's segment over a deleted range takes the tombstone's place.
-        if segment.is_user_provided {
-            memory.tombstones.retain(|t| !same_range(t, &segment));
-            if segment.mode == AnalysisMode::Credits {
-                memory.reopen_preview(&[segment.item_id]);
-            }
-        }
-        memory.segments.push(segment);
-        Ok(true)
-    }
-
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError> {
         Ok(self
             .lock()?
@@ -1206,17 +1330,6 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             memory.reopen_preview(&[item_id]);
         }
         Ok(count)
-    }
-
-    async fn delete_automatic(
-        &self,
-        item_id: Uuid,
-        mode: AnalysisMode,
-    ) -> Result<(), ServiceError> {
-        self.lock()?
-            .segments
-            .retain(|s| !(s.item_id == item_id && s.mode == mode && !s.is_user_provided));
-        Ok(())
     }
 
     async fn delete_mode(
@@ -1441,11 +1554,19 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
     ) -> Result<u64, ServiceError> {
         let mut memory = self.lock()?;
         let before = memory.segments.len();
+        let users: HashSet<(Uuid, AnalysisMode)> = memory
+            .segments
+            .iter()
+            .filter(|s| s.is_user_provided)
+            .map(|s| (s.item_id, s.mode))
+            .collect();
         memory.segments.retain(|s| {
             !(item_ids.contains(&s.item_id)
                 && belongs_to_pass(mode, s)
                 && !s.is_user_provided
-                && (s.config_hash != config_hash || !is_valid(s.start, s.end)))
+                && !users.contains(&(s.item_id, s.mode))
+                && ((!s.config_hash.is_empty() && s.config_hash != config_hash)
+                    || !is_valid(s.start, s.end)))
         });
         Ok((before - memory.segments.len()) as u64)
     }
@@ -1577,44 +1698,6 @@ mod tests {
         assert_eq!(provider_id(), "b0338b450421c081992860f1d02f261f");
     }
 
-    #[test]
-    fn update_rules_follow_update_timestamp_async() {
-        use AnalysisMode::{Commercial, Credits, Introduction};
-        let user_intro = [seg(Introduction, 0.0, 30.0, true)];
-        // Analysis never replaces a user-provided segment; the user can.
-        assert_eq!(
-            decide_update(&user_intro, &seg(Introduction, 1.0, 31.0, false)),
-            UpdateDecision::Skip
-        );
-        assert_eq!(
-            decide_update(&user_intro, &seg(Introduction, 1.0, 31.0, true)),
-            UpdateDecision::Replace
-        );
-        // Analysed credits overlapping the intro are dropped; a user's are kept.
-        assert_eq!(
-            decide_update(&user_intro, &seg(Credits, 20.0, 60.0, false)),
-            UpdateDecision::Skip
-        );
-        assert_eq!(
-            decide_update(&user_intro, &seg(Credits, 20.0, 60.0, true)),
-            UpdateDecision::Replace
-        );
-        assert_eq!(
-            decide_update(&user_intro, &seg(Credits, 30.0, 60.0, false)),
-            UpdateDecision::Replace
-        );
-        // Commercials accumulate, except an equal one (within the epsilon).
-        let ads = [seg(Commercial, 100.0, 130.0, false)];
-        assert_eq!(
-            decide_update(&ads, &seg(Commercial, 100.0005, 130.0, false)),
-            UpdateDecision::Keep
-        );
-        assert_eq!(
-            decide_update(&ads, &seg(Commercial, 200.0, 230.0, false)),
-            UpdateDecision::Insert
-        );
-    }
-
     /// One tick (100 ns) in seconds.
     const TICK: f64 = 1e-7;
 
@@ -1658,76 +1741,495 @@ mod tests {
         ));
     }
 
-    /// 12.0's `SourceRank` in `ReplaceAutoSegmentsAsync`: in Recap and
-    /// Preview a chapter's segment stands against other analyzers under its
-    /// hash or none, a derived preview never replaces another, and a user's
-    /// segment outranks every source.
-    #[test]
-    fn recap_and_preview_rank_their_sources() {
-        use AnalysisMode::{Introduction, Preview, Recap};
-        let with = |mode, source, hash: &str| StoredSegment {
+    /// `TestAutoSegmentAdmissionPolicy.Check_RefusesForHumanIntentAndCreditsOverIntro`:
+    /// a user's segment of the candidate's mode refuses it, automatic rows
+    /// never do (the write replaces them); against credits only an active
+    /// introduction refuses, whoever entered it, and the rule runs one way.
+    #[rstest::rstest]
+    #[case(
+        AnalysisMode::Introduction,
+        AnalysisMode::Introduction,
+        true,
+        SegmentSource::User,
+        Some(Rejection::UserSegment)
+    )]
+    #[case(
+        AnalysisMode::Introduction,
+        AnalysisMode::Introduction,
+        true,
+        SegmentSource::Chapter,
+        None
+    )]
+    #[case(
+        AnalysisMode::Introduction,
+        AnalysisMode::Commercial,
+        false,
+        SegmentSource::Chapter,
+        None
+    )]
+    #[case(
+        AnalysisMode::Introduction,
+        AnalysisMode::Commercial,
+        true,
+        SegmentSource::User,
+        None
+    )]
+    #[case(
+        AnalysisMode::Introduction,
+        AnalysisMode::Credits,
+        true,
+        SegmentSource::BlackFrame,
+        None
+    )]
+    #[case(
+        AnalysisMode::Credits,
+        AnalysisMode::Introduction,
+        true,
+        SegmentSource::Chromaprint,
+        Some(Rejection::Introduction)
+    )]
+    #[case(
+        AnalysisMode::Credits,
+        AnalysisMode::Introduction,
+        true,
+        SegmentSource::User,
+        Some(Rejection::Introduction)
+    )]
+    #[case(
+        AnalysisMode::Credits,
+        AnalysisMode::Introduction,
+        false,
+        SegmentSource::Chromaprint,
+        None
+    )]
+    #[case(
+        AnalysisMode::Credits,
+        AnalysisMode::Commercial,
+        true,
+        SegmentSource::Chapter,
+        None
+    )]
+    fn the_admission_refuses_for_a_users_intent_and_credits_over_an_intro(
+        #[case] candidate: AnalysisMode,
+        #[case] mode: AnalysisMode,
+        #[case] active: bool,
+        #[case] source: SegmentSource,
+        #[case] expected: Option<Rejection>,
+    ) {
+        let row = StoredSegment {
             source,
-            config_hash: hash.to_owned(),
-            ..seg(mode, 600.0, 660.0, false)
+            ..seg(mode, 0.0, 10.0, source == SegmentSource::User)
         };
-        let chapter = [with(Preview, SegmentSource::Chapter, "h1")];
-        for (candidate, expected) in [
-            (
-                with(Preview, SegmentSource::BlackFrame, "h1"),
-                UpdateDecision::Skip,
-            ),
-            (
-                with(Preview, SegmentSource::CreditsDerived, "h2"),
-                UpdateDecision::Skip,
-            ),
-            // Analysed under another hash, the chapter's is stale.
-            (
-                with(Preview, SegmentSource::BlackFrame, "h2"),
-                UpdateDecision::Replace,
-            ),
-            (
-                with(Preview, SegmentSource::Chapter, "h1"),
-                UpdateDecision::Replace,
-            ),
-        ] {
-            assert_eq!(
-                decide_update(&chapter, &candidate),
-                expected,
-                "{candidate:?}"
-            );
-        }
-        let hashless = [with(Recap, SegmentSource::Chapter, "")];
+        let rows = if active {
+            ItemRows {
+                segments: vec![row],
+                tombstones: Vec::new(),
+            }
+        } else {
+            ItemRows {
+                segments: Vec::new(),
+                tombstones: vec![row],
+            }
+        };
         assert_eq!(
-            decide_update(&hashless, &with(Recap, SegmentSource::Subtitle, "h2")),
-            UpdateDecision::Skip
-        );
-        let derived = [with(Preview, SegmentSource::CreditsDerived, "h1")];
-        assert_eq!(
-            decide_update(&derived, &with(Preview, SegmentSource::Chromaprint, "h1")),
-            UpdateDecision::Replace
-        );
-        // The other modes rank every source the same.
-        let intro = [with(Introduction, SegmentSource::Chapter, "h1")];
-        assert_eq!(
-            decide_update(
-                &intro,
-                &with(Introduction, SegmentSource::Chromaprint, "h1")
-            ),
-            UpdateDecision::Replace
-        );
-        // A user's segment outranks a derived one for the same range, and
-        // replaces it.
-        let user = [seg(Preview, 600.0, 660.0, true)];
-        assert_eq!(
-            decide_update(&user, &with(Preview, SegmentSource::CreditsDerived, "h1")),
-            UpdateDecision::Skip
-        );
-        assert_eq!(
-            decide_update(&derived, &seg(Preview, 600.0, 660.0, true)),
-            UpdateDecision::Replace
+            rejection(&rows, &seg(candidate, 0.0, 10.0, false)),
+            expected
         );
     }
 
+    /// An analyzer's write of `ranges` under `source` and `hash`.
+    async fn write(
+        store: &InMemoryIntroSkipperStore,
+        mode: AnalysisMode,
+        ranges: &[(f64, f64)],
+        (source, hash): (SegmentSource, &str),
+    ) -> Replaced {
+        let segments: Vec<StoredSegment> = ranges
+            .iter()
+            .map(|&(start, end)| StoredSegment {
+                source,
+                ..seg(mode, start, end, false)
+            })
+            .collect();
+        store
+            .replace_automatic(Uuid::from_u128(1), mode, &segments, Some(source), hash)
+            .await
+            .unwrap()
+    }
+
+    /// The item's segments by start, as `(mode, start, end, source, hash)`.
+    async fn stored(
+        store: &InMemoryIntroSkipperStore,
+    ) -> Vec<(AnalysisMode, f64, f64, SegmentSource, String)> {
+        let mut rows = store.segments(Uuid::from_u128(1)).await.unwrap();
+        rows.sort_by(|a, b| a.start.total_cmp(&b.start));
+        rows.into_iter()
+            .map(|s| (s.mode, s.start, s.end, s.source, s.config_hash))
+            .collect()
+    }
+
+    /// `ReplaceAutoSegmentsAsync_DoesNotOverwriteOverlappingUserSegment` and
+    /// `ReplaceAutoSegmentsAsync_AcceptsAutoSegmentNotOverlappingBlocker`: a
+    /// user's intro at 0-30 s keeps an analysed one at 300-330 s beside it;
+    /// a find overlapping the user's is refused, one touching it is not. A
+    /// tombstone refuses only a re-detection of its range, not a correction
+    /// reaching past it.
+    #[rstest::rstest]
+    #[case::elsewhere(300.0, 330.0, false, true)]
+    #[case::overlapping(10.0, 40.0, false, false)]
+    #[case::touching_the_end(30.0, 60.0, false, true)]
+    #[case::a_tombstone_elsewhere(300.0, 330.0, true, true)]
+    #[case::a_tombstone_re_detected(1.0, 31.0, true, false)]
+    #[case::a_tombstone_corrected(10.0, 40.0, true, true)]
+    #[case::a_tombstone_touched(30.0, 60.0, true, true)]
+    #[tokio::test]
+    async fn an_analysed_find_is_refused_only_where_it_overlaps_a_users(
+        #[case] start: f64,
+        #[case] end: f64,
+        #[case] tombstone: bool,
+        #[case] stays: bool,
+    ) {
+        use AnalysisMode::Introduction;
+        let store = InMemoryIntroSkipperStore::default();
+        let item = Uuid::from_u128(1);
+        let blocker = (SegmentSource::Chromaprint, "h1");
+        if tombstone {
+            write(&store, Introduction, &[(0.0, 30.0)], blocker).await;
+            let range = Some((0.0, 30.0));
+            store
+                .delete_timestamp(item, Introduction, range)
+                .await
+                .unwrap();
+        } else {
+            store
+                .update_timestamp(seg(Introduction, 0.0, 30.0, true))
+                .await
+                .unwrap();
+        }
+        let written = write(&store, Introduction, &[(start, end)], blocker).await;
+        assert_eq!(written.written, usize::from(stays));
+        let mut expected = Vec::new();
+        if !tombstone {
+            expected.push((Introduction, 0.0, 30.0, SegmentSource::User, String::new()));
+        }
+        if stays {
+            expected.push((
+                Introduction,
+                start,
+                end,
+                SegmentSource::Chromaprint,
+                "h1".to_owned(),
+            ));
+        }
+        assert_eq!(stored(&store).await, expected);
+    }
+
+    /// `TickConversions.TryFromSecondsRange`: a range that is not one (a
+    /// negative start, an end not after the start, NaN, infinity) is refused
+    /// and, like any refusal, leaves the standing rows.
+    #[rstest::rstest]
+    #[case::a_negative_start(-1.0, 10.0)]
+    #[case::an_end_at_the_start(10.0, 10.0)]
+    #[case::not_a_number(f64::NAN, 10.0)]
+    #[case::an_infinite_end(10.0, f64::INFINITY)]
+    #[tokio::test]
+    async fn a_range_that_is_not_one_is_refused(#[case] start: f64, #[case] end: f64) {
+        use AnalysisMode::Introduction;
+        let store = InMemoryIntroSkipperStore::default();
+        let chromaprint = (SegmentSource::Chromaprint, "h");
+        write(&store, Introduction, &[(50.0, 80.0)], chromaprint).await;
+        let refused = write(&store, Introduction, &[(start, end)], chromaprint).await;
+        assert_eq!(refused, Replaced::default());
+        let rows = stored(&store).await;
+        assert_eq!(
+            rows.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(),
+            [(50.0, 80.0)]
+        );
+    }
+
+    /// `ReplaceAutoSegmentsAsync_KeepsIdsOfUnchangedRows`: a repeat in the
+    /// write is stored once; re-analysis keeps an unchanged range, under the
+    /// new hash, and replaces the moved one.
+    #[tokio::test]
+    async fn a_write_keeps_an_unchanged_range_and_drops_a_repeat() {
+        use AnalysisMode::Commercial;
+        let store = InMemoryIntroSkipperStore::default();
+        let chapter = SegmentSource::Chapter;
+        let ranges = [(10.0, 20.0), (50.0, 60.0), (50.0, 60.0)];
+        let first = write(&store, Commercial, &ranges, (chapter, "hash-1")).await;
+        assert_eq!(first.written, 2);
+        let ranges = [(10.0, 20.0), (55.0, 65.0)];
+        let again = write(&store, Commercial, &ranges, (chapter, "hash-2")).await;
+        assert_eq!(
+            again,
+            Replaced {
+                written: 2,
+                changed: true
+            }
+        );
+        let hash = || "hash-2".to_owned();
+        assert_eq!(
+            stored(&store).await,
+            [
+                (Commercial, 10.0, 20.0, chapter, hash()),
+                (Commercial, 55.0, 65.0, chapter, hash()),
+            ]
+        );
+        // The same write again changes nothing served.
+        let same = write(&store, Commercial, &ranges, (chapter, "hash-2")).await;
+        assert!(!same.changed, "{same:?}");
+    }
+
+    /// `ReplaceAutoSegmentsAsync_PerSegmentSources_StampAndRewriteEachRow`:
+    /// the credits pass's mixed-source write keeps each part's source; the
+    /// same range under a new source takes the source.
+    #[tokio::test]
+    async fn the_credits_pass_write_keeps_each_parts_source() {
+        use AnalysisMode::Credits;
+        use SegmentSource::{BlackFrame, Chapter, Combined};
+        let store = InMemoryIntroSkipperStore::default();
+        let item = Uuid::from_u128(1);
+        let part = |start, end, source| StoredSegment {
+            source,
+            ..seg(Credits, start, end, false)
+        };
+        let parts = [part(600.0, 660.0, Chapter), part(950.0, 1000.0, BlackFrame)];
+        let written = store
+            .replace_automatic(item, Credits, &parts, None, "h")
+            .await
+            .unwrap();
+        assert_eq!(written.written, 2);
+        assert_eq!(
+            stored(&store).await,
+            [
+                (Credits, 600.0, 660.0, Chapter, "h".to_owned()),
+                (Credits, 950.0, 1000.0, BlackFrame, "h".to_owned()),
+            ]
+        );
+        let combined = [part(600.0, 660.0, Combined)];
+        store
+            .replace_automatic(item, Credits, &combined, None, "h")
+            .await
+            .unwrap();
+        assert_eq!(
+            stored(&store).await,
+            [(Credits, 600.0, 660.0, Combined, "h".to_owned())]
+        );
+    }
+
+    /// `ReplaceAutoSegmentsAsync_CreditsOverlapGuard`: analysed credits over
+    /// an intro are refused; a user's, or ones touching it, are stored.
+    #[rstest::rstest]
+    #[case::overlapping((0.0, 90.0), (60.0, 1440.0), false, 0)]
+    #[case::apart((0.0, 90.0), (1200.0, 1440.0), false, 1)]
+    #[case::a_users_overlapping((0.0, 90.0), (60.0, 1440.0), true, 1)]
+    #[case::touching_the_end((0.0, 90.0), (90.0, 200.0), false, 1)]
+    #[case::touching_the_start((100.0, 200.0), (0.0, 100.0), false, 1)]
+    #[tokio::test]
+    async fn analysed_credits_over_an_intro_are_refused(
+        #[case] intro: (f64, f64),
+        #[case] credits: (f64, f64),
+        #[case] user: bool,
+        #[case] count: usize,
+    ) {
+        use AnalysisMode::{Credits, Introduction};
+        let store = InMemoryIntroSkipperStore::default();
+        write(
+            &store,
+            Introduction,
+            &[intro],
+            (SegmentSource::Chromaprint, ""),
+        )
+        .await;
+        if user {
+            let users = seg(Credits, credits.0, credits.1, true);
+            store.update_timestamp(users).await.unwrap();
+        } else {
+            write(&store, Credits, &[credits], (SegmentSource::BlackFrame, "")).await;
+        }
+        let rows = stored(&store).await;
+        assert_eq!(rows.iter().filter(|r| r.0 == Credits).count(), count);
+    }
+
+    /// `TestSegmentTombstones.AnalysisWrite_FullyRejected_LeavesStandingRowsUntouched`:
+    /// a re-analysis that finds only a deleted range again writes nothing and
+    /// leaves the surviving segment standing.
+    #[tokio::test]
+    async fn a_write_refused_whole_leaves_the_standing_rows() {
+        use AnalysisMode::Introduction;
+        let store = InMemoryIntroSkipperStore::default();
+        let item = Uuid::from_u128(1);
+        let chromaprint = (SegmentSource::Chromaprint, "");
+        let ranges = [(10.0, 60.0), (100.0, 150.0)];
+        write(&store, Introduction, &ranges, chromaprint).await;
+        let deleted = Some((100.0, 150.0));
+        store
+            .delete_timestamp(item, Introduction, deleted)
+            .await
+            .unwrap();
+        let refused = write(&store, Introduction, &[(102.0, 151.0)], chromaprint).await;
+        assert_eq!(refused, Replaced::default());
+        let rows = store.item_rows(item).await.unwrap();
+        assert_eq!(rows.segments, [seg(Introduction, 10.0, 60.0, false)]);
+        assert_eq!(rows.tombstones, [seg(Introduction, 100.0, 150.0, false)]);
+    }
+
+    /// `ReplaceAutoSegmentsAsync_PreviewRows_RankChapterOverSubtitleOverCreditsDerived`:
+    /// a chapter outranks a subtitle, a subtitle a derived preview, and a
+    /// higher-ranked row blocks a lower-ranked write; an empty write clears
+    /// only its own rank.
+    #[tokio::test]
+    async fn preview_rows_rank_chapter_over_subtitle_over_derived() {
+        use AnalysisMode::Preview;
+        use SegmentSource::{Chapter, CreditsDerived, Subtitle};
+        let store = InMemoryIntroSkipperStore::default();
+        let item = Uuid::from_u128(1);
+        let (chapter, derived) = ((Chapter, "preview-hash"), (CreditsDerived, "credits-hash"));
+        write(&store, Preview, &[(100.0, 110.0)], chapter).await;
+        let deleted = Some((100.0, 110.0));
+        store
+            .delete_timestamp(item, Preview, deleted)
+            .await
+            .unwrap();
+        write(&store, Preview, &[(1380.0, 1440.0)], derived).await;
+        let derived_row = (
+            Preview,
+            1380.0,
+            1440.0,
+            CreditsDerived,
+            "credits-hash".to_owned(),
+        );
+        // A chapter write leaving none of its segments standing keeps the
+        // derived preview: an empty one, and one the tombstone refuses.
+        assert_eq!(write(&store, Preview, &[], chapter).await.written, 0);
+        assert_eq!(
+            write(&store, Preview, &[(100.0, 110.0)], chapter)
+                .await
+                .written,
+            0
+        );
+        assert_eq!(stored(&store).await, [derived_row]);
+        // A chapter match retires it, and lower ranks cannot add beside it.
+        assert_eq!(
+            write(&store, Preview, &[(1350.0, 1440.0)], chapter)
+                .await
+                .written,
+            1
+        );
+        assert_eq!(
+            write(&store, Preview, &[(1380.0, 1440.0)], derived)
+                .await
+                .written,
+            0
+        );
+        let subtitle = (Subtitle, "preview-hash");
+        assert_eq!(
+            write(&store, Preview, &[(1350.0, 1440.0)], subtitle)
+                .await
+                .written,
+            0
+        );
+        let chapter_row = (Preview, 1350.0, 1440.0, Chapter, "preview-hash".to_owned());
+        assert_eq!(stored(&store).await, [chapter_row]);
+        // Under another hash the chapter's is stale and blocks nothing.
+        let other = (Subtitle, "other-hash");
+        assert_eq!(
+            write(&store, Preview, &[(1350.0, 1440.0)], other)
+                .await
+                .written,
+            1
+        );
+        assert_eq!(
+            write(&store, Preview, &[(1350.0, 1440.0)], chapter)
+                .await
+                .written,
+            1
+        );
+        // Clearing the chapter tier removes only the chapter's; a subtitle
+        // then takes over a derived preview's unchanged range.
+        let cleared = write(&store, Preview, &[], chapter).await;
+        assert_eq!(
+            cleared,
+            Replaced {
+                written: 0,
+                changed: true
+            }
+        );
+        assert_eq!(stored(&store).await, []);
+        write(&store, Preview, &[(1380.0, 1440.0)], derived).await;
+        assert_eq!(
+            write(&store, Preview, &[(1380.0, 1440.0)], subtitle)
+                .await
+                .written,
+            1
+        );
+        let taken = (Preview, 1380.0, 1440.0, Subtitle, "preview-hash".to_owned());
+        assert_eq!(stored(&store).await, [taken]);
+        // An admitted chapter result supersedes the subtitle row.
+        assert_eq!(
+            write(&store, Preview, &[(1300.0, 1440.0)], chapter)
+                .await
+                .written,
+            1
+        );
+        assert_eq!(stored(&store).await[0].3, Chapter);
+    }
+
+    /// `SourceRank`: a chapter with no hash (a restored one) blocks a
+    /// subtitle under any hash; outside Recap and Preview every source ranks
+    /// the same, so another analyzer replaces a chapter.
+    #[tokio::test]
+    async fn a_hashless_chapter_blocks_and_other_modes_rank_alike() {
+        use AnalysisMode::{Introduction, Recap};
+        use SegmentSource::{Chapter, Chromaprint, Subtitle};
+        let store = InMemoryIntroSkipperStore::default();
+        write(&store, Recap, &[(0.0, 20.0)], (Chapter, "")).await;
+        let blocked = write(&store, Recap, &[(0.0, 25.0)], (Subtitle, "h2")).await;
+        assert_eq!(blocked, Replaced::default());
+        write(&store, Introduction, &[(60.0, 90.0)], (Chapter, "h1")).await;
+        let replaced = write(&store, Introduction, &[(61.0, 91.0)], (Chromaprint, "h1")).await;
+        assert_eq!(replaced.written, 1);
+        let rows: Vec<_> = stored(&store)
+            .await
+            .into_iter()
+            .map(|r| (r.0, r.1, r.3))
+            .collect();
+        assert_eq!(
+            rows,
+            [(Recap, 0.0, Chapter), (Introduction, 61.0, Chromaprint)]
+        );
+    }
+
+    /// `CleanStaleAutomaticSegmentsAsync`: only a hashed automatic segment
+    /// of another hash goes; a restored one (no hash), a user's, and the
+    /// automatic ones beside a user's of their mode stay.
+    #[tokio::test]
+    async fn the_stale_cleanup_keeps_hashless_and_user_held_rows() {
+        use AnalysisMode::{Credits, Introduction};
+        let store = InMemoryIntroSkipperStore::default();
+        let item = Uuid::from_u128(1);
+        let chromaprint = SegmentSource::Chromaprint;
+        write(&store, Introduction, &[(0.0, 30.0)], (chromaprint, "old")).await;
+        write(&store, Credits, &[(1300.0, 1400.0)], (chromaprint, "")).await;
+        let cleaned = store
+            .clean_stale_automatic(&[item], Credits, "new")
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 0, "a hashless row makes no staleness claim");
+        store
+            .change_segments(item, &|_: &ItemRows| SegmentChange {
+                insert: vec![seg(Introduction, 300.0, 330.0, true)],
+                ..SegmentChange::default()
+            })
+            .await
+            .unwrap();
+        let cleaned = store
+            .clean_stale_automatic(&[item], Introduction, "new")
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 0, "a user's intro holds the mode");
+        assert_eq!(store.segments(item).await.unwrap().len(), 3);
+    }
     /// 12.0's `SegmentDtoFactory`: every valid segment, two of a mode too,
     /// each under the id the editor shows it by.
     #[test]

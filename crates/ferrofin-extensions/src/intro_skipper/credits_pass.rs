@@ -20,13 +20,13 @@
 //! chapter's end it did not start before, and a Chromaprint candidate starts
 //! on the black it opens on, under the same rule.
 //!
-//! Not here yet, each with the phase that ports it: storing every part (the
-//! store keeps one automatic credits segment per episode, so the earliest
-//! valid part the store admits is stored; a store that keeps several is
-//! gl-2155). A chapter part sits on its marks (`8b861eb`): no
-//! chapter, silence or keyframe snap moves it. A keyframe card is cut at a
-//! preview chapter, and in a season that derives previews the credits leave
-//! a short tail for the preview (`5a44fcc`, PR 1180).
+//! Every part the combiner gives is stored, each admitted or refused on its
+//! own (12.0's plural store, `1390a29`): a closing roll after an epilogue
+//! and the part after a mid-credits scene stand beside the first. A chapter
+//! part sits on its marks (`8b861eb`): no chapter, silence or keyframe snap
+//! moves it. A keyframe card is cut at a preview chapter, and in a season
+//! that derives previews the credits leave a short tail for the preview
+//! (`5a44fcc`, PR 1180).
 
 use std::collections::{HashMap, HashSet};
 
@@ -611,19 +611,15 @@ impl DetectSegmentsTask {
             .collect())
     }
 
-    /// `StoreCandidatesAsync` (and the chapter analyzer's
-    /// `StoreMatchesAsync`): each part adjusted (a chapter range is not
-    /// snapped to another chapter) and, in order, offered to the store until
-    /// it keeps one. A valid part settles the episode even when the store
-    /// refuses every one (credits over the stored intro are refused on every
-    /// retry), and the standing rows stay. With none valid, the episode's
-    /// automatic credits go and it has no segments, unless an analyzer
-    /// failed: then it is left failed, its rows kept, and retried.
-    ///
-    /// shortcut: the store keeps one credits segment per episode, so the
-    /// earliest part it keeps stands for upstream's every part (each admitted
-    /// or refused on its own); store them all when the store keeps several
-    /// automatic rows per mode.
+    /// `StoreCandidatesAsync`: each part adjusted (a chapter range is not
+    /// snapped to another chapter), and the valid ones written together,
+    /// each under its own source ([`intro_store::IntroSkipperStore::replace_automatic`]),
+    /// every part admitted or refused on its own. A valid part settles the
+    /// episode even when the store refuses every one (credits over the stored
+    /// intro are refused on every retry), and the standing rows stay. With
+    /// none valid, the episode's automatic credits go and it has no segments,
+    /// unless an analyzer failed: then it is left failed, its rows kept, and
+    /// retried.
     async fn store_credits(
         &self,
         item: &mut Item,
@@ -631,7 +627,8 @@ impl DetectSegmentsTask {
         analyzer_failed: bool,
         config: &IntroSkipperConfig,
     ) -> Result<(), ServiceError> {
-        let mut valid = false;
+        let id = item.entry.episode_id;
+        let mut adjusted = Vec::new();
         for &(range, source) in parts {
             // A chapter range sits on authored marks (`8b861eb` PR 1118).
             let chapter_sourced = source == Source::Chapter;
@@ -639,70 +636,57 @@ impl DetectSegmentsTask {
                 .adjust_intro_times(item, MODE, range, config, chapter_sourced)
                 .await
                 .map_err(ServiceError::backend_source)?;
-            if !credits_combiner::is_valid((start, end)) {
-                continue;
-            }
-            valid = true;
-            let kept = self
-                .actions
-                .update_timestamp(StoredSegment {
-                    item_id: item.entry.episode_id,
+            if credits_combiner::is_valid((start, end)) {
+                tracing::debug!(
+                    item = item.entry.name,
+                    start,
+                    end,
+                    ?source,
+                    "intro skipper: found credits"
+                );
+                adjusted.push(StoredSegment {
+                    item_id: id,
                     mode: MODE,
                     start,
                     end,
                     is_user_provided: false,
                     source: source.into(),
                     config_hash: item.config_hash().to_owned(),
-                })
-                .await?;
-            tracing::debug!(
-                item = item.entry.name,
-                start,
-                end,
-                ?source,
-                kept,
-                "intro skipper: found credits"
-            );
-            if kept {
-                break;
+                });
             }
         }
-        if !valid && analyzer_failed {
+        if adjusted.is_empty() && analyzer_failed {
             item.set(MODE, EpisodeState::AnalysisFailed);
             return Ok(());
         }
-        // `ReplaceAutoSegmentsAsync` with no part clears the standing rows; a
-        // write the store refused whole keeps them (stale ones go with the
-        // pass's cleanup).
-        if !valid {
+        if adjusted.is_empty() {
             tracing::debug!(item = item.entry.name, "intro skipper: no credits found");
-            self.clear_automatic_credits(item.entry.episode_id, config)
-                .await?;
+        }
+        // With no part this clears the standing rows (published ones too); a
+        // write the store refuses whole keeps them, and stale ones go with
+        // the pass's cleanup.
+        let hash = item.config_hash().to_owned();
+        let written = self
+            .actions
+            .replace_automatic(id, MODE, &adjusted, None, &hash)
+            .await?;
+        if !adjusted.is_empty() && written.written == 0 {
+            tracing::debug!(
+                item = item.entry.name,
+                "intro skipper: the store refused every credits part (a deleted range, a user's credits or credits over an intro)"
+            );
+        }
+        if adjusted.is_empty() && written.changed && config.update_media_segments {
+            intro_store::refresh(self.actions.as_ref(), self.media_segments.as_ref(), id).await?;
         }
         item.set(
             MODE,
-            if valid {
-                EpisodeState::Analyzed
-            } else {
+            if adjusted.is_empty() {
                 EpisodeState::NoSegments
+            } else {
+                EpisodeState::Analyzed
             },
         );
-        Ok(())
-    }
-
-    /// Deletes the episode's automatic credits rows, whatever hash wrote them
-    /// (every analysis records a non-empty one), and publishes the change; a
-    /// user's credits stay.
-    async fn clear_automatic_credits(
-        &self,
-        id: Uuid,
-        config: &IntroSkipperConfig,
-    ) -> Result<(), ServiceError> {
-        if self.actions.clean_stale_automatic(&[id], MODE, "").await? > 0
-            && config.update_media_segments
-        {
-            intro_store::refresh(self.actions.as_ref(), self.media_segments.as_ref(), id).await?;
-        }
         Ok(())
     }
 }
@@ -728,7 +712,7 @@ mod tests {
     use crate::ffmpeg::{FakeFfmpeg, FfmpegService};
     use crate::intro_skipper::config_hash;
     use crate::intro_skipper::keyframe_scan::tests::keyframes;
-    use crate::intro_skipper::keyframe_scan::tests::visuals::BLACK;
+    use crate::intro_skipper::keyframe_scan::tests::visuals::{BLACK, DARK};
     use crate::intro_skipper::queue::Category;
     use crate::intro_skipper::tests::{
         ChaptersByItem, EP_A, EP_B, FakeChapters, SEASON, TWO_EPISODES, harness, numbered_harness,
@@ -1048,10 +1032,11 @@ mod tests {
         assert_eq!(season.page_scans(), scans);
     }
 
-    /// `StoryAfterTheCreditsChapter_CombinesItWithTheClosingRoll`: an
+    /// `StoryAfterTheCreditsChapter_CombinesItWithTheClosingRoll` (B14): an
     /// "Ending" chapter, an epilogue, then a roll on black. The chapter is
     /// combined with the roll instead of settling the episode, so the roll is
-    /// scanned; the store keeps the earliest part, the chapter.
+    /// scanned, and both parts are stored: the chapter on its marks and the
+    /// closing roll after the epilogue.
     #[tokio::test]
     async fn a_chapter_story_follows_is_combined_with_the_roll() {
         let season = Season::new(
@@ -1063,9 +1048,42 @@ mod tests {
         .await;
         season.run().await;
         for id in [EP_A, EP_B] {
-            assert_eq!(season.credits(id).await, [(1400.0, 1460.0, false)]);
+            assert_eq!(
+                season.credits(id).await,
+                [(1400.0, 1460.0, false), (1750.0, 1800.0, false)]
+            );
         }
         assert_eq!(season.page_scans(), 2);
+    }
+
+    /// `CreditsSplitByAMidCreditsScene_AreStoredAsTwoSegments` (B14): 28 s
+    /// of credits on black, an 80 s dark mid-credits scene, then the rest of
+    /// the roll to the end. Both parts are stored, so the scene between them
+    /// plays.
+    #[tokio::test]
+    async fn credits_split_by_a_mid_credits_scene_are_stored_apart() {
+        let pages = keyframes(
+            0.0,
+            448.0,
+            0.5,
+            &[
+                (50.0, 78.0, 95, Some(BLACK)),
+                (78.5, 157.5, 30, Some(DARK)),
+                (158.0, 448.0, 95, Some(BLACK)),
+            ],
+        );
+        let ffmpeg = FakeFfmpeg {
+            pages,
+            ..FakeFfmpeg::default()
+        };
+        let season = Season::new(CREDITS_ONLY, false, Vec::new(), ffmpeg).await;
+        season.run().await;
+        for id in [EP_A, EP_B] {
+            assert_eq!(
+                season.credits(id).await,
+                [(1400.0, 1428.0, false), (1508.0, 1800.0, false)]
+            );
+        }
     }
 
     /// `ExplicitAnalyzerOverride_IgnoresAuthoritativeChapters`: a BlackFrame
@@ -1379,11 +1397,11 @@ mod tests {
         assert_eq!(season.recorded().await, HashSet::from([EP_A, EP_B]));
     }
 
-    /// The single-slot store keeps the earliest part it admits: a part over
-    /// the stored intro is refused, as `12.0`'s admission refuses it, and the
-    /// roll after it is kept instead of being lost with it.
+    /// Each part is admitted or refused on its own: a part over the stored
+    /// intro is refused, as `12.0`'s admission refuses it, and the roll after
+    /// it is stored.
     #[tokio::test]
-    async fn a_refused_part_leaves_the_slot_to_the_next() {
+    async fn a_refused_part_leaves_the_others() {
         let season = Season::new(CREDITS_ONLY, true, Vec::new(), roll(400.0)).await;
         for id in [EP_A, EP_B] {
             season
@@ -1770,9 +1788,8 @@ mod tests {
 
     /// `ChromaprintCredits_StartOnTheBlackAfterAChapterEnd` (`54d4aa1`) and
     /// `ChromaprintCredits_KeepTheirStartWhenTheBlackCrossesAChapterEnd`
-    /// (`4985fa6`), at the probe (the single-slot store keeps the chapter
-    /// part these episodes start with): a black from 4 s before a start at
-    /// 750 moves it past a chapter end 15 s before, and not across one 1 s
+    /// (`4985fa6`), at the probe: a black from 4 s before a start at 750
+    /// moves it past a chapter end 15 s before, and not across one 1 s
     /// before, where the combiner would cap the moved candidate.
     #[rstest::rstest]
     #[case::after_a_chapter_end(735.0, 746.0)]
