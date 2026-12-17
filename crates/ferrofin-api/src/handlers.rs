@@ -826,6 +826,28 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
         "/Intros/AnalysisOverrides/UpdateSeason",
         "intro-skipper",
     ),
+    // 12.0's segment editor: the plural segments API (`SegmentsController`)
+    // and the editor image of `SegmentEditorController`, whose path the
+    // contract's `/MediaSegmentsApi/{segmentId}` rows share.
+    ("get", "/Episode/{itemId}/Segments", "intro-skipper"),
+    ("post", "/Episode/{itemId}/Segments", "intro-skipper"),
+    (
+        "put",
+        "/Episode/{itemId}/Segments/{segmentId}",
+        "intro-skipper",
+    ),
+    (
+        "delete",
+        "/Episode/{itemId}/Segments/{segmentId}",
+        "intro-skipper",
+    ),
+    (
+        "post",
+        "/Episode/{itemId}/Segments/{segmentId}/Restore",
+        "intro-skipper",
+    ),
+    ("get", "/MediaSegmentsApi/{itemId}", "intro-skipper"),
+    ("put", "/MediaSegmentsApi/{itemId}", "intro-skipper"),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),

@@ -30,7 +30,8 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::branding::BrandingOptions;
@@ -39,16 +40,16 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource,
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    self as intro_store, SeasonOverrides, StoredSegment, SupportBundleHost,
+    self as intro_store, DisplayedSeason, EditOutcome, EditorSegment, ItemRows, SeasonOverrides,
+    SegmentEdit, StoredSegment, SupportBundleHost,
 };
-use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAdminWithDefault, RequireAuth};
 use crate::error::{ApiError, ProblemStatus};
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::extract::{DotnetGuid, JsonBody, JsonSeqBody, Query};
 use crate::state::AppState;
 
 /// The compiled-in Intro Skipper extension id (mirrors `EXTENSION_ID` in
@@ -88,6 +89,24 @@ fn season_key(item: &BaseItemEntity, item_id: Uuid) -> Uuid {
         })
         .flatten()
         .unwrap_or(item_id)
+}
+
+/// The season the plugin keeps `item_id`'s analysis state under: the one the
+/// analysis takes it in (an in-season special's host season,
+/// `IntroSkipperAnalysis::analysis_season`), else its stored [`season_key`].
+async fn state_season(
+    state: &AppState,
+    item: Option<&BaseItemEntity>,
+    item_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    if let Some(season) = state
+        .intro_skipper_analysis
+        .analysis_season(item_id)
+        .await?
+    {
+        return Ok(season);
+    }
+    Ok(item.map_or(item_id, |item| season_key(item, item_id)))
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -272,20 +291,20 @@ async fn plugin_version(state: &AppState) -> String {
         .map_or_else(|| "0.0.0.0".to_owned(), |d| d.version)
 }
 
-/// A season's episodes (empty if the season has none). By ancestry, not
-/// `ParentId`: an episode of a virtual season is stored under its series and
-/// has its season among its ancestors (`Episode.GetAncestorIds()`), so a
-/// series without season folders keeps its intros here.
-async fn season_episodes(
+/// The season (or movie) the dashboard shows under `season_id`, when it is
+/// one of `series_id` (`ResolveDisplayed(seasonId)?.SeriesId == seriesId`; a
+/// movie is its own series), else a 404.
+async fn season_of_series(
     state: &AppState,
+    series_id: Uuid,
     season_id: Uuid,
-) -> Result<Vec<BaseItemEntity>, ApiError> {
-    let query = InternalItemsQuery {
-        ancestor_ids: vec![season_id],
-        include_item_types: vec![BaseItemKind::Episode],
-        ..InternalItemsQuery::default()
-    };
-    Ok(state.library.get_item_list(&query).await?)
+) -> Result<DisplayedSeason, ApiError> {
+    state
+        .intro_skipper_analysis
+        .displayed_season(season_id)
+        .await?
+        .filter(|season| season.series_id == series_id)
+        .ok_or_else(|| ApiError::NotFound(format!("season {season_id} of series {series_id}")))
 }
 
 /// The item's timestamps from the plugin's tier, one per mode — the
@@ -466,7 +485,6 @@ async fn rebuild_database(
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Query(query): Query<RebuildQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    use axum::response::IntoResponse as _;
     let force = query.force_clean_on_backup_failure == Some(true);
     let Some(pruned) = state.intro_skipper.rebuild(force).await? else {
         return Ok((
@@ -573,9 +591,56 @@ struct DeleteSegmentQuery {
     type_: Option<String>,
 }
 
+/// 12.0's correlated arm of the editor delete: the plugin's own segment (or
+/// tombstone) under the id, which its published segment shares; `None` when
+/// the item has none. A type that contradicts it is `400`; a tombstone is
+/// already deleted, and the item is published again, as 12.0 re-projects it.
+async fn delete_own_segment(
+    state: &AppState,
+    item_id: Uuid,
+    segment_id: Uuid,
+    mode: AnalysisMode,
+) -> Result<Option<Response>, ApiError> {
+    let Some(row) = state
+        .intro_skipper
+        .item_rows(item_id)
+        .await?
+        .find(segment_id)
+    else {
+        return Ok(None);
+    };
+    let (Some(actual), Some(expected)) = (
+        intro_store::segment_type(row.segment.mode),
+        intro_store::segment_type(mode),
+    ) else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    if actual != expected {
+        return Ok(Some(message(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Segment '{}' is {}, not the requested type '{}'.",
+                segment_id.hyphenated(),
+                type_name(actual),
+                type_name(expected)
+            ),
+        )));
+    }
+    let item = state.library.get_item_by_id(item_id).await?;
+    let season = state_season(state, item.as_ref(), item_id).await?;
+    let edit = SegmentEdit::Delete { id: segment_id };
+    let Some(changed) = apply_edit(state, season, item_id, &edit, &|_| true).await? else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
+    Ok(Some(answer(changed, ok, ok)))
+}
+
 /// `DELETE /MediaSegmentsApi/{segmentId}` — delete one segment.
 ///
-/// Port of `SegmentEditorController.DeleteSegmentAsync`: the matching row of
+/// Port of `SegmentEditorController.DeleteSegmentAsync`: the plugin's own
+/// segment under the id goes as [`delete_own_segment`] deletes it. Otherwise
+/// the matching row of
 /// the plugin's tier goes first (by type, and by the published segment's
 /// bounds when it exists; a Commercial needs them), an analysed one kept as a
 /// tombstone so analysis does not store it again (12.0, `1390a29`), then the
@@ -589,7 +654,7 @@ async fn delete_segment(
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(segment_id)): Path<DotnetGuid>,
     Query(query): Query<DeleteSegmentQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let (Some(item_id), Some(type_)) = (query.item_id, query.type_) else {
         return Err(ApiError::BadRequest(
             "itemId and type are required".to_owned(),
@@ -607,6 +672,14 @@ async fn delete_segment(
             )));
         }
     };
+    // `EditorDeleteSegmentIntent`'s validation: an empty item or segment id
+    // addresses nothing (`EmptyItemId`, `EmptySegmentId`: `404`).
+    if item_id.is_nil() || segment_id.is_nil() {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    if let Some(response) = delete_own_segment(&state, item_id, segment_id, mode).await? {
+        return Ok(response);
+    }
     let existing = state
         .media_segments
         .get_segments(item_id, None, false)
@@ -622,7 +695,7 @@ async fn delete_segment(
             .any(|s| s.id == segment_id)
     {
         state.media_segments.delete_segment(segment_id).await?;
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
     let range = existing
         .as_ref()
@@ -630,6 +703,9 @@ async fn delete_segment(
     if range.is_none() && mode == AnalysisMode::Commercial {
         return Err(ApiError::NotFound(format!("segment {segment_id}")));
     }
+    // Resolved before anything changes: a failed lookup refuses the delete.
+    let item = state.library.get_item_by_id(item_id).await?;
+    let season_id = state_season(&state, item.as_ref(), item_id).await?;
     // The tier row goes first; if the published delete then fails, it is put
     // back as it was, its tombstone gone, as upstream rolls back.
     let removed: Vec<StoredSegment> = state
@@ -655,16 +731,757 @@ async fn delete_segment(
         }
         return Err(err.into());
     }
-    let season_id = state
-        .library
-        .get_item_by_id(item_id)
-        .await?
-        .map_or(item_id, |item| season_key(&item, item_id));
     state
         .intro_skipper
         .remove_episode_ids(Some(season_id), Some(mode), &[item_id])
         .await?;
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// The segment editor's changes (12.0's `SegmentsController` and the editor
+// image of `SegmentEditorController`)
+// ---------------------------------------------------------------------------
+//
+// Every change goes through `IntroSkipperStore::change_segments`, which works
+// it out (`intro_store::plan_edit`) from the item's rows in the transaction
+// that applies it, as 12.0's `SegmentChange.ApplyAsync` does. Then the item is
+// published at once (12.0's immediate projection); there is no journal here,
+// so a publish skipped while `UpdateMediaSegments` is off, or failed, waits for
+// the next refresh of the item (a Media Segment Scan publishes every item).
+
+/// A segment as the plural segments API shows it (12.0's `SegmentDto`):
+/// seconds, and the mode and source by name.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SegmentDto {
+    #[serde(with = "ferrofin_model::json::guid")]
+    id: Uuid,
+    #[serde(rename = "Type")]
+    type_: AnalysisMode,
+    start: f64,
+    end: f64,
+    source: SegmentSource,
+    suppressed: bool,
+}
+
+impl SegmentDto {
+    /// `SegmentDto.FromDbSegment`, from the row's ticks.
+    fn of(row: &EditorSegment) -> Self {
+        Self {
+            id: row.id,
+            type_: row.segment.mode,
+            start: ticks_to_secs(intro_store::ticks(row.segment.start)),
+            end: ticks_to_secs(intro_store::ticks(row.segment.end)),
+            source: row.segment.source,
+            suppressed: row.suppressed,
+        }
+    }
+}
+
+/// `SegmentEditorController.ToMediaSegment`; a row of an unnamed mode has no
+/// media segment.
+fn media_segment(item_id: Uuid, row: &EditorSegment) -> Option<MediaSegmentDto> {
+    Some(MediaSegmentDto {
+        id: row.id,
+        item_id,
+        type_: intro_store::segment_type(row.segment.mode)?,
+        start_ticks: intro_store::ticks(row.segment.start),
+        end_ticks: intro_store::ticks(row.segment.end),
+    })
+}
+
+/// The body of a change's `202 Accepted` (12.0's `SegmentChangeAcceptedResponse`):
+/// committed, its publishing `Pending` or `Skipped`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SegmentChangeAccepted {
+    change_status: &'static str,
+    projection: &'static str,
+    segments: Vec<SegmentDto>,
+}
+
+/// Request body of `POST /Episode/{itemId}/Segments` (12.0's
+/// `CreateSegmentRequest`): `Type` is `[JsonRequired]`, an omitted bound 0.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateSegmentRequest {
+    #[serde(rename = "Type")]
+    type_: AnalysisMode,
+    #[serde(default)]
+    start: f64,
+    #[serde(default)]
+    end: f64,
+}
+
+/// Request body of `PUT /Episode/{itemId}/Segments/{segmentId}` (12.0's
+/// `UpdateSegmentRequest`, `b8908d5`): an omitted `Type` keeps the segment's.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateSegmentRequest {
+    #[serde(default)]
+    start: f64,
+    #[serde(default)]
+    end: f64,
+    #[serde(default, rename = "Type")]
+    type_: Option<AnalysisMode>,
+}
+
+/// One element of `PUT /MediaSegmentsApi/{itemId}`'s body: a Jellyfin
+/// `MediaSegmentDto`, every member defaulting as the C# class's do.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ImageSegmentInput {
+    #[serde(default, with = "ferrofin_model::json::guid")]
+    id: Uuid,
+    #[serde(default, with = "ferrofin_model::json::guid")]
+    item_id: Uuid,
+    #[serde(default, rename = "Type")]
+    type_: MediaSegmentType,
+    #[serde(default)]
+    start_ticks: i64,
+    #[serde(default)]
+    end_ticks: i64,
+}
+
+/// Query of `GET /Episode/{itemId}/Segments`: `bool includeSuppressed = false`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentsQuery {
+    #[serde(default)]
+    include_suppressed: Option<bool>,
+}
+
+/// A media-segment type's name, as C# writes an enum (its number when it has
+/// no name).
+fn type_name(kind: MediaSegmentType) -> String {
+    match serde_json::to_value(kind) {
+        Ok(serde_json::Value::String(name)) => name,
+        Ok(other) => other.to_string(),
+        Err(_) => format!("{kind:?}"),
+    }
+}
+
+/// An ASP.NET `ObjectResult` of a message: the status, and the message as a
+/// JSON string.
+fn message(status: StatusCode, text: impl Into<String>) -> Response {
+    (status, Json(text.into())).into_response()
+}
+
+/// `MediaItemHelper.FindSupported`: the item, when it is an episode or a
+/// movie; else `NotFound()`.
+async fn supported_item(state: &AppState, item_id: Uuid) -> Result<BaseItemEntity, ApiError> {
+    match state.library.get_item_by_id(item_id).await? {
+        Some(item) if is_episode_or_movie(&item) => Ok(item),
+        _ => Err(ApiError::Problem(ProblemStatus::NotFound)),
+    }
+}
+
+/// `TickConversions.IsValidTickRange`.
+fn valid_ticks(start: i64, end: i64) -> bool {
+    start >= 0 && end > start
+}
+
+/// `TickConversions.TryFromSecondsRange`: both bounds whole ticks (finite, not
+/// negative, below `long.MaxValue`) with the end after the start; the bounds
+/// as seconds of those ticks.
+fn seconds_range(start: f64, end: f64) -> Option<(f64, f64)> {
+    #[allow(clippy::cast_precision_loss)]
+    let tick = |seconds: f64| {
+        (seconds.is_finite()
+            && seconds >= 0.0
+            && (seconds * 10_000_000.0).round_ties_even() < i64::MAX as f64)
+            .then(|| intro_store::ticks(seconds))
+    };
+    let (start, end) = (tick(start)?, tick(end)?);
+    valid_ticks(start, end).then(|| (ticks_to_secs(start), ticks_to_secs(end)))
+}
+
+/// `SegmentRevision.Compute`: the SHA-256 of every row of the item,
+/// tombstones too, by id, as upper-case hex.
+fn revision(rows: &ItemRows) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut lines: Vec<String> = rows
+        .editor_view(true)
+        .iter()
+        .map(|row| {
+            format!(
+                "{}|{}|{}|{}|{}|{}\n",
+                row.id.hyphenated(),
+                row.segment.mode.value(),
+                intro_store::ticks(row.segment.start),
+                intro_store::ticks(row.segment.end),
+                row.segment.source.value(),
+                u8::from(row.suppressed)
+            )
+        })
+        .collect();
+    lines.sort_unstable();
+    let digest = sha2::Sha256::digest(lines.concat().as_bytes());
+    digest.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02X}");
+        hex
+    })
+}
+
+/// The `ETag` of a revision.
+fn etag(revision: &str) -> (axum::http::HeaderName, String) {
+    (axum::http::header::ETAG, format!("\"{revision}\""))
+}
+
+/// `ProjectionState`: how a committed change reached `MediaSegments`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Applied,
+    Pending,
+    Skipped,
+}
+
+/// Publishes the item after a change (12.0's immediate projection): skipped
+/// while `UpdateMediaSegments` is off; a failure is logged and leaves it
+/// pending.
+async fn project(state: &AppState, item_id: Uuid) -> Projection {
+    if !state
+        .intro_skipper_analysis
+        .settings()
+        .await
+        .update_media_segments
+    {
+        return Projection::Skipped;
+    }
+    match intro_store::refresh(
+        state.intro_skipper.as_ref(),
+        state.media_segments.as_ref(),
+        item_id,
+    )
+    .await
+    {
+        Ok(()) => Projection::Applied,
+        Err(err) => {
+            tracing::warn!(%err, %item_id, "intro skipper: publishing an edited item failed; its next refresh publishes it");
+            Projection::Pending
+        }
+    }
+}
+
+/// What a change came to, and how it reached `MediaSegments`.
+struct ChangeResult {
+    outcome: EditOutcome,
+    projection: Projection,
+}
+
+/// Applies `edit` to the item (12.0's `SegmentChange.ApplyAsync`) unless
+/// `allow` refuses the rows it meets (`None`), then does the analysis
+/// bookkeeping under `season`, the season the item's state is kept under
+/// (the item leaves the reopened modes' analysed lists; a restored segment's
+/// mode counts it analysed again when its season was analysed under the
+/// segment's hash, `RestoreSegmentCoreAsync`) and publishes the item. An id
+/// that names nothing publishes nothing.
+async fn apply_edit(
+    state: &AppState,
+    season: Uuid,
+    item_id: Uuid,
+    edit: &SegmentEdit,
+    allow: &(dyn Fn(&ItemRows) -> bool + Send + Sync),
+) -> Result<Option<ChangeResult>, ApiError> {
+    let seen = state
+        .intro_skipper
+        .change_segments(item_id, &|rows| {
+            if allow(rows) {
+                intro_store::plan_edit(rows, item_id, edit).change
+            } else {
+                intro_store::SegmentChange::default()
+            }
+        })
+        .await?;
+    if !allow(&seen) {
+        return Ok(None);
+    }
+    let plan = intro_store::plan_edit(&seen, item_id, edit);
+    if matches!(plan.outcome, EditOutcome::Changed(_)) {
+        if plan.reopen.len() == AnalysisMode::ALL.len() {
+            state
+                .intro_skipper
+                .remove_episode_ids(Some(season), None, &[item_id])
+                .await?;
+        } else {
+            for &mode in &plan.reopen {
+                state
+                    .intro_skipper
+                    .remove_episode_ids(Some(season), Some(mode), &[item_id])
+                    .await?;
+            }
+        }
+        if let Some((mode, hash)) = &plan.rearm
+            && let Some(analysed) = state.intro_skipper.season_states(season).await?.get(mode)
+            && analysed.config_hash == *hash
+            && !analysed.episode_ids.contains(&item_id)
+        {
+            let mut ids: Vec<Uuid> = analysed.episode_ids.iter().copied().collect();
+            ids.push(item_id);
+            // The state keeps its keep hash. shortcut: one the season never
+            // had is written empty, as a re-check request would leave it, so
+            // the next pass judges the mode by the current settings; an
+            // `Option` keep hash on `set_episode_ids` would keep it unset.
+            let keep = analysed.keep_hash.as_deref().unwrap_or_default();
+            state
+                .intro_skipper
+                .set_episode_ids(season, *mode, &ids, hash, keep)
+                .await?;
+        }
+    }
+    let projection = if plan.outcome == EditOutcome::Missing {
+        Projection::Applied
+    } else {
+        project(state, item_id).await
+    };
+    Ok(Some(ChangeResult {
+        outcome: plan.outcome,
+        projection,
+    }))
+}
+
+/// `SegmentChangeHttp.Map`: a change published at once answers with
+/// `applied`, one whose publishing is pending or skipped `202` with
+/// [`SegmentChangeAccepted`]; one the rows already held answers with
+/// `unchanged`, and an id naming nothing `NotFound()`.
+fn answer(
+    changed: ChangeResult,
+    applied: impl FnOnce(&[EditorSegment]) -> Response,
+    unchanged: impl FnOnce(&[EditorSegment]) -> Response,
+) -> Response {
+    match changed.outcome {
+        EditOutcome::Changed(rows) if changed.projection != Projection::Applied => (
+            StatusCode::ACCEPTED,
+            Json(SegmentChangeAccepted {
+                change_status: "Accepted",
+                projection: if changed.projection == Projection::Skipped {
+                    "Skipped"
+                } else {
+                    "Pending"
+                },
+                segments: rows.iter().map(SegmentDto::of).collect(),
+            }),
+        )
+            .into_response(),
+        EditOutcome::Changed(rows) => applied(&rows),
+        EditOutcome::Unchanged(rows) => unchanged(&rows),
+        EditOutcome::Missing => ApiError::Problem(ProblemStatus::NotFound).into_response(),
+    }
+}
+
+/// `NotFound()`.
+fn not_found(_: &[EditorSegment]) -> Response {
+    ApiError::Problem(ProblemStatus::NotFound).into_response()
+}
+
+/// The one segment a change answers with, as a `SegmentDto`.
+fn single(status: StatusCode) -> impl FnOnce(&[EditorSegment]) -> Response {
+    move |rows| match rows.first() {
+        Some(row) => (status, Json(SegmentDto::of(row))).into_response(),
+        None => ApiError::Problem(ProblemStatus::NotFound).into_response(),
+    }
+}
+
+/// `GET /Episode/{itemId}/Segments` — an item's stored segments, and its
+/// tombstones with `includeSuppressed=true`, by mode then start.
+///
+/// Port of 12.0's `SegmentsController.GetSegments`: `[Authorize]` and
+/// `RequiresElevation`, `404` for an item that is not an episode or movie,
+/// whatever the item's disabled flag says.
+async fn get_episode_segments(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+    Query(query): Query<SegmentsQuery>,
+) -> Result<Json<Vec<SegmentDto>>, ApiError> {
+    supported_item(&state, item_id).await?;
+    let rows = state.intro_skipper.item_rows(item_id).await?;
+    Ok(Json(
+        rows.editor_view(query.include_suppressed == Some(true))
+            .iter()
+            .map(SegmentDto::of)
+            .collect(),
+    ))
+}
+
+/// `POST /Episode/{itemId}/Segments` — add a user's segment.
+///
+/// Port of 12.0's `SegmentsController.CreateSegment`: `201` with the segment
+/// and a `Location` of the item's segments (an analysed segment on exactly
+/// that range becomes the user's, a tombstone there comes back as the user's,
+/// a user's already there answers as created); `400` for a mode without a
+/// segment type or bounds that are not whole ticks from 0 with the end after
+/// the start.
+async fn create_episode_segment(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+    JsonBody(request): JsonBody<CreateSegmentRequest>,
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, item_id).await?;
+    if intro_store::segment_type(request.type_).is_none() {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown segment type '{}'.", request.type_.value()),
+        ));
+    }
+    let Some((start, end)) = seconds_range(request.start, request.end) else {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            "Start must be non-negative and End must be after Start.",
+        ));
+    };
+    let edit = SegmentEdit::Add {
+        mode: request.type_,
+        start,
+        end,
+    };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    // `CreatedAtAction(nameof(GetSegments), new { itemId })`, root-relative so
+    // the server's base URL is kept.
+    let created = |rows: &[EditorSegment]| {
+        let mut response = single(StatusCode::CREATED)(rows);
+        if let Ok(location) = axum::http::HeaderValue::from_str(&format!(
+            "/Episode/{}/Segments",
+            item_id.hyphenated()
+        )) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::LOCATION, location);
+        }
+        response
+    };
+    Ok(answer(changed, created, created))
+}
+
+/// `PUT /Episode/{itemId}/Segments/{segmentId}` — move a segment, and re-type
+/// it with `Type` (`b8908d5`).
+///
+/// Port of 12.0's `SegmentsController.UpdateSegment`: `200` with the segment,
+/// now the user's (moved exactly onto another of its mode, that one survives
+/// and is answered; re-typed, an analysed segment's old range stays as a
+/// tombstone); `404` for a tombstone or an id the item does not have; `400`
+/// for a mode without a segment type or bad bounds.
+async fn update_episode_segment(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+    Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
+    JsonBody(request): JsonBody<UpdateSegmentRequest>,
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, item_id).await?;
+    if let Some(mode) = request.type_
+        && intro_store::segment_type(mode).is_none()
+    {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown segment type '{}'.", mode.value()),
+        ));
+    }
+    let Some((start, end)) = seconds_range(request.start, request.end) else {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            "Start must be non-negative and End must be after Start.",
+        ));
+    };
+    if segment_id.is_nil() {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let edit = SegmentEdit::Update {
+        id: segment_id,
+        mode: request.type_,
+        start,
+        end,
+    };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    Ok(answer(
+        changed,
+        single(StatusCode::OK),
+        single(StatusCode::OK),
+    ))
+}
+
+/// `DELETE /Episode/{itemId}/Segments/{segmentId}` — delete a segment.
+///
+/// Port of 12.0's `SegmentsController.DeleteSegment`: `204`; an analysed
+/// segment is kept as a tombstone, so analysis does not store that range
+/// again, a user's goes for good, and the item's analysis of the mode is
+/// reopened. `404` for a tombstone or an id the item does not have.
+async fn delete_episode_segment(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+    Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, item_id).await?;
+    if segment_id.is_nil() {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let edit = SegmentEdit::Delete { id: segment_id };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    Ok(answer(
+        changed,
+        |_| StatusCode::NO_CONTENT.into_response(),
+        not_found,
+    ))
+}
+
+/// `POST /Episode/{itemId}/Segments/{segmentId}/Restore` — bring a tombstone
+/// back.
+///
+/// Port of 12.0's `SegmentsController.RestoreSegment`: `200` with the segment,
+/// an analysed one again with its source (its hash dropped, so the stale
+/// cleanup leaves it); `404` for a segment that is not a tombstone or an id
+/// the item does not have.
+async fn restore_episode_segment(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+    Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, item_id).await?;
+    if segment_id.is_nil() {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let edit = SegmentEdit::Restore { id: segment_id };
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
+    .await?
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    Ok(answer(changed, single(StatusCode::OK), not_found))
+}
+
+/// `GET /MediaSegmentsApi/{itemId}` — the item's segments as media segments,
+/// with the image's revision as the `ETag`.
+///
+/// Port of 12.0's `SegmentEditorController.GetSegmentsAsync`: every segment by
+/// mode then start, a disabled item's analysed ones too; tombstones are not
+/// listed but count in the revision. `404` for an item that is not an episode
+/// or movie.
+async fn get_editor_image(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+) -> Result<Response, ApiError> {
+    supported_item(&state, item_id).await?;
+    let rows = state.intro_skipper.item_rows(item_id).await?;
+    let image: Vec<MediaSegmentDto> = rows
+        .editor_view(false)
+        .iter()
+        .filter_map(|row| media_segment(item_id, row))
+        .collect();
+    Ok(([etag(&revision(&rows))], Json(image)).into_response())
+}
+
+/// `SegmentEditorController.TryParseIfMatch`: the strong entity tags of an
+/// `If-Match` list and whether it holds `*`; `None` when it is no valid list.
+fn parse_if_match(value: &str) -> Option<(Vec<String>, bool)> {
+    let chars: Vec<char> = value.chars().collect();
+    let (mut tags, mut index, mut saw_tag, mut wildcard) = (Vec::new(), 0, false, false);
+    let skip_space = |index: &mut usize| {
+        while *index < chars.len() && chars[*index].is_whitespace() {
+            *index += 1;
+        }
+    };
+    loop {
+        skip_space(&mut index);
+        if index == chars.len() {
+            return saw_tag.then_some((tags, wildcard));
+        }
+        if chars[index] == '*' {
+            if wildcard || saw_tag {
+                return None;
+            }
+            wildcard = true;
+            saw_tag = true;
+            index += 1;
+        } else {
+            let weak = chars[index..].len() >= 2
+                && chars[index].eq_ignore_ascii_case(&'W')
+                && chars[index + 1] == '/';
+            if weak {
+                index += 2;
+            }
+            if chars.get(index) != Some(&'"') {
+                return None;
+            }
+            index += 1;
+            let start = index;
+            while index < chars.len() && chars[index] != '"' {
+                let code = u32::from(chars[index]);
+                if code < 0x21 || (code > 0x7E && code < 0x80) {
+                    return None;
+                }
+                index += 1;
+            }
+            if index == chars.len() {
+                return None;
+            }
+            if !weak {
+                tags.push(chars[start..index].iter().collect());
+            }
+            saw_tag = true;
+            index += 1;
+        }
+        skip_space(&mut index);
+        if index == chars.len() {
+            return Some((tags, wildcard));
+        }
+        if chars[index] != ',' {
+            return None;
+        }
+        index += 1;
+    }
+}
+
+/// `PUT /MediaSegmentsApi/{itemId}` — make the item's segments the given
+/// image (ticks), when `If-Match` names its current revision or is `*`.
+///
+/// Port of 12.0's `SegmentEditorController.ReplaceSegmentsAsync`: each
+/// segment keeps the row on exactly its range (an analysed one stays
+/// analysed), else the one its `Id` names, moved and made the user's, else is
+/// added as the user's; what the image leaves out is deleted (an analysed one
+/// kept as a tombstone), and every mode of the item is reopened. `200` with
+/// the saved image and its `ETag`; `428` without `If-Match`, `412` when it
+/// names another revision, `400` for an invalid list, a null segment, another
+/// item's, a type without a mode, bad ticks or one `Id` twice; `404` for an
+/// item that is not an episode or movie.
+async fn replace_editor_image(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    headers: axum::http::HeaderMap,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+    JsonSeqBody(segments): JsonSeqBody<Vec<Option<ImageSegmentInput>>>,
+) -> Result<Response, ApiError> {
+    let item = supported_item(&state, item_id).await?;
+    let if_match = headers
+        .get_all(axum::http::header::IF_MATCH)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    let if_match = if_match.trim();
+    if if_match.is_empty() {
+        return Ok(message(
+            StatusCode::PRECONDITION_REQUIRED,
+            "If-Match is required; read the item before replacing its segments.",
+        ));
+    }
+    let Some((tags, wildcard)) = parse_if_match(if_match) else {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            "If-Match must contain a valid entity-tag list returned by GET /MediaSegmentsApi/{itemId}.",
+        ));
+    };
+    let mut image = Vec::with_capacity(segments.len());
+    for segment in &segments {
+        let Some(segment) = segment else {
+            return Ok(message(
+                StatusCode::BAD_REQUEST,
+                "Every segment must be non-null.",
+            ));
+        };
+        if !segment.item_id.is_nil() && segment.item_id != item_id {
+            return Ok(message(
+                StatusCode::BAD_REQUEST,
+                "Every segment must belong to the requested item.",
+            ));
+        }
+        let Some(mode) = intro_store::segment_mode(segment.type_) else {
+            return Ok(message(
+                StatusCode::BAD_REQUEST,
+                format!("Unknown segment type '{}'.", type_name(segment.type_)),
+            ));
+        };
+        if !valid_ticks(segment.start_ticks, segment.end_ticks) {
+            return Ok(message(
+                StatusCode::BAD_REQUEST,
+                "EndTicks must be after StartTicks and both must be non-negative.",
+            ));
+        }
+        image.push(intro_store::ImageSegment {
+            id: (!segment.id.is_nil()).then_some(segment.id),
+            mode,
+            start: ticks_to_secs(segment.start_ticks),
+            end: ticks_to_secs(segment.end_ticks),
+        });
+    }
+    let ids: Vec<Uuid> = image.iter().filter_map(|segment| segment.id).collect();
+    if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
+        return Ok(message(
+            StatusCode::BAD_REQUEST,
+            "Invalid mode, tick range, or duplicate segment ID.",
+        ));
+    }
+    let edit = SegmentEdit::Replace { segments: image };
+    let current = |rows: &ItemRows| wildcard || tags.contains(&revision(rows));
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &current,
+    )
+    .await?
+    else {
+        return Ok(message(
+            StatusCode::PRECONDITION_FAILED,
+            "The segment image has changed since it was read.",
+        ));
+    };
+    let saved = etag(&revision(&state.intro_skipper.item_rows(item_id).await?));
+    let mut response = answer(
+        changed,
+        |rows| {
+            Json(
+                rows.iter()
+                    .filter_map(|row| media_segment(item_id, row))
+                    .collect::<Vec<_>>(),
+            )
+            .into_response()
+        },
+        not_found,
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&saved.1) {
+        response.headers_mut().insert(saved.0, value);
+    }
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -948,59 +1765,41 @@ async fn season_scan_status(
     }))
 }
 
-/// Projects a season's episode rows into the visualization list.
-///
-/// A row whose stored `Id` is not a Guid is **dropped** rather than listed under
-/// the nil GUID: `Id` is the key the visualization page sends straight back to
-/// fetch that episode's segments, and the nil one resolves to nothing. Upstream
-/// reads a `Guid` column here and can only ever emit real ids.
-fn episode_visualizations(episodes: Vec<BaseItemEntity>) -> Vec<EpisodeVisualization> {
-    episodes
-        .into_iter()
-        .filter_map(|e| {
-            let id = Uuid::parse_str(&e.id).ok()?;
-            Some(EpisodeVisualization {
-                id,
-                name: e.name.unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-/// `GET /Intros/Show/{SeriesId}/{SeasonId}` — the episodes of a season.
+/// `GET /Intros/Show/{SeriesId}/{SeasonId}` — the episodes Jellyfin shows
+/// under a season (12.0's `VisualizationController.GetSeasonEpisodes`): 404
+/// unless the id is a season of that series or a movie under its own id, in
+/// a library the plugin is not disabled for; a known season with nothing to
+/// show is an empty list.
 async fn get_season_episodes(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Json<Vec<EpisodeVisualization>>, ApiError> {
-    let episodes = season_episodes(&state, season_id).await?;
-    if episodes.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} has no episodes"
-        )));
-    }
-    Ok(Json(episode_visualizations(episodes)))
+    let season = season_of_series(&state, series_id, season_id).await?;
+    Ok(Json(
+        season
+            .shown
+            .into_iter()
+            .map(|(id, name)| EpisodeVisualization { id, name })
+            .collect(),
+    ))
 }
 
 /// `DELETE /Intros/Show/{SeriesId}/{SeasonId}` — erase the season's Intro
-/// Skipper segments. Port of `VisualizationController.EraseSeasonAsync`.
+/// Skipper segments. Port of 12.0's `VisualizationController.EraseSeasonAsync`:
+/// the 404s of `GET`; the episodes the analysis takes among those shown are
+/// erased, and a known season with nothing to erase is a no-op.
 async fn erase_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
     Query(query): Query<EraseSeasonQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let episodes = season_episodes(&state, season_id).await?;
-    if episodes.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} has no episodes"
-        )));
+    let season = season_of_series(&state, series_id, season_id).await?;
+    if !season.episodes.is_empty() {
+        tracing::info!(%series_id, %season_id, "intro skipper: erasing a season's timestamps at user request");
+        erase_items(&state, &season.episodes, &query).await?;
     }
-    let ids: Vec<Uuid> = episodes
-        .iter()
-        .filter_map(|e| Uuid::parse_str(&e.id).ok())
-        .collect();
-    erase_items(&state, &ids, &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1154,20 +1953,13 @@ async fn get_disabled_items(
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<GuidList>, ApiError> {
-    let mut shown: Vec<Uuid> = season_episodes(&state, season_id)
+    let shown: Vec<Uuid> = state
+        .intro_skipper_analysis
+        .displayed_season(season_id)
         .await?
-        .iter()
-        .filter_map(|e| Uuid::parse_str(&e.id).ok())
-        .collect();
-    if shown.is_empty()
-        && state
-            .library
-            .get_item_by_id(season_id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie))
-    {
-        shown.push(season_id);
-    }
+        .map_or_else(Vec::new, |season| {
+            season.shown.into_iter().map(|(id, _)| id).collect()
+        });
     let mut ids: Vec<Uuid> = state
         .intro_skipper
         .disabled_items(&shown)
@@ -1296,15 +2088,10 @@ async fn get_analyzer_actions(
     ))
 }
 
-/// `SeasonResolver.IsKnownKey`: a season with episodes, or a movie — the
-/// analysis keys a movie by its own id.
+/// `SeasonResolver.IsKnownKey`: a movie, or a season of a series the server
+/// knows, in a library the plugin is not disabled for.
 async fn is_known_key(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
-    Ok(!season_episodes(state, id).await?.is_empty()
-        || state
-            .library
-            .get_item_by_id(id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie)))
+    Ok(state.intro_skipper_analysis.is_known_season(id).await?)
 }
 
 /// A season's analysis overrides (`IntroSkipper.Data.AnalysisOverrides`),
@@ -1480,47 +2267,17 @@ async fn update_analyzer_actions(
 ///
 /// Port of `VisualizationController.ScanSeason` (PR 978, PR 983): 202 once a
 /// manual scan is queued — the season's segments and cache are erased and
-/// only it analysed again, as its own pass once any pass in flight has
-/// finished. 404 unless the id is a movie (its own series) or a season of
-/// the series in the route, and while the plugin is disabled, as the route of
-/// an unloaded plugin.
+/// it is analysed again, as its own pass once any pass in flight has
+/// finished. The 404s of `GET /Intros/Show/{SeriesId}/{SeasonId}`, and 404
+/// while the plugin is disabled, as the route of an unloaded plugin.
 async fn scan_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if !season_of_series(&state, series_id, season_id).await? {
-        return Err(ApiError::NotFound(format!(
-            "season {season_id} of series {series_id}"
-        )));
-    }
+    season_of_series(&state, series_id, season_id).await?;
     state.intro_skipper_analysis.rescan(season_id).await?;
     Ok(StatusCode::ACCEPTED)
-}
-
-/// Whether `season_id` is a season key under `series_id`
-/// (`SeasonResolver.ResolveDisplayed(seasonId)?.SeriesId == seriesId`): a
-/// movie, keyed and "seriesed" by its own id, or a season whose series the
-/// server knows.
-async fn season_of_series(
-    state: &AppState,
-    series_id: Uuid,
-    season_id: Uuid,
-) -> Result<bool, ApiError> {
-    let Some(item) = state.library.get_item_by_id(season_id).await? else {
-        return Ok(false);
-    };
-    Ok(match kind_of(&item) {
-        Some(BaseItemKind::Movie) => series_id == season_id,
-        Some(BaseItemKind::Season) => {
-            item.series_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok())
-                == Some(series_id)
-                && state.library.get_item_by_id(series_id).await?.is_some()
-        }
-        _ => false,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,7 +2372,22 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         .route("/MediaSegmentsApi", get(segment_editor_metadata))
         .route(
             "/MediaSegmentsApi/{itemId}",
-            post(create_segment).delete(delete_segment),
+            get(get_editor_image)
+                .post(create_segment)
+                .put(replace_editor_image)
+                .delete(delete_segment),
+        )
+        .route(
+            "/Episode/{itemId}/Segments",
+            get(get_episode_segments).post(create_episode_segment),
+        )
+        .route(
+            "/Episode/{itemId}/Segments/{segmentId}",
+            put(update_episode_segment).delete(delete_episode_segment),
+        )
+        .route(
+            "/Episode/{itemId}/Segments/{segmentId}/Restore",
+            post(restore_episode_segment),
         )
         .route("/SkipButtonCss/InjectCss", post(inject_css))
         .route(
@@ -1689,16 +2461,15 @@ crate::query::query_parameters! {
     EraseQuery {} => [];
     EraseTombstonesQuery {} => [];
     RebuildQuery {} => [];
+    SegmentsQuery {} => [];
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        IMPORT_STRING, episode_visualizations, find_skip_duration_span, inject_import,
-        ticks_to_secs, update_duration_value,
+        IMPORT_STRING, find_skip_duration_span, inject_import, ticks_to_secs, update_duration_value,
     };
     use ferrofin_db::entities::base_items::BaseItemEntity;
-    use uuid::Uuid;
 
     #[test]
     fn items_are_told_apart_by_their_stored_type_name() {
@@ -1714,41 +2485,6 @@ mod tests {
         assert!(super::is_episode_or_movie(&item(BaseItemKind::Episode)));
         assert!(super::is_episode_or_movie(&item(BaseItemKind::Movie)));
         assert!(!super::is_episode_or_movie(&item(BaseItemKind::Season)));
-    }
-
-    #[test]
-    fn episode_visualizations_drop_rows_whose_id_is_not_a_guid() {
-        let good = Uuid::from_u128(0x5EA5);
-        let episodes = vec![
-            BaseItemEntity {
-                id: good.to_string(),
-                name: Some("S01E01".to_owned()),
-                ..BaseItemEntity::default()
-            },
-            BaseItemEntity {
-                id: "not-a-guid".to_owned(),
-                name: Some("S01E02".to_owned()),
-                ..BaseItemEntity::default()
-            },
-        ];
-        let out = episode_visualizations(episodes);
-        // The malformed row is skipped, not published as the nil GUID — an id the
-        // page would send back to a segments lookup that can never match.
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, good);
-        assert_eq!(out[0].name, "S01E01");
-        assert!(!out.iter().any(|e| e.id.is_nil()));
-    }
-
-    #[test]
-    fn episode_visualizations_default_a_missing_name_to_empty() {
-        let out = episode_visualizations(vec![BaseItemEntity {
-            id: Uuid::from_u128(1).to_string(),
-            name: None,
-            ..BaseItemEntity::default()
-        }]);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].name, "");
     }
 
     #[test]

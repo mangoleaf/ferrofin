@@ -3,6 +3,7 @@
 //! Library-backed routes (timestamps, season episodes) are exercised end-to-end
 //! against a running server; here we drive the rest through a fake `AppState`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use ferrofin_model::tasks::{TaskInfo, TaskState};
 use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::intro_skipper::DisplayedSeason;
 use ferrofin_traits::media_segments::{MediaSegmentManager, MediaSegmentProviderInfo};
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
 use ferrofin_traits::system::ServerApplicationPaths;
@@ -54,7 +56,11 @@ impl MediaSegmentManager for MemSegments {
         provider: &str,
     ) -> Result<MediaSegmentDto, ServiceError> {
         let mut dto = segment.clone();
-        dto.id = Uuid::new_v4();
+        // The real manager keeps an id it is given (the plugin publishes under
+        // its segments' ids) and draws one for a nil id.
+        if dto.id.is_nil() {
+            dto.id = Uuid::new_v4();
+        }
         self.rows
             .lock()
             .unwrap()
@@ -387,6 +393,37 @@ struct FakeAnalysis {
     resets: std::sync::atomic::AtomicUsize,
     /// Each excluded clear's `eraseTombstones`.
     cleared: Mutex<Vec<bool>>,
+    /// `UpdateMediaSegments` turned off.
+    publish_off: bool,
+    /// What the dashboard shows under each known season key.
+    displayed: Mutex<HashMap<Uuid, DisplayedSeason>>,
+}
+
+impl FakeAnalysis {
+    /// One that shows `season` of `series` with its `episodes` (all
+    /// analysed), and `movie` as its own season.
+    fn of_season(series: Uuid, season: Uuid, episodes: [Uuid; 2], movie: Uuid) -> Self {
+        let analysis = Self::default();
+        analysis.displayed.lock().unwrap().extend([
+            (
+                season,
+                DisplayedSeason {
+                    series_id: series,
+                    shown: episodes.iter().map(|&id| (id, "item".to_owned())).collect(),
+                    episodes: episodes.to_vec(),
+                },
+            ),
+            (
+                movie,
+                DisplayedSeason {
+                    series_id: movie,
+                    shown: vec![(movie, "item".to_owned())],
+                    episodes: vec![movie],
+                },
+            ),
+        ]);
+        analysis
+    }
 }
 
 #[async_trait]
@@ -462,11 +499,25 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn settings(&self) -> ferrofin_traits::intro_skipper::IntroSkipperSettings {
         ferrofin_traits::intro_skipper::IntroSkipperSettings {
             skip_button_hide_delay: 11,
-            ..Default::default()
+            update_media_segments: !self.publish_off,
         }
     }
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         false
+    }
+    async fn displayed_season(&self, key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
+        Ok(self.displayed.lock().unwrap().get(&key).cloned())
+    }
+
+    /// The season whose analysed episodes hold the item.
+    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        Ok(self
+            .displayed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, season)| season.episodes.contains(&item_id))
+            .map(|(key, _)| *key))
     }
 }
 
@@ -512,8 +563,8 @@ fn with_analysis(analysis: &Arc<FakeAnalysis>) -> AppState {
 /// `ScanStatus` and 12.0's `ScanStatus/{SeasonId}`.
 #[tokio::test]
 async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
-    let (app, _seg, series, season, _, movie) = with_season();
-    let analysis = Arc::new(FakeAnalysis::default());
+    let (app, _seg, series, season, episodes, movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, episodes, movie));
     let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
     let (status, body) = send(app.clone(), "GET", "/Intros/ScanStatus", "").await;
     assert_eq!(status, StatusCode::OK);
@@ -561,8 +612,125 @@ async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
     assert_eq!(analysis.rescans.lock().unwrap().len(), 3);
 }
 
+/// [`with_season`]'s app, whose analysis shows `a` and `b` under the season
+/// but analyses `a` only (`b` virtual, unprobed or excluded), and knows an
+/// `empty` season of the series. Each episode holds a Credits segment.
+/// `(app, series, season, empty, movie, [a, b])`.
+async fn shown_season() -> (AppState, Uuid, Uuid, Uuid, Uuid, [Uuid; 2]) {
+    let (app, _seg, series, season, [a, b], movie) = with_season();
+    let empty = Uuid::from_u128(0x75);
+    let analysis = FakeAnalysis::of_season(series, season, [a, b], movie);
+    {
+        let mut displayed = analysis.displayed.lock().unwrap();
+        displayed.get_mut(&season).unwrap().episodes = vec![a];
+        displayed.insert(
+            empty,
+            DisplayedSeason {
+                series_id: series,
+                ..DisplayedSeason::default()
+            },
+        );
+    }
+    let app = app.with_intro_skipper_analysis(Arc::new(analysis));
+    for item in [a, b] {
+        app.intro_skipper
+            .update_timestamp(stored(item, Mode::Credits, 900.0, 960.0))
+            .await
+            .unwrap();
+    }
+    (app, series, season, empty, movie, [a, b])
+}
+
+/// 12.0's `GetSeasonEpisodes` (PR 978) lists the season the dashboard shows
+/// (`ResolveDisplayed`), 404 unless the id is a season of the series in the
+/// route or a movie under its own id; a known season with nothing to show
+/// is an empty list. `EraseSeasonAsync` has the same 404s, and
+/// `AnalyzerActions` knows the same keys (`IsKnownKey`).
+#[tokio::test]
+async fn show_lists_the_season_the_dashboard_shows() {
+    let (app, series, season, empty, movie, [a, b]) = shown_season().await;
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await }
+    };
+    let listed = |ids: &[Uuid]| {
+        let items: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"Id":"{}","Name":"item"}}"#, id.simple()))
+            .collect();
+        (StatusCode::OK, format!("[{}]", items.join(",")))
+    };
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{season}")).await,
+        listed(&[a, b])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{series}/{empty}")).await,
+        listed(&[])
+    );
+    assert_eq!(
+        get(format!("/Intros/Show/{movie}/{movie}")).await,
+        listed(&[movie])
+    );
+    for (method, uri) in [
+        ("GET", format!("/Intros/Show/{movie}/{season}")),
+        ("GET", format!("/Intros/Show/{series}/{movie}")),
+        ("GET", format!("/Intros/Show/{series}/{a}")),
+        ("GET", format!("/Intros/Show/{series}/{}", Uuid::new_v4())),
+        (
+            "DELETE",
+            format!("/Intros/Show/{}/{season}", Uuid::new_v4()),
+        ),
+        (
+            "DELETE",
+            format!("/Intros/Show/{series}/{}", Uuid::new_v4()),
+        ),
+        ("GET", format!("/Intros/AnalyzerActions/{}", Uuid::new_v4())),
+    ] {
+        let (status, _) = send(app.clone(), method, &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    for key in [season, empty, movie] {
+        let (status, _) = get(format!("/Intros/AnalyzerActions/{key}")).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+    }
+}
+
+/// 12.0's `EraseSeasonAsync` (PR 978) erases the episodes the analysis takes
+/// among those shown, and a known season with nothing to erase is a no-op;
+/// `DisabledItems` filters the episodes shown.
+#[tokio::test]
+async fn show_erases_only_what_the_analysis_takes() {
+    let (app, series, season, empty, _movie, [a, b]) = shown_season().await;
+    for key in [empty, season] {
+        let uri = format!("/Intros/Show/{series}/{key}");
+        let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap(), []);
+    assert_eq!(
+        app.intro_skipper.segments(b).await.unwrap().len(),
+        1,
+        "not analysed, kept"
+    );
+    app.intro_skipper
+        .set_excluded(season, b, true)
+        .await
+        .unwrap();
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await.1 }
+    };
+    assert_eq!(
+        get(format!("/Intros/DisabledItems/{season}")).await,
+        format!(r#"["{}"]"#, b.simple())
+    );
+    assert_eq!(get(format!("/Intros/DisabledItems/{empty}")).await, "[]");
+}
+
 /// `GET`/`POST /Intros/AnalysisOverrides` (PR 994, PR 995, PR 1180): 404
-/// unless the id is a season key (a season with episodes, or a movie), 400
+/// unless the id is a season key (`IsKnownKey`: a season of a known series,
+/// or a movie), 400
 /// for a percentage outside 1–50 or a length limit under 1; a saved season
 /// reads its overrides back, null members left out, and no other season's
 /// change; a save without a preview choice keeps the stored one; before the
@@ -974,8 +1142,97 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
         }),
         Arc::new(MemConfig::default()),
         Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
-    );
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series, season, episodes, movie,
+    )));
     (app, seg, series, season, episodes, movie)
+}
+
+/// The segment routes keep an item's analysis state in the season the
+/// analysis takes it in: a change to an in-season special, stored under its
+/// Specials season, reopens and re-arms it in its host season's list.
+#[tokio::test]
+async fn a_hosted_specials_change_reopens_its_host_season() {
+    use ferrofin_model::data::BaseItemKind;
+    let (series, host, specials, special, sibling) = (
+        Uuid::from_u128(0x80),
+        Uuid::from_u128(0x81),
+        Uuid::from_u128(0x82),
+        Uuid::from_u128(0x83),
+        Uuid::from_u128(0x84),
+    );
+    let episode = |id: Uuid, season: Uuid| {
+        let mut row = ferrofin_api::test_support::minimal_base_item(
+            id,
+            "item",
+            BaseItemKind::Episode
+                .stored_type_name()
+                .expect("stored name"),
+        );
+        row.season_id = Some(season.to_string());
+        row
+    };
+    let seg = Arc::new(MemSegments::default());
+    let app = build_app_over(
+        Arc::new(ferrofin_api::test_support::ItemsLibrary(vec![
+            episode(special, specials),
+            episode(sibling, host),
+        ])),
+        seg.clone(),
+        Arc::new(MemTasks {
+            running: false,
+            started: Mutex::new(Vec::new()),
+        }),
+        Arc::new(MemConfig::default()),
+        Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series,
+        host,
+        [special, sibling],
+        Uuid::from_u128(0x85),
+    )));
+    app.intro_skipper
+        .update_timestamp(analysed(special, Mode::Introduction, 10.0, 60.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(host, Mode::Introduction, &[special, sibling], "h", "K")
+        .await
+        .unwrap();
+    let listed = || async {
+        app.intro_skipper.season_states(host).await.unwrap()[&Mode::Introduction]
+            .episode_ids
+            .clone()
+    };
+    let (status, body) = send(
+        app.clone(),
+        "GET",
+        &format!("/Episode/{special}/Segments"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let intro = json(&body)[0]["Id"].as_str().unwrap().to_owned();
+    let segment = format!("/Episode/{special}/Segments/{intro}");
+    let (status, _) = send(app.clone(), "DELETE", &segment, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(listed().await, std::collections::HashSet::from([sibling]));
+    let (status, _) = send(app.clone(), "POST", &format!("{segment}/Restore"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed().await,
+        std::collections::HashSet::from([special, sibling])
+    );
+    assert!(
+        app.intro_skipper
+            .season_states(specials)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing kept under the special's Specials season"
+    );
 }
 
 /// The plugin's published rows of `item`, as `(type, start ticks)`.
@@ -1522,6 +1779,13 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("DELETE", format!("/Intros/DisabledItems/{id}")),
         ("DELETE", format!("/Intros/Show/{id}")),
         ("POST", "/Intros/ExcludedTimestamps/Clear".to_owned()),
+        ("GET", format!("/Episode/{id}/Segments")),
+        ("POST", format!("/Episode/{id}/Segments")),
+        ("PUT", format!("/Episode/{id}/Segments/{id}")),
+        ("DELETE", format!("/Episode/{id}/Segments/{id}")),
+        ("POST", format!("/Episode/{id}/Segments/{id}/Restore")),
+        ("GET", format!("/MediaSegmentsApi/{id}")),
+        ("PUT", format!("/MediaSegmentsApi/{id}")),
     ] {
         let (status, _) = send(user_app.clone(), method, &uri, "{}").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
@@ -1548,7 +1812,8 @@ fn admin_without_remote_access() -> FixedAuth {
 /// `TroubleshootingController`, does not check remote access.
 #[tokio::test]
 async fn skip_intro_writes_check_remote_access_as_upstream() {
-    let app = build_app_as(
+    let app = build_app_over(
+        Arc::new(ferrofin_api::test_support::ItemsLibrary(Vec::new())),
         Arc::new(MemSegments::default()),
         Arc::new(MemTasks {
             running: false,
@@ -1580,6 +1845,38 @@ async fn skip_intro_writes_check_remote_access_as_upstream() {
             StatusCode::FORBIDDEN,
         ),
         ("GET", "/IntroSkipper".to_owned(), StatusCode::OK),
+        // `SegmentsController` is `[Authorize]` with elevation per action;
+        // `SegmentEditorController` is elevation alone.
+        (
+            "GET",
+            format!("/Episode/{id}/Segments"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("/Episode/{id}/Segments"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PUT",
+            format!("/Episode/{id}/Segments/{id}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "DELETE",
+            format!("/Episode/{id}/Segments/{id}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("/Episode/{id}/Segments/{id}/Restore"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            format!("/MediaSegmentsApi/{id}"),
+            StatusCode::NOT_FOUND,
+        ),
     ] {
         let request = Request::builder()
             .method(method)
@@ -1675,4 +1972,554 @@ async fn inject_css_writes_import_and_duration_then_updates() {
     assert_eq!(status, StatusCode::OK);
     let css2 = config.branding.lock().unwrap().custom_css.clone().unwrap();
     assert_eq!(css2.matches("intro-skipper-css").count(), 1);
+}
+
+/// One request with extra headers: `(status, headers, body)`.
+async fn exchange(
+    app: AppState,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("X-Emby-Token", "tok")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = create_router(app)
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
+}
+
+/// The plugin's published rows of `item`, as `(type, start ticks, id)`.
+fn published_ids(seg: &MemSegments, item: Uuid) -> Vec<(MediaSegmentType, i64, Uuid)> {
+    let mut rows: Vec<_> = seg
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, s)| *p == ferrofin_traits::intro_skipper::provider_id() && s.item_id == item)
+        .map(|(_, s)| (s.type_, s.start_ticks, s.id))
+        .collect();
+    rows.sort_by_key(|row| row.1);
+    rows
+}
+
+/// An analysed segment under hash `h`.
+fn analysed(
+    item: Uuid,
+    mode: Mode,
+    start: f64,
+    end: f64,
+) -> ferrofin_traits::intro_skipper::StoredSegment {
+    ferrofin_traits::intro_skipper::StoredSegment {
+        source: ferrofin_model::intro_skipper::SegmentSource::Chromaprint,
+        config_hash: "h".to_owned(),
+        ..stored(item, mode, start, end)
+    }
+}
+
+/// B17 (12.0's `SegmentsController`, `b8908d5`): an episode's segments are
+/// listed, added, moved, re-typed, deleted and restored by id, and each
+/// published segment carries the id the routes show it by; a re-type moves
+/// it to the new type in `MediaSegments`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One episode's whole editing session.
+async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
+    let (app, seg, _, season, [a, b], movie) = with_season();
+    app.intro_skipper
+        .update_timestamp(analysed(a, Mode::Introduction, 10.0, 60.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .await
+        .unwrap();
+    let get = |uri: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &uri, "").await }
+    };
+    let (status, body) = get(format!("/Episode/{a}/Segments")).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = json(&body);
+    assert_eq!(list.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(list[0]["Type"], "Introduction");
+    assert_eq!(list[0]["Start"], 10.0);
+    assert_eq!(list[0]["End"], 60.0);
+    assert_eq!(list[0]["Source"], "Chromaprint");
+    assert_eq!(list[0]["Suppressed"], false);
+    let intro = list[0]["Id"].as_str().unwrap().to_owned();
+    // `MediaItemHelper.FindSupported`: a season or an unknown item is `NotFound()`.
+    for id in [season, Uuid::from_u128(0x99)] {
+        let (status, body) = get(format!("/Episode/{id}/Segments")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(json(&body)["title"], "Not Found");
+    }
+    let (status, body) = get(format!("/Episode/{movie}/Segments")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
+
+    // Add a Commercial: `201` with a `Location` of the item's segments.
+    let (status, headers, body) = exchange(
+        app.clone(),
+        "POST",
+        &format!("/Episode/{a}/Segments"),
+        &[],
+        r#"{"type":"Commercial","start":100,"end":"120"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        headers["location"],
+        format!("/Episode/{}/Segments", a.hyphenated()).as_str()
+    );
+    let created = json(&body);
+    assert_eq!(created["Source"], "User");
+    let commercial = created["Id"].as_str().unwrap().to_owned();
+    let ids: Vec<String> = published_ids(&seg, a)
+        .iter()
+        .map(|(_, _, id)| id.simple().to_string())
+        .collect();
+    assert_eq!(ids, [intro.clone(), commercial.clone()]);
+    // A second Introduction is added beside the first, as 12.0 keeps several.
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        &format!("/Episode/{a}/Segments"),
+        r#"{"Type":0,"Start":200,"End":230}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let second = json(&body)["Id"].as_str().unwrap().to_owned();
+    assert_eq!(published_ids(&seg, a).len(), 3);
+    for (request, want) in [
+        (
+            r#"{"Type":"Recap","Start":30,"End":30}"#,
+            r#""Start must be non-negative and End must be after Start.""#,
+        ),
+        (
+            r#"{"Type":"Recap","Start":-5,"End":20}"#,
+            r#""Start must be non-negative and End must be after Start.""#,
+        ),
+        (
+            r#"{"Type":999,"Start":10,"End":20}"#,
+            r#""Unknown segment type '999'.""#,
+        ),
+    ] {
+        let (status, body) = send(
+            app.clone(),
+            "POST",
+            &format!("/Episode/{a}/Segments"),
+            request,
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, want),
+            "{request}"
+        );
+    }
+    // `Type` is `[JsonRequired]`: the body does not bind.
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        &format!("/Episode/{a}/Segments"),
+        r#"{"Start":10,"End":20}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json(&body)["errors"]["request"],
+        serde_json::json!(["The request field is required."])
+    );
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Episode/{a}/Segments/{second}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // `b8908d5`: the Introduction re-typed as a Recap moves in `MediaSegments`
+    // and leaves its analysed range as a tombstone.
+    let (status, body) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Episode/{a}/Segments/{intro}"),
+        r#"{"Type":"Recap","Start":10,"End":60}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let recap = json(&body);
+    assert_eq!(
+        (&recap["Type"], &recap["Source"]),
+        (&"Recap".into(), &"User".into())
+    );
+    let recap = recap["Id"].as_str().unwrap().to_owned();
+    let types: Vec<_> = published_ids(&seg, a).iter().map(|row| row.0).collect();
+    assert_eq!(
+        types,
+        [MediaSegmentType::Recap, MediaSegmentType::Commercial]
+    );
+    let (_, body) = get(format!("/Episode/{a}/Segments?includeSuppressed=true")).await;
+    let list = json(&body);
+    assert_eq!(list[0]["Id"], intro.as_str(), "{body}");
+    assert_eq!(list[0]["Suppressed"], true);
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    let (status, _) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Episode/{a}/Segments/{intro}"),
+        r#"{"Start":1,"End":2}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a tombstone is not updated");
+    // A move without `Type` keeps the mode.
+    let (status, body) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Episode/{a}/Segments/{recap}"),
+        r#"{"Start":5,"End":60}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["Type"], "Recap");
+    let recap = json(&body)["Id"].as_str().unwrap().to_owned();
+
+    // Restore brings the analysed Introduction back with its source, and
+    // counts the item analysed again under the hash it carried; a second
+    // restore, or one of a live segment, finds nothing.
+    let listed = || async {
+        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction]
+            .episode_ids
+            .clone()
+    };
+    app.intro_skipper
+        .remove_episode_ids(Some(season), Some(Mode::Introduction), &[a])
+        .await
+        .unwrap();
+    let restore = format!("/Episode/{a}/Segments/{intro}/Restore");
+    let (status, body) = send(app.clone(), "POST", &restore, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let restored = json(&body);
+    assert_eq!(restored["Source"], "Chromaprint");
+    assert_eq!(restored["Suppressed"], false);
+    assert_eq!(restored["Id"], intro.as_str());
+    assert_eq!(listed().await, std::collections::HashSet::from([a, b]));
+    let rearmed = &app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction];
+    assert_eq!(
+        (rearmed.config_hash.as_str(), rearmed.keep_hash.as_deref()),
+        ("h", Some("K")),
+        "the re-arm keeps the season's hashes"
+    );
+    for uri in [
+        restore.clone(),
+        format!("/Episode/{a}/Segments/{recap}/Restore"),
+    ] {
+        let (status, _) = send(app.clone(), "POST", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    // Deleting it reopens its mode; restored again it carries no hash (the
+    // restore dropped it), so the item stays to be analysed.
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Episode/{a}/Segments/{intro}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(listed().await, std::collections::HashSet::from([b]));
+    let (status, _) = send(app.clone(), "POST", &restore, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed().await, std::collections::HashSet::from([b]));
+
+    // A user's segment goes for good: deleted twice, or an unknown id, is `404`.
+    let delete = format!("/Episode/{a}/Segments/{commercial}");
+    let (status, _) = send(app.clone(), "DELETE", &delete, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for uri in [
+        delete,
+        format!("/Episode/{a}/Segments/{}", Uuid::from_u128(5)),
+    ] {
+        let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let types: Vec<_> = published_ids(&seg, a).iter().map(|row| row.0).collect();
+    assert_eq!(types, [MediaSegmentType::Recap, MediaSegmentType::Intro]);
+}
+
+/// `CreateSegment_DoesNotPush_WhenUpdateMediaSegmentsDisabled`: with
+/// `UpdateMediaSegments` off a change is saved but not published, and answers
+/// `202` with the change.
+#[tokio::test]
+async fn a_change_answers_accepted_while_publishing_is_off() {
+    let (app, seg, _, _, [a, _], _) = with_season();
+    let app = app.with_intro_skipper_analysis(Arc::new(FakeAnalysis {
+        publish_off: true,
+        ..FakeAnalysis::default()
+    }));
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        &format!("/Episode/{a}/Segments"),
+        r#"{"Type":"Introduction","Start":5,"End":30}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let accepted = json(&body);
+    assert_eq!(accepted["ChangeStatus"], "Accepted");
+    assert_eq!(accepted["Projection"], "Skipped");
+    assert_eq!(accepted["Segments"][0]["Type"], "Introduction");
+    let rows = published_ids(&seg, a);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap().len(), 1);
+}
+
+/// 12.0's editor image (`SegmentEditorController`): `GET` lists every
+/// segment, a disabled item's analysed ones too, under the revision as its
+/// `ETag`; `PUT` replaces the image only under that revision, keeps the rows
+/// it names, tombstones the analysed ones it leaves out and reopens the item.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Every refusal of the replace, in order.
+async fn the_editor_image_is_replaced_under_its_revision() {
+    let (app, seg, _, season, [a, b], _) = with_season();
+    for (mode, start, end) in [
+        ("Introduction", 10, 20),
+        ("Introduction", 22, 28),
+        ("Commercial", 30, 40),
+    ] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Episode/{a}/Segments"),
+            &format!(r#"{{"Type":"{mode}","Start":{start},"End":{end}}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    app.intro_skipper
+        .update_timestamp(analysed(a, Mode::Credits, 50.0, 60.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Credits, &[a, b], "h", "K")
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_excluded(season, a, true)
+        .await
+        .unwrap();
+    let uri = format!("/MediaSegmentsApi/{a}");
+    let (status, headers, body) = exchange(app.clone(), "GET", &uri, &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let image = json(&body);
+    let types: Vec<_> = image
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["Type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(types, ["Intro", "Intro", "Outro", "Commercial"], "{body}");
+    assert_eq!(image[0]["StartTicks"], 100_000_000);
+    let read = headers["etag"].to_str().unwrap().to_owned();
+    assert_eq!(read.len(), 66, "{read}");
+
+    let put = |if_match: Option<String>, body: String| {
+        let (app, uri) = (app.clone(), uri.clone());
+        async move {
+            let headers: Vec<(&str, &str)> = if_match
+                .as_deref()
+                .map(|value| ("If-Match", value))
+                .into_iter()
+                .collect();
+            exchange(app, "PUT", &uri, &headers, &body).await
+        }
+    };
+    let row = |id: &serde_json::Value, kind: &str, start: i64, end: i64| serde_json::json!({"Id": id, "ItemId": a.simple().to_string(), "Type": kind, "StartTicks": start, "EndTicks": end});
+    let keep = serde_json::json!([
+        row(&image[0]["Id"], "Intro", 100_000_000, 200_000_000),
+        row(&image[1]["Id"], "Intro", 220_000_000, 280_000_000),
+        row(
+            &serde_json::Value::Null,
+            "Commercial",
+            300_000_000,
+            400_000_000
+        ),
+        row(&serde_json::Value::Null, "Outro", 700_000_000, 800_000_000),
+    ])
+    .to_string();
+    for (if_match, body, want, message) in [
+        (
+            None,
+            keep.clone(),
+            StatusCode::PRECONDITION_REQUIRED,
+            r#""If-Match is required; read the item before replacing its segments.""#,
+        ),
+        (
+            Some("nope".to_owned()),
+            keep.clone(),
+            StatusCode::BAD_REQUEST,
+            r#""If-Match must contain a valid entity-tag list returned by GET /MediaSegmentsApi/{itemId}.""#,
+        ),
+        (
+            Some(read.clone()),
+            "[null]".to_owned(),
+            StatusCode::BAD_REQUEST,
+            r#""Every segment must be non-null.""#,
+        ),
+        (
+            Some(read.clone()),
+            format!(r#"[{{"ItemId":"{b}","Type":"Intro","StartTicks":0,"EndTicks":1}}]"#),
+            StatusCode::BAD_REQUEST,
+            r#""Every segment must belong to the requested item.""#,
+        ),
+        (
+            Some(read.clone()),
+            r#"[{"StartTicks":0,"EndTicks":1}]"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            r#""Unknown segment type 'Unknown'.""#,
+        ),
+        (
+            Some(read.clone()),
+            r#"[{"Type":"Intro","StartTicks":5,"EndTicks":5}]"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            r#""EndTicks must be after StartTicks and both must be non-negative.""#,
+        ),
+        (
+            Some(read.clone()),
+            serde_json::json!([image[0].clone(), image[0].clone()]).to_string(),
+            StatusCode::BAD_REQUEST,
+            r#""Invalid mode, tick range, or duplicate segment ID.""#,
+        ),
+        (
+            Some(r#""stale", W/"weak""#.to_owned()),
+            keep.clone(),
+            StatusCode::PRECONDITION_FAILED,
+            r#""The segment image has changed since it was read.""#,
+        ),
+    ] {
+        let (status, _, body) = put(if_match.clone(), body).await;
+        assert_eq!((status, body.as_str()), (want, message), "{if_match:?}");
+    }
+    assert_eq!(
+        app.intro_skipper.segments(a).await.unwrap().len(),
+        4,
+        "nothing changed"
+    );
+
+    let (status, headers, body) = put(Some(format!(r#"W/"x", {read}"#)), keep.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved = json(&body);
+    assert_eq!(saved.as_array().unwrap().len(), 4);
+    assert_eq!(saved[0]["Id"], image[0]["Id"]);
+    assert_eq!(saved[1]["Id"], image[1]["Id"]);
+    assert_eq!(saved[2]["Type"], "Outro");
+    assert_eq!(saved[2]["StartTicks"], 700_000_000);
+    let written = headers["etag"].to_str().unwrap().to_owned();
+    assert_ne!(written, read);
+    let (_, again, _) = exchange(app.clone(), "GET", &uri, &[], "").await;
+    assert_eq!(again["etag"].to_str().unwrap(), written);
+    let (_, body) = send(
+        app.clone(),
+        "GET",
+        &format!("/Episode/{a}/Segments?includeSuppressed=true"),
+        "",
+    )
+    .await;
+    let tombstones: Vec<_> = json(&body)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Suppressed"] == true)
+        .map(|s| (s["Type"].clone(), s["Start"].clone()))
+        .collect();
+    assert_eq!(tombstones, [("Credits".into(), 50.0.into())]);
+    assert_eq!(
+        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Credits].episode_ids,
+        std::collections::HashSet::from([b]),
+        "the image reopens the item"
+    );
+    // The disabled item publishes only what is the user's: all of it now.
+    assert_eq!(published_ids(&seg, a).len(), 4);
+    let (status, _, _) = put(Some(read), keep).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "the read is stale");
+    let (status, _, body) = put(Some("*".to_owned()), "[]".to_owned()).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
+    let left = app.intro_skipper.segments(a).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// 12.0's editor delete, correlated arm: the id the editor read names the
+/// plugin's own segment, which its published row shares; a type that
+/// contradicts it is `400`, a tombstone already deleted is `200`.
+#[tokio::test]
+async fn the_editor_delete_reaches_the_segment_its_id_names() {
+    let (app, seg, _, _, [a, _], _) = with_season();
+    app.intro_skipper
+        .update_timestamp(analysed(a, Mode::Introduction, 10.0, 60.0))
+        .await
+        .unwrap();
+    let (_, body) = send(app.clone(), "GET", &format!("/MediaSegmentsApi/{a}"), "").await;
+    let id = json(&body)[0]["Id"].as_str().unwrap().to_owned();
+    let id = Uuid::parse_str(&id).unwrap();
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/MediaSegmentsApi/{id}?itemId={a}&type=Outro"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                r#""Segment '{}' is Intro, not the requested type 'Outro'.""#,
+                id.hyphenated()
+            )
+        )
+    );
+    // An empty segment or item id addresses nothing (`EmptySegmentId`,
+    // `EmptyItemId`), and deletes nothing.
+    for uri in [
+        format!("/MediaSegmentsApi/{}?itemId={a}&type=Intro", Uuid::nil()),
+        format!("/MediaSegmentsApi/{id}?itemId={}&type=Intro", Uuid::nil()),
+    ] {
+        let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap().len(), 1);
+    for _ in 0..2 {
+        let (status, _) = send(
+            app.clone(),
+            "DELETE",
+            &format!("/MediaSegmentsApi/{id}?itemId={a}&type=intro"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let rows = published_ids(&seg, a);
+    assert!(rows.is_empty(), "{rows:?}");
+    let rows = app.intro_skipper.item_rows(a).await.unwrap();
+    assert_eq!(rows.tombstones.len(), 1, "{rows:?}");
 }
