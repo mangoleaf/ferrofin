@@ -21,6 +21,14 @@
 //! time, and automated searches until the login is renewed, instead of
 //! logging in again for every file.
 //!
+//! Every request, the download link's included, goes through the plugin's
+//! own rate limiter rather than the shared one (`client_side_rate_limiter`,
+//! owner decision D2): 5 a second, a 429's backoff waited out up to 10
+//! seconds, and a request tried at most 3 times on a 429 or a 502. Once
+//! OpenSubtitles answers `426 Upgrade Required`, nothing more is sent until
+//! the server restarts: searches find nothing, and downloads and the login
+//! check fail with a message to update Ferrofin.
+//!
 //! API shape (<https://opensubtitles.stoplight.io>): every call carries the
 //! `Api-Key` header and a descriptive `User-Agent`; `POST /login` exchanges the
 //! account for a bearer token, `GET /subtitles` searches, and `POST /download`
@@ -35,7 +43,8 @@
 //! divergence (owner decision 2026-11-03, gl-1160).
 
 use crate::rate_limit::CountedBody as _;
-use crate::rate_limit::{BodyError, LimitedRequest as _, RateLimiter, RequestError};
+use crate::rate_limit::{BodyError, RequestError};
+use client_side_rate_limiter::{HandledRequest as _, RateLimitedHandler};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -54,6 +63,9 @@ use ferrofin_traits::subtitles::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+mod api_backoff;
+mod client_side_rate_limiter;
 
 /// The id of the compiled-in OpenSubtitles plugin (dashboard config key): the
 /// plugin's own `OpenSubtitlesPlugin.Id`, which its settings page addresses.
@@ -115,7 +127,13 @@ const REJECTED_LOGIN: &str =
 /// What a download without a login fails with (`SendAuthenticatedAsync`).
 const NO_LOGIN: &str = "Unable to login to OpenSubtitles";
 
-/// The download link's fetch, for its limiter and log lines.
+/// What the login check and a download fail with once OpenSubtitles
+/// answered `426 Upgrade Required` (`09fc500`), naming Ferrofin, which
+/// carries the provider, where the plugin names itself.
+const UPGRADE_REQUIRED: &str =
+    "This version of Ferrofin is no longer supported by OpenSubtitles, please update Ferrofin";
+
+/// The download link's fetch, for its log lines; it is sent through [`RateLimitedHandler`].
 static LINK_FETCH: FetchKind = FetchKind::new(
     "opensubtitles",
     "subtitle",
@@ -774,7 +792,9 @@ pub struct OpenSubtitlesProvider {
     /// The download link's client: refuses the private destinations the
     /// server's `subtitle_private_http_allow` does not list.
     link_http: GuardedHttp,
-    limiter: RateLimiter,
+    /// Every OpenSubtitles request's pacing, retries and `426` latch
+    /// (the plugin's `ClientSideRateLimitedHandler`).
+    api: RateLimitedHandler,
     plugins: Arc<dyn PluginManager>,
     base_url: String,
     /// Held across a login, so concurrent searches and downloads share one.
@@ -806,7 +826,7 @@ impl OpenSubtitlesProvider {
         Self {
             http: crate::http_client::client(),
             link_http: Self::link_http(PrivateAllowList::default()),
-            limiter: RateLimiter::new("opensubtitles"),
+            api: RateLimitedHandler::default(),
             plugins,
             base_url: API_BASE.to_owned(),
             state: tokio::sync::Mutex::new(DownloadState::default()),
@@ -858,12 +878,19 @@ impl OpenSubtitlesProvider {
                 username: &cfg.username,
                 password: cfg.password.expose_secret(),
             })
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(|e| LoginFailure::Request(request_err(e)))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.counted_text().await.unwrap_or_default();
+            let reason = reason_header(&resp);
+            let mut body = resp.counted_text().await.unwrap_or_default();
+            // `ApiResponse`: a blank failed reply gives way to its `x-reason`.
+            if body.trim().is_empty()
+                && let Some(reason) = reason.filter(|reason| !reason.trim().is_empty())
+            {
+                body = reason;
+            }
             return Err(LoginFailure::Rejected { status, body });
         }
         resp.counted_json()
@@ -881,7 +908,7 @@ impl OpenSubtitlesProvider {
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .header(reqwest::header::ACCEPT, ACCEPT_ANY)
             .bearer_auth(token)
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await;
         match result {
             Ok(resp) if resp.status().is_success() => {}
@@ -1084,7 +1111,7 @@ impl OpenSubtitlesProvider {
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .header(reqwest::header::ACCEPT, ACCEPT_ANY)
             .bearer_auth(session.token.expose_secret())
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(request_err)?;
         let status = response.status();
@@ -1236,7 +1263,7 @@ impl OpenSubtitlesProvider {
             .header("Api-Key", cfg.effective_api_key())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .header(reqwest::header::ACCEPT, ACCEPT_ANY)
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(request_err)?;
         let status = response.status();
@@ -1284,7 +1311,7 @@ impl OpenSubtitlesProvider {
                 .header("Api-Key", cfg.effective_api_key())
                 .header(reqwest::header::USER_AGENT, USER_AGENT)
                 .header(reqwest::header::ACCEPT, ACCEPT_ANY)
-                .send_limited(&self.limiter)
+                .send_handled(&self.api)
                 .await
                 .map_err(request_err)?;
             if !response.status().is_success() {
@@ -1334,15 +1361,11 @@ impl OpenSubtitlesProvider {
                 file_id,
                 sub_format: format.to_owned(),
             })
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(request_err)?;
         let status = response.status();
-        let reason = response
-            .headers()
-            .get("x-reason")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let reason = reason_header(&response);
         let body = response.counted_bytes().await.map_err(body_err)?;
         Ok((status, reason, body))
     }
@@ -1355,7 +1378,15 @@ impl OpenSubtitlesProvider {
     /// then on. The messages never name the link, a one-time capability URL
     /// (LOGGING.md §5).
     async fn download_link(&self, link: &str, file_id: i64) -> Result<Vec<u8>, ServiceError> {
-        let response = self.link_http.send(link).await.map_err(link_err)?.response;
+        // Each hop goes through the handler, as the guard follows redirects
+        // itself; upstream's handler sees only the last, so a redirect here
+        // also takes a place in the window.
+        let response = self
+            .link_http
+            .send_with(link, |request| request.send_handled(&self.api))
+            .await
+            .map_err(link_err)?
+            .response;
         let status = response.status();
         let content_type = response
             .headers()
@@ -1442,6 +1473,9 @@ impl OpenSubtitlesProvider {
 /// `{"Message": null}` when the JSON has no `message`; both keep the status
 /// message here.
 fn rejected_login_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+        return UPGRADE_REQUIRED.to_owned();
+    }
     if body.contains("message\":")
         && let Ok(ErrorReply {
             message: Some(message),
@@ -1459,6 +1493,16 @@ fn rejected_login_message(status: reqwest::StatusCode, body: &str) -> String {
     } else {
         code
     }
+}
+
+/// A reply's `x-reason` header, which the API (and the rate limiter's
+/// answers given without sending) explain a refusal in.
+fn reason_header(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-reason")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// `status` as C# formats an `HttpStatusCode` into the plugin's messages: the
@@ -1661,6 +1705,9 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         &self,
         request: &SubtitleSearchRequest,
     ) -> Result<Vec<RemoteSubtitleInfo>, ServiceError> {
+        if self.api.upgrade_required() {
+            return Ok(Vec::new());
+        }
         let cfg = self.config().await?;
         if !cfg.is_configured() {
             // Unconfigured provider contributes no candidates (not an error).
@@ -1720,6 +1767,10 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         self.validate_config(&cfg).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "GetSubtitlesInternal's steps, in its order"
+    )]
     async fn get_subtitles(
         &self,
         provider_local_id: &str,
@@ -1730,6 +1781,9 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             return Err(ServiceError::invalid_input(
                 "Missing param (Parameter 'id')",
             ));
+        }
+        if self.api.upgrade_required() {
+            return Err(ServiceError::backend(UPGRADE_REQUIRED));
         }
         let cfg = self.config().await?;
         {
@@ -2044,6 +2098,7 @@ mod tests {
     #[case(403, "nope", "Forbidden - nope")]
     #[case(429, r#"x"message":y"#, "TooManyRequests - x\"message\":y")]
     #[case(502, &"z".repeat(150), "BadGateway")]
+    #[case(426, r#"{"message":"upgrade"}"#, UPGRADE_REQUIRED)]
     fn a_rejected_login_is_explained_as_upstream_does(
         #[case] status: u16,
         #[case] body: &str,
@@ -2115,8 +2170,14 @@ mod tests {
                                     },
                                 )
                         };
+                        // `with_headers`: what precedes a blank line is headers.
+                        let (headers, body) = body
+                            .split_once("\r\n\r\n")
+                            .map_or((String::new(), body.as_str()), |(headers, body)| {
+                                (format!("{headers}\r\n"), body)
+                            });
                         let response = format!(
-                            "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} Mock\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = socket.write_all(response.as_bytes()).await;
@@ -2140,6 +2201,11 @@ mod tests {
                 .filter(|request| request.starts_with(prefix))
                 .count()
         }
+    }
+
+    /// A reply that also sends `headers` (CRLF-separated `Name: value` lines).
+    fn with_headers(status: u16, headers: &str, body: &str) -> (u16, String) {
+        (status, format!("{headers}\r\n\r\n{body}"))
     }
 
     /// A JWT whose payload is `{"exp": exp}` (the signature is not checked).
@@ -4055,21 +4121,93 @@ mod tests {
     }
 
     /// `OnLoginFailed`: a `426 Upgrade Required` neither backs off nor marks
-    /// the credentials invalid (the 426 latch stops the requests, gl-2107).
+    /// the credentials invalid. From then on nothing is sent (B8, `09fc500`):
+    /// the next download fails with the update message before its login.
     #[tokio::test]
     async fn an_upgrade_required_login_leaves_the_backoff_alone() {
         let mock = ApiMock::start(|_| vec![("/login", vec![(426, "{}".to_owned())])]).await;
         let (provider, plugins) = account_provider(&mock, "user");
 
-        for _ in 0..2 {
-            let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
-            assert_eq!(error.message(), NO_LOGIN);
-        }
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), NO_LOGIN);
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), UPGRADE_REQUIRED);
 
-        assert_eq!(mock.count("POST /login"), 2);
+        assert_eq!(mock.count("POST /login"), 1);
         assert_eq!(credentials_invalid(&plugins).await, serde_json::Value::Null);
         let state = provider.lock_state().await;
         assert_eq!((state.failures, state.next_attempt), (0, None));
+    }
+
+    /// B8, `09fc500`: once OpenSubtitles answers `426 Upgrade Required`,
+    /// nothing more is sent until a restart. The login check answers `401`
+    /// with the update message, searches find nothing and downloads fail.
+    #[tokio::test]
+    async fn an_upgrade_required_stops_every_request() {
+        let mock = ApiMock::start(|_| vec![("/login", vec![(426, "{}".to_owned())])]).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let account = br#"{"Username":"user","Password":"secret"}"#;
+
+        for _ in 0..2 {
+            let error = provider.validate_login(account).await.expect_err("426");
+            assert!(
+                matches!(&error, ServiceError::Unauthorized(m) if m == UPGRADE_REQUIRED),
+                "{error:?}"
+            );
+        }
+        let manual = movie_request("en", "/films/a.strm");
+        assert_eq!(provider.search(&manual).await.expect("search"), []);
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), UPGRADE_REQUIRED);
+        assert_eq!(mock.count(""), 1, "only the first login was sent");
+    }
+
+    /// B8, `ClientSideRateLimitedHandler`: a 429 asking for 10 seconds or
+    /// less is waited out and the request sent again, a POST's included.
+    #[tokio::test]
+    async fn a_rate_limited_download_is_sent_again() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![
+                        with_headers(429, "Retry-After: 0", "{}"),
+                        download_reply(base, 19),
+                    ],
+                ),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        let subtitle = provider.get_subtitles("srt-en-1").await.expect("download");
+
+        assert_eq!(subtitle.content, SRT.as_bytes());
+        assert_eq!(mock.count("POST /download"), 2);
+    }
+
+    /// B8: a 429 asking for more than 10 seconds fails the request, and
+    /// nothing is sent until it has passed: the next login check gets a 429
+    /// that was never sent, whose `x-reason` is its message.
+    #[tokio::test]
+    async fn a_long_rate_limit_sends_nothing_until_it_passes() {
+        let mock =
+            ApiMock::start(|_| vec![("/login", vec![with_headers(429, "Retry-After: 300", "")])])
+                .await;
+        let (provider, _) = account_provider(&mock, "user");
+        let account = br#"{"Username":"user","Password":"secret"}"#;
+
+        let error = provider.validate_login(account).await.expect_err("429");
+        assert_eq!(error.message(), "TooManyRequests - ");
+        let error = provider.validate_login(account).await.expect_err("429");
+        assert_eq!(
+            error.message(),
+            "TooManyRequests - Rate limited by OpenSubtitles, backing off for 300 more seconds"
+        );
+        assert_eq!(mock.count("POST /login"), 1);
     }
 
     /// `GetSubtitlesInternal`: a link that answers `200` with an empty file

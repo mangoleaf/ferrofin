@@ -12,7 +12,10 @@
 //! mark itself at its own 400 px for `icon-transparent` (536 px in
 //! jellyfin-web) and `notificationicon` (440 px), which the page scales.
 
+use std::sync::LazyLock;
+
 use ferrofin_traits::javascript_injector::WebAsset;
+use regex::Regex;
 
 /// Ferrofin's logo image of this name, compiled in.
 macro_rules! image {
@@ -90,6 +93,38 @@ pub(super) fn image(web_path: &str) -> Option<WebAsset> {
         // browser at its next page load.
         cache_control: "no-cache",
     })
+}
+
+/// `index.html` with each link to a logo file this module replaces given a
+/// URL of Ferrofin's own: the path, then `?ferrofin=` and the image's hash
+/// (jellyfin-web 12.4 links two, the tab icon and the home-screen icon).
+/// `None` when it links to none. Chrome keeps a page's icon by its URL and
+/// does not fetch it again when the page is opened anew (a reload does), so an
+/// icon it stored under jellyfin-web's URL, before the upgrade or while the
+/// switch was off, would stay in the tab; a URL it has never stored makes it
+/// fetch Ferrofin's, and new art gets a new one. The server answers it by its
+/// path, the query ignored.
+pub(super) fn icon_links(html: &str) -> Option<String> {
+    use sha2::Digest as _;
+    static HREF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"href="([^"?#]+)""#).expect("a valid pattern"));
+    let mut linked = false;
+    let html = HREF.replace_all(html, |found: &regex::Captures<'_>| {
+        let path = &found[1];
+        let Some(image) = image(path) else {
+            return found[0].to_owned();
+        };
+        linked = true;
+        let digest = sha2::Sha256::digest(image.bytes);
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        // The server's `ETag` for the image, unquoted.
+        format!(
+            r#"href="{path}?ferrofin={:016x}""#,
+            u64::from_be_bytes(first)
+        )
+    });
+    linked.then(|| html.into_owned())
 }
 
 /// The "Use Ferrofin branding" switch of a stored configuration: on unless it

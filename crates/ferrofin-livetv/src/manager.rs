@@ -8438,9 +8438,14 @@ fn push_item_sort_key(
 }
 
 /// Pushes `LIMIT`/`OFFSET` for the requested page.
+///
+/// The count is a literal, never a bind: the guide's plan depends on it (a
+/// small page of a filtered guide sorts a scan, where an unknown count walks
+/// the start-date index, `the_category_flags_keep_the_guide_plans`), and the
+/// planner reads no bound value (`ferrofin_db`'s `sqlite_plans`).
 fn push_program_paging(qb: &mut QueryBuilder<Sqlite>, limit: Option<i32>, start_index: i32) {
     if let Some(limit) = limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit.max(0)));
+        qb.push(" LIMIT ").push(limit.max(0));
     } else if start_index > 0 {
         // SQLite has no bare OFFSET: -1 is its "no limit" sentinel.
         qb.push(" LIMIT -1");
