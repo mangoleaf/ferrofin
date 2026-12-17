@@ -48,6 +48,8 @@ rustls-native-certs.workspace = true
 thiserror.workspace = true
 x509-parser.workspace = true
 tokio = { workspace = true }
+# The token each Intro Skipper ffmpeg scan names its filter instance with.
+rand.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true

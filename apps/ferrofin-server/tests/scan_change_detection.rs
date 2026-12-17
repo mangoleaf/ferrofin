@@ -2713,7 +2713,7 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
     let found = of(&provider_calls, "opensubtitles");
     assert!(found.is_empty(), "{found:?}");
     h.post(
-        "/Plugins/4a3f8e216c944d17a2b80f5e9c3d7a10/Configuration",
+        "/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
         Some(&json!({"Username":"test", "Password":"test"})),
     )
     .await;

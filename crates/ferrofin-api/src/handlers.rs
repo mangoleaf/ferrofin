@@ -8081,7 +8081,7 @@ pub const VERIFIED: &[Verified] = &[
          server restarts, the account changes or a login with it succeeds (the settings page's \
          validation included), and a download still tries to log in with it; \
          the plugin saves the flag to its configuration until its settings page validates new \
-         credentials, and fails such a download at once (Unable to login). Fix path: gl-1644.",
+         credentials, and fails such a download at once (Unable to login). Fix path: gl-2106.",
             "The 401 (no or bad token), 403 (no subtitle management) and 404 bodies are \
          Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -8120,11 +8120,66 @@ pub const VERIFIED: &[Verified] = &[
                item id, the error message as ShortOverview) → handlers.rs \
                queue_high_priority_refresh (QueueRefresh at RefreshPriority.High, whose \
                probe records the new file as a stream) → \
-               ferrofin-providers opensubtitles.rs get_subtitles (the OpenSubtitles plugin's \
-               GetSubtitles: a plugin outside the Jellyfin tree, not compared yet, gl-1644)",
-        date: "2026-11-26",
+               ferrofin-providers opensubtitles.rs get_subtitles and download_link (the \
+               OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
+               a 400; the quota first, a spent one RateLimitExceeded until its reset time has \
+               passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
+               a FormatException and the file id int.Parse's FormatException or \
+               OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
+               401; POST /download with file_id and sub_format, the Api-Key, the bearer token \
+               and Accept */*, sent again once after a 401 with a fresh login \
+               (SendAuthenticatedAsync); a 406 with no downloads left RateLimitExceeded with \
+               the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
+               with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
+               header for a blank one; a reply that does not parse ApiResponse's \
+               \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
+               stored on the login's account, an absent one as 0, and logged at info; a blank \
+               link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
+               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               downloaded: {code}\", a blank 200 also skipped by later automated searches \
+               (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
+               else its byte-order mark, else UTF-8, and handed on as UTF-8 \
+               (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
+               IsHearingImpaired (-sdh) from the id)",
+        date: "2026-12-16",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
+            "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
+         reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
+         response (an activity log entry, and the next download asks again). Ferrofin reads the \
+         406 reply as the plugin means it: RateLimitExceeded, no entry, no request until the \
+         reset time. Plugin bug not ported.",
+            "OpenSubtitles: past the reset time, a spent session whose token has expired, or \
+         whose quota read is refused, is dropped and the download logs in afresh; the plugin \
+         reads the quota again with the token it holds and, if that read fails, refuses \
+         downloads until the next login. Plugin bug not ported.",
+            "OpenSubtitles: a /download reply that does not parse leaves its body out of the \
+         message, which the plugin's JsonException quotes: it may hold the one-time link \
+         (docs/conventions/LOGGING.md, no secrets).",
+            "OpenSubtitles: a /download reply whose remaining is null (read as 0) or whose \
+         reset_time_utc is not a date (ignored) is still read; the plugin's System.Text.Json \
+         fails the whole reply, so the download fails (owner rule 2026-11-11: parity never \
+         removes working behaviour; the quota only informs downloads).",
+            "OpenSubtitles: a subtitle file whose bytes are not valid in its charset (or in \
+         UTF-8) is handed on as sent, for the subtitle reader's charset detection; \
+         ReadAsStringAsync writes U+FFFD for them (owner rule 2026-11-11: parity never removes \
+         working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
+         ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
+         0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
+            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
+         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
+         (owner decision).",
+            "OpenSubtitles: a second 401 from /download is a generic Invalid response and leaves \
+         the account usable, where the plugin marks the credentials invalid and fails with \
+         \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+         settings\"; a failed login fails with its own status, where the plugin's null login \
+         fails with \"Unable to login to OpenSubtitles\" (also at once for an account it \
+         marked invalid, with no login tried); and the re-login is logged at debug, the \
+         plugin's at info. Fix path: gl-2106.",
+            "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
+         shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
+         ApiBackoff pace and stop them. Fix path: gl-2107.",
             "The entry names the OpenSubtitles provider opensubtitles; the plugin's Name, which \
          upstream's entry shows, is Open Subtitles. Fix path: gl-1704.",
             "A nil itemId is a 404, not GetItemById's 400. Fix path: gl-1695.",
@@ -8150,14 +8205,69 @@ pub const VERIFIED: &[Verified] = &[
                restart; SubtitleManager.\
                GetRemoteSubtitles and GetProvider: Split('_', 2), the first provider whose MD5 \
                name id equals the prefix, ordinally, handed the rest of the id, or the whole id \
-               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles (the \
-               OpenSubtitles plugin's GetSubtitles: a plugin outside the Jellyfin tree, not \
-               compared yet, gl-1644) → subtitle_mime (File(result.Stream, \
+               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles and \
+               download_link (the \
+               OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
+               a 400; the quota first, a spent one RateLimitExceeded until its reset time has \
+               passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
+               a FormatException and the file id int.Parse's FormatException or \
+               OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
+               401; POST /download with file_id and sub_format, the Api-Key, the bearer token \
+               and Accept */*, sent again once after a 401 with a fresh login \
+               (SendAuthenticatedAsync); a 406 with no downloads left RateLimitExceeded with \
+               the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
+               with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
+               header for a blank one; a reply that does not parse ApiResponse's \
+               \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
+               stored on the login's account, an absent one as 0, and logged at info; a blank \
+               link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
+               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               downloaded: {code}\", a blank 200 also skipped by later automated searches \
+               (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
+               else its byte-order mark, else UTF-8, and handed on as UTF-8 \
+               (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
+               IsHearingImpaired (-sdh) from the id) → subtitle_mime (File(result.Stream, \
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-11-16",
+        date: "2026-12-16",
         divergences: &[
+            "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
+         reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
+         response (an activity log entry, and the next download asks again). Ferrofin reads the \
+         406 reply as the plugin means it: RateLimitExceeded, no entry, no request until the \
+         reset time. Plugin bug not ported.",
+            "OpenSubtitles: past the reset time, a spent session whose token has expired, or \
+         whose quota read is refused, is dropped and the download logs in afresh; the plugin \
+         reads the quota again with the token it holds and, if that read fails, refuses \
+         downloads until the next login. Plugin bug not ported.",
+            "OpenSubtitles: a /download reply that does not parse leaves its body out of the \
+         message, which the plugin's JsonException quotes: it may hold the one-time link \
+         (docs/conventions/LOGGING.md, no secrets).",
+            "OpenSubtitles: a /download reply whose remaining is null (read as 0) or whose \
+         reset_time_utc is not a date (ignored) is still read; the plugin's System.Text.Json \
+         fails the whole reply, so the download fails (owner rule 2026-11-11: parity never \
+         removes working behaviour; the quota only informs downloads).",
+            "OpenSubtitles: a subtitle file whose bytes are not valid in its charset (or in \
+         UTF-8) is handed on as sent, for the subtitle reader's charset detection; \
+         ReadAsStringAsync writes U+FFFD for them (owner rule 2026-11-11: parity never removes \
+         working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
+         ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
+         0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
+            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
+         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
+         (owner decision).",
+            "OpenSubtitles: a second 401 from /download is a generic Invalid response and leaves \
+         the account usable, where the plugin marks the credentials invalid and fails with \
+         \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+         settings\"; a failed login fails with its own status, where the plugin's null login \
+         fails with \"Unable to login to OpenSubtitles\" (also at once for an account it \
+         marked invalid, with no login tried); and the re-login is logged at debug, the \
+         plugin's at info. Fix path: gl-2106.",
+            "OpenSubtitles: the /download request and the link's GET go through Ferrofin's \
+         shared rate limiter, with no 426 latch; the plugin's ClientSideRateLimitedHandler and \
+         ApiBackoff pace and stop them. Fix path: gl-2107.",
             "An id naming no provider is a 400; upstream's GetProvider (First) throws \
          InvalidOperationException, a 500. Jellyfin bug not ported.",
             "The 400, 401 (no or bad token) and 403 (no subtitle management) bodies are \
