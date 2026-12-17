@@ -50,8 +50,17 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The stable id of the compiled-in OpenSubtitles plugin (dashboard config key).
-pub const PLUGIN_ID: Uuid = Uuid::from_u128(0x4a3f_8e21_6c94_4d17_a2b8_0f5e_9c3d_7a10);
+/// The id of the compiled-in OpenSubtitles plugin (dashboard config key): the
+/// plugin's own `OpenSubtitlesPlugin.Id`, which its settings page addresses.
+pub const PLUGIN_ID: Uuid = Uuid::from_u128(0x4b9e_d42f_5185_48b5_9803_6ff2_9890_14c4);
+
+/// The id Ferrofin gave the plugin before it took upstream's
+/// ([`PLUGIN_ID`]): settings stored under it move to the new id at boot.
+pub const LEGACY_PLUGIN_ID: Uuid = Uuid::from_u128(0x4a3f_8e21_6c94_4d17_a2b8_0f5e_9c3d_7a10);
+
+/// The plugin version `/Plugins` reports: the assembly version of the
+/// release the port is pinned to (v25, `Directory.Build.props`).
+pub const PLUGIN_VERSION: &str = "25.0.0.0";
 
 /// The OpenSubtitles plugin's settings file in Jellyfin's `plugins/configurations`, named after
 /// its assembly (`BasePlugin<T>.ConfigurationFileName`), which `/Plugins`
