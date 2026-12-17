@@ -622,7 +622,8 @@ pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> Query
     append_predicates(&mut qb, filter);
     qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#);
     if let Some(limit) = filter.limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit).max(0));
+        // A literal, as in `append_paging`.
+        qb.push(" LIMIT ").push(limit.max(0));
     }
     qb
 }
@@ -923,7 +924,8 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
         }
         qb.push(r#" ORDER BY "DateCreated" DESC, "Id" DESC"#);
         if let Some(limit) = limit {
-            qb.push(" LIMIT ").push_bind(limit);
+            // A literal, as in `append_paging`.
+            qb.push(" LIMIT ").push(limit);
         }
         qb.push(
             r#") SELECT bi.* FROM latest_albums
@@ -975,7 +977,8 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
     // mirrored into the tvshows builders, which would only move those
     // statements further from both upstream and the generic path.
     if let Some(limit) = limit {
-        qb.push(" LIMIT ").push_bind(limit);
+        // A literal, as in `append_paging`.
+        qb.push(" LIMIT ").push(limit);
     }
     qb
 }
@@ -1193,7 +1196,15 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     append_dimension_bounds(qb, filter);
 
     if let Some(locked) = filter.is_locked {
-        qb.push(r#" AND bi."IsLocked" = "#).push_bind(locked);
+        // A literal, never a bind: the planner reads no bound value
+        // (`ferrofin_db`'s `sqlite_plans`), and only the constant lets it
+        // prove that the partial `FerrofinIX_BaseItems_IsLocked`
+        // (`WHERE "IsLocked" = 1`) holds the rows.
+        qb.push(if locked {
+            r#" AND bi."IsLocked" = 1"#
+        } else {
+            r#" AND bi."IsLocked" = 0"#
+        });
     }
 
     // Sports/News/Kids are tag sugar in C#; fold them into the tag sets.
@@ -4031,9 +4042,15 @@ fn order_column(by: ItemSortBy, _has_user: bool) -> &'static str {
 }
 
 /// Appends `LIMIT`/`OFFSET` from `start_index`/`limit` (C# `ApplyQueryPaging`).
+///
+/// The count is a literal, never a bind: which index serves a page depends
+/// on it (a known count makes sorting what a filter leaves cheaper than an
+/// ordered walk), and the planner reads no bound value (`ferrofin_db`'s
+/// `sqlite_plans`, which has the numbers). The offset plans nothing and
+/// stays bound.
 fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     if let Some(limit) = filter.limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit));
+        qb.push(" LIMIT ").push(limit);
         let offset = filter.start_index.unwrap_or(0);
         if offset > 0 {
             qb.push(" OFFSET ").push_bind(i64::from(offset));
@@ -4182,6 +4199,55 @@ mod tests {
             );
             assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:?}");
         }
+    }
+
+    /// An `IsLocked=true` filter reads the locked rows through the partial
+    /// `FerrofinIX_BaseItems_IsLocked`, never a walk of every item. Its
+    /// statement writes the constant the index's `WHERE` names; bound, the
+    /// planner could not tell that the index holds the rows.
+    #[tokio::test]
+    async fn a_locked_filter_seeks_the_partial_index() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let filter = InternalItemsQuery {
+            is_locked: Some(true),
+            limit: Some(50),
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = build_query(&filter, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| d
+                .starts_with("SEARCH bi USING INDEX FerrofinIX_BaseItems_IsLocked (IsLocked=?)")),
+            "{plan:?}"
+        );
+    }
+
+    /// A page writes its count into the statement and binds its offset
+    /// (`append_paging`): the planner needs the one and never reads the other.
+    #[test]
+    fn a_page_writes_its_count_and_binds_its_offset() {
+        let sql = build_query(
+            &InternalItemsQuery {
+                limit: Some(50),
+                start_index: Some(100),
+                ..InternalItemsQuery::default()
+            },
+            QueryShape::FullRows,
+        )
+        .into_sql()
+        .as_str()
+        .to_owned();
+        assert!(sql.ends_with(" LIMIT 50 OFFSET ?"), "{sql}");
     }
 
     /// The movies arm of the grouped Latest (`build_latest_movies_query`), as
@@ -4811,7 +4877,7 @@ mod tests {
         assert!(sql.contains(r#"bi."Type" IN"#), "{sql}");
         assert!(
             sql.ends_with(
-                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT ?"#
+                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT 3"#
             ),
             "{sql}"
         );
@@ -4923,7 +4989,7 @@ mod tests {
                 r#"WITH latest_albums AS MATERIALIZED (SELECT bi."Id" AS "Id","#,
                 r#" bi."DateCreated" AS "DateCreated" FROM "BaseItems" AS bi"#,
                 r#" WHERE bi."Type" = ? AND bi."IsVirtualItem" = 0 AND bi."TopParentId" = ?"#,
-                r#" ORDER BY "DateCreated" DESC, "Id" DESC LIMIT ?)"#,
+                r#" ORDER BY "DateCreated" DESC, "Id" DESC LIMIT 16)"#,
                 r#" SELECT bi.* FROM latest_albums"#,
                 r#" CROSS JOIN "BaseItems" AS bi ON bi."Id" = latest_albums."Id""#,
                 r#" ORDER BY latest_albums."DateCreated" DESC, latest_albums."Id" DESC"#,
@@ -4948,7 +5014,7 @@ mod tests {
                 r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Type" = ?"#,
                 r#" AND bi."IsVirtualItem" = 0 AND bi."TopParentId" IS NOT NULL"#,
                 r#" AND bi."TopParentId" IN (?"#,
-            )) && sql.ends_with(r#") ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT ?"#),
+            )) && sql.ends_with(r#") ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT 16"#),
             "{sql}"
         );
     }
@@ -5165,7 +5231,7 @@ mod tests {
             "the fallback has no top-parent test: {sql}"
         );
         assert!(
-            sql.ends_with(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT ?"#),
+            sql.ends_with(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT 16"#),
             "{sql}"
         );
     }

@@ -2517,6 +2517,10 @@ const MMAP_SIZE_BYTES: i64 = 0x7FFF_0000;
 /// one lock further on: SQLite's `RANDOM()` serializes every row of a random
 /// sort on the global PRNG mutex.
 ///
+/// It also turns the planner's reading of bound values off on every
+/// connection, so a cached statement is never prepared again for a new
+/// `LIMIT` (`sqlite_plans`).
+///
 /// On Linux it also registers the VFS that keeps a connection's mapping of the
 /// database when another connection commits (`sqlite_mapping`).
 ///
@@ -2553,6 +2557,7 @@ pub fn init_sqlite() -> bool {
         // once that has happened.
         crate::sqlite_random::register_random_function();
         crate::sqlite_casing::register();
+        crate::sqlite_plans::register();
         #[cfg(target_os = "linux")]
         crate::sqlite_mapping::register();
         rc == libsqlite3_sys::SQLITE_OK

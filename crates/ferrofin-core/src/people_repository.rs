@@ -1650,12 +1650,9 @@ fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
     qb.push(r#" ORDER BY p."Name" COLLATE NOCASE"#);
     let start = filter.start_index.unwrap_or(0);
     if filter.limit > 0 || start > 0 {
+        // A literal, as in `translate_query`'s `append_paging`.
         qb.push(" LIMIT ");
-        qb.push_bind(if filter.limit > 0 {
-            i64::from(filter.limit)
-        } else {
-            -1
-        });
+        qb.push(if filter.limit > 0 { filter.limit } else { -1 });
         if start > 0 {
             qb.push(" OFFSET ");
             qb.push_bind(i64::from(start));

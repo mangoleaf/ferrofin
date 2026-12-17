@@ -2433,7 +2433,8 @@ impl FerrofinItemRepository {
         // changes no plan.
         qb.push(r#", bi."Id" ASC"#);
         if let Some(limit) = filter.limit {
-            qb.push(" LIMIT ").push_bind(i64::from(limit));
+            // A literal, as in `translate_query`'s `append_paging`.
+            qb.push(" LIMIT ").push(limit);
             let offset = filter.start_index.unwrap_or(0);
             if offset > 0 {
                 qb.push(" OFFSET ").push_bind(i64::from(offset));

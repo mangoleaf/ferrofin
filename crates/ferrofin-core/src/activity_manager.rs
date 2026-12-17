@@ -189,16 +189,17 @@ impl ActivityManager for FerrofinActivityManager {
 
         let skip = query.start_index.unwrap_or(0).max(0);
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT).max(0);
+        // The count is a literal, as in `translate_query`'s `append_paging`.
         let select_sql = format!(
             r#"SELECT a.* FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id"{where_sql}{order}
-               LIMIT ? OFFSET ?"#,
+               LIMIT {limit} OFFSET ?"#,
             order = order_by_clause(&query.order_by)
         );
         let mut select_q = sqlx::query_as::<_, ActivityLogEntity>(sqlx::AssertSqlSafe(select_sql));
         for b in &binds {
             select_q = select_q.bind(b);
         }
-        select_q = select_q.bind(i64::from(limit)).bind(i64::from(skip));
+        select_q = select_q.bind(i64::from(skip));
         let rows: Vec<ActivityLogEntity> =
             select_q.fetch_all(self.db.pool()).await.map_err(db_err)?;
 
