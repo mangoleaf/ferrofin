@@ -219,6 +219,10 @@ pub(crate) fn group_by_presentation_unique_key(filter: &InternalItemsQuery) -> b
 /// its saved order), then `GetLinkedChildren` appends every link kind in its
 /// saved order. Membership is deduplicated before visibility/filtering; no
 /// request predicates, grouping, count or paging belong to this loader.
+///
+/// The outer `BaseItems` is sought by the two sets' ids; without that id list
+/// it was scanned whole (gl-2149). Ties keep `rowid` order, the order that
+/// scan handed to the sort.
 pub(crate) fn build_folder_children_query(
     parent: Uuid,
     physical_folders: &[Uuid],
@@ -261,9 +265,9 @@ pub(crate) fn build_folder_children_query(
     )
     .push_bind(PLACEHOLDER_ID)
     .push(
-        r#" AND (p."Id" IS NOT NULL OR l."ChildId" IS NOT NULL)
+        r#" AND bi."Id" IN (SELECT "Id" FROM physical UNION ALL SELECT "ChildId" FROM linked)
         ORDER BY (p."Id" IS NULL), p.bucket,
-        CASE WHEN p."Id" IS NOT NULL THEN +bi."SortName" END ASC, l.position ASC"#,
+        CASE WHEN p."Id" IS NOT NULL THEN +bi."SortName" END ASC, l.position ASC, bi.rowid"#,
     );
     qb
 }
