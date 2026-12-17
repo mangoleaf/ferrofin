@@ -20,7 +20,7 @@ Conventions:
 
 | Plugin | Upstream repo | Ported rev | Upstream version | Status |
 |---|---|---|---|---|
-| Intro Skipper | https://github.com/intro-skipper/intro-skipper | `db09359` | 10.11/prerelease | ported |
+| Intro Skipper | https://github.com/intro-skipper/intro-skipper | `e29a760` | 12.0/prerelease (v12.0.8.0 + 21) | ported |
 | File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `2dd4279` | 3.0.0.0 | ported |
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `49ae79e` | 12.0.1 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
@@ -78,8 +78,21 @@ compare with.
   (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
   support bundle. The upstream xUnit suites are transliterated beside the code
   they test.
-- Ported from `12.0` ahead of the pin (`e29a760`; the re-base on `12.0` moves
-  the pin in its last phase, with the settings page):
+- Ported from `12.0`, the branch the port re-based on (owner decision D5),
+  at `e29a760`:
+  - the settings page: 12.0's dashboard, built from `web/` by vite at the pin
+    into `configPage.html`, `introskipper.js` and `introskipper.css` (`build.rs`;
+    the web commits from `b2ca3f9` through `ee27124`, PR 1004, PR 1005,
+    PR 1010, PR 1077 and PR 1095 among them). Every route it calls is served
+    and every setting it edits is a member of the configuration. The episode
+    list's toggle is the one `db09359` inverted: on serves the item's segments.
+    Like upstream's page, it
+    has no field for `UseLegacyBlackFrameAnalyzer` (it shows the legacy or the
+    keyframe analyzer's settings by it) and edits the two subtitle detection
+    switches per season only, reading `EnableSubtitleRecapDetection` and
+    `EnableSubtitlePreviewDetection` as a season's inherited value; those are
+    set through `POST /Plugins/{id}/Configuration` or adopted from
+    `IntroSkipper.xml`, as on Jellyfin;
   - the analysis hash model (`2c676a2` PR 948's hash and queue parts, `6dd8c2e`
     PR 965, `9080fbc` PR 1163, `36faf99` PR 1208): `AnalyzeAgain` is gone and
     each season's per-mode hash alone decides, with 12.0's Credits (`v3`,
@@ -434,7 +447,7 @@ compare with.
     writes it. The premiere of a series without season folders is found by
     ancestry (`e72cd93` PR 1160), as the filter here already did. `18c909d`
     (PR 980), `223a086` (PR 1165) and `a6f9fc5` change only the settings
-    page, which arrives with the pin. The subtitle overrides are stored and
+    page. The subtitle overrides are stored and
     answered; the analysis hash, the keep hash and subtitle detection take
     them, with the percentage, the limit and the preview choice, from the
     same season inputs.
@@ -682,11 +695,7 @@ compare with.
     a language that selects ffmpeg's pick is read for the default settings
     too, where upstream fingerprints again. A recap caches no print of its own
     (PR 954), so erasing the Recap cache leaves the shared print and erasing
-    the Introduction cache removes it, as upstream's shared row. The settings
-    page vendored at the pin has no field for the two stream settings; 12.0's
-    page brings them with the pin (gl-2131), and until then they are set
-    through the plugin configuration API or come across with an adopted
-    `IntroSkipper.xml`.
+    the Introduction cache removes it, as upstream's shared row.
   - **Derived previews:** a preview the version before migration `0057`
     derived has no provenance (`Unknown`), so the Preview pass's stale
     cleanup takes it under the Preview hash it was stored with, and the
@@ -715,10 +724,6 @@ compare with.
     A chapter result the store refuses whole (credits over the stored intro)
     settles the episode like any refused result, its standing rows kept
     (upstream leaves it open for the next pass).
-  - **Settings page:** the vendored `10.11` page still shows
-    `UseAlternativeBlackFrameAnalyzer`, which no longer does anything; the
-    legacy analyzer is chosen through `UseLegacyBlackFrameAnalyzer` in the
-    configuration until the `12.0` page is vendored.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -767,13 +772,6 @@ compare with.
     again once readable (upstream keeps the record). Its segments keep the
     hash they were made under, and an automatic segment counts as analysed
     only under the hash its season records.
-  - **Settings page:** the page is still `db09359`'s, which has no field for
-    `UseEmbeddedChaptersForAnalysis` or the subtitle settings
-    (`EnableSubtitleRecapDetection`, `EnableSubtitlePreviewDetection`,
-    `SubtitleRecapPattern`, `SubtitlePreviewPattern`, `SubtitleLanguages`)
-    until the last phase moves the page; they are set through
-    `POST /Plugins/{id}/Configuration` or adopted from `IntroSkipper.xml`,
-    and exported to it.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -875,7 +873,7 @@ compare with.
   mode stops at `HasUncachedAnalysisWork` and nothing is published or
   recorded, so which files exist changes nothing; only the debug line naming a
   missing file is not written.
-- **Playback settings** (ahead of the pin, from `12.0`): `AutoSkipIntro`,
+- **Playback settings** (from `12.0`): `AutoSkipIntro`,
   `AutoSkipCredits` and `SkipButtonVisibleSeconds`, applied by the skip-button
   step, whose patterns are 12.0's `Injector` (`40365df` PR 826); the credits
   offsets and `IncludeCreditsEndOffsetWhenSnapping` (`148e6f6` PR 1169); and
