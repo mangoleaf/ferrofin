@@ -554,17 +554,12 @@ impl AuthorizationContext for FixedAuth {
 /// Implements [`LibraryManager`] for a library fake: the methods given, then
 /// every other required one, which INFRA-level tests never reach.
 macro_rules! fake_library_manager {
-    ($fake:ty { $($given:tt)* }) => {
+    // The fake gives the two item lookups itself, with its other methods.
+    (@lookups $fake:ty { $($given:tt)* }) => {
         #[async_trait]
         impl LibraryManager for $fake {
             $($given)*
 
-            async fn get_item_by_id(
-                &self,
-                _id: Uuid,
-            ) -> Result<Option<BaseItemEntity>, ServiceError> {
-                unimplemented!("fake")
-            }
             async fn query_items(
                 &self,
                 _query: &InternalItemsQuery,
@@ -575,12 +570,6 @@ macro_rules! fake_library_manager {
                 &self,
                 _query: &InternalItemsQuery,
             ) -> Result<Vec<Uuid>, ServiceError> {
-                unimplemented!("fake")
-            }
-            async fn get_item_list(
-                &self,
-                _query: &InternalItemsQuery,
-            ) -> Result<Vec<BaseItemEntity>, ServiceError> {
                 unimplemented!("fake")
             }
             async fn get_latest_item_list(
@@ -670,6 +659,24 @@ macro_rules! fake_library_manager {
             }
         }
     };
+    ($fake:ty { $($given:tt)* }) => {
+        fake_library_manager!(@lookups $fake {
+            $($given)*
+
+            async fn get_item_by_id(
+                &self,
+                _id: Uuid,
+            ) -> Result<Option<BaseItemEntity>, ServiceError> {
+                unimplemented!("fake")
+            }
+            async fn get_item_list(
+                &self,
+                _query: &InternalItemsQuery,
+            ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+                unimplemented!("fake")
+            }
+        });
+    };
 }
 
 /// A fake [`LibraryManager`]; every method is unused by INFRA-level tests.
@@ -730,6 +737,40 @@ fake_library_manager!(CountingRefusals {
     ) -> Result<bool, ServiceError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(false)
+    }
+});
+
+/// [`FakeLibrary`] over a fixed set of items, for the routes that resolve
+/// one: `get_item_by_id` finds it by id, `get_item_list` returns those whose
+/// `SeasonId` is among the query's `ancestor_ids`.
+pub struct ItemsLibrary(pub Vec<BaseItemEntity>);
+
+fake_library_manager!(@lookups ItemsLibrary {
+    async fn queue_library_scan(&self) -> Result<(), ServiceError> {
+        unimplemented!("fake")
+    }
+    async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
+        Ok(self
+            .0
+            .iter()
+            .find(|item| Uuid::parse_str(&item.id).ok() == Some(id))
+            .cloned())
+    }
+    async fn get_item_list(
+        &self,
+        query: &InternalItemsQuery,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|item| {
+                item.season_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_some_and(|season| query.ancestor_ids.contains(&season))
+            })
+            .cloned()
+            .collect())
     }
 });
 
