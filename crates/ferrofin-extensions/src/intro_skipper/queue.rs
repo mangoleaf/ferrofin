@@ -27,7 +27,7 @@ use crate::library_pages::{self, PAGE};
 
 /// The plugin's name, as a library's `DisabledMediaSegmentProviders` lists it.
 const PLUGIN_NAME: &str = "Intro Skipper";
-/// Below this many seconds an item is fingerprinted whole (`5 * 60`).
+/// Below this many seconds the intro window is the whole item (`5 * 60`).
 const FULL_LENGTH_BELOW: f64 = 300.0;
 /// `PluginConfiguration.MinimumAnalysisPercent` / `MaximumAnalysisPercent`.
 const ANALYSIS_PERCENT: (i32, i32) = (1, 50);
@@ -495,29 +495,25 @@ async fn credits_end(
 }
 
 /// An episode's fingerprint windows, `(intro end, credits start, credits end)`,
-/// as `QueueEpisode` computes them: an item of 5 minutes or more is
-/// fingerprinted over its `AnalysisPercent`, a shorter one whole; the intro
-/// window is capped at `AnalysisLengthLimit` minutes and the credits window
-/// at `MaximumCreditsDuration` minutes (the plugin's `60 *` on a setting it
-/// otherwise reads in seconds — kept, it only ever caps far beyond the
-/// percent). `credits_duration` is where the credits window ends (the
-/// runtime, or a probed shorter audio duration).
+/// as `QueueEpisode` computes them: the intro window is an item's
+/// `AnalysisPercent` from 5 minutes on (a shorter one whole), capped at
+/// `AnalysisLengthLimit` minutes; the credits window is the last
+/// `MaximumCreditsDuration` seconds (PR 885: no percent, which could cut the
+/// credits' start off). `credits_duration` is where the credits window ends
+/// (the runtime, or a probed shorter audio duration).
 fn episode_windows(
     duration: f64,
     credits_duration: f64,
     analysis_percent: f64,
     config: &IntroSkipperConfig,
 ) -> (f64, f64, f64) {
-    let share = |length: f64| {
-        if length >= FULL_LENGTH_BELOW {
-            length * analysis_percent
-        } else {
-            length
-        }
+    let intro = if duration >= FULL_LENGTH_BELOW {
+        duration * analysis_percent
+    } else {
+        duration
     };
-    let intro_end = share(duration).min(60.0 * f64::from(config.analysis_length_limit));
-    let max_credits =
-        share(credits_duration).min(60.0 * f64::from(config.maximum_credits_duration));
+    let intro_end = intro.min(60.0 * f64::from(config.analysis_length_limit));
+    let max_credits = credits_duration.min(f64::from(config.maximum_credits_duration));
     (
         intro_end,
         (credits_duration - max_credits).max(0.0),
@@ -686,15 +682,26 @@ mod tests {
         assert_eq!(episode_windows(2000.0, 2000.0, 0.25, &cfg).0, 500.0);
         // 25 % of 4000 s = 1000 s, capped at 600 s.
         assert_eq!(episode_windows(4000.0, 4000.0, 0.25, &cfg).0, 600.0);
-        // The credits window is the last 25 % of the episode.
+        // The credits window is the last `MaximumCreditsDuration` seconds
+        // (PR 885), not the last 25 %: a 40-minute episode's last 450 s.
         assert_eq!(
-            episode_windows(3600.0, 3600.0, 0.25, &cfg),
-            (600.0, 2700.0, 3600.0)
+            episode_windows(2400.0, 2400.0, 0.25, &cfg),
+            (600.0, 1950.0, 2400.0)
+        );
+        // It ends where the credits end (a shorter audio stream).
+        assert_eq!(
+            episode_windows(2400.0, 2300.0, 0.25, &cfg),
+            (600.0, 1850.0, 2300.0)
         );
         // Under 5 minutes an item is fingerprinted whole.
         assert_eq!(
             episode_windows(200.0, 200.0, 0.25, &cfg),
             (200.0, 0.0, 200.0)
+        );
+        // From 5 minutes on, the credits window is no longer cut to 25 %.
+        assert_eq!(
+            episode_windows(400.0, 400.0, 0.25, &cfg),
+            (100.0, 0.0, 400.0)
         );
     }
 

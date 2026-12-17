@@ -70,10 +70,17 @@ compare with.
   12.0's Credits (`v3`, `minRegion`) and Preview (`v2`, `animePreview`) inputs,
   action `None` recorded, an empty hash read as never analysed, Chromaprint
   availability invalidating upward only, the queue reasons logged, and the
-  Silence and BlackInterval cache keys. 12.0's later hash changes arrive with the
-  features they describe: the credits pass (which freezes Credits' `prefer`,
-  `pct` and `minRegion` at the defaults and moves to `bflegacy`/`bfVersion=3`),
-  Recap's `v3` with its sting end and cold-open tokens, the audio stream choice,
+  Silence and BlackInterval cache keys. The credits window is the last
+  `MaximumCreditsDuration` seconds, without `AnalysisPercent`'s share or a
+  `60 *` (`1ead5ff`, PR 885). The recap black-frame scan reports every frame
+  (`amount=0`) and keeps those at least `BlackFrameMinimumPercentage` lifted by
+  the window's own darkness (`NormalizeThreshold`), for the chapter and the
+  Chromaprint recaps alike (`0ad3fc5` PR 819, `9d2cee0` PR 873), with Recap's
+  `v3` hash and `|amount=0` in the recap black-frame cache key. 12.0's later
+  hash changes arrive with the features they describe: the credits pass (which
+  freezes Credits' `prefer`, `pct` and `minRegion` at the defaults and moves to
+  `bflegacy`/`bfVersion=3`), Recap's sting end and cold-open tokens, the
+  audio stream choice,
   subtitles, the chapter source, season overrides, per-mode playback offsets
   and the newer detection-cache versions. Each ffmpeg filter scan names its
   `blackframe`, `showinfo` or `metadata` instance with a token drawn per scan

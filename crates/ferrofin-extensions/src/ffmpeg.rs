@@ -221,14 +221,16 @@ pub trait FfmpegService: Send + Sync {
     async fn check(&self) -> FfmpegCheck;
 
     /// `DetectBlackFramesAsync(episode, range, …)`'s detection: every frame
-    /// in `[start, end]` of `path` at least half black under `threshold`,
-    /// with times relative to `start` (the caller keeps those at its own
-    /// minimum percentage).
+    /// in `[start, end]` of `path` at least `amount` percent black under
+    /// `threshold` (`blackframe`'s `amount`; 0 reports every frame), with
+    /// times relative to `start` (the caller keeps those at its own minimum
+    /// percentage).
     async fn detect_black_frames(
         &self,
         path: &str,
         start: f64,
         end: f64,
+        amount: i32,
         threshold: i32,
         options: ProcessOptions,
     ) -> Result<Vec<BlackFrame>, String>;
@@ -479,12 +481,16 @@ impl FfmpegService for Ffmpeg {
         path: &str,
         start: f64,
         end: f64,
+        amount: i32,
         threshold: i32,
         options: ProcessOptions,
     ) -> Result<Vec<BlackFrame>, String> {
         let (from, to) = (start.to_string(), (end - start).to_string());
         let blackframe = FilterInstance::draw("blackframe");
-        let filter = format!("{}=amount=50:threshold={threshold}", blackframe.name());
+        let filter = format!(
+            "{}=amount={amount}:threshold={threshold}",
+            blackframe.name()
+        );
         let out = ffmpeg(
             &self.ffmpeg,
             &[
@@ -977,12 +983,20 @@ impl FfmpegService for FakeFfmpeg {
         path: &str,
         start: f64,
         end: f64,
+        amount: i32,
         threshold: i32,
         options: ProcessOptions,
     ) -> Result<Vec<BlackFrame>, String> {
         self.record(("blackframe", path, start, end, threshold, options));
+        // As `blackframe`, only frames at least `amount` percent black.
+        let reported = |frames: Vec<BlackFrame>| {
+            frames
+                .into_iter()
+                .filter(|f| f.percentage >= amount)
+                .collect()
+        };
         if let Some(frames) = &self.range_frames {
-            return Ok(frames.clone());
+            return Ok(reported(frames.clone()));
         }
         let Some(from) = self.black_from else {
             return Ok(Vec::new());
@@ -991,13 +1005,15 @@ impl FfmpegService for FakeFfmpeg {
         #[allow(clippy::cast_possible_truncation)]
         let tenth = |t: f64| (t * 10.0).round() as i64;
         #[allow(clippy::cast_precision_loss)]
-        Ok((tenth(start.max(from))..tenth(end))
-            .map(|n| BlackFrame {
-                percentage: self.black_percentage.unwrap_or(100),
-                time: n as f64 / 10.0 - start,
-                frame: n,
-            })
-            .collect())
+        Ok(reported(
+            (tenth(start.max(from))..tenth(end))
+                .map(|n| BlackFrame {
+                    percentage: self.black_percentage.unwrap_or(100),
+                    time: n as f64 / 10.0 - start,
+                    frame: n,
+                })
+                .collect(),
+        ))
     }
 
     async fn detect_keyframe_black_frames(
@@ -1394,7 +1410,7 @@ mod tests {
         // A test pattern has no black frame; a black card is all black, with
         // times relative to the window.
         let none = service
-            .detect_black_frames(clip, 0.0, 2.0, 32, options)
+            .detect_black_frames(clip, 0.0, 2.0, 50, 32, options)
             .await
             .expect("black frames");
         assert!(none.is_empty(), "{none:?}");
@@ -1423,7 +1439,7 @@ mod tests {
             String::from_utf8_lossy(&made.stderr)
         );
         let frames = service
-            .detect_black_frames(black, 1.0, 3.0, 32, options)
+            .detect_black_frames(black, 1.0, 3.0, 50, 32, options)
             .await
             .expect("black frames");
         assert!(frames.len() >= 15, "{frames:?}");
@@ -1507,9 +1523,10 @@ mod tests {
     /// ffmpeg prints a file's title in its input and output dumps, so a title
     /// can print a line that reads as `blackframe`'s. Only the scan's own
     /// `blackframe` reports frames: a forged line adds no frame, and one whose
-    /// time does not parse cannot fail the scan. Upstream's recap scan
-    /// (`amount=0`) is the keyframe scan here, which sees every frame of an
-    /// all-keyframe clip; the range scan keeps those at least half black.
+    /// time does not parse cannot fail the scan. The keyframe scan sees every
+    /// frame of an all-keyframe clip; the range scan sees every frame at
+    /// `amount=0` (the recap scan) and keeps those at least half black at
+    /// `amount=50`.
     #[rstest::rstest]
     #[case("42.000000")]
     #[case("1.2.3")]
@@ -1546,8 +1563,13 @@ mod tests {
                 frame(0, 1.75, 7),
             ]
         );
+        let all = service
+            .detect_black_frames(&clip, 0.0, 2.0, 0, 32, options)
+            .await
+            .expect("black frames");
+        assert_eq!(all, every);
         let black = service
-            .detect_black_frames(&clip, 0.0, 2.0, 32, options)
+            .detect_black_frames(&clip, 0.0, 2.0, 50, 32, options)
             .await
             .expect("black frames");
         assert_eq!(black, every[..4]);

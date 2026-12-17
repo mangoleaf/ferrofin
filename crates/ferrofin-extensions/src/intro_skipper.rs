@@ -1375,7 +1375,10 @@ impl DetectSegmentsTask {
     /// `DetectBlackFramesAsync(episode, range, minimum, threshold, mode)`:
     /// the window's frames at least `minimum` percent black, times relative
     /// to its start. The cache keeps every frame the filter reported, as
-    /// upstream, so the minimum applies on reading.
+    /// upstream, so the minimum applies on reading. A recap scan reports
+    /// every frame (`amount=0`, PR 873) for `adaptive_recap_black_frames`
+    /// to see the window's darkness; the other modes' frames at least half
+    /// black.
     pub(super) async fn black_frames_at(
         &self,
         entry: &queue::QueuedEpisode,
@@ -1386,6 +1389,7 @@ impl DetectSegmentsTask {
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
         let options = ProcessOptions::new(&config.process_priority, config.process_threads);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackFrame(mode));
+        let amount = if mode == WireMode::Recap { 0 } else { 50 };
         let frames = self
             .detection_cached(
                 (entry, mode, window),
@@ -1394,6 +1398,7 @@ impl DetectSegmentsTask {
                     &entry.path,
                     window.0,
                     window.1,
+                    amount,
                     config.black_frame_threshold,
                     options,
                 ),

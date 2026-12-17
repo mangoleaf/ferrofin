@@ -114,7 +114,8 @@ impl Metrics {
     }
 }
 
-/// `NormalizeThreshold`: the black and scene-change percentages, lifted by
+/// `BlackFrameThresholdHelper.NormalizeThreshold` (PR 819, shared with the
+/// recap black frames): the black and scene-change percentages, lifted by
 /// the scan's floor (its 1st-percentile percentage, at most 30) for dark
 /// shows. C#'s integer arithmetic.
 pub(super) fn normalize_threshold(frames: &[BlackFrame], minimum_percentage: i32) -> (i32, i32) {
@@ -811,6 +812,17 @@ mod tests {
             .map(|i| bf(percentage(i), f64::from(i) * 0.5, i.into()))
             .collect();
         assert_eq!(normalize_threshold(&frames, 85), expected);
+    }
+
+    /// `NormalizeThreshold_MovesWithScanDistribution` (PR 873).
+    #[rstest::rstest]
+    #[case::bright(2, 85)]
+    #[case::dark(45, 89)]
+    fn thresholds_move_with_the_scan_distribution(#[case] base: i32, #[case] minimum: i32) {
+        let frames: Vec<BlackFrame> = (0..200)
+            .map(|i| bf(if i < 190 { base } else { 95 }, f64::from(i), i.into()))
+            .collect();
+        assert_eq!(normalize_threshold(&frames, 85).0, minimum);
     }
 
     #[rstest::rstest]

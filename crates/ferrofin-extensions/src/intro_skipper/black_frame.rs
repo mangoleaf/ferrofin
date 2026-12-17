@@ -2,11 +2,13 @@
 //! `RecapDetectionHelper`, and the recap halves of `ChapterAnalyzer`
 //! (`DetectRecapUsingBlackFramesAsync`, `BuildRecapFromBlackFrames`) and
 //! `ChromaprintAnalyzer` (`BuildRecapFromChromaprintCandidateAsync`)
-//! (intro-skipper `db09359`).
+//! (intro-skipper `db09359`), with 12.0's adaptive recap black frames
+//! (`0ad3fc5`, `9d2cee0`: PR 819, PR 873).
 //!
 //! Credits on a black card are found by bisecting the episode's tail for the
 //! first black frame; a recap runs from the start to the last black frame
-//! before the intro (or the recap detection limit).
+//! before the intro (or the recap detection limit), a frame counting as black
+//! against the recap window's own darkness.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -18,7 +20,7 @@ use uuid::Uuid;
 
 use super::engine::Item;
 use super::queue::QueuedEpisode;
-use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer};
+use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, credit_scenes};
 use crate::ffmpeg::BlackFrame;
 
 /// `_maximumError`: the bisection stops when its bounds are this close.
@@ -223,6 +225,32 @@ impl DetectSegmentsTask {
         Ok(boundary)
     }
 
+    /// `RecapDetectionHelper.DetectAdaptiveBlackFramesAsync` (PR 873): every
+    /// frame of `[0, boundary]`, kept when at least as black as
+    /// `BlackFrameMinimumPercentage` lifted by the window's own darkness
+    /// (`NormalizeThreshold`), so a fade in dark content is not a recap's
+    /// end. The chapter and Chromaprint recaps share it, so they agree on
+    /// which frames are black.
+    pub(super) async fn adaptive_recap_black_frames(
+        &self,
+        entry: &QueuedEpisode,
+        boundary: f64,
+        config: &IntroSkipperConfig,
+    ) -> Result<Vec<BlackFrame>, String> {
+        let frames = self
+            .black_frames_at(entry, Mode::Recap, (0.0, boundary), 0, config)
+            .await?;
+        if frames.is_empty() {
+            return Ok(frames);
+        }
+        let (minimum, _) =
+            credit_scenes::normalize_threshold(&frames, config.black_frame_minimum_percentage);
+        Ok(frames
+            .into_iter()
+            .filter(|frame| frame.percentage >= minimum)
+            .collect())
+    }
+
     /// `DetectRecapUsingBlackFramesAsync`: the chapter analyzer's recap when
     /// no chapter names one.
     pub(super) async fn recap_from_black_frames(
@@ -235,7 +263,7 @@ impl DetectSegmentsTask {
             return Ok(None);
         }
         Ok(self
-            .black_frames(entry, Mode::Recap, (0.0, boundary), config)
+            .adaptive_recap_black_frames(entry, boundary, config)
             .await
             .inspect_err(|err| tracing::debug!(%err, item = entry.name, "intro skipper: recap black frames failed"))
             .ok()
@@ -287,7 +315,7 @@ impl DetectSegmentsTask {
         let frames = match frames.entry(entry.episode_id) {
             Entry::Occupied(cached) => cached.into_mut(),
             Entry::Vacant(slot) => slot.insert(
-                self.black_frames(entry, Mode::Recap, (0.0, boundary), config)
+                self.adaptive_recap_black_frames(entry, boundary, config)
                     .await
                     .inspect_err(|err| {
                         tracing::debug!(%err, item = entry.name, "intro skipper: recap black frames failed");
@@ -304,7 +332,11 @@ impl DetectSegmentsTask {
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact frame times
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::ffmpeg::{FakeFfmpeg, FfmpegService};
+    use crate::intro_skipper::tests::{TWO_EPISODES, harness};
 
     fn frame(percentage: i32, time: f64, frame: i64) -> BlackFrame {
         BlackFrame {
@@ -328,5 +360,108 @@ mod tests {
         #[case] expected: Option<(f64, f64)>,
     ) {
         assert_eq!(recap_from_black_frames(frames, 5.0, maximum), expected);
+    }
+
+    /// `DetectAdaptiveBlackFramesAsync` over a 120 s recap window whose scan
+    /// reports `scan` (upstream's `RecapScan`, the fake keeping what
+    /// `blackframe`'s `amount` lets through), with the recap
+    /// `BuildRecapFromBlackFrames` makes of them and the scans run as
+    /// `(start, end, threshold)`.
+    async fn adaptive(
+        scan: Vec<BlackFrame>,
+        configure: impl FnOnce(&mut IntroSkipperConfig),
+    ) -> (Vec<i32>, Option<(f64, f64)>, Vec<(f64, f64, i32)>) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let fake = Arc::new(FakeFfmpeg {
+            range_frames: Some(scan),
+            ..FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&fake) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let mut config = IntroSkipperConfig {
+            minimum_recap_detection_duration: 5,
+            cache_fingerprints: false,
+            ..IntroSkipperConfig::default()
+        };
+        configure(&mut config);
+        let queued = task.queue(&config, None).await.expect("queue");
+        let frames = task
+            .adaptive_recap_black_frames(&queued[0].1[0], 120.0, &config)
+            .await
+            .expect("scan");
+        let recap = recap_from_black_frames(
+            &frames,
+            f64::from(config.minimum_recap_detection_duration),
+            120.0,
+        );
+        let scans = fake
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .map(|c| (c.2, c.3, c.4))
+            .collect();
+        (frames.iter().map(|f| f.percentage).collect(), recap, scans)
+    }
+
+    /// `DetectAdaptiveRecapBlackFrames_NormalizesThresholdFromFullDistributionScan`:
+    /// the scan reports every frame (`amount=0`), so the baseline (1st
+    /// percentile) is 2 and the normalized minimum stays at the configured
+    /// 85. At `amount=50` the baseline would be 50, the minimum 89, and the
+    /// recap would end at 40.
+    #[tokio::test]
+    async fn recap_black_frames_normalize_over_every_frame() {
+        let scan = vec![
+            frame(2, 12.0, 5),
+            frame(5, 15.0, 8),
+            frame(50, 20.0, 10),
+            frame(95, 40.0, 20),
+            frame(88, 80.0, 30),
+        ];
+        let (frames, recap, scans) = adaptive(scan, |c| {
+            c.black_frame_minimum_percentage = 85;
+            c.black_frame_threshold = 32;
+        })
+        .await;
+        assert_eq!(frames, [95, 88]);
+        assert_eq!(recap, Some((0.0, 80.0)));
+        assert_eq!(scans, [(0.0, 120.0, 32)]);
+    }
+
+    /// `DetectAdaptiveRecapBlackFrames_BrightContent_KeepsConfiguredMinimum`:
+    /// an 87 % fade in bright content meets the default 85 % minimum; the
+    /// floor only tightens it for dark content.
+    #[tokio::test]
+    async fn a_fade_in_bright_content_ends_the_recap() {
+        assert_eq!(
+            IntroSkipperConfig::default().black_frame_minimum_percentage,
+            85
+        );
+        let mut scan: Vec<BlackFrame> = (0..40)
+            .map(|i| frame(i % 4, f64::from(i) * 0.5, i.into()))
+            .collect();
+        scan.push(frame(87, 42.0, 1008));
+        let (frames, recap, scans) = adaptive(scan, |_| ()).await;
+        assert_eq!(frames, [87]);
+        assert_eq!(recap, Some((0.0, 42.0)));
+        let threshold = IntroSkipperConfig::default().black_frame_threshold;
+        assert_eq!(scans, [(0.0, 120.0, threshold)]);
+    }
+
+    /// `DetectAdaptiveRecapBlackFrames_DarkContent_RaisesThreshold`: the same
+    /// fade in dark content (45 % black throughout) is not black enough: the
+    /// floor caps at 30, lifting the minimum to 89.
+    #[tokio::test]
+    async fn a_fade_in_dark_content_does_not() {
+        let mut scan: Vec<BlackFrame> = (0..100)
+            .map(|i| frame(45, f64::from(i) * 0.5, i.into()))
+            .collect();
+        scan.push(frame(87, 42.0, 1008));
+        let (frames, recap, scans) = adaptive(scan, |_| ()).await;
+        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(recap, None);
+        assert_eq!(scans.len(), 1);
     }
 }

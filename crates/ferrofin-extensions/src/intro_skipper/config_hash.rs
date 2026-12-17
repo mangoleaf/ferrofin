@@ -1,6 +1,7 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)).
+//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163) and
+//! the recap black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR 873)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -117,8 +118,10 @@ pub(super) fn analysis(
             b(c.anime_preview_from_credits_end),
             adjustment(c),
         ),
+        // v3 (PR 819 v2, PR 873 v3): recap black frames are normalized
+        // against the window's darkness, so earlier recaps are found again.
         AnalysisMode::Recap => format!(
-            "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
+            "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
              |detMin={}|detMax={}\
              |recapBlackFrames={}|bfmin={}|bfthr={}\
              |pct={}|limit={}{fingerprint}{}",
@@ -207,10 +210,17 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             c.silence_detection_maximum_noise
         ),
         Detection::Keyframe => "cache|v1|Keyframe".to_owned(),
+        // A recap scan reports every frame (`amount=0`, PR 873); the token
+        // retires the `amount=50` recap rows without touching other modes'.
         Detection::BlackFrame(mode) => format!(
-            "cache|v1|BlackFrame|{}|threshold={}",
+            "cache|v1|BlackFrame|{}|threshold={}{}",
             mode_name(mode),
-            c.black_frame_threshold
+            c.black_frame_threshold,
+            if mode == AnalysisMode::Recap {
+                "|amount=0"
+            } else {
+                ""
+            }
         ),
         // Both are Credits-only scans. v3 (PR 1163): the rows hold absolute
         // media times; v1 rows held times relative to the credits window
@@ -406,7 +416,7 @@ mod tests {
 
     /// Pinned, as `6dd8c2e` (PR 965) pins upstream's: a refactor must not
     /// change what a stored hash means. The defaults' hashes of the strings
-    /// this phase changed, computed apart from this code from the strings
+    /// the 12.0 ports changed, computed apart from this code from the strings
     /// (12.0's inputs plus the analyzer-set token).
     #[test]
     fn the_changed_default_hashes_are_pinned() {
@@ -419,10 +429,21 @@ mod tests {
             default_action(&c, AnalysisMode::Preview),
             "0161674400ACE74F"
         );
+        // Recap `v3` (PR 873).
+        assert_eq!(default_action(&c, AnalysisMode::Recap), "4ABD2C33C3A845D2");
         assert_eq!(detection_cache(&c, Detection::Silence), "DDD7BD820C39FC7B");
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
+        );
+        // Only the recap scan's key carries `|amount=0` (PR 873).
+        assert_eq!(
+            detection_cache(&c, Detection::BlackFrame(AnalysisMode::Recap)),
+            "4DD7033963B1713A"
+        );
+        assert_eq!(
+            detection_cache(&c, Detection::BlackFrame(AnalysisMode::Credits)),
+            "FBC0D4BD07E68320"
         );
     }
 
