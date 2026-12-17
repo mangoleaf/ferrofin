@@ -1319,7 +1319,8 @@ impl DetectSegmentsTask {
     /// episode's best shared region ([`is_better`]). With `consensus`, a
     /// settled season's intros and credits keep only the regions their
     /// neighbours share ([`confirm_local_consensus`], PR 1099). Each is then
-    /// adjusted and stored.
+    /// adjusted and stored, except on an analysed item holding a segment of
+    /// the mode from another source (PR 1108), which keeps it.
     async fn chromaprint(
         &self,
         items: &mut [Item],
@@ -1421,7 +1422,9 @@ impl DetectSegmentsTask {
                 .await?;
         }
         for &index in &queue {
-            if let Some(range) = found.get(&index) {
+            if let Some(range) = found.get(&index)
+                && !self.settled_by_another_source(&items[index], mode).await?
+            {
                 let snap = config.adjust_intro_based_on_chapters;
                 let found = (range.start, range.end);
                 let source = SegmentSource::Chromaprint;
@@ -1430,6 +1433,24 @@ impl DetectSegmentsTask {
             }
         }
         Ok(())
+    }
+
+    /// Whether Chromaprint leaves an analysed item alone (`34a9647`, PR
+    /// 1108): a settled sibling is re-derived only from a Chromaprint result;
+    /// one holding a segment of the mode from another source keeps it, and
+    /// was compared only for its print.
+    async fn settled_by_another_source(
+        &self,
+        item: &Item,
+        mode: Mode,
+    ) -> Result<bool, ServiceError> {
+        if item.needs_analysis(mode) {
+            return Ok(false);
+        }
+        let segments = self.actions.segments(item.entry.episode_id).await?;
+        Ok(segments
+            .iter()
+            .any(|s| s.mode == mode && s.source != SegmentSource::Chromaprint))
     }
 
     /// [`confirm_local_consensus`] over the compared items, off the async
@@ -2878,5 +2899,117 @@ mod tests {
             ..old.clone()
         });
         assert!(!task.has_cached_print(&longer, Mode::Introduction).await);
+    }
+
+    /// `TestCacheOperations.AnalyzeMediaFiles_KeepsChapterIntroOfSettledSibling`
+    /// (`34a9647`, PR 1108): new episodes reopen the comparison, which pulls
+    /// in the settled siblings through their cached prints. Episode 3 shares
+    /// its intro only with episode 1, settled by its chapters, which keeps its
+    /// chapter intro but still supplies the match; episode 4 shares its intro
+    /// only with episode 2, settled by Chromaprint, which is re-derived.
+    /// Episode 1's segment stored before provenance was (`Unknown`) stays
+    /// too, as upstream's legacy-imported rows do.
+    #[rstest::rstest]
+    #[case::chapter(SegmentSource::Chapter)]
+    #[case::stored_before_provenance(SegmentSource::Unknown)]
+    #[tokio::test]
+    async fn chromaprint_keeps_another_sources_intro_of_a_settled_sibling(
+        #[case] first: SegmentSource,
+    ) {
+        use crate::intro_skipper::tests::{FakeFingerprinter, TWO_EPISODES, harness};
+        use SegmentSource::Chromaprint;
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let config = IntroSkipperConfig {
+            minimum_intro_duration: 1,
+            maximum_fingerprint_point_differences: 0,
+            maximum_time_skip: 0.2,
+            inverted_index_shift: 0,
+            adjust_intro_based_on_chapters: false,
+            adjust_intro_based_on_silence: false,
+            snap_to_keyframe: false,
+            ..cfg()
+        };
+        let mut items = Vec::new();
+        let mut prints = HashMap::new();
+        for (number, intro, unique, settled_by) in [
+            (1, 0x1000, 0x2000, Some(first)),
+            (2, 0x5000, 0x3000, Some(Chromaprint)),
+            (3, 0x1000, 0x4000, None),
+            (4, 0x5000, 0x6000, None),
+        ] {
+            let mut item = Item::new(QueuedEpisode {
+                path: format!("/e{number}.mkv"),
+                ..entry(number)
+            });
+            if let Some(source) = settled_by {
+                item.set(Mode::Introduction, EpisodeState::Analyzed);
+                let stored = h
+                    .task
+                    .actions
+                    .update_timestamp(StoredSegment {
+                        item_id: item.entry.episode_id,
+                        mode: Mode::Introduction,
+                        start: 30.0,
+                        end: 60.0,
+                        is_user_provided: false,
+                        source,
+                        config_hash: String::new(),
+                    })
+                    .await
+                    .expect("seed");
+                assert!(stored);
+            }
+            // Twenty shared intro points (about 2.5 s), then twenty points
+            // unique to the episode.
+            let print = (0..20)
+                .map(|i| intro + i)
+                .chain((0..20).map(|i| unique + i));
+            prints.insert(item.entry.path.clone(), print.collect());
+            items.push(item);
+        }
+        let fingerprinter = FakeFingerprinter {
+            prints,
+            calls: Arc::default(),
+        };
+        // The settled episodes' prints are cached, which queues them.
+        for item in &items[..2] {
+            let window = (0.0, item.entry.intro_fingerprint_end);
+            h.task
+                .fingerprint_cached(
+                    item,
+                    window,
+                    PrintMode::Introduction,
+                    &fingerprinter,
+                    &config,
+                )
+                .await
+                .expect("print");
+        }
+
+        h.task
+            .chromaprint(
+                &mut items,
+                (Mode::Introduction, false),
+                &config,
+                &fingerprinter,
+            )
+            .await
+            .expect("analysis");
+
+        let expected = [first, Chromaprint, Chromaprint, Chromaprint];
+        for (item, source) in items.iter().zip(expected) {
+            let segments = h.task.actions.segments(item.entry.episode_id).await;
+            let segments = segments.expect("tier");
+            let [segment] = &segments[..] else {
+                panic!("one segment: {segments:?}");
+            };
+            let start = if source == first { 30.0 } else { 0.0 };
+            assert_eq!(
+                (segment.source, segment.start),
+                (source, start),
+                "episode {}",
+                item.entry.episode_number
+            );
+        }
     }
 }

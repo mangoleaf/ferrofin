@@ -151,10 +151,14 @@ compare with.
     episodes, fewer when comparable groups or three quarters of the season
     agree, never one. The Introduction and Credits hashes carry
     `settledChromaprintConsensus=local-v2:N` only while settled-season
-    reanalysis is on, so a default install keeps its hashes. `34a9647`
-    (PR 1108, a settled sibling another analyzer found is not re-derived)
-    needs each segment's analyzer source, which the store gets with the
-    provenance phase: it is ported after it (gl-2145);
+    reanalysis is on, so a default install keeps its hashes;
+  - a settled sibling keeps another analyzer's segment (`34a9647` PR 1108):
+    Chromaprint still compares an analysed sibling with a cached print (or one
+    padded in beside a lone new episode) for its print, but stores a region
+    for it only when it holds no segment of the mode from another source. A
+    chapter intro, a user's segment, or a segment stored before provenance was
+    recorded (`Unknown`, as upstream's legacy import writes) stays until the
+    season is analysed again. No hash changes;
   - the cold-open recap anchor (`752f2f0` PR 955): with
     `AnchorRecapToColdOpen` (off by default), a Chromaprint recap starts at the
     last black frame up to 10 s before its sting, or at the sting, when the

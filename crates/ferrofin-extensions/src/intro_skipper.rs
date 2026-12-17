@@ -1890,9 +1890,9 @@ mod tests {
 
     /// A fingerprinter returning a canned fingerprint per path, counting calls so
     /// a test can prove the on-disk cache short-circuits the (expensive) decode.
-    struct FakeFingerprinter {
-        prints: HashMap<String, Vec<u32>>,
-        calls: Arc<AtomicUsize>,
+    pub(super) struct FakeFingerprinter {
+        pub(super) prints: HashMap<String, Vec<u32>>,
+        pub(super) calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
