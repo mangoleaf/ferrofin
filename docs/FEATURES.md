@@ -232,7 +232,8 @@ Wired and working, with a documented limitation or lighter verification:
   that runs in jellyfin-web, on upstream's settings page with its code editor (Dashboard → JS
   Injector): scripts for everyone or only after sign-in, inline or from a URL, exported and imported
   as a file, applied at the next page load. Ferrofin adds its own logo in place of Jellyfin's square
-  one, and its name where the web client names this server, with one checkbox to turn both off; the
+  one, its name where the web client names this server, and its own release version on Dashboard →
+  Server and in the drawer (the API still reports 12.4.0), with one checkbox to turn them off; the
   two wide banners stay Jellyfin's. An adopted Jellyfin's
   scripts come across, and the export writes the administrator's scripts into Jellyfin's settings
   file for the plugin; Jellyfin's plugin reading them is not tested ([`EXPORT.md`](EXPORT.md)).

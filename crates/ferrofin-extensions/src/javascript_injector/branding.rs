@@ -1,9 +1,11 @@
-//! Ferrofin's name in jellyfin-web where "Jellyfin" names this server:
-//! Ferrofin's own, under the plugin's "Use Ferrofin branding" switch (D1 and
-//! D4 of the "Ferrofin branding in the web client" plan). The page shell's
-//! title and application name, the installed app's name in `manifest.json`,
-//! and the translation strings of [`KEYS`] are rewritten in the response only;
-//! the files on disk are never changed.
+//! Ferrofin's name in jellyfin-web where "Jellyfin" names this server, and
+//! its release version where jellyfin-web shows the server's: Ferrofin's own,
+//! under the plugin's "Use Ferrofin branding" switch (D1 to D4 of the
+//! "Ferrofin branding in the web client" plan). The page shell's title and
+//! application name, the installed app's name in `manifest.json`, and the
+//! translation strings of [`KEYS`] are rewritten in the response only; the
+//! files on disk are never changed. The version is shown by a script at the
+//! end of `private.js` ([`version_script`]).
 //!
 //! Each `Jellyfin` becomes `Ferrofin`: the same length in ASCII letters, so a
 //! rewritten file keeps its length and needs no escaping. Lower-case
@@ -80,6 +82,65 @@ pub(super) fn page_shell(html: &str) -> Option<String> {
         APPLICATION_NAME,
         r#"<meta name="application-name" content="Ferrofin">"#,
     ))
+}
+
+/// The script that shows Ferrofin's release version where jellyfin-web 12.4
+/// shows the version `/System/Info` reports (`getDisplayVersion`, "12.4"): the
+/// drawer header (`DrawerHeaderLink.tsx`, a link home holding the logo, the
+/// server name, then the version) and Dashboard → Server's "Server version"
+/// (`ServerInfoWidget.tsx`: under the card's link to `/dashboard/settings`, a
+/// row of a label column and a value column, matched by position because the
+/// labels are translated). "Web version" and "Build version" name jellyfin-web
+/// itself and keep its version (D3). React owns these lines, so the script
+/// changes the text node in place and writes again after DOM mutations, at
+/// most once a frame (before the paint, so a re-render's 12.4 never shows; a
+/// page that loads before `private.js` shows it until the script runs); a line
+/// already showing Ferrofin's version, or not a version, is left alone.
+const VERSION_SCRIPT: &str = r##"/* Ferrofin: its own release version in jellyfin-web (Use Ferrofin branding). */
+(function () {
+    'use strict';
+    var version = $VERSION;
+    var shown = /^\d+(\.\d+)+$/;
+    function swap(line) {
+        var text = line && line.childNodes.length === 1 ? line.firstChild : null;
+        if (text && text.nodeType === Node.TEXT_NODE && text.nodeValue !== version && shown.test(text.nodeValue)) {
+            text.nodeValue = version;
+        }
+    }
+    function apply() {
+        document.querySelectorAll('a[href="#/"]').forEach(function (link) {
+            var lines = link.querySelector('img') ? link.children[1] : null;
+            swap(lines && lines.children[1]);
+        });
+        document.querySelectorAll('a[href="#/dashboard/settings"]').forEach(function (link) {
+            var card = link.nextElementSibling && link.nextElementSibling.firstElementChild;
+            var row = card && card.firstElementChild;
+            swap(row && row.children.length === 2 ? row.children[1].children[1] : null);
+        });
+    }
+    var queued = false;
+    new MutationObserver(function () {
+        if (!queued) {
+            queued = true;
+            requestAnimationFrame(function () {
+                queued = false;
+                apply();
+            });
+        }
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    apply();
+})();
+"##;
+
+/// [`VERSION_SCRIPT`] with Ferrofin's release version, `1.6.1` on a release
+/// build (D3), as a JavaScript string: the end of `private.js` while the web
+/// client is branded.
+pub(super) fn version_script() -> String {
+    VERSION_SCRIPT.replacen(
+        "$VERSION",
+        &super::bundle::json_string(ferrofin_health::RELEASE_VERSION),
+        1,
+    )
 }
 
 /// A file [`brands`] names, with Ferrofin's name where Jellyfin's names this

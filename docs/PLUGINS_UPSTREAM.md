@@ -81,8 +81,8 @@ compare with.
     `pct` and `minRegion` at the defaults and moves to
     `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end and cold-open
     tokens, the audio stream choice, subtitles, the chapter source, season
-    overrides, per-mode playback offsets and the newer detection-cache
-    versions;
+    overrides and the newer detection-cache versions (the per-mode playback
+    offsets came with the playback settings, below);
   - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
     instance with a token drawn per scan and reads only that instance's lines,
     and `blackdetect` intervals are clipped to the probed range, in media time,
@@ -258,6 +258,21 @@ compare with.
   mode stops at `HasUncachedAnalysisWork` and nothing is published or
   recorded, so which files exist changes nothing; only the debug line naming a
   missing file is not written.
+- **Playback settings** (ahead of the pin, from `12.0`): `AutoSkipIntro`,
+  `AutoSkipCredits` and `SkipButtonVisibleSeconds`, applied by the skip-button
+  step, whose patterns are 12.0's `Injector` (`40365df` PR 826); the credits
+  offsets and `IncludeCreditsEndOffsetWhenSnapping` (`148e6f6` PR 1169); and
+  `IncludeIntroStartOffsetWhenSnapping` (`e1c9d80`, PR 930's 12.0 form).
+  Introduction takes the intro offsets, Credits the credits ones and the other
+  modes none, and the adjustment hash is 12.0's per mode. A range the offsets
+  consume stores no segment: the analyzer deletes the episode's automatic
+  segment of the mode and records none, and a stored segment whose end is not
+  after its start is left out of reads and the queue and cleaned as stale. The
+  `regex` crate has neither the backreferences of `TimeoutAssignmentPattern`
+  nor the balancing groups of `FocusabilityAssignmentPattern`: the first are
+  compared in code and the second walked brace by brace, matching what
+  upstream's patterns match (implementation only). A consumed range is logged
+  at debug, not as a warning per episode.
 
 ### File Transformation
 - Ferrofin files: `crates/ferrofin-extensions/src/file_transformation.rs`,
@@ -868,7 +883,7 @@ compare with.
 
 ### JavaScript Injector
 - Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
-  (the bundles, the loader, the logo, Ferrofin's name and the registrations), the
+  (the bundles, the loader, the logo, Ferrofin's name and version, and the registrations), the
   `JavaScriptInjectorManager` trait in `crates/ferrofin-traits/src/javascript_injector.rs`, the
   routes in `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers
   (`inject_web_index`, `brand_web_file`, `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`,
@@ -952,7 +967,11 @@ compare with.
     px mark for `icon-transparent` (536 px upstream) and `notificationicon` (440 px), which the page
     scales. The two wide banners stay Jellyfin's: Ferrofin has no art of that shape (D6; the art
     they need is specified in gl-2092). The logo files go out with `Cache-Control: no-cache` whatever
-    the switch, so a change reaches a browser at its next load. Upstream has none of this.
+    the switch, so a change reaches a browser at its next load. With the box ticked, `index.html`
+    links the favicon and the touch icon under a URL of Ferrofin's own (`?ferrofin=` and the image's
+    hash, `logo::icon_links`): Chrome keeps a page's icon by its URL and does not fetch it again when
+    the page is opened anew (a reload does), so an icon it stored under jellyfin-web's URL would
+    otherwise stay in the tab. Upstream has none of this.
   - **Ferrofin's name** (the branding plan's D1 and D4). The same switch, and the plugin enabled,
     put "Ferrofin" for "Jellyfin" in what `/web` sends: `index.html`'s `<title>` and
     `application-name`, `manifest.json`'s `name` and `short_name`, and the values of the 19
@@ -963,6 +982,15 @@ compare with.
     alone, and so are `ProductName` and `Version` in the API. The manifest and the translation files
     go out whole, `no-cache`, with an `ETag` of what was sent, whatever the switch or the plugin's
     enabled flag. Upstream has none of this.
+  - **Ferrofin's version** (the branding plan's D2 and D3). The same switch, and the plugin enabled,
+    end `private.js` with a script (`VERSION_SCRIPT` in `javascript_injector/branding.rs`) that shows
+    `ferrofin_health::RELEASE_VERSION` in place of the version jellyfin-web 12.4 reads from
+    `/System/Info`, in the drawer header (`DrawerHeaderLink.tsx`) and in Dashboard → Server's "Server
+    version" row (`ServerInfoWidget.tsx`, matched by position, since its labels are translated). It
+    changes the text node in place and again after DOM mutations, at most once a frame, and leaves
+    a line that is not a version alone. It is not a registered script, so it is not under Plugin Scripts and an
+    administrator cannot switch it off apart from the box. "Web version", "Build version" and the
+    API's `Version` (12.4.0) are unchanged. Upstream has none of this.
 
 ### OpenSubtitles
 - Ferrofin files:

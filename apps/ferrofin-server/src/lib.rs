@@ -3055,8 +3055,9 @@ mod tests {
     }
 
     /// B14: each logo file answers with Ferrofin's image, `no-cache` and an
-    /// `ETag`, and an equal `If-None-Match` with a `304`; a banner, and a
-    /// logo name the directory does not hold, answer as without the plugin.
+    /// `ETag`, and an equal `If-None-Match` with a `304`, with or without the
+    /// `?ferrofin=` query the page links the icons with; a banner, and a logo
+    /// name the directory does not hold, answer as without the plugin.
     #[tokio::test]
     async fn web_logo_files_answer_with_ferrofins_image() {
         let injecting = injecting(INDEX);
@@ -3068,12 +3069,21 @@ mod tests {
             assert_eq!(headers["content-type"], content_type, "{path}");
             assert_eq!(headers["cache-control"], "no-cache", "{path}");
             assert!(body.len() > 1000 && body != JELLYFIN_LOGO, "{path}");
+            let queried = format!("{uri}?ferrofin=0123456789abcdef");
+            let (status, linked_headers, linked) = send(&injecting.app, "GET", &queried, &[]).await;
+            assert_eq!((status, &linked), (StatusCode::OK, &body), "{queried}");
+            for name in ["etag", "cache-control"] {
+                assert_eq!(linked_headers[name], headers[name], "{queried}: {name}");
+            }
             let etag = headers["etag"].to_str().unwrap().to_owned();
             let (status, headers, body) =
                 send(&injecting.app, "GET", &uri, &[("if-none-match", &etag)]).await;
             assert_eq!(status, StatusCode::NOT_MODIFIED, "{path}");
             assert_eq!(headers["etag"], etag.as_str());
             assert_eq!(body, "");
+            let (status, _, _) =
+                send(&injecting.app, "GET", &queried, &[("if-none-match", &etag)]).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{queried}");
             let (status, headers, _) = send(&injecting.app, "HEAD", &uri, &[]).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(headers["etag"], etag.as_str());
@@ -4202,7 +4212,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             &body[..],
-            b"false||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"
+            b"(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"
         );
     }
 

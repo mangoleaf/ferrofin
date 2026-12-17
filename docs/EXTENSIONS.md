@@ -119,7 +119,7 @@ every user's browser, in [JavaScript Injector](#javascript-injector).
 | **File Transformation** | [IAmParadox27/jellyfin-plugin-file-transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) | `2dd4279` | Transform-on-serve hook other extensions build on |
 | **Merge Versions** | [danieladov/jellyfin-plugin-mergeversions](https://github.com/danieladov/jellyfin-plugin-mergeversions) | `49ae79e` | Bulk-merge duplicate movie/episode versions into one item, two 24h tasks |
 | **LDAP-Auth** | [jellyfin/jellyfin-plugin-ldapauth](https://github.com/jellyfin/jellyfin-plugin-ldapauth) | `d11c86a` | Sign users in against an LDAP directory: accounts created on first sign-in, the admin filter, password changes and reset links, profile pictures, referrals, and an adopted Jellyfin's settings imported |
-| **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo and name in place of Jellyfin's |
+| **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo, name and version in place of Jellyfin's |
 
 **Accepted divergences** (not bugs — do not "fix" them during an upstream sync): Ferrofin
 models version groups solely through the `PrimaryVersionId` pointer rather than Jellyfin's
@@ -214,13 +214,16 @@ plugin. Only an administrator can save one (the plugin configuration routes are 
 bundles themselves are readable by anyone (`public.js`) or by any signed-in user (`private.js`),
 so a script is no place for a secret.
 
-**Ferrofin's logo and name.** While the plugin is enabled and **Use Ferrofin branding** (on its
+**Ferrofin's logo, name and version.** While the plugin is enabled and **Use Ferrofin branding** (on its
 page, ticked by default) is on, the web client shows Ferrofin's mark wherever jellyfin-web 12.4 shows
 Jellyfin's square logo: the toolbar and drawer, the TV layout's header, the logo screensaver, the
 loading splash on screens under 992 px wide (phones, for one), the browser tab, notifications,
 and the icons a phone or tablet uses for a home-screen shortcut. The two wide banners (the
 loading splash on screens 992 px wide or more, which includes most TVs and desktops, and the
-legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape.
+legacy home header) stay Jellyfin's, since Ferrofin has no banner art of that shape. The page
+links its icons under a URL of Ferrofin's own, so a browser that stored Jellyfin's tab icon, before
+the upgrade or while the box was unticked, shows Ferrofin's at the next page load, not only after a
+reload.
 
 The same box puts Ferrofin's name where the web client uses "Jellyfin" for this server: the
 browser tab's title until the server's name loads, the name of the web app a phone or desktop
@@ -235,8 +238,17 @@ down on …?" (it means the app on that device), a translation that writes the n
 interface (Android TV, Wholphin, Swiftfin and the like), which do not load jellyfin-web. An app that
 shows the server's web client, such as the Android phone app, shows the name as a browser does.
 
-Unticking the box, or disabling the plugin, brings Jellyfin's logo and name back at the next page
-load. The files on disk are not changed: `index.html`, `manifest.json` and the translation files
+The same box shows Ferrofin's own release version (for example `1.6.1`) where jellyfin-web shows
+the server's, in every language: the drawer header under the server name, for every signed-in user,
+and the "Server version" row of Dashboard → Server, for administrators. "Web version" and "Build
+version" keep jellyfin-web's own (12.4), and the API still reports 12.4.0, the Jellyfin release whose
+API Ferrofin serves, which clients check. A short script at the end of `private.js` makes the change;
+it is not listed under Plugin Scripts, and the box is its only switch. It finds those two places by
+jellyfin-web 12.4's layout, so a different jellyfin-web build (`FERROFIN_WEB_DIR`) may keep showing
+12.4 there.
+
+Unticking the box, or disabling the plugin, brings Jellyfin's logo, name and version back at the
+next page load. The files on disk are not changed: `index.html`, `manifest.json` and the translation files
 are rewritten as they are served. That checkbox is Ferrofin's own, added to upstream's page at
 build time.
 
