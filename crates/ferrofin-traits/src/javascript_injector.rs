@@ -98,14 +98,17 @@ pub trait JavaScriptInjectorManager: Send + Sync {
 
     /// The scripts bundle: `public.js` (the enabled scripts that do not
     /// require authentication) or, with `requires_authentication`,
-    /// `private.js`. `None` while the plugin is disabled.
+    /// `private.js`, which ends with the script showing Ferrofin's version
+    /// while "Use Ferrofin branding" is on. `None` while the plugin is
+    /// disabled.
     async fn script_bundle(&self, requires_authentication: bool) -> Option<Arc<str>>;
 
     /// The web client's `index.html` as it is to be sent: any loader block an
     /// earlier version of the plugin wrote into the file removed and, while
     /// the plugin is enabled, the loader of the two bundles inserted before
     /// the last `</body>` and, while its "Use Ferrofin branding" switch is on
-    /// too, Ferrofin's name in the page's title and application name. `None`
+    /// too, Ferrofin's name in the page's title and application name and the
+    /// links to the square logo files given a `?ferrofin=<hash>` query. `None`
     /// when the page goes out as it is.
     async fn rewrite_index(&self, html: &str) -> Option<String>;
 

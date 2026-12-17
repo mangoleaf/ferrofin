@@ -1,4 +1,4 @@
--- 0056: add KeepHash to FerrofinIntroSkipperSeasonStates, the hash Intro Skipper's KeepExistingAnalysis judges a season's analysis by.
+-- 0059: add KeepHash to FerrofinIntroSkipperSeasonStates, the hash Intro Skipper's KeepExistingAnalysis judges a season's analysis by.
 --
 -- Intro Skipper 12.0 (PR 1197) keeps each analysis record's keep hash beside its configuration
 -- hash: the season's analyzer action and overrides, Chromaprint availability and the re-check

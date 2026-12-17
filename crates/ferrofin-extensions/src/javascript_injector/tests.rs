@@ -1309,6 +1309,58 @@ async fn the_page_shell_names_ferrofin_while_branding_is_on() {
     assert_eq!(service.rewrite_index(page).await, None);
 }
 
+/// B14: while branding is on, the page links its tab icon and its home-screen
+/// icon under a URL jellyfin-web never gave them: the path, then `?ferrofin=`
+/// and the hash of Ferrofin's image. Chrome keeps a page's icon by its URL and
+/// does not fetch it again when the page is opened anew (a reload does), so an
+/// icon it stored under jellyfin-web's URL (before the upgrade, or while the
+/// switch was off) would stay in the tab.
+/// Off, the links are jellyfin-web's; disabled, the page is left alone.
+#[tokio::test]
+async fn the_page_links_its_icons_under_a_url_of_ferrofins_own() {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    const FAVICON: &str = "favicon.bc8d51405ec040305a87.ico";
+    const TOUCH_ICON: &str = "touchicon.f5bbb798cb2c65908633.png";
+    // jellyfin-web 12.4's links, as its `index.html` has them.
+    let links = format!(
+        r#"<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" sizes="180x180" href="{TOUCH_ICON}"><link rel="shortcut icon" href="{FAVICON}"><link href="main.jellyfin.d0fe7ebed50c35511f89.css?e86ba4ace160c68500e9" rel="stylesheet">"#
+    );
+    let page = format!("<html><head><title>Jellyfin</title>{links}</head><body></body></html>");
+    let ferrofins = |path: &str| {
+        let digest = sha2::Sha256::digest(logo::image(path).expect("a logo file").bytes);
+        let hash = digest[..8].iter().fold(String::new(), |mut hash, byte| {
+            write!(hash, "{byte:02x}").expect("a String takes any write");
+            hash
+        });
+        format!(r#"href="{path}?ferrofin={hash}""#)
+    };
+    let (service, plugins, _dir) = wired_service();
+    for html in [page.as_str(), links.as_str()] {
+        let branded = service.rewrite_index(html).await.expect("enabled");
+        // The title is renamed on the same page.
+        assert!(!branded.contains("Jellyfin"), "{branded}");
+        assert!(branded.contains(&ferrofins(FAVICON)), "{branded}");
+        assert!(branded.contains(&ferrofins(TOUCH_ICON)), "{branded}");
+        assert!(branded.contains(r#"href="manifest.json""#), "{branded}");
+        assert!(
+            branded
+                .contains(r#"href="main.jellyfin.d0fe7ebed50c35511f89.css?e86ba4ace160c68500e9""#),
+            "{branded}"
+        );
+    }
+    assert_ne!(ferrofins(FAVICON), ferrofins(TOUCH_ICON));
+
+    save_branding(&plugins, false).await;
+    let unbranded = service.rewrite_index(&page).await.expect("loader");
+    assert!(unbranded.contains(&links), "{unbranded}");
+    assert!(!unbranded.contains("?ferrofin="), "{unbranded}");
+
+    save_branding(&plugins, true).await;
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.rewrite_index(&page).await, None);
+}
+
 /// B6: the web files are rebranded while the plugin is enabled and the switch
 /// on, from a fresh configuration on; each save and each change of the
 /// enabled flag applies at the next request.
@@ -1342,4 +1394,88 @@ async fn the_web_files_follow_the_switch_and_the_enabled_flag() {
     rebranded(false).await;
     plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
     rebranded(true).await;
+}
+
+/// The release version as the version script writes it, a JavaScript string.
+fn shown_version() -> String {
+    format!(
+        "var version = {};",
+        bundle::json_string(ferrofin_health::RELEASE_VERSION)
+    )
+}
+
+/// B5, B6: the signed-in bundle ends with the script that shows Ferrofin's
+/// version while the switch is on, from a fresh configuration on, after the
+/// administrator's scripts; `public.js` never carries it; each save applies
+/// at the next request.
+#[tokio::test]
+async fn the_signed_in_bundle_shows_ferrofins_version_while_branding_is_on() {
+    let (service, plugins, _dir) = wired_service();
+    let bundles = || {
+        let service = Arc::clone(&service);
+        async move {
+            (
+                service.script_bundle(false).await.expect("enabled"),
+                service.script_bundle(true).await.expect("enabled"),
+            )
+        }
+    };
+    let (public, private) = bundles().await;
+    assert_eq!(&*public, "");
+    assert_eq!(
+        &*private,
+        branding::version_script(),
+        "a fresh configuration"
+    );
+
+    plugins
+        .set_plugin_configuration(
+            EXTENSION_ID,
+            serde_json::to_vec(&json!({ "CustomJavaScripts": [
+                { "Name": "Mine", "Script": "mine();", "RequiresAuthentication": true },
+            ]}))
+            .expect("json"),
+        )
+        .await
+        .expect("save");
+    let (public, private) = bundles().await;
+    assert!(!public.contains(&shown_version()), "{public}");
+    assert!(private.contains("mine();"), "{private}");
+    assert!(private.ends_with(&branding::version_script()), "{private}");
+
+    save_branding(&plugins, false).await;
+    let (public, private) = bundles().await;
+    assert!(!public.contains(&shown_version()) && !private.contains(&shown_version()));
+    save_branding(&plugins, true).await;
+    assert!(bundles().await.1.contains(&shown_version()));
+    plugins.disable_plugin(EXTENSION_ID).await.expect("disable");
+    assert_eq!(service.script_bundle(true).await, None, "no private.js");
+}
+
+/// A switch that cannot be parsed (a hand-edited `config.json`) shows
+/// jellyfin-web's version, as it keeps Jellyfin's logo: the two read the
+/// same switch the same way.
+#[tokio::test]
+async fn an_unparseable_switch_shows_jellyfins_version() {
+    let (service, _plugins, dir) = wired_service();
+    let path = dir.path().join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&path).expect("dir");
+    std::fs::write(path.join("config.json"), br#"{"ReplaceJellyfinLogo":"x"}"#).expect("write");
+    let private = service.script_bundle(true).await.expect("enabled");
+    assert!(!private.contains(&shown_version()), "{private}");
+}
+
+/// D3: the script writes the release version as a JavaScript string, the
+/// placeholder gone, and names the two places of jellyfin-web 12.4 it
+/// changes.
+#[test]
+fn the_version_script_carries_the_escaped_release_version() {
+    let script = branding::version_script();
+    assert_eq!(script.matches(&shown_version()).count(), 1, "{script}");
+    assert!(!script.contains("$VERSION"), "{script}");
+    assert!(script.contains(r##"a[href="#/"]"##), "the drawer header");
+    assert!(
+        script.contains(r##"a[href="#/dashboard/settings"]"##),
+        "Dashboard → Server"
+    );
 }

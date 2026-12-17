@@ -22,12 +22,12 @@ use ferrofin_traits::options::InternalItemsQuery;
 use uuid::Uuid;
 
 use super::IntroSkipperConfig;
-use crate::ffmpeg::{FfmpegService, ProcessOptions};
+use crate::ffmpeg::FfmpegService;
 use crate::library_pages::{self, PAGE};
 
 /// The plugin's name, as a library's `DisabledMediaSegmentProviders` lists it.
-const PLUGIN_NAME: &str = "Intro Skipper";
-/// Below this many seconds an item is fingerprinted whole (`5 * 60`).
+pub(super) const PLUGIN_NAME: &str = "Intro Skipper";
+/// Below this many seconds the intro window is the whole item (`5 * 60`).
 const FULL_LENGTH_BELOW: f64 = 300.0;
 /// `PluginConfiguration.MinimumAnalysisPercent` / `MaximumAnalysisPercent`.
 const ANALYSIS_PERCENT: (i32, i32) = (1, 50);
@@ -97,6 +97,11 @@ pub(super) type Queue = Vec<(Uuid, Vec<QueuedEpisode>)>;
 /// only their series' items are read ([`restriction`]) and only their items
 /// probed.
 ///
+/// Also how many items could not be queued for want of a path
+/// (`QueueItemResult.Failed`, PR 948): the inventory is complete only
+/// without one. Items are placed in their library by their path, so one
+/// without a path counts wherever it is.
+///
 /// # Errors
 /// A library or virtual-folder read failed.
 pub(super) async fn build(
@@ -106,13 +111,9 @@ pub(super) async fn build(
     config: &IntroSkipperConfig,
     include_excluded: bool,
     only: Option<&HashSet<Uuid>>,
-) -> Result<Queue, ServiceError> {
+) -> Result<(Queue, usize), ServiceError> {
     let policy = ExclusionPolicy::from_config(config);
-    let analysis_percent = f64::from(
-        config
-            .analysis_percent
-            .clamp(ANALYSIS_PERCENT.0, ANALYSIS_PERCENT.1),
-    ) / 100.0;
+    let analysis_percent = analysis_percent(config);
     let query = InternalItemsQuery {
         include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
         recursive: true,
@@ -142,7 +143,7 @@ pub(super) async fn build(
         }
     }
     if enabled.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut ids = library.get_item_ids(&query).await?;
     if let Some(only) = only {
@@ -152,9 +153,17 @@ pub(super) async fn build(
     }
     let mut placed: Vec<Vec<Uuid>> = vec![Vec::new(); enabled.len()];
     let mut seen = HashSet::new();
+    let mut missing = 0;
     for page in ids.chunks(PAGE) {
         for item in library_pages::rows(library, &query, page).await? {
-            if let Ok(id) = Uuid::parse_str(&item.id)
+            if item.path.as_deref().is_none_or(str::is_empty) {
+                tracing::debug!(
+                    item = item.name.as_deref().unwrap_or_default(),
+                    id = item.id,
+                    "intro skipper: not queuing an item without a path"
+                );
+                missing += 1;
+            } else if let Ok(id) = Uuid::parse_str(&item.id)
                 && let Some(index) = enabled.iter().position(|folder| in_folder(&item, folder))
                 && seen.insert(id)
             {
@@ -198,7 +207,7 @@ pub(super) async fn build(
     if let Some(only) = only {
         queue.retain(|(season, _)| only.contains(season));
     }
-    Ok(queue)
+    Ok((queue, missing))
 }
 
 /// The items a build for the `only` seasons reads: those of every series one
@@ -338,8 +347,14 @@ impl QueueBuilder<'_> {
             );
             return;
         }
-        let aired_season = aired_season_number(item).unwrap_or(0);
-        let season_id = self.season_id(item, episode_id, series_id, aired_season);
+        let Some((season_id, season_number)) = self.place(item, series_id) else {
+            tracing::debug!(
+                item = item.name.as_deref().unwrap_or_default(),
+                id = item.id,
+                "intro skipper: not analysing an episode yet: it has no season"
+            );
+            return;
+        };
         let duration = duration(item);
         let credits_duration = if excluded || !self.keeps(season_id) {
             duration
@@ -351,7 +366,7 @@ impl QueueBuilder<'_> {
         let category = self.category(library, series_id, season_id).await;
         self.season(season_id).push(QueuedEpisode {
             series_name,
-            season_number: aired_season,
+            season_number,
             series_id,
             season_id,
             episode_number: item.index_number.unwrap_or(0),
@@ -368,30 +383,41 @@ impl QueueBuilder<'_> {
         });
     }
 
-    /// `QueueManager.GetSeasonId`: an in-season special (season 0 that aired
-    /// within a season) joins that season's queue when one is already there.
-    /// A missing season id falls back to the episode's own (upstream first
-    /// re-runs a metadata refresh; Ferrofin's scanner always assigns one, so
-    /// only a broken row gets here).
-    fn season_id(
-        &self,
-        item: &BaseItemEntity,
-        episode_id: Uuid,
-        series_id: Uuid,
-        aired_season: i64,
-    ) -> Uuid {
-        if item.parent_index_number == Some(0) && aired_season != 0 {
-            for (key, episodes) in &self.queue {
-                if let Some(first) = episodes.first()
+    /// `SeasonResolver.Place` (PR 978): the season an episode is analysed
+    /// in, with that season's number. An in-season special (season 0 that
+    /// aired within a season) joins the series' season of that number when
+    /// one with an episode not excluded is already queued; otherwise an
+    /// episode stays in its own season, numbered by its own season number
+    /// (so the Specials opt-out applies to an unhosted special). One with no
+    /// season yet joins its numbered siblings' season, or waits (`None`) for
+    /// the save that attaches it.
+    fn place(&self, item: &BaseItemEntity, series_id: Uuid) -> Option<(Uuid, i64)> {
+        let host = |number: i64| {
+            self.queue.iter().find_map(|(key, episodes)| {
+                let first = episodes.first()?;
+                (first.category != Category::Movie
                     && first.series_id == series_id
-                    && first.season_number == aired_season
-                {
-                    return *key;
-                }
-            }
+                    && first.season_number == number
+                    && episodes.iter().any(|e| !e.is_excluded))
+                .then_some(*key)
+            })
+        };
+        let aired = aired_season_number(item).unwrap_or(0);
+        if item.parent_index_number == Some(0)
+            && aired != 0
+            && let Some(key) = host(aired)
+        {
+            return Some((key, aired));
         }
+        let number = item.parent_index_number.unwrap_or(0);
         let season = guid(item.season_id.as_deref());
-        if season.is_nil() { episode_id } else { season }
+        if season.is_nil() {
+            item.parent_index_number
+                .and_then(host)
+                .map(|key| (key, number))
+        } else {
+            Some((season, number))
+        }
     }
 
     /// `ResolveEpisodeCategory`: the season's first entry decides, else the
@@ -466,12 +492,60 @@ impl QueueBuilder<'_> {
             duration,
             date_added: None,
             intro_fingerprint_end: 0.0,
-            credits_fingerprint_start: (credits_duration
-                - f64::from(config.maximum_movie_credits_duration))
-            .max(0.0),
+            credits_fingerprint_start: movie_credits_start(credits_duration, config),
             credits_fingerprint_end: credits_duration,
         });
     }
+}
+
+/// `AnalysisPercent` as a fraction, within its bounds.
+fn analysis_percent(config: &IntroSkipperConfig) -> f64 {
+    f64::from(
+        config
+            .analysis_percent
+            .clamp(ANALYSIS_PERCENT.0, ANALYSIS_PERCENT.1),
+    ) / 100.0
+}
+
+/// A movie's credits window start: its last `MaximumMovieCreditsDuration`
+/// seconds before `credits_duration`.
+fn movie_credits_start(credits_duration: f64, config: &IntroSkipperConfig) -> f64 {
+    (credits_duration - f64::from(config.maximum_movie_credits_duration)).max(0.0)
+}
+
+/// `VerifyQueueAsync`'s refresh (PR 978, PR 1162): `entry`'s path and
+/// runtime from its `row`, read again as its season starts; a changed
+/// runtime moves its windows. `false` when the row has no path, or no
+/// runtime yet (Jellyfin has not probed it, PR 1028): the item waits for the
+/// save that probes it.
+pub(super) fn refresh(
+    entry: &mut QueuedEpisode,
+    row: &BaseItemEntity,
+    config: &IntroSkipperConfig,
+) -> bool {
+    let Some(path) = row.path.clone().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let runtime = duration(row);
+    if runtime <= 0.0 {
+        return false;
+    }
+    entry.path = path;
+    if runtime.to_bits() != entry.duration.to_bits() {
+        // shortcut: a probed shorter audio end is dropped for the new
+        // runtime; probe it here if ProbeAudioDuration users report it.
+        entry.duration = runtime;
+        (
+            entry.intro_fingerprint_end,
+            entry.credits_fingerprint_start,
+            entry.credits_fingerprint_end,
+        ) = if entry.category == Category::Movie {
+            (0.0, movie_credits_start(runtime, config), runtime)
+        } else {
+            episode_windows(runtime, runtime, analysis_percent(config), config)
+        };
+    }
+    true
 }
 
 /// `ResolveCreditsFingerprintEndAsync`: with `ProbeAudioDuration`, the audio
@@ -486,7 +560,7 @@ async fn credits_end(
     if !config.probe_audio_duration {
         return duration;
     }
-    let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+    let options = config.process_options();
     ffmpeg
         .probe_audio_duration(path, options)
         .await
@@ -495,34 +569,56 @@ async fn credits_end(
 }
 
 /// An episode's fingerprint windows, `(intro end, credits start, credits end)`,
-/// as `QueueEpisode` computes them: an item of 5 minutes or more is
-/// fingerprinted over its `AnalysisPercent`, a shorter one whole; the intro
-/// window is capped at `AnalysisLengthLimit` minutes and the credits window
-/// at `MaximumCreditsDuration` minutes (the plugin's `60 *` on a setting it
-/// otherwise reads in seconds — kept, it only ever caps far beyond the
-/// percent). `credits_duration` is where the credits window ends (the
-/// runtime, or a probed shorter audio duration).
+/// as `QueueEpisode` computes them: the intro window is an item's
+/// `AnalysisPercent` from 5 minutes on (a shorter one whole), capped at
+/// `AnalysisLengthLimit` minutes; the credits window is the last
+/// `MaximumCreditsDuration` seconds (PR 885: no percent, which could cut the
+/// credits' start off). `credits_duration` is where the credits window ends
+/// (the runtime, or a probed shorter audio duration).
 fn episode_windows(
     duration: f64,
     credits_duration: f64,
     analysis_percent: f64,
     config: &IntroSkipperConfig,
 ) -> (f64, f64, f64) {
-    let share = |length: f64| {
-        if length >= FULL_LENGTH_BELOW {
-            length * analysis_percent
-        } else {
-            length
-        }
-    };
-    let intro_end = share(duration).min(60.0 * f64::from(config.analysis_length_limit));
-    let max_credits =
-        share(credits_duration).min(60.0 * f64::from(config.maximum_credits_duration));
+    let intro_end = intro_end(duration, analysis_percent, config.analysis_length_limit);
+    let max_credits = credits_duration.min(f64::from(config.maximum_credits_duration));
     (
         intro_end,
         (credits_duration - max_credits).max(0.0),
         credits_duration,
     )
+}
+
+/// The intro window's end (`IntroFingerprintEnd`): `percent` of an item of
+/// 5 minutes or more, a shorter one whole, capped at `limit` minutes.
+fn intro_end(duration: f64, percent: f64, limit: i32) -> f64 {
+    let share = if duration >= FULL_LENGTH_BELOW {
+        duration * percent
+    } else {
+        duration
+    };
+    share.min(60.0 * f64::from(limit))
+}
+
+/// `AnalyzeSeasonAsync`'s window (PR 994): an episode's intro window under
+/// its season's `AnalysisPercent` and `AnalysisLengthLimit`, each the
+/// setting when the season does not override it. A movie has none.
+pub(super) fn season_intro_window(
+    entry: &mut QueuedEpisode,
+    season: &super::config_hash::SeasonInputs,
+    config: &IntroSkipperConfig,
+) {
+    if entry.category == Category::Movie {
+        return;
+    }
+    let percent = season
+        .analysis_percent
+        .map_or_else(|| analysis_percent(config), |p| f64::from(p) / 100.0);
+    let limit = season
+        .analysis_length_limit
+        .unwrap_or(config.analysis_length_limit);
+    entry.intro_fingerprint_end = intro_end(entry.duration, percent, limit);
 }
 
 /// `SeriesHelper.IsAnime`: a tag or genre equal to "anime", in any case.
@@ -543,9 +639,7 @@ pub(super) struct ExclusionPolicy {
 }
 
 impl ExclusionPolicy {
-    /// `ExclusionPolicy.FromConfiguration`, with the legacy comma-separated
-    /// `ExcludeSeries` folded in while `SeriesExclusions` is empty
-    /// (`Plugin.MigrateLegacyExcludeSeries`).
+    /// `ExclusionPolicy.FromConfiguration`.
     pub(super) fn from_config(config: &IntroSkipperConfig) -> Self {
         let names = |entries: &mut dyn Iterator<Item = &str>| -> HashSet<String> {
             entries
@@ -553,11 +647,6 @@ impl ExclusionPolicy {
                 .filter(|e| !e.is_empty())
                 .map(str::to_lowercase)
                 .collect()
-        };
-        let series = if config.series_exclusions.is_empty() {
-            names(&mut config.exclude_series.split(','))
-        } else {
-            names(&mut config.series_exclusions.iter().map(String::as_str))
         };
         let mut roots: Vec<String> = Vec::new();
         for root in config.path_exclusions.iter().map(|p| normalize(p)) {
@@ -573,7 +662,7 @@ impl ExclusionPolicy {
             );
         }
         Self {
-            series,
+            series: names(&mut config.series_exclusions.iter().map(String::as_str)),
             movies: names(&mut config.movie_exclusions.iter().map(String::as_str)),
             roots,
         }
@@ -657,15 +746,18 @@ mod tests {
         assert!(!policy.movie("Other", ""));
     }
 
+    /// PR 967: the legacy `ExcludeSeries` string is gone; a saved one is
+    /// ignored. The lists take arrays only (nulls skipped): the legacy
+    /// comma-separated string is refused.
     #[test]
-    fn the_legacy_exclude_series_string_still_excludes() {
+    fn the_legacy_exclude_series_string_no_longer_excludes() {
         let policy = ExclusionPolicy::from_config(&config(r#"{"ExcludeSeries":"A, B ,"}"#));
-        assert!(policy.series("a", "/x") && policy.series("B", "/x"));
-        // Superseded once the list has entries.
-        let policy = ExclusionPolicy::from_config(&config(
-            r#"{"ExcludeSeries":"A","SeriesExclusions":["C"]}"#,
-        ));
-        assert!(!policy.series("A", "/x") && policy.series("c", "/x"));
+        assert!(!policy.series("a", "/x") && !policy.series("B", "/x"));
+        let lists = config(r#"{"SeriesExclusions":["C",null]}"#);
+        assert_eq!(lists.series_exclusions, ["C"]);
+        assert!(
+            serde_json::from_str::<IntroSkipperConfig>(r#"{"SeriesExclusions":"A,B"}"#).is_err()
+        );
     }
 
     #[test]
@@ -686,16 +778,79 @@ mod tests {
         assert_eq!(episode_windows(2000.0, 2000.0, 0.25, &cfg).0, 500.0);
         // 25 % of 4000 s = 1000 s, capped at 600 s.
         assert_eq!(episode_windows(4000.0, 4000.0, 0.25, &cfg).0, 600.0);
-        // The credits window is the last 25 % of the episode.
+        // The credits window is the last `MaximumCreditsDuration` seconds
+        // (PR 885), not the last 25 %: a 40-minute episode's last 450 s.
         assert_eq!(
-            episode_windows(3600.0, 3600.0, 0.25, &cfg),
-            (600.0, 2700.0, 3600.0)
+            episode_windows(2400.0, 2400.0, 0.25, &cfg),
+            (600.0, 1950.0, 2400.0)
+        );
+        // It ends where the credits end (a shorter audio stream).
+        assert_eq!(
+            episode_windows(2400.0, 2300.0, 0.25, &cfg),
+            (600.0, 1850.0, 2300.0)
         );
         // Under 5 minutes an item is fingerprinted whole.
         assert_eq!(
             episode_windows(200.0, 200.0, 0.25, &cfg),
             (200.0, 0.0, 200.0)
         );
+        // From 5 minutes on, the credits window is no longer cut to 25 %.
+        assert_eq!(
+            episode_windows(400.0, 400.0, 0.25, &cfg),
+            (100.0, 0.0, 400.0)
+        );
+    }
+
+    /// PR 994: a season's percentage and length limit replace the settings
+    /// in its episodes' intro window, each on its own; a movie has none.
+    #[test]
+    fn a_seasons_overrides_move_only_the_intro_window() {
+        use super::super::config_hash::SeasonInputs;
+        let cfg = IntroSkipperConfig::default();
+        let episode = |category: Category| {
+            let (intro, credits_start, credits_end) = episode_windows(4000.0, 4000.0, 0.25, &cfg);
+            QueuedEpisode {
+                series_name: String::new(),
+                season_number: 1,
+                series_id: Uuid::nil(),
+                season_id: Uuid::nil(),
+                episode_number: 1,
+                episode_id: Uuid::nil(),
+                name: String::new(),
+                category,
+                is_excluded: false,
+                path: String::new(),
+                duration: 4000.0,
+                date_added: None,
+                intro_fingerprint_end: if category == Category::Movie {
+                    0.0
+                } else {
+                    intro
+                },
+                credits_fingerprint_start: credits_start,
+                credits_fingerprint_end: credits_end,
+            }
+        };
+        let window = |season: SeasonInputs, category| {
+            let mut entry = episode(category);
+            season_intro_window(&mut entry, &season, &cfg);
+            (entry.intro_fingerprint_end, entry.credits_fingerprint_start)
+        };
+        assert_eq!(
+            window(SeasonInputs::default(), Category::Episode),
+            (600.0, 3550.0)
+        );
+        let percent = SeasonInputs {
+            analysis_percent: Some(10),
+            ..SeasonInputs::default()
+        };
+        assert_eq!(window(percent, Category::Episode), (400.0, 3550.0));
+        let limit = SeasonInputs {
+            analysis_length_limit: Some(20),
+            ..SeasonInputs::default()
+        };
+        assert_eq!(window(limit, Category::Episode), (1000.0, 3550.0));
+        assert_eq!(window(percent, Category::Movie), (0.0, 3550.0));
     }
 
     #[test]

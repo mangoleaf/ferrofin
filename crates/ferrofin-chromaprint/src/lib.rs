@@ -1,10 +1,11 @@
 //! Pure Chromaprint fingerprint comparison for intro/credits detection.
 //!
 //! A faithful port of the Intro Skipper plugin's comparison math
-//! (`IntroSkipper/Analyzers/ChromaprintAnalyzer.cs` +
-//! `Data/TimeRangeHelpers.cs`, GPL-3.0-only, github.com/intro-skipper/intro-skipper).
-//! Given two episodes' Chromaprint fingerprints (arrays of `u32` points, one per
-//! ~0.124 s of audio), it finds the shared region — the intro or the credits.
+//! (`IntroSkipper/Analyzers/ChromaprintAnalyzer.cs` and
+//! `Data/ChromaprintConstants.cs` of its `12.0` line, GPL-3.0-only,
+//! github.com/intro-skipper/intro-skipper). Given two episodes' Chromaprint
+//! fingerprints (arrays of `u32` points, one per ~0.124 s of audio), it finds
+//! the shared region — the intro or the credits.
 //!
 //! This crate is pure: no I/O, no ffmpeg. Producing the fingerprints (via
 //! `fpcalc`/ffmpeg) and turning the result into media segments lives in the
@@ -17,21 +18,39 @@
 //! 2. For every left point, look for a right point within `±inverted_index_shift`
 //!    of its value; each hit yields a candidate index *shift* (`rhs_i − lhs_i`),
 //!    kept in the order upstream's .NET collections enumerate them.
-//! 3. For each candidate shift, XOR the two fingerprints at that alignment and
-//!    keep the positions whose bitwise difference is `≤ max_bit_diff` bits.
-//! 4. The longest run of kept positions whose gaps are `≤ max_time_skip` seconds
-//!    is that shift's shared region.
+//! 3. For each candidate shift, XOR the two fingerprints over their whole
+//!    overlap at that alignment and keep the positions whose bitwise
+//!    difference is `≤ max_bit_diff` bits.
+//! 4. Runs of kept positions continue across gaps of `≤ max_time_skip`
+//!    seconds; outside recaps, two neighbouring runs of at least 8 s also join
+//!    across a gap of at most half the shorter one, while the joined run stays
+//!    within the mode's maximum. The longest run is that shift's shared region.
 //! 5. Across all shifts, select the longest region (intro/credits) or the
-//!    earliest (recap), the first candidate on a tie; snap a start within 5 s
-//!    to 0.
+//!    earliest (recap) by its left side, the first candidate on a tie; snap a
+//!    start within 5 s to 0.
 
 use indexmap::{IndexMap, IndexSet};
 
-/// Seconds of audio each Chromaprint point represents.
+/// Seconds of audio each Chromaprint point represents (the hop duration).
 ///
-/// Fixed by Chromaprint: sample rate 11025 Hz, frame size 4096, 2/3 overlap
-/// (hop = frame/3). `4096 / 11025 / 3 ≈ 0.12383 s`.
-pub const SAMPLE_DURATION: f64 = 4096.0 / 11025.0 / 3.0;
+/// Chromaprint's hop is `4096 / 3` samples in integer division at 11025 Hz,
+/// so this is `1365 / 11025 ≈ 0.12381 s` (`ChromaprintConstants`, `1380a65`).
+pub const SAMPLE_DURATION: f64 = 1365.0 / 11025.0;
+
+/// A shared region starting this close to the start of its fingerprint starts
+/// at 0 (`StartSnapSeconds`).
+const START_SNAP_SECONDS: f64 = 5.0;
+
+/// Two runs on one shift join across a gap longer than `max_time_skip` only
+/// when both last at least this long, in seconds (`BridgeMinimumRunDuration`):
+/// they sit on the same timeline in both episodes, so the gap is shared
+/// material with something laid over it, or a gag that changes every episode
+/// inside a fixed title sequence.
+const BRIDGE_MINIMUM_RUN_DURATION: f64 = 8.0;
+
+/// The longest gap two such runs join across, as a share of the shorter one
+/// (`BridgeMaximumGapShare`).
+const BRIDGE_MAXIMUM_GAP_SHARE: f64 = 0.5;
 
 /// Which kind of shared region is being detected (drives region selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +100,13 @@ pub struct CompareConfig {
     /// (`MaximumTimeSkip`, default 3.5).
     pub max_time_skip: f64,
     /// Minimum duration (seconds) a shared region must span to count
-    /// (`MinimumIntroDuration`, default 15; recap uses 3).
+    /// (`GetMinimumRegionDuration`: `MinimumIntroDuration`, default 15, for
+    /// intros; `MinimumCreditsDuration` for credits; 3 for a recap card).
     pub min_region_duration: f64,
+    /// The longest (seconds) an introduction's joined run may grow to
+    /// (`MaximumIntroDuration`, default 120): a longer one would be discarded
+    /// as a whole, so the join is refused.
+    pub max_intro_duration: f64,
 }
 
 impl Default for CompareConfig {
@@ -92,17 +116,9 @@ impl Default for CompareConfig {
             max_bit_diff: 6,
             max_time_skip: 3.5,
             min_region_duration: 15.0,
+            max_intro_duration: 120.0,
         }
     }
-}
-
-/// The start time (seconds) of the fingerprint point at index `i`.
-///
-/// A fingerprint has far fewer than 2^52 points, so the `usize → f64` conversion
-/// is exact in practice.
-#[allow(clippy::cast_precision_loss)]
-fn point_time(i: usize) -> f64 {
-    i as f64 * SAMPLE_DURATION
 }
 
 /// Builds the inverted index `point value → last index it appears at`, in
@@ -128,6 +144,7 @@ pub fn create_inverted_index(fingerprint: &[u32]) -> IndexMap<u32, usize> {
 pub fn search_inverted_index(
     lhs: &[u32],
     rhs: &[u32],
+    mode: AnalysisMode,
     cfg: &CompareConfig,
 ) -> (Vec<TimeRange>, Vec<TimeRange>) {
     let lhs_index = create_inverted_index(lhs);
@@ -153,7 +170,10 @@ pub fn search_inverted_index(
     let mut lhs_ranges = Vec::new();
     let mut rhs_ranges = Vec::new();
     for shift in shifts {
-        if let Some((l, r)) = find_contiguous_at_shift(lhs, rhs, shift, cfg) {
+        if let Some((l, r)) = find_contiguous(lhs, rhs, shift, mode, cfg)
+            && l.end > 0.0
+            && r.end > 0.0
+        {
             lhs_ranges.push(l);
             rhs_ranges.push(r);
         }
@@ -161,80 +181,135 @@ pub fn search_inverted_index(
     (lhs_ranges, rhs_ranges)
 }
 
-/// XORs the two fingerprints at the given index `shift`, keeps positions whose
-/// bitwise difference is within `max_bit_diff`, and returns the longest
-/// contiguous run (if it meets `min_region_duration`).
+/// The time (seconds) of a fingerprint position or a span of positions,
+/// through `i64` so a right position (left plus shift) and a gap are the same
+/// arithmetic as upstream's `position * SampleDuration`.
+#[allow(clippy::cast_precision_loss)] // positions are far below 2^52
+fn position_time(position: i64) -> f64 {
+    position as f64 * SAMPLE_DURATION
+}
+
+/// A region's length once [`select_region`] snaps its start, in seconds
+/// (`SnappedDuration`).
+fn snapped_duration(start: f64, end: f64) -> f64 {
+    end - if start <= START_SNAP_SECONDS {
+        0.0
+    } else {
+        start
+    }
+}
+
+/// Whether two neighbouring runs `(start, end)` join across the gap between
+/// them (`Bridges`).
+fn bridges(left: (i64, i64), right: (i64, i64)) -> bool {
+    let shorter = position_time((left.1 - left.0).min(right.1 - right.0));
+    shorter >= BRIDGE_MINIMUM_RUN_DURATION
+        && position_time(right.0 - left.1) <= shorter * BRIDGE_MAXIMUM_GAP_SHARE
+}
+
+/// The bound `GetMaximumSegmentDuration` later applies to a match, which a
+/// join must stay within (`MaximumRegionDuration`). A credits fingerprint
+/// covers the credits window, whose length stands in for the episode's window
+/// minus 1 s. Recaps never join.
+#[allow(clippy::cast_possible_wrap)] // a fingerprint is far shorter than i64::MAX
+fn maximum_region_duration(
+    mode: AnalysisMode,
+    fingerprint_length: usize,
+    cfg: &CompareConfig,
+) -> f64 {
+    match mode {
+        AnalysisMode::Introduction => cfg.max_intro_duration,
+        AnalysisMode::Credits => position_time(fingerprint_length as i64) - 1.0,
+        AnalysisMode::Recap => f64::MAX,
+    }
+}
+
+/// Finds the longest contiguous region of similar audio between two
+/// fingerprints at the given index `shift`, as `(lhs, rhs)` ranges, when it
+/// meets `min_region_duration`.
 ///
-/// Port of the private `FindContiguous(uint[], uint[], int)`.
-fn find_contiguous_at_shift(
+/// A run-length pass over the sample positions of the whole overlap: a run
+/// continues while the gap between two similar samples is at most
+/// `max_time_skip`. Outside recaps, a longer gap still joins two neighbouring
+/// runs when both last at least 8 s, the gap is at most half of the shorter
+/// one and the joined run stays within the mode's maximum duration; a joined
+/// run can join again, against its own length. The longest run wins, the
+/// earlier one on a tie.
+///
+/// Port of the private `FindContiguous(uint[], uint[], int)` (`680feadb`,
+/// `4b0a17f`, `577bcc1`, `3614650`).
+fn find_contiguous(
     lhs: &[u32],
     rhs: &[u32],
     shift: i64,
+    mode: AnalysisMode,
     cfg: &CompareConfig,
 ) -> Option<(TimeRange, TimeRange)> {
     // Align: a negative shift advances the left side, a positive one the right.
-    let (left_offset, right_offset) = if shift < 0 {
-        (usize::try_from(-shift).ok()?, 0)
-    } else {
-        (0, usize::try_from(shift).ok()?)
-    };
+    let left_offset = usize::try_from((-shift).max(0)).ok()?;
+    let right_offset = usize::try_from(shift.max(0)).ok()?;
+    // The whole overlap: the side being offset into may be the longer one.
+    let upper = lhs
+        .len()
+        .saturating_sub(left_offset)
+        .min(rhs.len().saturating_sub(right_offset));
 
-    let abs_shift = usize::try_from(shift.unsigned_abs()).unwrap_or(usize::MAX);
-    let upper = lhs.len().min(rhs.len()).saturating_sub(abs_shift);
-    let mut lhs_times = Vec::new();
-    let mut rhs_times = Vec::new();
+    // Runs of positions on the left side, `(start, end)` inclusive.
+    let mut runs: Vec<(i64, i64)> = Vec::new();
     for i in 0..upper {
-        let lp = i + left_offset;
-        let rp = i + right_offset;
-        // Bounds are guaranteed by `upper`, but stay defensive.
-        let (Some(&lv), Some(&rv)) = (lhs.get(lp), rhs.get(rp)) else {
-            break;
-        };
+        let (lv, rv) = (lhs[i + left_offset], rhs[i + right_offset]);
         if (lv ^ rv).count_ones() > cfg.max_bit_diff {
             continue;
         }
-        lhs_times.push(point_time(lp));
-        rhs_times.push(point_time(rp));
+        let position = i64::try_from(i + left_offset).ok()?;
+        match runs.last_mut() {
+            Some(run) if position_time(position - run.1) <= cfg.max_time_skip => run.1 = position,
+            _ => runs.push((position, position)),
+        }
     }
 
-    let l = find_contiguous(&mut lhs_times, cfg.max_time_skip)?;
-    if l.duration() < cfg.min_region_duration {
+    // A join only lengthens runs, so passes repeat until none joins. A join
+    // past the mode maximum would get the whole comparison discarded, so it is
+    // refused, measured from where `select_region` will start it on each side.
+    // A recap needs only where its sting starts, and a join can carry the
+    // sting's end past the closing black run its rebuild reads, so a recap
+    // never joins.
+    let maximum = maximum_region_duration(mode, lhs.len().min(rhs.len()), cfg);
+    let mut joined = mode != AnalysisMode::Recap;
+    while joined {
+        joined = false;
+        let mut i = 0;
+        while i + 1 < runs.len() {
+            let (start, end) = (runs[i].0, runs[i + 1].1);
+            if bridges(runs[i], runs[i + 1])
+                && snapped_duration(position_time(start), position_time(end)).max(snapped_duration(
+                    position_time(start + shift),
+                    position_time(end + shift),
+                )) <= maximum
+            {
+                runs[i].1 = end;
+                runs.remove(i + 1);
+                joined = true;
+            }
+            i += 1;
+        }
+    }
+
+    let (start, end) = runs.into_iter().reduce(|best, run| {
+        if run.1 - run.0 > best.1 - best.0 {
+            run
+        } else {
+            best
+        }
+    })?;
+    if position_time(end - start) < cfg.min_region_duration {
         return None;
     }
-    // If LHS had a contiguous run, RHS (the same matched points) has one too.
-    let r = find_contiguous(&mut rhs_times, cfg.max_time_skip)?;
-    Some((l, r))
-}
-
-/// Returns the longest span of `times` whose successive gaps are within
-/// `max_distance` seconds. `times` is sorted in place.
-///
-/// Port of `TimeRangeHelpers.FindContiguous`.
-#[must_use]
-pub fn find_contiguous(times: &mut [f64], max_distance: f64) -> Option<TimeRange> {
-    if times.is_empty() {
-        return None;
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut current = TimeRange::new(times[0], times[0]);
-    let mut best = current;
-    for window in times.windows(2) {
-        let (cur, next) = (window[0], window[1]);
-        if next - cur <= max_distance {
-            current.end = next;
-            continue;
-        }
-        if current.duration() > best.duration() {
-            best = current;
-        }
-        current = TimeRange::new(next, next);
-    }
-    Some(if current.duration() > best.duration() {
-        current
-    } else {
-        best
-    })
+    // Every right position is its left position plus the shift.
+    Some((
+        TimeRange::new(position_time(start), position_time(end)),
+        TimeRange::new(position_time(start + shift), position_time(end + shift)),
+    ))
 }
 
 /// Compares two episodes' fingerprints and returns the selected shared region for
@@ -250,7 +325,7 @@ pub fn compare_episodes(
     mode: AnalysisMode,
     cfg: &CompareConfig,
 ) -> (Option<TimeRange>, Option<TimeRange>) {
-    let (lhs_ranges, rhs_ranges) = search_inverted_index(lhs, rhs, cfg);
+    let (lhs_ranges, rhs_ranges) = search_inverted_index(lhs, rhs, mode, cfg);
     let Some((mut l, mut r)) = select_region(&lhs_ranges, &rhs_ranges, mode) else {
         return (None, None);
     };
@@ -260,41 +335,30 @@ pub fn compare_episodes(
 }
 
 /// Picks the winning `(lhs, rhs)` pair (`SelectSharedRegion`), `None` when
-/// there is no candidate. Recap takes the earliest left region and the right
-/// region of the same shift (`GetEarliestTimeRange`); intro and credits take
-/// each side's longest region on its own, since `GetLongestTimeRange` sorts
-/// the two lists separately. A tie goes to the first candidate.
+/// there is no candidate. The lists are index-aligned pairs from the same
+/// shift, so the pair is picked by its left range alone (`680feadb`): the
+/// earliest for a recap, the longest otherwise, the first candidate on a tie.
 fn select_region(
     lhs: &[TimeRange],
     rhs: &[TimeRange],
     mode: AnalysisMode,
 ) -> Option<(TimeRange, TimeRange)> {
-    match mode {
-        AnalysisMode::Recap => (0..lhs.len().min(rhs.len()))
-            .reduce(|e, i| if lhs[i].start < lhs[e].start { i } else { e })
-            .map(|i| (lhs[i], rhs[i])),
-        _ => longest(lhs).zip(longest(rhs)),
-    }
-}
-
-/// The longest range, the first one on a tie: the head of upstream's
-/// longest-first `List.Sort`. That sort is .NET's introsort, which keeps the
-/// first of equal ranges at the head only up to 16 ranges, so past that an
-/// exact tie can resolve to another of them upstream. Porting
-/// `ArraySortHelper`'s introsort would match it; open work (gl-1350).
-fn longest(ranges: &[TimeRange]) -> Option<TimeRange> {
-    ranges.iter().copied().reduce(|best, r| {
-        if r.duration() > best.duration() {
-            r
-        } else {
-            best
-        }
-    })
+    (0..lhs.len().min(rhs.len()))
+        .reduce(|selected, i| {
+            let better = match mode {
+                AnalysisMode::Recap => lhs[i].start < lhs[selected].start,
+                AnalysisMode::Introduction | AnalysisMode::Credits => {
+                    lhs[i].duration() > lhs[selected].duration()
+                }
+            };
+            if better { i } else { selected }
+        })
+        .map(|i| (lhs[i], rhs[i]))
 }
 
 /// Snaps a region starting within 5 s of the episode start to exactly 0.
 fn snap_start(range: &mut TimeRange) {
-    if range.start <= 5.0 {
+    if range.start <= START_SNAP_SECONDS {
         range.start = 0.0;
     }
 }
@@ -317,9 +381,12 @@ mod tests {
         fp
     }
 
+    /// `1380a65`/`f011738`: Chromaprint's real hop, 4096 / 3 samples in
+    /// integer division.
     #[test]
-    fn sample_duration_matches_chromaprint() {
-        assert!((SAMPLE_DURATION - 0.123_839_758).abs() < 1e-6);
+    fn sample_duration_is_chromaprints_hop() {
+        assert_eq!(SAMPLE_DURATION, 1365.0 / 11025.0);
+        assert!((SAMPLE_DURATION - 0.123_809_524).abs() < 1e-9);
     }
 
     #[test]
@@ -344,13 +411,167 @@ mod tests {
         assert_eq!(entries, [(1, 3), (2, 7), (3, 2), (5, 4), (77, 5), (42, 6)]);
     }
 
+    /// `TestChromaprintAnalyzer`'s fingerprint: `len` distinct points with a
+    /// zero low byte, so a gap's points (`point ^ 0xFF`) match none of them.
+    fn ramp(len: u32) -> Vec<u32> {
+        (0..len).map(|i| 0x1000 + i * 0x100).collect()
+    }
+
+    /// `ramp` with the points of each `[start, end)` in `gaps` changed in
+    /// eight bits, after `shift` unrelated points.
+    fn ramp_with_gaps(len: u32, gaps: &[u32], shift: u32) -> Vec<u32> {
+        let differs = |i: u32| gaps.chunks(2).any(|gap| i >= gap[0] && i < gap[1]);
+        (0..shift)
+            .map(|i| 0xF000_0000 + i)
+            .chain(
+                ramp(len).into_iter().zip(0..).map(
+                    |(point, i)| {
+                        if differs(i) { point ^ 0xFF } else { point }
+                    },
+                ),
+            )
+            .collect()
+    }
+
+    /// `TestChromaprintAnalyzer`'s comparison settings: exact points, one
+    /// alignment, a 1 s minimum.
+    fn exact(max_time_skip: f64, max_intro_duration: f64) -> CompareConfig {
+        CompareConfig {
+            inverted_index_shift: 0,
+            max_bit_diff: 0,
+            max_time_skip,
+            min_region_duration: 1.0,
+            max_intro_duration,
+        }
+    }
+
+    /// The time of a sample, as upstream's `sample * SampleDuration`.
+    fn at(sample: i64) -> f64 {
+        position_time(sample)
+    }
+
+    /// `CompareEpisodes_SelectsTheLongestContiguousRun`: two fingerprints of
+    /// 200 samples (25 s) that differ over `[gap_start, gap_end)` (shift 0).
+    /// Runs under 8 s never join across a gap longer than `MaximumTimeSkip`.
+    #[rstest::rstest]
+    #[case::the_later_longer_run_wins(50, 52, 0.2, 52, 199)]
+    #[case::the_earlier_longer_run_wins(150, 152, 0.2, 0, 149)]
+    #[case::equal_length_runs_the_earlier_wins(60, 140, 0.2, 0, 59)]
+    #[case::a_gap_within_maximum_time_skip_does_not_split_the_run(100, 101, 0.3, 0, 199)]
+    fn compare_episodes_selects_the_longest_contiguous_run(
+        #[case] gap_start: u32,
+        #[case] gap_end: u32,
+        #[case] max_time_skip: f64,
+        #[case] start: i64,
+        #[case] end: i64,
+    ) {
+        let lhs = ramp(200);
+        let rhs = ramp_with_gaps(200, &[gap_start, gap_end], 0);
+        let (left, right) = compare_episodes(
+            &lhs,
+            &rhs,
+            AnalysisMode::Introduction,
+            &exact(max_time_skip, 120.0),
+        );
+        // A start within 5 s snaps to 0, which the first run's 0 is.
+        let expected = TimeRange::new(at(start), at(end));
+        assert_eq!(left, Some(expected));
+        assert_eq!(right, Some(expected));
+    }
+
+    /// `CompareEpisodes_JoinsALongGapOnlyBetweenTwoLongRuns` (`4b0a17f`,
+    /// `3614650`): two fingerprints of 600 samples (74 s) that differ over
+    /// each `[start, end)` pair of `gaps`, the second after `shift` unrelated
+    /// samples. 8 s is about 65 samples, and a gap runs from the last similar
+    /// sample before it to the first after it. The comparison with the
+    /// episodes swapped, a negative shift, mirrors it.
+    #[rstest::rstest]
+    #[case::a_5_1_s_gap_after_a_12_3_s_run_joins(&[100, 140], 120.0, 0, 0, 599)]
+    #[case::a_7_6_s_gap_over_half_the_run_the_longer_run_wins(&[100, 160], 120.0, 0, 160, 599)]
+    #[case::a_1_4_s_gap_after_a_6_1_s_run_is_too_short_to_join(&[50, 60], 120.0, 0, 60, 599)]
+    #[case::the_shorter_run_sets_the_limit(&[480, 520], 120.0, 0, 0, 479)]
+    #[case::joined_runs_join_again(&[70, 100, 170, 220], 120.0, 0, 0, 599)]
+    #[case::the_same_runs_in_reverse_order_join_the_same_way(&[380, 430, 500, 530], 120.0, 0, 0, 599)]
+    #[case::a_join_past_maximum_intro_duration_is_refused(&[100, 140], 60.0, 0, 140, 599)]
+    #[case::the_cap_measures_from_the_snapped_start(&[0, 30, 130, 170], 72.0, 0, 170, 599)]
+    #[case::a_shifted_alignment_compares_the_whole_overlap(&[0, 50, 150, 190], 120.0, 7, 50, 599)]
+    fn compare_episodes_joins_a_long_gap_only_between_two_long_runs(
+        #[case] gaps: &[u32],
+        #[case] max_intro_duration: f64,
+        #[case] shift: u32,
+        #[case] start: i64,
+        #[case] end: i64,
+    ) {
+        let lhs = ramp(600);
+        let rhs = ramp_with_gaps(600, gaps, shift);
+        let cfg = exact(0.2, max_intro_duration);
+        let (left, right) = compare_episodes(&lhs, &rhs, AnalysisMode::Introduction, &cfg);
+        let shift = i64::from(shift);
+        // Upstream's segments snap a start within 5 s to 0 too.
+        let snapped = |s: i64, e: i64| {
+            let mut range = TimeRange::new(at(s), at(e));
+            snap_start(&mut range);
+            range
+        };
+        assert_eq!(left, Some(snapped(start, end)));
+        assert_eq!(right, Some(snapped(start + shift, end + shift)));
+
+        let (swapped_left, swapped_right) =
+            compare_episodes(&rhs, &lhs, AnalysisMode::Introduction, &cfg);
+        assert_eq!(swapped_left, right);
+        assert_eq!(swapped_right, left);
+    }
+
+    /// `CompareEpisodes_ShiftedAlignmentOfEqualLengths_StopsAtTheEndOfTheOverlap`:
+    /// the shift costs the offset side its last samples, so the comparison
+    /// stops at the end of the shorter overlap rather than read past it.
     #[test]
-    fn find_contiguous_returns_longest_run() {
-        // Two runs: [0..0.5] (gap) [10..14]; the second is longer.
-        let mut times = vec![0.0, 0.25, 0.5, 10.0, 11.0, 12.0, 13.0, 14.0];
-        let r = find_contiguous(&mut times, 3.5).expect("range");
-        assert!((r.start - 10.0).abs() < 1e-9);
-        assert!((r.end - 14.0).abs() < 1e-9);
+    fn a_shifted_alignment_of_equal_lengths_stops_at_the_end_of_the_overlap() {
+        const SHIFT: u32 = 7;
+        let lhs = ramp(600);
+        let rhs: Vec<u32> = (0..SHIFT)
+            .map(|i| 0xF000_0000 + i)
+            .chain(ramp(600 - SHIFT))
+            .collect();
+        let (left, right) =
+            compare_episodes(&lhs, &rhs, AnalysisMode::Introduction, &exact(3.5, 120.0));
+        assert_eq!(left.expect("lhs").end, at(600 - 7 - 1));
+        assert_eq!(right.expect("rhs").end, at(600 - 1));
+    }
+
+    /// `577bcc1`: a recap's runs never join, so its sting keeps its own end.
+    #[test]
+    fn recap_runs_never_join() {
+        let lhs = ramp(600);
+        let rhs = ramp_with_gaps(600, &[100, 140], 0);
+        let cfg = CompareConfig {
+            min_region_duration: 3.0,
+            ..exact(0.2, 120.0)
+        };
+        let (left, _) = compare_episodes(&lhs, &rhs, AnalysisMode::Recap, &cfg);
+        // The alignment's longest run, unjoined.
+        assert_eq!(left, Some(TimeRange::new(at(140), at(599))));
+        let (intro, _) = compare_episodes(&lhs, &rhs, AnalysisMode::Introduction, &cfg);
+        assert_eq!(intro, Some(TimeRange::new(0.0, at(599))));
+    }
+
+    /// A credits run joins only while it stays within the credits window
+    /// less 1 s, which the shorter fingerprint's length stands in for:
+    /// 600 samples, 73.3 s. The runs are 0–99 and 140 to the tail's start.
+    #[rstest::rstest]
+    #[case::the_joined_run_fits_the_window(590, 0, 589)]
+    #[case::a_joined_run_past_the_window_is_refused(595, 140, 594)]
+    fn credits_runs_join_within_the_window(
+        #[case] tail: u32,
+        #[case] start: i64,
+        #[case] end: i64,
+    ) {
+        let lhs = ramp(600);
+        let rhs = ramp_with_gaps(600, &[100, 140, tail, 600], 0);
+        // Credits never read the intro maximum.
+        let cfg = exact(0.2, 0.0);
+        let (left, _) = compare_episodes(&lhs, &rhs, AnalysisMode::Credits, &cfg);
+        assert_eq!(left, Some(TimeRange::new(at(start), at(end))));
     }
 
     #[test]
@@ -437,9 +658,9 @@ mod tests {
             ..CompareConfig::default()
         };
         for _ in 0..20 {
-            let (ranges, _) = search_inverted_index(&lhs, &rhs, &cfg);
+            let (ranges, _) = search_inverted_index(&lhs, &rhs, AnalysisMode::Introduction, &cfg);
             let starts: Vec<f64> = ranges.iter().map(|r| r.start).collect();
-            let expected: Vec<f64> = Vec::from_fn(8, |k| point_time(k * 40));
+            let expected: Vec<f64> = (0..8).map(|k| at(k * 40)).collect();
             assert_eq!(starts, expected);
         }
     }
@@ -511,16 +732,16 @@ mod tests {
         );
     }
 
-    /// `GetLongestTimeRange` sorts the two lists separately, so each side
-    /// gets its own longest region, even from different shifts.
+    /// The pair is picked by its left range alone (`680feadb`): the right
+    /// range of the same shift comes with it.
     #[test]
-    fn each_side_gets_its_own_longest_region() {
+    fn the_pair_is_picked_by_its_left_range() {
         let lhs = [TimeRange::new(20.0, 40.0), TimeRange::new(50.0, 69.0)];
         let rhs = [TimeRange::new(21.0, 40.0), TimeRange::new(51.0, 71.0)];
         let picked = select_region(&lhs, &rhs, AnalysisMode::Introduction);
         assert_eq!(
             picked,
-            Some((TimeRange::new(20.0, 40.0), TimeRange::new(51.0, 71.0)))
+            Some((TimeRange::new(20.0, 40.0), TimeRange::new(21.0, 40.0)))
         );
     }
 

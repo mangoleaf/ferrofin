@@ -133,7 +133,8 @@ async fn get_public_script(State(state): State<AppState>) -> Result<Response, Ap
 }
 
 /// `GET /JavaScriptInjector/private.js` — the enabled scripts that need a
-/// signed-in user, for any signed-in user (`[Authorize]`).
+/// signed-in user, and Ferrofin's version script while its branding is on,
+/// for any signed-in user (`[Authorize]`).
 ///
 /// Port of `JavaScriptInjectorController.GetPrivateScript`.
 #[utoipa::path(

@@ -104,21 +104,32 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
-/// and `e29a760`'s `KeepExistingAnalysis` and `UseHardwareDecoding`.
+/// and the `12.0` (`e29a760`) settings ported so far, in its order
+/// (`KeepExistingAnalysis` (PR 1197), `ScanTimeoutSeconds` (`6e0cb17`),
+/// `UseSettledSeasonChromaprintConsensus`,
+/// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
+/// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
+/// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// `b29a799`'s `FirstEpisodeIntroMode`, `UseLegacyBlackFrameAnalyzer`
+/// (`300a240`) for `UseAlternativeBlackFrameAnalyzer`, and
+/// `EnhanceChapterCredits` (`a3428a9`) where `12.0` declares it);
+/// `CacheFingerprints`, which `12.0` removed (PR 966), and the
+/// `ExcludeSeries` it dropped (`f04deaa`) are not written.
 const INTRO_SKIPPER: &[&str] = &[
-    "ExcludeSeries",
     "SeriesExclusions",
     "MovieExclusions",
     "PathExclusions",
     "AutoDetectIntros",
     "KeepExistingAnalysis",
     "ReanalyzeSettledSeasons",
+    "UseSettledSeasonChromaprintConsensus",
+    "SettledSeasonChromaprintConsensusEpisodes",
     "SettledSeasonDelayHours",
     "AnalyzeSeasonZero",
     "PreferChromaprint",
-    "CacheFingerprints",
+    "EnhanceChapterCredits",
     "CacheCompressionLevel",
-    "UseAlternativeBlackFrameAnalyzer",
+    "UseLegacyBlackFrameAnalyzer",
     "RefineCreditsBoundary",
     "DetectNonBlackCredits",
     "UpdateMediaSegments",
@@ -131,6 +142,8 @@ const INTRO_SKIPPER: &[&str] = &[
     "AnalysisLengthLimit",
     "FullLengthChapters",
     "EnableSponsorBlockChapterDetection",
+    "UseEmbeddedChaptersForAnalysis",
+    "FirstEpisodeIntroMode",
     "SkipFirstEpisode",
     "SkipFirstEpisodeAnime",
     "AnimePreviewFromCreditsEnd",
@@ -140,11 +153,14 @@ const INTRO_SKIPPER: &[&str] = &[
     "MaximumCreditsDuration",
     "MaximumMovieCreditsDuration",
     "ProbeAudioDuration",
+    "PreferredAudioLanguage",
+    "PreferAudioStreamWithMostChannels",
     "MinimumRecapDuration",
     "MaximumRecapDuration",
     "MinimumRecapDetectionDuration",
     "MaximumRecapDetectionDuration",
     "DetectRecapUsingBlackFrames",
+    "AnchorRecapToColdOpen",
     "MinimumPreviewDuration",
     "MaximumPreviewDuration",
     "MinimumCommercialDuration",
@@ -164,7 +180,11 @@ const INTRO_SKIPPER: &[&str] = &[
     "ChapterAnalyzerRecapPattern",
     "ChapterAnalyzerCommercialPattern",
     "IntroEndOffset",
+    "CreditsEndOffset",
+    "IncludeCreditsEndOffsetWhenSnapping",
     "IntroStartOffset",
+    "CreditsStartOffset",
+    "IncludeIntroStartOffsetWhenSnapping",
     "MaximumFingerprintPointDifferences",
     "MaximumTimeSkip",
     "InvertedIndexShift",
@@ -172,10 +192,14 @@ const INTRO_SKIPPER: &[&str] = &[
     "SilenceDetectionMinimumDuration",
     "MaxParallelism",
     "ProcessThreads",
+    "ScanTimeoutSeconds",
     "ProcessPriority",
     "UseHardwareDecoding",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",
+    "AutoSkipIntro",
+    "AutoSkipCredits",
+    "SkipButtonVisibleSeconds",
     "EnableMainMenu",
 ];
 

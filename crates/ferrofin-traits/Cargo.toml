@@ -29,4 +29,5 @@ serde_json.workspace = true
 sqlx.workspace = true
 
 [dev-dependencies]
+rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

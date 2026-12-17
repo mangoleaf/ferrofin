@@ -35,17 +35,19 @@ use axum::{Json, Router};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SupportBundle};
+use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::{self as intro_store, StoredSegment, SupportBundleHost};
+use ferrofin_traits::intro_skipper::{
+    self as intro_store, SeasonOverrides, StoredSegment, SupportBundleHost,
+};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAdminWithDefault, RequireAuth};
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{DotnetGuid, JsonBody, Query};
 use crate::state::AppState;
 
@@ -98,7 +100,7 @@ fn ticks_to_secs(ticks: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A single skippable region, in seconds. Mirrors the plugin `Segment`; `Valid`
-/// is the computed `End > 0` flag it exposes.
+/// is the computed `End > 0 && End > Start` flag it exposes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Segment {
@@ -117,7 +119,7 @@ impl Segment {
             episode_id,
             start,
             end,
-            valid: end > 0.0,
+            valid: intro_store::is_valid(start, end),
         }
     }
 }
@@ -138,12 +140,24 @@ struct TimeStamps {
     commercial: Option<Segment>,
 }
 
-/// Whether a detection scan is currently running (`ScanStatusResponse`). Note
+/// Whether a detection scan is running (10.11's `ScanStatusResponse`). Note
 /// the plugin serialises this one type as camelCase, unlike its others.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanStatusResponse {
     is_running: bool,
+}
+
+/// One season's scan (12.0's `ScanStatusResponse`, camelCase as 10.11's).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonScanStatusResponse {
+    /// A pass in flight, or a manual scan or library pass pending.
+    is_running: bool,
+    /// The season's own manual scan is pending or running.
+    is_queued: bool,
+    /// The season's most recent completed manual scan failed.
+    failed: bool,
 }
 
 /// An episode's id and name for the visualization list (`EpisodeVisualization`).
@@ -184,14 +198,38 @@ struct EraseQuery {
     /// Also erase the cached fingerprints (`bool eraseCache = false`).
     #[serde(default)]
     erase_cache: Option<bool>,
+    /// Also erase the mode's tombstones (`bool eraseTombstones = true`).
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
 }
 
-/// Query for the season/movie erase: `bool eraseCache = false`.
+/// Query for the season/movie erase: `bool eraseCache = false`,
+/// `bool eraseTombstones = true`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EraseSeasonQuery {
     #[serde(default)]
     erase_cache: Option<bool>,
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
+}
+
+/// Query for `POST /Intros/ExcludedTimestamps/Clear`:
+/// `bool eraseTombstones = true`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EraseTombstonesQuery {
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
+}
+
+/// Query for `POST /Intros/RebuildDatabase`:
+/// `bool forceCleanOnBackupFailure = false`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RebuildQuery {
+    #[serde(default)]
+    force_clean_on_backup_failure: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +319,7 @@ async fn timestamps_for(state: &AppState, item_id: Uuid) -> Result<TimeStamps, A
 /// `POST /Episode/{Id}/Timestamps` — replace an episode/movie's user timestamps.
 ///
 /// Port of `SkipIntroController.UpdateTimestampsAsync`: each present, valid
-/// (`End > 0`) mode replaces that provider/type's stored segment. 404 when the
+/// (`End > 0`, after `Start`) mode replaces that provider/type's stored segment. 404 when the
 /// item is not an Episode or Movie.
 async fn update_timestamps(
     State(state): State<AppState>,
@@ -298,7 +336,7 @@ async fn update_timestamps(
         )));
     }
 
-    // `UpdateTimestampsAsync`: each valid (`End > 0`) mode is stored as
+    // `UpdateTimestampsAsync`: each valid (`End > 0`, after `Start`) mode is stored as
     // user-provided — analysis never replaces it — then published.
     let modes = [
         (AnalysisMode::Introduction, timestamps.introduction),
@@ -308,7 +346,7 @@ async fn update_timestamps(
         (AnalysisMode::Commercial, timestamps.commercial),
     ];
     for (mode, segment) in modes {
-        let Some(seg) = segment.filter(|s| s.end > 0.0) else {
+        let Some(seg) = segment.filter(|s| intro_store::is_valid(s.start, s.end)) else {
             continue;
         };
         state
@@ -319,6 +357,7 @@ async fn update_timestamps(
                 start: seg.start,
                 end: seg.end,
                 is_user_provided: true,
+                source: SegmentSource::User,
                 config_hash: String::new(),
             })
             .await?;
@@ -371,7 +410,8 @@ async fn get_skippable_segments(
 /// `UpdateMediaSegments` is on): the mode's go, then the items that kept a
 /// user segment of it are republished.
 /// `eraseCache` also erases the mode's cached fingerprints (Introduction and
-/// Credits only, as upstream).
+/// Credits only, as upstream); `eraseTombstones` (default on) the segments
+/// of the mode a user deleted, so detection may store them again.
 async fn erase_timestamps(
     State(state): State<AppState>,
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
@@ -384,7 +424,10 @@ async fn erase_timestamps(
             mode.value()
         )));
     };
-    let kept = state.intro_skipper.delete_mode(mode).await?;
+    let kept = state
+        .intro_skipper
+        .delete_mode(mode, query.erase_tombstones != Some(false))
+        .await?;
     if query.erase_cache == Some(true)
         && matches!(mode, AnalysisMode::Introduction | AnalysisMode::Credits)
     {
@@ -410,17 +453,32 @@ async fn erase_timestamps(
 
 /// `POST /Intros/RebuildDatabase` — rebuild the plugin's tier.
 ///
-/// Port of `IntroSkipperDbContext.RebuildDatabaseAsync`: upstream backs up its
-/// rows, recreates its database and restores only valid segments (`End > 0`).
-/// Ferrofin's tables are migration-managed, so the observable effect is the
-/// prune of invalid segments. Not published, as upstream does not refresh.
+/// Port of `SkipIntroController.RebuildDatabase` (12.0): upstream backs up its
+/// rows, recreates its database and restores only valid segments, a user's
+/// before a tombstone before an analysed one of the same range
+/// ([`intro_store::IntroSkipperStore::rebuild`]). Ferrofin's tables are
+/// migration-managed, so the observable effect is the prune. A row that
+/// cannot be read answers `409` and changes nothing, unless
+/// `forceCleanOnBackupFailure` discards it. Not published, as upstream does
+/// not refresh.
 async fn rebuild_database(
     State(state): State<AppState>,
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
-) -> Result<StatusCode, ApiError> {
-    let pruned = state.intro_skipper.prune_invalid().await?;
+    Query(query): Query<RebuildQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let force = query.force_clean_on_backup_failure == Some(true);
+    let Some(pruned) = state.intro_skipper.rebuild(force).await? else {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "message": "The existing database could not be read for backup. Repeat the request with forceCleanOnBackupFailure=true to discard what cannot be read and rebuild."
+            })),
+        )
+            .into_response());
+    };
     tracing::info!(pruned, "intro skipper: database rebuilt");
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Intros/RecheckAnalysis` — requests a re-check of every analysis
@@ -485,6 +543,7 @@ async fn create_segment(
             start: ticks_to_secs(segment.start_ticks),
             end: ticks_to_secs(segment.end_ticks),
             is_user_provided: true,
+            source: SegmentSource::User,
             config_hash: String::new(),
         })
         .await?;
@@ -518,8 +577,9 @@ struct DeleteSegmentQuery {
 ///
 /// Port of `SegmentEditorController.DeleteSegmentAsync`: the matching row of
 /// the plugin's tier goes first (by type, and by the published segment's
-/// bounds when it exists; a Commercial needs them), then the published
-/// segment.
+/// bounds when it exists; a Commercial needs them), an analysed one kept as a
+/// tombstone so analysis does not store it again (12.0, `1390a29`), then the
+/// published segment.
 /// Then the episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`),
 /// so the next analysis treats it as not analysed. Another provider's
 /// published segment is deleted on its own: it says nothing about the
@@ -571,7 +631,7 @@ async fn delete_segment(
         return Err(ApiError::NotFound(format!("segment {segment_id}")));
     }
     // The tier row goes first; if the published delete then fails, it is put
-    // back (with its user-provided flag), as upstream rolls back.
+    // back as it was, its tombstone gone, as upstream rolls back.
     let removed: Vec<StoredSegment> = state
         .intro_skipper
         .segments(item_id)
@@ -590,10 +650,8 @@ async fn delete_segment(
         .delete_timestamp(item_id, mode, range)
         .await?;
     if let Err(err) = state.media_segments.delete_segment(segment_id).await {
-        for segment in removed {
-            if let Err(restore) = state.intro_skipper.update_timestamp(segment).await {
-                tracing::error!(%restore, %item_id, "intro skipper: could not restore a segment after a failed delete");
-            }
+        if let Err(restore) = state.intro_skipper.undelete(&removed).await {
+            tracing::error!(%restore, %item_id, "intro skipper: could not restore a segment after a failed delete");
         }
         return Err(err.into());
     }
@@ -860,15 +918,33 @@ async fn reset_configuration(
 // Visualization controller
 // ---------------------------------------------------------------------------
 
-/// `GET /Intros/ScanStatus` — whether an analysis pass is running
-/// (`ScheduledTaskSemaphore.IsBusy`: the scheduled detection, the Media
-/// Segment Scan or a season rescan).
+/// `GET /Intros/ScanStatus` — whether a scan is running, as 10.11's
+/// dashboard polls it. 12.0 removed the route (PR 983); it keeps answering,
+/// with the analysis queue's `IsRunning`: a pass in flight, or a manual scan
+/// or library pass pending.
 async fn scan_status(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<Json<ScanStatusResponse>, ApiError> {
     Ok(Json(ScanStatusResponse {
         is_running: state.intro_skipper_analysis.is_running(),
+    }))
+}
+
+/// `GET /Intros/ScanStatus/{SeasonId}` — the season's scan
+/// (`VisualizationController.GetScanStatus`, PR 983): whether any scan is
+/// running, whether the season's own manual scan is pending or running, and
+/// whether its most recent completed one failed. Any id answers.
+async fn season_scan_status(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<SeasonScanStatusResponse>, ApiError> {
+    let scan = state.intro_skipper_analysis.scan_status(season_id);
+    Ok(Json(SeasonScanStatusResponse {
+        is_running: scan.is_running,
+        is_queued: scan.is_queued,
+        failed: scan.failed,
     }))
 }
 
@@ -924,17 +1000,25 @@ async fn erase_season(
         .iter()
         .filter_map(|e| Uuid::parse_str(&e.id).ok())
         .collect();
-    erase_items(&state, &ids, query.erase_cache == Some(true)).await?;
+    erase_items(&state, &ids, &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `EraseSeasonAsync`'s body (12.0's `SegmentEraser.EraseItemsAsync`): the
 /// automatic segments of `ids` go and they leave every analysed list, in one
 /// transaction, so they are analysed afresh; user-provided segments stay
-/// (PR 1091). The cache goes with them when asked, then they are republished.
-async fn erase_items(state: &AppState, ids: &[Uuid], erase_cache: bool) -> Result<(), ApiError> {
-    state.intro_skipper.forget_items(ids).await?;
-    if erase_cache {
+/// (PR 1091). The cache goes with them when asked, and the segments a user
+/// deleted unless `eraseTombstones` is off; then they are republished.
+async fn erase_items(
+    state: &AppState,
+    ids: &[Uuid],
+    query: &EraseSeasonQuery,
+) -> Result<(), ApiError> {
+    state
+        .intro_skipper
+        .forget_items(ids, query.erase_tombstones != Some(false))
+        .await?;
+    if query.erase_cache == Some(true) {
         state
             .intro_skipper_analysis
             .erase_cache(Some(ids), None)
@@ -964,7 +1048,7 @@ async fn erase_movie(
     if !is_movie {
         return Err(ApiError::NotFound(format!("movie {movie_id}")));
     }
-    erase_items(&state, &[movie_id], query.erase_cache == Some(true)).await?;
+    erase_items(&state, &[movie_id], &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1161,13 +1245,19 @@ struct ClearExcludedTimestampsResponse {
 /// exclusion policy now matches.
 ///
 /// Port of `VisualizationController.ClearExcludedTimestampsAsync`: their
-/// stored segments and cache go and they are republished; a failure is a 500,
+/// stored segments and cache go, with the segments a user deleted unless
+/// `eraseTombstones` is off, and they are republished; a failure is a 500,
 /// as upstream answers.
 async fn clear_excluded_timestamps(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
+    Query(query): Query<EraseTombstonesQuery>,
 ) -> Result<Json<ClearExcludedTimestampsResponse>, ApiError> {
-    match state.intro_skipper_analysis.clear_excluded().await {
+    match state
+        .intro_skipper_analysis
+        .clear_excluded(query.erase_tombstones != Some(false))
+        .await
+    {
         Ok(cleared) => Ok(Json(ClearExcludedTimestampsResponse {
             affected_items: cleared.affected_items,
             removed_segments: cleared.removed_segments,
@@ -1188,20 +1278,13 @@ async fn clear_excluded_timestamps(
 /// Port of `VisualizationController.GetAnalyzerAction` →
 /// `Plugin.GetAllAnalyzerActionsAsync`: every mode in declaration order, the
 /// stored action or `Default`. Elevated, as the whole controller is upstream.
-/// 404 unless the id is a season with episodes or a movie — upstream's
-/// `QueuedMediaItems.ContainsKey`, whose queue keys a movie by its own id.
+/// 404 unless the id is a season key ([`is_known_key`]).
 async fn get_analyzer_actions(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<std::collections::BTreeMap<AnalysisMode, AnalyzerAction>>, ApiError> {
-    if season_episodes(&state, season_id).await?.is_empty()
-        && !state
-            .library
-            .get_item_by_id(season_id)
-            .await?
-            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie))
-    {
+    if !is_known_key(&state, season_id).await? {
         return Err(ApiError::NotFound(format!("season {season_id}")));
     }
     let stored = state.intro_skipper.analyzer_actions(season_id).await?;
@@ -1211,6 +1294,150 @@ async fn get_analyzer_actions(
             .map(|mode| (mode, stored.get(&mode).copied().unwrap_or_default()))
             .collect(),
     ))
+}
+
+/// `SeasonResolver.IsKnownKey`: a season with episodes, or a movie — the
+/// analysis keys a movie by its own id.
+async fn is_known_key(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
+    Ok(!season_episodes(state, id).await?.is_empty()
+        || state
+            .library
+            .get_item_by_id(id)
+            .await?
+            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie)))
+}
+
+/// A season's analysis overrides (`IntroSkipper.Data.AnalysisOverrides`),
+/// null members left out as Jellyfin's JSON writer does.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AnalysisOverridesResponse {
+    /// The season's `AnalysisPercent`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_percent: Option<i32>,
+    /// The season's `AnalysisLengthLimit` (minutes); absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_length_limit: Option<i32>,
+    /// Whether the season derives previews from the credits end.
+    preview_from_credits_end: bool,
+    /// Whether analysis recommends that.
+    preview_from_credits_end_recommended: bool,
+    /// The season's `EnableSubtitleRecapDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_recap_detection: Option<bool>,
+    /// The season's `EnableSubtitlePreviewDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `GET /Intros/AnalysisOverrides/{SeasonId}` — the season's analysis
+/// overrides (`VisualizationController.GetAnalysisOverrides`, PR 994, PR
+/// 1180). A season with no stored preview choice before the plugin-wide one
+/// was copied into the seasons reads what that switch gave it
+/// (`LegacyPreviewFromCreditsEnd`). Elevated, as the whole controller is
+/// upstream; 404 unless the id is a season key (`NotFound()`: a problem
+/// document).
+async fn get_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<AnalysisOverridesResponse>, ApiError> {
+    if !is_known_key(&state, season_id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let stored = state.intro_skipper.analysis_overrides(season_id).await?;
+    let preview_from_credits_end = match stored.preview_from_credits_end {
+        Some(choice) => choice,
+        None => {
+            state
+                .intro_skipper_analysis
+                .legacy_preview_from_credits_end(season_id)
+                .await
+        }
+    };
+    Ok(Json(AnalysisOverridesResponse {
+        analysis_percent: stored.analysis_percent,
+        analysis_length_limit: stored.analysis_length_limit,
+        preview_from_credits_end,
+        preview_from_credits_end_recommended: stored.preview_from_credits_end_recommended,
+        subtitle_recap_detection: stored.subtitle_recap_detection,
+        subtitle_preview_detection: stored.subtitle_preview_detection,
+    }))
+}
+
+/// The body of `POST /Intros/AnalysisOverrides/UpdateSeason`
+/// (`IntroSkipper.Data.UpdateAnalysisOverridesRequest`), bound by the MVC
+/// binder upstream, so it takes an object only and its names bind ignoring
+/// case.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateAnalysisOverridesRequest {
+    /// The season. `null` is the empty id, as Jellyfin's `JsonGuidConverter` reads it.
+    #[serde(default, with = "ferrofin_model::json::guid")]
+    id: Uuid,
+    /// `AnalysisPercent`, or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_percent: Option<i32>,
+    /// `AnalysisLengthLimit` (minutes), or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_length_limit: Option<i32>,
+    /// Whether to derive previews from the credits end; `null` keeps the
+    /// stored choice (clients of the earlier nullable contract).
+    #[serde(default)]
+    preview_from_credits_end: Option<bool>,
+    /// `EnableSubtitleRecapDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_recap_detection: Option<bool>,
+    /// `EnableSubtitlePreviewDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `PluginConfiguration.MinimumAnalysisPercent` and `MaximumAnalysisPercent`.
+const ANALYSIS_PERCENT: std::ops::RangeInclusive<i32> = 1..=50;
+
+/// `POST /Intros/AnalysisOverrides/UpdateSeason` — store the season's
+/// analysis overrides (`VisualizationController.UpdateAnalysisOverrides`):
+/// the season's next analysis follows them, no other season's. 404 unless
+/// the id is a season key (`NotFound()`: a problem document); 400 for a
+/// percentage outside 1–50 or a length limit under 1, its message a bare
+/// JSON string as `BadRequest("…")` writes it. Elevated, as the whole
+/// controller is upstream.
+async fn update_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    JsonBody(request): JsonBody<UpdateAnalysisOverridesRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    if !is_known_key(&state, request.id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    if request
+        .analysis_percent
+        .is_some_and(|p| !ANALYSIS_PERCENT.contains(&p))
+        || request.analysis_length_limit.is_some_and(|l| l < 1)
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json("Analysis overrides are outside the supported range."),
+        )
+            .into_response());
+    }
+    state
+        .intro_skipper
+        .set_analysis_overrides(
+            request.id,
+            &SeasonOverrides {
+                analysis_percent: request.analysis_percent,
+                analysis_length_limit: request.analysis_length_limit,
+                preview_from_credits_end: request.preview_from_credits_end,
+                preview_from_credits_end_recommended: false,
+                subtitle_recap_detection: request.subtitle_recap_detection,
+                subtitle_preview_detection: request.subtitle_preview_detection,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The body of `POST /Intros/AnalyzerActions/UpdateSeason`. Port of
@@ -1251,22 +1478,49 @@ async fn update_analyzer_actions(
 
 /// `POST /Intros/ScanSeason/{SeriesId}/{SeasonId}` — rescan one season.
 ///
-/// Port of `VisualizationController.ScanSeason`: 409 when a pass is already
-/// running; otherwise, in the background, the season's segments and cache are
-/// erased and only that season is analysed again (202).
-/// 404 while the plugin is disabled, as the route of an unloaded plugin.
+/// Port of `VisualizationController.ScanSeason` (PR 978, PR 983): 202 once a
+/// manual scan is queued — the season's segments and cache are erased and
+/// only it analysed again, as its own pass once any pass in flight has
+/// finished. 404 unless the id is a movie (its own series) or a season of
+/// the series in the route, and while the plugin is disabled, as the route of
+/// an unloaded plugin.
 async fn scan_season(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path((DotnetGuid(_series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
+    Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if state.intro_skipper_analysis.rescan(season_id).await? {
-        Ok(StatusCode::ACCEPTED)
-    } else {
-        Err(ApiError::Conflict(
-            "A scan is already in progress.".to_owned(),
-        ))
+    if !season_of_series(&state, series_id, season_id).await? {
+        return Err(ApiError::NotFound(format!(
+            "season {season_id} of series {series_id}"
+        )));
     }
+    state.intro_skipper_analysis.rescan(season_id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Whether `season_id` is a season key under `series_id`
+/// (`SeasonResolver.ResolveDisplayed(seasonId)?.SeriesId == seriesId`): a
+/// movie, keyed and "seriesed" by its own id, or a season whose series the
+/// server knows.
+async fn season_of_series(
+    state: &AppState,
+    series_id: Uuid,
+    season_id: Uuid,
+) -> Result<bool, ApiError> {
+    let Some(item) = state.library.get_item_by_id(season_id).await? else {
+        return Ok(false);
+    };
+    Ok(match kind_of(&item) {
+        Some(BaseItemKind::Movie) => series_id == season_id,
+        Some(BaseItemKind::Season) => {
+            item.series_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(series_id)
+                && state.library.get_item_by_id(series_id).await?.is_some()
+        }
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,6 +1638,14 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(update_analyzer_actions),
         )
         .route(
+            "/Intros/AnalysisOverrides/{SeasonId}",
+            get(get_analysis_overrides),
+        )
+        .route(
+            "/Intros/AnalysisOverrides/UpdateSeason",
+            post(update_analysis_overrides),
+        )
+        .route(
             "/Intros/DisabledEpisodes/{SeasonId}",
             get(get_disabled_episodes),
         )
@@ -1413,6 +1675,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(scan_season),
         )
         .route("/Intros/ScanStatus", get(scan_status))
+        .route("/Intros/ScanStatus/{SeasonId}", get(season_scan_status))
         .route(
             "/FileTransformation/RegisterTransformation",
             post(register_transformation),
@@ -1424,6 +1687,8 @@ crate::query::query_parameters! {
     DeleteSegmentQuery {} => [];
     EraseSeasonQuery {} => [];
     EraseQuery {} => [];
+    EraseTombstonesQuery {} => [];
+    RebuildQuery {} => [];
 }
 
 #[cfg(test)]

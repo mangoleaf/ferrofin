@@ -1,15 +1,19 @@
 //! The chapter analyzer — port of the plugin's `ChapterAnalyzer`
-//! (intro-skipper `db09359`): a segment is a chapter whose name matches the
-//! mode's pattern (or SponsorBlock label), whose length is within the mode's
-//! bounds, and whose neighbour (the next one; the previous one for credits and
-//! previews, which are searched from the end) does not match too.
+//! (intro-skipper `db09359`, with `12.0`'s chapter patterns, `14929a7` PR
+//! 1132, `6a5bb66` PR 1133 and `fc9580b` PR 1134, the chapters the season
+//! pass reads, `fe9e4dc` PR 1093, and chapter-sourced ends, `8b861eb` PR
+//! 1118): a segment is a chapter whose name matches the mode's pattern (or
+//! SponsorBlock label), whose length is within the mode's bounds, and whose
+//! neighbour (the next one; the previous one for credits and previews, which
+//! are searched from the end) does not match too.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
 use fancy_regex::{Regex, RegexBuilder};
 use ferrofin_model::entities_media::ChapterInfo;
-use ferrofin_model::intro_skipper::AnalysisMode as Mode;
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 
 use super::engine::Item;
@@ -63,31 +67,109 @@ fn pattern(c: &IntroSkipperConfig, mode: Mode) -> &str {
     }
 }
 
-/// The mode's pattern compiled as .NET's `RegexOptions.IgnoreCase`; `None`
-/// when blank. An invalid one matches nothing, reported once per pattern.
-/// Accepted divergence: upstream's `Regex.IsMatch` throws and fails the whole
-/// pass, whereas here the other analyzers and SponsorBlock labels still run,
-/// and the pattern is part of the configuration hash, so fixing it
-/// re-analyses.
+/// The mode's pattern compiled as .NET's `RegexOptions.IgnoreCase |
+/// RegexOptions.CultureInvariant` (`ChapterPatternOptions`, PR 1133: under a
+/// Turkish server culture, `IgnoreCase` alone does not fold I to i; Rust's
+/// case folding never follows a culture), through [`dotnet_pattern`]; `None`
+/// when blank. An invalid one matches nothing (SponsorBlock labels still
+/// do), as upstream skips it (`LogInvalidChapterPattern`); the pattern is part
+/// of the configuration hash, so fixing it re-analyses.
 fn compile(expression: &str) -> Option<Regex> {
-    static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     if expression.trim().is_empty() {
         return None;
     }
-    match RegexBuilder::new(expression).case_insensitive(true).build() {
+    match RegexBuilder::new(&dotnet_pattern(expression))
+        .case_insensitive(true)
+        .build()
+    {
         Ok(regex) => Some(regex),
         Err(err) => {
-            let first = REPORTED.lock().map_or(true, |mut reported| {
-                reported
-                    .get_or_insert_default()
-                    .insert(expression.to_owned())
-            });
-            if first {
-                tracing::error!(%err, expression, "intro skipper: invalid chapter pattern; it matches nothing");
+            if first_report(&format!("invalid {expression}")) {
+                tracing::warn!(%err, expression, "intro skipper: invalid chapter pattern; skipping its chapter matches");
             }
             None
         }
     }
+}
+
+/// Whether this is the first report of `what` in this run of the server: a
+/// pattern's problem is logged once, not once per chapter or pass.
+fn first_report(what: &str) -> bool {
+    static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    REPORTED.lock().map_or(true, |mut reported| {
+        reported.get_or_insert_default().insert(what.to_owned())
+    })
+}
+
+/// A .NET pattern as fancy-regex reads it. Outside a character class, .NET's
+/// `$` and `\Z` also match before a final `\n` (without
+/// `RegexOptions.Multiline`); fancy-regex's `$` does not, and its `\Z` skips
+/// any number of them. Both become `(?=\n?\z)`. A pattern that turns on
+/// multiline mode inline (`(?m)`) is left as it is, `$` then meaning a line
+/// end in both. .NET's `\w` is `[\p{L}\p{Mn}\p{Nd}\p{Pc}]`, Rust's also holds
+/// letter numbers (`Ⅷ`) and the other marks, so `\w` and `\W` are spelled
+/// out. Inside a class, .NET reads `[`, `&&` and `~~` as characters, the
+/// regex crate as a nested class and set operations, so they are escaped.
+/// shortcut: .NET's class subtraction (`[a-z-[aeiou]]`) and its `\b` (whose
+/// word characters are .NET's) are not translated; no default uses them, so
+/// translate them if a chapter pattern ever needs it.
+fn dotnet_pattern(expression: &str) -> Cow<'_, str> {
+    const END: &str = r"(?=\n?\z)";
+    const WORD: &str = r"\p{L}\p{Mn}\p{Nd}\p{Pc}";
+    let mut out = String::with_capacity(expression.len() + 8);
+    let mut chars = expression.chars().peekable();
+    // Inside `[…]`, and whether a `]` there would be the class's first
+    // character (a literal in .NET).
+    let (mut in_class, mut class_start) = (false, false);
+    while let Some(c) = chars.next() {
+        let first = std::mem::take(&mut class_start);
+        match c {
+            '\\' => match chars.next() {
+                Some('Z') if !in_class => out.push_str(END),
+                Some('w') if in_class => out.push_str(WORD),
+                Some('w') => out.extend(["[", WORD, "]"]),
+                // Inside a class, a nested one: the regex crate's union.
+                Some('W') => out.extend(["[^", WORD, "]"]),
+                Some(escaped) => {
+                    out.push(c);
+                    out.push(escaped);
+                }
+                None => out.push(c),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+                class_start = true;
+            }
+            ']' if in_class && !first => {
+                in_class = false;
+                out.push(c);
+            }
+            '[' | '&' | '~' if in_class => {
+                out.push('\\');
+                out.push(c);
+            }
+            '(' if !in_class && chars.peek() == Some(&'?') => {
+                out.push(c);
+                out.push('?');
+                chars.next();
+                let options: String = chars
+                    .clone()
+                    .take_while(|o| o.is_ascii_alphabetic() || *o == '-')
+                    .collect();
+                if options.split('-').next().is_some_and(|on| on.contains('m')) {
+                    return Cow::Borrowed(expression);
+                }
+            }
+            '$' if !in_class => out.push_str(END),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// `TryGetSponsorBlockChapterLabel`: the label after `[SponsorBlock]:`.
@@ -99,9 +181,9 @@ fn sponsor_block_label(name: &str) -> Option<&str> {
 }
 
 /// `ChapterMatches`: a SponsorBlock label of the mode, else the pattern. A
-/// match that exhausts fancy-regex's backtracking budget is no match — the
-/// same accepted divergence as an invalid pattern (upstream's 1 s
-/// `RegexMatchTimeoutException` fails the pass).
+/// match that exhausts fancy-regex's backtracking budget is no match, as one
+/// past upstream's 1 s match timeout is (`LogChapterPatternTimedOut`, PR
+/// 1093), warned about once per pattern.
 fn chapter_matches(name: &str, regex: Option<&Regex>, mode: Mode, sponsor_block: bool) -> bool {
     if sponsor_block && let Some(label) = sponsor_block_label(name) {
         let ambiguous = mode == Mode::Commercial
@@ -118,7 +200,11 @@ fn chapter_matches(name: &str, regex: Option<&Regex>, mode: Mode, sponsor_block:
     }
     regex.is_some_and(|r| {
         r.is_match(name).unwrap_or_else(|err| {
-            tracing::debug!(%err, name, "intro skipper: chapter pattern gave up; no match");
+            if first_report(&format!("runaway {}", r.as_str())) {
+                tracing::warn!(%err, ?mode, name, "intro skipper: the chapter pattern gave up on a chapter, which counts as no match; simplify the pattern in the plugin settings");
+            } else {
+                tracing::debug!(%err, ?mode, name, "intro skipper: chapter pattern gave up; no match");
+            }
             false
         })
     })
@@ -217,10 +303,114 @@ fn find_matching_chapter(
     None
 }
 
+/// `FindFirstMatchStart`: where the first chapter matching the mode starts
+/// at or after `from`, by the mode's pattern and duration limits but without
+/// [`find_matching_chapter`]'s single-match rules (`f9762a6`, PR 1116). The
+/// credits pass reads it for the preview chapter that ends the story after a
+/// credits chapter.
+fn first_match_start(
+    entry: &QueuedEpisode,
+    chapters: &[ChapterInfo],
+    regex: Option<&Regex>,
+    mode: Mode,
+    (c, sponsor_block): (&IntroSkipperConfig, bool),
+    from: f64,
+) -> Option<f64> {
+    let (min, max) = bounds(c, mode, entry);
+    chapters.iter().enumerate().find_map(|(i, chapter)| {
+        let name = chapter.name.as_deref().filter(|n| !n.trim().is_empty())?;
+        let start = seconds(chapter.start_position_ticks);
+        let end = chapters
+            .get(i + 1)
+            .map_or(entry.duration, |next| seconds(next.start_position_ticks));
+        (start >= from
+            && end - start >= min
+            && end - start <= max
+            && chapter_matches(name, regex, mode, sponsor_block))
+        .then_some(start)
+    })
+}
+
+/// The credits pass's chapter reads, with the credits and preview patterns
+/// compiled once per pass (`ChapterAnalyzer.GetExpression`).
+pub(super) struct CreditsChapters<'a> {
+    config: &'a IntroSkipperConfig,
+    credits: Option<Regex>,
+    preview: Option<Regex>,
+}
+
+impl<'a> CreditsChapters<'a> {
+    pub(super) fn new(config: &'a IntroSkipperConfig) -> Self {
+        Self {
+            config,
+            credits: compile(pattern(config, Mode::Credits)),
+            preview: compile(pattern(config, Mode::Preview)),
+        }
+    }
+
+    /// `FindChapterCandidates(episode, Credits)`: the credits chapter match,
+    /// if any (one at most: credits allow a single match).
+    pub(super) fn matches(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+    ) -> Vec<(f64, f64)> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        find_matching_chapter(
+            entry,
+            chapters,
+            self.credits.as_ref(),
+            Mode::Credits,
+            (self.config, sponsor_block),
+        )
+        .into_iter()
+        .collect()
+    }
+
+    /// `FindChapterCandidates(episode, Preview)`: the preview chapter match,
+    /// if any, whose range keeps card credits out of a preview (PR 1180).
+    pub(super) fn preview_matches(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+    ) -> Vec<(f64, f64)> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        find_matching_chapter(
+            entry,
+            chapters,
+            self.preview.as_ref(),
+            Mode::Preview,
+            (self.config, sponsor_block),
+        )
+        .into_iter()
+        .collect()
+    }
+
+    /// `FindFirstMatchStart(episode, Preview, from)`.
+    pub(super) fn first_preview_start(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+        from: f64,
+    ) -> Option<f64> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        first_match_start(
+            entry,
+            chapters,
+            self.preview.as_ref(),
+            Mode::Preview,
+            (self.config, sponsor_block),
+            from,
+        )
+    }
+}
+
 impl DetectSegmentsTask {
     /// `ChapterAnalyzer.AnalyzeMediaFiles`: each item still needing the mode
-    /// gets its matching chapter, adjusted (without chapter snapping) and
-    /// stored.
+    /// gets its matching chapter, adjusted (offsets and episode start and end
+    /// snaps only) and stored, else a recap its black-frame fallback, adjusted
+    /// like any detected range. A recap's black-frame fallback that fails or
+    /// times out leaves the item failed (PR 948).
     pub(super) async fn chapter_analyzer(
         &self,
         items: &mut [Item],
@@ -236,26 +426,39 @@ impl DetectSegmentsTask {
         }
         let regex = compile(expression);
         for item in items.iter_mut().filter(|i| i.needs_analysis(mode)) {
-            let chapters = self.item_chapters(item.entry.episode_id).await;
-            let mut found = find_matching_chapter(
+            let chapter = find_matching_chapter(
                 &item.entry,
-                &chapters,
+                &item.chapters,
                 regex.as_ref(),
                 mode,
                 (config, sponsor_block),
             )
             .filter(|(_, end)| *end > 0.0);
-            if found.is_none() && black_frame_recap {
-                found = self
-                    .recap_from_black_frames(&item.entry, config)
-                    .await?
-                    .filter(|(_, end)| *end > 0.0);
-            }
-            let Some(range) = found else {
-                continue;
+            // A chapter range sits on authored marks: no chapter, silence or
+            // keyframe snap. A black-frame recap is adjusted like any
+            // detected range (8b861eb PR 1118).
+            let (range, chapter_sourced, source) = match chapter {
+                Some(range) => (range, true, SegmentSource::Chapter),
+                None if black_frame_recap => {
+                    let boundary = self.recap_boundary(&item.entry, config).await?;
+                    match self
+                        .recap_from_black_frames(&item.entry, boundary, config)
+                        .await
+                    {
+                        Ok(Some(range)) if range.1 > 0.0 => {
+                            (range, false, SegmentSource::BlackFrame)
+                        }
+                        Ok(_) => continue,
+                        Err(err) => {
+                            item.failed(mode, &err);
+                            continue;
+                        }
+                    }
+                }
+                None => continue,
             };
-            // No chapter snapping: chapters or black frames bound it already.
-            self.store_found(item, mode, range, config, false).await?;
+            self.store_found(item, mode, range, config, chapter_sourced, source)
+                .await?;
         }
         Ok(())
     }
@@ -317,31 +520,108 @@ mod tests {
     }
 
     #[rstest::rstest]
-    // TestIntroductionExpression
+    // ChapterExpression_MatchesExpectedLabels (12.0)
     #[case("Opening", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("OP", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("Intro", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("Intro:", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("Intro Start", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("Introduction", Mode::Introduction, Some((60.0, 90.0)))]
-    // TestEndCreditsExpression
+    #[case("01 Intro", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("\u{266A} OP", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("OP1", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening Theme", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening Credits", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening - Koi Kaze", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Main Titles", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("1. Main Titles", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Logos/Main Title", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening Credits/Skyfall", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening (Song)", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Opening Sequence", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Abertura", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("\u{30AA}\u{30FC}\u{30D7}\u{30CB}\u{30F3}\u{30B0}", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("End Credits", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Ending", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Credit start", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Closing Credits", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Credits", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Credits:", Mode::Credits, Some((1890.0, 2000.0)))]
-    // TestPreviewExpression
+    #[case("The Credits", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("End Titles", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("ED1", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("ED - Song", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Ending Theme", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Closing", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Main Episode; Credits", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Abspann", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Encerramento", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("\u{266A} ED", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Final Credits", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("Epilogue/End Credits", Mode::Credits, Some((1890.0, 2000.0)))]
     #[case("Preview", Mode::Preview, Some((1890.0, 2000.0)))]
     #[case("Trailer", Mode::Preview, Some((1890.0, 2000.0)))]
-    // TestRecapExpression
     #[case("Recap", Mode::Recap, Some((60.0, 90.0)))]
     #[case("Previously", Mode::Recap, Some((60.0, 90.0)))]
-    // TestCommercialExpression
+    #[case("Previously...", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Previously on Lost", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Previously, on Lost", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Last season on Lost", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Catch up on the story so far", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("The Road So Far", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Show - Recap", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Show \u{2013} Recap", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Show | Recap", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("(Recap)", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Chapter 01: Recap", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Lost: Previously On", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Previously in Show", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Previous Episode", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Last Time", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Last time\u{2026}", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Last time on Dragon Ball Z", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Earlier", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("Summary", Mode::Recap, Some((60.0, 90.0)))]
+    #[case("The Story So Far", Mode::Recap, Some((60.0, 90.0)))]
     #[case("Ad", Mode::Commercial, Some((60.0, 90.0)))]
     #[case("Advertisement", Mode::Commercial, Some((60.0, 90.0)))]
     #[case("Commercial", Mode::Commercial, Some((60.0, 90.0)))]
     #[case("Intermission", Mode::Commercial, Some((60.0, 90.0)))]
+    // TestChapterExpressionIgnoresColonDelimitedEndLabels
+    #[case("Intro: End", Mode::Introduction, None)]
+    #[case("Opening: End", Mode::Introduction, None)]
+    #[case("Credits: End", Mode::Credits, None)]
+    #[case("Ending: End", Mode::Credits, None)]
+    #[case("Preview: End", Mode::Preview, None)]
+    #[case("Recap: End", Mode::Recap, None)]
+    #[case("Previously: End", Mode::Recap, None)]
+    #[case("Commercial: End", Mode::Commercial, None)]
+    #[case("Intermission: End", Mode::Commercial, None)]
+    // ChapterExpression_IgnoresTitlesThatOnlyContainAModeWord
+    #[case("Opening Night", Mode::Introduction, None)]
+    #[case("Grand Opening", Mode::Introduction, None)]
+    #[case("Introduction to Tosca", Mode::Introduction, None)]
+    #[case("Intro - What is THE DRAMA about?", Mode::Introduction, None)]
+    #[case("Tokyo OP", Mode::Introduction, None)]
+    #[case("Photo Op", Mode::Introduction, None)]
+    #[case("Opening Credits", Mode::Credits, None)]
+    #[case("Happy Ending", Mode::Credits, None)]
+    #[case("Alternate Ending", Mode::Credits, None)]
+    #[case("Ed Gein", Mode::Credits, None)]
+    #[case("Meet Ed", Mode::Credits, None)]
+    #[case("Credit Card", Mode::Credits, None)]
+    #[case("ED-209", Mode::Credits, None)]
+    // RecapExpression_IgnoresTitlesThatOnlyContainARecapWord
+    #[case("The Last Supper", Mode::Recap, None)]
+    #[case("Earlier That Day", Mode::Recap, None)]
+    #[case("Executive Summary", Mode::Recap, None)]
+    #[case("2023 Recap", Mode::Recap, None)]
+    #[case("Last Time in New York", Mode::Recap, None)]
+    #[case("Previously Unreleased", Mode::Recap, None)]
+    #[case("Previously Onward", Mode::Recap, None)]
+    #[case("Recapture", Mode::Recap, None)]
+    #[case("Recap End", Mode::Recap, None)]
+    #[case("Preview/Recap", Mode::Recap, None)]
     // TestCommercialExpressionIgnoresSponsorBlockOnlyAndEndLabels
     #[case("Intermission/Intro", Mode::Commercial, None)]
     #[case("Intermission/Intro Animation", Mode::Commercial, None)]
@@ -349,17 +629,18 @@ mod tests {
     #[case("Intermission End", Mode::Commercial, None)]
     #[case("Intermission/Intro End", Mode::Commercial, None)]
     #[case("Intermission/Intro Animation End", Mode::Commercial, None)]
-    // TestChapterExpressionIgnoresColonDelimitedEndLabels
-    #[case("Intro: End", Mode::Introduction, None)]
-    #[case("Credits: End", Mode::Credits, None)]
-    #[case("Preview: End", Mode::Preview, None)]
-    #[case("Recap: End", Mode::Recap, None)]
-    #[case("Commercial: End", Mode::Commercial, None)]
-    #[case("Intermission: End", Mode::Commercial, None)]
+    // ChapterExpression_IgnoresCaseUnderATurkishCulture (PR 1133), and
     // `RegexOptions.IgnoreCase`.
+    #[case("END CREDITS", Mode::Credits, Some((1890.0, 2000.0)))]
+    #[case("OPENING", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("opening", Mode::Introduction, Some((60.0, 90.0)))]
     #[case("INTRO: end", Mode::Introduction, None)]
     #[case("Intro: END", Mode::Introduction, None)]
+    // B16: a scene title is not an intro.
+    #[case("The Intro Scene", Mode::Introduction, None)]
+    // .NET's `$` also matches before one final newline ([`dotnet_pattern`]).
+    #[case("Intro\n", Mode::Introduction, Some((60.0, 90.0)))]
+    #[case("Intro\n\n", Mode::Introduction, None)]
     fn chapter_expressions(
         #[case] name: &str,
         #[case] mode: Mode,
@@ -447,6 +728,87 @@ mod tests {
         assert_eq!(
             find_chapter("Intro", Mode::Introduction, expression, true),
             None
+        );
+    }
+
+    /// `$` and `\Z` outside a class become .NET's end (before one final
+    /// newline); inside a class, escaped, or under an inline `(?m)` they stay.
+    #[rstest::rstest]
+    #[case(r"Intro$", r"Intro(?=\n?\z)")]
+    #[case(r"Intro\Z", r"Intro(?=\n?\z)")]
+    #[case(r"a\z", r"a\z")]
+    #[case(r"[$]\$", r"[$]\$")]
+    #[case(r"[]$]x$", r"[]$]x(?=\n?\z)")]
+    #[case(r"[^]$]$", r"[^]$](?=\n?\z)")]
+    #[case(r"[\]$]$", r"[\]$](?=\n?\z)")]
+    #[case(r"(?i)a$", r"(?i)a(?=\n?\z)")]
+    #[case(r"(?=x)a$", r"(?=x)a(?=\n?\z)")]
+    #[case(r"(?-m)a$", r"(?-m)a(?=\n?\z)")]
+    #[case(r"(?m)a$", r"(?m)a$")]
+    #[case(r"\w+\W", r"[\p{L}\p{Mn}\p{Nd}\p{Pc}]+[^\p{L}\p{Mn}\p{Nd}\p{Pc}]")]
+    #[case(r"[\w-]", r"[\p{L}\p{Mn}\p{Nd}\p{Pc}-]")]
+    #[case(r"[x\W]", r"[x[^\p{L}\p{Mn}\p{Nd}\p{Pc}]]")]
+    #[case(r"[[]", r"[\[]")]
+    #[case(r"[a&&b~~c]", r"[a\&\&b\~\~c]")]
+    #[case(r"a&&b~~", r"a&&b~~")]
+    #[case(r"(?im:a$)", r"(?im:a$)")]
+    fn dotnet_ends_are_translated(#[case] expression: &str, #[case] translated: &str) {
+        assert_eq!(dotnet_pattern(expression), translated);
+    }
+
+    /// The translated `$` matches where .NET's does.
+    #[test]
+    fn a_dollar_matches_before_one_final_newline() {
+        let re = compile("^Intro$").expect("valid");
+        let matches = |name: &str| re.is_match(name).expect("no backtrack limit");
+        // `[x\W]`'s nested class compiles and means what .NET's does.
+        let word = compile(r"^[x\W]$").expect("valid");
+        for (name, matched) in [("x", true), (" ", true), ("\u{2167}", true), ("a", false)] {
+            assert_eq!(word.is_match(name).expect("match"), matched, "{name}");
+        }
+        // Characters in a class, as .NET reads them.
+        let class = compile(r"^[[a&&b]+$").expect("valid");
+        for (name, matched) in [("[&", true), ("ab", true), ("c", false)] {
+            assert_eq!(class.is_match(name).expect("match"), matched, "{name}");
+        }
+        assert!(matches("Intro"));
+        assert!(matches("Intro\n"));
+        assert!(!matches("Intro\n\n"));
+        assert!(!matches("Intro\r\n"));
+        assert!(!matches("Intro x"));
+    }
+
+    /// The patterns against .NET 10's `Regex.IsMatch` with upstream's options
+    /// (`testdata/chapter_pattern_oracle.json`): the defaults, older defaults
+    /// and patterns over the translated anchors and `\w`, on upstream's chapter
+    /// names and case, culture, space and newline edges. The one difference is
+    /// the long s (U+017F): .NET's case equivalence leaves it alone, Rust's
+    /// Unicode case folding makes it an `s`.
+    #[test]
+    fn the_patterns_match_as_dotnet_does() {
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            patterns: std::collections::HashMap<String, String>,
+            names: Vec<String>,
+            matches: std::collections::HashMap<String, Vec<usize>>,
+        }
+        let oracle: Oracle =
+            serde_json::from_str(include_str!("testdata/chapter_pattern_oracle.json"))
+                .expect("oracle");
+        assert!(oracle.names.len() > 200 && oracle.patterns.len() > 10);
+        let mut differ = Vec::new();
+        for (key, expression) in &oracle.patterns {
+            let regex = compile(expression).expect("valid");
+            for (index, name) in oracle.names.iter().enumerate() {
+                let dotnet = oracle.matches[key].contains(&index);
+                if regex.is_match(name).expect("no backtrack limit") != dotnet {
+                    differ.push((key.as_str(), name.as_str()));
+                }
+            }
+        }
+        assert!(
+            differ.iter().all(|(_, name)| name.contains('\u{17F}')),
+            "{differ:?}"
         );
     }
 
