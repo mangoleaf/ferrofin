@@ -1,4 +1,4 @@
--- 0059: drop the five FerrofinIX_ copies 0014 made of indexes the Jellyfin 12 shape has under
+-- 0060: drop the five FerrofinIX_ copies 0014 made of indexes the Jellyfin 12 shape has under
 -- its own IX_ names (three on UserData, one each on BaseItemImageInfos and BaseItemProviders):
 -- same columns, order, collation and direction, none partial, so every write to those tables
 -- maintained each column list twice and the planner used only one. 0014 runs on every path;

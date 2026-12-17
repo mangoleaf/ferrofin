@@ -1,4 +1,4 @@
-//! Migration 0059 drops the five `FerrofinIX_` copies `0014` made of indexes
+//! Migration 0060 drops the five `FerrofinIX_` copies `0014` made of indexes
 //! the Jellyfin 12 shape has under its own `IX_` names, so a write to
 //! `UserData`, `BaseItemImageInfos` or `BaseItemProviders` maintains each
 //! column list once. Adopted databases of every generation end on a fresh
@@ -75,19 +75,19 @@ async fn the_copies_go_and_their_identical_twins_stay() {
         migrations: Cow::Owned(
             full.migrations
                 .iter()
-                .filter(|m| m.version < 59)
+                .filter(|m| m.version < 60)
                 .cloned()
                 .collect(),
         ),
         ..sqlx::migrate!("./migrations")
     };
-    before.run(&pool).await.expect("migrations through 0058");
+    before.run(&pool).await.expect("migrations before 0060");
 
     let mut twins = Vec::new();
     for (copy, twin) in PAIRS {
         let copy_shape = shape(&pool, copy).await;
         let twin_shape = shape(&pool, twin).await;
-        assert!(copy_shape.is_some(), "{copy} exists before 0059");
+        assert!(copy_shape.is_some(), "{copy} exists before 0060");
         assert_eq!(
             copy_shape, twin_shape,
             "{copy} and {twin} index the same columns the same way"
@@ -95,7 +95,7 @@ async fn the_copies_go_and_their_identical_twins_stay() {
         twins.push(twin_shape);
     }
 
-    full.run(&pool).await.expect("migration 0059");
+    full.run(&pool).await.expect("migration 0060");
 
     for ((copy, twin), twin_before) in PAIRS.into_iter().zip(twins) {
         assert_eq!(shape(&pool, copy).await, None, "{copy} is dropped");
