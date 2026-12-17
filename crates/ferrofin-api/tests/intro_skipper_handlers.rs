@@ -1542,8 +1542,15 @@ async fn editor_and_rebuild_routes_validate_like_upstream() {
     let store = Arc::new(ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default());
     let app = app.with_intro_skipper_store(Arc::clone(&store) as _);
     let item = Uuid::from_u128(0x52);
+    // As an older release stored it: analysis no longer writes one.
+    let invalid = |_: &ferrofin_traits::intro_skipper::ItemRows| {
+        ferrofin_traits::intro_skipper::SegmentChange {
+            insert: vec![stored(item, Mode::Recap, 0.0, 0.0)],
+            ..Default::default()
+        }
+    };
     app.intro_skipper
-        .update_timestamp(stored(item, Mode::Recap, 0.0, 0.0))
+        .change_segments(item, &invalid)
         .await
         .unwrap();
     // A row it cannot read stops the rebuild until it may discard it.
