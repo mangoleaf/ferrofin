@@ -3786,7 +3786,7 @@ mod tests {
         assert_eq!(derive(&user, false), EpisodeState::UserProvided);
         // A restored row carries no hash: the list (its re-arm) settles it.
         let restored = [seg(Mode::Introduction, 0.0, 30.0)];
-        assert!(restored[0].config_hash.is_empty());
+        assert_eq!(restored[0].config_hash, "");
         assert_eq!(derive(&restored, true), EpisodeState::Analyzed);
         assert_eq!(derive(&restored, false), EpisodeState::NotAnalyzed);
         // Beside a row of another hash it does not settle the item.
