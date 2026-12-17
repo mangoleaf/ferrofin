@@ -774,13 +774,13 @@ compare with.
 
 ### JavaScript Injector
 - Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
-  (the bundles, the loader, the logo and the registrations), the `JavaScriptInjectorManager` trait
-  in `crates/ferrofin-traits/src/javascript_injector.rs`, the routes in
-  `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers (`inject_web_index`,
-  `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`, and vendored assets
-  `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page, its stylesheet, and
-  the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose notices are in
-  `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
+  (the bundles, the loader, the logo, Ferrofin's name and the registrations), the
+  `JavaScriptInjectorManager` trait in `crates/ferrofin-traits/src/javascript_injector.rs`, the
+  routes in `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers
+  (`inject_web_index`, `brand_web_file`, `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`,
+  and vendored assets `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page,
+  its stylesheet, and the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose
+  notices are in `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
   `ferrofin-logo-setting.html` and `logo/`.
 - Ported (`1bfbce1`, tag `4.2.0.0`): the configuration and the save-time sanitizer of its entries
   (`XmlSanitizer`; an empty name becomes "My Custom Script"), the settings page with its editor,
@@ -846,9 +846,10 @@ compare with.
     Transformation's entries are; `XmlSerializer` reads a class's members in any order, and the
     top-level members keep their declaration order. Its shape was read from the plugin's C# classes,
     not captured from a Jellyfin with the plugin installed.
-  - **Ferrofin's logo** (D5 to D7). Ferrofin adds a `ReplaceJellyfinLogo` setting (on by default,
-    and when stored without it; the export reports it when off and never writes it) and a **Replace
-    Jellyfin logo** checkbox, which `build.rs` inserts into the staged copy of the vendored page
+  - **Ferrofin's logo** (D5 and D6; D7, which kept Jellyfin's name, gave way to the next item).
+    Ferrofin adds a `ReplaceJellyfinLogo` setting (on by default, and when stored without it; the
+    export reports it when off and never writes it) and a **Use
+    Ferrofin branding** checkbox, which `build.rs` inserts into the staged copy of the vendored page
     after the "Allow external script URLs" block (the build fails if the page loses that anchor).
     While the plugin is enabled and the box ticked, the `/web` files holding jellyfin-web 12.4's
     square Jellyfin logo (`icon-transparent`, `notificationicon`, the favicon and the touch icons,
@@ -856,6 +857,15 @@ compare with.
     and the touch icons at their sizes (`touchicon512` scaled up from the 400 px mark), and the 400
     px mark for `icon-transparent` (536 px upstream) and `notificationicon` (440 px), which the page
     scales. The two wide banners stay Jellyfin's: Ferrofin has no art of that shape (D6; the art
-    they need is specified in gl-2092). The name "Jellyfin" in the tab title and the web app
-    manifest is not changed (D7). The logo files go out with `Cache-Control: no-cache` whatever the
-    switch, so a change reaches a browser at its next load. Upstream has none of this.
+    they need is specified in gl-2092). The logo files go out with `Cache-Control: no-cache` whatever
+    the switch, so a change reaches a browser at its next load. Upstream has none of this.
+  - **Ferrofin's name** (the branding plan's D1 and D4). The same switch, and the plugin enabled,
+    put "Ferrofin" for "Jellyfin" in what `/web` sends: `index.html`'s `<title>` and
+    `application-name`, `manifest.json`'s `name` and `short_name`, and the values of the 19
+    translation keys whose English text uses Jellyfin for this server (`KEYS` in
+    `javascript_injector/branding.rs`: every key naming it but `LabelDisplayLanguageHelp`, Jellyfin's
+    translation project, and `ConfirmEndPlayerSession`, the app on another device), case-sensitive,
+    in every translation file. Lower-case `jellyfin`, other scripts and every other key are left
+    alone, and so are `ProductName` and `Version` in the API. The manifest and the translation files
+    go out whole, `no-cache`, with an `ETag` of what was sent, whatever the switch or the plugin's
+    enabled flag. Upstream has none of this.
