@@ -60,19 +60,31 @@ compare with.
   chapters, black frames, credit scenes, recaps, anime previews), silence and
   keyframe snapping, `ProbeAudioDuration`, `ProcessPriority`/`ProcessThreads`,
   the detection cache, the Clean Intro Skipper Cache task, automatic analysis
-  (`Entrypoint`) and `AnalyzeAgain`, `MediaSegmentsFirstEpisodeFilter`, the task
-  identities and the support bundle. The upstream xUnit suites are
-  transliterated beside the code they test.
+  (`Entrypoint`), `MediaSegmentsFirstEpisodeFilter`, the task identities and the
+  support bundle. The upstream xUnit suites are transliterated beside the code
+  they test.
 - Ported from `12.0` ahead of the pin (the re-base on `12.0` moves the pin in
-  its last phase): each ffmpeg filter scan names its `blackframe`, `showinfo`
-  or `metadata` instance with a token drawn per scan and reads only that
-  instance's lines, and `blackdetect` intervals are clipped to the probed range
-  when read (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw, can
-  then forge no black frame, keyframe or keyframe visual, nor an interval
-  outside the range. `silencedetect` and `blackdetect` log under their class
-  names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
-  Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
-  decode arrives with the `12.0` credits analyzer.
+  its last phase): the analysis hash model (`2c676a2` PR 948's hash and queue
+  parts, `6dd8c2e` PR 965, `9080fbc` PR 1163, `36faf99` PR 1208):
+  `AnalyzeAgain` is gone and each season's per-mode hash alone decides, with
+  12.0's Credits (`v3`, `minRegion`) and Preview (`v2`, `animePreview`) inputs,
+  action `None` recorded, an empty hash read as never analysed, Chromaprint
+  availability invalidating upward only, the queue reasons logged, and the
+  Silence and BlackInterval cache keys. 12.0's later hash changes arrive with the
+  features they describe: the credits pass (which freezes Credits' `prefer`,
+  `pct` and `minRegion` at the defaults and moves to `bflegacy`/`bfVersion=3`),
+  Recap's `v3` with its sting end and cold-open tokens, the audio stream choice,
+  subtitles, the chapter source, season overrides, per-mode playback offsets
+  and the newer detection-cache versions. Each ffmpeg filter scan names its
+  `blackframe`, `showinfo` or `metadata` instance with a token drawn per scan
+  and reads only that instance's lines, and `blackdetect` intervals are clipped
+  to the probed range, in media time, when read (`d920687`, `abca8ef`). A
+  file's tags, which ffmpeg prints raw, can then forge no black frame, keyframe
+  or keyframe visual, nor an interval outside the range. `silencedetect` and
+  `blackdetect` log under their class names in jellyfin-ffmpeg 7.1.3, so
+  upstream names neither, and neither does Ferrofin. `abca8ef`'s cut-frame
+  refactor has no counterpart yet: the cut decode arrives with the `12.0`
+  credits analyzer.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -93,12 +105,19 @@ compare with.
     for the settings file on 2026-11-24, gl-1935).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
-    results are analysed again with it.
+    results are analysed again with it. The hash is per season and mode
+    (`10.11`'s model, which PR 947 changed as PR 948 changed 12.0's
+    per-episode records); the plugin's records are not imported (Storage),
+    so a hash only has to agree with Ferrofin's own.
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
     when neither exists.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
-    hash (upstream's Credits hash lets the Preview pass delete it for good);
+    hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
+    12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
+    `CreditsDerived` provenance the Preview pass leaves alone, which needs the
+    provenance store not ported yet). The Preview hash carries `animePreview`
+    (PR 948), so turning the setting off retires these previews;
     Matroska `DURATION` tags parse at any fraction length (.NET's `TimeSpan`
     stops at seven digits); a changed file is analysed again (below).
   - **Changed files:** when a library scan finds a video's file changed, it
@@ -119,6 +138,16 @@ compare with.
     detection keeps the end; an invalid or runaway chapter pattern matches
     nothing, reported once per pattern (upstream fails the pass); a negative
     adjustment window is logged once, not per segment.
+  - **Chromaprint check** (PR 1208): upstream probes ffmpeg for every pass and
+    skips a pass whose probe is inconclusive. Here the fingerprinter is chosen
+    once at startup, so a pass without one checks ffmpeg first and is skipped
+    when the check leaves Chromaprint's absence open: ffmpeg now lists the
+    `chromaprint` muxer (the startup probe failed; a restart picks it up), or a
+    probe fails after `-version` answered. An ffmpeg that cannot report its
+    version settles it, so a server without ffmpeg still analyses chapters,
+    as before. A skipped scheduled pass is logged, not failed, so the Media
+    Segment Scan still runs its providers; a skipped automatic run keeps its
+    seasons for the next run without restarting the timer.
   - **Concurrency:** the clean task holds the one-pass latch (upstream takes no
     lock and can delete segments a concurrent pass just stored).
   - **Automatic analysis:** library changes arrive through the event bus (D8),
@@ -127,9 +156,26 @@ compare with.
   - **Media Segment Scan** (`TaskExtractMediaSegments`) runs detection (D5),
     then every registered segment provider — the plugin's `SegmentProvider`
     publishing what detection stored, as upstream's scan runs it.
-  - **Support bundle:** the version line also names Ferrofin's; the ffmpeg
-    checks run when the bundle is asked for (upstream: at start); the bundle
-    names the Chromaprint backend. The queue counts come from the last
+  - **Support bundle** (12.0's sections, `GET /IntroSkipper/SupportBundle/Json`
+    and its Markdown on `GET /IntroSkipper/SupportBundle`, PR 919, PR 1003,
+    PR 1105): the Jellyfin version line also names Ferrofin's; the plugin
+    version has no commit suffix; "Runtime" names Rust and the target
+    (`linux-x86_64`) for .NET's framework and runtime identifier; the overview
+    also names the Chromaprint backend; "File Transformation plugin" says
+    installed when the plugin manager lists the compiled-in extension. The
+    ffmpeg checks run when the bundle is asked for (upstream: at start), and a
+    check that could not start ffmpeg shows the error as its output (upstream
+    shows no section for it). "Scan running" and "Queue contents" keep the
+    form they had before upstream's one scheduler (PR 978, PR 983), which
+    replaces them with "Queue" in its phase. The settings are listed in the
+    order Ferrofin's configuration declares them, and the legacy
+    `ExcludeSeries` (dropped upstream by PR 967) by its number of names, as
+    the lists. Every fingerprint failure reads "chromaprint output was
+    malformed": the fingerprinter has no timeout yet, and a failure to start
+    it, which upstream lets fail the season, is listed too. The settings reset
+    (`POST /IntroSkipper/Configuration/Reset`) also keeps `ExcludeSeries`, and
+    the saved settings reach the analysis through the configuration-changed
+    event, as a dashboard save does. The queue counts come from the last
     whole-library queue (the scheduled pass, Clean Intro Skipper Cache, Clear
     excluded). An automatic analysis or a season rescan queues only its
     seasons (below), so a bundle asked for after one builds the whole queue
