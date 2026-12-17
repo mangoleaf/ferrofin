@@ -59,6 +59,10 @@ serde_json.workspace = true
 indexmap.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
+# Intro Skipper's subtitle sidecars in a legacy charset, decoded with the
+# detector the server's subtitle encoder uses.
+chardetng.workspace = true
+encoding_rs.workspace = true
 
 [dev-dependencies]
 # The concrete managers the tests run the extensions against; the extensions

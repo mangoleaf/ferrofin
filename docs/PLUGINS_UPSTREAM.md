@@ -40,10 +40,12 @@ compare with.
     `queue.rs` (`QueueManager`), `engine.rs` (`BaseItemAnalyzerTask`,
     `ChromaprintAnalyzer`, `TimeAdjustmentHelper`), `chapter_analyzer.rs`,
     `black_frame.rs` (`BlackFrameAnalyzer`, the legacy analyzer, and
-    recaps), `keyframe_analyzer.rs` (`Analyzers/Credits/KeyframeAnalyzer`),
-    `keyframe_scan.rs` (`KeyframeScan`, `KeyframeVisualTraits`,
-    `CardRunFinder`, `CutStart`, `BlackFrameThresholdHelper`),
-    `credits_combiner.rs` (`CreditsCandidateCombiner`), `credits_pass.rs`
+    recaps), `subtitle_analyzer.rs` (`SubtitleAnalyzer`,
+    `SubtitleSidecarFiles`), `keyframe_analyzer.rs`
+    (`Analyzers/Credits/KeyframeAnalyzer`), `keyframe_scan.rs`
+    (`KeyframeScan`, `KeyframeVisualTraits`, `CardRunFinder`, `CutStart`,
+    `BlackFrameThresholdHelper`), `credits_combiner.rs`
+    (`CreditsCandidateCombiner`), `credits_pass.rs`
     (`Analyzers/Credits/CreditsPass`), `automatic.rs`
     (`Entrypoint`, and the passes the queue runs), `scheduler.rs`
     (`AnalysisScheduler`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
@@ -52,7 +54,9 @@ compare with.
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
     `FFmpegOutputParser`), `ffmpeg/pages.rs` (`RawPageReader`, `PageFacts`),
     `ffmpeg/hardware.rs` (hardware decode), `ffmpeg/chapters.rs` (embedded
-    chapters), `fingerprint.rs` (Chromaprint);
+    chapters), `ffmpeg/subtitles.rs` (`ExtractSubtitleCuesAsync`,
+    `SubtitleLanguageSelection`, the .NET neutral-culture table
+    `ffmpeg/neutral_cultures.tsv`), `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
@@ -390,9 +394,9 @@ compare with.
     ancestry (`e72cd93` PR 1160), as the filter here already did. `18c909d`
     (PR 980), `223a086` (PR 1165) and `a6f9fc5` change only the settings
     page, which arrives with the pin. The subtitle overrides are stored and
-    answered; the keep hash takes them, with the percentage, the limit and the
-    preview choice, from the same season inputs, and subtitle detection
-    (gl-2122) will when it lands.
+    answered; the analysis hash, the keep hash and subtitle detection take
+    them, with the percentage, the limit and the preview choice, from the
+    same season inputs.
   - previews derived from the credits (`AnimePreviewDeriver`, with
     `fe9ada2` PR 1112, `1433a8d` PR 1104, `c0ce71d`'s settled reset and PR
     1180; gl-2148): a derived preview runs from the end of the episode's last
@@ -487,6 +491,55 @@ compare with.
     BlackFrame cache keys are 12.0's `v2`, so rows written without the select
     are scanned again; the page scan's key is 12.0's `v2` too, which no
     release scanned without the select.
+  - recap and preview detection from subtitles (`e5f447b` PR 1072, `79f4ccd`,
+    `7a9b3b7` PR 1075, `a5a327f`, `67c224a` PR 1076, `a83b385` PR 1078): with
+    `EnableSubtitleRecapDetection` or `EnableSubtitlePreviewDetection` on (both
+    off by default), or a season's override of either, the subtitle analyzer
+    runs after the chapter analyzer (a chapter match outranks it) and before
+    the recap black-frame fallback, now an analyzer of its own, and
+    Chromaprint (unless the season's action or `PreferChromaprint` puts
+    Chromaprint first). It reads the text subtitle streams ffmpeg decodes to
+    text (`SubtitleLanguages` selects them, untagged and `und` ones always
+    read) and the text sidecars beside the file and in the item's metadata
+    folder (a `.sub` beside an `.idx` is `VobSub` and skipped; a sidecar's
+    language comes from its name, by code or English or native name), in one
+    ffmpeg run per episode and mode, only around the window the mode needs (a
+    Matroska head list or a seek and a stop), each stream's WebVTT capped at
+    its share of 16 MiB. A sidecar that is not UTF-8 is decoded with its
+    detected charset first. A recap starts at the first cue matching
+    `SubtitleRecapPattern` inside the recap fingerprint window and ends at
+    the first chapter start, else the first black run of at least 2 s,
+    between `MinimumRecapDuration` and `MaximumRecapDuration` after it and
+    before an intro that follows; a preview runs from the last cue matching
+    `SubtitlePreviewPattern` in the last `MaximumPreviewDuration` seconds to
+    the end. Neither is adjusted, and both are stored with the `Subtitle`
+    source, which outranks Chromaprint's, the black-frame fallback's and a
+    credits-derived preview. A scan that could not read everything leaves the
+    episode unresolved: its rows stay served and it is analysed again next
+    pass; a match without an end settles it with its standing rows. The
+    patterns, with markup removed from the cue and its whitespace collapsed,
+    go through the chapter patterns' .NET translation, which now also spells
+    out `\b` and `\B` as .NET's boundaries
+    (`intro_skipper/testdata/subtitle_pattern_oracle.json`, no difference); an
+    invalid pattern leaves the mode open. A Chromaprint recap now ends at the
+    first black run of at least 2 s after its sting (`67c224a`), an anchored
+    one starting at the cold open's fade as before. While subtitle preview
+    detection will run in the pass, the derive after Credits leaves the
+    episodes' Preview state to it (`settlePreviewState: false`). The hashes
+    carry 12.0's tokens: `|stingEnd=black2` in every Recap hash (so each
+    season re-analyses Recap once, D6) and, only while a mode's subtitle
+    detection is active in the season, `|chapterBeforeSubtitle` and the
+    subtitle part (pattern, normalized languages, and for Recap
+    `|subtitleRecapEnd=black2`) in 12.0's compound
+    `subtitle-v1:{conventional}:{full}` form. `a5a327f` only relabels the
+    settings page's fields.
+- Not yet ported, from `7a9b3b7`, `67c224a` and `a83b385` (gl-2122): rerunning
+  subtitle detection alone after a change of the subtitle settings
+  (`IsSubtitleOnlyHashChange`, `RunSubtitleOnlyAnalysisAsync`; today the whole
+  Recap or Preview chain runs again, from cached prints) or of a sidecar
+  (`SubtitleFileVersion`; today a sidecar added later is read only when the
+  mode runs again). Both need a per-episode analysis record, which the
+  per-season store lacks (Storage, Hashes).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -658,13 +711,14 @@ compare with.
     or runaway chapter pattern is warned about once per pattern (upstream: an
     invalid one once per pass, a runaway one per chapter); a negative
     adjustment window is logged once, not per segment.
-  - **Chapter patterns:** .NET patterns run on fancy-regex, translated where
-    the two read a pattern differently: outside a character class, `$` and
-    `\Z` become `(?=\n?\z)`, .NET's end before one final newline (unless the
-    pattern turns multiline on inline); `\w` and `\W` become .NET's word class
-    (`[\p{L}\p{Mn}\p{Nd}\p{Pc}]`); inside a class, `[`, `&` and `~` stay
-    characters. .NET's class subtraction and `\b` are not translated (no
-    default uses them). Against
+  - **Chapter and subtitle patterns:** .NET patterns run on fancy-regex,
+    translated where the two read a pattern differently: outside a character
+    class, `$` and `\Z` become `(?=\n?\z)`, .NET's end before one final
+    newline (unless the pattern turns multiline on inline); `\w` and `\W`
+    become .NET's word class (`[\p{L}\p{Mn}\p{Nd}\p{Pc}]`), and `\b` and `\B`
+    lookarounds over it and the zero-width (non-)joiner, .NET's boundary
+    characters; inside a class, `[`, `&` and `~` stay characters. .NET's
+    class subtraction is not translated (no default uses it). Against
     .NET 10's `Regex.IsMatch` with the plugin's options over upstream's chapter
     names and case, culture and whitespace edges
     (`intro_skipper/testdata/chapter_pattern_oracle.json`), the one difference
@@ -678,9 +732,12 @@ compare with.
     hash they were made under, and an automatic segment counts as analysed
     only under the hash its season records.
   - **Settings page:** the page is still `db09359`'s, which has no field for
-    `UseEmbeddedChaptersForAnalysis` until the last phase moves the page; it
-    is set through `POST /Plugins/{id}/Configuration` or adopted from
-    `IntroSkipper.xml`, and exported to it.
+    `UseEmbeddedChaptersForAnalysis` or the subtitle settings
+    (`EnableSubtitleRecapDetection`, `EnableSubtitlePreviewDetection`,
+    `SubtitleRecapPattern`, `SubtitlePreviewPattern`, `SubtitleLanguages`)
+    until the last phase moves the page; they are set through
+    `POST /Plugins/{id}/Configuration` or adopted from `IntroSkipper.xml`,
+    and exported to it.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -701,6 +758,25 @@ compare with.
     Segment Scan still runs its providers; a skipped changed-items pass keeps
     its items for the next change's pass (upstream retries them after a fresh
     quiet period, since it probes again).
+  - **Subtitles:** Ferrofin records analysis per season, and an item whose
+    automatic rows of a mode all carry the season's current hash reads as
+    analysed (Hashes). So an unresolved episode's rows are kept under the hash
+    `subtitle-unresolved`, which no configuration gives: still served, the
+    episode analysed again next pass (upstream leaves its per-episode record
+    unwritten); a rejected episode's standing rows are re-stamped with the
+    current hash, its record. `ClearSubtitleSegmentsAsync` has no
+    counterpart: a subtitle row an episode still holds when the analyzer runs
+    is stale, and the cleanup after the chain removes it. The language table
+    is .NET 10's neutral cultures on ICU, copied
+    (`ffmpeg/neutral_cultures.tsv`); a non-UTF-8 sidecar's charset is guessed
+    with `chardetng`, as the server's subtitle encoder guesses it, where
+    upstream uses Jellyfin's `UtfUnknown`; the WebVTT files go to a temporary
+    directory of the system's, not the plugin's; an extraction run's log and
+    the stream listing are measured against their caps when the process ends
+    rather than killed at them (as the embedded chapter probe); an incomplete
+    scan, a recap without an end and an invalid pattern are logged at debug
+    per episode, the pattern once per run of the server at warning (upstream:
+    per episode and per pass, at warning and information).
   - **Concurrency:** the clean task runs as a pass of the analysis queue,
     after the pass in flight (upstream takes no lock and can delete segments a
     concurrent pass just stored). The detection task and the Media Segment

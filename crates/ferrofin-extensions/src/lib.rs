@@ -83,6 +83,10 @@ pub struct ExtensionContext {
     /// The server configuration: the Intro Skipper's dashboard shows a
     /// season's episodes by Jellyfin's `DisplaySpecialsWithinSeasons`.
     pub server_config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
+    /// The server's paths: the Intro Skipper's subtitle detection also reads
+    /// the subtitles saved in an item's metadata folder. `None` where the
+    /// server keeps none (tests), so only the media folder is read.
+    pub paths: Option<Arc<dyn ferrofin_traits::system::PathManager>>,
     /// The user accounts: an authentication provider looks up and provisions
     /// the users it signs in through them. Such a provider is registered with
     /// this same manager ([`register_auth_providers`]), so each holds the
@@ -492,6 +496,7 @@ mod tests {
             chapters: Arc::new(NoChapters),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             users: Arc::clone(&users) as Arc<dyn UserManager>,
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(

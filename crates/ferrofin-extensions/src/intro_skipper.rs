@@ -56,6 +56,7 @@ mod platform;
 mod preview_deriver;
 mod queue;
 mod scheduler;
+mod subtitle_analyzer;
 mod support_bundle;
 
 use crate::{Extension, ExtensionContext};
@@ -88,6 +89,22 @@ const DEFAULT_INTRO_PATTERN: &str = r"(^[\s0-9.\u266A-]*|/\s*)((Intro|Introducti
 /// followed by Credits or Titles anywhere in the title. "Ed Gein", "Happy
 /// Ending" and "Opening Credits" stay out.
 const DEFAULT_CREDITS_PATTERN: &str = r"(^[0-9.\s\u266A]*|[+,;:]\s*)((The\s+)?Credits?|(Mixed\s+)?(ED[0-9]*(v[0-9]+)?|Ending)|Outro|Closing|Cast\s+List|Abspann|Encerramento|\u30A8\u30F3\u30C7\u30A3\u30F3\u30B0)(\s+(Theme|Song|Music|Start))?(?![\s:]+End)\s*($|:|[-\u2013\u2014]\s)|(^|[^a-z])(End|Ending|Closing|Early|Final)\s+(Credits?|Titles?)(?![a-z])(?![\s:]+End)";
+
+/// The default subtitle recap pattern (`67c224a`, PR 1076): recap wordings in
+/// English, German, Spanish, French, Portuguese, Italian, Dutch, Japanese,
+/// Chinese and Korean. "previously on", the Italian "episodio precedente" and
+/// "episodi precedenti" and the Chinese one match anywhere in the cue, and
+/// "previously on" ends without a word boundary ("Previously onShow"); the
+/// German, Spanish, French, Portuguese, Dutch and Japanese ones must open the
+/// cue, since a title card is a whole cue and some also occur in dialogue;
+/// the Korean one follows the title, so it must close the cue.
+const DEFAULT_SUBTITLE_RECAP_PATTERN: &str = r"\bpreviously\s+on|^\W*(?:zuvor\s+bei|zuletzt\s+bei|was\s+bisher\s+geschah|bisher\s+bei|anteriormente|previamente|précédemment|wat\s+voorafging)|episodio?\s+precedent[ei]|^\W*前回までは|前情提要|지난\s*이야기\W*$";
+
+/// The default subtitle preview pattern (`67c224a`, PR 1076): "next time"
+/// only at the start of the cue, after at most one speaker label
+/// (`NARRATOR:`, `[Narrator]`, `(narrator)`), so dialogue that only contains
+/// it does not match; or "here's the preview" or "now the preview".
+const DEFAULT_SUBTITLE_PREVIEW_PATTERN: &str = r"\b(?:here(?:'|’)?s|now)\s+the\s+preview\b|^\W*(?:\[[^\]]*\]|\([^)]*\)|[^\s:]+:)?\s*next\s+time\b";
 
 /// The default recap chapter pattern (`14929a7`, PR 1132): a recap phrase only
 /// at the start of the title or after a separator (a hyphen, an en or em dash,
@@ -333,6 +350,7 @@ fn detector(cx: &ExtensionContext) -> DetectSegmentsTask {
         chapters: Arc::clone(&cx.chapters),
         localization: Arc::clone(&cx.localization),
         server_config: Arc::clone(&cx.server_config),
+        paths: cx.paths.clone(),
     }
 }
 
@@ -774,6 +792,27 @@ pub struct IntroSkipperConfig {
     /// analysed episode then costs one ffprobe.
     pub use_embedded_chapters_for_analysis: bool,
 
+    // ---- Subtitles ----------------------------------------------------------
+    /// Detect recaps from text subtitle cues matching `SubtitleRecapPattern`
+    /// (`e5f447b` PR 1072); each analysed episode then costs one ffprobe and
+    /// one ffmpeg run over its first minutes.
+    pub enable_subtitle_recap_detection: bool,
+    /// Detect previews from text subtitle cues matching
+    /// `SubtitlePreviewPattern`; each analysed episode then costs one ffprobe
+    /// and one ffmpeg run over its last `MaximumPreviewDuration` seconds.
+    pub enable_subtitle_preview_detection: bool,
+    /// The .NET regular expression a recap's title card matches, against the
+    /// cue text with markup removed and whitespace collapsed.
+    pub subtitle_recap_pattern: String,
+    /// The .NET regular expression a preview's title card matches, against
+    /// the cue text with markup removed and whitespace collapsed.
+    pub subtitle_preview_pattern: String,
+    /// The comma-separated language codes of the subtitles that subtitle
+    /// detection reads (`ger, eng`; ISO 639-1, 639-2/B and 639-2/T alike);
+    /// empty reads every language. Untagged streams and sidecars without a
+    /// language in their name are always read.
+    pub subtitle_languages: String,
+
     // ---- FFmpeg -----------------------------------------------------------
     /// The maximum number of seasons analysed concurrently (`f0de806`).
     pub max_parallelism: i32,
@@ -851,6 +890,27 @@ impl IntroSkipperConfig {
             self.process_threads,
             self.scan_timeout_seconds,
         )
+    }
+
+    /// `ActiveSubtitlePattern(mode, detectionOverride)`: the subtitle pattern
+    /// that detects `mode` in a season whose detection override for it is
+    /// `detection` (`None` inherits the setting), the single answer to "is
+    /// subtitle detection active" (the analysis hash, the analyzer chain and
+    /// the subtitle analyzer all ask it); `None` unless the mode is Recap or
+    /// Preview, its detection is on and its pattern is not blank.
+    fn active_subtitle_pattern(&self, mode: WireMode, detection: Option<bool>) -> Option<&str> {
+        let (enabled, pattern) = match mode {
+            WireMode::Recap => (
+                detection.unwrap_or(self.enable_subtitle_recap_detection),
+                &self.subtitle_recap_pattern,
+            ),
+            WireMode::Preview => (
+                detection.unwrap_or(self.enable_subtitle_preview_detection),
+                &self.subtitle_preview_pattern,
+            ),
+            _ => return None,
+        };
+        (enabled && !pattern.trim().is_empty()).then_some(pattern.as_str())
     }
 }
 
@@ -936,6 +996,12 @@ impl Default for IntroSkipperConfig {
                 r"(^|\s)(Ad(vert(isement)?)?|Commercial|Intermission)(?![\s:]+End)(\s|:|$)".to_owned(),
             enable_sponsor_block_chapter_detection: true,
             use_embedded_chapters_for_analysis: false,
+            // Subtitles
+            enable_subtitle_recap_detection: false,
+            enable_subtitle_preview_detection: false,
+            subtitle_recap_pattern: DEFAULT_SUBTITLE_RECAP_PATTERN.to_owned(),
+            subtitle_preview_pattern: DEFAULT_SUBTITLE_PREVIEW_PATTERN.to_owned(),
+            subtitle_languages: String::new(),
             // FFmpeg
             max_parallelism: 2,
             process_priority: "BelowNormal".to_owned(),
@@ -988,6 +1054,8 @@ struct DetectSegmentsTask {
     /// The server's `DisplaySpecialsWithinSeasons`, which decides what the
     /// dashboard shows under a season.
     server_config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
+    /// Items' metadata folders, where subtitles saved for them live.
+    paths: Option<Arc<dyn ferrofin_traits::system::PathManager>>,
 }
 
 #[allow(clippy::unnecessary_literal_bound)]
@@ -2488,6 +2556,7 @@ mod tests {
                 chapters: Arc::new(crate::tests::NoChapters),
                 localization: Arc::new(ferrofin_core::LocalizationManager::default()),
                 server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+                paths: None,
                 actions: Arc::clone(&actions)
                     as Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
             },
@@ -4052,6 +4121,7 @@ mod tests {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -4137,6 +4207,7 @@ mod tests {
             chapters: Arc::new(FakeChapters(vec![("Part A", 0), ("Part B", 51)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -4171,6 +4242,7 @@ mod tests {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -4205,6 +4277,7 @@ mod tests {
             chapters: Arc::new(FakeChapters(chapters)),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             ..h.task.clone()
         }
     }
@@ -5114,12 +5187,14 @@ mod tests {
         );
     }
 
-    /// A recap runs from the start to the last black frame before the recap
-    /// detection limit (120 s): from a shared Chromaprint card, or — with
-    /// `DetectRecapUsingBlackFrames` and no Chromaprint — from black frames
-    /// alone. A stored intro bounds it, so one at 0 leaves no recap.
+    /// A recap from a shared Chromaprint card runs from the start to the
+    /// first black run of at least 2 s after the card (`67c224a`: the black
+    /// from 60 s on); one from black frames alone (with
+    /// `DetectRecapUsingBlackFrames` and no Chromaprint) to the last black
+    /// frame before the recap detection limit (120 s). A stored intro bounds
+    /// either, so one at 0 leaves no recap.
     #[rstest]
-    #[case::chromaprint_card(r#"{"ScanIntroduction":false}"#, true, Some((0.0, 119.9)))]
+    #[case::chromaprint_card(r#"{"ScanIntroduction":false}"#, true, Some((0.0, 60.0)))]
     #[case::black_frames_alone(
         r#"{"ScanIntroduction":false,"DetectRecapUsingBlackFrames":true}"#,
         false,
@@ -5679,10 +5754,11 @@ mod tests {
 
     /// `TestRecapDetection.AnalyzeMediaFiles_AnchoredRecapSurvivesAnEarlierPairMatchingAtEpisodeStart`
     /// (PR 955): A opens with a logo B also has at 0:00 and, after a cold
-    /// open, a sting at 35 s that C also has; black frames sit at 28 s (the
-    /// fade before the sting), 50 s and 90 s. In every order, A's recap starts
-    /// at the fade, and each episode's black frames are scanned once however
-    /// many pairs it takes part in.
+    /// open, a sting at 35 s that C also has; the black frames are
+    /// `BlackFrameFixtures.RecapBlackFrames` (`67c224a`'s), with the fade
+    /// before the sting at 28 s and the black run that ends the recap at 90 s.
+    /// In every order, A's recap starts at the fade, and each episode's black
+    /// frames are scanned once however many pairs it takes part in.
     #[rstest]
     #[case("ABC")]
     #[case("ACB")]
@@ -5725,14 +5801,27 @@ mod tests {
             (b.as_str(), print(0x20000, &[(0.0, 5.0, 0x1000)])),
             (c.as_str(), print(0x30000, &[(35.0, 40.0, 0x2000)])),
         ];
-        let black = |time, frame| crate::ffmpeg::BlackFrame {
-            percentage: 100,
-            time,
-            frame,
+        // `CreateDenseFrames`: two frames a second, numbered from `from * 2`.
+        #[allow(clippy::cast_possible_truncation)]
+        let dense = |from: f64, to: f64| {
+            (0..)
+                .map(move |i| from + f64::from(i) * 0.5)
+                .take_while(move |time| *time <= to)
+                .map(|time| crate::ffmpeg::BlackFrame {
+                    percentage: 100,
+                    time,
+                    frame: (time * 2.0) as i64,
+                })
         };
+        let frames = dense(8.0, 10.5)
+            .chain(dense(28.0, 28.0))
+            .chain(dense(50.0, 50.5))
+            .chain(dense(90.0, 92.5))
+            .chain(dense(105.0, 105.0))
+            .collect();
         let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
             chromaprint: true,
-            range_frames: Some(vec![black(28.0, 0), black(50.0, 1), black(90.0, 2)]),
+            range_frames: Some(frames),
             ..crate::ffmpeg::FakeFfmpeg::default()
         });
         let task = printed(
@@ -6119,6 +6208,318 @@ mod tests {
                 .map(|s| (s.start, s.end));
             assert_eq!(preview, Some((1750.0, 1800.0)), "{id}");
         }
+    }
+
+    // ---- Subtitle detection (`TestBaseItemAnalyzerTaskOrchestration`'s
+    // subtitle cases, intro-skipper `12.0` at `e29a760`) ----
+
+    /// Recap only, without Chromaprint's other modes, with these settings.
+    fn recap_only(extra: &str) -> String {
+        format!(
+            r#"{{"ScanIntroduction":false,"ScanCredits":false,"ScanPreview":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false{extra}}}"#
+        )
+    }
+
+    /// The task over `config` with these subtitles (by path suffix) and
+    /// chapters, and the fake ffmpeg to read its calls from.
+    fn with_subtitles(
+        h: &Harness,
+        config: &str,
+        subtitles: &[(&str, crate::ffmpeg::subtitles::SubtitleScan)],
+        chapters: Vec<(&'static str, i64)>,
+    ) -> (DetectSegmentsTask, Arc<crate::ffmpeg::FakeFfmpeg>) {
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            subtitles: subtitles
+                .iter()
+                .map(|(key, scan)| ((*key).to_owned(), scan.clone()))
+                .collect(),
+            black_from: Some(60.0),
+            // As the harness's: a muxer the fingerprinter lacks would make
+            // the pass's Chromaprint check inconclusive.
+            chromaprint: h.task.fingerprinter.is_some(),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as _,
+            chapters: Arc::new(FakeChapters(chapters)),
+            ..configured(h, config)
+        };
+        (task, ffmpeg)
+    }
+
+    fn scan(complete: bool, cues: &[(f64, &str)]) -> crate::ffmpeg::subtitles::SubtitleScan {
+        crate::ffmpeg::subtitles::SubtitleScan {
+            cues: cues
+                .iter()
+                .map(|(start, text)| crate::ffmpeg::subtitles::SubtitleCue {
+                    start: *start,
+                    end: start + 3.0,
+                    text: (*text).to_owned(),
+                })
+                .collect(),
+            complete,
+        }
+    }
+
+    fn subtitle_reads(ffmpeg: &crate::ffmpeg::FakeFfmpeg) -> usize {
+        ffmpeg
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|call| call.0 == "subtitles")
+            .count()
+    }
+
+    async fn stored_of(h: &Harness, id: Uuid, mode: WireMode) -> Option<StoredSegment> {
+        h.actions
+            .segments(id)
+            .await
+            .expect("segments")
+            .into_iter()
+            .find(|s| s.mode == mode)
+    }
+
+    /// B16: an episode whose subtitles say "Previously on" gets a recap with
+    /// `EnableSubtitleRecapDetection` on, ending at the next chapter, and
+    /// none with it off (the default reads no subtitles).
+    #[rstest]
+    #[case::on(true)]
+    #[case::off(false)]
+    #[tokio::test]
+    async fn a_subtitle_recap_is_found_only_with_the_setting_on(#[case] on: bool) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let config = recap_only(if on {
+            r#","EnableSubtitleRecapDetection":true"#
+        } else {
+            ""
+        });
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(true, &[(10.0, "Previously on the show")]))],
+            vec![("Episode", 0), ("Part 2", 40)],
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        for id in [EP_A, EP_B] {
+            let recap = stored_of(&h, id, WireMode::Recap)
+                .await
+                .map(|s| (s.start, s.end));
+            assert_eq!(recap, on.then_some((10.0, 40.0)));
+        }
+        assert_eq!(subtitle_reads(&ffmpeg), if on { 2 } else { 0 });
+        // Settled: the next pass reads nothing.
+        let (task, ffmpeg) = with_subtitles(&h, &config, &[], vec![("Episode", 0), ("Part 2", 40)]);
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(subtitle_reads(&ffmpeg), 0);
+    }
+
+    /// `ChapterMatchTakesPrecedenceOverSubtitleMatch`: a chapter recap
+    /// settles the episode before its subtitles are read.
+    #[tokio::test]
+    async fn a_chapter_recap_outranks_a_subtitle_one() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &recap_only(r#","EnableSubtitleRecapDetection":true"#),
+            &[("", scan(true, &[(6.0, "Previously on the show")]))],
+            vec![("Recap", 5), ("Opening", 30)],
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!((recap.start, recap.end), (5.0, 30.0));
+        assert_eq!(subtitle_reads(&ffmpeg), 0);
+    }
+
+    /// `PreviewMode_PartialSubtitleMatchRemainsTheOnlyPreviewAndRetryable`
+    /// for recaps: a match from an incomplete scan is served, but not
+    /// recorded, so the next pass reads the subtitles again and records it.
+    #[tokio::test]
+    async fn an_incomplete_scans_match_is_served_and_retried() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let config = recap_only(r#","EnableSubtitleRecapDetection":true"#);
+        let chapters = || vec![("Episode", 0), ("Part 2", 40)];
+        let (task, _) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(false, &[(10.0, "Previously on the show")]))],
+            chapters(),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!(
+            (recap.start, recap.end, recap.config_hash.as_str()),
+            (10.0, 40.0, subtitle_analyzer::UNRESOLVED_HASH)
+        );
+        let state = h.actions.season_states(SEASON).await.expect("states");
+        assert!(
+            state
+                .get(&WireMode::Recap)
+                .is_none_or(|s| s.episode_ids.is_empty()),
+            "{state:?}"
+        );
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(true, &[(10.0, "Previously on the show")]))],
+            chapters(),
+        );
+        task.execute(&TaskProgress::default()).await.expect("retry");
+        assert_eq!(subtitle_reads(&ffmpeg), 2);
+        let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!((recap.start, recap.end), (10.0, 40.0));
+        assert_ne!(recap.config_hash, subtitle_analyzer::UNRESOLVED_HASH);
+        let (task, ffmpeg) = with_subtitles(&h, &config, &[], chapters());
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled");
+        assert_eq!(subtitle_reads(&ffmpeg), 0);
+    }
+
+    /// `RecapMode_SubtitleRecapWithoutAnEnd_KeepsTheStaleRecapAndSettles`:
+    /// with no chapter or black run after the cue, the match has no end;
+    /// every retry would find the same, so the standing recap stays, now
+    /// recorded, and the mode settles.
+    #[tokio::test]
+    async fn a_subtitle_recap_without_an_end_keeps_the_standing_recap_and_settles() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let config = recap_only(r#","EnableSubtitleRecapDetection":true"#);
+        h.actions
+            .update_timestamp(StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Recap,
+                start: 5.0,
+                end: 15.0,
+                is_user_provided: false,
+                source: ferrofin_model::intro_skipper::SegmentSource::Chromaprint,
+                config_hash: "old-config".to_owned(),
+            })
+            .await
+            .expect("stale recap");
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(true, &[(30.0, "Previously on the story")]))],
+            Vec::new(),
+        );
+        // No black run either: the frames start past the recap boundary.
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            subtitles: ffmpeg.subtitles.clone(),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as _,
+            ..task
+        };
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        let parsed: IntroSkipperConfig = serde_json::from_str(&config).expect("config");
+        let hash = config_hash::analysis(
+            &parsed,
+            WireMode::Recap,
+            ferrofin_model::intro_skipper::AnalyzerAction::Default,
+            false,
+            &config_hash::SeasonInputs::default(),
+        );
+        assert_eq!(
+            (recap.start, recap.end, recap.config_hash),
+            (5.0, 15.0, hash)
+        );
+        assert!(stored_of(&h, EP_B, WireMode::Recap).await.is_none());
+        let (task, ffmpeg) = with_subtitles(&h, &config, &[], Vec::new());
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(subtitle_reads(&ffmpeg), 0);
+    }
+
+    /// `67c224a`'s rank rule: a subtitle recap outranks Chromaprint's, so a
+    /// settled sibling compared for its print keeps its subtitle recap while
+    /// the other episode takes Chromaprint's (to the first long black run).
+    #[tokio::test]
+    async fn chromaprint_keeps_a_siblings_subtitle_recap() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let (task, _) = with_subtitles(
+            &h,
+            &recap_only(r#","EnableSubtitleRecapDetection":true"#),
+            &[(
+                "s01e01.mkv",
+                scan(true, &[(10.0, "Previously on the show")]),
+            )],
+            vec![("Episode", 0), ("Part 2", 40)],
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let recap = |s: Option<StoredSegment>| s.map(|s| (s.start, s.end));
+        assert_eq!(
+            recap(stored_of(&h, EP_A, WireMode::Recap).await),
+            Some((10.0, 40.0))
+        );
+        assert_eq!(
+            recap(stored_of(&h, EP_B, WireMode::Recap).await),
+            Some((0.0, 60.0))
+        );
+    }
+
+    /// The anime series of the harness.
+    async fn anime(h: &Harness) {
+        let series_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
+            .expect("stored type name");
+        h.persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(SERIES),
+                type_: series_type.to_owned(),
+                name: Some("Show".to_owned()),
+                genres: Some("Anime".to_owned()),
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("anime series");
+    }
+
+    /// `PreviewMode_SubtitlePreviewSupersedesBlackFrameDerivedPreview` and
+    /// `PreviewMode_SubtitleFailureStillDerivesCreditsFallbackAndRemainsRetryable`:
+    /// with subtitle preview detection on, a matching cue gives the preview
+    /// over the one derived from the credits; without one, the derived
+    /// preview stands; with an incomplete scan it stands too, and the
+    /// episode is retried.
+    #[rstest]
+    #[case::matching_cue(true, &[(1750.0, "Here's the preview")], Some(1750.0), false)]
+    #[case::no_cue(true, &[], None, false)]
+    #[case::incomplete(false, &[], None, true)]
+    #[tokio::test]
+    async fn a_subtitle_preview_outranks_the_derived_anime_preview(
+        #[case] complete: bool,
+        #[case] cues: &[(f64, &str)],
+        #[case] subtitle_start: Option<f64>,
+        #[case] retried: bool,
+    ) {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        anime(&h).await;
+        let config = r#"{"AnimePreviewFromCreditsEnd":true,"EnableSubtitlePreviewDetection":true,"ScanRecap":false,"ScanCommercial":false}"#;
+        let (task, _) = with_subtitles(&h, config, &[("", scan(complete, cues))], Vec::new());
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let credits = stored_of(&h, EP_A, WireMode::Credits)
+            .await
+            .expect("credits");
+        let preview = stored_of(&h, EP_A, WireMode::Preview)
+            .await
+            .expect("preview");
+        assert_eq!(
+            (preview.start, preview.end),
+            (subtitle_start.unwrap_or(credits.end), 1800.0)
+        );
+        // An unresolved episode stays out of Preview's analysed list, so it
+        // is retried; the derived preview it keeps carries the credits' hash,
+        // so only that list records it.
+        let listed = state_of(&h, WireMode::Preview)
+            .await
+            .is_some_and(|s| s.episode_ids.contains(&EP_A));
+        assert_eq!(listed, !retried);
+        let (task, ffmpeg) = with_subtitles(&h, config, &[("", scan(complete, cues))], Vec::new());
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(subtitle_reads(&ffmpeg), if retried { 2 } else { 0 });
+        let again = stored_of(&h, EP_A, WireMode::Preview)
+            .await
+            .expect("preview");
+        assert_eq!((again.start, again.end), (preview.start, preview.end));
     }
 
     #[tokio::test]
