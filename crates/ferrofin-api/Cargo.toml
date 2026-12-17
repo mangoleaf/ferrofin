@@ -57,6 +57,8 @@ serde_urlencoded.workspace = true
 form_urlencoded.workspace = true
 percent-encoding.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+# The Intro Skipper segment editor's revision (`SegmentRevision.Compute`, SHA-256).
+sha2.workspace = true
 thiserror.workspace = true
 utoipa.workspace = true
 uuid.workspace = true

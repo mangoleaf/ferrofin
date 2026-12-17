@@ -15,8 +15,8 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource}
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    IntroSkipperStore, SEGMENT_COMPARISON_EPSILON, SeasonState, StoredSegment, UpdateDecision,
-    decide_update, within_deleted_range,
+    IntroSkipperStore, ItemRows, SEGMENT_COMPARISON_EPSILON, SeasonState, SegmentChange,
+    StoredSegment, UpdateDecision, decide_update, within_deleted_range,
 };
 use uuid::Uuid;
 
@@ -131,6 +131,51 @@ async fn insert_segment(
     .execute(conn)
     .await
     .map_err(db_err)?;
+    Ok(())
+}
+
+/// The item's segments and tombstones, read on `conn`.
+async fn read_item_rows(
+    conn: &mut sqlx::SqliteConnection,
+    item_id: Uuid,
+) -> Result<ItemRows, ServiceError> {
+    let mut read = async |table: &str, columns: &str| {
+        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"SELECT {columns} FROM "{table}" WHERE "ItemId" = ?1"#
+        )))
+        .bind(item_id.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok::<Vec<StoredSegment>, ServiceError>(rows.into_iter().filter_map(to_segment).collect())
+    };
+    let segments = read("FerrofinIntroSkipperSegments", SEGMENT_COLUMNS).await?;
+    let tombstones = read("FerrofinIntroSkipperTombstones", TOMBSTONE_COLUMNS).await?;
+    Ok(ItemRows {
+        segments,
+        tombstones,
+    })
+}
+
+/// Runs `sql`, whose `WHERE` is [`RANGE_MATCH`], for each segment's item,
+/// mode and range.
+async fn for_each_range(
+    conn: &mut sqlx::SqliteConnection,
+    sql: &str,
+    segments: &[StoredSegment],
+) -> Result<(), ServiceError> {
+    for segment in segments {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .bind(segment.item_id.to_string())
+            .bind(segment.mode.value())
+            .bind(true)
+            .bind(segment.start)
+            .bind(segment.end)
+            .bind(SEGMENT_COMPARISON_EPSILON)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -282,6 +327,55 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         Ok(rows.into_iter().filter_map(to_segment).collect())
+    }
+
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError> {
+        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        read_item_rows(&mut conn, item_id).await
+    }
+
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError> {
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let rows = read_item_rows(&mut tx, item_id).await?;
+        let change = plan(&rows);
+        // A tombstone keeps its row's id, which AUTOINCREMENT never hands out again.
+        for_each_range(
+            &mut tx,
+            &format!(
+                r#"INSERT INTO "FerrofinIntroSkipperTombstones"
+                   ("Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash")
+                   SELECT "Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash"
+                   FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH} AND "IsUserProvided" = 0"#
+            ),
+            &change.tombstone,
+        )
+        .await?;
+        // Rows match by item, mode and range within the epsilon, as the plan
+        // matched them; it never holds two rows that close.
+        let delete = format!(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH}"#);
+        for_each_range(&mut tx, &delete, &change.tombstone).await?;
+        for_each_range(&mut tx, &delete, &change.remove).await?;
+        for_each_range(
+            &mut tx,
+            &format!(r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#),
+            &change.drop_tombstones,
+        )
+        .await?;
+        for segment in &change.insert {
+            insert_segment(&mut tx, segment).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(rows)
     }
 
     async fn segments_of(
@@ -1733,6 +1827,88 @@ mod tests {
                 .update_timestamp(seg(1, Introduction, 12.0, 61.0, false))
                 .await
                 .unwrap()
+        );
+    }
+
+    /// The segment editor's changes (12.0's `ApplyChangeAsync`): one plan
+    /// over the item's rows, applied in its transaction. A re-type keeps the
+    /// analysed segment's range as a tombstone under its row's id, a restore
+    /// brings it back analysed with its source, and other items are untouched.
+    #[tokio::test]
+    async fn an_editor_change_applies_to_the_rows_it_was_planned_on() {
+        use AnalysisMode::{Commercial, Introduction, Recap};
+        use ferrofin_traits::intro_skipper::{EditOutcome, SegmentEdit, plan_edit, segment_id};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(1);
+        for segment in [
+            seg(1, Introduction, 10.0, 60.0, false),
+            seg(1, Commercial, 100.0, 120.0, false),
+            seg(2, Introduction, 10.0, 60.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        let id: i64 = sqlx::query_scalar(
+            r#"SELECT "Id" FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = 0"#,
+        )
+        .bind(item.to_string())
+        .fetch_one(store.db.pool())
+        .await
+        .unwrap();
+        let intro = seg(1, Introduction, 10.0, 60.0, false);
+        let retype = SegmentEdit::Update {
+            id: segment_id(&intro),
+            mode: Some(Recap),
+            start: 10.0,
+            end: 60.0,
+        };
+        let seen = store
+            .change_segments(item, &|rows| plan_edit(rows, item, &retype).change)
+            .await
+            .unwrap();
+        assert_eq!(seen.segments.len(), 2, "{seen:?}");
+        let rows = store.item_rows(item).await.unwrap();
+        assert_eq!(rows.tombstones, std::slice::from_ref(&intro));
+        let mut kept: Vec<_> = rows
+            .segments
+            .iter()
+            .map(|s| (s.mode, s.is_user_provided, s.source))
+            .collect();
+        kept.sort_by_key(|k| k.0.value());
+        assert_eq!(
+            kept,
+            [
+                (Recap, true, SegmentSource::User),
+                (Commercial, false, SegmentSource::Chromaprint)
+            ]
+        );
+        let tombstone_id: i64 =
+            sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinIntroSkipperTombstones""#)
+                .fetch_one(store.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(tombstone_id, id, "a tombstone keeps its row's id");
+
+        let restore = SegmentEdit::Restore {
+            id: segment_id(&intro),
+        };
+        let seen = store
+            .change_segments(item, &|rows| plan_edit(rows, item, &restore).change)
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan_edit(&seen, item, &restore).outcome,
+            EditOutcome::Changed(_)
+        ));
+        let rows = store.item_rows(item).await.unwrap();
+        assert!(rows.tombstones.is_empty(), "{rows:?}");
+        assert!(rows.segments.contains(&StoredSegment {
+            config_hash: String::new(),
+            ..intro
+        }));
+        assert_eq!(rows.segments.len(), 3);
+        assert_eq!(
+            store.segments(Uuid::from_u128(2)).await.unwrap(),
+            [seg(2, Introduction, 10.0, 60.0, false)]
         );
     }
 

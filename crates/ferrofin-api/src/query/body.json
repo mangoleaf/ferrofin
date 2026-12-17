@@ -23,6 +23,10 @@
   "timestamps",
   "The timestamps field is required."
  ],
+ "POST /Episode/{itemId}/Segments": [
+  "request",
+  "The request field is required."
+ ],
  "POST /FileTransformation/RegisterTransformation": [],
  "POST /Intros/AnalyzerActions/UpdateSeason": [
   "request",
@@ -334,5 +338,13 @@
  "POST /Videos/{itemId}/Subtitles": [
   "body",
   "The body field is required."
+ ],
+ "PUT /Episode/{itemId}/Segments/{segmentId}": [
+  "request",
+  "The request field is required."
+ ],
+ "PUT /MediaSegmentsApi/{itemId}": [
+  "segments",
+  "The segments field is required."
  ]
 }
