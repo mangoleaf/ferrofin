@@ -1154,9 +1154,14 @@ fn get_chapter_info(chapter: &super::dtos::MediaChapter) -> ChapterInfo {
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
     {
-        let ms = (seconds * 1000.0).round();
-        #[allow(clippy::cast_possible_truncation)]
+        // `TimeSpan.FromMilliseconds(Math.Round(TimeSpan.FromSeconds(seconds)
+        // .TotalMilliseconds)).Ticks`: the ticks truncated, then rounded to the
+        // millisecond half to even, so a start on a half millisecond lands
+        // where Jellyfin's does.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         {
+            let ticks = (seconds * 10_000_000.0) as i64;
+            let ms = (ticks as f64 / 10_000.0).round_ties_even();
             info.start_position_ticks = (ms * 10_000.0) as i64;
         }
     }
