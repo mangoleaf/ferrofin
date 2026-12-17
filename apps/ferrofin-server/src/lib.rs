@@ -4202,7 +4202,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             &body[..],
-            b"false||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"
+            b"(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"
         );
     }
 

@@ -1,6 +1,7 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)).
+//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163) and
+//! the per-mode playback offsets of `e1c9d80` and `148e6f6`).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -82,7 +83,7 @@ pub(super) fn analysis(
             c.analysis_length_limit,
             c.minimum_intro_duration,
             c.maximum_intro_duration,
-            adjustment(c),
+            adjustment(c, mode),
         ),
         // v3 with `minRegion` (PR 948): Chromaprint's minimum shared region
         // for credits is `MinimumIntroDuration`, so it re-analyses credits.
@@ -115,7 +116,7 @@ pub(super) fn analysis(
                 String::new()
             },
             b(c.anime_preview_from_credits_end),
-            adjustment(c),
+            adjustment(c, mode),
         ),
         AnalysisMode::Recap => format!(
             "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
@@ -135,7 +136,7 @@ pub(super) fn analysis(
             c.black_frame_threshold,
             c.analysis_percent,
             c.analysis_length_limit,
-            adjustment(c),
+            adjustment(c, mode),
         ),
         // v2 with `animePreview` (PR 948): the setting writes Preview
         // segments, so turning it off retires them.
@@ -148,7 +149,7 @@ pub(super) fn analysis(
             c.minimum_preview_duration,
             c.maximum_preview_duration,
             b(c.anime_preview_from_credits_end),
-            adjustment(c),
+            adjustment(c, mode),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
             "analysis|v1|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}{}",
@@ -157,20 +158,24 @@ pub(super) fn analysis(
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_commercial_duration,
             c.maximum_commercial_duration,
-            adjustment(c),
+            adjustment(c, mode),
         ),
     };
     hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
 }
 
-/// `ConfigHasher.AdjustmentHash`: the time-adjustment settings every mode
-/// shares.
-fn adjustment(c: &IntroSkipperConfig) -> String {
+/// `ConfigHasher.AdjustmentHash(config, mode)` (intro-skipper `e29a760`): the
+/// time-adjustment settings every mode shares, and the mode's own playback
+/// offsets, so an intro offset re-analyses only Introduction and a credits
+/// one only Credits.
+fn adjustment(c: &IntroSkipperConfig, mode: AnalysisMode) -> String {
+    let (start_offset, end_offset) = super::engine::playback_offsets(c, mode);
+    let credits = mode == AnalysisMode::Credits;
     format!(
         "|chapAdjust={}|silence={}|keyframe={}\
          |endSnap={}|winIn={}|winOut={}\
          |noise={}|silDur={}\
-         |startOffset={}|endOffset={}",
+         |startOffset={start_offset}|includeStartOffsetWhenSnapping={}|endOffset={end_offset}{}{}",
         b(c.adjust_intro_based_on_chapters),
         b(c.adjust_intro_based_on_silence),
         b(c.snap_to_keyframe),
@@ -179,8 +184,17 @@ fn adjustment(c: &IntroSkipperConfig) -> String {
         c.adjust_window_outward,
         c.silence_detection_maximum_noise,
         c.silence_detection_minimum_duration,
-        c.intro_start_offset,
-        c.intro_end_offset,
+        b(mode == AnalysisMode::Introduction && c.include_intro_start_offset_when_snapping),
+        if credits && start_offset != 0.0 {
+            "|creditsStartOnSnap=always-v1"
+        } else {
+            ""
+        },
+        if credits && end_offset != 0.0 && c.include_credits_end_offset_when_snapping {
+            "|includeEndOffsetWhenSnapping=true"
+        } else {
+            ""
+        },
     )
 }
 
@@ -276,6 +290,62 @@ mod tests {
             )
         );
         assert_eq!(intro(&base).len(), 16);
+    }
+
+    /// `PlaybackOffsets_InvalidateOnlyTheirAnalysisMode` (intro-skipper
+    /// `148e6f6`).
+    #[test]
+    fn playback_offsets_invalidate_only_their_analysis_mode() {
+        let hash = |c: &IntroSkipperConfig, mode| analysis(c, mode, AnalyzerAction::Default, true);
+        let defaults = IntroSkipperConfig::default();
+        let with = |f: fn(&mut IntroSkipperConfig)| {
+            let mut c = IntroSkipperConfig::default();
+            f(&mut c);
+            c
+        };
+        let intro = with(|c| c.intro_start_offset = 1);
+        let credits = with(|c| c.credits_start_offset = 1.0);
+        let credits_with_intro_snap_enabled = with(|c| {
+            c.credits_start_offset = 1.0;
+            c.include_intro_start_offset_when_snapping = true;
+        });
+        let credits_end = with(|c| c.credits_end_offset = 1.5);
+        let credits_end_snap = with(|c| {
+            c.credits_end_offset = 1.5;
+            c.include_credits_end_offset_when_snapping = true;
+        });
+        let (introduction, credits_mode) = (AnalysisMode::Introduction, AnalysisMode::Credits);
+        let intro_hash = hash(&defaults, introduction);
+        let credits_hash = hash(&defaults, credits_mode);
+
+        assert_ne!(intro_hash, hash(&intro, introduction));
+        assert_eq!(credits_hash, hash(&intro, credits_mode));
+        assert_ne!(credits_hash, hash(&credits, credits_mode));
+        assert_eq!(
+            hash(&credits, credits_mode),
+            hash(&credits_with_intro_snap_enabled, credits_mode)
+        );
+        assert_ne!(hash(&intro, credits_mode), hash(&credits, credits_mode));
+        assert_eq!(intro_hash, hash(&credits, introduction));
+        assert_ne!(
+            hash(&credits_end, credits_mode),
+            hash(&credits_end_snap, credits_mode)
+        );
+        assert_eq!(intro_hash, hash(&credits_end_snap, introduction));
+        // The snap option counts only with an end offset (`Cases`).
+        let snap_alone = with(|c| c.include_credits_end_offset_when_snapping = true);
+        assert_eq!(credits_hash, hash(&snap_alone, credits_mode));
+        // IncludeIntroStartOffsetWhenSnapping is Introduction's alone.
+        let intro_snap = with(|c| c.include_intro_start_offset_when_snapping = true);
+        assert_ne!(intro_hash, hash(&intro_snap, introduction));
+        for mode in [
+            AnalysisMode::Credits,
+            AnalysisMode::Recap,
+            AnalysisMode::Preview,
+            AnalysisMode::Commercial,
+        ] {
+            assert_eq!(hash(&defaults, mode), hash(&intro_snap, mode), "{mode:?}");
+        }
     }
 
     fn default_action(c: &IntroSkipperConfig, mode: AnalysisMode) -> String {
@@ -406,18 +476,19 @@ mod tests {
 
     /// Pinned, as `6dd8c2e` (PR 965) pins upstream's: a refactor must not
     /// change what a stored hash means. The defaults' hashes of the strings
-    /// this phase changed, computed apart from this code from the strings
-    /// (12.0's inputs plus the analyzer-set token).
+    /// the 12.0 hash model changed, computed apart from this code from the
+    /// strings (12.0's inputs, its per-mode `AdjustmentHash` included, plus
+    /// the analyzer-set token).
     #[test]
     fn the_changed_default_hashes_are_pinned() {
         let c = IntroSkipperConfig::default();
         assert_eq!(
             default_action(&c, AnalysisMode::Credits),
-            "58A153124FEB51D9"
+            "DFFF183724201C89"
         );
         assert_eq!(
             default_action(&c, AnalysisMode::Preview),
-            "0161674400ACE74F"
+            "67A1CC243071C31B"
         );
         assert_eq!(detection_cache(&c, Detection::Silence), "DDD7BD820C39FC7B");
         assert_eq!(

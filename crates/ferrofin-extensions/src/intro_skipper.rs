@@ -473,7 +473,7 @@ fn exclusion_list<'de, D: serde::Deserializer<'de>>(
 /// stored for parity and consumed as those analyzers land. The knobs the pipeline
 /// uses today: the `Scan*` toggles, the min/max durations, the analysis window
 /// (`AnalysisPercent`/`AnalysisLengthLimit`), the fingerprint match parameters,
-/// and the intro offsets.
+/// and the intro and credits offsets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[allow(clippy::struct_excessive_bools)] // a faithful mirror of the plugin's config
@@ -514,6 +514,15 @@ pub struct IntroSkipperConfig {
     pub use_file_transformation_plugin: bool,
     /// Seconds before the client's skip button auto-hides (0 = never).
     pub skipbutton_hide_delay: i32,
+    /// Skip intros without showing the skip button (the web client's default
+    /// action; a user's own choice wins).
+    pub auto_skip_intro: bool,
+    /// Skip credits without showing the skip button (the web client's default
+    /// action; a user's own choice wins).
+    pub auto_skip_credits: bool,
+    /// Seconds before a segment's end at which the skip button hides (0 = it
+    /// stays for the whole segment).
+    pub skip_button_visible_seconds: i32,
     /// Show an Intro Skipper entry in the client's main menu.
     pub enable_main_menu: bool,
 
@@ -580,8 +589,19 @@ pub struct IntroSkipperConfig {
     pub anime_preview_from_credits_end: bool,
     /// Seconds of the intro to play before the skip point.
     pub intro_start_offset: i32,
+    /// Apply `IntroStartOffset` also when the intro start snaps to the
+    /// episode start.
+    pub include_intro_start_offset_when_snapping: bool,
     /// Seconds before the intro end to resume playback.
     pub intro_end_offset: i32,
+    /// Seconds of the credits to play before the skip point (applied also
+    /// when the credits start snaps to the episode start).
+    pub credits_start_offset: f64,
+    /// Seconds before the credits end to resume playback.
+    pub credits_end_offset: f64,
+    /// Apply `CreditsEndOffset` also when the credits end snaps to the episode
+    /// end.
+    pub include_credits_end_offset_when_snapping: bool,
 
     // ---- Black Frame ------------------------------------------------------
     /// Fall back to black-frame detection for recaps.
@@ -668,6 +688,9 @@ impl Default for IntroSkipperConfig {
             analyze_season_zero: false,
             use_file_transformation_plugin: false,
             skipbutton_hide_delay: 8,
+            auto_skip_intro: false,
+            auto_skip_credits: false,
+            skip_button_visible_seconds: 0,
             enable_main_menu: true,
             // Analysis
             prefer_chromaprint: false,
@@ -701,7 +724,11 @@ impl Default for IntroSkipperConfig {
             skip_first_episode_anime: false,
             anime_preview_from_credits_end: false,
             intro_start_offset: 0,
+            include_intro_start_offset_when_snapping: false,
             intro_end_offset: 0,
+            credits_start_offset: 0.0,
+            credits_end_offset: 0.0,
+            include_credits_end_offset_when_snapping: false,
             // Black Frame
             detect_recap_using_black_frames: false,
             use_alternative_black_frame_analyzer: false,
@@ -2085,6 +2112,64 @@ mod tests {
                 "segment must be non-empty"
             );
         }
+    }
+
+    /// B19 (intro-skipper `e1c9d80`): with `IncludeIntroStartOffsetWhenSnapping`,
+    /// an intro found at the episode start plays its first `IntroStartOffset`
+    /// seconds before the skip; without it the skip starts at 0.
+    #[rstest::rstest]
+    #[case::opted_in(true, 50_000_000)]
+    #[case::default(false, 0)]
+    #[tokio::test]
+    async fn the_intro_start_offset_applies_to_a_snapped_start_when_opted_in(
+        #[case] include: bool,
+        #[case] start_ticks: i64,
+    ) {
+        let config =
+            format!(r#"{{"IntroStartOffset":5,"IncludeIntroStartOffsetWhenSnapping":{include}}}"#);
+        let h = harness(&TWO_EPISODES, true, &config, true).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("execute");
+        for id in [EP_A, EP_B] {
+            let found = intros_of(&h.segments, id).await;
+            assert_eq!(found.len(), 1, "episode {id}");
+            assert_eq!(found[0].start_ticks, start_ticks, "episode {id}");
+        }
+    }
+
+    /// A pass that clears a stored segment analysed under other settings and
+    /// finds nothing to replace it takes the published one away too, as
+    /// 12.0's store mirrors the delete; it used to stay, a skip button for a
+    /// segment the plugin no longer has.
+    #[tokio::test]
+    async fn a_pass_that_clears_a_stale_segment_republishes() {
+        // No fingerprinter and no chapters: the pass finds no intro.
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        h.actions
+            .update_timestamp(ferrofin_traits::intro_skipper::StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Introduction,
+                start: 0.0,
+                end: 30.0,
+                is_user_provided: false,
+                config_hash: "OLD".to_owned(),
+            })
+            .await
+            .expect("store");
+        intro_store::refresh(h.actions.as_ref(), h.segments.as_ref(), EP_A)
+            .await
+            .expect("publish");
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("execute");
+        let stored = h.actions.segments(EP_A).await.expect("read");
+        assert!(stored.is_empty(), "{stored:?}");
+        let published = intros_of(&h.segments, EP_A).await;
+        assert!(published.is_empty(), "{published:?}");
     }
 
     #[tokio::test]
