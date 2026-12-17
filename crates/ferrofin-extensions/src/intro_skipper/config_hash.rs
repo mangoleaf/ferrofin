@@ -87,12 +87,14 @@ pub(super) fn analysis(
         ),
         // v3 with `minRegion` (PR 948): Chromaprint's minimum shared region
         // for credits is `MinimumIntroDuration`, so it re-analyses credits.
+        // `bflegacy`/`bfVersion=3` (PR 907): the keyframe analyzer is the
+        // default, so every season's credits are analysed again with it.
         AnalysisMode::Credits => format!(
             "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
              |pct={}|maxCredits={}|maxMovie={}|probe={}\
              |minRegion={}\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
-             |bfalt={}|bfrefine={}|bfaltVersion=2{}{fingerprint}\
+             |bflegacy={}|bfrefine={}|bfVersion=3{}{fingerprint}\
              |animePreview={}{}",
             b(c.prefer_chromaprint),
             c.chapter_analyzer_end_credits_pattern,
@@ -107,13 +109,13 @@ pub(super) fn analysis(
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
             b(c.use_chapter_markers_black_frame),
-            b(c.use_alternative_black_frame_analyzer),
+            b(c.use_legacy_black_frame_analyzer),
             b(c.refine_credits_boundary),
-            // Only the alternative analyzer reads DetectNonBlackCredits.
-            if c.use_alternative_black_frame_analyzer {
-                format!("|nonblack={}", b(c.detect_non_black_credits))
-            } else {
+            // Only the keyframe analyzer reads DetectNonBlackCredits.
+            if c.use_legacy_black_frame_analyzer {
                 String::new()
+            } else {
+                format!("|nonblack={}", b(c.detect_non_black_credits))
             },
             b(c.anime_preview_from_credits_end),
             adjustment(c),
@@ -194,7 +196,8 @@ pub(super) enum Detection {
     Keyframe,
     BlackFrame(AnalysisMode),
     BlackInterval,
-    KeyframeVisual,
+    KeyframePage,
+    Cut,
 }
 
 /// `ConfigHasher.DetectionCache(config, type, mode)`: the settings a cached
@@ -231,7 +234,15 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             c.black_frame_minimum_percentage,
             crate::ffmpeg::BLACK_INTERVAL_MINIMUM_DURATION
         ),
-        Detection::KeyframeVisual => "cache|v1|KeyframeVisual|Credits".to_owned(),
+        // Every fact of a page is cached, and the threshold decides its black
+        // percentage (`d77a08d` PR 1171's v2).
+        Detection::KeyframePage => format!(
+            "cache|v2|KeyframePage|Credits|threshold={}",
+            c.black_frame_threshold
+        ),
+        // The cut rule's thresholds are constants: bump the token when they
+        // change.
+        Detection::Cut => "cache|v1|Cut".to_owned(),
     })
 }
 
@@ -394,9 +405,10 @@ mod tests {
             default_action(&defaults, AnalysisMode::Preview),
             default_action(&preview_minimum, AnalysisMode::Preview)
         );
-        // Only the alternative analyzer reads DetectNonBlackCredits.
-        let alternative = |non_black| IntroSkipperConfig {
-            use_alternative_black_frame_analyzer: true,
+        // Only the keyframe analyzer, the default, reads
+        // DetectNonBlackCredits; the legacy one cannot observe it.
+        let legacy = |non_black| IntroSkipperConfig {
+            use_legacy_black_frame_analyzer: true,
             detect_non_black_credits: non_black,
             ..IntroSkipperConfig::default()
         };
@@ -404,13 +416,17 @@ mod tests {
             detect_non_black_credits: non_black,
             ..IntroSkipperConfig::default()
         };
-        assert_ne!(
-            default_action(&alternative(true), AnalysisMode::Credits),
-            default_action(&alternative(false), AnalysisMode::Credits)
-        );
         assert_eq!(
+            default_action(&legacy(true), AnalysisMode::Credits),
+            default_action(&legacy(false), AnalysisMode::Credits)
+        );
+        assert_ne!(
             default_action(&default_analyzer(true), AnalysisMode::Credits),
             default_action(&default_analyzer(false), AnalysisMode::Credits)
+        );
+        assert_ne!(
+            default_action(&legacy(true), AnalysisMode::Credits),
+            default_action(&default_analyzer(true), AnalysisMode::Credits)
         );
     }
 
@@ -421,9 +437,10 @@ mod tests {
     #[test]
     fn the_changed_default_hashes_are_pinned() {
         let c = IntroSkipperConfig::default();
+        // `bflegacy=False|bfVersion=3|nonblack=True` (PR 907).
         assert_eq!(
             default_action(&c, AnalysisMode::Credits),
-            "58A153124FEB51D9"
+            "991E16ADA3BA465F"
         );
         assert_eq!(
             default_action(&c, AnalysisMode::Preview),
@@ -445,6 +462,12 @@ mod tests {
             detection_cache(&c, Detection::BlackFrame(AnalysisMode::Credits)),
             "FBC0D4BD07E68320"
         );
+        // The keyframe scan's pages and the cut starts (PR 1171, PR 1127).
+        assert_eq!(
+            detection_cache(&c, Detection::KeyframePage),
+            "96373D9751D88252"
+        );
+        assert_eq!(detection_cache(&c, Detection::Cut), "CA19B0A702910BF4");
     }
 
     /// `AnalysisHash_ChangesWithChromaprintAvailability_ForChromaprintModes`

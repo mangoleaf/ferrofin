@@ -46,9 +46,11 @@ mod automatic;
 mod black_frame;
 mod chapter_analyzer;
 mod config_hash;
-mod credit_scenes;
+mod credits_combiner;
 mod editor;
 mod engine;
+mod keyframe_analyzer;
+mod keyframe_scan;
 mod platform;
 mod queue;
 mod support_bundle;
@@ -587,11 +589,15 @@ pub struct IntroSkipperConfig {
     // ---- Black Frame ------------------------------------------------------
     /// Fall back to black-frame detection for recaps.
     pub detect_recap_using_black_frames: bool,
-    /// Use the experimental alternative black-frame analyzer.
-    pub use_alternative_black_frame_analyzer: bool,
-    /// Frame-level refine of the credits boundary (alt analyzer).
+    /// Detect credits with the legacy black-frame analyzer instead of the
+    /// keyframe analyzer (`12.0` PR 907; `10.11`'s
+    /// `UseAlternativeBlackFrameAnalyzer`, inverted, is not carried over).
+    pub use_legacy_black_frame_analyzer: bool,
+    /// Start a credits part on the cut before its first keyframe (the
+    /// keyframe analyzer decodes the keyframe gap).
     pub refine_credits_boundary: bool,
-    /// Also detect credits on a near-uniform (non-black) card.
+    /// Also detect credits on a near-uniform (non-black) card (the keyframe
+    /// analyzer's card run).
     pub detect_non_black_credits: bool,
     /// Use chapter markers to locate credits via nearby black frames.
     pub use_chapter_markers_black_frame: bool,
@@ -720,7 +726,7 @@ impl Default for IntroSkipperConfig {
             intro_end_offset: 0,
             // Black Frame
             detect_recap_using_black_frames: false,
-            use_alternative_black_frame_analyzer: false,
+            use_legacy_black_frame_analyzer: false,
             refine_credits_boundary: true,
             detect_non_black_credits: true,
             use_chapter_markers_black_frame: true,
@@ -1246,7 +1252,9 @@ impl DetectSegmentsTask {
                     KEYFRAME_CACHE,
                     BLACK_FRAME_CACHE,
                     BLACK_INTERVAL_CACHE,
-                    KEYFRAME_VISUAL_CACHE,
+                    KEYFRAME_PAGE_CACHE,
+                    CUT_CACHE,
+                    RETIRED_KEYFRAME_VISUAL_CACHE,
                 ]
                 .contains(&ext.to_str().unwrap_or_default())
             }) {
@@ -1456,32 +1464,78 @@ impl DetectSegmentsTask {
             .collect())
     }
 
-    /// `DetectBlackFramesAsync(episode, threshold)`: every keyframe from the
-    /// credits window's start to the end, times relative to that start.
-    pub(super) async fn keyframe_black_frames(
+    /// `ScanKeyframesAsync`: every keyframe page from the credits window's
+    /// start to the end of the file, times relative to that start. The cache
+    /// keeps every page, keyed by the window's start and an end of 0, and the
+    /// read clips them: a page past the window loses its visual, so where the
+    /// window ends stays out of the key and no roll end or card run reaches
+    /// past it.
+    pub(super) async fn keyframe_pages(
         &self,
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
+    ) -> Result<Vec<crate::ffmpeg::KeyframePage>, ProcessError> {
         let options = config
             .process_options()
             .with_hardware_decoding(config.use_hardware_decoding);
-        let hash = config_hash::detection_cache(
-            config,
-            config_hash::Detection::BlackFrame(WireMode::Credits),
-        );
+        let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframePage);
         let start = entry.credits_fingerprint_start;
+        let end = keyframe_analyzer::credits_window_end(entry);
+        let pages = self
+            .detection_cached(
+                (entry, WireMode::Credits, (start, 0.0)),
+                (KEYFRAME_PAGE_CACHE, &hash, config.cache_fingerprints),
+                self.ffmpeg.scan_keyframes(
+                    &entry.path,
+                    start,
+                    config.black_frame_threshold,
+                    options,
+                ),
+            )
+            .await?;
+        let duration = end - start;
+        Ok(pages
+            .into_iter()
+            .map(|page| crate::ffmpeg::KeyframePage {
+                visual: page.visual.filter(|_| page.time <= duration),
+                ..page
+            })
+            .collect())
+    }
+
+    /// The cut start of a keyframe gap (`CutStartAsync`'s read): the time of
+    /// the frame `window` (absolute) cuts on, or `None` to keep the page; a
+    /// cut decode that fails keeps the page and is not cached. The rule is a
+    /// function of the file between the two keyframes, so it is cached under
+    /// them.
+    pub(super) async fn cut_start_between(
+        &self,
+        entry: &queue::QueuedEpisode,
+        window: (f64, f64),
+        page_difference: f64,
+        config: &IntroSkipperConfig,
+    ) -> Option<f64> {
+        let hash = config_hash::detection_cache(config, config_hash::Detection::Cut);
+        let detect = async {
+            let frames = self
+                .ffmpeg
+                .decode_cut_window(&entry.path, window, config.process_options())
+                .await?;
+            Ok(keyframe_scan::locate_cut(&frames, window, page_difference)
+                .into_iter()
+                .collect())
+        };
         self.detection_cached(
-            (entry, WireMode::Credits, (start, 0.0)),
-            (BLACK_FRAME_CACHE, &hash, config.cache_fingerprints),
-            self.ffmpeg.detect_keyframe_black_frames(
-                &entry.path,
-                start,
-                config.black_frame_threshold,
-                options,
-            ),
+            (entry, WireMode::Credits, window),
+            (CUT_CACHE, &hash, config.cache_fingerprints),
+            detect,
         )
         .await
+        .inspect_err(|err| {
+            tracing::debug!(%err, item = entry.name, "intro skipper: cut window could not be decoded");
+        })
+        .ok()
+        .and_then(|cut: Vec<f64>| cut.first().copied())
     }
 
     /// `DetectBlackIntervalsAsync`: `blackdetect`'s intervals in the window,
@@ -1532,43 +1586,10 @@ impl DetectSegmentsTask {
             .collect())
     }
 
-    /// `DetectKeyframeVisualsAsync`: the credits window's keyframe visuals,
-    /// clipped to it (ffmpeg reports keyframes past `-to` under
-    /// `-skip_frame nokey`), times relative to its start.
-    pub(super) async fn keyframe_visuals(
-        &self,
-        entry: &queue::QueuedEpisode,
-        config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, ProcessError> {
-        let options = config
-            .process_options()
-            .with_hardware_decoding(config.use_hardware_decoding);
-        let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframeVisual);
-        let start = entry.credits_fingerprint_start;
-        let end = if entry.credits_fingerprint_end > 0.0 {
-            entry.credits_fingerprint_end
-        } else {
-            entry.duration
-        };
-        let detect = async {
-            let found = self
-                .ffmpeg
-                .detect_keyframe_visuals(&entry.path, start, end, options)
-                .await?;
-            Ok(found
-                .into_iter()
-                .filter(|v| v.time >= 0.0 && v.time <= end - start)
-                .collect())
-        };
-        self.detection_cached(
-            (entry, WireMode::Credits, (start, end)),
-            (KEYFRAME_VISUAL_CACHE, &hash, config.cache_fingerprints),
-            detect,
-        )
-        .await
-    }
-
-    /// `DetectKeyFramesAsync` over the window.
+    /// `DetectKeyFramesAsync` over the window. `-to` trims after `showinfo`
+    /// has logged the next keyframe or two past the window, so the keyframes
+    /// are clipped to it when read, cached ones included (`0eebbd8` PR 1044):
+    /// a snap never moves an end past its window.
     async fn keyframes(
         &self,
         entry: &queue::QueuedEpisode,
@@ -1578,13 +1599,18 @@ impl DetectSegmentsTask {
         options: ProcessOptions,
     ) -> Result<Vec<f64>, ProcessError> {
         let hash = config_hash::detection_cache(config, config_hash::Detection::Keyframe);
-        self.detection_cached(
-            (entry, mode, window),
-            (KEYFRAME_CACHE, &hash, config.cache_fingerprints),
-            self.ffmpeg
-                .detect_keyframes(&entry.path, window.0, window.1, options),
-        )
-        .await
+        let keyframes = self
+            .detection_cached(
+                (entry, mode, window),
+                (KEYFRAME_CACHE, &hash, config.cache_fingerprints),
+                self.ffmpeg
+                    .detect_keyframes(&entry.path, window.0, window.1, options),
+            )
+            .await?;
+        Ok(keyframes
+            .into_iter()
+            .filter(|time| *time >= window.0 && *time <= window.1)
+            .collect())
     }
 }
 
@@ -1593,7 +1619,10 @@ const SILENCE_CACHE: &str = "silence";
 const KEYFRAME_CACHE: &str = "keyframes";
 const BLACK_FRAME_CACHE: &str = "blackframes";
 const BLACK_INTERVAL_CACHE: &str = "blackintervals";
-const KEYFRAME_VISUAL_CACHE: &str = "visuals";
+const KEYFRAME_PAGE_CACHE: &str = "pages";
+const CUT_CACHE: &str = "cuts";
+/// The keyframe visuals the scan kept before its pages: no read hits them.
+const RETIRED_KEYFRAME_VISUAL_CACHE: &str = "visuals";
 
 /// A plugin mode's cache-file tag: its print's for the fingerprinted modes,
 /// so erasing a mode reaches every cache of it.
@@ -1635,8 +1664,10 @@ fn cache_file_current(
         SILENCE_CACHE => Some(config_hash::Detection::Silence),
         KEYFRAME_CACHE => Some(config_hash::Detection::Keyframe),
         BLACK_INTERVAL_CACHE => Some(config_hash::Detection::BlackInterval),
-        KEYFRAME_VISUAL_CACHE => Some(config_hash::Detection::KeyframeVisual),
+        KEYFRAME_PAGE_CACHE => Some(config_hash::Detection::KeyframePage),
+        CUT_CACHE => Some(config_hash::Detection::Cut),
         BLACK_FRAME_CACHE => Some(config_hash::Detection::BlackFrame(WireMode::Credits)),
+        RETIRED_KEYFRAME_VISUAL_CACHE => return Some(false),
         _ => return None,
     };
     let mut parts = rest.splitn(3, '.');
@@ -1650,11 +1681,20 @@ fn cache_file_current(
     let Some(detection) = detection else {
         return Some(true);
     };
+    let (window, hash) = parts.next()?.rsplit_once('.')?;
     let detection = match detection {
+        // The black frames the keyframe scan kept before its pages, keyed by
+        // the credits start and an end of 0: no read hits them. The legacy
+        // analyzer's range scans have an end of their own.
+        config_hash::Detection::BlackFrame(WireMode::Credits)
+            if mode == WireMode::Credits && window.ends_with("-0") =>
+        {
+            return Some(false);
+        }
         config_hash::Detection::BlackFrame(_) => config_hash::Detection::BlackFrame(mode),
         other => other,
     };
-    let hash = rest.rsplit_once('.').map(|(_, hash)| hash);
+    let hash = Some(hash);
     Some(hash == Some(&config_hash::detection_cache(config, detection)))
 }
 
@@ -2944,7 +2984,11 @@ mod tests {
         // the window around the matched end, with the configured noise and
         // process settings.
         let log = ffmpeg.log.lock().expect("log").clone();
-        let log: Vec<_> = log.into_iter().filter(|c| c.0 != "blackframe").collect();
+        // The credits' keyframe scans are not the snaps'.
+        let log: Vec<_> = log
+            .into_iter()
+            .filter(|c| c.0 != "blackframe" && c.0 != "pages")
+            .collect();
         assert_eq!(log.len(), 8, "{log:?}");
         let intro_calls: Vec<_> = log.iter().filter(|c| c.2 < 100.0).collect();
         assert_eq!(intro_calls.len(), 4, "{log:?}");
@@ -3143,6 +3187,9 @@ mod tests {
         );
     }
 
+    /// The legacy black-frame analyzer instead of the keyframe analyzer.
+    const LEGACY: &str = r#"{"UseLegacyBlackFrameAnalyzer":true}"#;
+
     /// The task over the harness with these ffmpeg detections (and chapters).
     fn with_ffmpeg(
         h: &Harness,
@@ -3166,9 +3213,10 @@ mod tests {
             .map(|s| (s.start, s.end))
     }
 
-    /// `BlackFrameAnalyzer`: credits on a black card are found by bisection
-    /// (to within a two-second window), or exactly from a chapter that starts
-    /// on black (`UseChapterMarkersBlackFrame`), and stored unadjusted.
+    /// `BlackFrameAnalyzer`, the legacy analyzer: credits on a black card
+    /// are found by bisection (to within a two-second window), or exactly from
+    /// a chapter that starts on black (`UseChapterMarkersBlackFrame`), and
+    /// stored unadjusted.
     #[rstest]
     #[case::bisection(vec![("Episode", 0)], 2.1)]
     #[case::chapter_marker(vec![("Part A", 0), ("Part B", 1700)], 0.0)]
@@ -3177,7 +3225,7 @@ mod tests {
         #[case] chapters: Vec<(&'static str, i64)>,
         #[case] tolerance: f64,
     ) {
-        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let h = harness(&TWO_EPISODES, true, LEGACY, false).await;
         let black = crate::ffmpeg::FakeFfmpeg {
             black_from: Some(1700.0),
             ..crate::ffmpeg::FakeFfmpeg::default()
@@ -3201,7 +3249,7 @@ mod tests {
     /// (`duration - start + MinimumCreditsDuration`).
     #[tokio::test]
     async fn credits_bisection_probes_as_upstream() {
-        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let h = harness(&TWO_EPISODES, true, LEGACY, false).await;
         let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
             black_from: Some(1700.0),
             ..crate::ffmpeg::FakeFfmpeg::default()
@@ -3426,7 +3474,7 @@ mod tests {
 
     /// `UseHardwareDecoding` reaches the scans upstream decodes on hardware:
     /// the keyframe scan, the black interval probe and the recap's black-frame
-    /// scan, not the credits' (the legacy analyzer's).
+    /// scan, not the credits' (the legacy analyzer's) nor the cut decode.
     #[rstest::rstest]
     #[case(true)]
     #[case(false)]
@@ -3450,12 +3498,9 @@ mod tests {
         task.black_frames(entry, WireMode::Credits, (10.0, 12.0), &config)
             .await
             .expect("credits");
-        task.keyframe_black_frames(entry, &config)
-            .await
-            .expect("keyframes");
-        task.keyframe_visuals(entry, &config)
-            .await
-            .expect("visuals");
+        task.keyframe_pages(entry, &config).await.expect("pages");
+        task.cut_start_between(entry, (10.0, 12.0), 40.0, &config)
+            .await;
         task.black_intervals(entry, (10.0, 12.0), (32, 85), &config)
             .await
             .expect("intervals");
@@ -3471,11 +3516,44 @@ mod tests {
             [
                 ("blackframe", enabled),
                 ("blackframe", false),
-                ("keyframe-blackframes", enabled),
-                ("visuals", enabled),
+                ("pages", enabled),
+                // The cut decode stays in software.
+                ("cut", false),
                 ("intervals", enabled),
             ]
         );
+    }
+
+    /// `TestDetectKeyFrames_ClipsScanToSearchRange` (`0eebbd8`): ffmpeg lists
+    /// the keyframe past the window before `-to` trims it, and a snap must
+    /// never land there; a cached listing is clipped too.
+    #[tokio::test]
+    async fn a_snaps_keyframes_are_clipped_to_its_window() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            keyframes: vec![90.0, 100.0, 110.0],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig::default();
+        let queued = task.queue(&config, None).await.expect("queue");
+        let entry = &queued[0].1[0];
+        for _ in 0..2 {
+            let keyframes = task
+                .keyframes(
+                    entry,
+                    WireMode::Introduction,
+                    (95.0, 102.0),
+                    &config,
+                    config.process_options(),
+                )
+                .await
+                .expect("keyframes");
+            assert_eq!(keyframes, [100.0]);
+        }
     }
 
     /// Black frames are cached as ffmpeg reported them; the
@@ -4216,12 +4294,12 @@ mod tests {
         }
     }
 
-    /// PR 948 (`BlackFrameAnalyzer`): a black-frame scan that fails leaves
-    /// the episode out of the Credits list, so the next pass analyses it
-    /// again.
+    /// PR 948 (`BlackFrameAnalyzer`, the legacy analyzer): a black-frame
+    /// scan that fails leaves the episode out of the Credits list, so the
+    /// next pass analyses it again.
     #[tokio::test]
     async fn a_failed_black_frame_scan_is_analysed_again() {
-        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let h = harness(&TWO_EPISODES, true, LEGACY, false).await;
         let failing = crate::ffmpeg::FakeFfmpeg {
             black_frames_error: Some(ProcessError::Failed("spawn ffmpeg".to_owned())),
             ..crate::ffmpeg::FakeFfmpeg::default()
@@ -4480,11 +4558,28 @@ mod tests {
             config_hash::detection_cache(&c, config_hash::Detection::BlackFrame(WireMode::Credits));
         let keyframes = config_hash::detection_cache(&c, config_hash::Detection::Keyframe);
         let intervals = config_hash::detection_cache(&c, config_hash::Detection::BlackInterval);
-        let visuals = config_hash::detection_cache(&c, config_hash::Detection::KeyframeVisual);
+        let pages = config_hash::detection_cache(&c, config_hash::Detection::KeyframePage);
+        let cuts = config_hash::detection_cache(&c, config_hash::Detection::Cut);
+        // The keyframe scan's black frames and visuals before its pages: no
+        // read hits them. The legacy analyzer's range scans stay.
         assert_eq!(
             current(format!(
                 "{EP_A}.credits3.1350-0.{credits_frames}.blackframes"
             )),
+            Some(false)
+        );
+        assert_eq!(
+            current(format!(
+                "{EP_A}.credits3.1350-1400.{credits_frames}.blackframes"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            current(format!("{EP_A}.credits3.1350-0.{pages}.pages")),
+            Some(true)
+        );
+        assert_eq!(
+            current(format!("{EP_A}.credits3.1378-1380.{cuts}.cuts")),
             Some(true)
         );
         assert_eq!(
@@ -4502,8 +4597,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            current(format!("{EP_A}.credits3.1350-1800.{visuals}.visuals")),
-            Some(true)
+            current(format!(
+                "{EP_A}.credits3.1350-1800.0123456789ABCDEF.visuals"
+            )),
+            Some(false)
         );
         assert_eq!(
             current(format!("{EP_A}.credits3.1350-1800.{silence}.visuals")),

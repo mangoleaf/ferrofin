@@ -104,8 +104,9 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
-/// with `12.0`'s `ScanTimeoutSeconds` (`6e0cb17`) and `e29a760`'s
-/// `UseHardwareDecoding`.
+/// with `12.0`'s `ScanTimeoutSeconds` (`6e0cb17`), `e29a760`'s
+/// `UseHardwareDecoding`, and `UseLegacyBlackFrameAnalyzer` (`300a240`) for
+/// `UseAlternativeBlackFrameAnalyzer`.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -118,7 +119,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "PreferChromaprint",
     "CacheFingerprints",
     "CacheCompressionLevel",
-    "UseAlternativeBlackFrameAnalyzer",
+    "UseLegacyBlackFrameAnalyzer",
     "RefineCreditsBoundary",
     "DetectNonBlackCredits",
     "UpdateMediaSegments",

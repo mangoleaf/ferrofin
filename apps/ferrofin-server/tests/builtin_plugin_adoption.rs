@@ -110,6 +110,47 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <ScanTimeoutSeconds>900</ScanTimeoutSeconds>
 </PluginConfiguration>"#;
 
+/// The keyframe credits analyzer's opt-out across releases (12.0 PR 907): a
+/// 12.0 document's `UseLegacyBlackFrameAnalyzer` is adopted, and 10.11's
+/// `UseAlternativeBlackFrameAnalyzer` is not carried over, whatever it says
+/// (upstream renamed it and `0f6869b` stopped mapping it), so an install
+/// adopted from 10.11 runs the keyframe analyzer, the 12.0 default.
+#[tokio::test]
+async fn the_intro_skipper_analyzer_choice_is_adopted_under_its_12_0_name() {
+    let document = |member: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  {member}
+</PluginConfiguration>"#
+        )
+    };
+    for (member, legacy) in [
+        (
+            "<UseLegacyBlackFrameAnalyzer>true</UseLegacyBlackFrameAnalyzer>",
+            true,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>false</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>true</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let xml = document(member);
+        let (_config, wired) = boot(temp.path(), &[("IntroSkipper.xml", &xml)]).await;
+        let intro = configuration(&wired, ferrofin_extensions::intro_skipper::EXTENSION_ID).await;
+        assert_eq!(intro["UseLegacyBlackFrameAnalyzer"], legacy, "{member}");
+        assert!(
+            intro.get("UseAlternativeBlackFrameAnalyzer").is_none(),
+            "{member}"
+        );
+    }
+}
+
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
 const MERGE_VERSIONS_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">

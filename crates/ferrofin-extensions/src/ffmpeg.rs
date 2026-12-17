@@ -7,9 +7,12 @@
 //! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`), the
 //! video scans can decode on hardware ([`hardware`], `3050644`), and every
 //! run is bounded: a scan by `ScanTimeoutSeconds`, a probe by its own limit,
-//! killed when it is past it (`2c676a2`, `6e0cb17`).
+//! killed when it is past it (`2c676a2`, `6e0cb17`). The keyframe scan reads
+//! raw pages down a pipe (`pages`, `d77a08d` PR 1171), and a cut decode
+//! measures every frame of one keyframe gap (`4669212` PR 1127).
 
 pub mod hardware;
+mod pages;
 
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +23,8 @@ use async_trait::async_trait;
 use rand::RngExt as _;
 use rand::distr::Alphanumeric;
 use regex::Regex;
+
+use pages::PipeFailure;
 
 /// A .NET `ProcessPriorityClass` (`ProcessPriority`).
 pub use ferrofin_util::process_priority::ProcessPriority as Priority;
@@ -335,17 +340,19 @@ pub trait FfmpegService: Send + Sync {
         options: ProcessOptions,
     ) -> Result<Vec<BlackFrame>, ProcessError>;
 
-    /// `DetectBlackFramesAsync(episode, threshold)`: the black percentage of
-    /// every keyframe from `start` to the end of `path`, times relative to
-    /// `start`. Part of the keyframe scan: decodes on hardware when `options`
-    /// ask.
-    async fn detect_keyframe_black_frames(
+    /// `ScanKeyframesAsync`'s decode (`ReadRawPagesAsync`): every keyframe
+    /// from `start` to the end of `path`, each measured into its page against
+    /// `threshold` (`BlackFrameThreshold`), times relative to `start`. Probes
+    /// the file's video stream first and decodes on hardware when `options`
+    /// ask; an HEVC run that breaks the pipe's protocol runs once more
+    /// without Dolby Vision metadata (`ffee1d0` PR 1210).
+    async fn scan_keyframes(
         &self,
         path: &str,
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, ProcessError>;
+    ) -> Result<Vec<KeyframePage>, ProcessError>;
 
     /// `DetectBlackIntervalsAsync`'s detection: `blackdetect`'s black
     /// intervals in a scan of `[start, end]`, in absolute times, as logged;
@@ -359,17 +366,16 @@ pub trait FfmpegService: Send + Sync {
         options: ProcessOptions,
     ) -> Result<Vec<BlackInterval>, ProcessError>;
 
-    /// `DetectKeyframeVisualsAsync`'s detection: each keyframe's luma entropy
-    /// and mean saturation in `[start, end]`, times relative to `start` (not
-    /// clipped: ffmpeg may report keyframes past `end`). Part of the keyframe
-    /// scan: decodes on hardware when `options` ask.
-    async fn detect_keyframe_visuals(
+    /// `DecodeCutWindowAsync`: every frame of `[start, end]` of `path`
+    /// through `signalstats`, at source resolution and in the keyframe scan's
+    /// pixel format, with absolute times. Always in software; a run that
+    /// exits nonzero is a failure.
+    async fn decode_cut_window(
         &self,
         path: &str,
-        start: f64,
-        end: f64,
+        window: (f64, f64),
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, ProcessError>;
+    ) -> Result<Vec<CutFrame>, ProcessError>;
 }
 
 /// A black stretch `blackdetect` reported (`BlackInterval`), seconds.
@@ -384,15 +390,46 @@ pub struct BlackInterval {
 /// `BlackInterval.MinimumDetectionDuration`: `blackdetect`'s `d`.
 pub const BLACK_INTERVAL_MINIMUM_DURATION: f64 = 0.1;
 
-/// A keyframe's look (`KeyframeVisual`).
+/// A keyframe's look (`KeyframeVisual`): `signalstats`' values on the 8-bit
+/// scale of `format=yuv420p`, which keeps the source's range.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KeyframeVisual {
+    /// Lowest luma (`YMIN`).
+    pub luma_min: f64,
+    /// 10th percentile luma (`YLOW`).
+    pub luma_low: f64,
+    /// 90th percentile luma (`YHIGH`).
+    pub luma_high: f64,
+    /// Highest luma (`YMAX`).
+    pub luma_max: f64,
+    /// Mean saturation (`SATAVG`, 0 to 255).
+    pub saturation: f64,
+    /// Mean absolute luma difference to the frame decoded before it
+    /// (`YDIF`), 0 on the first frame of a decode; in the keyframe scan the
+    /// frame before is the previous keyframe.
+    pub frame_difference: f64,
+}
+
+/// One keyframe of the keyframe scan (`KeyframePage`): its black percentage
+/// and visual, measured from the same frame. The time is never rounded: the
+/// interval probe and the cut start key their cache files on it.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeyframePage {
+    /// Its time, relative to the credits window's start.
+    pub time: f64,
+    /// The share of its pixels under `BlackFrameThreshold`, percent.
+    pub black_percentage: i32,
+    /// Its visual; `None` past the credits window.
+    pub visual: Option<KeyframeVisual>,
+}
+
+/// A frame of a cut decode (`CutFrame`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CutFrame {
     /// Its time, seconds.
     pub time: f64,
-    /// The normalised entropy of its luma histogram.
-    pub entropy: f64,
-    /// Its mean saturation (`SATAVG`, 8-bit scale).
-    pub saturation: f64,
+    /// Its visual.
+    pub visual: KeyframeVisual,
 }
 
 /// `CheckFFmpegVersionAsync`'s result: the status the support bundle shows
@@ -482,17 +519,7 @@ impl Ffmpeg {
         path: &str,
         options: ProcessOptions,
     ) -> Option<hardware::HardwareInput> {
-        if !options.hardware_decoding {
-            return None;
-        }
-        let gates = self.hardware.as_ref()?;
-        let encoding = gates.encoding_options().await?;
-        let method = hardware::hardware_decode_method(&encoding);
-        // The gates are read when the scan starts: a transcode starting later
-        // shares the decoder with it until it ends.
-        if !gates.supports_hwaccel(hardware::hwaccel(&method)?) || gates.transcodes_video().await {
-            return None;
-        }
+        let (encoding, method) = self.hardware_method(options).await?;
         // shortcut: probed for each scan, where upstream keeps one probe per
         // pass; worth a memo if the extra opens of a file ever show.
         let stream = self
@@ -504,6 +531,91 @@ impl Ffmpeg {
             })
             .ok()?;
         hardware::HardwareInput::of(&encoding, method, stream.as_ref())
+    }
+
+    /// The server's encoding options and the hardware method that passes its
+    /// gates for a scan that may decode on hardware, or `None`.
+    async fn hardware_method(
+        &self,
+        options: ProcessOptions,
+    ) -> Option<(ferrofin_model::configuration::EncodingOptions, Vec<String>)> {
+        if !options.hardware_decoding {
+            return None;
+        }
+        let gates = self.hardware.as_ref()?;
+        let encoding = gates.encoding_options().await?;
+        let method = hardware::hardware_decode_method(&encoding);
+        // The gates are read when the scan starts: a transcode starting later
+        // shares the decoder with it until it ends.
+        if !gates.supports_hwaccel(hardware::hwaccel(&method)?) || gates.transcodes_video().await {
+            return None;
+        }
+        Some((encoding, method))
+    }
+
+    /// One run of the keyframe scan's page pipe at the options' priority,
+    /// killed at their limit: its pages and whether ffmpeg exited 0.
+    async fn page_pipe(
+        &self,
+        args: &[String],
+        threshold: i32,
+        showinfo: &FilterInstance,
+        options: ProcessOptions,
+    ) -> Result<(Vec<KeyframePage>, bool), PipeFailure> {
+        let threads = options.threads.to_string();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let args = process_args(&args, &threads, "info");
+        let program = self.ffmpeg.as_str();
+        tracing::debug!(program, args = %shown_args(&args), "intro skipper: starting process");
+        let failed = |message: String| PipeFailure::Process(ProcessError::Failed(message));
+        let mut child = tokio::process::Command::new(program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // A timeout or a cancelled analysis drops this future, and the
+            // process must die with it.
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| failed(format!("spawn {program}: {e}")))?;
+        set_priority(&child, options.priority);
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(failed(format!("{program}: no output pipes")));
+        };
+        let run = async {
+            let pages = pages::read_pages(
+                stdout,
+                stderr,
+                || {
+                    let _ = child.start_kill();
+                },
+                threshold,
+                showinfo,
+            )
+            .await?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| failed(format!("{program}: {e}")))?;
+            if !status.success() {
+                tracing::debug!(program, %status, "intro skipper: process exited nonzero");
+            }
+            Ok((pages, status.success()))
+        };
+        match options.timeout {
+            Some(limit) => tokio::time::timeout(limit, run).await.map_err(|_| {
+                let ms = limit.as_millis();
+                tracing::debug!(
+                    program,
+                    timeout_ms = ms,
+                    "intro skipper: process killed at its time limit"
+                );
+                PipeFailure::Process(ProcessError::TimedOut(format!(
+                    "{program} was killed after not exiting within {ms}ms"
+                )))
+            })?,
+            None => run.await,
+        }
     }
 
     /// `ProbeVideoStreamAsync`: the video stream a scan decodes, read from
@@ -763,19 +875,33 @@ impl FfmpegService for Ffmpeg {
         ))
     }
 
-    async fn detect_keyframe_black_frames(
+    async fn scan_keyframes(
         &self,
         path: &str,
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, ProcessError> {
+    ) -> Result<Vec<KeyframePage>, ProcessError> {
+        // Probed first, in software too: the codec decides the Dolby Vision
+        // rerun. A probe that fails fails the scan, as upstream's, so nothing
+        // scanned under an unknown codec is cached.
+        let stream = self.probe_video_stream(path, options).await?;
+        let hardware = match self.hardware_method(options).await {
+            Some((encoding, method)) => {
+                hardware::HardwareInput::of(&encoding, method, stream.as_ref())
+            }
+            None => None,
+        };
         let from = start.to_string();
-        let blackframe = FilterInstance::draw("blackframe");
-        let filter = format!("{}=amount=0:threshold={threshold}", blackframe.name());
-        let hardware = self.hardware_input(path, options).await;
-        let args = |hardware: Option<&hardware::HardwareInput>| {
-            owned(&[
+        let showinfo = FilterInstance::draw("showinfo");
+        let filters = format!("format=yuv420p,{}=checksum=0", showinfo.name());
+        // Frames keep their own size (`-noautoscale`) and all reach the pipe
+        // (`passthrough`); `format=yuv420p` brings 10-bit sources to 8-bit
+        // values and keeps the source's range.
+        let args = |hardware: Option<&hardware::HardwareInput>, before_input: &[&str]| {
+            let mut args = hardware.map_or_else(Vec::new, |input| input.args.clone());
+            args.extend(owned(before_input));
+            args.extend(owned(&[
                 "-skip_frame",
                 "nokey",
                 "-ss",
@@ -785,18 +911,68 @@ impl FfmpegService for Ffmpeg {
                 "-an",
                 "-dn",
                 "-sn",
+                "-fps_mode",
+                "passthrough",
+                "-noautoscale",
                 "-vf",
-                &keyframe_filters(hardware, &filter),
+                &keyframe_filters(hardware, &filters),
                 "-f",
-                "null",
+                "rawvideo",
                 "-",
-            ])
+            ]));
+            args
         };
-        let out = self.decode(path, hardware.as_ref(), args, options).await?;
-        Ok(parse_black_frames(
-            &String::from_utf8_lossy(&out.stderr),
-            &blackframe,
-        ))
+        // `DecodeAsync`: a hardware run that exits nonzero, times out or
+        // breaks the pipe (a device lost partway through a frame) is thrown
+        // away with everything it wrote.
+        if let Some(input) = hardware.as_ref() {
+            let failure = match self
+                .page_pipe(&args(Some(input), &[]), threshold, &showinfo, options)
+                .await
+            {
+                Ok((pages, true)) => return Ok(pages),
+                Ok((_, false)) => "exited nonzero".to_owned(),
+                Err(err) => ProcessError::from(err).to_string(),
+            };
+            hardware_decode_failed(path, &failure);
+        }
+        // A software run's pages stand whatever its exit code.
+        match self
+            .page_pipe(&args(None, &[]), threshold, &showinfo, options)
+            .await
+        {
+            Ok((pages, _)) => Ok(pages),
+            Err(PipeFailure::Protocol(reason))
+                if stream.as_ref().is_some_and(|s| s.codec == "hevc") =>
+            {
+                // ffmpeg leaves the log context out of a message that follows
+                // another thread's unfinished line, and the HEVC decoder logs
+                // such a line for Dolby Vision metadata it can't parse, so a
+                // header can be lost. Per file, so at debug (upstream: information).
+                tracing::debug!(
+                    path = %ferrofin_util::source_url::redact_url(path),
+                    reason,
+                    "intro skipper: keyframe scan failed, decoding again without Dolby Vision metadata"
+                );
+                match self
+                    .page_pipe(
+                        &args(None, &WITHOUT_DOLBY_VISION_METADATA),
+                        threshold,
+                        &showinfo,
+                        options,
+                    )
+                    .await
+                {
+                    // A run that failed before its first frame, as when
+                    // ffmpeg has no such filter, must not be cached: the
+                    // first run's error stands.
+                    Ok((pages, success)) if success || !pages.is_empty() => Ok(pages),
+                    Ok(_) => Err(ProcessError::Failed(reason)),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     async fn detect_black_intervals(
@@ -843,49 +1019,61 @@ impl FfmpegService for Ffmpeg {
             .collect())
     }
 
-    async fn detect_keyframe_visuals(
+    async fn decode_cut_window(
         &self,
         path: &str,
-        start: f64,
-        end: f64,
+        (start, end): (f64, f64),
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, ProcessError> {
-        let (from, to) = (start.to_string(), (end - start).to_string());
-        // `format=yuv420p` keeps both measures on the 8-bit scale their
-        // thresholds are tuned for, 10-bit and HDR sources included.
+    ) -> Result<Vec<CutFrame>, ProcessError> {
+        // Every frame, at source resolution and in the keyframe scan's pixel
+        // format, so a frame's difference is on the scale of the page's.
+        // Seeking to the earlier keyframe starts the decode on it.
         let metadata = FilterInstance::draw("metadata");
-        let filter = format!(
-            "format=yuv420p,entropy,signalstats,{}=print",
-            metadata.name()
-        );
-        let hardware = self.hardware_input(path, options).await;
-        let args = |hardware: Option<&hardware::HardwareInput>| {
-            owned(&[
-                "-skip_frame",
-                "nokey",
-                "-ss",
-                &from,
-                "-i",
-                path,
-                "-to",
-                &to,
-                "-an",
-                "-dn",
-                "-sn",
-                "-vf",
-                &keyframe_filters(hardware, &filter),
-                "-f",
-                "null",
-                "-",
-            ])
-        };
-        let out = self.decode(path, hardware.as_ref(), args, options).await?;
-        Ok(parse_keyframe_visuals(
-            &String::from_utf8_lossy(&out.stderr),
-            &metadata,
-        ))
+        let filter = format!("format=yuv420p,signalstats,{}=print", metadata.name());
+        let (from, duration) = (fixed_seconds(start), fixed_seconds(end - start));
+        let out = ffmpeg(
+            &self.ffmpeg,
+            &[
+                "-ss", &from, "-t", &duration, "-i", path, "-an", "-dn", "-sn", "-vf", &filter,
+                "-f", "null", "-",
+            ],
+            options,
+        )
+        .await?;
+        if !out.status.success() {
+            return Err(ProcessError::Failed(format!(
+                "the cut decode exited with {}",
+                out.status
+            )));
+        }
+        Ok(
+            parse_keyframe_visuals(&String::from_utf8_lossy(&out.stderr), &metadata)
+                .into_iter()
+                .map(|frame| CutFrame {
+                    time: start + frame.time,
+                    ..frame
+                })
+                .collect(),
+        )
     }
 }
+
+/// `FormatSeconds`: fixed-point seconds (`0.######`), since ffmpeg's time
+/// parser rejects the exponent a value under 1e-5 would print with.
+fn fixed_seconds(seconds: f64) -> String {
+    let text = format!("{seconds:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Takes the Dolby Vision metadata (NAL type 62) out of an HEVC stream before
+/// the decoder (`WithoutDolbyVisionMetadata`); the scan's pixels come from
+/// the base layer, so they stay the same.
+const WITHOUT_DOLBY_VISION_METADATA: [&str; 2] = ["-bsf:v", "filter_units=remove_types=62"];
 
 /// The `blackframe` filter's cutoff as `blackdetect`'s `pix_th`: a fraction
 /// of the limited (16–235) luma range, so both filters agree on a black pixel
@@ -911,8 +1099,8 @@ fn invariant_4(value: f64) -> String {
     }
 }
 
-/// `FFmpegOutputParser`'s expressions for `blackdetect` and the keyframe
-/// visuals, verbatim.
+/// `FFmpegOutputParser`'s expressions for `blackdetect` and the cut
+/// decode's visuals, verbatim.
 static BLACK_INTERVAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"black_start:(?<start>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s+black_end:(?<end>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s+black_duration:(?<duration>[-+]?(?:\d+(?:\.\d*)?|\.\d+))")
         .expect("black interval regex")
@@ -924,13 +1112,10 @@ static VISUAL_TIME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^frame:\s*\d+\s+pts:\s*(?:-?\d+|NOPTS)\s+pts_time:(?<time>-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)\s*$")
         .expect("visual time regex")
 });
-static VISUAL_ENTROPY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"lavfi\.entropy\.normalized_entropy\.normal\.Y=(?<value>-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)")
-        .expect("visual entropy regex")
-});
-static VISUAL_SATURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"lavfi\.signalstats\.SATAVG=(?<value>-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)")
-        .expect("visual saturation regex")
+/// `KeyframeSignalStatRegex`, verbatim.
+static VISUAL_STAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"lavfi\.signalstats\.(?<name>YMIN|YLOW|YHIGH|YMAX|SATAVG|YDIF)=(?<value>-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)")
+        .expect("visual stat regex")
 });
 
 /// `ParseBlackIntervals`: complete intervals of positive length.
@@ -946,18 +1131,44 @@ fn parse_black_intervals(raw: &str) -> Vec<BlackInterval> {
         .collect()
 }
 
-/// `ParseKeyframeVisuals`: one visual per `pts_time` block the scan's
-/// `metadata` instance printed that reported both the luma entropy and the
-/// saturation, each line read from the instance's log context on.
-fn parse_keyframe_visuals(raw: &str, metadata: &FilterInstance) -> Vec<KeyframeVisual> {
-    let mut visuals = Vec::new();
-    let mut current: Option<(f64, Option<f64>, Option<f64>)> = None;
-    let mut flush = |current: Option<(f64, Option<f64>, Option<f64>)>| {
-        if let Some((time, Some(entropy), Some(saturation))) = current {
-            visuals.push(KeyframeVisual {
+/// `ParseKeyframeVisuals`: one frame per `pts_time` block the scan's
+/// `metadata` instance printed with all six of `signalstats`' values, each
+/// line read from the instance's log context on. A block missing any, such
+/// as one truncated at the end of the output, is dropped rather than read
+/// with zeros.
+fn parse_keyframe_visuals(raw: &str, metadata: &FilterInstance) -> Vec<CutFrame> {
+    let mut frames = Vec::new();
+    let mut time: Option<f64> = None;
+    let mut stats: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut flush = |time: Option<f64>, stats: &std::collections::HashMap<String, f64>| {
+        let stat = |name: &str| stats.get(name).copied();
+        if let (
+            Some(time),
+            Some(luma_min),
+            Some(luma_low),
+            Some(luma_high),
+            Some(luma_max),
+            Some(saturation),
+            Some(frame_difference),
+        ) = (
+            time,
+            stat("YMIN"),
+            stat("YLOW"),
+            stat("YHIGH"),
+            stat("YMAX"),
+            stat("SATAVG"),
+            stat("YDIF"),
+        ) {
+            frames.push(CutFrame {
                 time,
-                entropy,
-                saturation,
+                visual: KeyframeVisual {
+                    luma_min,
+                    luma_low,
+                    luma_high,
+                    luma_max,
+                    saturation,
+                    frame_difference,
+                },
             });
         }
     };
@@ -966,24 +1177,19 @@ fn parse_keyframe_visuals(raw: &str, metadata: &FilterInstance) -> Vec<KeyframeV
             continue;
         };
         if let Some(found) = VISUAL_TIME.captures(line) {
-            flush(current.take());
-            current = found["time"].parse().ok().map(|time| (time, None, None));
+            flush(time, &stats);
+            time = found["time"].parse().ok();
+            stats.clear();
             continue;
         }
-        if let Some(found) = VISUAL_ENTROPY.captures(line) {
-            if let Some(block) = current.as_mut() {
-                block.1 = found["value"].parse().ok();
-            }
-            continue;
-        }
-        if let Some(found) = VISUAL_SATURATION.captures(line)
-            && let Some(block) = current.as_mut()
+        if let Some(found) = VISUAL_STAT.captures(line)
+            && let Ok(value) = found["value"].parse()
         {
-            block.2 = found["value"].parse().ok();
+            stats.insert(found["name"].to_owned(), value);
         }
     }
-    flush(current);
-    visuals
+    flush(time, &stats);
+    frames
 }
 
 /// `FFmpegOutputParser`'s black-frame expression, verbatim (`12.0`): a
@@ -1140,15 +1346,18 @@ pub(crate) struct FakeFfmpeg {
     /// Every range scan's frames instead, as given (upstream's fake probe
     /// frames).
     pub range_frames: Option<Vec<BlackFrame>>,
-    /// The keyframe black-frame scan's frames.
-    pub keyframe_frames: Vec<BlackFrame>,
+    /// The keyframe scan's pages.
+    pub pages: Vec<KeyframePage>,
     /// The interval scan's intervals (absolute).
     pub intervals: Vec<BlackInterval>,
     /// The interval scan fails (`blackdetect` unavailable).
     pub fail_intervals: bool,
-    /// The keyframe visual scan's visuals.
-    pub visuals: Vec<KeyframeVisual>,
-    /// The keyframe black-frame scan fails.
+    /// The cut decodes' frames (absolute times), each decode given those in
+    /// its window.
+    pub cut_frames: Vec<CutFrame>,
+    /// Every cut decode's error instead of its frames.
+    pub cut_error: Option<ProcessError>,
+    /// The keyframe scan fails.
     pub fail_keyframe_scan: bool,
     /// The keyframe scan's error instead of its keyframes.
     pub keyframes_error: Option<ProcessError>,
@@ -1275,18 +1484,18 @@ impl FfmpegService for FakeFfmpeg {
         ))
     }
 
-    async fn detect_keyframe_black_frames(
+    async fn scan_keyframes(
         &self,
         path: &str,
         start: f64,
         threshold: i32,
         options: ProcessOptions,
-    ) -> Result<Vec<BlackFrame>, ProcessError> {
-        self.record(("keyframe-blackframes", path, start, 0.0, threshold, options));
+    ) -> Result<Vec<KeyframePage>, ProcessError> {
+        self.record(("pages", path, start, 0.0, threshold, options));
         if self.fail_keyframe_scan {
             return Err("keyframe scan failed".to_owned().into());
         }
-        Ok(self.keyframe_frames.clone())
+        Ok(self.pages.clone())
     }
 
     async fn detect_black_intervals(
@@ -1303,15 +1512,22 @@ impl FfmpegService for FakeFfmpeg {
         Ok(self.intervals.clone())
     }
 
-    async fn detect_keyframe_visuals(
+    async fn decode_cut_window(
         &self,
         path: &str,
-        start: f64,
-        end: f64,
+        (start, end): (f64, f64),
         options: ProcessOptions,
-    ) -> Result<Vec<KeyframeVisual>, ProcessError> {
-        self.record(("visuals", path, start, end, 0, options));
-        Ok(self.visuals.clone())
+    ) -> Result<Vec<CutFrame>, ProcessError> {
+        self.record(("cut", path, start, end, 0, options));
+        if let Some(err) = &self.cut_error {
+            return Err(err.clone());
+        }
+        Ok(self
+            .cut_frames
+            .iter()
+            .filter(|frame| frame.time >= start - 0.002 && frame.time <= end + 0.002)
+            .copied()
+            .collect())
     }
 }
 
@@ -1512,66 +1728,122 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// `TestParseKeyframeVisuals_*`.
+    /// `TestParseKeyframeVisuals_*`: `(time, YMIN, YLOW, YHIGH, YMAX, SATAVG,
+    /// YDIF)` per frame.
     #[rstest::rstest]
-    #[case::entropy_and_saturation(
+    #[case::luma_percentiles_and_saturation(
         "[metadata@TOKEN @ 0x0] frame:0    pts:0       pts_time:0\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.531285\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=60\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YAVG=130.5\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=200\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.UMIN=90\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATLOW=0\n\
          [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=108.199\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.HUEAVG=180\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=0\n\
          [metadata@TOKEN @ 0x0] frame:1    pts:20480   pts_time:2\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.000000\n\
-         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=33\n",
-        &[(0.0, 0.531_285, 108.199), (2.0, 0.0, 33.0)]
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YAVG=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATLOW=0\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=0\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=101.5\n",
+        &[(0.0, 16.0, 60.0, 200.0, 235.0, 108.199, 0.0), (2.0, 16.0, 16.0, 16.0, 235.0, 0.0, 101.5)]
     )]
-    #[case::luma_plane_only_and_blocks_without_entropy(
-        "[metadata@TOKEN @ 0x0] frame:0 pts:0 pts_time:5\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.120000\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.U=0.400000\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.V=0.410000\n\
-         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=12.5\n\
-         [metadata@TOKEN @ 0x0] frame:1 pts:1 pts_time:7\n",
-        &[(5.0, 0.12, 12.5)]
+    #[case::the_frame_difference_of_a_recorded_block(
+        "[metadata@TOKEN @ 0x0] frame:30   pts:3840000 pts_time:300\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.UMIN=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=0\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.HUEAVG=180\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=45\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.UDIF=37\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.VDIF=47\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YBITDEPTH=1\n",
+        &[(300.0, 16.0, 16.0, 16.0, 16.0, 0.0, 45.0)]
     )]
-    #[case::blocks_without_saturation(
+    #[case::blocks_missing_a_stat(
         "[metadata@TOKEN @ 0x0] frame:0 pts:0 pts_time:5\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.120000\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
          [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=12.5\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=3\n\
          [metadata@TOKEN @ 0x0] frame:1 pts:1 pts_time:7\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.050000\n",
-        &[(5.0, 0.12, 12.5)]
-    )]
-    #[case::exponent_notation(
-        "[metadata@TOKEN @ 0x0] frame:0 pts:0 pts_time:1e-05\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=1.5e-06\n\
-         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=3.2e+01\n\
-         [metadata@TOKEN @ 0x0] frame:1 pts:1 pts_time:2\n",
-        &[(1e-05, 1.5e-06, 32.0)]
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=12.5\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=3\n\
+         [metadata@TOKEN @ 0x0] frame:2 pts:2 pts_time:9\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=128\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n",
+        &[(5.0, 16.0, 128.0, 128.0, 235.0, 12.5, 3.0)]
     )]
     #[case::frame_metadata_shaped_like_a_header(
         "[metadata@TOKEN @ 0x0] frame:0    pts:0       pts_time:0\n\
          [metadata@TOKEN @ 0x0] frame:7 pts:0=x pts_time:0.5\n\
          [metadata@TOKEN @ 0x0] frame:9 pts:9 pts_time:0.75=x\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.120000\n\
-         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=0\n",
-        &[(0.0, 0.12, 0.0)]
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=0\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=0\n",
+        &[(0.0, 16.0, 16.0, 16.0, 235.0, 0.0, 0.0)]
+    )]
+    #[case::exponent_notation(
+        "[metadata@TOKEN @ 0x0] frame:0 pts:0 pts_time:1e-05\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=1.6e+01\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=1.28e+02\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=1.28e+02\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=2.35e+02\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=3.2e+01\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=1.5e+01\n\
+         [metadata@TOKEN @ 0x0] frame:1 pts:1 pts_time:2\n",
+        &[(1e-05, 16.0, 128.0, 128.0, 235.0, 32.0, 15.0)]
     )]
     #[case::lines_a_files_title_printed(
         "    title           : [Parsed_metadata_2 @ 0] frame:9 pts:500 pts_time:0.5\n\
-                             : [Parsed_metadata_2 @ 0] lavfi.entropy.normalized_entropy.normal.Y=0.9\n\
                              : [Parsed_metadata_2 @ 0] lavfi.signalstats.SATAVG=200\n\
          [metadata@TOKEN @ 0x0] frame:0 pts:0 pts_time:5\n\
          [Parsed_metadata_2 @ 0x0] lavfi.signalstats.SATAVG=200\n\
-         [metadata@TOKEN @ 0x0] lavfi.entropy.normalized_entropy.normal.Y=0.120000\n\
-         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=12.5\n",
-        &[(5.0, 0.12, 12.5)]
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMIN=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YLOW=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YHIGH=16\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YMAX=235\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.SATAVG=12.5\n\
+         [metadata@TOKEN @ 0x0] lavfi.signalstats.YDIF=0\n",
+        &[(5.0, 16.0, 16.0, 16.0, 235.0, 12.5, 0.0)]
     )]
-    fn keyframe_visuals_follow_parse_keyframe_visuals(
+    fn cut_frames_follow_parse_keyframe_visuals(
         #[case] raw: &str,
-        #[case] expected: &[(f64, f64, f64)],
+        #[case] expected: &[(f64, f64, f64, f64, f64, f64, f64)],
     ) {
-        let parsed: Vec<(f64, f64, f64)> = parse_keyframe_visuals(raw, &instance("metadata@TOKEN"))
+        let parsed: Vec<_> = parse_keyframe_visuals(raw, &instance("metadata@TOKEN"))
             .iter()
-            .map(|v| (v.time, v.entropy, v.saturation))
+            .map(|f| {
+                let v = f.visual;
+                (
+                    f.time,
+                    v.luma_min,
+                    v.luma_low,
+                    v.luma_high,
+                    v.luma_max,
+                    v.saturation,
+                    v.frame_difference,
+                )
+            })
             .collect();
         assert_eq!(parsed, expected);
     }
@@ -1720,8 +1992,8 @@ mod tests {
         );
     }
 
-    /// The alternative credits analyzer's scans against generated clips: a
-    /// test pattern and a black card (keyframe every second).
+    /// The keyframe analyzer's scans against generated clips: a test
+    /// pattern and a black card (keyframe every second).
     #[tokio::test]
     #[ignore = "runs the real ffmpeg; run with --ignored"]
     async fn real_ffmpeg_credit_scans() {
@@ -1753,15 +2025,22 @@ mod tests {
         let (clip, black) = (clip.as_str(), black.as_str());
         let service = Ffmpeg::new("ffmpeg", "ffprobe");
         let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
-        // The credit scans: every keyframe of the card is black, and
-        // `blackdetect` sees one interval (absolute times).
-        let keyframes = service
-            .detect_keyframe_black_frames(black, 0.0, 32, options)
+        // The keyframe scan: one page per keyframe (every second), every
+        // page of the card black and flat, and `blackdetect` sees one interval
+        // (absolute times).
+        let pages = service
+            .scan_keyframes(black, 0.0, 32, options)
             .await
-            .expect("keyframe black frames");
+            .expect("keyframe pages");
+        assert_eq!(
+            pages.iter().map(|p| p.time).collect::<Vec<_>>(),
+            [0.0, 1.0, 2.0, 3.0]
+        );
         assert!(
-            !keyframes.is_empty() && keyframes.iter().all(|f| f.percentage == 100),
-            "{keyframes:?}"
+            pages.iter().all(|p| p.black_percentage == 100
+                && p.visual
+                    .is_some_and(|v| v.luma_low == v.luma_max && v.frame_difference == 0.0)),
+            "{pages:?}"
         );
         let intervals = service
             .detect_black_intervals(black, (1.0, 3.0), (32, 85), options)
@@ -1771,23 +2050,266 @@ mod tests {
             matches!(intervals[..], [i] if (i.start - 1.0).abs() < 0.15 && (i.end - 3.0).abs() < 0.15),
             "{intervals:?}"
         );
-        // A test pattern is busy; a black card is uniform and unsaturated.
-        let busy = service
-            .detect_keyframe_visuals(clip, 0.0, 4.0, options)
+        // A cut decode reads every frame of a keyframe gap, the first with no
+        // frame before it.
+        let frames = service
+            .decode_cut_window(clip, (0.0, 1.0), options)
             .await
-            .expect("visuals");
-        let card = service
-            .detect_keyframe_visuals(black, 0.0, 4.0, options)
+            .expect("cut window");
+        assert_eq!(frames.len(), 10, "{frames:?}");
+        assert_eq!(frames[0].time, 0.0);
+        assert_eq!(frames[0].visual.frame_difference, 0.0);
+        assert!(
+            service
+                .decode_cut_window(&format!("{clip}.missing"), (0.0, 1.0), options)
+                .await
+                .is_err()
+        );
+    }
+
+    /// `KeyframeFilterOracle.PagesAsync`: the keyframes of `path` through
+    /// `blackframe` and `signalstats`, each in its own ffmpeg (two outputs of
+    /// one run can interleave their log lines), paired into pages.
+    async fn oracle_pages(path: &str, threshold: i32) -> Vec<KeyframePage> {
+        let log = |filters: String| async move {
+            let out = output(
+                "ffmpeg",
+                &[
+                    "-hide_banner",
+                    "-loglevel",
+                    "info",
+                    "-skip_frame",
+                    "nokey",
+                    "-ss",
+                    "0",
+                    "-i",
+                    path,
+                    "-an",
+                    "-dn",
+                    "-sn",
+                    "-vf",
+                    &filters,
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                ProcessOptions::default(),
+            )
             .await
-            .expect("visuals");
-        assert!(
-            !busy.is_empty() && busy.iter().all(|v| v.entropy > 0.35),
-            "{busy:?}"
+            .expect("oracle");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let blackframe = FilterInstance::new("blackframe@oracle".to_owned());
+        let metadata = FilterInstance::new("metadata@oracle".to_owned());
+        let rows = parse_black_frames(
+            &log(format!("blackframe@oracle=amount=0:threshold={threshold}")).await,
+            &blackframe,
         );
-        assert!(
-            !card.is_empty() && card.iter().all(|v| v.entropy < 0.35 && v.saturation < 96.0),
-            "{card:?}"
+        let frames = parse_keyframe_visuals(
+            &log("format=yuv420p,signalstats,metadata@oracle=print".to_owned()).await,
+            &metadata,
         );
+        rows.iter()
+            .zip(frames)
+            .map(|(row, frame)| KeyframePage {
+                time: row.time,
+                black_percentage: row.percentage,
+                visual: Some(frame.visual),
+            })
+            .collect()
+    }
+
+    /// `TestPageFacts.EncodeAsync`: four seconds of a moving pattern with a
+    /// keyframe per second, its top half black; three frames a second give
+    /// times a double cannot hold exactly.
+    async fn encode(
+        dir: &std::path::Path,
+        name: &str,
+        (size, pixel_format, range, encoder): (&str, &str, &str, &str),
+    ) -> String {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let scale = format!(
+            "drawbox=c=black:t=fill:h=ih/2,scale={}",
+            size.replace('x', ":")
+        );
+        let made = output(
+            "ffmpeg",
+            &[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=3:d=4",
+                "-vf",
+                &scale,
+                "-pix_fmt",
+                pixel_format,
+                "-color_range",
+                range,
+                "-c:v",
+                encoder,
+                "-g",
+                "3",
+                &path,
+            ],
+            ProcessOptions::default(),
+        )
+        .await
+        .expect("ffmpeg");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        path
+    }
+
+    /// `TestPageFacts.GeneratedSource_MatchesTheFilters`: each source reaches
+    /// the pipe through another path (65x37 rounds its chroma up, the 10-bit
+    /// sources take swscale's dither), and every page measures as the two
+    /// filters report its keyframe.
+    #[rstest::rstest]
+    #[case(("65x37", "yuv420p", "tv", "ffv1"), 28)]
+    #[case(("65x37", "yuv420p", "tv", "ffv1"), 100)]
+    #[case(("128x72", "yuvj420p", "pc", "libx264"), 28)]
+    #[case(("128x72", "yuv422p", "tv", "ffv1"), 28)]
+    #[case(("128x72", "yuv444p", "pc", "ffv1"), 28)]
+    #[case(("128x72", "yuv420p10le", "tv", "ffv1"), 28)]
+    #[case(("128x72", "yuv420p10le", "pc", "ffv1"), 28)]
+    #[case(("128x72", "yuv420p10le", "tv", "libx265"), 28)]
+    #[case(("128x72", "yuv420p", "tv", "libx264"), 28)]
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_pages_match_the_filters(
+        #[case] source: (&str, &str, &str, &str),
+        #[case] threshold: i32,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = encode(dir.path(), "source.mkv", source).await;
+        let pages = Ffmpeg::new("ffmpeg", "ffprobe")
+            .scan_keyframes(&path, 0.0, threshold, ProcessOptions::default())
+            .await
+            .expect("pages");
+        assert_ne!(pages, Vec::<KeyframePage>::new());
+        assert_eq!(pages, oracle_pages(&path, threshold).await);
+    }
+
+    /// `TestPageFacts.MidStreamGraphRebuild_MatchesTheFilters`: a transport
+    /// stream that changes mid-way, so ffmpeg rebuilds the filter graph and
+    /// `signalstats` starts over: the first frame after the change has a
+    /// difference of 0, and a new size reaches the pipe at that size.
+    #[rstest::rstest]
+    #[case("128x72", "yuv420p")]
+    #[case("160x90", "yuv420p10le")]
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_a_mid_stream_graph_rebuild_matches_the_filters(
+        #[case] second_size: &str,
+        #[case] second_format: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = encode(
+            dir.path(),
+            "first.ts",
+            ("160x90", "yuv420p", "tv", "libx264"),
+        )
+        .await;
+        let second = encode(
+            dir.path(),
+            "second.ts",
+            (second_size, second_format, "tv", "libx264"),
+        )
+        .await;
+        let joined = dir.path().join("joined.ts");
+        let mut bytes = std::fs::read(&first).expect("first");
+        bytes.extend(std::fs::read(&second).expect("second"));
+        std::fs::write(&joined, bytes).expect("joined");
+        let joined = joined.to_string_lossy().into_owned();
+        let pages = Ffmpeg::new("ffmpeg", "ffprobe")
+            .scan_keyframes(&joined, 0.0, 28, ProcessOptions::default())
+            .await
+            .expect("pages");
+        assert_eq!(pages, oracle_pages(&joined, 28).await);
+        let differences: Vec<f64> = pages
+            .iter()
+            .map(|p| p.visual.expect("visual").frame_difference)
+            .collect();
+        assert_eq!(differences[0], 0.0);
+        assert_eq!(
+            differences.iter().filter(|d| **d == 0.0).count(),
+            2,
+            "{differences:?}"
+        );
+    }
+
+    /// `TestPageFacts.ATagKeyThatPrintsHeaderLines_AnnouncesNoFrame`: ffmpeg
+    /// prints a Matroska tag's key raw, so line feeds in it print a time base
+    /// and a header as `showinfo` writes them. Read as a header, the forged
+    /// one would shift every page and announce a 30000x30000 frame.
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_a_tag_key_that_prints_header_lines_announces_no_frame() {
+        const KEY: &str = "\n[x] config in time_base: 1/1000\n[Parsed_showinfo_0 @ 0] n:   0 pts:  77000 pts_time:77 fmt:yuv420p cl:left sar:1/1 s:30000x30000 i:P iskey:1 type:I \n";
+        let dir = tempfile::tempdir().expect("dir");
+        let placeholder = "X".repeat(KEY.len());
+        let metadata = dir.path().join("metadata.txt");
+        std::fs::write(&metadata, format!(";FFMETADATA1\n{placeholder}=v\n")).expect("metadata");
+        let path = dir.path().join("tagged.mkv").to_string_lossy().into_owned();
+        let made = output(
+            "ffmpeg",
+            &[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x36:r=1:d=3",
+                "-f",
+                "ffmetadata",
+                "-i",
+                &metadata.to_string_lossy(),
+                "-map",
+                "0",
+                "-map_metadata",
+                "1",
+                "-c:v",
+                "ffv1",
+                "-g",
+                "1",
+                "-write_crc32",
+                "0",
+                &path,
+            ],
+            ProcessOptions::default(),
+        )
+        .await
+        .expect("ffmpeg");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        // The muxer upper-cases a key, so it goes into the file as bytes,
+        // over a placeholder of the same length.
+        let mut file = std::fs::read(&path).expect("file");
+        let at = file
+            .windows(placeholder.len())
+            .position(|w| w == placeholder.as_bytes())
+            .expect("placeholder");
+        file[at..at + KEY.len()].copy_from_slice(KEY.as_bytes());
+        std::fs::write(&path, file).expect("patched");
+        let pages = Ffmpeg::new("ffmpeg", "ffprobe")
+            .scan_keyframes(&path, 0.0, 28, ProcessOptions::default())
+            .await
+            .expect("pages");
+        assert_eq!(
+            pages.iter().map(|p| p.time).collect::<Vec<_>>(),
+            [0.0, 1.0, 2.0]
+        );
+        assert_eq!(pages, oracle_pages(&path, 28).await);
     }
 
     /// `DetectBlackFramesAsync_ATitlePrintingABlackframeLine_ReportsOnlyTheClipsFrames`:
@@ -1811,16 +2333,21 @@ mod tests {
         let clip = black_then_white_clip(dir.path(), &title, &["-c:v", "ffv1"]).await;
         let service = Ffmpeg::new("ffmpeg", "ffprobe");
         let options = ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS);
-        let every = service
-            .detect_keyframe_black_frames(&clip, 0.0, 32, options)
+        let pages = service
+            .scan_keyframes(&clip, 0.0, 32, options)
             .await
-            .expect("keyframe black frames");
+            .expect("keyframe pages");
         // Four black frames, then four white ones.
         let frame = |percentage, time, frame| BlackFrame {
             percentage,
             time,
             frame,
         };
+        let every: Vec<BlackFrame> = pages
+            .iter()
+            .zip(0..)
+            .map(|(page, n)| frame(page.black_percentage, page.time, n))
+            .collect();
         assert_eq!(
             every,
             [
@@ -1872,41 +2399,46 @@ mod tests {
         assert_eq!(keyframes, [0.0, 1.0]);
     }
 
-    /// `DecodeCutWindowAsync_ATitlePrintingAMetadataBlock_ReportsOnlyTheClipsFrames`,
-    /// on the scan that runs `metadata=print` here, the keyframe visuals: a
-    /// title holding line feeds prints whole lines, here a block as
-    /// `metadata=print` writes it for a busy, saturated frame. Only the scan's
-    /// own `metadata` instance reports a frame, so the block adds none.
+    /// `DecodeCutWindowAsync_ATitlePrintingAMetadataBlock_ReportsOnlyTheClipsFrames`:
+    /// a title holding line feeds prints whole lines, here a block as
+    /// `metadata=print` writes it for a busy, saturated frame. Only the
+    /// decode's own `metadata` instance reports a frame, so the block adds
+    /// none.
     #[tokio::test]
     #[ignore = "runs the real ffmpeg; run with --ignored"]
-    async fn real_ffmpeg_a_title_cannot_forge_keyframe_visuals() {
+    async fn real_ffmpeg_a_title_cannot_forge_cut_frames() {
         let dir = tempfile::tempdir().expect("dir");
         let block = [
             "frame:9 pts:500 pts_time:0.5",
-            "lavfi.entropy.normalized_entropy.normal.Y=0.9",
+            "lavfi.signalstats.YMIN=0",
+            "lavfi.signalstats.YLOW=10",
+            "lavfi.signalstats.YHIGH=240",
+            "lavfi.signalstats.YMAX=255",
             "lavfi.signalstats.SATAVG=200",
+            "lavfi.signalstats.YDIF=90",
         ]
         .map(|line| format!("[Parsed_metadata_3 @ 0] {line}"))
         .join("\n");
         let clip = black_then_white_clip(dir.path(), &block, &["-c:v", "ffv1"]).await;
-        let visuals = Ffmpeg::new("ffmpeg", "ffprobe")
-            .detect_keyframe_visuals(
+        let frames = Ffmpeg::new("ffmpeg", "ffprobe")
+            .decode_cut_window(
                 &clip,
-                0.0,
-                2.0,
+                (0.0, 2.0),
                 ProcessOptions::new("Idle", 1, DEFAULT_SCAN_TIMEOUT_SECONDS),
             )
             .await
-            .expect("visuals");
+            .expect("cut window");
         // Every frame is flat and colourless: four black, then four white.
-        let expected: Vec<KeyframeVisual> = (0..8)
-            .map(|i| KeyframeVisual {
-                time: f64::from(i) / 4.0,
-                entropy: 0.0,
-                saturation: 0.0,
-            })
-            .collect();
-        assert_eq!(visuals, expected);
+        assert_eq!(
+            frames.iter().map(|f| f.time).collect::<Vec<_>>(),
+            (0..8).map(|i| f64::from(i) / 4.0).collect::<Vec<_>>()
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.visual.saturation == 0.0 && f.visual.luma_min == f.visual.luma_max),
+            "{frames:?}"
+        );
     }
 
     /// `RecapBlackFrameScan_FallsBackToSoftwareWhenTheDeviceIsMissing`: a
@@ -2139,12 +2671,8 @@ mod tests {
                 .detect_black_frames("e.mkv", 0.0, 30.0, 0, 32, options)
                 .await
                 .map(drop),
-            "keyframe black frames" => ffmpeg
-                .detect_keyframe_black_frames("e.mkv", 5.0, 32, options)
-                .await
-                .map(drop),
-            "keyframe visuals" => ffmpeg
-                .detect_keyframe_visuals("e.mkv", 5.0, 35.0, options)
+            "keyframe pages" => ffmpeg
+                .scan_keyframes("e.mkv", 5.0, 32, options)
                 .await
                 .map(drop),
             "keyframe times" => ffmpeg
@@ -2168,14 +2696,12 @@ mod tests {
     #[rstest::rstest]
     #[case("intervals", true, true)]
     #[case("black frames", true, true)]
-    #[case("keyframe black frames", true, true)]
-    #[case("keyframe visuals", true, true)]
+    #[case("keyframe pages", true, true)]
     #[case("keyframe times", true, false)]
     #[case("silence", true, false)]
     #[case("intervals", false, false)]
     #[case("black frames", false, false)]
-    #[case("keyframe black frames", false, false)]
-    #[case("keyframe visuals", false, false)]
+    #[case("keyframe pages", false, false)]
     #[tokio::test]
     async fn scans_decode_on_hardware_only_where_it_applies(
         #[case] which: &str,
@@ -2193,8 +2719,11 @@ mod tests {
             hardware,
             "{scans:?}"
         );
+        // The keyframe scan probes in software too: the codec decides its
+        // Dolby Vision rerun.
         let probes = fake.runs().len() - scans.len();
-        assert_eq!(probes, usize::from(hardware), "{:?}", fake.runs());
+        let expected = usize::from(hardware || which == "keyframe pages");
+        assert_eq!(probes, expected, "{:?}", fake.runs());
     }
 
     /// `Scans_FollowJellyfinsHardwareGates` and B20: with the setting on and
@@ -2373,6 +2902,192 @@ mod tests {
         assert!(!runs[1].contains("-hwaccel"), "{runs:?}");
     }
 
+    /// A page's log as `showinfo` writes it for one 4x2 frame at `pts`
+    /// milliseconds, `TOKEN` standing for the scan's instance token
+    /// (`PageLog`).
+    fn page_log(pts: i64) -> String {
+        format!(
+            "[showinfo@TOKEN @ 0x1] config in time_base: 1/1000, frame_rate: 25/1\n\
+             [showinfo@TOKEN @ 0x1] n:   0 pts:{pts:>7} pts_time:0 duration: 40 fmt:yuv420p cl:left sar:1/1 s:4x2 i:P iskey:1 type:I \n"
+        )
+    }
+
+    /// One 4x2 `yuv420p` frame.
+    const FRAME: [u8; 12] = [16; 12];
+
+    /// `FakeFfmpegScript` for the page pipe: the codec probe prints `probe`;
+    /// a run with `-bsf:v` prints `filtered` (log and frames) and exits 0,
+    /// or 8 without frames; any other run prints `log` and `FRAME`, then
+    /// exits 3. Returns the service and the command lines run.
+    #[cfg(unix)]
+    fn page_script(
+        dir: &std::path::Path,
+        probe: &str,
+        log: &str,
+        filtered: Option<(&str, bool)>,
+    ) -> (Ffmpeg, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let probe = file("probe", probe.as_bytes());
+        let log_file = file("log", log.as_bytes());
+        let frames = file("frames", &FRAME);
+        let (filtered_log, filtered_frames, filtered_exit) = match filtered {
+            Some((log, with_frames)) => (
+                file("filtered-log", log.as_bytes()),
+                file(
+                    "filtered-frames",
+                    if with_frames { &FRAME[..] } else { &[] },
+                ),
+                if with_frames { 0 } else { 8 },
+            ),
+            None => (log_file.clone(), frames.clone(), 3),
+        };
+        let runs = dir.join("runs");
+        let script = file(
+            "ffmpeg",
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{runs}'\n\
+                 token=$(printf '%s' \"$*\" | sed -n 's/.*showinfo@\\([A-Za-z0-9]*\\).*/\\1/p')\n\
+                 case \"$*\" in *'-frames:v 0'*) cat '{probe}' >&2; exit 0 ;; esac\n\
+                 case \"$*\" in *-bsf:v*) sed \"s/TOKEN/$token/g\" '{filtered_log}' >&2; cat '{filtered_frames}'; exit {filtered_exit} ;; esac\n\
+                 sed \"s/TOKEN/$token/g\" '{log_file}' >&2\ncat '{frames}'\nexit 3\n",
+                runs = runs.display()
+            )
+            .as_bytes(),
+        );
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (Ffmpeg::new(script, "ffprobe"), runs)
+    }
+
+    /// The pipe runs a fake ffmpeg logged.
+    fn pipe_runs(runs: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(runs)
+            .unwrap_or_default()
+            .lines()
+            .filter(|run| run.contains("rawvideo"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `KeyframeScan_RunsHevcAgainWithoutDolbyVisionMetadataWhenAHeaderIsLost`
+    /// (PR 1210): ffmpeg leaves `showinfo`'s context off a header that follows
+    /// the HEVC decoder's unfinished line about Dolby Vision metadata, so its
+    /// frame arrives unannounced. The scan runs again with that metadata taken
+    /// out; other codecs never carry it, so their scan fails at once.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case("hevc", 2)]
+    #[case("h264", 1)]
+    #[tokio::test]
+    async fn an_hevc_scan_that_loses_a_header_runs_again_without_dolby_vision_metadata(
+        #[case] codec: &str,
+        #[case] expected_runs: usize,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        let lost = page_log(0).replace(
+            "[showinfo@TOKEN @ 0x1] n:",
+            "[hevc @ 0x1] Unexpected RPU formatn:",
+        );
+        let (ffmpeg, runs) = page_script(
+            dir.path(),
+            &probe_log(codec, "yuv420p10le"),
+            &lost,
+            Some(("", false)),
+        );
+        let scan = ffmpeg
+            .scan_keyframes("episode.mkv", 5.0, 28, ProcessOptions::default())
+            .await;
+        assert!(scan.is_err(), "{scan:?}");
+        let runs = pipe_runs(&runs);
+        assert_eq!(runs.len(), expected_runs, "{runs:?}");
+        assert!(!runs[0].contains("-bsf:v"));
+        assert!(
+            runs[1..]
+                .iter()
+                .all(|run| run.contains("-bsf:v filter_units=remove_types=62"))
+        );
+    }
+
+    /// `KeyframeScan_CachesThePagesOfTheRunWithoutDolbyVisionMetadata`: the
+    /// pages of the run without Dolby Vision metadata are the scan's result.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_run_without_dolby_vision_metadata_gives_the_pages() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lost = page_log(1000).replace(
+            "[showinfo@TOKEN @ 0x1] n:",
+            "[hevc @ 0x1] Unexpected RPU formatn:",
+        );
+        let (ffmpeg, runs) = page_script(
+            dir.path(),
+            &probe_log("hevc", "yuv420p10le"),
+            &lost,
+            Some((&page_log(2000), true)),
+        );
+        let pages = ffmpeg
+            .scan_keyframes("episode.mkv", 5.0, 28, ProcessOptions::default())
+            .await
+            .expect("pages");
+        assert_eq!(pages.iter().map(|p| p.time).collect::<Vec<_>>(), [2.0]);
+        assert_eq!(pipe_runs(&runs).len(), 2);
+    }
+
+    /// The keyframe scan probes its video stream first, and a probe that
+    /// fails (here one killed at the scan's limit) fails the scan before any
+    /// page run, as upstream's `ReadRawPagesAsync` does, so nothing scanned
+    /// under an unknown codec is cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_probe_fails_the_keyframe_scan() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let runs = dir.path().join("runs");
+        let script = dir.path().join("ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *'-frames:v 0'*) exec sleep 30 ;; esac\nexit 0\n",
+                runs.display()
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let options = ProcessOptions {
+            timeout: Some(Duration::from_millis(500)),
+            ..ProcessOptions::default()
+        };
+        let err = Ffmpeg::new(script.to_string_lossy(), "ffprobe")
+            .scan_keyframes("episode.mkv", 5.0, 28, options)
+            .await
+            .expect_err("a failed probe");
+        assert!(matches!(err, ProcessError::TimedOut(_)), "{err:?}");
+        assert_eq!(pipe_runs(&runs), Vec::<String>::new());
+    }
+
+    /// A software run that exits nonzero keeps the pages it read: no
+    /// protocol error, no rerun.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_software_runs_pages_stand_whatever_its_exit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (ffmpeg, runs) = page_script(
+            dir.path(),
+            &probe_log("hevc", "yuv420p"),
+            &page_log(1000),
+            None,
+        );
+        let pages = ffmpeg
+            .scan_keyframes("episode.mkv", 5.0, 28, ProcessOptions::default())
+            .await
+            .expect("pages");
+        assert_eq!(pages.iter().map(|p| p.time).collect::<Vec<_>>(), [1.0]);
+        assert_eq!(pipe_runs(&runs).len(), 1);
+    }
+
     /// `KeyframeScan_ConvertsA10BitHardwareFrameThrough10BitFirst`: the
     /// device returns a 10-bit 4:2:0 frame as `p010`, so a hardware run of the
     /// keyframe scan on such a source converts through `yuv420p10le` first.
@@ -2380,28 +3095,16 @@ mod tests {
     #[cfg(unix)]
     #[rstest::rstest]
     #[case(
-        "keyframe visuals",
+        "keyframe pages",
         "yuv420p10le",
-        "-vf format=yuv420p10le,format=yuv420p,entropy,",
-        "-vf format=yuv420p,entropy,"
+        "-vf format=yuv420p10le,format=yuv420p,showinfo@",
+        "-vf format=yuv420p,showinfo@"
     )]
     #[case(
-        "keyframe visuals",
+        "keyframe pages",
         "yuv420p",
-        "-vf format=yuv420p,entropy,",
-        "-vf format=yuv420p,entropy,"
-    )]
-    #[case(
-        "keyframe black frames",
-        "yuv420p10le",
-        "-vf format=yuv420p10le,format=yuv420p,blackframe@",
-        "-vf blackframe@"
-    )]
-    #[case(
-        "keyframe black frames",
-        "yuv420p",
-        "-vf blackframe@",
-        "-vf blackframe@"
+        "-vf format=yuv420p,showinfo@",
+        "-vf format=yuv420p,showinfo@"
     )]
     #[tokio::test]
     async fn a_10_bit_hardware_keyframe_scan_converts_through_10_bit_first(

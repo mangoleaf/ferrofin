@@ -978,10 +978,17 @@ impl DetectSegmentsTask {
                     }
                 }
                 Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
-                Analyzer::BlackFrame if config.use_alternative_black_frame_analyzer => {
-                    self.credit_scene_analyzer(items, config).await?;
+                Analyzer::BlackFrame if config.use_legacy_black_frame_analyzer => {
+                    self.black_frame_analyzer(items, config).await?;
                 }
-                Analyzer::BlackFrame => self.black_frame_analyzer(items, config).await?,
+                Analyzer::BlackFrame => {
+                    // The season derives its previews from the credits end,
+                    // so credits keep the tail a short preview needs.
+                    let derives_preview =
+                        category == Category::AnimeEpisode && config.anime_preview_from_credits_end;
+                    self.keyframe_analyzer(items, config, derives_preview)
+                        .await?;
+                }
             }
         }
         if mode == Mode::Credits

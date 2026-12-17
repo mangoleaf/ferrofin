@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::engine::Item;
 use super::queue::QueuedEpisode;
-use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, credit_scenes};
+use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, keyframe_scan};
 use crate::ffmpeg::{BlackFrame, ProcessError};
 
 /// `_maximumError`: the bisection stops when its bounds are this close.
@@ -243,8 +243,10 @@ impl DetectSegmentsTask {
         if frames.is_empty() {
             return Ok(frames);
         }
-        let (minimum, _) =
-            credit_scenes::normalize_threshold(&frames, config.black_frame_minimum_percentage);
+        let (minimum, _) = keyframe_scan::normalize_threshold(
+            frames.iter().map(|frame| frame.percentage),
+            config.black_frame_minimum_percentage,
+        );
         Ok(frames
             .into_iter()
             .filter(|frame| frame.percentage >= minimum)

@@ -39,13 +39,17 @@ compare with.
     config, caches, the analysis seam) and `intro_skipper/` —
     `queue.rs` (`QueueManager`), `engine.rs` (`BaseItemAnalyzerTask`,
     `ChromaprintAnalyzer`, `TimeAdjustmentHelper`), `chapter_analyzer.rs`,
-    `black_frame.rs` (`BlackFrameAnalyzer`, recaps), `credit_scenes.rs`
-    (`CreditsBlackFrameAnalyzer` and `Analyzers/Credits`), `automatic.rs`
+    `black_frame.rs` (`BlackFrameAnalyzer`, the legacy analyzer, and
+    recaps), `keyframe_analyzer.rs` (`Analyzers/Credits/KeyframeAnalyzer`),
+    `keyframe_scan.rs` (`KeyframeScan`, `KeyframeVisualTraits`,
+    `CardRunFinder`, `CutStart`, `BlackFrameThresholdHelper`),
+    `credits_combiner.rs` (`CreditsCandidateCombiner`), `automatic.rs`
     (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
     (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
     test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
-    `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
+    `FFmpegOutputParser`), `ffmpeg/pages.rs` (`RawPageReader`, `PageFacts`),
+    `ffmpeg/hardware.rs` (hardware decode),
     `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
@@ -92,8 +96,33 @@ compare with.
     can then forge no black frame, keyframe or keyframe visual, nor an interval
     outside the range. `silencedetect` and `blackdetect` log under their class
     names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
-    Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
-    decode arrives with the `12.0` credits analyzer;
+    Ferrofin. The cut decode names its `metadata` instance the same way
+    (`abca8ef`);
+  - the keyframe credits analyzer, the default for every install (`300a240`
+    PR 907, `0f6869b`): `UseLegacyBlackFrameAnalyzer` opts back to the legacy
+    `BlackFrameAnalyzer`, and `10.11`'s `UseAlternativeBlackFrameAnalyzer` is
+    not carried over (owner decision D6, 2026-12-16), in a stored
+    configuration, the settings adoption or the export. One keyframe scan
+    pipes every keyframe from the credits window's start to the end of the
+    file as raw `yuv420p`, measured into pages as `blackframe` and
+    `signalstats` report them (`d77a08d` PR 1171; an HEVC scan that breaks the
+    pipe's protocol runs once more without Dolby Vision metadata, `ffee1d0`
+    PR 1210), cached once per episode under `cache|v2|KeyframePage` and
+    clipped to the window when read. The black-frame rules read that one scan
+    (`0012344` PR 1152, `0a70f94` PR 1143): scenes with density gating and
+    `blackdetect` recovery, the dark grey lead-in, the lettering gate, the
+    roll end, every verified scene a candidate, the cut start between two
+    keyframes (decoded in software, cached under `cache|v1|Cut`) and the card
+    run over the card kinds, as `e29a760` has them (with `ca7a40b`,
+    `5f35349`, `07029e4`, `eba2142`, `c75bd40`, `efef91c`, `53c3609`,
+    `7745cbe`, `751d620`, `76680f3`, `635f807`, `7f905eb`, `11d945a`,
+    `25d1eb5`, `92aa426`, `a65e1ff`, `4669212`, `da3d8d5`). The candidates are
+    combined as `CreditsCandidateCombiner.Combine` does, a part with more than
+    180 s of story before the next one dropped (`4787fc6` PR 1151); the
+    Credits hash moves to `bflegacy`/`bfVersion=3` with `|nonblack=` under the
+    keyframe analyzer, so every season's credits are analysed again once. A
+    keyframe snap's keyframes are clipped to its window when read
+    (`0eebbd8` PR 1044);
   - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
     deletes automatic segments only and keeps what a user entered (PR 1091); a
     mode erase empties the mode's analysed lists with its segments, so the next
@@ -170,13 +199,29 @@ compare with.
     file is analysed again (below).
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
-    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan is
-    still `db09359`'s two runs (black frames, then visuals) until the `12.0`
-    keyframe analyzer brings the page pipe; each run decodes on hardware and,
-    on a 10-bit 4:2:0 source, converts through `yuv420p10le` first, as the
-    pipe does. The video stream is probed for each scan (upstream: once per
-    pass). A failed hardware run warns once per run of the server and is
+    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
+    page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
+    through `yuv420p10le` first; a hardware run that exits nonzero, times out
+    or breaks the pipe is thrown away and run again in software. The video
+    stream is probed for each scan, the keyframe scan's in software too
+    (upstream: once per pass). A failed hardware run warns once per run of the server and is
     logged at debug after that (upstream: information, per file).
+  - **Credits parts:** the store keeps one automatic credits segment per
+    episode, so of the parts the keyframe candidates combine into, the
+    earliest that stays valid once adjusted is stored (the part
+    `GetTimestampsAsync` would serve first); upstream stores every part.
+    TODO: store every part once the store keeps several automatic segments
+    per mode (12.0's plural segment store). Until 12.0's credits pass is
+    ported, the analyzer runs in `10.11`'s first-wins chain (after
+    Chromaprint and chapters) and the combiner sees only its own candidates:
+    no chapter or Chromaprint candidate, hard boundary or vouching yet.
+  - **Keyframe scan input:** VP9's keyframe select and HEVC's slice threads
+    (`c5ed86d`, `159001d`, `b9347eb`, `be185e5`) are not ported yet (gl-2133),
+    so a VP9 scan reads every frame as a page.
+  - **Settings page:** the vendored `10.11` page still shows
+    `UseAlternativeBlackFrameAnalyzer`, which no longer does anything; the
+    legacy analyzer is chosen through `UseLegacyBlackFrameAnalyzer` in the
+    configuration until the `12.0` page is vendored.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -278,6 +323,12 @@ compare with.
   true)`), build it without `ProbeAudioDuration`'s ffprobe: they read only
   its ids, exclusions and seasons, which the probe never changes, and the
   credits windows it would move are never read.
+- **Pages** (implementation only, the behaviour is the same): each page is
+  measured on the async runtime's blocking pool, where upstream reads both
+  streams on two threads it lowers to nice 10; the cut decode's output is
+  bounded by `ScanTimeoutSeconds` rather than upstream's 64 MiB cap. A page's
+  six significant digits round an exact tie to even, as `signalstats`' `%g`
+  does, where .NET's `G6` rounds it away from zero.
 - **File checks** (implementation only, the behaviour is the same): upstream's
   `VerifyQueueAsync` checks every queued file with `File.Exists` on every pass.
   Here a season's files are checked only when the pass can act on its items:
