@@ -216,6 +216,7 @@ const OPENSUBTITLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </PluginConfiguration>"#;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one assertion per adopted setting, plugin by plugin
 async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (_config, wired) = boot(
