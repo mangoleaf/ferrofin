@@ -1410,7 +1410,7 @@ impl DetectSegmentsTask {
     }
 
     /// `DetectBlackIntervalsAsync`: `blackdetect`'s intervals in the window,
-    /// relative to the credits window's start.
+    /// each clipped to it, relative to the credits window's start.
     pub(super) async fn black_intervals(
         &self,
         entry: &queue::QueuedEpisode,
@@ -1434,12 +1434,27 @@ impl DetectSegmentsTask {
                 })
                 .collect())
         };
-        self.detection_cached(
-            (entry, WireMode::Credits, window),
-            (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
-            detect,
-        )
-        .await
+        let intervals = self
+            .detection_cached(
+                (entry, WireMode::Credits, window),
+                (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
+                detect,
+            )
+            .await?;
+        // `blackdetect` logs under its class name, so no instance name keeps a
+        // file's tags from printing an interval. Clipping to the probed range
+        // bounds what such a line can claim, but a forged interval inside the
+        // range still stands. The clip runs at the read, so it covers rows
+        // cached before it too.
+        let (low, high) = (window.0 - offset, window.1 - offset);
+        Ok(intervals
+            .into_iter()
+            .map(|i| crate::ffmpeg::BlackInterval {
+                start: i.start.max(low),
+                end: i.end.min(high),
+            })
+            .filter(|i| i.end > i.start)
+            .collect())
     }
 
     /// `DetectKeyframeVisualsAsync`: the credits window's keyframe visuals,
@@ -3230,6 +3245,94 @@ mod tests {
         // halvings put that window's start at 303.0000000335, and ffmpeg reports
         // the first frame at t=0 (the fake's tenths land on 303.0 exactly).
         assert!((297.0..=303.0 + 1e-6).contains(&start), "{start}");
+    }
+
+    /// `DetectBlackIntervalsAsync_ATitlePrintingAnInterval_KeepsOnlyWhatLiesInTheProbedRange`:
+    /// `blackdetect` logs under its class name, which no scan can name, so a
+    /// title can print an interval the parser reads. The probe keeps only what
+    /// lies in the probed range: an interval outside it is dropped, and one
+    /// that reaches past its end stops there.
+    #[rstest::rstest]
+    #[case::before_the_range(-9.0, -3.0)]
+    #[case::after_the_range(3.0, 9.0)]
+    #[case::across_its_end(1.5, 9.0)]
+    #[tokio::test]
+    #[ignore = "runs the real ffmpeg; run with --ignored"]
+    async fn real_ffmpeg_a_title_cannot_forge_black_intervals_outside_the_probe(
+        #[case] start: f64,
+        #[case] end: f64,
+    ) {
+        let (h, config, entry) = end_credit_case().await;
+        let title = format!(
+            "[blackdetect @ 0] black_start:{start} black_end:{end} black_duration:{}",
+            end - start
+        );
+        let clip =
+            crate::ffmpeg::black_then_white_clip(h.cache.path(), &title, &["-c:v", "ffv1"]).await;
+        let real = DetectSegmentsTask {
+            ffmpeg: Arc::new(crate::ffmpeg::Ffmpeg::new("ffmpeg", "ffprobe")),
+            ..h.task.clone()
+        };
+        let entry = queue::QueuedEpisode {
+            path: clip,
+            ..entry
+        };
+        let intervals = real
+            .black_intervals(&entry, (0.0, 2.0), (32, 85), &config)
+            .await
+            .expect("intervals");
+        // The clip is black for its first second. ffmpeg prints the title in
+        // its input dump and again in its output dump, before `blackdetect`
+        // ends the clip's interval.
+        let interval = |start, end| crate::ffmpeg::BlackInterval { start, end };
+        let expected = if (0.0..2.0).contains(&start) {
+            vec![interval(1.5, 2.0), interval(1.5, 2.0), interval(0.0, 1.0)]
+        } else {
+            vec![interval(0.0, 1.0)]
+        };
+        assert_eq!(intervals, expected);
+    }
+
+    /// `DetectBlackIntervalsAsync` clips each interval to the probed range and
+    /// drops one left empty, at the read, so a cached row is bounded too.
+    #[tokio::test]
+    async fn black_intervals_stay_inside_the_probed_range() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let interval = |start, end| crate::ffmpeg::BlackInterval { start, end };
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            // Absolute times, as `blackdetect`'s are after the seek is added.
+            intervals: vec![
+                interval(91.0, 97.0),
+                interval(103.0, 109.0),
+                interval(101.5, 109.0),
+                interval(99.0, 100.0),
+                interval(100.0, 101.0),
+            ],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig::default();
+        let queued = task.queue(&config, None).await.expect("queue");
+        let entry = queue::QueuedEpisode {
+            credits_fingerprint_start: 100.0,
+            ..queued[0].1[0].clone()
+        };
+        for _ in 0..2 {
+            let found = task
+                .black_intervals(&entry, (100.0, 102.0), (32, 85), &config)
+                .await
+                .expect("intervals");
+            // Relative to the credits window's start.
+            assert_eq!(found, [interval(1.5, 2.0), interval(0.0, 1.0)]);
+        }
+        assert_eq!(
+            ffmpeg.calls.load(Ordering::SeqCst),
+            1,
+            "the second read is the cache's"
+        );
     }
 
     /// Black frames are cached as ffmpeg reported them; the

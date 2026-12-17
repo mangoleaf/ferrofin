@@ -63,17 +63,26 @@ compare with.
   (`Entrypoint`) and `AnalyzeAgain`, `MediaSegmentsFirstEpisodeFilter`, the task
   identities and the support bundle. The upstream xUnit suites are
   transliterated beside the code they test.
-- Ported from `12.0` ahead of the pin (`e29a760`; the milestone's D5 re-bases
-  the port on it, and the pin moves with the settings page): every erase (a
-  mode, a season or movie, Clear Excluded, a season rescan) deletes automatic
-  segments only and keeps what a user entered (PR 1091); a mode erase empties
-  the mode's analysed lists with its segments, so the next pass detects it
-  again; a disabled item still serves its user-provided segments (`1390a29`,
-  `GetServableSegmentsAsync`); the editor's delete of another provider's
-  segment leaves the plugin's own (`8d2b7a5`); and disabled items through
-  `GET /Intros/DisabledItems/{SeasonId}` and
-  `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
-  `/Intros/DisabledEpisodes/*` routes keep answering over the same flags.
+- Ported from `12.0` ahead of the pin (`e29a760`; the re-base on `12.0` moves
+  the pin in its last phase, with the settings page):
+  - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
+    instance with a token drawn per scan and reads only that instance's lines,
+    and `blackdetect` intervals are clipped to the probed range when read
+    (`d920687`, `abca8ef`). A file's tags, which ffmpeg prints raw, can then
+    forge no black frame, keyframe or keyframe visual, nor an interval outside
+    the range. `silencedetect` and `blackdetect` log under their class names in
+    jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
+    Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
+    decode arrives with the `12.0` credits analyzer;
+  - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
+    deletes automatic segments only and keeps what a user entered (PR 1091); a
+    mode erase empties the mode's analysed lists with its segments, so the next
+    pass detects it again; a disabled item still serves its user-provided
+    segments (`1390a29`, `GetServableSegmentsAsync`); the editor's delete of
+    another provider's segment leaves the plugin's own (`8d2b7a5`); and
+    disabled items through `GET /Intros/DisabledItems/{SeasonId}` and
+    `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
+    `/Intros/DisabledEpisodes/*` routes keep answering over the same flags.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
