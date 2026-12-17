@@ -647,10 +647,12 @@ pub(crate) mod tests {
             }
         }
         // The ported plugins' routes outside the contract that are not a GET
-        // (LDAP-Auth's) take a body, but Intro Skipper's settings reset and
-        // analysis re-check, whose actions bind nothing; a GET (JavaScript
-        // Injector's) takes none. Single Sign-On is Ferrofin's own: it has no
-        // ASP.NET binder to copy, so its body files no parameter entry.
+        // (LDAP-Auth's) take a body, but Intro Skipper's `DisabledItems`
+        // writes, whose actions bind only the route, and its settings reset
+        // and analysis re-check, whose actions bind nothing; a GET
+        // (JavaScript Injector's) takes none. Single Sign-On is Ferrofin's
+        // own: it has no ASP.NET binder to copy, so its body files no
+        // parameter entry.
         for (method, path, _) in
             crate::handlers::PLUGIN_ROUTES
                 .iter()
@@ -659,7 +661,9 @@ pub(crate) mod tests {
                         && *plugin != "sso"
                         && !matches!(
                             *path,
-                            "/IntroSkipper/Configuration/Reset" | "/Intros/RecheckAnalysis"
+                            "/Intros/DisabledItems/{ItemId}"
+                                | "/IntroSkipper/Configuration/Reset"
+                                | "/Intros/RecheckAnalysis"
                         )
                 })
         {

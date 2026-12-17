@@ -75,6 +75,19 @@ fn is_episode_or_movie(item: &BaseItemEntity) -> bool {
     )
 }
 
+/// The season the plugin keeps `item`'s state under: an episode's season,
+/// else the item itself (a movie is its own season).
+fn season_key(item: &BaseItemEntity, item_id: Uuid) -> Uuid {
+    (kind_of(item) == Some(BaseItemKind::Episode))
+        .then(|| {
+            item.season_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .flatten()
+        .unwrap_or(item_id)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn ticks_to_secs(ticks: i64) -> f64 {
     ticks as f64 / TICKS_PER_SECOND_F64
@@ -347,14 +360,16 @@ async fn get_skippable_segments(
     Ok(Json(out))
 }
 
-/// `POST /Intros/EraseTimestamps` — erase every stored segment of one mode.
+/// `POST /Intros/EraseTimestamps` — erase the automatic segments of one mode.
 ///
-/// Port of `SkipIntroController.ResetIntroTimestamps`: `[FromQuery]
-/// AnalysisMode mode` is non-nullable, so an absent one is `Introduction` and
-/// an undefined one a 400. One deliberate divergence: upstream leaves the
-/// mode's published `MediaSegments` rows until the next analysis republishes,
-/// so an erased intro keeps showing its skip button; here they go too (when
-/// `UpdateMediaSegments` is on).
+/// Port of `SkipIntroController.ResetIntroTimestamps` (12.0,
+/// `SegmentEraser.EraseModeAsync`): `[FromQuery] AnalysisMode mode` is
+/// non-nullable, so an absent one is `Introduction` and an undefined one a
+/// 400. The mode's analysed lists empty with its segments, so the next pass
+/// detects it again; user-provided segments stay (PR 1091). The published
+/// rows follow at once, as 12.0's projection does (when
+/// `UpdateMediaSegments` is on): the mode's go, then the items that kept a
+/// user segment of it are republished.
 /// `eraseCache` also erases the mode's cached fingerprints (Introduction and
 /// Credits only, as upstream).
 async fn erase_timestamps(
@@ -369,7 +384,7 @@ async fn erase_timestamps(
             mode.value()
         )));
     };
-    state.intro_skipper.delete_mode(mode).await?;
+    let kept = state.intro_skipper.delete_mode(mode).await?;
     if query.erase_cache == Some(true)
         && matches!(mode, AnalysisMode::Introduction | AnalysisMode::Credits)
     {
@@ -388,6 +403,7 @@ async fn erase_timestamps(
             .media_segments
             .delete_all_provider_segments(&intro_store::provider_id(), Some(kind))
             .await?;
+        publish(&state, &kept).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -505,7 +521,9 @@ struct DeleteSegmentQuery {
 /// bounds when it exists; a Commercial needs them), then the published
 /// segment.
 /// Then the episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`),
-/// so the next analysis treats it as not analysed.
+/// so the next analysis treats it as not analysed. Another provider's
+/// published segment is deleted on its own: it says nothing about the
+/// plugin's rows or analysis (12.0, `8d2b7a5`).
 async fn delete_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
@@ -535,6 +553,17 @@ async fn delete_segment(
         .await?
         .into_iter()
         .find(|s| s.id == segment_id);
+    if existing.is_some()
+        && !state
+            .media_segments
+            .get_producer_segments(item_id, &intro_store::provider_id())
+            .await?
+            .iter()
+            .any(|s| s.id == segment_id)
+    {
+        state.media_segments.delete_segment(segment_id).await?;
+        return Ok(StatusCode::OK);
+    }
     let range = existing
         .as_ref()
         .map(|s| (ticks_to_secs(s.start_ticks), ticks_to_secs(s.end_ticks)));
@@ -568,21 +597,11 @@ async fn delete_segment(
         }
         return Err(err.into());
     }
-    // An episode's season, else the item itself (a movie is its own season).
     let season_id = state
         .library
         .get_item_by_id(item_id)
         .await?
-        .and_then(|item| {
-            (kind_of(&item) == Some(BaseItemKind::Episode))
-                .then(|| {
-                    item.season_id
-                        .as_deref()
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                })
-                .flatten()
-        })
-        .unwrap_or(item_id);
+        .map_or(item_id, |item| season_key(&item, item_id));
     state
         .intro_skipper
         .remove_episode_ids(Some(season_id), Some(mode), &[item_id])
@@ -905,24 +924,16 @@ async fn erase_season(
         .iter()
         .filter_map(|e| Uuid::parse_str(&e.id).ok())
         .collect();
-    erase_items(&state, season_id, &ids, query.erase_cache == Some(true)).await?;
+    erase_items(&state, &ids, query.erase_cache == Some(true)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `EraseSeasonAsync`'s body: every segment of `ids` goes, user-provided too,
-/// the cache with them when asked, then the (now empty) set is republished.
-/// The season's analysed-episode lists are emptied, so it is analysed afresh.
-async fn erase_items(
-    state: &AppState,
-    season_id: Uuid,
-    ids: &[Uuid],
-    erase_cache: bool,
-) -> Result<(), ApiError> {
-    state.intro_skipper.delete_items(ids).await?;
-    state
-        .intro_skipper
-        .clear_episode_ids(season_id, None)
-        .await?;
+/// `EraseSeasonAsync`'s body (12.0's `SegmentEraser.EraseItemsAsync`): the
+/// automatic segments of `ids` go and they leave every analysed list, in one
+/// transaction, so they are analysed afresh; user-provided segments stay
+/// (PR 1091). The cache goes with them when asked, then they are republished.
+async fn erase_items(state: &AppState, ids: &[Uuid], erase_cache: bool) -> Result<(), ApiError> {
+    state.intro_skipper.forget_items(ids).await?;
     if erase_cache {
         state
             .intro_skipper_analysis
@@ -953,13 +964,7 @@ async fn erase_movie(
     if !is_movie {
         return Err(ApiError::NotFound(format!("movie {movie_id}")));
     }
-    erase_items(
-        &state,
-        movie_id,
-        &[movie_id],
-        query.erase_cache == Some(true),
-    )
-    .await?;
+    erase_items(&state, &[movie_id], query.erase_cache == Some(true)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1008,13 +1013,15 @@ struct UpdateEpisodeMediaSegmentRequest {
 /// `POST /Intros/DisabledEpisodes/Update` — exclude or re-include an episode's
 /// media-segment output.
 ///
-/// Port of `VisualizationController.UpdateDisabledEpisode`: 404 unless the
-/// episode belongs to the season (`IsEpisodeInSeason`'s library arm: an
-/// `Episode` whose `SeasonId` is it); the flag is stored, then the episode's
-/// published segments are removed or republished
-/// (`RemoveIntroSkipperSegmentsAsync` / `RefreshAsync` — not gated on
-/// `UpdateMediaSegments` upstream either). The stored segments stay, so
-/// re-including restores them without re-analysis.
+/// Port of `VisualizationController.UpdateDisabledEpisode` (10.11; 12.0
+/// replaced it with `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`, over the
+/// same flag): 404 unless the episode belongs to the season
+/// (`IsEpisodeInSeason`'s library arm: an `Episode` whose `SeasonId` is it);
+/// the flag is stored, then the episode is republished from what it now
+/// serves — a disabled one keeps its user-provided segments, as 12.0's
+/// toggle does (not gated on `UpdateMediaSegments`, as 10.11's was not).
+/// The stored segments stay, so re-including restores them without
+/// re-analysis.
 async fn update_disabled_episode(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
@@ -1042,16 +1049,102 @@ async fn update_disabled_episode(
         .intro_skipper
         .set_excluded(request.season_id, request.episode_id, request.disabled)
         .await?;
-    if request.disabled {
-        intro_store::remove_published(state.media_segments.as_ref(), request.episode_id).await?;
-    } else {
-        intro_store::refresh(
-            state.intro_skipper.as_ref(),
-            state.media_segments.as_ref(),
-            request.episode_id,
-        )
-        .await?;
+    intro_store::refresh(
+        state.intro_skipper.as_ref(),
+        state.media_segments.as_ref(),
+        request.episode_id,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /Intros/DisabledItems/{SeasonId}` — the disabled items among those
+/// shown under the season (a movie's own id for a movie).
+///
+/// Port of 12.0's `VisualizationController.GetDisabledItems`: the season's
+/// episodes, as `GET /Intros/Show/{SeriesId}/{SeasonId}` lists them, or the
+/// movie, filtered by `GetDisabledItemIdsAsync`; an unknown or empty season
+/// has none (no 404).
+async fn get_disabled_items(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<GuidList>, ApiError> {
+    let mut shown: Vec<Uuid> = season_episodes(&state, season_id)
+        .await?
+        .iter()
+        .filter_map(|e| Uuid::parse_str(&e.id).ok())
+        .collect();
+    if shown.is_empty()
+        && state
+            .library
+            .get_item_by_id(season_id)
+            .await?
+            .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie))
+    {
+        shown.push(season_id);
     }
+    let mut ids: Vec<Uuid> = state
+        .intro_skipper
+        .disabled_items(&shown)
+        .await?
+        .into_iter()
+        .collect();
+    ids.sort_unstable();
+    Ok(Json(GuidList(ids)))
+}
+
+/// `PUT /Intros/DisabledItems/{ItemId}` — withhold the item's automatic
+/// segments from playback (12.0's `DisableItem`).
+async fn disable_item(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+) -> Result<StatusCode, ApiError> {
+    set_item_disabled(&state, item_id, true).await
+}
+
+/// `DELETE /Intros/DisabledItems/{ItemId}` — serve the item's automatic
+/// segments again, without re-analysis (12.0's `EnableItem`).
+async fn enable_item(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(item_id)): Path<DotnetGuid>,
+) -> Result<StatusCode, ApiError> {
+    set_item_disabled(&state, item_id, false).await
+}
+
+/// 12.0's `SetItemDisabledAsync`: 404 unless the id is an episode or a movie
+/// (`MediaItemHelper.FindSupported`); the flag is stored under the item's
+/// season (a movie under its own id), where `GET /Intros/DisabledEpisodes`
+/// reads it too, then the item is republished from what it now serves (its
+/// user-provided segments always pass), a repeated request included, which
+/// heals a diverged mirror. Upstream journals that projection and answers 202
+/// while `UpdateMediaSegments` is off; there is no journal here, so it is
+/// published at once, as the `DisabledEpisodes` route always was.
+async fn set_item_disabled(
+    state: &AppState,
+    item_id: Uuid,
+    disabled: bool,
+) -> Result<StatusCode, ApiError> {
+    let Some(item) = state
+        .library
+        .get_item_by_id(item_id)
+        .await?
+        .filter(is_episode_or_movie)
+    else {
+        return Err(ApiError::NotFound(format!("item {item_id}")));
+    };
+    state
+        .intro_skipper
+        .set_excluded(season_key(&item, item_id), item_id, disabled)
+        .await?;
+    intro_store::refresh(
+        state.intro_skipper.as_ref(),
+        state.media_segments.as_ref(),
+        item_id,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1297,6 +1390,14 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/Intros/DisabledEpisodes/Update",
             post(update_disabled_episode),
+        )
+        // Upstream's GET names the segment `{SeasonId}`; one path can bind
+        // only one name.
+        .route(
+            "/Intros/DisabledItems/{ItemId}",
+            get(get_disabled_items)
+                .put(disable_item)
+                .delete(enable_item),
         )
         .route(
             "/Intros/ExcludedTimestamps/Clear",
