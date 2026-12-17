@@ -924,6 +924,8 @@ pub(crate) struct FakeFfmpeg {
     pub visuals: Vec<KeyframeVisual>,
     /// The keyframe black-frame scan fails.
     pub fail_keyframe_scan: bool,
+    /// It has the `chromaprint` muxer: the capability check passes.
+    pub chromaprint: bool,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -990,7 +992,11 @@ impl FfmpegService for FakeFfmpeg {
 
     async fn check(&self) -> FfmpegCheck {
         FfmpegCheck {
-            status: "okay",
+            status: if self.chromaprint {
+                "okay"
+            } else {
+                "chromaprint_not_supported"
+            },
             logs: vec![("version", "ffmpeg version test".to_owned())],
         }
     }
