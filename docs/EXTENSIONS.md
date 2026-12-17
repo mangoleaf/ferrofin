@@ -65,6 +65,15 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
 - **They surface through `/Plugins`.** `registered_plugins()` turns each extension into a
   plugin descriptor with its seed config, so jellyfin-web's dashboard shows them and links
   their settings page (served via `GET /web/ConfigurationPage`).
+- **The seed config types a save.** A save binds each posted value against the seed config,
+  and a number there tells a C# `int` from a `double` by how it is written: an integer
+  (`8`) is an `int`, so a fraction posted for it is refused with `400`, as Jellyfin's
+  deserializer refuses it; a number with a fraction (`1.0`) is a `double`. Serializing the
+  configuration struct writes every `f64` that way; a hand-written seed writes `1.0`. A
+  server test (`compiled_in_defaults_write_a_double_with_a_fraction`) lists every number
+  member of every compiled-in plugin as an `int` or a `double`, from its C#, and fails on one
+  written the other way or not listed. A WASM plugin's seed carries no such rule: its number
+  members take any number.
 - **Runtime enable/disable, no restart.** The persisted enabled flag lives in the
   `PluginManager`; each extension self-gates on it (disabled → its routes return `404`, its
   scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an

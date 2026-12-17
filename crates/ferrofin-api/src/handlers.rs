@@ -9660,21 +9660,25 @@ pub const VERIFIED: &[Verified] = &[
              their exact name, an undeclared top-level member dropped and an omitted one at its \
              default, a number or a bool read into a string field as its text \
              (JsonStringConverter), a string holding a number into a number field \
-             (AllowReadingFromString), and a nested object's members and a list's elements \
-             bound against the default's) → the plugin's config_save, where a compiled-in \
-             extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
-             plugin never stores in its configuration, D16; JavaScript Injector runs its \
+             (AllowReadingFromString), a fraction refused for an int, which a compiled-in \
+             plugin's default writes as an integer and a double with a fraction \
+             (compiled_in_defaults_write_a_double_with_a_fraction pins each against the \
+             plugin's C#; a WASM plugin's number field takes any number), and a nested \
+             object's members and a list's elements bound against the default's) → the \
+             plugin's config_save, where a compiled-in extension declares one (Single \
+             Sign-On drops a provider's ClientSecret, which the plugin never stores in its \
+             configuration, D16; JavaScript Injector runs its \
              entries' setters, XmlSanitizer.Sanitize, and their initializers for an omitted \
              member) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-16",
+        date: "2026-12-17",
         divergences: &[
-            "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
-             the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
-             which maps no JsonException, so it answers 500 \"Error processing request.\". \
-             Jellyfin bug not ported.",
+            "A body that does not bind (not JSON, empty, an array or a scalar, a member of \
+             the wrong kind, or a fraction for an int) is a 400. Upstream's JsonException \
+             reaches ExceptionMiddleware, which maps no JsonException, so it answers 500 \
+             \"Error processing request.\". Jellyfin bug not ported.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             "A field whose default is null takes any JSON kind, where its C# property's type \
              refuses the wrong one. Fix path: gl-1735.",
@@ -9684,8 +9688,9 @@ pub const VERIFIED: &[Verified] = &[
              Jellyfin bug not ported.",
             "A built-in plugin's C# property setters are not run on the save (save for those a \
              config_save ports, JavaScript Injector's), an enum member \
-             takes any string and an int field a number it cannot hold, which upstream's typed \
-             deserialize settles or refuses. Fix path: gl-1978.",
+             takes any string, and an int field a whole number past its range or one written \
+             with a fraction or an exponent (2.0, \"2.0\", 1e1, stored as the integer), which \
+             upstream's typed deserialize settles or refuses. Fix path: gl-1978.",
             "A null is stored for any field, then left out of every later GET, a restart's \
              included; upstream refuses it for a non-nullable value type (an int, a bool, an \
              enum) with its JsonException's 500, and the default document cannot tell those \

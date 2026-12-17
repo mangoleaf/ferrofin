@@ -866,6 +866,9 @@ fn replace_focusability_check(contents: &str) -> String {
 /// `UseFileTransformationPlugin` or a setting applies without a restart.
 pub struct SkipButtonTransformer {
     plugins: Arc<dyn PluginManager>,
+    /// Why the settings last could not be read, so a run that fails the same
+    /// way logs at `debug`, not `warn` (LOGGING.md §1: a run per request).
+    unreadable: Mutex<Option<String>>,
 }
 
 impl SkipButtonTransformer {
@@ -873,7 +876,10 @@ impl SkipButtonTransformer {
     /// Skipper configuration).
     #[must_use]
     pub fn new(plugins: Arc<dyn PluginManager>) -> Self {
-        Self { plugins }
+        Self {
+            plugins,
+            unreadable: Mutex::default(),
+        }
     }
 
     /// Applies the regex patches for `config`. Pure — the oracle for the unit
@@ -959,7 +965,26 @@ impl SkipButtonTransformer {
             .get_plugin_configuration(INTRO_SKIPPER_ID)
             .await
             .ok()?;
-        let config = serde_json::from_slice::<SkipButtonConfig>(&bytes).unwrap_or_default();
+        let read = crate::intro_skipper::read_config::<SkipButtonConfig>(&bytes);
+        let mut unreadable = self
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let config = match read {
+            Ok(config) => {
+                *unreadable = None;
+                config
+            }
+            Err(e) if unreadable.as_ref() == Some(&e) => {
+                tracing::debug!(error = %e, "Intro Skipper configuration still unusable; the skip button is not patched");
+                SkipButtonConfig::default()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Intro Skipper configuration unusable; the skip button is not patched");
+                *unreadable = Some(e);
+                SkipButtonConfig::default()
+            }
+        };
         config.use_file_transformation_plugin.then_some(config)
     }
 }
@@ -1480,6 +1505,39 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("EndTicks-100000000"), "{out}");
+    }
+
+    /// Settings the step cannot read (a fractional `SkipbuttonHideDelay`,
+    /// which v1.6.0 and v1.6.1 saved for an `int`, gl-2159) leave the bundle
+    /// unpatched, which is warned about, naming the setting, once until they
+    /// read again: the step runs on every bundle request.
+    #[tokio::test]
+    async fn unreadable_skip_button_settings_are_warned_about_once() {
+        let logs = CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_env_filter("ferrofin_extensions=debug")
+                .finish(),
+        );
+        let plugins = Arc::new(FakePlugins {
+            ft_config: b"{}".to_vec(),
+            is_config: br#"{"UseFileTransformationPlugin":true,"SkipbuttonHideDelay":2.5}"#
+                .to_vec(),
+            enabled: true,
+        });
+        let t = SkipButtonTransformer::new(plugins);
+        for _ in 0..3 {
+            assert_eq!(
+                t.transform("main.jellyfin.bundle.js", TIMEOUT_SNIPPET)
+                    .await,
+                None
+            );
+        }
+        assert_eq!((logs.count("WARN"), logs.count("DEBUG")), (1, 2));
+        let text = String::from_utf8_lossy(&logs.0.lock().expect("logs")).into_owned();
+        assert!(text.contains("SkipbuttonHideDelay"), "{text}");
     }
 
     /// The bundle's skip-button step would change it only while the Intro
