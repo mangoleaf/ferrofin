@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::{DateTime, Utc};
 use ferrofin_chromaprint::{AnalysisMode as PrintMode, CompareConfig, TimeRange, compare_episodes};
 use ferrofin_model::entities_media::ChapterInfo;
-use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction};
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{self as intro_store, SeasonState, StoredSegment};
 use ferrofin_traits::tasks::TaskProgress;
@@ -1133,6 +1133,7 @@ impl DetectSegmentsTask {
                     (range.start, range.end),
                     config,
                     snap_to_chapters,
+                    SegmentSource::Chromaprint,
                 )
                 .await?;
             }
@@ -1197,23 +1198,29 @@ impl DetectSegmentsTask {
             else {
                 continue;
             };
-            self.actions
+            // A higher-ranked preview (a chapter's) or a deleted range refuses it.
+            let stored = self
+                .actions
                 .update_timestamp(StoredSegment {
                     item_id: id,
                     mode: Mode::Preview,
                     start,
                     end,
                     is_user_provided: false,
+                    source: SegmentSource::CreditsDerived,
                     config_hash: preview_hash.to_owned(),
                 })
                 .await?;
-            item.set(Mode::Preview, EpisodeState::Analyzed);
+            if stored {
+                item.set(Mode::Preview, EpisodeState::Analyzed);
+            }
         }
         Ok(())
     }
 
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
-    /// stored under the mode's hash, and the item marked analysed. A range
+    /// stored under the mode's hash with its `source`, and the item marked
+    /// analysed when the store takes it ([`Self::store_segment`]). A range
     /// the adjustment leaves empty deletes the item's automatic segment of
     /// the mode instead (republishing the item, with `UpdateMediaSegments`)
     /// and marks it as having none.
@@ -1224,12 +1231,13 @@ impl DetectSegmentsTask {
         found: (f64, f64),
         config: &IntroSkipperConfig,
         snap_to_chapters: bool,
+        source: SegmentSource,
     ) -> Result<(), ServiceError> {
         let (start, end) = self
             .adjust_intro_times(&item.entry, mode, found, config, snap_to_chapters)
             .await;
         if intro_store::is_valid(start, end) {
-            return self.store_segment(item, mode, (start, end)).await;
+            return self.store_segment(item, mode, (start, end), source).await;
         }
         // The offsets consumed the range: no segment, and none left from an
         // earlier pass (intro-skipper `e1c9d80`), published ones included, as
@@ -1254,25 +1262,33 @@ impl DetectSegmentsTask {
         Ok(())
     }
 
-    /// A find stored as it is, under the mode's hash, and the item marked
-    /// analysed.
+    /// A find stored as it is, under the mode's hash with its `source`, and
+    /// the item marked analysed. A find the store refuses (within a range a
+    /// user deleted, or under a higher-ranked segment) leaves the item to
+    /// the analyzers after this one, as 12.0's analyzers do with a write
+    /// `ReplaceAutoSegmentsAsync` refuses.
     pub(super) async fn store_segment(
         &self,
         item: &mut Item,
         mode: Mode,
         (start, end): (f64, f64),
+        source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        self.actions
+        let stored = self
+            .actions
             .update_timestamp(StoredSegment {
                 item_id: item.entry.episode_id,
                 mode,
                 start,
                 end,
                 is_user_provided: false,
+                source,
                 config_hash: item.config_hash.clone(),
             })
             .await?;
-        item.set(mode, EpisodeState::Analyzed);
+        if stored {
+            item.set(mode, EpisodeState::Analyzed);
+        }
         Ok(())
     }
 
@@ -1426,6 +1442,7 @@ mod tests {
             start,
             end,
             is_user_provided: false,
+            source: ferrofin_model::intro_skipper::SegmentSource::Unknown,
             config_hash: String::new(),
         }
     }
@@ -1822,6 +1839,7 @@ mod tests {
         let automatic = [seg(Mode::Introduction, 0.0, 30.0)];
         let user = [StoredSegment {
             is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
             ..seg(Mode::Introduction, 0.0, 30.0)
         }];
         assert_eq!(derive(&[], true), EpisodeState::NoSegments);
@@ -1945,7 +1963,14 @@ mod tests {
         // Snapped to 0 and moved by the offset, an earlier find was stored
         // and published.
         h.task
-            .store_found(&mut item, Mode::Introduction, (1.0, 30.0), &config, false)
+            .store_found(
+                &mut item,
+                Mode::Introduction,
+                (1.0, 30.0),
+                &config,
+                false,
+                SegmentSource::Chromaprint,
+            )
             .await
             .expect("store");
         let stored = h.task.actions.segments(EP_A).await.expect("segments");
@@ -1960,7 +1985,14 @@ mod tests {
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
 
         h.task
-            .store_found(&mut item, Mode::Introduction, (1.0, 2.0), &config, false)
+            .store_found(
+                &mut item,
+                Mode::Introduction,
+                (1.0, 2.0),
+                &config,
+                false,
+                SegmentSource::Chromaprint,
+            )
             .await
             .expect("store");
         assert_eq!(item.get(Mode::Introduction), EpisodeState::NoSegments);

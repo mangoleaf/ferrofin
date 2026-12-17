@@ -385,6 +385,8 @@ struct FakeAnalysis {
     /// The server's facts each support bundle was built with.
     bundles: Mutex<Vec<ferrofin_traits::intro_skipper::SupportBundleHost>>,
     resets: std::sync::atomic::AtomicUsize,
+    /// Each excluded clear's `eraseTombstones`.
+    cleared: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -412,7 +414,9 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     }
     async fn clear_excluded(
         &self,
+        erase_tombstones: bool,
     ) -> Result<ferrofin_traits::intro_skipper::ExcludedClear, ServiceError> {
+        self.cleared.lock().unwrap().push(erase_tombstones);
         Ok(ferrofin_traits::intro_skipper::ExcludedClear {
             affected_items: 2,
             removed_segments: 3,
@@ -477,6 +481,16 @@ async fn clear_excluded_reports_its_counts() {
         body,
         r#"{"AffectedItems":2,"RemovedSegments":3,"RemovedCacheEntries":4}"#
     );
+    // `bool eraseTombstones = true`.
+    let (status, _) = send(
+        with_analysis(&analysis),
+        "POST",
+        "/Intros/ExcludedTimestamps/Clear?eraseTombstones=False",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*analysis.cleared.lock().unwrap(), [true, false]);
     // Detached (no extension): a 500.
     let (status, _) = send(state().1, "POST", "/Intros/ExcludedTimestamps/Clear", "").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -705,6 +719,7 @@ fn stored(
         start,
         end,
         is_user_provided: false,
+        source: ferrofin_model::intro_skipper::SegmentSource::Unknown,
         config_hash: String::new(),
     }
 }
@@ -841,6 +856,7 @@ async fn user_segments_survive_disabling_and_erases() {
     let (app, seg, series, season, [a, b], _) = with_season();
     let user = ferrofin_traits::intro_skipper::StoredSegment {
         is_user_provided: true,
+        source: ferrofin_model::intro_skipper::SegmentSource::User,
         ..stored(a, Mode::Introduction, 0.0, 30.0)
     };
     for segment in [
@@ -920,6 +936,82 @@ async fn user_segments_survive_disabling_and_erases() {
     .await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["Introduction"]["End"], 30.0, "{body}");
+}
+
+/// B17 (12.0's tombstones, `1390a29`): the editor's delete of an analysed
+/// segment keeps a tombstone, so analysis does not store that range again,
+/// and takes the episode out of the mode's analysed list; an erase with
+/// `eraseTombstones=false` keeps it refusing, the default erase lets the
+/// range be found again.
+#[tokio::test]
+async fn a_deleted_analysed_segment_stays_deleted_until_an_erase() {
+    let (app, seg, series, season, [a, b], _) = with_season();
+    app.intro_skipper
+        .update_timestamp(stored(a, Mode::Introduction, 0.0, 30.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .await
+        .unwrap();
+    ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+        .await
+        .unwrap();
+    let id = seg.rows.lock().unwrap()[0].1.id;
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/MediaSegmentsApi/{id}?itemId={a}&type=Intro"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = published(&seg, a);
+    assert!(rows.is_empty(), "{rows:?}");
+    let left = app.intro_skipper.segments(a).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(
+        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        std::collections::HashSet::from([b])
+    );
+
+    // Analysis finds it again, a second later.
+    let again = stored(a, Mode::Introduction, 1.0, 31.0);
+    assert!(
+        !app.intro_skipper
+            .update_timestamp(again.clone())
+            .await
+            .unwrap()
+    );
+    for (method, uri) in [
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=Introduction&eraseTombstones=false".to_owned(),
+        ),
+        (
+            "DELETE",
+            format!("/Intros/Show/{series}/{season}?eraseTombstones=false"),
+        ),
+    ] {
+        let (status, _) = send(app.clone(), method, &uri, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        assert!(
+            !app.intro_skipper
+                .update_timestamp(again.clone())
+                .await
+                .unwrap(),
+            "{uri} keeps the tombstone"
+        );
+    }
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/Intros/EraseTimestamps?mode=Introduction",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(app.intro_skipper.update_timestamp(again).await.unwrap());
 }
 
 /// B18/B23: 12.0's `DisabledItems` routes and 10.11's `DisabledEpisodes`
@@ -1039,12 +1131,32 @@ async fn disabled_items_and_disabled_episodes_share_one_state() {
 #[tokio::test]
 async fn editor_and_rebuild_routes_validate_like_upstream() {
     let (_seg, app) = state();
+    let store = Arc::new(ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default());
+    let app = app.with_intro_skipper_store(Arc::clone(&store) as _);
     let item = Uuid::from_u128(0x52);
     app.intro_skipper
         .update_timestamp(stored(item, Mode::Recap, 0.0, 0.0))
         .await
         .unwrap();
-    let (status, _) = send(app.clone(), "POST", "/Intros/RebuildDatabase", "").await;
+    // A row it cannot read stops the rebuild until it may discard it.
+    store.set_unreadable(true);
+    let (status, body) = send(app.clone(), "POST", "/Intros/RebuildDatabase", "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        message["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("forceCleanOnBackupFailure=true")),
+        "{body}"
+    );
+    assert_eq!(app.intro_skipper.segments(item).await.unwrap().len(), 1);
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/Intros/RebuildDatabase?forceCleanOnBackupFailure=true",
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let segments = app.intro_skipper.segments(item).await.unwrap();
     assert!(segments.is_empty(), "{segments:?}");

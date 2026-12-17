@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use fancy_regex::{Regex, RegexBuilder};
 use ferrofin_model::entities_media::ChapterInfo;
-use ferrofin_model::intro_skipper::AnalysisMode as Mode;
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 
 use super::engine::Item;
@@ -245,17 +245,20 @@ impl DetectSegmentsTask {
                 (config, sponsor_block),
             )
             .filter(|(_, end)| *end > 0.0);
+            let mut source = SegmentSource::Chapter;
             if found.is_none() && black_frame_recap {
                 found = self
                     .recap_from_black_frames(&item.entry, config)
                     .await?
                     .filter(|(_, end)| *end > 0.0);
+                source = SegmentSource::BlackFrame;
             }
             let Some(range) = found else {
                 continue;
             };
             // No chapter snapping: chapters or black frames bound it already.
-            self.store_found(item, mode, range, config, false).await?;
+            self.store_found(item, mode, range, config, false, source)
+                .await?;
         }
         Ok(())
     }

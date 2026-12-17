@@ -1,8 +1,9 @@
 //! The SQLite [`IntroSkipperStore`]: the Intro Skipper's own tier in
 //! Ferrofin-owned tables — per-season state
 //! (`FerrofinIntroSkipperSeasonStates`, migration 0038), segments
-//! (`FerrofinIntroSkipperSegments`) and disabled episodes
-//! (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037). Port of the
+//! (`FerrofinIntroSkipperSegments`, their `Source` from 0057), the deleted
+//! automatic ones (`FerrofinIntroSkipperTombstones`, 0057) and disabled
+//! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037). Port of the
 //! plugin's `Plugin.cs` database methods; the update rules are
 //! [`decide_update`], shared with the in-memory store.
 
@@ -10,12 +11,12 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
-use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
+use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource};
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
     IntroSkipperStore, SEGMENT_COMPARISON_EPSILON, SeasonState, StoredSegment, UpdateDecision,
-    decide_update,
+    decide_update, within_deleted_range,
 };
 use uuid::Uuid;
 
@@ -42,16 +43,22 @@ impl FerrofinIntroSkipperStore {
     }
 }
 
-/// A `FerrofinIntroSkipperSegments` row.
-type SegmentRow = (String, i32, f64, f64, bool, String);
+/// A `FerrofinIntroSkipperSegments` (or `FerrofinIntroSkipperTombstones`) row.
+type SegmentRow = (String, i32, f64, f64, bool, i32, String);
 
 /// The columns [`SegmentRow`] reads.
-const SEGMENT_COLUMNS: &str = r#""ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash""#;
+const SEGMENT_COLUMNS: &str =
+    r#""ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash""#;
+
+/// The columns [`SegmentRow`] reads from a tombstone, which is never a
+/// user's.
+const TOMBSTONE_COLUMNS: &str = r#""ItemId", "Type", "Start", "End", 0, "Source", "ConfigHash""#;
 
 /// A row whose `ItemId` is not a GUID is skipped (with a warning) rather than
-/// read as the nil id.
+/// read as the nil id. `IsUserProvided` says a user entered it, whatever its
+/// `Source`: the version before 0057 stores a user's with `Source` 0.
 fn to_segment(
-    (item_id, mode, start, end, is_user_provided, config_hash): SegmentRow,
+    (item_id, mode, start, end, is_user_provided, source, config_hash): SegmentRow,
 ) -> Option<StoredSegment> {
     let Ok(id) = Uuid::parse_str(&item_id) else {
         tracing::warn!(
@@ -66,9 +73,28 @@ fn to_segment(
         start,
         end,
         is_user_provided,
+        source: if is_user_provided {
+            SegmentSource::User
+        } else {
+            SegmentSource::from_discriminant(source)
+        },
         config_hash,
     })
 }
+
+/// The rows of one item's mode (`?1`, `?2`), only those within the epsilon
+/// `?6` of the range `?4`–`?5` when `?3` says a range is given.
+const RANGE_MATCH: &str = r#""ItemId" = ?1 AND "Type" = ?2
+    AND (?3 = 0 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#;
+
+/// Rows of one item, mode and range in two tables `a` and `b`.
+const SAME_RANGE: &str = r#"b."ItemId" = a."ItemId" AND b."Type" = a."Type"
+    AND abs(b."Start" - a."Start") <= ?1 AND abs(b."End" - a."End") <= ?1"#;
+
+/// A segment or tombstone row whose columns cannot be read as their types.
+const UNREADABLE: &str = r#"typeof("ItemId") <> 'text' OR typeof("Type") <> 'integer'
+    OR typeof("Start") NOT IN ('integer', 'real') OR typeof("End") NOT IN ('integer', 'real')
+    OR typeof("Source") <> 'integer' OR typeof("ConfigHash") <> 'text'"#;
 
 /// A stored JSON id list (an unreadable one reads as empty, so the episodes
 /// are simply analysed again).
@@ -78,6 +104,34 @@ fn id_set(json: &str) -> HashSet<Uuid> {
         .iter()
         .filter_map(|id| Uuid::parse_str(id).ok())
         .collect()
+}
+
+/// Inserts `segment` as a new row; a user's is stored with `Source` User.
+async fn insert_segment(
+    conn: &mut sqlx::SqliteConnection,
+    segment: &StoredSegment,
+) -> Result<(), ServiceError> {
+    let source = if segment.is_user_provided {
+        SegmentSource::User
+    } else {
+        segment.source
+    };
+    sqlx::query(
+        r#"INSERT INTO "FerrofinIntroSkipperSegments"
+           ("ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash")
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+    )
+    .bind(segment.item_id.to_string())
+    .bind(segment.mode.value())
+    .bind(segment.start)
+    .bind(segment.end)
+    .bind(segment.is_user_provided)
+    .bind(source.value())
+    .bind(&segment.config_hash)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// `ids` as a JSON array for `json_each`.
@@ -169,14 +223,24 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         let existing: Vec<StoredSegment> = existing.into_iter().filter_map(to_segment).collect();
-        match decide_update(
-            &existing,
-            segment.mode,
-            segment.start,
-            segment.end,
-            segment.is_user_provided,
-        ) {
+        let tombstones: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"SELECT {TOMBSTONE_COLUMNS} FROM "FerrofinIntroSkipperTombstones"
+               WHERE "ItemId" = ?1 AND "Type" = ?2"#
+        )))
+        .bind(segment.item_id.to_string())
+        .bind(segment.mode.value())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let tombstones: Vec<StoredSegment> =
+            tombstones.into_iter().filter_map(to_segment).collect();
+        if within_deleted_range(&tombstones, &segment) {
+            tracing::debug!(mode = ?segment.mode, item_id = %segment.item_id, "intro skipper: not storing an automatic segment within one a user deleted");
+            return Ok(false);
+        }
+        match decide_update(&existing, &segment) {
             UpdateDecision::Skip => return Ok(false),
+            UpdateDecision::Keep => return Ok(true),
             UpdateDecision::Replace => {
                 sqlx::query(
                     r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = ?2"#,
@@ -189,20 +253,22 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             }
             UpdateDecision::Insert => {}
         }
-        sqlx::query(
-            r#"INSERT INTO "FerrofinIntroSkipperSegments"
-               ("ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash")
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
-        )
-        .bind(segment.item_id.to_string())
-        .bind(segment.mode.value())
-        .bind(segment.start)
-        .bind(segment.end)
-        .bind(segment.is_user_provided)
-        .bind(&segment.config_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        insert_segment(&mut tx, &segment).await?;
+        // A user's segment over a deleted range takes the tombstone's place.
+        if segment.is_user_provided {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#
+            )))
+            .bind(segment.item_id.to_string())
+            .bind(segment.mode.value())
+            .bind(true)
+            .bind(segment.start)
+            .bind(segment.end)
+            .bind(SEGMENT_COMPARISON_EPSILON)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
@@ -264,21 +330,54 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             return Ok(0);
         }
         let (start, end) = range.unwrap_or_default();
-        let result = sqlx::query(
-            r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" = ?1 AND "Type" = ?2
-                 AND (?3 = 0 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#,
-        )
-        .bind(item_id.to_string())
-        .bind(mode.value())
-        .bind(range.is_some())
-        .bind(start)
-        .bind(end)
-        .bind(SEGMENT_COMPARISON_EPSILON)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
+        // One transaction: an analysed segment is never gone without its
+        // tombstone. The tombstone keeps the row's id.
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // The count is the DELETE's, the second statement.
+        let mut deleted = 0;
+        for sql in [
+            format!(
+                r#"INSERT INTO "FerrofinIntroSkipperTombstones"
+                   ("Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash")
+                   SELECT "Id", "ItemId", "Type", "Start", "End", "Source", "ConfigHash"
+                   FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH} AND "IsUserProvided" = 0"#
+            ),
+            format!(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH}"#),
+        ] {
+            deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(item_id.to_string())
+                .bind(mode.value())
+                .bind(range.is_some())
+                .bind(start)
+                .bind(end)
+                .bind(SEGMENT_COMPARISON_EPSILON)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(deleted)
+    }
+
+    async fn undelete(&self, segments: &[StoredSegment]) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        for segment in segments {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#
+            )))
+            .bind(segment.item_id.to_string())
+            .bind(segment.mode.value())
+            .bind(true)
+            .bind(segment.start)
+            .bind(segment.end)
+            .bind(SEGMENT_COMPARISON_EPSILON)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            insert_segment(&mut tx, segment).await?;
+        }
+        tx.commit().await.map_err(db_err)
     }
 
     async fn delete_automatic(
@@ -298,7 +397,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(())
     }
 
-    async fn delete_mode(&self, mode: AnalysisMode) -> Result<Vec<Uuid>, ServiceError> {
+    async fn delete_mode(
+        &self,
+        mode: AnalysisMode,
+        erase_tombstones: bool,
+    ) -> Result<Vec<Uuid>, ServiceError> {
         // One transaction: an erased mode is never left recorded as analysed,
         // which would settle its items as having no segments.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
@@ -309,6 +412,13 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if erase_tombstones {
+            sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1"#)
+                .bind(mode.value())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
         sqlx::query(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]' WHERE "Type" = ?1"#,
         )
@@ -331,15 +441,24 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
-        let result = sqlx::query(
-            r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
-        )
-        .bind(json_ids(item_ids)?)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
+        let ids = json_ids(item_ids)?;
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut removed = 0;
+        for table in [
+            "FerrofinIntroSkipperSegments",
+            "FerrofinIntroSkipperTombstones",
+        ] {
+            removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"DELETE FROM "{table}" WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#
+            )))
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(removed)
     }
 
     async fn excluded_episodes(&self, season_id: Uuid) -> Result<HashSet<Uuid>, ServiceError> {
@@ -398,23 +517,84 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as(r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments""#)
-                .fetch_all(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT "ItemId" FROM "FerrofinIntroSkipperSegments"
+               UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones""#,
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
         Ok(rows
             .into_iter()
             .filter_map(|(id,)| Uuid::parse_str(&id).ok())
             .collect())
     }
 
-    async fn prune_invalid(&self) -> Result<u64, ServiceError> {
-        let result = sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "End" <= 0"#)
-            .execute(self.db.writer())
+    async fn rebuild(&self, force: bool) -> Result<Option<u64>, ServiceError> {
+        const SEGMENTS: &str = "FerrofinIntroSkipperSegments";
+        const TOMBSTONES: &str = "FerrofinIntroSkipperTombstones";
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        Ok(result.rows_affected())
+        let unreadable_segment =
+            format!(r#"{UNREADABLE} OR typeof("IsUserProvided") <> 'integer'"#);
+        let unreadable: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT (SELECT count(*) FROM "{SEGMENTS}" WHERE {unreadable_segment})
+                    + (SELECT count(*) FROM "{TOMBSTONES}" WHERE {UNREADABLE})"#
+        )))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if unreadable > 0 && !force {
+            return Ok(None);
+        }
+        let mut removed = 0;
+        for sql in [
+            format!(r#"DELETE FROM "{SEGMENTS}" WHERE {unreadable_segment}"#),
+            format!(r#"DELETE FROM "{TOMBSTONES}" WHERE {UNREADABLE}"#),
+            format!(r#"DELETE FROM "{SEGMENTS}" WHERE "Start" < 0 OR "End" <= "Start""#),
+            format!(r#"DELETE FROM "{TOMBSTONES}" WHERE "Start" < 0 OR "End" <= "Start""#),
+        ] {
+            removed += sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+        }
+        // Of rows sharing a mode and range: a user's, then a tombstone, then
+        // an analysed one, the earliest of equals.
+        for sql in [
+            format!(
+                r#"DELETE FROM "{TOMBSTONES}" AS a
+                   WHERE EXISTS (SELECT 1 FROM "{SEGMENTS}" AS b
+                                 WHERE {SAME_RANGE} AND b."IsUserProvided" <> 0)
+                      OR EXISTS (SELECT 1 FROM "{TOMBSTONES}" AS b
+                                 WHERE {SAME_RANGE} AND b."Id" < a."Id")"#
+            ),
+            format!(
+                r#"DELETE FROM "{SEGMENTS}" AS a
+                   WHERE EXISTS (SELECT 1 FROM "{SEGMENTS}" AS b
+                                 WHERE {SAME_RANGE} AND b."Id" <> a."Id"
+                                   AND ((b."IsUserProvided" <> 0) > (a."IsUserProvided" <> 0)
+                                     OR ((b."IsUserProvided" <> 0) = (a."IsUserProvided" <> 0)
+                                         AND b."Id" < a."Id")))
+                      OR (a."IsUserProvided" = 0
+                          AND EXISTS (SELECT 1 FROM "{TOMBSTONES}" AS b WHERE {SAME_RANGE}))"#
+            ),
+        ] {
+            removed += sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(SEGMENT_COMPARISON_EPSILON)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(removed))
     }
     async fn season_states(
         &self,
@@ -594,7 +774,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         tx.commit().await.map_err(db_err)
     }
 
-    async fn forget_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
+    async fn forget_items(
+        &self,
+        item_ids: &[Uuid],
+        erase_tombstones: bool,
+    ) -> Result<u64, ServiceError> {
         if item_ids.is_empty() {
             return Ok(0);
         }
@@ -602,7 +786,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        let removed = sqlx::query(
+        let mut removed = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
         )
@@ -611,6 +795,17 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?
         .rows_affected();
+        if erase_tombstones {
+            removed += sqlx::query(
+                r#"DELETE FROM "FerrofinIntroSkipperTombstones"
+                   WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
+            )
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+        }
         sqlx::query(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
                SET "EpisodeIds" = (
@@ -639,7 +834,7 @@ fn spellings(id: Uuid) -> (String, String) {
 /// The Intro Skipper's half of a re-key
 /// ([`crate::item_persistence_service::rekey_rows`]'s move of `from` to the
 /// unstored id `to`), inside the caller's transaction: every row naming
-/// `from` — its segments (`ItemId`), its exclusion and, as a season (or a
+/// `from` — its segments and tombstones (`ItemId`), its exclusion and, as a season (or a
 /// movie, its own season), its excluded episodes (`EpisodeId`/`SeasonId`),
 /// its season state (`SeasonId`) and its membership in every season's
 /// analysed lists (`EpisodeIds`, `SettledReanalysisEpisodeIds`, element-wise)
@@ -659,6 +854,7 @@ pub(crate) async fn move_item_rows(
     let (to_lower, to_upper) = spellings(to);
     for sql in [
         r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (?1, ?2)"#,
+        r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
            WHERE "EpisodeId" IN (?1, ?2) OR "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
@@ -771,6 +967,7 @@ async fn carry_rows(
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
                          WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
         r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+        r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
            WHERE "EpisodeId" = ?2"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
@@ -790,6 +987,7 @@ async fn carry_rows(
     let (from_lower, from_upper) = spellings(from);
     for sql in [
         r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
+        r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3
            WHERE "EpisodeId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN (?1, ?2)"#,
@@ -891,6 +1089,11 @@ mod tests {
             start,
             end,
             is_user_provided: user,
+            source: if user {
+                SegmentSource::User
+            } else {
+                SegmentSource::Chromaprint
+            },
             config_hash: if user { String::new() } else { "h1".to_owned() },
         }
     }
@@ -943,8 +1146,9 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // An equal Commercial is not stored twice, and counts as stored.
         assert!(
-            !store
+            store
                 .update_timestamp(seg(1, Commercial, 600.0, 630.0005, false))
                 .await
                 .unwrap()
@@ -996,12 +1200,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        let kept = store.delete_mode(Credits).await.unwrap();
+        let kept = store.delete_mode(Credits, true).await.unwrap();
         assert!(kept.is_empty(), "{kept:?}");
         // A mode erase keeps a user's segment and names its item.
-        assert_eq!(store.delete_mode(Introduction).await.unwrap(), [item]);
+        assert_eq!(store.delete_mode(Introduction, true).await.unwrap(), [item]);
         assert_eq!(store.stored_item_ids().await.unwrap(), [item]);
-        assert_eq!(store.delete_items(&[item]).await.unwrap(), 2);
+        // Two segments and the deleted Commercial's tombstone.
+        assert_eq!(store.delete_items(&[item]).await.unwrap(), 3);
         let segments = store.segments(item).await.unwrap();
         assert!(segments.is_empty(), "{segments:?}");
     }
@@ -1154,7 +1359,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(store.delete_mode(Introduction).await.unwrap(), [b]);
+        assert_eq!(store.delete_mode(Introduction, true).await.unwrap(), [b]);
 
         assert_eq!(
             store.segments(a).await.unwrap(),
@@ -1203,7 +1408,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.forget_items(&[a]).await.unwrap(), 1, "rows deleted");
+        assert_eq!(
+            store.forget_items(&[a], true).await.unwrap(),
+            1,
+            "rows deleted"
+        );
 
         assert_eq!(
             store.segments(a).await.unwrap(),
@@ -1284,21 +1493,287 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// Every row of the two segment tables, as `(table, start, user)`.
+    async fn tier_rows(store: &FerrofinIntroSkipperStore) -> Vec<(String, f64, bool)> {
+        sqlx::query_as(
+            r#"SELECT 'segment', "Start", "IsUserProvided" <> 0 FROM "FerrofinIntroSkipperSegments"
+               UNION ALL SELECT 'tombstone', "Start", 0 FROM "FerrofinIntroSkipperTombstones"
+               ORDER BY 1, 2, 3"#,
+        )
+        .fetch_all(store.db.pool())
+        .await
+        .unwrap()
+    }
+
+    /// 12.0's `RebuildDatabaseAsync` keeps only valid segments (a start not
+    /// negative, an end after it), tombstones included, and of rows sharing a
+    /// range a user's, then a tombstone, then an analysed one; a row it
+    /// cannot read stops it (`409`) until `forceCleanOnBackupFailure`
+    /// discards that row.
     #[tokio::test]
-    async fn a_rebuild_keeps_only_valid_segments() {
+    async fn a_rebuild_keeps_valid_rows_by_precedence() {
+        use AnalysisMode::{Credits, Introduction, Recap};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(2);
+        for segment in [
+            seg(2, Introduction, 0.0, 0.0, true),
+            seg(2, Recap, -1.0, 10.0, false),
+            seg(2, Credits, 100.0, 130.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store.delete_timestamp(item, Credits, None).await.unwrap();
+        // Rows no write path stores side by side: two analysed ones and a
+        // user's on the deleted range, and a second copy of the tombstone.
+        for sql in [
+            r#"INSERT INTO "FerrofinIntroSkipperSegments"
+               ("ItemId", "Type", "Start", "End", "IsUserProvided")
+               VALUES (?1, 1, 100, 130, 0), (?1, 0, 5, 20, 0), (?1, 0, 5, 20, 0), (?1, 1, 200, 230, 1)"#,
+            r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
+               VALUES (900, ?1, 1, 100, 130), (901, ?1, 1, 200, 230)"#,
+        ] {
+            sqlx::query(sql)
+                .bind(item.to_string())
+                .execute(store.db.writer())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.rebuild(false).await.unwrap(), Some(6));
+        assert_eq!(
+            tier_rows(&store).await,
+            [
+                ("segment".to_owned(), 5.0, false),
+                ("segment".to_owned(), 200.0, true),
+                ("tombstone".to_owned(), 100.0, false),
+            ]
+        );
+
+        sqlx::query(
+            r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
+               VALUES (902, ?1, 0, 'damaged', 20)"#,
+        )
+        .bind(item.to_string())
+        .execute(store.db.writer())
+        .await
+        .unwrap();
+        assert_eq!(store.rebuild(false).await.unwrap(), None);
+        let tombstones = || async {
+            sqlx::query_scalar::<_, i64>(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
+                .fetch_one(store.db.pool())
+                .await
+                .unwrap()
+        };
+        assert_eq!(tombstones().await, 2, "nothing changed");
+        assert_eq!(store.rebuild(true).await.unwrap(), Some(1));
+        assert_eq!(tier_rows(&store).await.len(), 3);
+    }
+
+    /// 12.0's tombstones (`TestSegmentTombstones`): deleting an analysed
+    /// segment keeps it as a tombstone with its source, out of every read; a
+    /// user's goes for good; an analysis write within the deleted range is
+    /// refused, a correction reaching well past it stored.
+    #[rstest::rstest]
+    #[case::identical_range(10.0, 60.0, false)]
+    #[case::shifted_re_detection(12.0, 61.0, false)]
+    #[case::a_shorter_piece_of_the_deleted_range(20.0, 50.0, false)]
+    #[case::a_correction_reaching_well_past_the_deleted_end(10.0, 120.0, true)]
+    #[tokio::test]
+    async fn a_deleted_analysed_segment_is_not_stored_again(
+        #[case] start: f64,
+        #[case] end: f64,
+        #[case] stored: bool,
+    ) {
         use AnalysisMode::{Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
-        // `RebuildDatabaseAsync` keeps only valid (`End > 0`) segments.
+        let item = Uuid::from_u128(1);
+        let blackframe = StoredSegment {
+            source: SegmentSource::BlackFrame,
+            ..seg(1, Introduction, 10.0, 60.0, false)
+        };
+        store.update_timestamp(blackframe.clone()).await.unwrap();
         store
-            .update_timestamp(seg(2, Introduction, 0.0, 0.0, true))
+            .update_timestamp(seg(1, Credits, 1200.0, 1260.0, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_timestamp(item, Introduction, None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.delete_timestamp(item, Credits, None).await.unwrap(),
+            1
+        );
+        let left = store.segments(item).await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let tombstone: (i32, String) = sqlx::query_as(
+            r#"SELECT "Source", "ConfigHash" FROM "FerrofinIntroSkipperTombstones""#,
+        )
+        .fetch_one(store.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            tombstone,
+            (SegmentSource::BlackFrame.value(), "h1".to_owned())
+        );
+        assert_eq!(store.stored_item_ids().await.unwrap(), [item]);
+        // A tombstone is not deleted again.
+        assert_eq!(
+            store
+                .delete_timestamp(item, Introduction, None)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let written = store
+            .update_timestamp(seg(1, Introduction, start, end, false))
+            .await
+            .unwrap();
+        assert_eq!(written, stored);
+        let active = store.segments(item).await.unwrap();
+        assert_eq!(active.len(), usize::from(stored), "{active:?}");
+
+        // Put back after a failed publish, the segment is analysed's again.
+        store
+            .delete_timestamp(item, Introduction, None)
             .await
             .unwrap();
         store
-            .update_timestamp(seg(2, Credits, 100.0, 130.0, true))
+            .undelete(std::slice::from_ref(&blackframe))
             .await
             .unwrap();
-        assert_eq!(store.prune_invalid().await.unwrap(), 1);
-        assert_eq!(store.segments(Uuid::from_u128(2)).await.unwrap().len(), 1);
+        assert_eq!(store.segments(item).await.unwrap(), [blackframe]);
+    }
+
+    /// `ModeErase_KeptTombstoneKeepsRefusingReDetections_UserSegmentsStayEitherWay`,
+    /// and the same for an item erase (12.0's `EraseItemsAsync`): user
+    /// segments stay either way, a kept tombstone goes on refusing a shifted
+    /// re-detection, an erased one lets detection store the range again.
+    #[rstest::rstest]
+    #[case::kept(false)]
+    #[case::erased(true)]
+    #[tokio::test]
+    async fn an_erase_keeps_or_erases_tombstones(#[case] erase_tombstones: bool) {
+        use AnalysisMode::{Credits, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let user = seg(1, Credits, 900.0, 960.0, true);
+        for segment in [
+            seg(1, Introduction, 10.0, 60.0, false),
+            seg(2, Credits, 100.0, 130.0, false),
+            user.clone(),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store.delete_timestamp(a, Introduction, None).await.unwrap();
+        store
+            .delete_timestamp(b, Credits, Some((100.0, 130.0)))
+            .await
+            .unwrap();
+
+        let kept = store
+            .delete_mode(Introduction, erase_tombstones)
+            .await
+            .unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(
+            store.forget_items(&[a, b], erase_tombstones).await.unwrap(),
+            u64::from(erase_tombstones),
+            "the item erase counts the tombstone it erases"
+        );
+        assert_eq!(store.segments(a).await.unwrap(), [user]);
+        for again in [
+            seg(1, Introduction, 12.0, 61.0, false),
+            seg(2, Credits, 102.0, 131.0, false),
+        ] {
+            assert_eq!(
+                store.update_timestamp(again.clone()).await.unwrap(),
+                erase_tombstones,
+                "{again:?}"
+            );
+        }
+    }
+
+    /// A user's segment on exactly a deleted range takes the tombstone's place
+    /// (12.0's `PromoteToUser` of the suppressed row): deleted in turn, it
+    /// leaves nothing refusing the range.
+    #[tokio::test]
+    async fn a_users_segment_on_a_deleted_range_replaces_its_tombstone() {
+        use AnalysisMode::Introduction;
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(1);
+        store
+            .update_timestamp(seg(1, Introduction, 10.0, 60.0, false))
+            .await
+            .unwrap();
+        store
+            .delete_timestamp(item, Introduction, None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .update_timestamp(seg(1, Introduction, 10.0, 60.0, true))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tier_rows(&store).await,
+            [("segment".to_owned(), 10.0, true)]
+        );
+        store
+            .delete_timestamp(item, Introduction, None)
+            .await
+            .unwrap();
+        assert!(tier_rows(&store).await.is_empty(), "a user's goes for good");
+        assert!(
+            store
+                .update_timestamp(seg(1, Introduction, 12.0, 61.0, false))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A row the version before 0057 stored names no `Source`: a user's reads
+    /// as `User` by its `IsUserProvided`, an analysed one as `Unknown`; a
+    /// stored source reads back.
+    #[tokio::test]
+    async fn sources_read_back_and_rows_without_one_read_by_their_flag() {
+        use AnalysisMode::{Credits, Introduction, Preview};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(1);
+        sqlx::query(
+            r#"INSERT INTO "FerrofinIntroSkipperSegments"
+               ("ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash")
+               VALUES (?1, 0, 0, 30, 1, ''), (?1, 1, 900, 960, 0, 'h1')"#,
+        )
+        .bind(item.to_string())
+        .execute(store.db.writer())
+        .await
+        .unwrap();
+        let derived = StoredSegment {
+            source: SegmentSource::CreditsDerived,
+            ..seg(1, Preview, 960.0, 990.0, false)
+        };
+        store.update_timestamp(derived).await.unwrap();
+        let mut sources: Vec<_> = store
+            .segments(item)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.mode, s.source))
+            .collect();
+        sources.sort_by_key(|(mode, _)| *mode);
+        assert_eq!(
+            sources,
+            [
+                (Introduction, SegmentSource::User),
+                (Credits, SegmentSource::Unknown),
+                (Preview, SegmentSource::CreditsDerived),
+            ]
+        );
     }
 
     // ---- re-keys and folds ([`move_item_rows`], [`fold_item_rows`]) --------
@@ -1335,6 +1810,7 @@ mod tests {
     async fn stored_spellings(db: &Database) -> Vec<String> {
         let mut ids: Vec<String> = sqlx::query_scalar(
             r#"SELECT "ItemId" FROM "FerrofinIntroSkipperSegments"
+               UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                UNION ALL SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperSeasonStates"
@@ -1357,6 +1833,7 @@ mod tests {
     async fn spell_upper(db: &Database) {
         for sql in [
             r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = upper("ItemId")"#,
+            r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = upper("ItemId")"#,
             r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes"
                SET "SeasonId" = upper("SeasonId"), "EpisodeId" = upper("EpisodeId")"#,
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
@@ -1404,6 +1881,17 @@ mod tests {
             .update_timestamp(seg(0xE9, Recap, 0.0, 20.0, false))
             .await
             .unwrap();
+        // A recap deleted from the episode, an intro from the pruned item.
+        for (item, mode) in [(episode, Recap), (to, Introduction)] {
+            store
+                .update_timestamp(StoredSegment {
+                    item_id: item,
+                    ..seg(0, mode, 100.0, 130.0, false)
+                })
+                .await
+                .unwrap();
+            store.delete_timestamp(item, mode, None).await.unwrap();
+        }
         store.set_excluded(season, episode, true).await.unwrap();
         store
             .set_analyzer_actions(season, &[(Credits, AnalyzerAction::BlackFrame)])
@@ -1443,6 +1931,12 @@ mod tests {
             vec![(Introduction, 10.0, true), (Credits, 1300.0, false)],
             "the episode's own; the pruned item's recap gave way"
         );
+        let tombstones: Vec<(String, i32)> =
+            sqlx::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperTombstones""#)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(tombstones, [(to.to_string(), Recap.value())]);
         // The list keeps its order.
         let listed: String = sqlx::query_scalar(
             r#"SELECT "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates"

@@ -321,7 +321,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         editor::create_or_replace_segment(self.media_segments.as_ref(), segment).await
     }
 
-    async fn clear_excluded(&self) -> Result<intro_store::ExcludedClear, ServiceError> {
+    async fn clear_excluded(
+        &self,
+        erase_tombstones: bool,
+    ) -> Result<intro_store::ExcludedClear, ServiceError> {
         let config = self.load_config().await;
         // `GetExcludedInventoryAsync`: the queue with the excluded items in.
         let mut ids: Vec<Uuid> = self
@@ -339,7 +342,7 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         }
         // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
         // out of every season's analysed lists, together.
-        let removed_segments = self.actions.forget_items(&ids).await?;
+        let removed_segments = self.actions.forget_items(&ids, erase_tombstones).await?;
         let removed_cache_entries = self.erase_cache_files(Some(&ids), None).await?;
         if config.update_media_segments {
             for &item_id in &ids {
@@ -1146,8 +1149,9 @@ impl DetectSegmentsTask {
             return;
         };
         let ids: Vec<Uuid> = entries.iter().map(|e| e.episode_id).collect();
-        // 12.0's `EraseItemsAsync`: user segments stay (PR 1091).
-        if let Err(err) = self.actions.forget_items(&ids).await {
+        // 12.0's `EraseItemsAsync`: user segments stay (PR 1091); what a
+        // user deleted may be found again (`eraseTombstones: true`).
+        if let Err(err) = self.actions.forget_items(&ids, true).await {
             tracing::error!(%err, %season_id, "intro skipper: could not erase the season to rescan");
             return;
         }
@@ -1191,7 +1195,9 @@ impl DetectSegmentsTask {
         // over, as the erase route does.
         let forget = async {
             let removed = self.erase_cache_files(Some(&[item_id]), None).await?;
-            self.actions.forget_items(&[item_id]).await?;
+            // The item still exists: what a user deleted stays deleted
+            // (`CleanupExtractedData`, `eraseTombstones: false`).
+            self.actions.forget_items(&[item_id], false).await?;
             Ok::<_, ServiceError>(removed)
         };
         let removed = self.runtime.analyses.change(&item_id, forget).await?;
@@ -2154,6 +2160,7 @@ mod tests {
                 start: 0.0,
                 end: 30.0,
                 is_user_provided: false,
+                source: ferrofin_model::intro_skipper::SegmentSource::Unknown,
                 config_hash: "OLD".to_owned(),
             })
             .await
@@ -2240,6 +2247,7 @@ mod tests {
                 start: 1.0,
                 end: 2.5,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -2396,6 +2404,7 @@ mod tests {
                 start: 0.0,
                 end: 5.0,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -2425,6 +2434,7 @@ mod tests {
                 start: 0.0,
                 end: 5.0,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -2832,7 +2842,7 @@ mod tests {
             .await
             .expect("detect");
         assert_eq!(
-            h.task.clear_excluded().await.expect("nothing excluded"),
+            h.task.clear_excluded(true).await.expect("nothing excluded"),
             intro_store::ExcludedClear::default()
         );
         let segments = h.actions.segments_of(&[EP_A, EP_B]).await.expect("read");
@@ -2845,6 +2855,7 @@ mod tests {
             start: 0.0,
             end: 5.0,
             is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
             config_hash: String::new(),
         };
         h.actions
@@ -2852,7 +2863,7 @@ mod tests {
             .await
             .expect("store");
         let excluding = configured(&h, r#"{"SeriesExclusions":["show"]}"#);
-        let cleared = excluding.clear_excluded().await.expect("clear");
+        let cleared = excluding.clear_excluded(true).await.expect("clear");
         assert_eq!(cleared.affected_items, 2);
         assert_eq!(
             usize::try_from(cleared.removed_segments).unwrap(),
@@ -2887,7 +2898,7 @@ mod tests {
             ..h.task.clone()
         };
         task.clean_cache().await.expect("clean");
-        task.clear_excluded().await.expect("clear");
+        task.clear_excluded(true).await.expect("clear");
         assert_eq!(ffmpeg.take_probes(), Vec::<String>::new());
         let config = task.load_config().await;
         task.queue(&config, None).await.expect("queue");
@@ -2920,6 +2931,7 @@ mod tests {
                 start: 1.0,
                 end: 2.0,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -3113,6 +3125,63 @@ mod tests {
         }
     }
 
+    /// The item's Preview segment, `(start, end, source)`.
+    async fn preview_of(
+        h: &Harness,
+        id: Uuid,
+    ) -> Option<(f64, f64, ferrofin_model::intro_skipper::SegmentSource)> {
+        h.actions
+            .segments(id)
+            .await
+            .expect("tier")
+            .into_iter()
+            .find(|s| s.mode == WireMode::Preview)
+            .map(|s| (s.start, s.end, s.source))
+    }
+
+    /// B17 (12.0's tombstones, `1390a29`): a detected segment the editor
+    /// deleted (its tombstone, and the episode out of the mode's analysed
+    /// list, as `DELETE /MediaSegmentsApi/{segmentId}` leaves them) is not
+    /// detected again by the next pass, nor after a mode erase that keeps
+    /// tombstones; the default erase lets the pass find it again.
+    #[tokio::test]
+    async fn a_deleted_segment_is_not_detected_again_until_erased() {
+        use ferrofin_model::intro_skipper::SegmentSource::Chapter;
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let task = DetectSegmentsTask {
+            chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
+            ..h.task.clone()
+        };
+        task.execute(&TaskProgress::default()).await.expect("run");
+        assert_eq!(preview_of(&h, EP_A).await, Some((1700.0, 1800.0, Chapter)));
+
+        h.actions
+            .delete_timestamp(EP_A, WireMode::Preview, None)
+            .await
+            .expect("delete");
+        h.actions
+            .remove_episode_ids(Some(SEASON), Some(WireMode::Preview), &[EP_A])
+            .await
+            .expect("unlist");
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(preview_of(&h, EP_A).await, None, "stays deleted");
+
+        h.actions
+            .delete_mode(WireMode::Preview, false)
+            .await
+            .expect("erase keeping tombstones");
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(preview_of(&h, EP_A).await, None, "still deleted");
+        assert_eq!(preview_of(&h, EP_B).await, Some((1700.0, 1800.0, Chapter)));
+
+        h.actions
+            .delete_mode(WireMode::Preview, true)
+            .await
+            .expect("erase");
+        task.execute(&TaskProgress::default()).await.expect("rerun");
+        assert_eq!(preview_of(&h, EP_A).await, Some((1700.0, 1800.0, Chapter)));
+    }
+
     /// A Chromaprint match snaps to a chapter inside its window only with
     /// `AdjustIntroBasedOnChapters` (chapters no pattern matches).
     #[rstest]
@@ -3148,6 +3217,7 @@ mod tests {
                 start: 1650.0,
                 end: 1700.0,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -3937,6 +4007,7 @@ mod tests {
                 start: 1.0,
                 end: 2.0,
                 is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
                 config_hash: String::new(),
             })
             .await
@@ -4390,6 +4461,7 @@ mod tests {
                 start: 0.0,
                 end: 30.0,
                 is_user_provided: false,
+                source: ferrofin_model::intro_skipper::SegmentSource::Unknown,
                 config_hash: String::new(),
             })
             .await
@@ -4625,6 +4697,7 @@ mod tests {
             start: 1700.0,
             end: 1790.0,
             is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
             config_hash: String::new(),
         };
         h.actions

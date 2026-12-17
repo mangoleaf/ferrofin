@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 21] = [
+const TABLE_NOTES: [(&str, &str); 22] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -27,6 +27,10 @@ const TABLE_NOTES: [(&str, &str); 21] = [
     (
         "FerrofinIntroSkipperSegments",
         "Intro Skipper's segments as detected and edited; those it published stay in Jellyfin's MediaSegments",
+    ),
+    (
+        "FerrofinIntroSkipperTombstones",
+        "the detected Intro Skipper segments a user deleted, which kept analysis from finding them again; Jellyfin's Intro Skipper plugin can detect them again",
     ),
     (
         "FerrofinLiveTvChannels",

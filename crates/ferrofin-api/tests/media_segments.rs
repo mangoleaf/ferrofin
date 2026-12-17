@@ -451,6 +451,7 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for HidesIntros {
     }
     async fn clear_excluded(
         &self,
+        _erase_tombstones: bool,
     ) -> Result<ferrofin_traits::intro_skipper::ExcludedClear, ServiceError> {
         Ok(ferrofin_traits::intro_skipper::ExcludedClear::default())
     }

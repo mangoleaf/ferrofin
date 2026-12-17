@@ -4299,6 +4299,7 @@ mod tests {
         }
         async fn clear_excluded(
             &self,
+            _erase_tombstones: bool,
         ) -> Result<
             ferrofin_traits::intro_skipper::ExcludedClear,
             ferrofin_traits::error::ServiceError,

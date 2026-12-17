@@ -12,7 +12,7 @@
 //! (`DetectNonBlackCredits`). Times are relative to the credits window's
 //! start until a segment is made.
 
-use ferrofin_model::intro_skipper::AnalysisMode as Mode;
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 
 use super::engine::Item;
@@ -553,8 +553,15 @@ impl DetectSegmentsTask {
             match self.detect_credits(&item.entry, config).await {
                 Ok(Some(credits)) if credits.1 > 0.0 => {
                     let snap = config.adjust_intro_based_on_chapters;
-                    self.store_found(item, Mode::Credits, credits, config, snap)
-                        .await?;
+                    self.store_found(
+                        item,
+                        Mode::Credits,
+                        credits,
+                        config,
+                        snap,
+                        SegmentSource::BlackFrame,
+                    )
+                    .await?;
                 }
                 Ok(_) => {
                     tracing::debug!(item = item.entry.name, "intro skipper: no credit scene");
@@ -1535,6 +1542,7 @@ mod tests {
                     start: 1500.0,
                     end: 1600.0,
                     is_user_provided: true,
+                    source: ferrofin_model::intro_skipper::SegmentSource::User,
                     config_hash: String::new(),
                 })
                 .await
