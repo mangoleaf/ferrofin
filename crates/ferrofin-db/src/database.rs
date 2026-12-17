@@ -2383,7 +2383,9 @@ async fn drop_planner_statistics(conn: &mut sqlx::SqliteConnection) -> Result<bo
 /// ([`crate::padded_in_list`]) a browse of that library runs 146 distinct read
 /// statements instead of 465, and 150 holds them all, for 6 to 13 MiB more than
 /// 100: a repeat browse prepares none on a connection, against 724 at 200
-/// without the padding.
+/// without the padding. That count was taken while a list was one statement
+/// whatever its page size. The size is now part of the statement
+/// (`sqlite_plans`), so each further size a list is asked for is one more.
 pub const DEFAULT_STATEMENT_CACHE_CAPACITY: usize = 150;
 
 /// The `auto` reader-pool size: **usable-core count** — the min of the CPU

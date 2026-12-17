@@ -39,13 +39,16 @@
 //!
 //! The planner gives up nothing else that it used:
 //!
-//! - `LIKE`: no index is `NOCASE` on a column a `LIKE` tests, so no pattern
-//!   could become a range.
+//! - `LIKE`: a bound pattern can become an index range only when it has a
+//!   prefix. Every pattern here leads with `%`, except the people page's name
+//!   prefix, which tests a function of the column
+//!   (`ferrofin_upper_invariant("Name")`), so none ever did.
 //! - Statistics: Ferrofin runs no `ANALYZE` and drops the statistics tables at
 //!   every boot, so there is nothing to weigh a value against.
 //!
 //! A new statement whose plan needs a value writes it as a literal, or pins
 //! the plan (`+column`, `CROSS JOIN`), and has an `EXPLAIN QUERY PLAN` test.
+//! The `sql_boundary` test lists the statements that may bind a `LIMIT`.
 
 use std::ffi::{c_char, c_int};
 
