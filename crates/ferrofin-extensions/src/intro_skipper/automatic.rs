@@ -41,6 +41,9 @@ pub struct Runtime {
     /// pass: the first [`MAX_FINGERPRINT_FAILURES`] descriptions, and how many
     /// more were dropped.
     fingerprint_failures: Mutex<(Vec<String>, usize)>,
+    /// Whether this process has tried the one-time copy of the plugin-wide
+    /// preview choice (`PreviewSettingMigration` runs once per start).
+    pub(super) preview_setting_tried: std::sync::atomic::AtomicBool,
 }
 
 /// `WarningManager.MaxFingerprintFailures`: how many fingerprint failure
@@ -213,6 +216,9 @@ impl DetectSegmentsTask {
         };
         let pass = async move {
             tracing::info!(kind, "intro skipper: starting analysis pass");
+            // Upstream copies the plugin-wide preview choice into the seasons
+            // at startup, before any pass; here once, before the first pass.
+            self.migrate_preview_setting().await;
             let outcome = match job {
                 Job::Library(progress, _) => Box::pin(self.library_pass(&progress)).await,
                 Job::Clean(..) => match self.clean_cache().await {

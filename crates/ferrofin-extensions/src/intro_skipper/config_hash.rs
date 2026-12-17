@@ -55,15 +55,36 @@ fn action_name(action: AnalyzerAction) -> String {
     }
 }
 
-/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid)`.
+/// A season's hash inputs (`SeasonHashInputs`, PR 994, PR 995, PR 1180):
+/// its overrides of `AnalysisPercent` and `AnalysisLengthLimit` (`None`
+/// inherits the setting), and whether it derives previews from the credits
+/// end (`ShouldDerivePreview`). The default is a season with no overrides
+/// that derives none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SeasonInputs {
+    /// The season's `AnalysisPercent`.
+    pub analysis_percent: Option<i32>,
+    /// The season's `AnalysisLengthLimit`, minutes.
+    pub analysis_length_limit: Option<i32>,
+    /// Whether the season derives previews from the credits end.
+    pub preview_from_credits_end: bool,
+}
+
+/// `ConfigHasher.Analysis(config, mode, action, ffmpegValid, season)`.
 #[must_use]
 pub(super) fn analysis(
     c: &IntroSkipperConfig,
     mode: AnalysisMode,
     action: AnalyzerAction,
     ffmpeg_valid: bool,
+    season: &SeasonInputs,
 ) -> String {
     let (m, a) = (mode_name(mode), action_name(action));
+    let percent = season.analysis_percent.unwrap_or(c.analysis_percent);
+    let limit = season
+        .analysis_length_limit
+        .unwrap_or(c.analysis_length_limit);
+    let derive = b(season.preview_from_credits_end);
     let fingerprint = format!(
         "|fpbits={}|skip={}|shift={}|chromaprint={}",
         c.maximum_fingerprint_point_differences,
@@ -79,8 +100,8 @@ pub(super) fn analysis(
             c.chapter_analyzer_introduction_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
-            c.analysis_percent,
-            c.analysis_length_limit,
+            percent,
+            limit,
             c.minimum_intro_duration,
             c.maximum_intro_duration,
             adjustment(c),
@@ -117,7 +138,7 @@ pub(super) fn analysis(
             } else {
                 String::new()
             },
-            b(c.anime_preview_from_credits_end),
+            derive,
             adjustment(c),
         ),
         AnalysisMode::Recap => format!(
@@ -136,8 +157,8 @@ pub(super) fn analysis(
             b(c.detect_recap_using_black_frames),
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
-            c.analysis_percent,
-            c.analysis_length_limit,
+            percent,
+            limit,
             adjustment(c),
         ),
         // v2 with `animePreview` (PR 948): the setting writes Preview
@@ -150,7 +171,7 @@ pub(super) fn analysis(
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_preview_duration,
             c.maximum_preview_duration,
-            b(c.anime_preview_from_credits_end),
+            derive,
             adjustment(c),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
@@ -271,8 +292,25 @@ mod tests {
             maximum_credits_duration: base.maximum_credits_duration + 1,
             ..IntroSkipperConfig::default()
         };
-        let intro = |c| analysis(c, AnalysisMode::Introduction, AnalyzerAction::Default, true);
-        let credits = |c| analysis(c, AnalysisMode::Credits, AnalyzerAction::Default, true);
+        let season = SeasonInputs::default();
+        let intro = |c| {
+            analysis(
+                c,
+                AnalysisMode::Introduction,
+                AnalyzerAction::Default,
+                true,
+                &season,
+            )
+        };
+        let credits = |c| {
+            analysis(
+                c,
+                AnalysisMode::Credits,
+                AnalyzerAction::Default,
+                true,
+                &season,
+            )
+        };
         assert_eq!(intro(&base), intro(&tweak));
         assert_ne!(credits(&base), credits(&tweak));
         // The action and the Chromaprint availability are part of it too.
@@ -282,7 +320,8 @@ mod tests {
                 &base,
                 AnalysisMode::Introduction,
                 AnalyzerAction::Chapter,
-                true
+                true,
+                &season
             )
         );
         assert_ne!(
@@ -291,14 +330,21 @@ mod tests {
                 &base,
                 AnalysisMode::Introduction,
                 AnalyzerAction::Default,
-                false
+                false,
+                &season
             )
         );
         assert_eq!(intro(&base).len(), 16);
     }
 
     fn default_action(c: &IntroSkipperConfig, mode: AnalysisMode) -> String {
-        analysis(c, mode, AnalyzerAction::Default, true)
+        analysis(
+            c,
+            mode,
+            AnalyzerAction::Default,
+            true,
+            &SeasonInputs::default(),
+        )
     }
 
     /// `TestAnalysisConfigHash` (PR 947/948, with PR 1102): the settings
@@ -329,20 +375,64 @@ mod tests {
         );
     }
 
-    /// `AnimePreviewFromCreditsEnd_ChangesHash_ForBothModesItProduces`.
+    /// `AnimePreviewFromCreditsEnd_ChangesHash_ForBothModesItProduces`, the
+    /// choice now the season's (PR 995, PR 1180): it changes the two modes it
+    /// produces, and the removed plugin-wide switch no longer changes any.
     #[rstest::rstest]
     #[case(AnalysisMode::Credits)]
     #[case(AnalysisMode::Preview)]
-    fn anime_preview_changes_both_modes_it_produces(#[case] mode: AnalysisMode) {
-        let on = IntroSkipperConfig {
+    fn a_seasons_preview_choice_changes_both_modes_it_produces(#[case] mode: AnalysisMode) {
+        let c = IntroSkipperConfig::default();
+        let derives = SeasonInputs {
+            preview_from_credits_end: true,
+            ..SeasonInputs::default()
+        };
+        let hash =
+            |season: &SeasonInputs| analysis(&c, mode, AnalyzerAction::Default, true, season);
+        assert_ne!(hash(&derives), hash(&SeasonInputs::default()));
+        let switch = IntroSkipperConfig {
             anime_preview_from_credits_end: true,
             ..IntroSkipperConfig::default()
         };
-        let off = IntroSkipperConfig {
-            anime_preview_from_credits_end: false,
-            ..IntroSkipperConfig::default()
-        };
-        assert_ne!(default_action(&on, mode), default_action(&off, mode));
+        assert_eq!(default_action(&switch, mode), default_action(&c, mode));
+    }
+
+    /// PR 994: a season's `AnalysisPercent` and `AnalysisLengthLimit` stand
+    /// for the settings in the modes that read them (Introduction and Recap),
+    /// so an override equal to the setting keeps the hash, and no other mode
+    /// follows them.
+    #[rstest::rstest]
+    #[case::introduction(AnalysisMode::Introduction, true)]
+    #[case::recap(AnalysisMode::Recap, true)]
+    #[case::credits(AnalysisMode::Credits, false)]
+    #[case::preview(AnalysisMode::Preview, false)]
+    #[case::commercial(AnalysisMode::Commercial, false)]
+    fn a_seasons_window_overrides_change_the_modes_that_read_them(
+        #[case] mode: AnalysisMode,
+        #[case] changes: bool,
+    ) {
+        let c = IntroSkipperConfig::default();
+        let hash =
+            |season: SeasonInputs| analysis(&c, mode, AnalyzerAction::Default, true, &season);
+        let inherited = hash(SeasonInputs::default());
+        let same = hash(SeasonInputs {
+            analysis_percent: Some(c.analysis_percent),
+            analysis_length_limit: Some(c.analysis_length_limit),
+            ..SeasonInputs::default()
+        });
+        assert_eq!(same, inherited);
+        for season in [
+            SeasonInputs {
+                analysis_percent: Some(40),
+                ..SeasonInputs::default()
+            },
+            SeasonInputs {
+                analysis_length_limit: Some(20),
+                ..SeasonInputs::default()
+            },
+        ] {
+            assert_eq!(hash(season) != inherited, changes, "{season:?}");
+        }
     }
 
     /// `TestConfigHasher` cases of the 12.0 hash model (`2c676a2`, `6dd8c2e`,
@@ -391,7 +481,8 @@ mod tests {
                 &defaults,
                 AnalysisMode::Credits,
                 AnalyzerAction::BlackFrame,
-                true
+                true,
+                &SeasonInputs::default()
             )
         );
         // PR 1102: the credits pass reads neither the analysis percentage nor
@@ -485,8 +576,8 @@ mod tests {
                 AnalyzerAction::None,
             ] {
                 assert_ne!(
-                    analysis(&table, mode, action, true),
-                    analysis(&embedded, mode, action, true),
+                    analysis(&table, mode, action, true, &SeasonInputs::default()),
+                    analysis(&embedded, mode, action, true, &SeasonInputs::default()),
                     "{mode:?} {action:?}"
                 );
             }
@@ -514,8 +605,9 @@ mod tests {
         #[case] changes: bool,
     ) {
         let c = IntroSkipperConfig::default();
-        let with = analysis(&c, mode, AnalyzerAction::Default, true);
-        let without = analysis(&c, mode, AnalyzerAction::Default, false);
+        let season = SeasonInputs::default();
+        let with = analysis(&c, mode, AnalyzerAction::Default, true, &season);
+        let without = analysis(&c, mode, AnalyzerAction::Default, false, &season);
         assert_eq!(with != without, changes);
     }
 }

@@ -83,7 +83,7 @@ async fn get_item_segments(
         .media_segments
         .get_item_segments(&item, type_filter, true)
         .await?;
-    // The Intro Skipper's `MediaSegmentsFirstEpisodeFilter` (`SkipFirstEpisode`).
+    // The Intro Skipper's `MediaSegmentsFirstEpisodeFilter` (`FirstEpisodeIntroMode`).
     if segments.iter().any(|s| s.type_ == MediaSegmentType::Intro)
         && state.intro_skipper_analysis.hides_intros(item_id).await
     {

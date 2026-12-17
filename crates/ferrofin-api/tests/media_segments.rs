@@ -370,7 +370,7 @@ async fn media_segments_returns_query_result() {
     assert_eq!(v["Items"][0]["Type"], "Intro");
 }
 
-/// An Intro Skipper whose `SkipFirstEpisode` hides every item's intros,
+/// An Intro Skipper whose `FirstEpisodeIntroMode` hides every item's intros,
 /// counting how often it is asked.
 #[derive(Default)]
 struct HidesIntros(std::sync::atomic::AtomicUsize);

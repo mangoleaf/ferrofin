@@ -121,7 +121,8 @@ const LEGACY_RECAP_PATTERNS: [&str; 2] = [
 
 /// `PluginConfiguration.UpgradeLegacyDefaults`, as the read view of the
 /// stored settings: a chapter pattern still at a default an earlier release
-/// saved reads as the current default; one the user edited is kept. Like
+/// saved reads as the current default; one the user edited is kept; and
+/// `FirstEpisodeIntroMode` reads as its getter answers. Like
 /// upstream's call in the plugin's constructor, it changes no file, so the
 /// stored settings keep the old default until the next save from the settings
 /// page.
@@ -149,6 +150,16 @@ fn upgrade_legacy_defaults(config: &mut serde_json::Map<String, serde_json::Valu
             *value = current.into();
         }
     }
+    // The getter's value, as upstream serializes it.
+    let switch = |member: &str| config.get(member).and_then(serde_json::Value::as_bool);
+    let mode = first_episode_mode(
+        config
+            .get("FirstEpisodeIntroMode")
+            .and_then(serde_json::Value::as_str),
+        switch("SkipFirstEpisode").unwrap_or(false),
+        switch("SkipFirstEpisodeAnime").unwrap_or(false),
+    );
+    config.insert("FirstEpisodeIntroMode".to_owned(), mode.into());
 }
 
 /// The Intro Skipper extension.
@@ -386,6 +397,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
 
     async fn hides_intros(&self, item_id: Uuid) -> bool {
         self.hides_intros(item_id).await
+    }
+
+    async fn legacy_preview_from_credits_end(&self, season_id: Uuid) -> bool {
+        self.legacy_preview_from_credits_end(season_id).await
     }
 
     async fn support_bundle(&self, host: intro_store::SupportBundleHost) -> SupportBundle {
@@ -642,11 +657,19 @@ pub struct IntroSkipperConfig {
     pub adjust_window_outward: f64,
     /// Snap a segment start/end within this many seconds of the episode boundary.
     pub end_snap_threshold: f64,
-    /// Ignore intros for the first episode of a season.
+    /// How a season's first episode's intros are served
+    /// (`FirstEpisodeIntroMode`, PR 995): `Analyze`, `Ignore` or
+    /// `IgnoreAnime`. Unset in settings saved before it existed, where the
+    /// two legacy switches decide ([`first_episode_mode`]).
+    pub first_episode_intro_mode: Option<String>,
+    /// The legacy switch `FirstEpisodeIntroMode` replaced: ignore intros for
+    /// the first episode of a season.
     pub skip_first_episode: bool,
-    /// Restrict the first-episode-ignore rule to anime seasons.
+    /// The legacy switch restricting that to anime seasons.
     pub skip_first_episode_anime: bool,
-    /// For anime with no detected preview, treat the after-credits scene as one.
+    /// The removed plugin-wide choice to derive an anime episode's preview
+    /// from its credits end, kept for the one-time copy into each season
+    /// (PR 1180); each season decides since.
     pub anime_preview_from_credits_end: bool,
     /// Seconds of the intro to play before the skip point.
     pub intro_start_offset: i32,
@@ -725,7 +748,29 @@ pub struct IntroSkipperConfig {
     pub file_transformation_plugin_enabled: bool,
 }
 
+/// `PluginConfiguration.FirstEpisodeIntroMode`'s getter: a saved mode
+/// (`Ignore`, `IgnoreAnime`, anything else `Analyze`), else what the legacy
+/// `SkipFirstEpisode` and `SkipFirstEpisodeAnime` meant.
+fn first_episode_mode(saved: Option<&str>, skip: bool, anime_only: bool) -> &'static str {
+    match saved {
+        Some("Ignore") => "Ignore",
+        Some("IgnoreAnime") => "IgnoreAnime",
+        None if skip && anime_only => "IgnoreAnime",
+        None if skip => "Ignore",
+        Some(_) | None => "Analyze",
+    }
+}
+
 impl IntroSkipperConfig {
+    /// [`first_episode_mode`] of these settings.
+    fn first_episode_mode(&self) -> &'static str {
+        first_episode_mode(
+            self.first_episode_intro_mode.as_deref(),
+            self.skip_first_episode,
+            self.skip_first_episode_anime,
+        )
+    }
+
     /// How the analysis runs ffmpeg: `ProcessPriority`, `ProcessThreads` and
     /// `ScanTimeoutSeconds`.
     fn process_options(&self) -> ProcessOptions {
@@ -785,6 +830,7 @@ impl Default for IntroSkipperConfig {
             adjust_window_inward: 5.0,
             adjust_window_outward: 2.0,
             end_snap_threshold: 2.0,
+            first_episode_intro_mode: None,
             skip_first_episode: false,
             skip_first_episode_anime: false,
             anime_preview_from_credits_end: false,
@@ -993,6 +1039,149 @@ impl DetectSegmentsTask {
         .await
     }
 
+    /// `PluginConfiguration.LegacyPreviewFromCreditsEnd` of the season the
+    /// dashboard shows: the removed plugin-wide switch on, and the season's
+    /// episodes an anime series' (a movie, keyed by its own id, never is). An
+    /// unreadable library reads as not deriving.
+    async fn legacy_preview_from_credits_end(&self, season_id: Uuid) -> bool {
+        if !self.load_config().await.anime_preview_from_credits_end {
+            return false;
+        }
+        // As the first-episode filter finds a season's episodes: by ancestry.
+        let query = ferrofin_traits::options::InternalItemsQuery {
+            ancestor_ids: vec![season_id],
+            include_item_types: vec![BaseItemKind::Episode],
+            recursive: true,
+            is_virtual_item: Some(false),
+            limit: Some(1),
+            ..ferrofin_traits::options::InternalItemsQuery::default()
+        };
+        let series = match self.library.get_item_list(&query).await {
+            Ok(episodes) => episodes
+                .first()
+                .and_then(|e| e.series_id.as_deref())
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            Err(err) => {
+                tracing::warn!(%err, %season_id, "intro skipper: season unreadable; its legacy preview choice reads as off");
+                None
+            }
+        };
+        match series {
+            Some(series) => matches!(
+                self.library.get_item_by_id(series).await,
+                Ok(Some(series)) if queue::is_anime(&series)
+            ),
+            None => false,
+        }
+    }
+
+    /// `PreviewSettingMigration` (PR 1180), tried once per start, before the
+    /// first pass analyses anything: the removed plugin-wide
+    /// `AnimePreviewFromCreditsEnd` is copied into every season it made derive
+    /// previews (each with an anime episode), a choice already stored kept,
+    /// and the completion recorded in the same transaction, after which a
+    /// season without a choice derives none. With the switch off only the
+    /// completion is recorded. Libraries the plugin is disabled in count, so
+    /// their choices are there if they are enabled later. While an item has
+    /// no path the copy waits for the next start, storing nothing; so does a
+    /// failure, logged. It only adds rows the previous version never reads,
+    /// so it is safe beside it in a rolling update.
+    pub(super) async fn migrate_preview_setting(&self) {
+        if self
+            .runtime
+            .preview_setting_tried
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        match self.actions.preview_setting_migrated().await {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => {
+                tracing::warn!(%err, "intro skipper: could not read whether the preview setting was migrated");
+                return;
+            }
+        }
+        let config = self.load_config().await;
+        let enabled = if config.anime_preview_from_credits_end {
+            match self.legacy_preview_seasons(&config).await {
+                Ok(Some(seasons)) => seasons,
+                Ok(None) => {
+                    tracing::warn!(
+                        "intro skipper: could not migrate the legacy post-credits preview choice: some library items cannot be resolved yet; retrying at the next server start"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "intro skipper: could not migrate the legacy post-credits preview choice; retrying at the next server start");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        match self
+            .actions
+            .complete_preview_setting_migration(&enabled)
+            .await
+        {
+            Ok(()) => tracing::info!(
+                seasons = enabled.len(),
+                "intro skipper: migrated the legacy post-credits preview choice into each season"
+            ),
+            Err(err) => {
+                tracing::warn!(%err, "intro skipper: could not migrate the legacy post-credits preview choice; retrying at the next server start");
+            }
+        }
+    }
+
+    /// The seasons (with an anime episode) of every library, the ones the
+    /// plugin is disabled in included, or `None` while an item cannot be
+    /// queued for want of a path (`ResolveLibrary(includeExcluded: true,
+    /// includePluginDisabled: true, countUnresolvedItems: true)`). No audio
+    /// is probed: only the categories are read.
+    async fn legacy_preview_seasons(
+        &self,
+        config: &IntroSkipperConfig,
+    ) -> Result<Option<Vec<Uuid>>, ServiceError> {
+        let mut folders = self.virtual_folders.get_virtual_folders().await?;
+        for options in folders
+            .iter_mut()
+            .filter_map(|f| f.library_options.as_mut())
+        {
+            options
+                .disabled_media_segment_providers
+                .retain(|p| p != queue::PLUGIN_NAME);
+        }
+        let config = IntroSkipperConfig {
+            probe_audio_duration: false,
+            ..config.clone()
+        };
+        let (queue, missing) = queue::build(
+            self.library.as_ref(),
+            self.ffmpeg.as_ref(),
+            &folders,
+            &config,
+            true,
+            None,
+        )
+        .await?;
+        // shortcut: an episode with no season yet is skipped by the queue,
+        // not counted here as upstream's `HasUnresolvedItems` does; its season
+        // reads as not deriving if it first appears after the copy.
+        Ok((missing == 0).then(|| {
+            queue
+                .into_iter()
+                .filter(|(_, entries)| {
+                    entries
+                        .iter()
+                        .any(|e| e.category == queue::Category::AnimeEpisode)
+                })
+                .map(|(season, _)| season)
+                .collect()
+        }))
+    }
+
     /// The background analysis pass (`DetectSegmentsTask` →
     /// `AnalyzeItemsAsync`): build the queue and analyse it. Season state is
     /// left alone — only the Clean Intro Skipper Cache task drops it, as
@@ -1020,15 +1209,17 @@ impl DetectSegmentsTask {
         );
     }
 
-    /// `MediaSegmentsFirstEpisodeFilter`: with `SkipFirstEpisode`, the Intro
-    /// segments of a season's first episode (by index, real episodes only)
-    /// are hidden — of an anime series only, with `SkipFirstEpisodeAnime`.
+    /// `MediaSegmentsFirstEpisodeFilter`: unless `FirstEpisodeIntroMode` is
+    /// `Analyze`, the Intro segments of a season's first episode (by index,
+    /// real episodes only, under the season in either layout, PR 1160) are
+    /// hidden — of an anime series only, with `IgnoreAnime`.
     async fn hides_intros(&self, item_id: Uuid) -> bool {
         if !self.enabled().await {
             return false;
         }
         let config = self.load_config().await;
-        if !config.skip_first_episode {
+        let mode = config.first_episode_mode();
+        if mode == "Analyze" {
             return false;
         }
         let episode = match self.library.get_item_by_id(item_id).await {
@@ -1078,7 +1269,7 @@ impl DetectSegmentsTask {
         if first != Some(item_id) {
             return false;
         }
-        if !config.skip_first_episode_anime {
+        if mode == "Ignore" {
             tracing::debug!(%item_id, %season_id, "intro skipper: first episode's intros hidden");
             return true;
         }
@@ -1778,7 +1969,7 @@ mod tests {
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
     use ferrofin_traits::intro_skipper::IntroSkipperStore as _;
-    use ferrofin_traits::intro_skipper::{SeasonState, StoredSegment};
+    use ferrofin_traits::intro_skipper::{SeasonOverrides, SeasonState, StoredSegment};
     use std::collections::HashMap;
 
     #[test]
@@ -3306,6 +3497,7 @@ mod tests {
             WireMode::Introduction,
             ferrofin_model::intro_skipper::AnalyzerAction::Default,
             false,
+            &config_hash::SeasonInputs::default(),
         )
     }
 
@@ -4194,15 +4386,22 @@ mod tests {
         );
     }
 
-    /// `MediaSegmentsFirstEpisodeFilter`: only with `SkipFirstEpisode`, only
-    /// the season's first episode, and with `SkipFirstEpisodeAnime` only of an
-    /// anime series; never while the plugin is off.
+    /// `MediaSegmentsFirstEpisodeFilter`: only the season's first episode,
+    /// under `FirstEpisodeIntroMode` (PR 995) — `Ignore`, or `IgnoreAnime`
+    /// for an anime series only — or, in settings saved before it, the legacy
+    /// `SkipFirstEpisode` and `SkipFirstEpisodeAnime` it maps; a saved mode
+    /// wins over them, an unknown one analyses; never while the plugin is off.
     #[rstest]
     #[case::off("{}", true, false, [false, false])]
     #[case::first_episode(r#"{"SkipFirstEpisode":true}"#, true, false, [true, false])]
     #[case::anime_only_not_anime(r#"{"SkipFirstEpisode":true,"SkipFirstEpisodeAnime":true}"#, true, false, [false, false])]
     #[case::anime_only_anime(r#"{"SkipFirstEpisode":true,"SkipFirstEpisodeAnime":true}"#, true, true, [true, false])]
     #[case::disabled(r#"{"SkipFirstEpisode":true}"#, false, false, [false, false])]
+    #[case::mode_ignore(r#"{"FirstEpisodeIntroMode":"Ignore"}"#, true, false, [true, false])]
+    #[case::mode_ignore_anime_not_anime(r#"{"FirstEpisodeIntroMode":"IgnoreAnime"}"#, true, false, [false, false])]
+    #[case::mode_ignore_anime_anime(r#"{"FirstEpisodeIntroMode":"IgnoreAnime"}"#, true, true, [true, false])]
+    #[case::mode_wins(r#"{"FirstEpisodeIntroMode":"Analyze","SkipFirstEpisode":true}"#, true, false, [false, false])]
+    #[case::mode_unknown(r#"{"FirstEpisodeIntroMode":"ignore"}"#, true, false, [false, false])]
     #[tokio::test]
     async fn first_episode_intros_are_hidden_when_asked(
         #[case] config: &str,
@@ -4232,6 +4431,236 @@ mod tests {
                 h.task.hides_intros(EP_B).await
             ],
             expected
+        );
+    }
+
+    /// `Ignore_RemovesIntroOnlyFromTheSeasonPremiere` (PR 1160): the
+    /// premiere's intro is hidden whether the episodes are stored under their
+    /// season or, in a series without season folders, under the series.
+    #[rstest]
+    #[case::season_folders(true)]
+    #[case::no_season_folders(false)]
+    #[tokio::test]
+    async fn the_premiere_intro_is_hidden_in_either_layout(#[case] season_folders: bool) {
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"FirstEpisodeIntroMode":"Ignore"}"#,
+            true,
+        )
+        .await;
+        if !season_folders {
+            let series_type =
+                ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
+                    .expect("stored type name");
+            h.persistence
+                .save_items(&[BaseItemEntity {
+                    id: guid_to_db(SERIES),
+                    type_: series_type.to_owned(),
+                    name: Some("Show".to_owned()),
+                    is_folder: true,
+                    ..BaseItemEntity::default()
+                }])
+                .await
+                .expect("series");
+            for (id, _, _) in TWO_EPISODES {
+                let mut row = h
+                    .task
+                    .library
+                    .get_item_by_id(id)
+                    .await
+                    .expect("read")
+                    .expect("episode");
+                row.parent_id = Some(guid_to_db(SERIES));
+                h.persistence.save_items(&[row]).await.expect("re-parent");
+            }
+        }
+        assert_eq!(
+            [
+                h.task.hides_intros(EP_A).await,
+                h.task.hides_intros(EP_B).await
+            ],
+            [true, false]
+        );
+    }
+
+    /// The settings view answers `FirstEpisodeIntroMode` as upstream's getter
+    /// serializes it: the legacy switches' mode until one is saved.
+    #[rstest]
+    #[case::default("{}", "Analyze")]
+    #[case::legacy(r#"{"SkipFirstEpisode":true}"#, "Ignore")]
+    #[case::legacy_anime(
+        r#"{"SkipFirstEpisode":true,"SkipFirstEpisodeAnime":true}"#,
+        "IgnoreAnime"
+    )]
+    #[case::saved(
+        r#"{"FirstEpisodeIntroMode":"IgnoreAnime","SkipFirstEpisode":false}"#,
+        "IgnoreAnime"
+    )]
+    fn the_settings_view_answers_the_first_episode_mode(#[case] saved: &str, #[case] mode: &str) {
+        let config: IntroSkipperConfig = serde_json::from_str(saved).expect("config");
+        let mut view = match serde_json::to_value(&config).expect("json") {
+            serde_json::Value::Object(map) => map,
+            other => panic!("{other}"),
+        };
+        upgrade_legacy_defaults(&mut view);
+        assert_eq!(view["FirstEpisodeIntroMode"], mode);
+    }
+
+    /// B18 (PR 994): an override saved for one season changes only that
+    /// season's next analysis. Another season's leaves this one's records as
+    /// they were; its own percentage re-analyses the modes that read it
+    /// (Introduction) under the season's hash, and Credits keeps its record.
+    #[tokio::test]
+    async fn an_override_changes_only_its_own_seasons_next_analysis() {
+        use ferrofin_model::intro_skipper::AnalyzerAction;
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let pass = async || {
+            h.task
+                .execute(&TaskProgress::default())
+                .await
+                .expect("pass");
+            h.actions.season_states(SEASON).await.expect("states")
+        };
+        let before = pass().await;
+        let forty = SeasonOverrides {
+            analysis_percent: Some(40),
+            ..SeasonOverrides::default()
+        };
+        h.actions
+            .set_analysis_overrides(Uuid::from_u128(0x5ea5_0099), &forty)
+            .await
+            .expect("another season's");
+        assert_eq!(pass().await, before, "another season's override");
+        h.actions
+            .set_analysis_overrides(SEASON, &forty)
+            .await
+            .expect("its own");
+        let after = pass().await;
+        let config = IntroSkipperConfig::default();
+        let season = config_hash::SeasonInputs {
+            analysis_percent: Some(40),
+            ..config_hash::SeasonInputs::default()
+        };
+        let intro = &after[&WireMode::Introduction].config_hash;
+        assert_ne!(intro, &before[&WireMode::Introduction].config_hash);
+        assert_eq!(
+            intro,
+            &config_hash::analysis(
+                &config,
+                WireMode::Introduction,
+                AnalyzerAction::Default,
+                true,
+                &season
+            )
+        );
+        assert_eq!(
+            after[&WireMode::Credits].config_hash,
+            before[&WireMode::Credits].config_hash
+        );
+    }
+
+    /// `PreviewSettingMigration` (PR 1180): with the plugin-wide switch on, an
+    /// anime season derives previews until the copy and keeps doing so after
+    /// it (a choice already saved is kept); another season reads not deriving
+    /// once the copy is recorded; with the switch off only the completion is.
+    #[rstest]
+    #[case::anime(r#"{"AnimePreviewFromCreditsEnd":true}"#, true, Some(true))]
+    #[case::not_anime(r#"{"AnimePreviewFromCreditsEnd":true}"#, false, Some(false))]
+    #[case::switch_off("{}", true, Some(false))]
+    #[tokio::test]
+    async fn the_plugin_wide_preview_choice_is_copied_into_the_seasons(
+        #[case] config: &str,
+        #[case] anime: bool,
+        #[case] copied: Option<bool>,
+    ) {
+        let h = harness(&TWO_EPISODES, true, config, true).await;
+        if anime {
+            let series_type =
+                ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
+                    .expect("stored type name");
+            h.persistence
+                .save_items(&[BaseItemEntity {
+                    id: guid_to_db(SERIES),
+                    type_: series_type.to_owned(),
+                    name: Some("Show".to_owned()),
+                    genres: Some("Anime".to_owned()),
+                    ..BaseItemEntity::default()
+                }])
+                .await
+                .expect("anime series");
+        }
+        let chosen = Uuid::from_u128(0x5ea5_0098);
+        let off = SeasonOverrides {
+            preview_from_credits_end: Some(false),
+            ..SeasonOverrides::default()
+        };
+        h.actions
+            .set_analysis_overrides(chosen, &off)
+            .await
+            .expect("a saved choice");
+        let choice = async |season| {
+            h.actions
+                .analysis_overrides(season)
+                .await
+                .expect("read")
+                .preview_from_credits_end
+        };
+        assert_eq!(choice(SEASON).await, None);
+        assert_eq!(
+            h.task.legacy_preview_from_credits_end(SEASON).await,
+            copied == Some(true)
+        );
+        h.task.migrate_preview_setting().await;
+        assert!(h.actions.preview_setting_migrated().await.expect("read"));
+        assert_eq!(choice(SEASON).await, copied);
+        assert_eq!(choice(chosen).await, Some(false));
+        // Done once: a later start reads the marker and copies nothing.
+        h.actions
+            .set_analysis_overrides(SEASON, &off)
+            .await
+            .expect("changed afterwards");
+        h.task
+            .runtime
+            .preview_setting_tried
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        h.task.migrate_preview_setting().await;
+        assert_eq!(choice(SEASON).await, Some(false));
+    }
+
+    /// `PreviewSettingMigration` stores nothing while an item cannot be
+    /// resolved (here: an episode with no path), so the next start tries the
+    /// copy again.
+    #[tokio::test]
+    async fn the_preview_choice_waits_while_an_item_has_no_path() {
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"AnimePreviewFromCreditsEnd":true}"#,
+            true,
+        )
+        .await;
+        let episode_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Episode)
+            .expect("stored type name");
+        h.persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(Uuid::from_u128(0xA9)),
+                type_: episode_type.to_owned(),
+                parent_id: Some(guid_to_db(SEASON)),
+                season_id: Some(guid_to_db(SEASON)),
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("pathless episode");
+        h.task.migrate_preview_setting().await;
+        assert!(!h.actions.preview_setting_migrated().await.expect("read"));
+        assert_eq!(
+            h.actions
+                .analysis_overrides(SEASON)
+                .await
+                .expect("read")
+                .preview_from_credits_end,
+            None
         );
     }
 

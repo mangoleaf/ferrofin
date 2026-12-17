@@ -547,6 +547,92 @@ async fn scan_season_queues_a_scan_and_both_status_routes_report_it() {
     assert_eq!(analysis.rescans.lock().unwrap().len(), 3);
 }
 
+/// `GET`/`POST /Intros/AnalysisOverrides` (PR 994, PR 995, PR 1180): 404
+/// unless the id is a season key (a season with episodes, or a movie), 400
+/// for a percentage outside 1–50 or a length limit under 1; a saved season
+/// reads its overrides back, null members left out, and no other season's
+/// change; a save without a preview choice keeps the stored one; before the
+/// preview-setting migration a season without a choice reads the plugin-wide
+/// switch's (the detached analysis: off).
+#[tokio::test]
+async fn analysis_overrides_are_saved_per_season() {
+    let (app, _seg, _series, season, _, movie) = with_season();
+    let read = async |id: Uuid| {
+        send(
+            app.clone(),
+            "GET",
+            &format!("/Intros/AnalysisOverrides/{id}"),
+            "",
+        )
+        .await
+    };
+    let save = async |body: String| {
+        send(
+            app.clone(),
+            "POST",
+            "/Intros/AnalysisOverrides/UpdateSeason",
+            &body,
+        )
+        .await
+    };
+    assert_eq!(
+        read(season).await,
+        (
+            StatusCode::OK,
+            r#"{"PreviewFromCreditsEnd":false,"PreviewFromCreditsEndRecommended":false}"#
+                .to_owned()
+        )
+    );
+    let (status, _) = save(format!(
+        r#"{{"id":"{season}","analysisPercent":40,"analysisLengthLimit":8,"previewFromCreditsEnd":true,"subtitleRecapDetection":false,"subtitlePreviewDetection":null}}"#
+    ))
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(season).await.1,
+        r#"{"AnalysisPercent":40,"AnalysisLengthLimit":8,"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false,"SubtitleRecapDetection":false}"#
+    );
+    assert_eq!(
+        read(movie).await.1,
+        r#"{"PreviewFromCreditsEnd":false,"PreviewFromCreditsEndRecommended":false}"#,
+        "another season's change"
+    );
+    // The earlier nullable contract: no preview choice keeps the stored one.
+    let (status, _) = save(format!(r#"{{"Id":"{movie}","AnalysisPercent":1}}"#)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = save(format!(r#"{{"Id":"{season}","AnalysisLengthLimit":1}}"#)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(season).await.1,
+        r#"{"AnalysisLengthLimit":1,"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false}"#
+    );
+    for body in [
+        format!(r#"{{"Id":"{season}","AnalysisPercent":0}}"#),
+        format!(r#"{{"Id":"{season}","AnalysisPercent":51}}"#),
+        format!(r#"{{"Id":"{season}","AnalysisLengthLimit":0}}"#),
+    ] {
+        assert_eq!(
+            save(body.clone()).await,
+            (
+                StatusCode::BAD_REQUEST,
+                r#""Analysis overrides are outside the supported range.""#.to_owned()
+            ),
+            "{body}"
+        );
+    }
+    let unknown = Uuid::new_v4();
+    let (status, problem) = read(unknown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(problem.contains(r#""title":"Not Found""#), "{problem}");
+    for body in [
+        format!(r#"{{"Id":"{unknown}","AnalysisPercent":0}}"#),
+        r#"{"AnalysisPercent":10}"#.to_owned(),
+    ] {
+        let (status, _) = save(body.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+}
+
 /// `eraseCache` erases the mode's cached fingerprints — only for
 /// Introduction and Credits, as upstream.
 #[tokio::test]
@@ -1293,6 +1379,8 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("POST", format!("/Intros/ScanSeason/{id}/{id}")),
         ("GET", "/Intros/ScanStatus".to_owned()),
         ("GET", format!("/Intros/ScanStatus/{id}")),
+        ("GET", format!("/Intros/AnalysisOverrides/{id}")),
+        ("POST", "/Intros/AnalysisOverrides/UpdateSeason".to_owned()),
         (
             "POST",
             "/FileTransformation/RegisterTransformation".to_owned(),
