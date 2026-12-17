@@ -57,7 +57,8 @@ compare with.
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
     `0036`–`0038`, `0057`, `0058` and `0059` (`Ferrofin*` tables), the seam
-    `crates/ferrofin-traits/src/intro_skipper.rs`;
+    `crates/ferrofin-traits/src/intro_skipper.rs` and its segment editor's
+    changes `intro_skipper/editing.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
     first-episode filter in `handlers/media_segments.rs`; tests
     `crates/ferrofin-api/tests/intro_skipper_handlers.rs`;
@@ -188,6 +189,31 @@ compare with.
     tombstone before an analysed one of the same range, and answers `409`
     with upstream's message, changing nothing, while a row cannot be read,
     unless `forceCleanOnBackupFailure=true`;
+  - the segment editor (12.0's `SegmentsController`, the editor image of
+    `SegmentEditorController`, `IntroSkipperDatabase.Changes.cs`, and
+    `b8908d5` PR 1186): `GET`/`POST /Episode/{itemId}/Segments`,
+    `PUT`/`DELETE /Episode/{itemId}/Segments/{segmentId}`,
+    `POST …/{segmentId}/Restore` and `GET`/`PUT /MediaSegmentsApi/{itemId}`,
+    with upstream's authorization (`[Authorize]` and elevation on the first
+    five, elevation alone on the editor image), bodies, messages and status
+    codes. Segments are addressed by id, which the published segment shares,
+    so `DELETE /MediaSegmentsApi/{segmentId}` reaches the plugin's own segment
+    by it first (a contradicting type is `400`, a tombstone `200`). A user's
+    segment is added beside the mode's others, an analysed one on exactly its
+    range becoming the user's; a move makes the segment the user's and leaves
+    no tombstone; a re-type keeps an analysed segment's old range as a
+    tombstone; a delete keeps an analysed one as a tombstone and reopens the
+    item's mode; a restore brings a tombstone back analysed with its source,
+    its hash dropped. The editor image carries upstream's revision (SHA-256
+    over every row, tombstones too) as its `ETag`: `PUT` needs `If-Match`
+    (`428` without, `412` stale, `*` any), keeps the rows it names, tombstones
+    the analysed ones it leaves out and reopens every mode of the item. A
+    change to Credits, or a re-type away from it, reopens Preview. Every
+    valid segment is published, two of a mode too (12.0's
+    `SegmentDtoFactory`), under its id, its bounds rounded to the tick
+    (`TickConversions`). A change answers `202` with
+    `SegmentChangeAcceptedResponse` when publishing is skipped
+    (`UpdateMediaSegments` off) or fails;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -432,6 +458,36 @@ compare with.
     `plugins/configurations/IntroSkipper.xml` comes across once
     (`crates/ferrofin-core/src/plugin_config_adoption.rs`; the owner lifted D3
     for the settings file on 2026-11-24, gl-1935).
+  - **Segment editor:** a segment's id is the .NET MD5 GUID of its item,
+    mode and range (`editing::segment_id`), not a stored GUID: the tier keys
+    rows by an integer, and the id then needs no column. A row, its tombstone
+    and its published segment share it, but a move or a re-type gives the
+    segment a new id, where 12.0 keeps the row's (a merge onto an exact
+    occupant answers the occupant's id, as 12.0). Its exact-range matches
+    (an add or move onto a segment or tombstone, the image's kept rows)
+    compare within 0.001 s, as the tier's other comparisons do (Storage), so
+    a range that close to a row's is that row. There is no projection
+    journal: a change published with `UpdateMediaSegments` off (`202`
+    `Skipped`) or whose publish failed (`202` `Pending`) reaches
+    `MediaSegments` at the item's next refresh, a Media Segment Scan or the
+    next change, not from a retry loop. The analysis bookkeeping (a reopened
+    mode, a restore's re-arm) is written just after the change commits, not
+    in its transaction, and the image's `ETag` is read after it. A restore
+    counts the item analysed again only when its season was analysed under
+    the restored segment's hash (the hashes are per season, below).
+    `If-Match` passes when any strong tag in it is the image's revision
+    inside the transaction that applies the image (12.0 picks one tag against
+    a read just before). `POST`'s `Location` is root-relative
+    (`/Episode/{itemId}/Segments`), so the server's base URL is kept; 12.0's
+    is absolute. The editor's routes keep several segments of a mode, but
+    analysis still stores one per mode besides Commercial: a find replaces the
+    mode's analysed segments and is skipped while a user's segment holds the
+    mode, where 12.0's `ReplaceAutoSegmentsAsync` keeps several and skips only
+    a find overlapping a user's (an owner question, raised with this port).
+    `POST /MediaSegmentsApi/{itemId}` and `POST /Episode/{Id}/Timestamps`
+    still replace every segment of their type, as 10.11's
+    `MediaSegmentEditorService` did; 12.0 routes them through the same add as
+    the editor (PR 949, `9c6f278`), a follow-up.
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode

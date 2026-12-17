@@ -26,6 +26,12 @@ use uuid::Uuid;
 use crate::error::ServiceError;
 use crate::media_segments::MediaSegmentManager;
 
+pub mod editing;
+pub use editing::{
+    EditOutcome, EditPlan, EditorSegment, ImageSegment, ItemRows, SegmentChange, SegmentEdit,
+    plan_edit, segment_id, ticks,
+};
+
 /// The plugin's name (`Plugin.ProviderName`), from which Jellyfin derives its
 /// media-segment provider id.
 pub const PROVIDER_NAME: &str = "Intro Skipper";
@@ -281,37 +287,26 @@ pub fn segment_mode(kind: MediaSegmentType) -> Option<AnalysisMode> {
     }
 }
 
-/// `SegmentProvider.GetMediaSegments`: in start order, every valid
-/// ([`is_valid`]) segment, one per mode except Commercial, as media segments.
+/// 12.0's `SegmentDtoFactory.CreateAsync`: in start order, every valid
+/// ([`is_valid`]) segment as a media segment under its [`segment_id`], the id
+/// the editor routes show it by.
 #[must_use]
 pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentDto> {
     let mut ordered: Vec<&StoredSegment> = segments.iter().collect();
     ordered.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut seen = HashSet::new();
     ordered
         .into_iter()
         .filter_map(|segment| {
             let kind = segment_type(segment.mode)?;
-            if !is_valid(segment.start, segment.end)
-                || (segment.mode != AnalysisMode::Commercial && !seen.insert(segment.mode))
-            {
-                return None;
-            }
-            Some(MediaSegmentDto {
-                id: Uuid::nil(),
+            is_valid(segment.start, segment.end).then(|| MediaSegmentDto {
+                id: segment_id(segment),
                 item_id,
                 type_: kind,
-                start_ticks: seconds_to_ticks(segment.start),
-                end_ticks: seconds_to_ticks(segment.end),
+                start_ticks: ticks(segment.start),
+                end_ticks: ticks(segment.end),
             })
         })
         .collect()
-}
-
-/// `(long)(seconds * TimeSpan.TicksPerSecond)`.
-#[allow(clippy::cast_possible_truncation)]
-fn seconds_to_ticks(seconds: f64) -> i64 {
-    (seconds * 10_000_000.0) as i64
 }
 
 /// `MediaSegmentRefreshService.RefreshAsync`: replaces the plugin's published
@@ -425,6 +420,20 @@ pub trait IntroSkipperStore: Send + Sync {
 
     /// Every stored segment of the item (`GetSegmentsAsync`).
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError>;
+
+    /// The item's segments and tombstones, in one read (12.0's
+    /// `GetSegmentsAsync(includeSuppressed: true)`).
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError>;
+
+    /// Changes the item's rows as `plan` works out from them, in one
+    /// transaction (12.0's `ApplyChangeAsync`): `plan` sees the rows as they
+    /// stand, and what it returns is applied before anything else writes
+    /// them. The rows it saw.
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError>;
 
     /// Every valid ([`is_valid`]) stored segment of the items, by item, in one
     /// read (the segment half of `GetSeasonQueueSnapshotAsync`); items without
@@ -1069,6 +1078,50 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .collect())
     }
 
+    async fn item_rows(&self, item_id: Uuid) -> Result<ItemRows, ServiceError> {
+        let memory = self.lock()?;
+        let of_item = |rows: &[StoredSegment]| {
+            rows.iter()
+                .filter(|s| s.item_id == item_id)
+                .cloned()
+                .collect()
+        };
+        Ok(ItemRows {
+            segments: of_item(&memory.segments),
+            tombstones: of_item(&memory.tombstones),
+        })
+    }
+
+    async fn change_segments(
+        &self,
+        item_id: Uuid,
+        plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
+    ) -> Result<ItemRows, ServiceError> {
+        let mut memory = self.lock()?;
+        if memory.read_only {
+            return Err(ServiceError::backend("intro skipper store is read-only"));
+        }
+        let (segments, others): (Vec<_>, Vec<_>) = std::mem::take(&mut memory.segments)
+            .into_iter()
+            .partition(|s| s.item_id == item_id);
+        let (tombstones, other_tombstones): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut memory.tombstones)
+                .into_iter()
+                .partition(|s| s.item_id == item_id);
+        let seen = ItemRows {
+            segments,
+            tombstones,
+        };
+        let mut rows = seen.clone();
+        editing::apply(&mut rows, &plan(&seen));
+        memory.segments = others.into_iter().chain(rows.segments).collect();
+        memory.tombstones = other_tombstones
+            .into_iter()
+            .chain(rows.tombstones)
+            .collect();
+        Ok(seen)
+    }
+
     async fn segments_of(
         &self,
         item_ids: &[Uuid],
@@ -1662,8 +1715,10 @@ mod tests {
         );
     }
 
+    /// 12.0's `SegmentDtoFactory`: every valid segment, two of a mode too,
+    /// each under the id the editor shows it by.
     #[test]
-    fn published_keeps_the_first_per_mode_and_every_commercial() {
+    fn published_keeps_every_valid_segment_under_its_id() {
         use AnalysisMode::{Commercial, Introduction, Recap};
         let item = Uuid::from_u128(1);
         let out = published(
@@ -1681,9 +1736,15 @@ mod tests {
             shape,
             [
                 (MediaSegmentType::Intro, 100_000_000),
+                (MediaSegmentType::Intro, 500_000_000),
                 (MediaSegmentType::Commercial, 1_000_000_000),
                 (MediaSegmentType::Commercial, 3_000_000_000),
             ]
+        );
+        assert_eq!(
+            out[1].id,
+            segment_id(&seg(Introduction, 50.0, 60.0, false)),
+            "{out:?}"
         );
     }
 
