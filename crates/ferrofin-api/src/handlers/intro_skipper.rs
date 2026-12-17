@@ -85,7 +85,7 @@ fn ticks_to_secs(ticks: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A single skippable region, in seconds. Mirrors the plugin `Segment`; `Valid`
-/// is the computed `End > 0` flag it exposes.
+/// is the computed `End > 0 && End > Start` flag it exposes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Segment {
@@ -104,7 +104,7 @@ impl Segment {
             episode_id,
             start,
             end,
-            valid: end > 0.0,
+            valid: intro_store::is_valid(start, end),
         }
     }
 }
@@ -268,7 +268,7 @@ async fn timestamps_for(state: &AppState, item_id: Uuid) -> Result<TimeStamps, A
 /// `POST /Episode/{Id}/Timestamps` — replace an episode/movie's user timestamps.
 ///
 /// Port of `SkipIntroController.UpdateTimestampsAsync`: each present, valid
-/// (`End > 0`) mode replaces that provider/type's stored segment. 404 when the
+/// (`End > 0`, after `Start`) mode replaces that provider/type's stored segment. 404 when the
 /// item is not an Episode or Movie.
 async fn update_timestamps(
     State(state): State<AppState>,
@@ -285,7 +285,7 @@ async fn update_timestamps(
         )));
     }
 
-    // `UpdateTimestampsAsync`: each valid (`End > 0`) mode is stored as
+    // `UpdateTimestampsAsync`: each valid (`End > 0`, after `Start`) mode is stored as
     // user-provided — analysis never replaces it — then published.
     let modes = [
         (AnalysisMode::Introduction, timestamps.introduction),
@@ -295,7 +295,7 @@ async fn update_timestamps(
         (AnalysisMode::Commercial, timestamps.commercial),
     ];
     for (mode, segment) in modes {
-        let Some(seg) = segment.filter(|s| s.end > 0.0) else {
+        let Some(seg) = segment.filter(|s| intro_store::is_valid(s.start, s.end)) else {
             continue;
         };
         state

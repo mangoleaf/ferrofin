@@ -712,10 +712,15 @@ enum TransformStep {
 // ---------------------------------------------------------------------------
 
 /// The timeout assignment in jellyfin-web's `showSkipButton`
-/// (`Injector.TimeoutAssignmentPattern`, copied verbatim), compiled once.
+/// (`Injector.TimeoutAssignmentPattern`, intro-skipper `e29a760`), compiled
+/// once. The `regex` crate has no backreferences, so upstream's
+/// `\k<button>` twice is captured as `bound` and `arg` and compared in
+/// [`replace_timeout_assignment`].
 static TIMEOUT_ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\(t\.hideTimeout=setTimeout\(t\.hideSkipButton\.bind\(t\)\,8e3\)\)")
-        .expect("valid timeout pattern")
+    regex::Regex::new(
+        r"(?<keep>[A-Za-z_$][\w$]*\.keep\|\|)?\((?<button>[A-Za-z_$][\w$]*)\.hideTimeout=setTimeout\((?<bound>[A-Za-z_$][\w$]*)\.hideSkipButton\.bind\((?<arg>[A-Za-z_$][\w$]*)\),8e3\)\)",
+    )
+    .expect("valid timeout pattern")
 });
 
 /// The timeout check in `hideSkipButton` (`Injector.TimeoutOsdChangePattern`).
@@ -724,14 +729,52 @@ static TIMEOUT_OSD_CHANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("valid osd pattern")
 });
 
-/// The focusability check (`Injector.FocusabilityAssignmentPattern`).
-static FOCUSABILITY_ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:(?:var)\s+)?r\s*=\s*document\.activeElement\s*&&\s*[A-Za-z_$][\w$]*\.A\.isCurrentlyFocusable\(document\.activeElement\)")
+/// The start of `showSkipButton` up to its receiver (`var t=this`): the head
+/// of `Injector.FocusabilityAssignmentPattern`, whose balancing groups the
+/// `regex` crate lacks (see [`replace_focusability_check`]).
+static FOCUSABILITY_HEAD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"showSkipButton=function\([A-Za-z_$][\w$]*\)\{var\s+(?<receiver>[A-Za-z_$][\w$]*)\s*=\s*this",
+    )
+    .expect("valid focus head pattern")
+});
+
+/// The focusability check itself, the tail of
+/// `Injector.FocusabilityAssignmentPattern`, anchored where it is tried.
+static FOCUSABILITY_TAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:(?:var)\s+)?[A-Za-z_$][\w$]*\s*=\s*document\.activeElement\s*&&\s*[A-Za-z_$][\w$]*\.A\.isCurrentlyFocusable\(document\.activeElement\)")
         .expect("valid focus pattern")
+});
+
+/// The default Intro and Outro actions in the segment action map
+/// (`Injector.SegmentActionDefaultPattern`).
+static SEGMENT_ACTION_DEFAULT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"\[(?<mod>[A-Za-z_$][\w$]*)\.w\.(?<segment>Intro|Outro)\]=(?<act>[A-Za-z_$][\w$]*)\.M\.AskToSkip",
+    )
+    .expect("valid action pattern")
+});
+
+/// The segment bounds check in `onPlayerTimeUpdate`
+/// (`Injector.SegmentBoundsCheckPattern`).
+static SEGMENT_BOUNDS_CHECK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?<check>[A-Za-z_$][\w$]*)\(this\.currentSegment,(?<pos>[A-Za-z_$][\w$]*)\)\|\|\(this\.currentSegment=null,this\.hideSkipButton\(\)\)",
+    )
+    .expect("valid bounds pattern")
+});
+
+/// The opening of `showSkipButton` (`Injector.ShowSkipButtonPattern`).
+static SHOW_SKIP_BUTTON: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"showSkipButton=function\([A-Za-z_$][\w$]*\)\{").expect("valid show pattern")
 });
 
 /// Milliseconds per second.
 const MS_PER_SECOND: i64 = 1000;
+
+/// `Injector.MaxSafeSeconds` (`int.MaxValue / 1000`): the most seconds C#'s
+/// `int` milliseconds hold, and so `setTimeout`'s.
+const MAX_SAFE_SECONDS: i64 = 2_147_483;
 
 /// The Intro Skipper configuration fields the transformer reads.
 #[derive(Debug, Default, Deserialize)]
@@ -739,16 +782,84 @@ const MS_PER_SECOND: i64 = 1000;
 struct SkipButtonConfig {
     use_file_transformation_plugin: bool,
     skipbutton_hide_delay: i64,
+    auto_skip_intro: bool,
+    auto_skip_credits: bool,
+    skip_button_visible_seconds: i32,
+}
+
+/// `ReplaceTimeoutAssignment`: the 8 s auto-hide becomes `hide_delay_ms`, or,
+/// to `persist` the button, goes with its `keep` guard.
+fn replace_timeout_assignment(contents: &str, persist: bool, hide_delay_ms: i64) -> String {
+    TIMEOUT_ASSIGNMENT
+        .replace_all(contents, |caps: &regex::Captures<'_>| {
+            let button = &caps["button"];
+            if caps["bound"] != *button || caps["arg"] != *button {
+                // Upstream's backreferences do not match here.
+                return caps[0].to_owned();
+            }
+            if persist {
+                return "true".to_owned();
+            }
+            let keep = caps.name("keep").map_or("", |m| m.as_str());
+            format!(
+                "{keep}({button}.hideTimeout=setTimeout({button}.hideSkipButton.bind({button}),{hide_delay_ms}))"
+            )
+        })
+        .into_owned()
+}
+
+/// `ReplaceFocusabilityCheck`: in `showSkipButton`, the focus grab waits for
+/// a second of playback on the function's own receiver. Upstream's pattern
+/// counts braces with .NET balancing groups so it never leaves the function;
+/// this walks the same way: from the receiver, the first focusability check
+/// before the brace that closes the body, or right after it.
+fn replace_focusability_check(contents: &str) -> String {
+    let mut out = String::with_capacity(contents.len());
+    let (mut copied, mut from) = (0, 0);
+    while let Some(head) = FOCUSABILITY_HEAD.captures_at(contents, from) {
+        let whole = head.get(0).expect("group 0");
+        let (mut at, mut depth) = (whole.end(), 1_u32);
+        let tail_end = loop {
+            if let Some(tail) = FOCUSABILITY_TAIL.find(&contents[at..]) {
+                break Some(at + tail.end());
+            }
+            let Some(c) = contents[at..].chars().next().filter(|_| depth > 0) else {
+                break None;
+            };
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            at += c.len_utf8();
+        };
+        let Some(end) = tail_end else {
+            // No match from this head: upstream's scan moves on by one.
+            from = whole.start() + 1;
+            continue;
+        };
+        out.push_str(&contents[copied..end]);
+        out.push_str("&&");
+        out.push_str(&head["receiver"]);
+        out.push_str(".playbackManager.currentTime()>1000");
+        (copied, from) = (end, end);
+    }
+    out.push_str(&contents[copied..]);
+    out
 }
 
 /// Intro Skipper's `main.jellyfin.bundle.js` patch — a faithful port of its
-/// `Injector.FileTransformer`: replaces the hardcoded 8-second skip-button
-/// auto-hide with the configured `SkipbuttonHideDelay` (0 ⇒ the button
-/// persists) and gates the button's focus grab on playback having started.
+/// `Injector.FileTransformer` (intro-skipper `e29a760`): the hardcoded 8 s
+/// skip-button auto-hide becomes the configured `SkipbuttonHideDelay` (0 ⇒
+/// the button persists), the button's focus grab waits for playback to have
+/// started, `AutoSkipIntro`/`AutoSkipCredits` make Skip the default action
+/// of intros/credits (a user's own choice still wins), and
+/// `SkipButtonVisibleSeconds` hides the button that long before the segment
+/// ends.
 ///
 /// Reads the Intro Skipper configuration on every run (the upstream callback
 /// does the same via `Plugin.Instance.Configuration`), so toggling
-/// `UseFileTransformationPlugin` or the delay applies without a restart.
+/// `UseFileTransformationPlugin` or a setting applies without a restart.
 pub struct SkipButtonTransformer {
     plugins: Arc<dyn PluginManager>,
 }
@@ -761,44 +872,74 @@ impl SkipButtonTransformer {
         Self { plugins }
     }
 
-    /// Applies the three regex patches for `hide_delay_secs` (0 or invalid ⇒
-    /// persist). Pure — the oracle for the unit tests.
-    fn apply(contents: &str, hide_delay_secs: i64) -> String {
-        // Port of `TryGetValidTimeoutMs`: a non-positive (or overflowing)
-        // delay means the button persists instead of auto-hiding.
-        let hide_delay_ms = hide_delay_secs
-            .checked_mul(MS_PER_SECOND)
-            .filter(|_| hide_delay_secs > 0);
-        let persist = if hide_delay_ms.is_none() {
-            "true"
-        } else {
-            "false"
-        };
-        let delay = hide_delay_ms.unwrap_or(0);
+    /// Applies the regex patches for `config`. Pure — the oracle for the unit
+    /// tests.
+    fn apply(contents: &str, config: &SkipButtonConfig) -> String {
+        // Port of `TryGetValidTimeoutMs`: a delay outside 1..=MaxSafeSeconds
+        // means the button persists instead of auto-hiding.
+        let delay = config.skipbutton_hide_delay;
+        let persist = !(1..=MAX_SAFE_SECONDS).contains(&delay);
+        let hide_delay_ms = if persist { 0 } else { delay * MS_PER_SECOND };
 
-        let updated = TIMEOUT_ASSIGNMENT.replace_all(
-            contents,
-            format!("{persist}||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),{delay}))")
-                .as_str(),
-        );
+        let mut updated = replace_timeout_assignment(contents, persist, hide_delay_ms);
+        if persist {
+            updated = TIMEOUT_OSD_CHANGE
+                .replace_all(&updated, ":true")
+                .into_owned();
+        }
+        updated = replace_focusability_check(&updated);
 
-        let updated = TIMEOUT_OSD_CHANGE.replace_all(
-            &updated,
-            format!(":{persist}||this.hideTimeout||this.hideSkipButton()").as_str(),
-        );
+        if config.auto_skip_intro || config.auto_skip_credits {
+            updated = SEGMENT_ACTION_DEFAULT
+                .replace_all(&updated, |caps: &regex::Captures<'_>| {
+                    let segment = &caps["segment"];
+                    let auto_skip = if segment == "Intro" {
+                        config.auto_skip_intro
+                    } else {
+                        config.auto_skip_credits
+                    };
+                    if auto_skip {
+                        format!("[{}.w.{segment}]={}.M.Skip", &caps["mod"], &caps["act"])
+                    } else {
+                        caps[0].to_owned()
+                    }
+                })
+                .into_owned();
+        }
 
-        FOCUSABILITY_ASSIGNMENT
-            .replace_all(
-                &updated,
-                format!("${{0}}&&t.playbackManager.currentTime()>{MS_PER_SECOND}").as_str(),
-            )
-            .into_owned()
+        if config.skip_button_visible_seconds > 0 {
+            // The button shows at least the hide delay (`floor`), and hides
+            // `SkipButtonVisibleSeconds` before the segment ends; ticks are
+            // 100 ns.
+            let threshold_ticks = i64::from(config.skip_button_visible_seconds) * 10_000_000;
+            let floor_ticks = hide_delay_ms * 10_000;
+            let cutoff = format!(
+                "Math.max(this.currentSegment.StartTicks+{floor_ticks},this.currentSegment.EndTicks-{threshold_ticks})"
+            );
+            updated = SEGMENT_BOUNDS_CHECK
+                .replace_all(&updated, |caps: &regex::Captures<'_>| {
+                    let (check, pos) = (&caps["check"], &caps["pos"]);
+                    format!(
+                        "{check}(this.currentSegment,{pos})?({pos}>={cutoff}&&this.skipElement&&!this.skipElement.classList.contains(\"skip-button-hidden\")&&this.hideSkipButton()):(this.currentSegment=null,this.hideSkipButton())"
+                    )
+                })
+                .into_owned();
+            updated = SHOW_SKIP_BUTTON
+                .replace_all(&updated, |caps: &regex::Captures<'_>| {
+                    format!(
+                        "{}if(this.currentSegment&&this.playbackManager.currentTime(this.player)*1e4>={cutoff})return;",
+                        &caps[0]
+                    )
+                })
+                .into_owned();
+        }
+        updated
     }
 
-    /// The configured `SkipbuttonHideDelay`, or `None` while the Intro Skipper
-    /// is disabled or not opted in (`UseFileTransformationPlugin` off), when
-    /// the upstream callback returns the contents untouched.
-    async fn hide_delay(&self) -> Option<i64> {
+    /// The Intro Skipper's settings, or `None` while it is disabled or not
+    /// opted in (`UseFileTransformationPlugin` off), when the upstream
+    /// callback returns the contents untouched.
+    async fn config(&self) -> Option<SkipButtonConfig> {
         let enabled = self
             .plugins
             .get_plugin(INTRO_SKIPPER_ID)
@@ -815,20 +956,18 @@ impl SkipButtonTransformer {
             .await
             .ok()?;
         let config = serde_json::from_slice::<SkipButtonConfig>(&bytes).unwrap_or_default();
-        config
-            .use_file_transformation_plugin
-            .then_some(config.skipbutton_hide_delay)
+        config.use_file_transformation_plugin.then_some(config)
     }
 }
 
 #[async_trait]
 impl FileTransformer for SkipButtonTransformer {
     async fn transform(&self, _path: &str, contents: &str) -> Option<String> {
-        Some(Self::apply(contents, self.hide_delay().await?))
+        Some(Self::apply(contents, &self.config().await?))
     }
 
     async fn would_transform(&self, _path: &str) -> bool {
-        self.hide_delay().await.is_some()
+        self.config().await.is_some()
     }
 }
 
@@ -1125,36 +1264,173 @@ mod tests {
 
     /// The exact snippet `TimeoutAssignmentPattern` targets in jellyfin-web.
     const TIMEOUT_SNIPPET: &str = "(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),8e3))";
-    /// The exact snippet `TimeoutOsdChangePattern` targets.
-    const OSD_SNIPPET: &str = ":this.hideTimeout||this.hideSkipButton()";
-    /// A snippet `FocusabilityAssignmentPattern` matches.
-    const FOCUS_SNIPPET: &str =
-        "var r=document.activeElement&&o.A.isCurrentlyFocusable(document.activeElement)";
 
+    /// `TestInjector.CurrentJellyfinBundleSnippet` (intro-skipper `e29a760`).
+    const CURRENT_JELLYFIN_BUNDLE_SNIPPET: &str = concat!(
+        "t.prototype.showSkipButton=function(e){var t=this,n=this.skipElement;if(n){var r=document.activeElement&&ye.A.isCurrentlyFocusable(document.activeElement);e.keep||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),8e3))}}",
+        "function onOsdClose(){return this.visible?this.show():this.hideTimeout||this.hideSkipButton()}",
+        "var a=((r={})[i.w.Intro]=o.M.AskToSkip,r[i.w.Outro]=o.M.AskToSkip,r)",
+        "function timeUpdate(){if(this.currentSegment){var e=100;H(this.currentSegment,e)||(this.currentSegment=null,this.hideSkipButton())}}",
+    );
+
+    /// `TestInjector.CreatePluginScope`'s configuration, opted in.
+    fn skip_config(
+        hide_delay: i64,
+        auto_skip_intro: bool,
+        auto_skip_credits: bool,
+        visible_seconds: i32,
+    ) -> SkipButtonConfig {
+        SkipButtonConfig {
+            use_file_transformation_plugin: true,
+            skipbutton_hide_delay: hide_delay,
+            auto_skip_intro,
+            auto_skip_credits,
+            skip_button_visible_seconds: visible_seconds,
+        }
+    }
+
+    /// `FileTransformer_UpdatesCurrentJellyfinBundleShape_ForConfiguredHideDelay`.
     #[test]
-    fn skip_button_patch_replaces_the_hardcoded_timeout() {
-        let input = format!("{TIMEOUT_SNIPPET};{OSD_SNIPPET};{FOCUS_SNIPPET}");
-        let out = SkipButtonTransformer::apply(&input, 5);
-        assert!(
-            out.contains("false||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"),
-            "timeout patch missing: {out}"
+    fn skip_button_hide_delay_updates_the_current_bundle_shape() {
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(5, false, false, 0),
         );
         assert!(
-            out.contains(":false||this.hideTimeout||this.hideSkipButton()"),
-            "osd patch missing: {out}"
+            out.contains("e.keep||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),5000))"),
+            "{out}"
         );
+        assert!(!out.contains("8e3"), "{out}");
+        assert!(!out.contains("e.keep||false||"), "{out}");
+        assert!(out.contains("var r=document.activeElement&&ye.A.isCurrentlyFocusable(document.activeElement)&&t.playbackManager.currentTime()>1000"), "{out}");
+    }
+
+    /// `FileTransformer_UsesMatchedPlaybackReceiver_ForFocusabilityCheck`.
+    #[test]
+    fn skip_button_focus_check_uses_the_matched_receiver() {
+        let bundle = "x.prototype.showSkipButton=function(o){var s=this,n=this.skipElement;if(n){var a=document.activeElement&&fm.A.isCurrentlyFocusable(document.activeElement);return a}}";
+        let out = SkipButtonTransformer::apply(bundle, &skip_config(5, false, false, 0));
+        assert!(out.contains("var a=document.activeElement&&fm.A.isCurrentlyFocusable(document.activeElement)&&s.playbackManager.currentTime()>1000"), "{out}");
+        assert!(!out.contains("t.playbackManager"), "{out}");
+    }
+
+    /// `FileTransformer_DoesNotCrossShowSkipButtonBoundary_ForFocusabilityCheck`.
+    #[test]
+    fn skip_button_focus_check_stays_inside_show_skip_button() {
+        let bundle = concat!(
+            "x.prototype.showSkipButton=function(o){var s=this;return o}",
+            "function later(){var a=document.activeElement&&fm.A.isCurrentlyFocusable(document.activeElement);return a}",
+        );
+        let out = SkipButtonTransformer::apply(bundle, &skip_config(5, false, false, 0));
+        assert!(out.contains("var a=document.activeElement&&fm.A.isCurrentlyFocusable(document.activeElement);return a"), "{out}");
+        assert!(!out.contains("playbackManager.currentTime()"), "{out}");
+    }
+
+    /// The two emulations of .NET pattern features the `regex` crate lacks:
+    /// `\k<button>` refuses a timeout whose receivers differ, and the
+    /// balanced walk finds a check right after the closing brace, retries
+    /// from the next `showSkipButton`, and steps over non-ASCII text.
+    #[test]
+    fn skip_button_emulated_pattern_features_match_as_upstream() {
+        let mixed = "e.keep||(t.hideTimeout=setTimeout(x.hideSkipButton.bind(t),8e3))";
+        let config = skip_config(5, false, false, 0);
+        assert_eq!(SkipButtonTransformer::apply(mixed, &config), mixed);
+
+        let check =
+            "var a=document.activeElement&&fm.A.isCurrentlyFocusable(document.activeElement)";
+        let after_brace = format!("x.showSkipButton=function(o){{var s=this;\"é\"}}{check}");
+        assert_eq!(
+            SkipButtonTransformer::apply(&after_brace, &config),
+            format!("{after_brace}&&s.playbackManager.currentTime()>1000")
+        );
+        let next_head = format!(
+            "x.showSkipButton=function(o){{var s=this}};f();y.showSkipButton=function(p){{var u=this;{check}}}"
+        );
+        let out = SkipButtonTransformer::apply(&next_head, &config);
         assert!(
-            out.contains("&&t.playbackManager.currentTime()>1000"),
-            "focusability patch missing: {out}"
+            out.contains(&format!("{check}&&u.playbackManager.currentTime()>1000}}")),
+            "{out}"
+        );
+        assert!(!out.contains("s.playbackManager"), "{out}");
+    }
+
+    /// `FileTransformer_MakesCurrentJellyfinBundleShapePersistent_ForZeroHideDelay`.
+    #[test]
+    fn skip_button_zero_delay_persists_the_button() {
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(0, false, false, 0),
+        );
+        assert!(out.contains("var r=document.activeElement&&ye.A.isCurrentlyFocusable(document.activeElement)&&t.playbackManager.currentTime()>1000;true"), "{out}");
+        assert!(!out.contains("setTimeout("), "{out}");
+        assert!(!out.contains("hideTimeout||this.hideSkipButton()"), "{out}");
+        assert!(
+            out.contains("return this.visible?this.show():true}"),
+            "{out}"
+        );
+        // `TryGetValidTimeoutMs`: past `int` milliseconds persists too.
+        let out =
+            SkipButtonTransformer::apply(TIMEOUT_SNIPPET, &skip_config(2_147_484, false, false, 0));
+        assert_eq!(out, "true");
+        let out =
+            SkipButtonTransformer::apply(TIMEOUT_SNIPPET, &skip_config(2_147_483, false, false, 0));
+        assert!(out.contains(",2147483000))"), "{out}");
+    }
+
+    /// `FileTransformer_AutoSkipsIntro_WhenConfigured` and
+    /// `FileTransformer_AutoSkipsCredits_WhenConfigured`.
+    #[test]
+    fn skip_button_auto_skip_changes_only_the_configured_default() {
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(8, true, false, 0),
+        );
+        assert!(out.contains("[i.w.Intro]=o.M.Skip"), "{out}");
+        assert!(!out.contains("[i.w.Intro]=o.M.AskToSkip"), "{out}");
+        assert!(out.contains("[i.w.Outro]=o.M.AskToSkip"), "{out}");
+
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(8, false, true, 0),
+        );
+        assert!(out.contains("[i.w.Outro]=o.M.Skip"), "{out}");
+        assert!(!out.contains("[i.w.Outro]=o.M.AskToSkip"), "{out}");
+        assert!(out.contains("[i.w.Intro]=o.M.AskToSkip"), "{out}");
+    }
+
+    /// `FileTransformer_LimitsButtonVisibility_WhenSecondsConfigured`.
+    #[test]
+    fn skip_button_visible_seconds_hide_it_before_the_segment_ends() {
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(8, false, false, 10),
+        );
+        // threshold=10s=100000000 ticks, floor=hideDelay 8s=80000000 ticks
+        let cutoff = "Math.max(this.currentSegment.StartTicks+80000000,this.currentSegment.EndTicks-100000000)";
+        assert!(out.contains(&format!("H(this.currentSegment,e)?(e>={cutoff}&&this.skipElement&&!this.skipElement.classList.contains(\"skip-button-hidden\")&&this.hideSkipButton()):(this.currentSegment=null,this.hideSkipButton())")), "{out}");
+        assert!(out.contains(&format!("showSkipButton=function(e){{if(this.currentSegment&&this.playbackManager.currentTime(this.player)*1e4>={cutoff})return;")), "{out}");
+        assert!(
+            !out.contains("H(this.currentSegment,e)||(this.currentSegment=null"),
+            "{out}"
         );
     }
 
+    /// `FileTransformer_LeavesDefaultsUntouched_WhenFeaturesDisabled`.
     #[test]
-    fn skip_button_zero_delay_persists_the_button() {
-        let out = SkipButtonTransformer::apply(TIMEOUT_SNIPPET, 0);
+    fn skip_button_features_off_leave_the_defaults() {
+        let out = SkipButtonTransformer::apply(
+            CURRENT_JELLYFIN_BUNDLE_SNIPPET,
+            &skip_config(8, false, false, 0),
+        );
+        assert!(out.contains("[i.w.Intro]=o.M.AskToSkip"), "{out}");
+        assert!(out.contains("[i.w.Outro]=o.M.AskToSkip"), "{out}");
         assert!(
-            out.contains("true||(t.hideTimeout=setTimeout(t.hideSkipButton.bind(t),0))"),
-            "persist patch missing: {out}"
+            out.contains("H(this.currentSegment,e)||(this.currentSegment=null"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("if(this.currentSegment&&this.playbackManager.currentTime"),
+            "{out}"
         );
     }
 
@@ -1184,6 +1460,22 @@ mod tests {
             .await
             .expect("patched");
         assert!(out.contains("5000"), "expected patched timeout: {out}");
+
+        // The playback settings are read by their upstream names.
+        let plugins = Arc::new(FakePlugins {
+            ft_config: b"{}".to_vec(),
+            is_config: br#"{"UseFileTransformationPlugin":true,"SkipbuttonHideDelay":8,"AutoSkipIntro":true,"AutoSkipCredits":true,"SkipButtonVisibleSeconds":10}"#.to_vec(),
+            enabled: true,
+        });
+        let out = SkipButtonTransformer::new(plugins)
+            .transform("main.jellyfin.bundle.js", CURRENT_JELLYFIN_BUNDLE_SNIPPET)
+            .await
+            .expect("patched");
+        assert!(
+            out.contains("[i.w.Intro]=o.M.Skip,r[i.w.Outro]=o.M.Skip"),
+            "{out}"
+        );
+        assert!(out.contains("EndTicks-100000000"), "{out}");
     }
 
     /// The bundle's skip-button step would change it only while the Intro

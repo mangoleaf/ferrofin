@@ -154,6 +154,21 @@ compare with.
   mode stops at `HasUncachedAnalysisWork` and nothing is published or
   recorded, so which files exist changes nothing; only the debug line naming a
   missing file is not written.
+- **Playback settings** (ahead of the pin, from `12.0`): `AutoSkipIntro`,
+  `AutoSkipCredits` and `SkipButtonVisibleSeconds`, applied by the skip-button
+  step, whose patterns are 12.0's `Injector` (`40365df` PR 826); the credits
+  offsets and `IncludeCreditsEndOffsetWhenSnapping` (`148e6f6` PR 1169); and
+  `IncludeIntroStartOffsetWhenSnapping` (`e1c9d80`, PR 930's 12.0 form).
+  Introduction takes the intro offsets, Credits the credits ones and the other
+  modes none, and the adjustment hash is 12.0's per mode. A range the offsets
+  consume stores no segment: the analyzer deletes the episode's automatic
+  segment of the mode and records none, and a stored segment whose end is not
+  after its start is left out of reads and the queue and cleaned as stale. The
+  `regex` crate has neither the backreferences of `TimeoutAssignmentPattern`
+  nor the balancing groups of `FocusabilityAssignmentPattern`: the first are
+  compared in code and the second walked brace by brace, matching what
+  upstream's patterns match (implementation only). A consumed range is logged
+  at debug, not as a warning per episode.
 
 ### File Transformation
 - Ferrofin files: `crates/ferrofin-extensions/src/file_transformation.rs`,

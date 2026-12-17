@@ -120,11 +120,19 @@ pub fn decide_update(
     UpdateDecision::Replace
 }
 
-/// `Plugin.GetTimestampsAsync`: per mode, the earliest-starting segment.
+/// `Segment.Valid`: a positive end after the start. Analysis never stores
+/// any other, and reads skip one stored by an older release.
+#[must_use]
+pub fn is_valid(start: f64, end: f64) -> bool {
+    end > 0.0 && end > start
+}
+
+/// `Plugin.GetTimestampsAsync`: per mode, the earliest-starting valid
+/// ([`is_valid`]) segment.
 #[must_use]
 pub fn timestamps(segments: &[StoredSegment]) -> HashMap<AnalysisMode, StoredSegment> {
     let mut by_mode: HashMap<AnalysisMode, StoredSegment> = HashMap::new();
-    for segment in segments {
+    for segment in segments.iter().filter(|s| is_valid(s.start, s.end)) {
         by_mode
             .entry(segment.mode)
             .and_modify(|kept| {
@@ -163,8 +171,8 @@ pub fn segment_mode(kind: MediaSegmentType) -> Option<AnalysisMode> {
     }
 }
 
-/// `SegmentProvider.GetMediaSegments`: in start order, every segment with a
-/// positive end, one per mode except Commercial, as media segments.
+/// `SegmentProvider.GetMediaSegments`: in start order, every valid
+/// ([`is_valid`]) segment, one per mode except Commercial, as media segments.
 #[must_use]
 pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentDto> {
     let mut ordered: Vec<&StoredSegment> = segments.iter().collect();
@@ -174,7 +182,7 @@ pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentD
         .into_iter()
         .filter_map(|segment| {
             let kind = segment_type(segment.mode)?;
-            if segment.end <= 0.0
+            if !is_valid(segment.start, segment.end)
                 || (segment.mode != AnalysisMode::Commercial && !seen.insert(segment.mode))
             {
                 return None;
@@ -269,8 +277,9 @@ pub trait IntroSkipperStore: Send + Sync {
     /// Every stored segment of the item (`GetSegmentsAsync`).
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError>;
 
-    /// Every stored segment of the items, by item, in one read (the segment
-    /// half of `GetSeasonQueueSnapshotAsync`); items without one are absent.
+    /// Every valid ([`is_valid`]) stored segment of the items, by item, in one
+    /// read (the segment half of `GetSeasonQueueSnapshotAsync`); items without
+    /// one are absent.
     async fn segments_of(
         &self,
         item_ids: &[Uuid],
@@ -291,6 +300,11 @@ pub trait IntroSkipperStore: Send + Sync {
         mode: AnalysisMode,
         range: Option<(f64, f64)>,
     ) -> Result<u64, ServiceError>;
+
+    /// Deletes the item's automatic segments of `mode`; user-provided ones
+    /// stay (`DeleteAutomaticTimestampAsync`).
+    async fn delete_automatic(&self, item_id: Uuid, mode: AnalysisMode)
+    -> Result<(), ServiceError>;
 
     /// Deletes every segment of `mode`, on every item (`ResetIntroTimestamps`);
     /// how many went.
@@ -350,7 +364,8 @@ pub trait IntroSkipperStore: Send + Sync {
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic `mode` segments analysed under another
-    /// hash (`CleanStaleAutomaticSegmentsAsync`); user-provided ones stay.
+    /// hash or not valid ([`is_valid`]) (`CleanStaleAutomaticSegmentsAsync`);
+    /// user-provided ones stay.
     async fn clean_stale_automatic(
         &self,
         item_ids: &[Uuid],
@@ -675,7 +690,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
     ) -> Result<HashMap<Uuid, Vec<StoredSegment>>, ServiceError> {
         let mut by_item: HashMap<Uuid, Vec<StoredSegment>> = HashMap::new();
         for segment in &self.lock()?.segments {
-            if item_ids.contains(&segment.item_id) {
+            if item_ids.contains(&segment.item_id) && is_valid(segment.start, segment.end) {
                 by_item
                     .entry(segment.item_id)
                     .or_default()
@@ -725,6 +740,17 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
                 }))
         });
         Ok((before - memory.segments.len()) as u64)
+    }
+
+    async fn delete_automatic(
+        &self,
+        item_id: Uuid,
+        mode: AnalysisMode,
+    ) -> Result<(), ServiceError> {
+        self.lock()?
+            .segments
+            .retain(|s| !(s.item_id == item_id && s.mode == mode && !s.is_user_provided));
+        Ok(())
     }
 
     async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError> {
@@ -846,7 +872,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             !(item_ids.contains(&s.item_id)
                 && s.mode == mode
                 && !s.is_user_provided
-                && s.config_hash != config_hash)
+                && (s.config_hash != config_hash || !is_valid(s.start, s.end)))
         });
         Ok((before - memory.segments.len()) as u64)
     }

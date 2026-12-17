@@ -224,7 +224,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     ) -> Result<HashMap<Uuid, Vec<StoredSegment>>, ServiceError> {
         let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1))
+                 AND "End" > 0 AND "End" > "Start""#
         )))
         .bind(json_ids(item_ids)?)
         .fetch_all(self.db.pool())
@@ -278,6 +279,23 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+
+    async fn delete_automatic(
+        &self,
+        item_id: Uuid,
+        mode: AnalysisMode,
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"DELETE FROM "FerrofinIntroSkipperSegments"
+               WHERE "ItemId" = ?1 AND "Type" = ?2 AND "IsUserProvided" = 0"#,
+        )
+        .bind(item_id.to_string())
+        .bind(mode.value())
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn delete_mode(&self, mode: AnalysisMode) -> Result<u64, ServiceError> {
@@ -461,7 +479,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let result = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
-                 AND "IsUserProvided" = 0 AND "ConfigHash" <> ?3"#,
+                 AND "IsUserProvided" = 0
+                 AND ("ConfigHash" <> ?3 OR "End" <= 0 OR "End" <= "Start")"#,
         )
         .bind(json_ids(item_ids)?)
         .bind(mode.value())
@@ -1108,6 +1127,45 @@ mod tests {
             .unwrap();
         assert_eq!(by_item.len(), 1);
         assert_eq!(by_item[&Uuid::from_u128(1)].len(), 2);
+    }
+
+    /// intro-skipper `e1c9d80`: `DeleteAutomaticTimestampAsync` keeps the
+    /// user's segments; a segment that is not valid (its end not after its
+    /// start, from an older release) is out of the queue snapshot and cleaned
+    /// as stale under any hash.
+    #[tokio::test]
+    async fn automatic_and_invalid_segments_go_alone() {
+        use AnalysisMode::{Commercial, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        store
+            .update_timestamp(seg(1, Commercial, 0.0, 10.0, false))
+            .await
+            .unwrap();
+        store
+            .update_timestamp(seg(1, Commercial, 20.0, 30.0, true))
+            .await
+            .unwrap();
+        store.delete_automatic(one, Commercial).await.unwrap();
+        let remaining = store.segments(one).await.unwrap();
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert!(remaining[0].is_user_provided);
+        assert_eq!((remaining[0].start, remaining[0].end), (20.0, 30.0));
+
+        store
+            .update_timestamp(seg(2, Introduction, 30.0, 30.0, false))
+            .await
+            .unwrap();
+        assert!(store.segments_of(&[two]).await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .clean_stale_automatic(&[two], Introduction, "h1")
+                .await
+                .unwrap(),
+            1
+        );
+        let left = store.segments(two).await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test]

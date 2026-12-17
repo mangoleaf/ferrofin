@@ -103,7 +103,8 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`.
+/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
+/// with the playback settings of `e29a760` where it has them.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -162,7 +163,11 @@ const INTRO_SKIPPER: &[&str] = &[
     "ChapterAnalyzerRecapPattern",
     "ChapterAnalyzerCommercialPattern",
     "IntroEndOffset",
+    "CreditsEndOffset",
+    "IncludeCreditsEndOffsetWhenSnapping",
     "IntroStartOffset",
+    "CreditsStartOffset",
+    "IncludeIntroStartOffsetWhenSnapping",
     "MaximumFingerprintPointDifferences",
     "MaximumTimeSkip",
     "InvertedIndexShift",
@@ -173,6 +178,9 @@ const INTRO_SKIPPER: &[&str] = &[
     "ProcessPriority",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",
+    "AutoSkipIntro",
+    "AutoSkipCredits",
+    "SkipButtonVisibleSeconds",
     "EnableMainMenu",
 ];
 
