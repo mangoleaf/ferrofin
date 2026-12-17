@@ -4329,12 +4329,6 @@ mod tests {
                 .expect("lock")
                 .push(format!("settings {plugin_id}"));
         }
-        async fn create_or_replace_segment(
-            &self,
-            _segment: &ferrofin_model::media_segments::MediaSegmentDto,
-        ) -> Result<(), ferrofin_traits::error::ServiceError> {
-            Ok(())
-        }
         async fn hides_intros(&self, _item_id: uuid::Uuid) -> bool {
             false
         }

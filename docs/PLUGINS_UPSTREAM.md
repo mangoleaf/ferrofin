@@ -41,9 +41,8 @@ compare with.
     `ChromaprintAnalyzer`, `TimeAdjustmentHelper`), `chapter_analyzer.rs`,
     `black_frame.rs` (`BlackFrameAnalyzer`, recaps), `credit_scenes.rs`
     (`CreditsBlackFrameAnalyzer` and `Analyzers/Credits`), `automatic.rs`
-    (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
-    (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
-    test data `testdata/`;
+    (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `platform.rs`
+    (`Helper/OperatingSystem`), test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
     `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
     `fingerprint.rs` (Chromaprint);
@@ -142,6 +141,24 @@ compare with.
     (`TickConversions`). A change answers `202` with
     `SegmentChangeAcceptedResponse` when publishing is skipped
     (`UpdateMediaSegments` off) or fails;
+  - every segment write through the same change path (PR 949, `9c6f278`; the
+    additive `POST` of PR 1067): `POST /MediaSegmentsApi/{itemId}` adds a
+    user's segment beside the mode's others, as the plural `POST` does, so a
+    client posting one row at a time keeps them all (`200`; `NotFound()` for
+    an item that is not an episode or movie, then `400` for bad bounds, then
+    for a type without a mode); `POST /Episode/{Id}/Timestamps` (12.0 removed
+    it later, in PR 953; Ferrofin keeps it) replaces each valid slot's mode
+    with the user's segment, the mode's analysed ones deleted for good
+    (`204`, nothing written for no valid slot); and the disable toggle
+    (`PUT`/`DELETE /Intros/DisabledItems/{ItemId}` and 10.11's
+    `POST /Intros/DisabledEpisodes/Update`) keeps its flag whatever
+    publishing does. Each answers `202` when publishing is skipped or fails,
+    a write that changes nothing (a toggle to the flag the item has, a slot
+    the user's segment already holds) as if applied. The editor's delete
+    keeps what it deleted when deleting the published row fails (`202`
+    `Pending`, no rollback), and `MediaSegmentEditorService` is gone, as in
+    12.0. Publishing an item takes one of 32 locks by its id (12.0's
+    `StripedAsyncLock`), so two publishes of one item never interleave;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -207,10 +224,8 @@ compare with.
     mode's analysed segments and is skipped while a user's segment holds the
     mode, where 12.0's `ReplaceAutoSegmentsAsync` keeps several and skips only
     a find overlapping a user's (an owner question, raised with this port).
-    `POST /MediaSegmentsApi/{itemId}` and `POST /Episode/{Id}/Timestamps`
-    still replace every segment of their type, as 10.11's
-    `MediaSegmentEditorService` did; 12.0 routes them through the same add as
-    the editor (PR 949, `9c6f278`), a follow-up.
+    With no journal, the disable toggle publishes the item just after it
+    stores the flag, not in that write.
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode

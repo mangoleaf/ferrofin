@@ -278,7 +278,9 @@ pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentD
 /// other segment writers (WASM plugins) manage their own rows, so only the
 /// plugin's rows are replaced, with one `replace_producer_segments` call: the
 /// real manager runs it as one transaction (upstream's delete and inserts are
-/// separate), so a failure part-way keeps the previous rows.
+/// separate), so a failure part-way keeps the previous rows. Two refreshes of
+/// one item run one at a time (12.0's `StripedAsyncLock`, 32 stripes), so a
+/// slower one cannot publish what it read before the other's change.
 ///
 /// # Errors
 /// A store or media-segment failure.
@@ -287,6 +289,12 @@ pub async fn refresh(
     media_segments: &dyn MediaSegmentManager,
     item_id: Uuid,
 ) -> Result<(), ServiceError> {
+    static STRIPES: [tokio::sync::Mutex<()>; 32] =
+        [const { tokio::sync::Mutex::const_new(()) }; 32];
+    #[allow(clippy::cast_possible_truncation)]
+    let _stripe = STRIPES[item_id.as_u128() as usize % STRIPES.len()]
+        .lock()
+        .await;
     let segments = store.segments_unless_excluded(item_id).await?;
     media_segments
         .replace_producer_segments(
@@ -388,12 +396,6 @@ pub trait IntroSkipperStore: Send + Sync {
         range: Option<(f64, f64)>,
     ) -> Result<u64, ServiceError>;
 
-    /// Puts back segments [`Self::delete_timestamp`] just deleted, as they
-    /// were but under new row ids, their tombstones gone: the undo of a
-    /// delete whose publishing failed (12.0's restore of the row's snapshot,
-    /// `e19254b`).
-    async fn undelete(&self, segments: &[StoredSegment]) -> Result<(), ServiceError>;
-
     /// Deletes the item's automatic segments of `mode`; user-provided ones
     /// stay (`DeleteAutomaticTimestampAsync`).
     async fn delete_automatic(&self, item_id: Uuid, mode: AnalysisMode)
@@ -426,13 +428,15 @@ pub trait IntroSkipperStore: Send + Sync {
 
     /// Disables an item under `season_id` (a movie under its own id), or
     /// enables it again, under every season (`SetMediaSegmentExcludedAsync`;
-    /// 12.0 keys a disabled item by its id alone).
+    /// 12.0 keys a disabled item by its id alone). Whether the item's flag
+    /// changed: `false` when it was already disabled under some season, or
+    /// already enabled (12.0's `SetItemDisabledCoreAsync`).
     async fn set_excluded(
         &self,
         season_id: Uuid,
         episode_id: Uuid,
         excluded: bool,
-    ) -> Result<(), ServiceError>;
+    ) -> Result<bool, ServiceError>;
 
     /// Every item with a stored segment or tombstone.
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError>;
@@ -615,19 +619,6 @@ pub trait IntroSkipperAnalysis: Send + Sync {
         ))
     }
 
-    /// Publishes a segment entered in the plugin's segment editor under the
-    /// plugin's provider id (`MediaSegmentEditorService.CreateOrReplaceSegmentAsync`):
-    /// a Commercial identical to one already published is skipped; any other
-    /// type replaces the item's segments of that type, whatever their
-    /// provider. Nothing is published for an item that takes no media
-    /// segments (not a video or audio). Edits of one item (`segment.item_id`)
-    /// run one at a time, process-wide; `segment.id` is ignored, as the store
-    /// assigns one.
-    async fn create_or_replace_segment(
-        &self,
-        segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError>;
-
     /// The settings the plugin's routes read. Defaults to the plugin's
     /// defaults, for an analysis with no configuration behind it.
     async fn settings(&self) -> IntroSkipperSettings {
@@ -707,15 +698,6 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
 
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         false
-    }
-
-    async fn create_or_replace_segment(
-        &self,
-        _segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError> {
-        Err(ServiceError::backend(
-            "the intro skipper extension is not attached",
-        ))
     }
 }
 
@@ -952,15 +934,6 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(count)
     }
 
-    async fn undelete(&self, segments: &[StoredSegment]) -> Result<(), ServiceError> {
-        let mut memory = self.lock()?;
-        memory
-            .tombstones
-            .retain(|t| !segments.iter().any(|s| same_range(t, s)));
-        memory.segments.extend_from_slice(segments);
-        Ok(())
-    }
-
     async fn delete_automatic(
         &self,
         item_id: Uuid,
@@ -1033,14 +1006,15 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         season_id: Uuid,
         episode_id: Uuid,
         excluded: bool,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         let mut memory = self.lock()?;
+        let was = memory.disabled.iter().any(|(_, item)| *item == episode_id);
         if excluded {
             memory.disabled.insert((season_id, episode_id));
         } else {
             memory.disabled.retain(|(_, item)| *item != episode_id);
         }
-        Ok(())
+        Ok(was != excluded)
     }
 
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {

@@ -47,7 +47,6 @@ mod black_frame;
 mod chapter_analyzer;
 mod config_hash;
 mod credit_scenes;
-mod editor;
 mod engine;
 mod platform;
 mod queue;
@@ -312,13 +311,6 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
 
     async fn reset_configuration(&self) -> Result<(), ServiceError> {
         DetectSegmentsTask::reset_configuration(self).await
-    }
-
-    async fn create_or_replace_segment(
-        &self,
-        segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError> {
-        editor::create_or_replace_segment(self.media_segments.as_ref(), segment).await
     }
 
     async fn clear_excluded(
