@@ -151,10 +151,23 @@ pub enum QueryShape {
     /// Select `bi."Type", COUNT(*)` grouped by type — the per-type counts in one
     /// query, without materializing every matching row. No `ORDER BY` / paging.
     TypeCounts,
+    /// [`QueryShape::FullRows`] for a page that is counted, or a movie page in
+    /// its default order: when `page_carries_total`, each row also carries,
+    /// in the `PAGE_TOTAL` column, the total [`QueryShape::GroupedCount`]
+    /// counts for the same filter.
+    CountedRows,
     /// Select the columns of `EPISODE_ORDER_SELECT`: the rows and order of
     /// [`QueryShape::FullRows`], with only the columns a season's episode
     /// filter and the aired-order sort read.
     EpisodeOrder,
+}
+
+/// [`push_group_head`]'s representative of a group, for statements built
+/// with `concat!`.
+macro_rules! group_representative {
+    () => {
+        r#"SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep""#
+    };
 }
 
 /// The [`QueryShape::EpisodeOrder`] projection: what `FilterEpisodesBySeason`
@@ -276,18 +289,27 @@ pub(crate) fn build_folder_children_query(
 ///
 /// The returned [`QueryBuilder`] is ready to `.build_query_as()` /
 /// `.build_query_scalar()`. Ordering and paging are appended for
-/// [`QueryShape::FullRows`], [`QueryShape::IdsOnly`],
-/// [`QueryShape::IdAndCleanName`] and [`QueryShape::EpisodeOrder`]; the count
-/// shapes stop after the `WHERE`
+/// [`QueryShape::FullRows`], [`QueryShape::CountedRows`],
+/// [`QueryShape::IdsOnly`], [`QueryShape::IdAndCleanName`] and
+/// [`QueryShape::EpisodeOrder`]; the count shapes stop after the `WHERE`
 /// clause.
 #[must_use]
+#[allow(clippy::too_many_lines)] // every shape's statement, in the statement's order
 pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<Sqlite> {
     if filter.collapse_box_set_items == Some(true)
         && !matches!(shape, QueryShape::Count | QueryShape::TypeCounts)
     {
         return build_box_set_query(filter, shape);
     }
-    let page_movie_keys = shape == QueryShape::FullRows && pages_movie_keys(filter);
+    let page_movie_keys =
+        matches!(shape, QueryShape::FullRows | QueryShape::CountedRows) && pages_movie_keys(filter);
+    // Grouping belongs to the row-returning shapes and to the total that
+    // labels them; see [`QueryShape::Count`] for why the count shapes are out.
+    let groups = !matches!(shape, QueryShape::Count | QueryShape::TypeCounts)
+        && group_by_presentation_unique_key(filter);
+    // A box-set collapse returned above, so these are [`page_carries_total`]'s
+    // grouped pages.
+    let counted_groups = shape == QueryShape::CountedRows && groups && !page_movie_keys;
     let select = match shape {
         // One row per presentation key: the representative's id and sort
         // keys. A single `MIN` makes the bare columns those of its row
@@ -295,12 +317,17 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         // prefix puts the primaries first, so that row is
         // [`push_group_head`]'s representative, read in the grouping pass
         // itself instead of looked up again by id.
-        QueryShape::FullRows if page_movie_keys => {
+        QueryShape::FullRows | QueryShape::CountedRows if page_movie_keys => {
             r#"WITH movie_reps AS MATERIALIZED (
                 SELECT bi."Id", bi."SortName", bi."Name", bi."ProductionYear",
                     MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN '0' ELSE '1' END || bi."Id")"#
         }
-        QueryShape::FullRows => "SELECT bi.*",
+        // [`push_group_head`]'s representatives, listed once for the page
+        // and for its total.
+        QueryShape::CountedRows if counted_groups => {
+            concat!("WITH page_reps AS MATERIALIZED (", group_representative!())
+        }
+        QueryShape::FullRows | QueryShape::CountedRows => "SELECT bi.*",
         QueryShape::IdsOnly => r#"SELECT bi."Id""#,
         QueryShape::IdAndCleanName => r#"SELECT bi."Id", bi."CleanName""#,
         QueryShape::Count | QueryShape::GroupedCount => "SELECT COUNT(*)",
@@ -364,10 +391,6 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         qb.push(r#" FROM "BaseItems" AS bi WHERE "#);
     }
 
-    // Grouping belongs to the row-returning shapes and to the total that
-    // labels them; see [`QueryShape::Count`] for why the count shapes are out.
-    let groups = !matches!(shape, QueryShape::Count | QueryShape::TypeCounts)
-        && group_by_presentation_unique_key(filter);
     if page_movie_keys {
         // The grouping itself, not [`push_group_head`]'s `Id IN (…)` of it.
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
@@ -383,6 +406,17 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
                 SELECT bi."Id", bi."SortName", bi."Name", bi."ProductionYear"
                 FROM (SELECT * FROM movie_reps) AS bi"#,
         );
+    } else if counted_groups {
+        // The groups are counted where they were listed, as on a movie page,
+        // and the page is read as [`push_group_head`] reads it: the caller
+        // sends no second statement to group the same rows again. A group's
+        // representative is one existing row of its own, so the groups number
+        // what [`QueryShape::GroupedCount`] counts.
+        qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
+        append_predicates(&mut qb, filter);
+        qb.push(r#" GROUP BY bi."PresentationUniqueKey") SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS ""#)
+            .push(PAGE_TOTAL)
+            .push(r#"" FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM page_reps)"#);
     } else if groups {
         push_group_head(&mut qb);
         append_predicates(&mut qb, filter);
@@ -399,6 +433,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
             qb.push(r#" GROUP BY bi."Type""#);
         }
         QueryShape::FullRows
+        | QueryShape::CountedRows
         | QueryShape::IdsOnly
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
@@ -419,13 +454,13 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         // keys, `Id` included.
         //
         // The groups are counted where they were built, so the page carries
-        // its own total ([`MOVIE_PAGE_TOTAL`]) and the caller sends no second
+        // its own total ([`PAGE_TOTAL`]) and the caller sends no second
         // statement to group the library again (4.6 ms for the page and its
         // count against 2.6, the statements alone on a copy of the bench
         // corpus database). A group's representative is one existing row, so
         // the groups number what [`QueryShape::GroupedCount`] counts.
         qb.push(r#") SELECT bi.*, (SELECT COUNT(*) FROM movie_reps) AS ""#)
-            .push(MOVIE_PAGE_TOTAL)
+            .push(PAGE_TOTAL)
             .push(
                 r#"" FROM movie_page
                 CROSS JOIN "BaseItems" AS bi ON bi."Id" = movie_page."Id"
@@ -451,9 +486,19 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
 pub(crate) const RESUME_CANDIDATE_TIES: &str =
     r#", bi."TopParentId", bi."Type", bi."IsVirtualItem", bi."DateCreated", bi.rowid"#;
 
-/// The column of a grouped movie page ([`pages_movie_keys`]) that holds the
-/// total [`QueryShape::GroupedCount`] would count for the same filter.
-pub(crate) const MOVIE_PAGE_TOTAL: &str = "MoviePageTotal";
+/// The column of a page that carries its own total ([`page_carries_total`]):
+/// what [`QueryShape::GroupedCount`] would count for the same filter.
+pub(crate) const PAGE_TOTAL: &str = "PageTotal";
+
+/// Whether [`build_query`] carries the page's total ([`PAGE_TOTAL`]) in
+/// [`QueryShape::CountedRows`]: a grouped page lists its groups once, and a
+/// box-set collapse ([`build_box_set_query`]) its collapsed rows, for its
+/// rows and for its total. An ungrouped page outside a box-set collapse
+/// carries none, and the caller counts it in a second statement.
+/// TODO(gl-2156): carry it there too.
+pub(crate) fn page_carries_total(filter: &InternalItemsQuery) -> bool {
+    filter.collapse_box_set_items == Some(true) || group_by_presentation_unique_key(filter)
+}
 
 /// The stored id of the user whose in-progress items are all a resume query
 /// can match, or `None` when it can match others. They are all it can match
@@ -607,10 +652,12 @@ pub(crate) fn pages_movie_keys(filter: &InternalItemsQuery) -> bool {
 /// [`push_group_tail`], alternates whose primary is gone) was represented by
 /// whichever row SQLite scanned first.
 fn push_group_head(qb: &mut QueryBuilder<Sqlite>) {
-    qb.push(r#"bi."Id" IN (SELECT "rep" FROM (SELECT COALESCE(MIN(CASE WHEN "#)
-        .push(r#"bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep" "#)
-        .push(r#"FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
-        .push_bind(PLACEHOLDER_ID);
+    qb.push(concat!(
+        r#"bi."Id" IN (SELECT "rep" FROM ("#,
+        group_representative!(),
+        r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#
+    ))
+    .push_bind(PLACEHOLDER_ID);
 }
 
 /// Closes the subquery [`push_group_head`] opened.
@@ -2217,13 +2264,22 @@ fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryB
         JOIN collapsible_ids c ON c."Id" = links."ChildId") "#,
     );
     qb.push(match shape {
-        QueryShape::FullRows => "SELECT bi.*",
+        QueryShape::FullRows | QueryShape::CountedRows => "SELECT bi.*",
         QueryShape::IdsOnly => r#"SELECT bi."Id""#,
         QueryShape::IdAndCleanName => r#"SELECT bi."Id", bi."CleanName""#,
         QueryShape::GroupedCount => "SELECT COUNT(*)",
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
         QueryShape::Count | QueryShape::TypeCounts => unreachable!("raw count shapes do not group"),
     });
+    if shape == QueryShape::CountedRows {
+        // [`QueryShape::GroupedCount`]'s count, in the page statement: the
+        // candidates are grouped and linked once, for the page and its total.
+        qb.push(
+            r#", (SELECT COUNT(*) FROM "BaseItems" bi WHERE bi."Id" IN (SELECT "Id" FROM collapsed_ids)"#,
+        );
+        append_name_ranges(&mut qb, filter);
+        qb.push(r#") AS ""#).push(PAGE_TOTAL).push(r#"""#);
+    }
     qb.push(r#" FROM "BaseItems" bi WHERE bi."Id" IN (SELECT "Id" FROM collapsed_ids)"#);
     append_name_ranges(&mut qb, filter);
     if shape != QueryShape::GroupedCount {
@@ -4657,6 +4713,7 @@ mod tests {
     /// the listings holding such a playlist carry the predicate.
     #[rstest::rstest]
     #[case::page(QueryShape::FullRows)]
+    #[case::counted(QueryShape::CountedRows)]
     #[case::count(QueryShape::GroupedCount)]
     #[tokio::test]
     async fn excluding_hidden_playlists_keeps_the_listing_plan(#[case] shape: QueryShape) {
@@ -5165,6 +5222,7 @@ mod tests {
         };
         for shape in [
             QueryShape::FullRows,
+            QueryShape::CountedRows,
             QueryShape::IdsOnly,
             QueryShape::IdAndCleanName,
             QueryShape::GroupedCount,
