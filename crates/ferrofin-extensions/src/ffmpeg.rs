@@ -216,6 +216,14 @@ pub trait FfmpegService: Send + Sync {
     /// `ProbeAudioDurationAsync`: the first audio stream's duration, seconds.
     async fn probe_audio_duration(&self, path: &str, options: ProcessOptions) -> Option<f64>;
 
+    /// `FindAudioStreamSelectionAsync`'s probe: the audio streams of `path`,
+    /// or `None` when ffprobe failed or listed none.
+    async fn probe_audio_streams(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<AudioStream>>;
+
     /// `CheckFFmpegVersionAsync`: whether this ffmpeg can fingerprint, with
     /// each check's output.
     async fn check(&self) -> FfmpegCheck;
@@ -265,6 +273,19 @@ pub trait FfmpegService: Send + Sync {
         end: f64,
         options: ProcessOptions,
     ) -> Result<Vec<KeyframeVisual>, String>;
+}
+
+/// An audio stream as ffprobe lists it for the fingerprint's stream choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStream {
+    /// Its index in the file, as `-map 0:{index}` names it.
+    pub index: u32,
+    /// Its channel count, 0 when ffprobe gives none.
+    pub channels: i32,
+    /// Its `language` tag, trimmed.
+    pub language: Option<String>,
+    /// Whether it has the default disposition.
+    pub default: bool,
 }
 
 /// A black stretch `blackdetect` reported (`BlackInterval`), seconds.
@@ -441,6 +462,38 @@ impl FfmpegService for Ffmpeg {
         )
         .ok()?;
         parse_audio_duration(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    async fn probe_audio_streams(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<AudioStream>> {
+        let out = output(
+            &self.ffprobe,
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,channels:stream_tags=language:stream_disposition=default",
+                "-of",
+                "json",
+                path,
+            ],
+            options,
+        )
+        .await
+        .inspect_err(|err| {
+            tracing::debug!(
+                %err,
+                path = %ferrofin_util::source_url::redact_url(path),
+                "intro skipper: audio stream probe failed"
+            );
+        })
+        .ok()?;
+        parse_audio_streams(&out.stdout)
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -870,6 +923,33 @@ pub(crate) async fn black_then_white_clip(
     path
 }
 
+/// `FindAudioStreamSelectionAsync`'s read of ffprobe's JSON: each stream with
+/// a whole `index`, its `channels` (0 when missing), `language` tag and
+/// default disposition; `None` for unreadable JSON, no `streams` or none.
+fn parse_audio_streams(json: &[u8]) -> Option<Vec<AudioStream>> {
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let streams: Vec<AudioStream> = value
+        .get("streams")?
+        .as_array()?
+        .iter()
+        .filter_map(|stream| {
+            let int = |value: Option<&serde_json::Value>| value?.as_i64();
+            Some(AudioStream {
+                index: u32::try_from(int(stream.get("index"))?).ok()?,
+                channels: int(stream.get("channels"))
+                    .and_then(|channels| i32::try_from(channels).ok())
+                    .unwrap_or(0),
+                language: stream
+                    .pointer("/tags/language")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|language| language.trim().to_owned()),
+                default: int(stream.pointer("/disposition/default")) == Some(1),
+            })
+        })
+        .collect();
+    (!streams.is_empty()).then_some(streams)
+}
+
 /// A canned [`FfmpegService`] for tests, counting its detections.
 #[cfg(test)]
 #[derive(Debug, Default)]
@@ -897,6 +977,8 @@ pub(crate) struct FakeFfmpeg {
     pub fail_keyframe_scan: bool,
     /// It has the `chromaprint` muxer: the capability check passes.
     pub chromaprint: bool,
+    /// The audio stream probe's streams (`None`: the probe fails).
+    pub audio_streams: Option<Vec<AudioStream>>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -959,6 +1041,15 @@ impl FfmpegService for FakeFfmpeg {
     async fn probe_audio_duration(&self, path: &str, options: ProcessOptions) -> Option<f64> {
         self.record(("probe", path, 0.0, 0.0, 0, options));
         self.audio_duration
+    }
+
+    async fn probe_audio_streams(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<AudioStream>> {
+        self.record(("audio_streams", path, 0.0, 0.0, 0, options));
+        self.audio_streams.clone()
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -1057,6 +1148,41 @@ mod tests {
     #[case("bogus", 10)]
     fn priority_classes_map_to_dotnet_nice_values(#[case] priority: &str, #[case] nice: i32) {
         assert_eq!(ProcessOptions::new(priority, 0).priority.nice(), nice);
+    }
+
+    /// `FindAudioStreamSelectionAsync`'s read of ffprobe's JSON (as ffprobe
+    /// 7.1 prints `stream=index,channels:stream_tags=language:
+    /// stream_disposition=default`): a stream without a whole index is
+    /// skipped, missing channels are 0, a tag is trimmed; nothing listed, or
+    /// unreadable JSON, is a failed probe.
+    #[test]
+    fn audio_streams_read_as_find_audio_stream_selection_reads_them() {
+        let json = br#"{
+            "programs": [],
+            "streams": [
+                {"index": 1, "channels": 2, "disposition": {"default": 1}, "tags": {"language": " eng "}},
+                {"index": 2, "channels": 6, "disposition": {"default": 0}, "tags": {"language": "ger"}},
+                {"index": 3, "disposition": {"default": 0}},
+                {"index": "4", "channels": 2}
+            ]
+        }"#;
+        let stream = |index, channels, language: Option<&str>, default| AudioStream {
+            index,
+            channels,
+            language: language.map(str::to_owned),
+            default,
+        };
+        assert_eq!(
+            parse_audio_streams(json),
+            Some(vec![
+                stream(1, 2, Some("eng"), true),
+                stream(2, 6, Some("ger"), false),
+                stream(3, 0, None, false),
+            ])
+        );
+        assert_eq!(parse_audio_streams(br#"{"streams": []}"#), None);
+        assert_eq!(parse_audio_streams(b"{}"), None);
+        assert_eq!(parse_audio_streams(b""), None);
     }
 
     #[test]

@@ -88,7 +88,8 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 }
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
-/// `ExclusionList`s as `<string>` entries, enums by name, a double.
+/// `ExclusionList`s as `<string>` entries, enums by name, a double; with the
+/// audio stream settings `12.0` adds (PR 879).
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -105,6 +106,8 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
+  <PreferredAudioLanguage>jpn</PreferredAudioLanguage>
+  <PreferAudioStreamWithMostChannels>false</PreferAudioStreamWithMostChannels>
 </PluginConfiguration>"#;
 
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
@@ -172,6 +175,8 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");
+    assert_eq!(intro["PreferredAudioLanguage"], "jpn");
+    assert_eq!(intro["PreferAudioStreamWithMostChannels"], false);
     assert_eq!(
         intro["ScanCredits"], true,
         "a member left out keeps its default"

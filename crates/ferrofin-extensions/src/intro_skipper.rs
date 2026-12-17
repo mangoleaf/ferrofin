@@ -18,7 +18,7 @@
 //! analyzers that do not need one.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -42,6 +42,7 @@ use uuid::Uuid;
 use crate::ffmpeg::{FfmpegService, ProcessOptions};
 use crate::fingerprint::Fingerprinter;
 
+mod audio_stream;
 mod automatic;
 mod black_frame;
 mod chapter_analyzer;
@@ -622,6 +623,14 @@ pub struct IntroSkipperConfig {
     pub process_threads: i32,
     /// Probe the audio-stream duration for credits fingerprinting.
     pub probe_audio_duration: bool,
+    /// The language tag of the audio stream Chromaprint fingerprints; with
+    /// no stream in it, or empty, the stream selection policy below picks
+    /// among all of them (`PreferredAudioLanguage`, PR 879).
+    pub preferred_audio_language: String,
+    /// Fingerprint the stream ffmpeg would pick (the default-disposition
+    /// stream, then the most channels, then the lowest index); off, the
+    /// lowest index (`PreferAudioStreamWithMostChannels`, PR 879, PR 1109).
+    pub prefer_audio_stream_with_most_channels: bool,
     /// Detection-cache compression (`NoCompression`/`Fastest`/`Optimal`/`SmallestSize`).
     pub cache_compression_level: String,
 
@@ -717,6 +726,8 @@ impl Default for IntroSkipperConfig {
             process_priority: "BelowNormal".to_owned(),
             process_threads: 0,
             probe_audio_duration: false,
+            preferred_audio_language: String::new(),
+            prefer_audio_stream_with_most_channels: true,
             cache_compression_level: "Optimal".to_owned(),
             // Advanced matching
             maximum_fingerprint_point_differences: 6,
@@ -1258,37 +1269,59 @@ impl DetectSegmentsTask {
             .join(format!("{id}.{}.{start:.0}-{end:.0}.fp", mode_tag(mode)))
     }
 
-    /// Fingerprints an episode window, through its cache file when
-    /// `CacheFingerprints`. Keyed by the item, the mode and the window in
-    /// whole seconds, without `ConfigHasher.DetectionCache`'s hash: the
-    /// settings it folds in (`AnalysisPercent`, `AnalysisLengthLimit`, the
-    /// credits maxima, `ProbeAudioDuration`) change a print by moving its
-    /// window — except by less than half a second (an audio stream barely
-    /// shorter than the container, a file replaced by one of nearly the same
-    /// length), when the old print is reused with its times off by that much.
-    /// Re-keying would re-fingerprint every library once for that exactness.
+    /// Fingerprints an episode window from the item's audio stream
+    /// ([`audio_stream::resolve`]), through its cache file when
+    /// `CacheFingerprints`.
+    ///
+    /// A print is keyed by the item, the mode and the window in whole
+    /// seconds, and holds its stream ([`decode_print`]); like 12.0's since PR
+    /// 971 it carries no settings hash: the settings `DetectionCache` folded
+    /// in (`AnalysisPercent`, `AnalysisLengthLimit`, the credits maxima,
+    /// `ProbeAudioDuration`) change a print by moving its window — except by
+    /// less than half a second (an audio stream barely shorter than the
+    /// container, a file replaced by one of nearly the same length), when the
+    /// old print is reused with its times off by that much. A recap reads and
+    /// writes the introduction's print, the same window (PR 954); one an older
+    /// version cached under the recap's own key is copied under the shared
+    /// key when read, and stays.
     async fn fingerprint_cached(
         &self,
-        entry: &queue::QueuedEpisode,
+        item: &engine::Item,
         (start, end): (f64, f64),
         mode: AnalysisMode,
         fingerprinter: &dyn Fingerprinter,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<u32>, String> {
-        let cache = self.print_path(entry.episode_id, start, end, mode);
-        if config.cache_fingerprints
-            && let Ok(bytes) = tokio::fs::read(&cache).await
-            && let Some(points) = decode_points(&bytes)
-        {
-            return Ok(points);
-        }
+        let entry = &item.entry;
         let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let selection = audio_stream::resolve(
+            &item.audio_stream,
+            self.ffmpeg.as_ref(),
+            &entry.path,
+            config,
+            options,
+        )
+        .await;
+        let cache_mode = fingerprint_cache_mode(mode);
+        let cache = self.print_path(entry.episode_id, start, end, cache_mode);
+        if config.cache_fingerprints {
+            if let Some(points) = read_print(&cache, selection).await {
+                return Ok(points);
+            }
+            let own = self.print_path(entry.episode_id, start, end, mode);
+            if cache_mode != mode
+                && let Some(points) = read_print(&own, selection).await
+            {
+                let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
+                return Ok(points);
+            }
+        }
         let points = fingerprinter
-            .fingerprint(&entry.path, start, end, options)
+            .fingerprint(&entry.path, start, end, selection.stream, options)
             .await?;
         if config.cache_fingerprints {
             let _ = tokio::fs::create_dir_all(self.cache_dir.resolve()).await;
-            let _ = tokio::fs::write(&cache, encode_points(&points)).await;
+            let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
         }
         Ok(points)
     }
@@ -1625,6 +1658,54 @@ fn encode_points(points: &[u32]) -> Vec<u8> {
     bytes
 }
 
+/// `QueuedEpisode.FingerprintCacheMode`: a recap fingerprints the opening
+/// window an introduction does, so both read and write one print (PR 954).
+fn fingerprint_cache_mode(mode: AnalysisMode) -> AnalysisMode {
+    match mode {
+        AnalysisMode::Recap => AnalysisMode::Introduction,
+        other => other,
+    }
+}
+
+/// The header of a cached print of a stream other than ffmpeg's own pick
+/// (12.0's `stream-index=N` variant), before the stream's index and a line
+/// feed. A print of ffmpeg's pick has none, as every print cached before
+/// stream selection, all of which hold ffmpeg's pick.
+const PRINT_STREAM_HEADER: &[u8] = b"stream-index=";
+
+/// A print's cache file: its points, after [`PRINT_STREAM_HEADER`] when the
+/// selection maps a stream other than ffmpeg's pick.
+fn encode_print(selection: audio_stream::AudioStreamSelection, points: &[u32]) -> Vec<u8> {
+    let mut bytes = selection.cached_stream().map_or_else(Vec::new, |stream| {
+        [PRINT_STREAM_HEADER, format!("{stream}\n").as_bytes()].concat()
+    });
+    bytes.extend(encode_points(points));
+    bytes
+}
+
+/// A print's cache file: the stream it names (`None` for ffmpeg's own pick)
+/// and its points; `None` for a file that is neither, a header that does not
+/// read included.
+fn decode_print(bytes: &[u8]) -> Option<(Option<u32>, Vec<u32>)> {
+    let Some(rest) = bytes.strip_prefix(PRINT_STREAM_HEADER) else {
+        return Some((None, decode_points(bytes)?));
+    };
+    let line = rest.iter().position(|&b| b == b'\n')?;
+    let stream = std::str::from_utf8(&rest[..line]).ok()?.parse().ok()?;
+    Some((Some(stream), decode_points(&rest[line + 1..])?))
+}
+
+/// The cached print at `path` when it holds `selection`'s stream: a print of
+/// another stream is not this item's audio (`IsStreamScopedDetectionCacheHashFor`,
+/// PR 971), and the next print replaces it.
+async fn read_print(
+    path: &Path,
+    selection: audio_stream::AudioStreamSelection,
+) -> Option<Vec<u32>> {
+    let (stream, points) = decode_print(&tokio::fs::read(path).await.ok()?)?;
+    (stream == selection.cached_stream()).then_some(points)
+}
+
 /// Decodes cached little-endian bytes back into fingerprint points.
 fn decode_points(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
@@ -1684,6 +1765,29 @@ mod tests {
         assert_eq!(decode_points(&[1, 2, 3]), None); // not a multiple of 4
     }
 
+    /// A cached print names its stream unless it is ffmpeg's pick, as every
+    /// print before stream selection; a header that does not read is no print.
+    #[rstest::rstest]
+    #[case::ffmpegs_pick(&[1, 0, 0, 0], Some((None, vec![1])))]
+    #[case::a_stream(b"stream-index=12\n\x02\0\0\0", Some((Some(12), vec![2])))]
+    #[case::a_bad_index(b"stream-index=1x\n\x02\0\0\0", None)]
+    #[case::no_line_feed(b"stream-index=12\x02\0\0\0", None)]
+    #[case::a_header_alone(b"stream-index=12\n", None)]
+    #[case::torn_points(&[1, 0, 0], None)]
+    fn cached_prints_decode_with_their_stream(
+        #[case] bytes: &[u8],
+        #[case] expected: Option<(Option<u32>, Vec<u32>)>,
+    ) {
+        assert_eq!(decode_print(bytes), expected);
+        if let Some((stream, points)) = expected {
+            let selection = audio_stream::AudioStreamSelection {
+                stream,
+                ffmpeg_pick: stream.is_none(),
+            };
+            assert_eq!(encode_print(selection, &points), bytes);
+        }
+    }
+
     #[rstest]
     #[case(AnalysisMode::Introduction, "intro2")]
     #[case(AnalysisMode::Credits, "credits3")]
@@ -1738,6 +1842,7 @@ mod tests {
             path: &str,
             _start: f64,
             _end: f64,
+            _stream: Option<u32>,
             _options: ProcessOptions,
         ) -> Result<Vec<u32>, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -2281,8 +2386,8 @@ mod tests {
                 .erase_cache(None, Some(WireMode::Recap))
                 .await
                 .expect("recap"),
-            2,
-            "both episodes' recap prints"
+            0,
+            "a recap reads the introduction's print (PR 954): it caches none of its own"
         );
         h.task.erase_cache(None, None).await.expect("all");
         assert!(cache_files(&h, EP_A).is_empty() && cache_files(&h, EP_B).is_empty());
@@ -3840,6 +3945,74 @@ mod tests {
         );
     }
 
+    /// B15 (PR 879): with `PreferredAudioLanguage`, every print maps the
+    /// stream in that language, an English stereo one beside a German 5.1;
+    /// without one, a print takes ffmpeg's own pick, unmapped (the 5.1: no
+    /// stream has the default disposition). The print of the English stream
+    /// is not reused for ffmpeg's pick.
+    #[tokio::test]
+    async fn a_preferred_language_fingerprints_its_stream() {
+        /// The harness's prints, recording the stream each one maps.
+        struct Recording(Arc<dyn Fingerprinter>, std::sync::Mutex<Vec<Option<u32>>>);
+        #[async_trait]
+        impl Fingerprinter for Recording {
+            async fn fingerprint(
+                &self,
+                path: &str,
+                start: f64,
+                end: f64,
+                stream: Option<u32>,
+                options: ProcessOptions,
+            ) -> Result<Vec<u32>, String> {
+                self.1.lock().expect("streams").push(stream);
+                self.0.fingerprint(path, start, end, stream, options).await
+            }
+        }
+
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let recording = Arc::new(Recording(
+            h.task.fingerprinter.clone().expect("fingerprinter"),
+            std::sync::Mutex::default(),
+        ));
+        let two_tracks = |config: &str| DetectSegmentsTask {
+            fingerprinter: Some(Arc::clone(&recording) as Arc<dyn Fingerprinter>),
+            ffmpeg: Arc::new(crate::ffmpeg::FakeFfmpeg {
+                chromaprint: true,
+                audio_streams: Some(vec![
+                    crate::ffmpeg::AudioStream {
+                        index: 1,
+                        channels: 2,
+                        language: Some("eng".to_owned()),
+                        default: false,
+                    },
+                    crate::ffmpeg::AudioStream {
+                        index: 2,
+                        channels: 6,
+                        language: Some("ger".to_owned()),
+                        default: false,
+                    },
+                ]),
+                ..crate::ffmpeg::FakeFfmpeg::default()
+            }),
+            ..configured(&h, config)
+        };
+        let streams = || std::mem::take(&mut *recording.1.lock().expect("streams"));
+        two_tracks(r#"{"PreferredAudioLanguage":"eng"}"#)
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        // Each episode's intro and credits windows; a recap reads the intro's.
+        assert_eq!(streams(), [Some(1); 4]);
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+
+        // The English prints are not reused for ffmpeg's pick.
+        two_tracks("{}")
+            .execute(&TaskProgress::default())
+            .await
+            .expect("re-analyse");
+        assert_eq!(streams(), [None; 4]);
+    }
+
     #[tokio::test]
     async fn a_rerun_reuses_the_fingerprint_cache() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -4508,6 +4681,7 @@ mod tests {
             path: &str,
             start: f64,
             end: f64,
+            stream: Option<u32>,
             options: ProcessOptions,
         ) -> Result<Vec<u32>, String> {
             let hold = self.hold.lock().expect("hold").take();
@@ -4515,7 +4689,9 @@ mod tests {
                 entered.notify_one();
                 release.notified().await;
             }
-            self.inner.fingerprint(path, start, end, options).await
+            self.inner
+                .fingerprint(path, start, end, stream, options)
+                .await
         }
     }
 

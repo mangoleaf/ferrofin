@@ -73,9 +73,24 @@ compare with.
   Silence and BlackInterval cache keys. 12.0's later hash changes arrive with the
   features they describe: the credits pass (which freezes Credits' `prefer`,
   `pct` and `minRegion` at the defaults and moves to `bflegacy`/`bfVersion=3`),
-  Recap's `v3` with its sting end and cold-open tokens, the audio stream choice,
-  subtitles, the chapter source, season overrides, per-mode playback offsets
-  and the newer detection-cache versions. Each ffmpeg filter scan names its
+  Recap's `v3` with its sting end and cold-open tokens, subtitles, the chapter
+  source, season overrides, per-mode playback offsets and the newer
+  detection-cache versions. Chromaprint's stream choice and comparison
+  (`3cf972c` PR 879, `74f266a` PR 1090's probe memo, `be5fd4f` PR 1109,
+  `00b719a` PR 904, `d6a1fe8` PR 924, `dc6cd8c` PR 954, `5aec532` PR 971,
+  `52daa3a`, `d2d1566` PR 1048, `4b0a17f` PR 1129, `577bcc1` PR 1130,
+  `3614650` PR 1161, `1380a65` and `f011738`, over the comparison of
+  `680feadb` PR 953 they build on): `PreferredAudioLanguage` and
+  `PreferAudioStreamWithMostChannels` choose the stream a print maps, ffprobe
+  listing a file's streams once a pass and only when a setting is not its
+  default; the Introduction, Credits and Recap hashes carry the choice
+  (`audioLanguage`, `audioMostChannels`, `audioRank`); a recap reads the
+  introduction's print; credits match at least `MinimumCreditsDuration`; two
+  runs of 8 s or more on one alignment join across a gap of up to half the
+  shorter one, except in recaps; a shifted alignment compares its whole
+  overlap; the pair is picked by its left range, the first on a tie; and a
+  point lasts 1365/11025 s. A region discarded for exceeding the maximum is
+  logged at `debug`. Each ffmpeg filter scan names its
   `blackframe`, `showinfo` or `metadata` instance with a token drawn per scan
   and reads only that instance's lines, and `blackdetect` intervals are clipped
   to the probed range, in media time, when read (`d920687`, `abca8ef`). A
@@ -111,7 +126,23 @@ compare with.
     so a hash only has to agree with Ferrofin's own.
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
-    when neither exists.
+    when neither exists. `fpcalc` cannot choose a stream, so with the fallback
+    a mapped stream's intro window is decoded to a WAV first, as a credits
+    window is.
+  - **Cached prints and their stream:** a print is one file per window that
+    names the stream it maps: nothing for ffmpeg's own pick, which every print
+    cached before stream selection holds, `stream-index=N` before the points
+    otherwise (upstream's `audio-stream-v1|…` row hashes). Ferrofin never
+    cached 12.0's channels-only pick (PR 879 before PR 1109), so a print of
+    ffmpeg's pick needs no `defaultVariantIsUnambiguous` guard: one made under
+    a language that selects ffmpeg's pick is read for the default settings
+    too, where upstream fingerprints again. A recap caches no print of its own
+    (PR 954), so erasing the Recap cache leaves the shared print and erasing
+    the Introduction cache removes it, as upstream's shared row. The settings
+    page vendored at the pin has no field for the two stream settings; 12.0's
+    page brings them with the pin (gl-2131), and until then they are set
+    through the plugin configuration API or come across with an adopted
+    `IntroSkipper.xml`.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
     hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
     12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a

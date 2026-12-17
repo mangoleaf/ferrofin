@@ -64,11 +64,12 @@ pub(super) fn analysis(
 ) -> String {
     let (m, a) = (mode_name(mode), action_name(action));
     let fingerprint = format!(
-        "|fpbits={}|skip={}|shift={}|chromaprint={}",
+        "|fpbits={}|skip={}|shift={}|chromaprint={}{}",
         c.maximum_fingerprint_point_differences,
         c.maximum_time_skip,
         c.inverted_index_shift,
-        b(ffmpeg_valid)
+        b(ffmpeg_valid),
+        chromaprint_stream(c),
     );
     let input = match mode {
         AnalysisMode::Introduction => format!(
@@ -84,8 +85,11 @@ pub(super) fn analysis(
             c.maximum_intro_duration,
             adjustment(c),
         ),
-        // v3 with `minRegion` (PR 948): Chromaprint's minimum shared region
-        // for credits is `MinimumIntroDuration`, so it re-analyses credits.
+        // v3 with `minRegion` (PR 948). Chromaprint's minimum shared region
+        // for credits is `MinimumCreditsDuration` (`52daa3a`), already in
+        // `min`; the token still carries `MinimumIntroDuration`, as upstream's
+        // did until the credits pass froze it at the default's 15 (`9696ff5`,
+        // PR 1102, gl-2126).
         AnalysisMode::Credits => format!(
             "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
              |pct={}|maxCredits={}|maxMovie={}|probe={}\
@@ -161,6 +165,29 @@ pub(super) fn analysis(
         ),
     };
     hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `ConfigHasher.NormalizeAudioLanguage`: trimmed and lower-cased, so the
+/// stream choice and the hash read a language the same way.
+pub(super) fn normalize_audio_language(language: &str) -> String {
+    language.trim().to_lowercase()
+}
+
+/// `ConfigHasher.ChromaprintStreamToken` (PR 879, PR 1109): the settings that
+/// choose the audio stream the Chromaprint modes fingerprint. With a language
+/// under the most-channels policy, the stream is ranked as ffmpeg ranks it and
+/// mapped (`|audioRank=ffmpeg`).
+fn chromaprint_stream(c: &IntroSkipperConfig) -> String {
+    let language = normalize_audio_language(&c.preferred_audio_language);
+    let rank = if !language.is_empty() && c.prefer_audio_stream_with_most_channels {
+        "|audioRank=ffmpeg"
+    } else {
+        ""
+    };
+    format!(
+        "|audioLanguage={language}|audioMostChannels={}{rank}",
+        b(c.prefer_audio_stream_with_most_channels)
+    )
 }
 
 /// `ConfigHasher.AdjustmentHash`: the time-adjustment settings every mode
@@ -283,8 +310,10 @@ mod tests {
     }
 
     /// `TestAnalysisConfigHash` (PR 947/948): the settings named for one mode
-    /// that change another's result. `MinimumIntroDuration` is Chromaprint's
-    /// minimum region for credits too (recaps use a card's fixed 3 s), and
+    /// that change another's hash. The Credits hash still carries
+    /// `MinimumIntroDuration` as `minRegion`, though Chromaprint's credits
+    /// minimum is `MinimumCreditsDuration` since `52daa3a`: upstream's kept it
+    /// until `9696ff5` froze it (gl-2126). Recaps use a card's fixed 3 s, and
     /// `AnimePreviewFromCreditsEnd` writes Preview segments while credits are
     /// analysed.
     #[rstest::rstest]
@@ -411,9 +440,33 @@ mod tests {
     #[test]
     fn the_changed_default_hashes_are_pinned() {
         let c = IntroSkipperConfig::default();
+        // The Chromaprint modes carry the audio stream choice (PR 879).
+        assert_eq!(
+            default_action(&c, AnalysisMode::Introduction),
+            "ECFDD7E82ADEAC7C"
+        );
         assert_eq!(
             default_action(&c, AnalysisMode::Credits),
-            "58A153124FEB51D9"
+            "EE60C8491A285343"
+        );
+        assert_eq!(default_action(&c, AnalysisMode::Recap), "5199B2CA40323660");
+        // A preferred language adds the ffmpeg ranking token (PR 1109).
+        let english = IntroSkipperConfig {
+            preferred_audio_language: "eng".to_owned(),
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&english, AnalysisMode::Introduction),
+            "EAEFDE0120317D09"
+        );
+        // The token's text, as 12.0 writes it.
+        assert_eq!(
+            chromaprint_stream(&c),
+            "|audioLanguage=|audioMostChannels=True"
+        );
+        assert_eq!(
+            chromaprint_stream(&english),
+            "|audioLanguage=eng|audioMostChannels=True|audioRank=ffmpeg"
         );
         assert_eq!(
             default_action(&c, AnalysisMode::Preview),
@@ -423,6 +476,38 @@ mod tests {
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
+        );
+    }
+
+    /// `TestConfigHasher`'s stream selection cases (PR 879, PR 1109): the
+    /// language and the policy change every Chromaprint mode's hash, a
+    /// language is read trimmed and in any case, and the chapter-only modes
+    /// never read either.
+    #[rstest::rstest]
+    #[case::introduction(AnalysisMode::Introduction, true)]
+    #[case::credits(AnalysisMode::Credits, true)]
+    #[case::recap(AnalysisMode::Recap, true)]
+    #[case::preview(AnalysisMode::Preview, false)]
+    #[case::commercial(AnalysisMode::Commercial, false)]
+    fn the_audio_stream_choice_changes_the_chromaprint_modes(
+        #[case] mode: AnalysisMode,
+        #[case] changes: bool,
+    ) {
+        let config = |language: &str, most_channels| IntroSkipperConfig {
+            preferred_audio_language: language.to_owned(),
+            prefer_audio_stream_with_most_channels: most_channels,
+            ..IntroSkipperConfig::default()
+        };
+        let hash = |c: &IntroSkipperConfig| default_action(c, mode);
+        let defaults = hash(&config("", true));
+        assert_eq!(defaults != hash(&config("eng", true)), changes);
+        assert_eq!(defaults != hash(&config("", false)), changes);
+        assert_eq!(hash(&config("eng", true)), hash(&config(" ENG ", true)));
+        // The ranking token joins only a language under the most-channels
+        // policy, so a language under the lowest-index policy hashes apart.
+        assert_eq!(
+            hash(&config("eng", false)) != hash(&config("", false)),
+            changes
         );
     }
 

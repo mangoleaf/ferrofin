@@ -26,12 +26,14 @@ use crate::ffmpeg::{self, ProcessOptions};
 #[async_trait]
 pub trait Fingerprinter: Send + Sync {
     /// Fingerprints `[start, end]` seconds of `path` into Chromaprint points, or
-    /// an error string on any spawn/parse failure.
+    /// an error string on any spawn/parse failure. `stream` maps that audio
+    /// stream (`-map 0:{stream}?`); `None` takes ffmpeg's own pick.
     async fn fingerprint(
         &self,
         path: &str,
         start: f64,
         end: f64,
+        stream: Option<u32>,
         options: ProcessOptions,
     ) -> Result<Vec<u32>, String>;
 
@@ -138,9 +140,13 @@ impl Fingerprinter for ChromaprintFingerprinter {
         path: &str,
         start: f64,
         end: f64,
+        stream: Option<u32>,
         options: ProcessOptions,
     ) -> Result<Vec<u32>, String> {
         let length = (end - start).max(1.0).ceil();
+        // `-map 0:{index}?`, after the input, as upstream maps the stream.
+        let map = stream.map(|index| format!("0:{index}?"));
+        let map: Vec<&str> = map.iter().flat_map(|map| ["-map", map.as_str()]).collect();
         if self.ffmpeg_chromaprint {
             // One pass: ffmpeg seeks, decodes and fingerprints the window, and
             // writes the raw points (little-endian u32) to stdout. No temp WAV,
@@ -149,26 +155,13 @@ impl Fingerprinter for ChromaprintFingerprinter {
             // of exactly the window and a stereo downmix (Chromaprint mixes to
             // mono itself; feeding it mono changes the points).
             let (from, to) = (start.to_string(), (end - start).to_string());
-            let out = ffmpeg::ffmpeg(
-                &self.ffmpeg,
-                &[
-                    "-ss",
-                    &from,
-                    "-i",
-                    path,
-                    "-to",
-                    &to,
-                    "-ac",
-                    "2",
-                    "-f",
-                    "chromaprint",
-                    "-fp_format",
-                    "raw",
-                    "-",
-                ],
-                options,
-            )
-            .await?;
+            let args = [
+                &["-ss", &from, "-i", path, "-to", &to][..],
+                &map,
+                &["-ac", "2", "-f", "chromaprint", "-fp_format", "raw", "-"],
+            ]
+            .concat();
+            let out = ffmpeg::ffmpeg(&self.ffmpeg, &args, options).await?;
             // Upstream reads whatever was written; an empty or torn print is
             // the failure (with ffmpeg's own words, when it had any).
             return parse_raw_points(&out.stdout).map_err(|err| {
@@ -179,8 +172,10 @@ impl Fingerprinter for ChromaprintFingerprinter {
         let Some(fpcalc) = &self.fpcalc else {
             return Err("no Chromaprint backend".to_owned());
         };
-        if start <= 0.0 {
-            // Intro window: fpcalc reads the file directly, limited by -length.
+        if start <= 0.0 && stream.is_none() {
+            // Intro window of ffmpeg's pick: fpcalc reads the file directly,
+            // limited by -length. fpcalc cannot choose a stream, so a mapped
+            // one is decoded like a credits window.
             fpcalc_points(
                 fpcalc,
                 &["-raw", "-length", &format!("{length:.0}"), path],
@@ -188,7 +183,8 @@ impl Fingerprinter for ChromaprintFingerprinter {
             )
             .await
         } else {
-            // Credits window: decode [start, end] to a temp WAV, then fingerprint.
+            // Credits window, or a mapped stream: decode [start, end] to a
+            // temp WAV, then fingerprint.
             let mut builder = tempfile::Builder::new();
             builder.prefix("ferrofin-fp-").suffix(".wav");
             let tmp = match &self.scratch_dir {
@@ -202,33 +198,20 @@ impl Fingerprinter for ChromaprintFingerprinter {
             }
             .map_err(|e| format!("temp wav: {e}"))?;
             let tmp_path = tmp.path().to_string_lossy().into_owned();
-            run_ffmpeg(
-                &self.ffmpeg,
+            let (from, duration) = (format!("{start}"), format!("{}", end - start));
+            let args = [
+                &["-y", "-ss", &from, "-t", &duration, "-i", path][..],
+                &map,
                 &[
-                    "-y",
-                    "-ss",
-                    &format!("{start}"),
-                    "-t",
-                    &format!("{}", end - start),
-                    "-i",
-                    path,
-                    "-ac",
-                    "1",
+                    "-ac", "1",
                     // Chromaprint resamples to 11025 Hz mono internally, so
                     // decoding at that rate loses nothing and cuts the
                     // intermediate WAV ~4× (a 480 s window: ~42 MB → ~10 MB).
-                    "-ar",
-                    "11025",
-                    "-vn",
-                    "-sn",
-                    "-dn",
-                    "-f",
-                    "wav",
-                    &tmp_path,
+                    "-ar", "11025", "-vn", "-sn", "-dn", "-f", "wav", &tmp_path,
                 ],
-                options,
-            )
-            .await?;
+            ]
+            .concat();
+            run_ffmpeg(&self.ffmpeg, &args, options).await?;
             // `-length` is required here too: fpcalc's default analysis length
             // is 120 s, which silently truncated the credits window to its
             // first two minutes — usually the final scene, not the credits —
@@ -616,9 +599,15 @@ echo "FINGERPRINT=1,2,3""#
         };
         assert_eq!(fp.backend(), "ffmpeg -f chromaprint");
         assert_eq!(
-            fp.fingerprint("/media/a.mkv", 1500.0, 1800.0, ProcessOptions::default())
-                .await
-                .expect("fp"),
+            fp.fingerprint(
+                "/media/a.mkv",
+                1500.0,
+                1800.0,
+                None,
+                ProcessOptions::default()
+            )
+            .await
+            .expect("fp"),
             vec![1, 2]
         );
 
@@ -626,7 +615,7 @@ echo "FINGERPRINT=1,2,3""#
         let fp = fallback(&fpcalc, &ffmpeg);
         assert_eq!(fp.backend(), "fpcalc");
         assert_eq!(
-            fp.fingerprint("/media/a.mkv", 0.0, 90.0, ProcessOptions::default())
+            fp.fingerprint("/media/a.mkv", 0.0, 90.0, None, ProcessOptions::default())
                 .await
                 .expect("fp"),
             vec![1, 2, 3]
@@ -638,9 +627,15 @@ echo "FINGERPRINT=1,2,3""#
         // whole — not truncated to fpcalc's 120 s default, which used to gut
         // credits detection.
         assert_eq!(
-            fp.fingerprint("/media/a.mkv", 1500.0, 1800.0, ProcessOptions::default())
-                .await
-                .expect("fp"),
+            fp.fingerprint(
+                "/media/a.mkv",
+                1500.0,
+                1800.0,
+                None,
+                ProcessOptions::default()
+            )
+            .await
+            .expect("fp"),
             vec![1, 2, 3]
         );
         assert!(dir.path().join("ffmpeg-ran").exists());
@@ -650,7 +645,13 @@ echo "FINGERPRINT=1,2,3""#
         // yields it (chromaprint 1.5.1 on any window that reaches end-of-stream).
         assert_eq!(
             fallback(&fpcalc_eof, &ffmpeg)
-                .fingerprint("/media/a.mkv", 1500.0, 1800.0, ProcessOptions::default())
+                .fingerprint(
+                    "/media/a.mkv",
+                    1500.0,
+                    1800.0,
+                    None,
+                    ProcessOptions::default()
+                )
                 .await
                 .expect("fp"),
             vec![1, 2, 3]
@@ -659,7 +660,13 @@ echo "FINGERPRINT=1,2,3""#
         // A failing decode fails the fingerprint rather than fingerprinting junk.
         assert!(
             fallback(&fpcalc, &broken_ffmpeg)
-                .fingerprint("/media/a.mkv", 1500.0, 1800.0, ProcessOptions::default())
+                .fingerprint(
+                    "/media/a.mkv",
+                    1500.0,
+                    1800.0,
+                    None,
+                    ProcessOptions::default()
+                )
                 .await
                 .is_err()
         );
@@ -677,9 +684,15 @@ echo "FINGERPRINT=1,2,3""#
             ),
         );
         let fp = fallback(&fpcalc, &ffmpeg_probe).with_scratch_dir(scratch.clone());
-        fp.fingerprint("/media/a.mkv", 1500.0, 1800.0, ProcessOptions::default())
-            .await
-            .expect("fp");
+        fp.fingerprint(
+            "/media/a.mkv",
+            1500.0,
+            1800.0,
+            None,
+            ProcessOptions::default(),
+        )
+        .await
+        .expect("fp");
         let wav = std::fs::read_to_string(dir.path().join("wav-path")).expect("wav path");
         assert!(
             std::path::Path::new(wav.trim()).starts_with(&scratch),
@@ -692,5 +705,63 @@ echo "FINGERPRINT=1,2,3""#
                 .is_none(),
             "the intermediate WAV is cleaned up"
         );
+
+        // A chosen audio stream is mapped after the input (PR 879), by the
+        // muxer and by the fallback's decode alike; fpcalc cannot choose a
+        // stream, so an intro window of one is decoded first too.
+        let args = |name: &str| {
+            std::fs::read_to_string(dir.path().join(name))
+                .expect("args")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let recording = |name: &str, out: &str| {
+            stub(
+                dir.path(),
+                name,
+                &format!(r#"echo "$@" > {root}/{name}.args; {out}"#),
+            )
+        };
+        let muxer = ChromaprintFingerprinter {
+            fpcalc: None,
+            ffmpeg: recording("ffmpeg-map", r"printf '\001\000\000\000'"),
+            ffmpeg_chromaprint: true,
+            scratch_dir: None,
+        };
+        assert_eq!(
+            muxer
+                .fingerprint(
+                    "/media/a.mkv",
+                    0.0,
+                    90.0,
+                    Some(2),
+                    ProcessOptions::default()
+                )
+                .await
+                .expect("fp"),
+            vec![1]
+        );
+        let muxer_args = args("ffmpeg-map.args");
+        let after_input = muxer_args.iter().position(|a| a == "/media/a.mkv");
+        let map = muxer_args.iter().position(|a| a == "-map");
+        assert!(map > after_input, "{muxer_args:?}");
+        assert_eq!(muxer_args[map.expect("-map") + 1], "0:2?");
+        let fp = fallback(&fpcalc, &recording("ffmpeg-wav", ""));
+        fp.fingerprint(
+            "/media/a.mkv",
+            0.0,
+            90.0,
+            Some(1),
+            ProcessOptions::default(),
+        )
+        .await
+        .expect("fp");
+        let decode = args("ffmpeg-wav.args");
+        assert!(
+            decode.windows(2).any(|w| w == ["-map", "0:1?"]),
+            "{decode:?}"
+        );
+        assert_eq!(length(), "90");
     }
 }

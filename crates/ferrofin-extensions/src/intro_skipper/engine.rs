@@ -11,8 +11,8 @@
 //! under the configuration hash, and the season's segments are published.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use ferrofin_chromaprint::{AnalysisMode as PrintMode, CompareConfig, TimeRange, compare_episodes};
@@ -25,6 +25,7 @@ use ferrofin_util::change_watch::Watch;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
 
+use super::audio_stream::AudioStreamSelection;
 use super::queue::{Category, Queue, QueuedEpisode};
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
 use crate::ffmpeg::ProcessOptions;
@@ -66,6 +67,10 @@ pub(super) struct Item {
     states: [EpisodeState; 5],
     /// The hash the current mode is analysed under (`AnalysisConfigHash`).
     config_hash: String,
+    /// The audio stream its fingerprints take, once probed this pass
+    /// (`EpisodeProbeMemo`, PR 1090): every mode of the pass reads one
+    /// probe, and a failed probe keeps nothing, so the next one probes again.
+    pub audio_stream: OnceLock<AudioStreamSelection>,
 }
 
 impl Item {
@@ -74,6 +79,7 @@ impl Item {
             entry,
             states: [EpisodeState::NotAnalyzed; 5],
             config_hash: String::new(),
+            audio_stream: OnceLock::new(),
         }
     }
 
@@ -467,20 +473,49 @@ fn maximum_duration(entry: &QueuedEpisode, mode: Mode, c: &IntroSkipperConfig) -
 }
 
 /// The comparison settings (`GetMinimumRegionDuration`: a recap card's 3 s,
-/// otherwise `MinimumIntroDuration` — for credits too, as upstream). `None`
-/// when nothing can match: upstream rejects a point whose differing bits
-/// exceed `MaximumFingerprintPointDifferences`, so a negative one rejects all.
+/// `MinimumCreditsDuration` for credits (`52daa3a`), otherwise
+/// `MinimumIntroDuration`). `None` when nothing can match: upstream rejects a
+/// point whose differing bits exceed `MaximumFingerprintPointDifferences`, so
+/// a negative one rejects all.
 fn compare_config(c: &IntroSkipperConfig, mode: Mode) -> Option<CompareConfig> {
     Some(CompareConfig {
         inverted_index_shift: c.inverted_index_shift,
         max_bit_diff: u32::try_from(c.maximum_fingerprint_point_differences).ok()?,
         max_time_skip: c.maximum_time_skip,
-        min_region_duration: if mode == Mode::Recap {
-            RECAP_CARD_MINIMUM
-        } else {
-            f64::from(c.minimum_intro_duration)
+        min_region_duration: match mode {
+            Mode::Recap => RECAP_CARD_MINIMUM,
+            Mode::Credits => f64::from(c.minimum_credits_duration),
+            _ => f64::from(c.minimum_intro_duration),
         },
+        max_intro_duration: f64::from(c.maximum_intro_duration),
     })
+}
+
+/// Whether a comparison found no region, or one longer than the mode's
+/// maximum. A real region discarded for its length is logged, so an overlong
+/// opening is not taken for a failed match (PR 1048).
+fn rejected(
+    mode: Mode,
+    items: &[Item],
+    (lhs, rhs): (usize, usize),
+    region: TimeRange,
+    maximum: f64,
+) -> bool {
+    if region.end <= 0.0 {
+        return true;
+    }
+    let too_long = region.duration() > maximum;
+    if too_long {
+        tracing::debug!(
+            ?mode,
+            item_id = %items[rhs].entry.episode_id,
+            compared_with = %items[lhs].entry.episode_id,
+            duration = region.duration(),
+            maximum,
+            "intro skipper: discarding the shared region: it exceeds the maximum"
+        );
+    }
+    too_long
 }
 
 /// `TimeAdjustmentHelper`'s nearest-candidate pick.
@@ -1048,7 +1083,7 @@ impl DetectSegmentsTask {
                     continue;
                 };
                 let maximum = maximum_duration(&items[remaining].entry, mode, config);
-                if rhs.end <= 0.0 || rhs.duration() > maximum {
+                if rejected(mode, items, (current, remaining), rhs, maximum) {
                     continue;
                 }
                 // A shared recap card is the recap's start; its end is the
@@ -1117,7 +1152,7 @@ impl DetectSegmentsTask {
             let item = &items[index];
             let fingerprint = match item.fingerprint_range(mode) {
                 Some((start, end)) => self
-                    .fingerprint_cached(&item.entry, (start, end), print, fingerprinter, config)
+                    .fingerprint_cached(item, (start, end), print, fingerprinter, config)
                     .await
                     .unwrap_or_else(|err| {
                         // Upstream's FingerprintException message, never ffmpeg's
@@ -1283,7 +1318,11 @@ impl DetectSegmentsTask {
     }
 
     /// `HasCachedFingerprint`: with `CacheFingerprints`, the window's print is
-    /// on disk.
+    /// on disk, under the key it shares (a recap's is the introduction's) or
+    /// one an older version wrote under its own (PR 954). A print of any
+    /// stream counts: whether it is still the item's audio is decided when it
+    /// is read, and a mismatch costs one fresh print, not the item's place in
+    /// the comparison (PR 971).
     async fn has_cached_print(&self, item: &Item, mode: Mode, config: &IntroSkipperConfig) -> bool {
         let (Some((start, end)), Some(print)) = (item.fingerprint_range(mode), print_mode(mode))
         else {
@@ -1292,9 +1331,11 @@ impl DetectSegmentsTask {
         if !config.cache_fingerprints {
             return false;
         }
-        tokio::fs::try_exists(self.print_path(item.entry.episode_id, start, end, print))
-            .await
-            .unwrap_or(false)
+        let exists =
+            |key| tokio::fs::try_exists(self.print_path(item.entry.episode_id, start, end, key));
+        let shared = super::fingerprint_cache_mode(print);
+        exists(shared).await.unwrap_or(false)
+            || (shared != print && exists(print).await.unwrap_or(false))
     }
 }
 
@@ -1418,10 +1459,12 @@ mod tests {
         let entry = entry(1);
         assert_eq!(maximum_duration(&entry, Mode::Credits, &cfg()), 449.0);
         assert_eq!(maximum_duration(&entry, Mode::Introduction, &cfg()), 120.0);
-        // Credits take MinimumIntroDuration as their minimum match, as upstream.
+        // `GetMinimumRegionDuration` (`52daa3a`): credits match at least
+        // MinimumCreditsDuration, intros MinimumIntroDuration, recaps a card.
         let c = IntroSkipperConfig {
             minimum_intro_duration: 15,
             minimum_credits_duration: 40,
+            maximum_intro_duration: 90,
             ..cfg()
         };
         let min = |mode| {
@@ -1429,8 +1472,16 @@ mod tests {
                 .expect("comparable")
                 .min_region_duration
         };
-        assert_eq!(min(Mode::Credits), 15.0);
+        assert_eq!(min(Mode::Introduction), 15.0);
+        assert_eq!(min(Mode::Credits), 40.0);
         assert_eq!(min(Mode::Recap), 3.0);
+        // A joined intro run stays within MaximumIntroDuration (PR 1129).
+        assert_eq!(
+            compare_config(&c, Mode::Introduction)
+                .expect("comparable")
+                .max_intro_duration,
+            90.0
+        );
         // A negative MaximumFingerprintPointDifferences rejects every point.
         let none = IntroSkipperConfig {
             maximum_fingerprint_point_differences: -1,
@@ -1897,5 +1948,141 @@ mod tests {
         let a = adjust_times(&c, 1800.0, &[], (10.0, 50.0));
         assert_eq!((a.end, a.window), (49.0, Some((44.0, 51.0))));
         assert_eq!(adjust_times(&c, 1800.0, &[], (10.0, 1799.0)).window, None);
+    }
+
+    /// A print canned for every window, recording the stream each call maps.
+    #[derive(Default)]
+    struct Canned {
+        streams: std::sync::Mutex<Vec<Option<u32>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fingerprinter for Canned {
+        async fn fingerprint(
+            &self,
+            _path: &str,
+            _start: f64,
+            _end: f64,
+            stream: Option<u32>,
+            _options: ProcessOptions,
+        ) -> Result<Vec<u32>, String> {
+            self.streams.lock().expect("streams").push(stream);
+            Ok(vec![7, 8, 9])
+        }
+    }
+
+    /// `TestCacheOperations`' fingerprint cases: a print older than stream
+    /// selection is ffmpeg's pick, read while that is the stream (PR 904, PR
+    /// 924), also for a language on that stream; another stream's print is
+    /// not reused (PR 971); a recap reads the introduction's print, and one an
+    /// older version cached under the recap's own key, which it copies under
+    /// the shared key (PR 954); and any print of the window keeps an item in
+    /// the comparison, one of another window none.
+    #[tokio::test]
+    async fn cached_prints_follow_the_stream_and_share_the_opening() {
+        use crate::ffmpeg::{AudioStream, FakeFfmpeg};
+        use crate::intro_skipper::tests::{TWO_EPISODES, harness};
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let stream = |index, channels, language: &str, default| AudioStream {
+            index,
+            channels,
+            language: Some(language.to_owned()),
+            default,
+        };
+        let task = DetectSegmentsTask {
+            // ffmpeg's pick is the default English stereo stream.
+            ffmpeg: Arc::new(FakeFfmpeg {
+                audio_streams: Some(vec![stream(1, 2, "eng", true), stream(2, 6, "ger", false)]),
+                ..FakeFfmpeg::default()
+            }),
+            ..h.task.clone()
+        };
+        let canned = Canned::default();
+        let calls = || std::mem::take(&mut *canned.streams.lock().expect("streams"));
+        let language = |language: &str| IntroSkipperConfig {
+            preferred_audio_language: language.to_owned(),
+            ..cfg()
+        };
+        let (old, new) = (entry(1), entry(2));
+        let dir = task.cache_dir.resolve();
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        let print = |id, mode| task.print_path(id, 0.0, 450.0, mode);
+        // Raw points, as every version before stream selection wrote them.
+        std::fs::write(
+            print(old.episode_id, PrintMode::Introduction),
+            [1u8, 0, 0, 0],
+        )
+        .expect("seed");
+        std::fs::write(print(new.episode_id, PrintMode::Recap), [2u8, 0, 0, 0]).expect("seed");
+
+        let read = |entry: &QueuedEpisode, mode, config: IntroSkipperConfig| {
+            let (task, canned) = (&task, &canned);
+            let item = Item::new(entry.clone());
+            async move {
+                task.fingerprint_cached(&item, (0.0, 450.0), mode, canned, &config)
+                    .await
+                    .expect("print")
+            }
+        };
+        assert_eq!(read(&old, PrintMode::Introduction, cfg()).await, [1]);
+        assert_eq!(read(&old, PrintMode::Recap, cfg()).await, [1]);
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("eng")).await,
+            [1]
+        );
+        assert_eq!(calls(), []);
+
+        // The German stream is not ffmpeg's pick: mapped, and cached as its own.
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("ger")).await,
+            [7, 8, 9]
+        );
+        assert_eq!(
+            read(&old, PrintMode::Introduction, language("ger")).await,
+            [7, 8, 9]
+        );
+        assert_eq!(calls(), [Some(2)]);
+        // …so ffmpeg's pick is fingerprinted again, unmapped.
+        assert_eq!(read(&old, PrintMode::Introduction, cfg()).await, [7, 8, 9]);
+        assert_eq!(calls(), [None]);
+
+        // A recap print an older version cached under its own key.
+        let item = Item::new(new.clone());
+        assert!(task.has_cached_print(&item, Mode::Recap, &cfg()).await);
+        assert!(
+            !task
+                .has_cached_print(&item, Mode::Introduction, &cfg())
+                .await
+        );
+        assert_eq!(read(&new, PrintMode::Recap, cfg()).await, [2]);
+        assert_eq!(read(&new, PrintMode::Introduction, cfg()).await, [2]);
+        assert_eq!(calls(), []);
+        assert!(
+            task.has_cached_print(&item, Mode::Introduction, &cfg())
+                .await
+        );
+
+        // A print of any stream keeps an item in the comparison; one of
+        // another window does not, nor anything without CacheFingerprints.
+        let german = Item::new(old.clone());
+        assert!(task.has_cached_print(&german, Mode::Recap, &cfg()).await);
+        let longer = Item::new(QueuedEpisode {
+            intro_fingerprint_end: 900.0,
+            ..old.clone()
+        });
+        assert!(
+            !task
+                .has_cached_print(&longer, Mode::Introduction, &cfg())
+                .await
+        );
+        let uncached = IntroSkipperConfig {
+            cache_fingerprints: false,
+            ..cfg()
+        };
+        assert!(
+            !task
+                .has_cached_print(&german, Mode::Introduction, &uncached)
+                .await
+        );
     }
 }
