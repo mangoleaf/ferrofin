@@ -806,6 +806,14 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
         "/JavaScriptInjector/private.js",
         "javascript-injector",
     ),
+    // Intro Skipper 12.0's routes outside the contract (see
+    // handlers::intro_skipper). Upstream's `DisabledItems` GET names the
+    // segment `{SeasonId}`; the router binds one name per path.
+    ("get", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("put", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
+    ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),
@@ -823,10 +831,6 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/sso/admin/links", "sso"),
     ("post", "/sso/admin/links", "sso"),
     ("delete", "/sso/admin/links", "sso"),
-    // Intro Skipper 12.0's troubleshooting routes outside the contract (see
-    // handlers::intro_skipper).
-    ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
-    ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
 ];
 
 /// Every path a handler registers that is neither a contract route nor in

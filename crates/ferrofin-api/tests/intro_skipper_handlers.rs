@@ -113,6 +113,20 @@ impl MediaSegmentManager for MemSegments {
             .map(|(_, s)| s.clone())
             .collect())
     }
+    async fn get_producer_segments(
+        &self,
+        item_id: Uuid,
+        provider: &str,
+    ) -> Result<Vec<MediaSegmentDto>, ServiceError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, s)| p == provider && s.item_id == item_id)
+            .map(|(_, s)| s.clone())
+            .collect())
+    }
     async fn has_segments(&self, item_id: Uuid) -> Result<bool, ServiceError> {
         Ok(self
             .rows
@@ -282,8 +296,19 @@ fn build_app_as(
     config: Arc<MemConfig>,
     auth: Arc<dyn ferrofin_traits::net::AuthService>,
 ) -> AppState {
+    build_app_over(Arc::new(FakeLibrary), segments, tasks, config, auth)
+}
+
+/// [`build_app_as`] over the library the caller gives.
+fn build_app_over(
+    library: Arc<dyn ferrofin_traits::library::LibraryManager>,
+    segments: Arc<MemSegments>,
+    tasks: Arc<MemTasks>,
+    config: Arc<MemConfig>,
+    auth: Arc<dyn ferrofin_traits::net::AuthService>,
+) -> AppState {
     AppState::new(
-        Arc::new(FakeLibrary),
+        library,
         Arc::new(FakeUsers),
         Arc::new(FakeUserViews),
         Arc::new(FakeUserData),
@@ -753,6 +778,261 @@ async fn disabled_episodes_list_the_seasons_exclusions() {
     assert_eq!(body, "[]");
 }
 
+/// A library holding a season with two episodes, and a movie:
+/// `(state, published rows, series, season, [a, b], movie)`.
+fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
+    use ferrofin_model::data::BaseItemKind;
+    let seg = Arc::new(MemSegments::default());
+    let (series, season, movie) = (
+        Uuid::from_u128(0x70),
+        Uuid::from_u128(0x71),
+        Uuid::from_u128(0x74),
+    );
+    let episodes = [Uuid::from_u128(0x72), Uuid::from_u128(0x73)];
+    let item = |id: Uuid, kind: BaseItemKind| {
+        ferrofin_api::test_support::minimal_base_item(
+            id,
+            "item",
+            kind.stored_type_name().expect("stored name"),
+        )
+    };
+    let mut items: Vec<_> = episodes
+        .iter()
+        .map(|&id| {
+            let mut episode = item(id, BaseItemKind::Episode);
+            episode.season_id = Some(season.to_string());
+            episode
+        })
+        .collect();
+    items.push(item(season, BaseItemKind::Season));
+    items.push(item(movie, BaseItemKind::Movie));
+    let app = build_app_over(
+        Arc::new(ferrofin_api::test_support::ItemsLibrary(items)),
+        seg.clone(),
+        Arc::new(MemTasks {
+            running: false,
+            started: Mutex::new(Vec::new()),
+        }),
+        Arc::new(MemConfig::default()),
+        Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
+    );
+    (app, seg, series, season, episodes, movie)
+}
+
+/// The plugin's published rows of `item`, as `(type, start ticks)`.
+fn published(seg: &MemSegments, item: Uuid) -> Vec<(MediaSegmentType, i64)> {
+    let mut rows: Vec<_> = seg
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, s)| *p == ferrofin_traits::intro_skipper::provider_id() && s.item_id == item)
+        .map(|(_, s)| (s.type_, s.start_ticks))
+        .collect();
+    rows.sort_by_key(|row| row.1);
+    rows
+}
+
+/// B17 (12.0's store `1390a29`, PR 1091): a user's segment is still served
+/// while its episode is disabled, and survives a mode erase and a season
+/// erase; the erased mode is analysed again.
+#[tokio::test]
+async fn user_segments_survive_disabling_and_erases() {
+    let (app, seg, series, season, [a, b], _) = with_season();
+    let user = ferrofin_traits::intro_skipper::StoredSegment {
+        is_user_provided: true,
+        ..stored(a, Mode::Introduction, 0.0, 30.0)
+    };
+    for segment in [
+        user.clone(),
+        stored(a, Mode::Credits, 900.0, 960.0),
+        stored(b, Mode::Introduction, 10.0, 40.0),
+    ] {
+        app.intro_skipper.update_timestamp(segment).await.unwrap();
+    }
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .await
+        .unwrap();
+
+    let (status, _) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Intros/DisabledItems/{a}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        published(&seg, a),
+        [(MediaSegmentType::Intro, 0)],
+        "only the user's segment is served while disabled"
+    );
+
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/Intros/EraseTimestamps?mode=Introduction",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left = app.intro_skipper.segments(b).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    let rows = published(&seg, b);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(
+        published(&seg, a),
+        [(MediaSegmentType::Intro, 0)],
+        "the kept segment is published again"
+    );
+    let analysed = app.intro_skipper.season_states(season).await.unwrap();
+    assert!(
+        analysed[&Mode::Introduction].episode_ids.is_empty(),
+        "the erased mode is analysed again"
+    );
+
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Intros/Show/{series}/{season}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(app.intro_skipper.segments(a).await.unwrap(), [user]);
+
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Intros/DisabledItems/{a}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(published(&seg, a), [(MediaSegmentType::Intro, 0)]);
+    let (_, body) = send(
+        app.clone(),
+        "GET",
+        &format!("/Episode/{a}/IntroSkipperSegments"),
+        "",
+    )
+    .await;
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["Introduction"]["End"], 30.0, "{body}");
+}
+
+/// B18/B23: 12.0's `DisabledItems` routes and 10.11's `DisabledEpisodes`
+/// routes read and write the same exclusions; a disabled episode's automatic
+/// segments are withheld until it is enabled again.
+#[tokio::test]
+async fn disabled_items_and_disabled_episodes_share_one_state() {
+    let (app, seg, _, season, [a, b], movie) = with_season();
+    for item in [a, b, movie] {
+        app.intro_skipper
+            .update_timestamp(stored(item, Mode::Credits, 900.0, 960.0))
+            .await
+            .unwrap();
+    }
+    let get = |path: String| {
+        let app = app.clone();
+        async move { send(app, "GET", &path, "").await.1 }
+    };
+    assert_eq!(get(format!("/Intros/DisabledItems/{season}")).await, "[]");
+
+    // Disabled through the new route, read through both.
+    let (status, _) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Intros/DisabledItems/{a}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let listed = format!(r#"["{}"]"#, a.simple());
+    assert_eq!(get(format!("/Intros/DisabledItems/{season}")).await, listed);
+    assert_eq!(
+        get(format!("/Intros/DisabledEpisodes/{season}")).await,
+        listed
+    );
+    let rows = published(&seg, a);
+    assert!(rows.is_empty(), "automatic rows are withheld: {rows:?}");
+
+    // Disabled through the old route, read through the new one; a repeat is
+    // still a success.
+    for _ in 0..2 {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            "/Intros/DisabledEpisodes/Update",
+            &format!(r#"{{"SeasonId":"{season}","EpisodeId":"{b}","Disabled":true}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let both = format!(r#"["{}","{}"]"#, a.simple(), b.simple());
+    assert_eq!(get(format!("/Intros/DisabledItems/{season}")).await, both);
+
+    // Enabled through each route, read through the other.
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Intros/DisabledItems/{b}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/Intros/DisabledEpisodes/Update",
+        &format!(r#"{{"SeasonId":"{season}","EpisodeId":"{a}","Disabled":false}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get(format!("/Intros/DisabledEpisodes/{season}")).await,
+        "[]"
+    );
+    assert_eq!(
+        published(&seg, a),
+        [(MediaSegmentType::Outro, 9_000_000_000)],
+        "enabled again without re-analysis"
+    );
+
+    // A movie is its own season.
+    let (status, _) = send(
+        app.clone(),
+        "PUT",
+        &format!("/Intros/DisabledItems/{movie}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get(format!("/Intros/DisabledItems/{movie}")).await,
+        format!(r#"["{}"]"#, movie.simple())
+    );
+
+    // Only an episode or a movie can be disabled; an unknown season lists none.
+    for id in [season, Uuid::from_u128(0x7f)] {
+        for method in ["PUT", "DELETE"] {
+            let (status, _) = send(
+                app.clone(),
+                method,
+                &format!("/Intros/DisabledItems/{id}"),
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {id}");
+        }
+    }
+    assert_eq!(
+        get(format!("/Intros/DisabledItems/{}", Uuid::from_u128(0x7f))).await,
+        "[]"
+    );
+}
+
 /// `RebuildDatabaseAsync` keeps only valid segments; the editor's create needs
 /// `providerId`, its delete `itemId` + `type`; a Commercial delete without a
 /// published match is a 404.
@@ -807,6 +1087,52 @@ async fn editor_and_rebuild_routes_validate_like_upstream() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// 12.0's `8d2b7a5`: the editor's delete of another provider's segment
+/// deletes only it; the plugin's own segment of the same bounds and its
+/// analysis stay.
+#[tokio::test]
+async fn deleting_another_providers_segment_keeps_the_plugins() {
+    let (seg, app) = state();
+    let (item, season) = (Uuid::from_u128(0x55), Uuid::from_u128(0x56));
+    let row = |id: u128| MediaSegmentDto {
+        id: Uuid::from_u128(id),
+        item_id: item,
+        type_: MediaSegmentType::Intro,
+        start_ticks: 0,
+        end_ticks: 300_000_000,
+    };
+    seg.rows.lock().unwrap().extend([
+        ("Other".to_owned(), row(0x57)),
+        (ferrofin_traits::intro_skipper::provider_id(), row(0x58)),
+    ]);
+    app.intro_skipper
+        .update_timestamp(stored(item, Mode::Introduction, 0.0, 30.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Introduction, &[item], "h")
+        .await
+        .unwrap();
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!(
+            "/MediaSegmentsApi/{}?itemId={item}&type=Intro",
+            row(0x57).id
+        ),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(published(&seg, item), [(MediaSegmentType::Intro, 0)]);
+    assert_eq!(seg.rows.lock().unwrap().len(), 1, "the other row went");
+    assert_eq!(app.intro_skipper.segments(item).await.unwrap().len(), 1);
+    assert_eq!(
+        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        std::collections::HashSet::from([item])
+    );
 }
 
 /// Upstream binds `UpdateAnalyzerActionsRequest` through the MVC binder: an
@@ -931,6 +1257,9 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ),
         ("GET", format!("/Intros/DisabledEpisodes/{id}")),
         ("POST", "/Intros/DisabledEpisodes/Update".to_owned()),
+        ("GET", format!("/Intros/DisabledItems/{id}")),
+        ("PUT", format!("/Intros/DisabledItems/{id}")),
+        ("DELETE", format!("/Intros/DisabledItems/{id}")),
         ("DELETE", format!("/Intros/Show/{id}")),
         ("POST", "/Intros/ExcludedTimestamps/Clear".to_owned()),
     ] {
