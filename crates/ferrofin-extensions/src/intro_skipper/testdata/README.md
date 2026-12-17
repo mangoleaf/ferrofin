@@ -17,3 +17,10 @@ defaults and three patterns over `$`, `\Z` and `\w`; the names are every
 chapter name of the plugin's `TestChapterAnalyzer` at `e29a760` and edge cases
 of case, culture, whitespace and trailing newlines. It is the oracle for
 `the_patterns_match_as_dotnet_does` in `../chapter_analyzer.rs`.
+
+`hevc-broken-wavefronts.mkv` is a one-second HEVC clip whose slice segments
+don't match their wavefront entry points, copied verbatim from the same suite
+(`IntroSkipper.Tests/video/`, at `be185e5`): decoded with slice threads it is
+black, with frame threads it is not. It is the fixture of
+`KeyframeScan_DecodesBrokenHevcWavefrontsAgainWithFrameThreads`, in
+`../../ffmpeg.rs`.

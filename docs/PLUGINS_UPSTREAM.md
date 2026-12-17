@@ -273,11 +273,12 @@ compare with.
     scan, a fingerprint or the hardware probe by `ScanTimeoutSeconds` (300 s;
     0 sets no limit), the audio duration probe by 10 s (it then falls back to
     the runtime), each capability probe by 15 s. A keyframe scan that times
-    out while an intro, recap or other chain mode's Chromaprint segment or a
-    recap from black frames is adjusted (a chapter range makes none, below),
-    or a recap card's black-frame scan that times out, ends the season's
-    pass, retried on the next one; in the credits pass, as upstream's catches
-    it, a timeout only leaves its episode failed. Clean Intro Skipper Cache
+    out while a segment is adjusted leaves only its episode failed, in every
+    analyzer (`b9347eb`'s catches in the Chromaprint and chapter analyzers,
+    the recap from black frames included, and the credits pass's); a recap
+    card's black-frame scan that times out ends the season's pass, retried on
+    the next one (upstream's `BuildRecapFromChromaprintCandidateAsync` has no
+    catch). Clean Intro Skipper Cache
     removes nothing while the queue is incomplete or empty (`fe98446` PR
     847). PR 1159's probe fallback covers the audio duration probe and the
     audio stream probe (which falls back to ffmpeg's own pick). Its live
@@ -452,6 +453,21 @@ compare with.
     audio duration (`ProbeAudioDuration`) is probed only as the credits pass
     starts (`SetCreditsWindowsAsync`), for every item of a season with credits
     work, so a pass that settles a season without it spawns no ffprobe.
+  - the keyframe scans (the keyframe snap's listing and the credits pass's
+    keyframe page scan) follow the codec of the video stream ffmpeg decodes,
+    read from a zero-frame run's stream mapping (`c5ed86d` PR 1049, `159001d`
+    PR 1051, `b9347eb` PR 1110, `be185e5` PR 1066): VP9, whose decoder
+    ignores `-skip_frame nokey`, selects packet keyframes
+    (`select=eq(key\,1)`) in front of the scan's filters, and HEVC decodes
+    with slice threads (`-thread_type slice`); a scan whose log has one of
+    upstream's HEVC slice structure errors is decoded again with frame
+    threads, in software, and that run stands (after the page scan's Dolby
+    Vision rerun, on its arguments). The probe runs only on a detection-cache
+    miss, under the scan's limit, and one that fails to start or times out
+    fails the scan before anything is cached. The Keyframe and credits
+    BlackFrame cache keys are 12.0's `v2`, so rows written without the select
+    are scanned again; the page scan's key is 12.0's `v2` too, which no
+    release scanned without the select.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -563,9 +579,14 @@ compare with.
     page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
     through `yuv420p10le` first; a hardware run that exits nonzero, times out
     or breaks the pipe is thrown away and run again in software. The video
-    stream is probed for each scan, the keyframe scan's in software too
-    (upstream: once per pass). A failed hardware run warns once per run of the server and is
-    logged at debug after that (upstream: information, per file).
+    stream is probed for each scan, the keyframe scans' in software too
+    (upstream: once per pass), and the probe reads ffmpeg's whole log, as
+    every scan here does (upstream caps it at 1 MiB and fails a keyframe scan
+    whose cap cuts the log before the stream mapping, PR 1090 and `b9347eb`;
+    the scan right after prints the same tags uncapped). A failed hardware
+    run warns once per run of the server and is logged at debug after that
+    (upstream: information, per file); the HEVC slice-thread retry is logged
+    at debug (upstream: information).
   - **Credits parts:** the store keeps one automatic credits segment per
     episode, so of the parts the credits pass combines its candidates into,
     the earliest that stays valid once adjusted is stored (the part
@@ -586,9 +607,6 @@ compare with.
     A chapter result the store refuses whole (credits over the stored intro)
     settles the episode like any refused result, its standing rows kept
     (upstream leaves it open for the next pass).
-  - **Keyframe scan input:** VP9's keyframe select and HEVC's slice threads
-    (`c5ed86d`, `159001d`, `b9347eb`, `be185e5`) are not ported yet (gl-2133),
-    so a VP9 scan reads every frame as a page.
   - **Settings page:** the vendored `10.11` page still shows
     `UseAlternativeBlackFrameAnalyzer`, which no longer does anything; the
     legacy analyzer is chosen through `UseLegacyBlackFrameAnalyzer` in the
@@ -608,9 +626,11 @@ compare with.
   - **Failures:** a store write failure fails the season, retried next pass,
     in every analyzer (upstream's black-frame analyzers leave that episode
     failed and go on); a keyframe detection that fails other than by timing
-    out keeps the end, a recap card's black-frame scan that fails so finds
-    no frames, and a failure to start the fingerprinter leaves its episode
-    failed (upstream lets each escape the analyzer and fail the pass); an
+    out keeps the end, its codec probe failing to start included (upstream
+    fails that episode, `b9347eb`); a recap card's black-frame scan that
+    fails so finds no frames, and a failure to start the fingerprinter
+    leaves its episode failed (upstream lets each escape the analyzer and
+    fail the pass); an
     episode or movie without a path leaves the queue incomplete
     wherever it is, since items are placed in their library by their path
     (upstream counts one only in an enabled library); a failed episode is

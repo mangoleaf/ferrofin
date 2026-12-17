@@ -6273,34 +6273,102 @@ mod tests {
         assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
     }
 
-    /// PR 948: a keyframe scan that times out while an intro is adjusted
-    /// escapes the analyzer, as upstream's `TimeoutException` does: the
-    /// season's pass ends, recording nothing more, and the next pass
-    /// analyses it again.
+    /// `FailedKeyframeSnap_FailsOnlyItsEpisode` (`b9347eb`): a keyframe scan
+    /// that times out while an intro is adjusted fails only its episode; its
+    /// sibling still gets the shared intro, the season's later modes run,
+    /// and the next pass analyses the failed episode again.
     #[tokio::test]
-    async fn a_keyframe_scan_that_times_out_skips_the_season() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+    async fn a_keyframe_scan_that_times_out_fails_only_its_episode() {
+        let episodes = [
+            (EP_A, "/media/s01e01.mkv", 1800.0),
+            (EP_B, "/media/hang-s01e02.mkv", 1800.0),
+        ];
+        let h = harness(&episodes, true, "{}", true).await;
         let hanging = crate::ffmpeg::FakeFfmpeg {
             keyframes_error: Some(ProcessError::TimedOut("ffmpeg was killed".to_owned())),
+            keyframes_error_in: Some("hang"),
             ..crate::ffmpeg::FakeFfmpeg::default()
         };
         with_ffmpeg(&h, hanging, Vec::new())
             .execute(&TaskProgress::default())
             .await
             .expect("first pass");
-        assert_eq!(intros_of(&h.segments, EP_A).await, Vec::new());
-        assert!(state_of(&h, WireMode::Introduction).await.is_none());
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        assert_eq!(intros_of(&h.segments, EP_B).await, Vec::new());
+        assert_eq!(
+            intro_state(&h).await.episode_ids,
+            HashSet::from([EP_A]),
+            "the failed episode is not recorded"
+        );
         assert!(
-            state_of(&h, WireMode::Credits).await.is_none(),
-            "the season's later modes are skipped"
+            state_of(&h, WireMode::Credits).await.is_some(),
+            "the season's later modes run"
         );
 
         h.task
             .execute(&TaskProgress::default())
             .await
             .expect("retry");
-        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        assert_eq!(intros_of(&h.segments, EP_B).await.len(), 1);
         assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+    }
+
+    /// `TestChapterAnalyzer.FailedKeyframeSnap_FailsOnlyItsEpisode`
+    /// (`b9347eb`, at `e29a760`): a recap from black frames whose keyframe
+    /// snap times out fails only its episode; its sibling still gets its
+    /// recap. (A chapter range takes no keyframe snap, `8b861eb`.)
+    #[tokio::test]
+    async fn a_black_frame_recaps_keyframe_timeout_fails_only_its_episode() {
+        let episodes = [
+            (EP_A, "/media/s01e01.mkv", 2000.0),
+            (EP_B, "/media/hang-s01e02.mkv", 2000.0),
+        ];
+        let config = r#"{"ScanIntroduction":false,"DetectRecapUsingBlackFrames":true,
+            "AdjustIntroBasedOnSilence":false}"#;
+        let h = harness(&episodes, true, config, false).await;
+        // Bright frames (0-3 % black) every 0.5 s up to 19.5 s, then a 95 %
+        // black frame at 40 s, where the recap ends.
+        let frames = (0..40)
+            .map(|i| crate::ffmpeg::BlackFrame {
+                percentage: i % 4,
+                time: f64::from(i) * 0.5,
+                frame: i64::from(i),
+            })
+            .chain([crate::ffmpeg::BlackFrame {
+                percentage: 95,
+                time: 40.0,
+                frame: 1000,
+            }])
+            .collect();
+        let hanging = crate::ffmpeg::FakeFfmpeg {
+            range_frames: Some(frames),
+            keyframes_error: Some(ProcessError::TimedOut("ffmpeg was killed".to_owned())),
+            keyframes_error_in: Some("hang"),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, hanging, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("pass");
+        let mut recaps = Vec::new();
+        for id in [EP_A, EP_B] {
+            let rows = h.actions.segments(id).await.expect("segments");
+            recaps.push(
+                rows.into_iter()
+                    .filter(|s| s.mode == WireMode::Recap)
+                    .map(|s| s.source)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            recaps,
+            [
+                vec![ferrofin_model::intro_skipper::SegmentSource::BlackFrame],
+                Vec::new()
+            ]
+        );
+        let recap = state_of(&h, WireMode::Recap).await.expect("recorded");
+        assert_eq!(recap.episode_ids, HashSet::from([EP_A]));
     }
 
     /// PR 948: a keyframe scan that fails otherwise keeps the end, as before

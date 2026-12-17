@@ -1,10 +1,10 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163),
-//! the per-mode playback offsets of `e1c9d80` and `148e6f6`, the recap
-//! black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR 873) and the chapter
-//! source token of `fe9e4dc` (PR 1093)), and of `ConfigHasher.Keep` (PR
-//! 1197).
+//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163)
+//! and `c5ed86d` (PR 1049), the per-mode playback offsets of `e1c9d80` and
+//! `148e6f6`, the recap black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR
+//! 873) and the chapter source token of `fe9e4dc` (PR 1093)), and of
+//! `ConfigHasher.Keep` (PR 1197).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -462,11 +462,15 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             "cache|v1|Silence|noise={}",
             c.silence_detection_maximum_noise
         ),
-        Detection::Keyframe => "cache|v1|Keyframe".to_owned(),
-        // A recap scan reports every frame (`amount=0`, PR 873); the token
-        // retires the `amount=50` recap rows without touching other modes'.
+        // v2 (`c5ed86d`): VP9 keyframe listings select packet keyframes.
+        Detection::Keyframe => "cache|v2|Keyframe".to_owned(),
+        // Credits v2 (`c5ed86d`): its keyframe scan selected VP9's packet
+        // keyframes. A recap scan reports every frame (`amount=0`, PR 873);
+        // the token retires the `amount=50` recap rows without touching other
+        // modes'.
         Detection::BlackFrame(mode) => format!(
-            "cache|v1|BlackFrame|{}|threshold={}{}",
+            "cache|v{}|BlackFrame|{}|threshold={}{}",
+            if mode == AnalysisMode::Credits { 2 } else { 1 },
             mode_name(mode),
             c.black_frame_threshold,
             if mode == AnalysisMode::Recap {
@@ -485,7 +489,8 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             crate::ffmpeg::BLACK_INTERVAL_MINIMUM_DURATION
         ),
         // Every fact of a page is cached, and the threshold decides its black
-        // percentage (`d77a08d` PR 1171's v2).
+        // percentage (`d77a08d` PR 1171's v2). No release scanned pages
+        // without VP9's keyframe select (`c5ed86d`), so it takes no bump.
         Detection::KeyframePage => format!(
             "cache|v2|KeyframePage|Credits|threshold={}",
             c.black_frame_threshold
@@ -1003,15 +1008,18 @@ mod tests {
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
         );
-        // Only the recap scan's key carries `|amount=0` (PR 873).
+        // Only the recap scan's key carries `|amount=0` (PR 873); the
+        // keyframe scans' keys are `c5ed86d`'s v2, and the recap scan's stays
+        // v1.
         assert_eq!(
             detection_cache(&c, Detection::BlackFrame(AnalysisMode::Recap)),
             "4DD7033963B1713A"
         );
         assert_eq!(
             detection_cache(&c, Detection::BlackFrame(AnalysisMode::Credits)),
-            "FBC0D4BD07E68320"
+            "FAB428BD610F7942"
         );
+        assert_eq!(detection_cache(&c, Detection::Keyframe), "D3911E416274BAE9");
         // The keyframe scan's pages and the cut starts (PR 1171, PR 1127).
         assert_eq!(
             detection_cache(&c, Detection::KeyframePage),

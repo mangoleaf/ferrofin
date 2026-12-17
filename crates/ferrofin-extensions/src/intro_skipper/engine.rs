@@ -2399,8 +2399,9 @@ impl DetectSegmentsTask {
     /// and marks it as having none. `chapter_sourced`: the range comes from
     /// chapter marks (8b861eb PR 1118).
     ///
-    /// A keyframe scan that timed out is an error, which ends the season's
-    /// pass as upstream's escaping `TimeoutException` does.
+    /// An adjustment that fails (a keyframe scan that timed out) fails only
+    /// this item, retried next pass, as the Chromaprint and chapter
+    /// analyzers' catches do (`b9347eb`).
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
@@ -2410,10 +2411,16 @@ impl DetectSegmentsTask {
         chapter_sourced: bool,
         source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        let (start, end) = self
+        let (start, end) = match self
             .adjust_intro_times(item, mode, found, config, chapter_sourced)
             .await
-            .map_err(ServiceError::backend_source)?;
+        {
+            Ok(adjusted) => adjusted,
+            Err(err) => {
+                item.failed(mode, &err);
+                return Ok(());
+            }
+        };
         if intro_store::is_valid(start, end) {
             return self.store_segment(item, mode, (start, end), source).await;
         }
@@ -2483,9 +2490,9 @@ impl DetectSegmentsTask {
     /// to the episode end moved to the next silence (`AdjustIntroBasedOnSilence`)
     /// and to the nearest keyframe (`SnapToKeyframe`) within the window. A
     /// failed detection leaves the end where it is — for keyframes a
-    /// deliberate divergence: upstream's spawn failure there escapes the
-    /// analyzer and fails the season, over a refinement. A keyframe scan that
-    /// timed out is the error, as upstream's `TimeoutException`.
+    /// deliberate divergence: upstream fails the episode there (`b9347eb`),
+    /// over a refinement. A keyframe scan that timed out is the error, as
+    /// upstream's `TimeoutException`.
     ///
     /// A `chapter_sourced` range sits on authored marks (8b861eb PR 1118): it
     /// takes the offsets and the snaps to the episode start and end, but no
