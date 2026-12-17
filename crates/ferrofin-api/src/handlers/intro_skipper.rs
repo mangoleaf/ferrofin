@@ -481,6 +481,19 @@ async fn rebuild_database(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST /Intros/RecheckAnalysis` — requests a re-check of every analysis
+/// that exists now: the next pass over each season judges it by its
+/// configuration hash even while existing analysis is kept, so a result whose
+/// settings changed reruns and the rest are kept again. Queues no pass
+/// (`SkipIntroController.RecheckAnalysis`, PR 1197).
+async fn recheck_analysis(
+    State(state): State<AppState>,
+    RequireAdminWithDefault(_auth): RequireAdminWithDefault,
+) -> Result<StatusCode, ApiError> {
+    state.intro_skipper.request_analysis_recheck().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------------------------------------------------------------------------
 // SegmentEditor controller
 // ---------------------------------------------------------------------------
@@ -1598,6 +1611,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/Intros/EraseTimestamps", post(erase_timestamps))
         .route("/Intros/RebuildDatabase", post(rebuild_database))
+        .route("/Intros/RecheckAnalysis", post(recheck_analysis))
         .route("/MediaSegmentsApi", get(segment_editor_metadata))
         .route(
             "/MediaSegmentsApi/{itemId}",

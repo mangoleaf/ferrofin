@@ -74,6 +74,10 @@ pub struct SeasonState {
     pub episode_ids: HashSet<Uuid>,
     /// The configuration hash they were analysed under.
     pub config_hash: String,
+    /// The keep hash they were written or last confirmed under
+    /// (`ConfigHasher.Keep`): `None` until a pass writes or confirms one,
+    /// empty once a re-check request found it `None`.
+    pub keep_hash: Option<String>,
     /// The episodes the last settled-season reanalysis covered.
     pub settled_episode_ids: HashSet<Uuid>,
 }
@@ -507,15 +511,37 @@ pub trait IntroSkipperStore: Send + Sync {
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError>;
 
-    /// Records the episodes `mode` analysed and the hash they were analysed
-    /// under, keeping the action (`SetEpisodeIdsAsync`).
+    /// Records the episodes `mode` analysed and the configuration and keep
+    /// hashes they were analysed under, keeping the action
+    /// (`SetEpisodeIdsAsync`, `MarkItemsAnalyzedAsync`).
     async fn set_episode_ids(
         &self,
         season_id: Uuid,
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError>;
+
+    /// Stores `keep_hash` on the season's `mode` state while it still holds
+    /// `config_hash`, the hash verification judged it under, so a state
+    /// rewritten in between keeps its own (`ConfirmKeepHashesAsync`).
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError>;
+
+    /// The current re-check request, empty when none was ever made
+    /// (`GetAnalysisRecheckRequestAsync`).
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError>;
+
+    /// Stores a new re-check request and gives every season state without a
+    /// keep hash an empty one, together (`RequestAnalysisRecheckAsync`): the
+    /// next pass over each season judges it by its configuration hash.
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError>;
 
     /// Drops `episode_ids` from the season's analysed lists — of `mode`, or of
     /// every mode (`RemoveEpisodeIdAsync`, `ClearExcludedTimestampsAsync`);
@@ -839,6 +865,7 @@ struct Memory {
     segments: Vec<StoredSegment>,
     tombstones: Vec<StoredSegment>,
     disabled: HashSet<(Uuid, Uuid)>,
+    recheck_request: String,
     overrides: HashMap<Uuid, SeasonOverrides>,
     preview_setting_migrated: bool,
     read_only: bool,
@@ -1275,11 +1302,41 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError> {
         let mut memory = self.lock()?;
         let state = memory.states.entry((season_id, mode)).or_default();
         state.episode_ids = episode_ids.iter().copied().collect();
         config_hash.clone_into(&mut state.config_hash);
+        state.keep_hash = Some(keep_hash.to_owned());
+        Ok(())
+    }
+
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError> {
+        if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode))
+            && state.config_hash == config_hash
+        {
+            state.keep_hash = Some(keep_hash.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError> {
+        Ok(self.lock()?.recheck_request.clone())
+    }
+
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        memory.recheck_request = Uuid::new_v4().simple().to_string();
+        for state in memory.states.values_mut() {
+            state.keep_hash.get_or_insert_default();
+        }
         Ok(())
     }
 
@@ -1671,7 +1728,7 @@ mod tests {
         );
         // A mode erase keeps user input and reopens the mode's lists.
         store
-            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h")
+            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h", "K")
             .await
             .unwrap();
         let kept = store

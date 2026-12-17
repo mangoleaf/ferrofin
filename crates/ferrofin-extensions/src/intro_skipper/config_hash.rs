@@ -3,7 +3,8 @@
 //! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163),
 //! the per-mode playback offsets of `e1c9d80` and `148e6f6`, the recap
 //! black-frame scan of `0ad3fc5`/`9d2cee0` (PR 819, PR 873) and the chapter
-//! source token of `fe9e4dc` (PR 1093)).
+//! source token of `fe9e4dc` (PR 1093)), and of `ConfigHasher.Keep` (PR
+//! 1197).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -58,10 +59,11 @@ fn action_name(action: AnalyzerAction) -> String {
 }
 
 /// A season's hash inputs (`SeasonHashInputs`, PR 994, PR 995, PR 1180):
-/// its overrides of `AnalysisPercent` and `AnalysisLengthLimit` (`None`
-/// inherits the setting), and whether it derives previews from the credits
-/// end (`ShouldDerivePreview`). The default is a season with no overrides
-/// that derives none.
+/// its overrides of `AnalysisPercent`, `AnalysisLengthLimit` and the subtitle
+/// detection settings (`None` inherits the setting), and whether it derives
+/// previews from the credits end (`ShouldDerivePreview`). The default is a
+/// season with no overrides that derives none. The re-check request, which
+/// upstream carries here too, is passed beside it ([`keep`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct SeasonInputs {
     /// The season's `AnalysisPercent`.
@@ -70,6 +72,12 @@ pub(super) struct SeasonInputs {
     pub analysis_length_limit: Option<i32>,
     /// Whether the season derives previews from the credits end.
     pub preview_from_credits_end: bool,
+    /// The season's `EnableSubtitleRecapDetection`. Only the keep hash reads
+    /// it until subtitle detection is ported (TODO(gl-2122): its analysis
+    /// hash takes it too).
+    pub subtitle_recap_detection: Option<bool>,
+    /// The season's `EnableSubtitlePreviewDetection`, read as the recap one.
+    pub subtitle_preview_detection: Option<bool>,
 }
 
 /// `ConfigHasher.Analysis(config, mode, action, ffmpegValid, season)`.
@@ -211,6 +219,46 @@ pub(super) fn analysis(
     };
     let source = chapter_source(c);
     hash(&format!("{input}{source}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `ConfigHasher.Keep` (PR 1197): what still reopens a result while
+/// `KeepExistingAnalysis` is on — the season's action for the mode, its
+/// overrides (each empty while it inherits the setting), its preview choice,
+/// Chromaprint availability for the modes whose analysis hash carries it, and
+/// the re-check request the pass read.
+#[must_use]
+pub(super) fn keep(
+    mode: AnalysisMode,
+    action: AnalyzerAction,
+    ffmpeg_valid: bool,
+    season: &SeasonInputs,
+    recheck: &str,
+) -> String {
+    let chromaprint = if carries_chromaprint_availability(mode) {
+        format!("|chromaprint={}", b(ffmpeg_valid))
+    } else {
+        String::new()
+    };
+    let number = |value: Option<i32>| value.map_or_default(|v| v.to_string());
+    hash(&format!(
+        "keep|v1|action={}|pct={}|limit={}|derive={}|subRecap={}|subPreview={}{chromaprint}|recheck={recheck}",
+        action_name(action),
+        number(season.analysis_percent),
+        number(season.analysis_length_limit),
+        b(season.preview_from_credits_end),
+        season.subtitle_recap_detection.map_or("", b),
+        season.subtitle_preview_detection.map_or("", b),
+    ))
+}
+
+/// `ConfigHasher.CarriesChromaprintAvailability`: Introduction, Credits and
+/// Recap, whose analysis hash carries Chromaprint availability.
+#[must_use]
+pub(super) fn carries_chromaprint_availability(mode: AnalysisMode) -> bool {
+    matches!(
+        mode,
+        AnalysisMode::Introduction | AnalysisMode::Credits | AnalysisMode::Recap
+    )
 }
 
 /// `PreviewAnchorToken` and `PreviewDerivedMinimumToken` (PR 1180): a
@@ -1125,6 +1173,109 @@ mod tests {
         assert_eq!(
             default_action(&embedded, AnalysisMode::Preview),
             "D3FABF52774A3FEB"
+        );
+    }
+
+    /// "Keep hash format is pinned: a change re-checks every kept result
+    /// once" (PR 1197). Upstream pins a season with no input set, its
+    /// preview choice null, which a pass never hashes (`ShouldDerivePreview`
+    /// is a `bool`): its string gives upstream's value, and the season inputs
+    /// a pass hashes give the values of the same string with them filled in,
+    /// computed apart from this code.
+    #[test]
+    fn the_keep_hash_format_is_pinned() {
+        assert_eq!(
+            hash(
+                "keep|v1|action=Default|pct=|limit=|derive=|subRecap=|subPreview=|chromaprint=True|recheck="
+            ),
+            "C161A6AB74AB7C3E"
+        );
+        let keep_of = |mode, season: &SeasonInputs, recheck| {
+            keep(mode, AnalyzerAction::Default, true, season, recheck)
+        };
+        let unset = SeasonInputs::default();
+        // `…|derive=False|subRecap=|subPreview=|chromaprint=True|recheck=`
+        assert_eq!(
+            keep_of(AnalysisMode::Introduction, &unset, ""),
+            "EC1736FF7C87EB5D"
+        );
+        // Preview carries no availability: `…|subPreview=|recheck=`.
+        assert_eq!(
+            keep_of(AnalysisMode::Preview, &unset, ""),
+            "2056E4C6A67C6817"
+        );
+        // `keep|v1|action=Default|pct=30|limit=12|derive=True|subRecap=False
+        // |subPreview=True|chromaprint=True|recheck=r1`
+        let overridden = SeasonInputs {
+            analysis_percent: Some(30),
+            analysis_length_limit: Some(12),
+            preview_from_credits_end: true,
+            subtitle_recap_detection: Some(false),
+            subtitle_preview_detection: Some(true),
+        };
+        assert_eq!(
+            keep_of(AnalysisMode::Recap, &overridden, "r1"),
+            "A4E485031CB5521E"
+        );
+    }
+
+    /// `Keep_ChangesWithEachSeasonInputAndTheRequest`.
+    #[test]
+    fn the_keep_hash_changes_with_each_season_input_and_the_request() {
+        let keep = |action, change: fn(&mut SeasonInputs), request| {
+            let mut season = SeasonInputs::default();
+            change(&mut season);
+            keep(AnalysisMode::Recap, action, true, &season, request)
+        };
+        let hashes = [
+            keep(AnalyzerAction::Default, |_| {}, ""),
+            keep(AnalyzerAction::Chapter, |_| {}, ""),
+            keep(
+                AnalyzerAction::Default,
+                |s| s.analysis_percent = Some(30),
+                "",
+            ),
+            keep(
+                AnalyzerAction::Default,
+                |s| s.analysis_length_limit = Some(12),
+                "",
+            ),
+            keep(
+                AnalyzerAction::Default,
+                |s| s.preview_from_credits_end = true,
+                "",
+            ),
+            keep(
+                AnalyzerAction::Default,
+                |s| s.subtitle_recap_detection = Some(true),
+                "",
+            ),
+            keep(
+                AnalyzerAction::Default,
+                |s| s.subtitle_preview_detection = Some(false),
+                "",
+            ),
+            keep(AnalyzerAction::Default, |_| {}, "r1"),
+        ];
+        let distinct: std::collections::HashSet<&String> = hashes.iter().collect();
+        assert_eq!(distinct.len(), hashes.len());
+    }
+
+    /// `Keep_CarriesAvailabilityExactlyWhereAnalysisDoes`.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Introduction)]
+    #[case(AnalysisMode::Credits)]
+    #[case(AnalysisMode::Recap)]
+    #[case(AnalysisMode::Preview)]
+    #[case(AnalysisMode::Commercial)]
+    fn the_keep_hash_carries_availability_exactly_where_analysis_does(#[case] mode: AnalysisMode) {
+        let c = IntroSkipperConfig::default();
+        let season = SeasonInputs::default();
+        let keep = |available| keep(mode, AnalyzerAction::Default, available, &season, "");
+        assert_eq!(
+            analysis(&c, mode, AnalyzerAction::Default, true, &season)
+                != analysis(&c, mode, AnalyzerAction::Default, false, &season),
+            keep(true) != keep(false)
         );
     }
 

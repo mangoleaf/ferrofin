@@ -576,6 +576,11 @@ pub struct IntroSkipperConfig {
     // ---- General ----------------------------------------------------------
     /// Automatically analyze newly added media.
     pub auto_detect_intros: bool,
+    /// Keep existing analysis when the plugin or its plugin-wide settings
+    /// change: a season's results rerun only when its own action, overrides,
+    /// preview choice, Chromaprint availability or files change, or on a
+    /// re-check (`POST /Intros/RecheckAnalysis`).
+    pub keep_existing_analysis: bool,
     /// Re-analyze a season once it has settled (no new episodes for a while).
     pub reanalyze_settled_seasons: bool,
     /// A settled season's reanalysis keeps a Chromaprint intro or credits
@@ -842,6 +847,7 @@ impl Default for IntroSkipperConfig {
         Self {
             // General
             auto_detect_intros: true,
+            keep_existing_analysis: false,
             reanalyze_settled_seasons: false,
             use_settled_season_chromaprint_consensus: true,
             settled_season_chromaprint_consensus_episodes: 10,
@@ -1263,7 +1269,12 @@ impl DetectSegmentsTask {
     /// upstream's `CleanSeasonStateAsync` runs only there, so a library taken
     /// out of analysis keeps its seasons' settings.
     #[tracing::instrument(name = "extension_run", skip_all, fields(extension = "intro_skipper"))]
-    async fn run_analysis(&self, progress: &TaskProgress, config: &IntroSkipperConfig) {
+    async fn run_analysis(
+        &self,
+        progress: &TaskProgress,
+        config: &IntroSkipperConfig,
+        recheck: &str,
+    ) {
         // The bundle lists the failures since the last full pass.
         self.runtime.reset_fingerprint_failures();
         let queue = match self.queue(config, None).await {
@@ -1275,7 +1286,7 @@ impl DetectSegmentsTask {
         };
         // A full pass skips a failed season and goes on (PR 1028): each is
         // logged, and analysed again on the next pass.
-        let (stored, failed) = self.analyze_queue(queue, config, progress).await;
+        let (stored, failed) = self.analyze_queue(queue, config, recheck, progress).await;
         progress.report(100.0);
         tracing::info!(
             analyzed = stored,
@@ -1469,6 +1480,7 @@ impl DetectSegmentsTask {
                 "the ffmpeg capability check was inconclusive",
             ));
         }
+        let recheck = self.recheck_request().await?;
         let config = IntroSkipperConfig {
             analyze_season_zero: true,
             ..(*self.load_config().await).clone()
@@ -1514,6 +1526,7 @@ impl DetectSegmentsTask {
             .analyze_queue(
                 vec![(season_id, entries)],
                 &config,
+                &recheck,
                 &TaskProgress::default(),
             )
             .await;
@@ -1617,6 +1630,15 @@ impl DetectSegmentsTask {
             self.plugins.get_plugin(EXTENSION_ID).await,
             Ok(Some(p)) if p.enabled
         )
+    }
+
+    /// The re-check request (`GetAnalysisRecheckRequestAsync`), which every
+    /// pass reads before its configuration, as upstream's season pass reads
+    /// it before the live configuration: a request made after the read waits
+    /// for the next pass, so no result analysed under the settings this pass
+    /// read is kept under it. A failed read fails the pass before it runs.
+    async fn recheck_request(&self) -> Result<String, ServiceError> {
+        self.actions.analysis_recheck_request().await
     }
 
     /// The configuration: cached after the first read, until the next save
@@ -5152,7 +5174,7 @@ mod tests {
             queue
         };
         let progress = TaskProgress::default();
-        let run = |queue| async { h.task.analyze_queue(queue, &config, &progress).await.0 };
+        let run = |queue| async { h.task.analyze_queue(queue, &config, "", &progress).await.0 };
         assert_eq!(run(excluding(&[EP_A, EP_B])).await, 0);
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
         run(excluding(&[EP_B])).await;
@@ -6301,7 +6323,7 @@ mod tests {
             .expect("stale segment");
         let vanished = Uuid::from_u128(0x5ea5_0099);
         h.actions
-            .set_episode_ids(vanished, WireMode::Introduction, &[gone], "H")
+            .set_episode_ids(vanished, WireMode::Introduction, &[gone], "H", "K")
             .await
             .expect("stale state");
         let dir = &h.task.cache_dir.resolve();

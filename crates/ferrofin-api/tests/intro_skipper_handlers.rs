@@ -822,6 +822,23 @@ async fn the_configuration_reset_answers_no_content() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// `RecheckAnalysis_StoresANewRequest` (PR 1197): 204, and the store holds
+/// a new re-check request; the route queues no pass.
+#[tokio::test]
+async fn the_analysis_recheck_stores_a_new_request() {
+    let analysis = Arc::new(FakeAnalysis::default());
+    let app = with_analysis(&analysis);
+    let before = app.intro_skipper.analysis_recheck_request().await.unwrap();
+    let (status, body) = send(app.clone(), "POST", "/Intros/RecheckAnalysis", "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    let after = app.intro_skipper.analysis_recheck_request().await.unwrap();
+    assert_ne!(after, before);
+    assert!(
+        analysis.rescans.lock().unwrap().is_empty(),
+        "no pass queued"
+    );
+}
+
 #[tokio::test]
 async fn no_op_success_routes() {
     let (_seg, app) = state();
@@ -994,7 +1011,7 @@ async fn user_segments_survive_disabling_and_erases() {
         app.intro_skipper.update_timestamp(segment).await.unwrap();
     }
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
         .await
         .unwrap();
 
@@ -1078,7 +1095,7 @@ async fn a_deleted_analysed_segment_stays_deleted_until_an_erase() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h")
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
         .await
         .unwrap();
     ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
@@ -1351,7 +1368,7 @@ async fn deleting_another_providers_segment_keeps_the_plugins() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[item], "h")
+        .set_episode_ids(season, Mode::Introduction, &[item], "h", "K")
         .await
         .unwrap();
     let (status, _) = send(
@@ -1475,6 +1492,7 @@ async fn plugin_routes_are_elevated_as_upstream() {
         ("POST", format!("/Episode/{id}/Timestamps")),
         ("POST", "/Intros/EraseTimestamps".to_owned()),
         ("POST", "/Intros/RebuildDatabase".to_owned()),
+        ("POST", "/Intros/RecheckAnalysis".to_owned()),
         ("GET", "/MediaSegmentsApi".to_owned()),
         ("POST", format!("/MediaSegmentsApi/{id}")),
         ("DELETE", format!("/MediaSegmentsApi/{id}")),
@@ -1524,7 +1542,7 @@ fn admin_without_remote_access() -> FixedAuth {
     })
 }
 
-/// `SkipIntroController` is `[Authorize]` too, so its three elevated writes
+/// `SkipIntroController` is `[Authorize]` too, so its four elevated writes
 /// also run the default policy: an administrator who may not connect remotely
 /// is refused them from a remote address. Bare elevation, as on
 /// `TroubleshootingController`, does not check remote access.
@@ -1554,6 +1572,11 @@ async fn skip_intro_writes_check_remote_access_as_upstream() {
         (
             "POST",
             "/Intros/RebuildDatabase".to_owned(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            "/Intros/RecheckAnalysis".to_owned(),
             StatusCode::FORBIDDEN,
         ),
         ("GET", "/IntroSkipper".to_owned(), StatusCode::OK),

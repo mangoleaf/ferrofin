@@ -91,9 +91,10 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 /// `ExclusionList`s as `<string>` entries, enums by name, a double, a
 /// `CacheFingerprints` turned off, the recap chapter pattern it saved as its
 /// default, a legacy `ExcludeSeries` (12.0 dropped it, `f04deaa`); and
-/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `PreferredAudioLanguage`,
-/// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
-/// `UseEmbeddedChaptersForAnalysis`, `UseSettledSeasonChromaprintConsensus`,
+/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `KeepExistingAnalysis`,
+/// `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
+/// `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen`,
 /// `EnhanceChapterCredits` and the playback settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -108,6 +109,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <string>/media/tv/kids</string>
   </PathExclusions>
   <AutoDetectIntros>false</AutoDetectIntros>
+  <KeepExistingAnalysis>true</KeepExistingAnalysis>
   <UseSettledSeasonChromaprintConsensus>false</UseSettledSeasonChromaprintConsensus>
   <SettledSeasonChromaprintConsensusEpisodes>6</SettledSeasonChromaprintConsensusEpisodes>
   <CacheFingerprints>false</CacheFingerprints>
@@ -237,6 +239,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         serde_json::json!(["/media/tv/kids"])
     );
     assert_eq!(intro["AutoDetectIntros"], false);
+    assert_eq!(intro["KeepExistingAnalysis"], true);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
     assert_eq!(intro["EnhanceChapterCredits"], true);

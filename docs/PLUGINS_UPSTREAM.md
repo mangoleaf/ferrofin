@@ -56,7 +56,7 @@ compare with.
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
-    `0036`–`0038`, `0057` and `0058` (`Ferrofin*` tables), the seam
+    `0036`–`0038`, `0057`, `0058` and `0059` (`Ferrofin*` tables), the seam
     `crates/ferrofin-traits/src/intro_skipper.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
     first-episode filter in `handlers/media_segments.rs`; tests
@@ -348,9 +348,9 @@ compare with.
     ancestry (`e72cd93` PR 1160), as the filter here already did. `18c909d`
     (PR 980), `223a086` (PR 1165) and `a6f9fc5` change only the settings
     page, which arrives with the pin. The subtitle overrides are stored and
-    answered; subtitle detection (gl-2122) and the keep hash (gl-2113) take
-    them, with the percentage, the limit and the preview choice, from the
-    same season inputs when each lands.
+    answered; the keep hash takes them, with the percentage, the limit and the
+    preview choice, from the same season inputs, and subtitle detection
+    (gl-2122) will when it lands.
   - previews derived from the credits (`AnimePreviewDeriver`, with
     `fe9ada2` PR 1112, `1433a8d` PR 1104, `c0ce71d`'s settled reset and PR
     1180; gl-2148): a derived preview runs from the end of the episode's last
@@ -381,6 +381,22 @@ compare with.
     season (`KeepCardCreditsBeforePreview`). Erasing Preview does not reopen
     Credits as 12.0's `DeleteSegmentsByModeAsync` does: the Preview-mode derive
     makes the preview again.
+  - `KeepExistingAnalysis` (`c92605a` PR 1197, which replaced `0a64133` PR
+    1195's `DisableAutomaticHashValidation`, `UpdateHashesOnce` and
+    `UpdateHashesRequestId` before any release, so none of the three exists
+    here): with it on, a season's state also settles when its keep hash
+    (`ConfigHasher.Keep`: the action, the season's overrides and preview
+    choice, Chromaprint availability for Introduction, Credits and Recap, the
+    re-check request) is current, and keeps the hash its results were made
+    under; a state with no keep hash yet is kept and confirmed under the keep
+    hash with Chromaprint available. A kept state gets no chapter source
+    check (`Judge` keeps it before it compares the other source's hash).
+    Passes write and confirm keep hashes with the option off too.
+    `POST /Intros/RecheckAnalysis` (elevated, `[Authorize]` too, 204, queues
+    no pass) stores a new request and gives every state without a keep hash an
+    empty one, so the next pass judges each by its configuration hash. A
+    mode's stale-segment cleanup covers only the items it analyses (12.0's
+    `cleanableItems`), so a kept result keeps its rows.
 - Not yet ported, from PR 978's `SeasonResolver` (gl-2146): a series'
   episodes grouped by season number (two season folders sharing a number
   resolve to one), the dashboard's season routes resolving as 12.0's
@@ -422,6 +438,20 @@ compare with.
     (`10.11`'s model, which PR 947 changed as PR 948 changed 12.0's
     per-episode records); the plugin's records are not imported (Storage),
     so a hash only has to agree with Ferrofin's own.
+  - **Kept analysis per season:** the keep hash sits on the season's state of
+    a mode (`KeepHash`, migration `0059`), as the configuration hash does
+    (Hashes). A pass that analyses episodes into a season whose results are
+    kept records the season under the hash and the keep hash it was kept
+    under, so a re-check, turning the option off or Chromaprint returning to
+    a result kept while its probe failed reruns those episodes with the rest
+    of the season; upstream records each episode under the hashes it was
+    analysed under. With no kept
+    result left in the mode (a rescan, a settled-season reset) it records the
+    current hash. A pass (the library pass, a manual scan, changed items)
+    reads the re-check request once, before its configuration (upstream reads
+    it per season, before the live configuration), so a request made during a
+    pass applies from the next. The request is a `FerrofinMeta` row
+    (upstream's `PluginMetadata`).
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
     when neither exists. `fpcalc` cannot choose a stream, so with the fallback

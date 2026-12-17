@@ -273,15 +273,20 @@ impl DetectSegmentsTask {
 
     /// The library pass (`AnalyzeItemsAsync` over every enabled library),
     /// stopped by its task's token. An inconclusive Chromaprint check skips
-    /// it, logged, not failed (PR 1208, see [`Self::chromaprint_unsettled`]).
+    /// it, logged, not failed (PR 1208, see [`Self::chromaprint_unsettled`]);
+    /// an unreadable re-check request fails it.
     async fn library_pass(&self, progress: &TaskProgress) -> Outcome {
         if self.chromaprint_unsettled().await {
             return Outcome::Completed;
         }
+        let recheck = match self.recheck_request().await {
+            Ok(recheck) => recheck,
+            Err(err) => return Outcome::Failed(err.to_string()),
+        };
         let config = self.load_config().await;
         match progress
             .cancel_token()
-            .unless_cancelled(Box::pin(self.run_analysis(progress, &config)))
+            .unless_cancelled(Box::pin(self.run_analysis(progress, &config, &recheck)))
             .await
         {
             Some(()) => Outcome::Completed,
@@ -309,7 +314,8 @@ impl DetectSegmentsTask {
     /// The changed items' pass: their seasons, resolved now, analysed. An
     /// inconclusive Chromaprint check holds the items for the next change
     /// (PR 1208, [`Outcome::Held`]); a season that fails fails the pass once
-    /// the others have run (PR 1111).
+    /// the others have run (PR 1111), and an unreadable re-check request
+    /// before any.
     async fn changed_items_pass(&self, items: &HashSet<Uuid>) -> Outcome {
         if !self.enabled().await {
             return Outcome::Completed;
@@ -328,6 +334,10 @@ impl DetectSegmentsTask {
         if self.chromaprint_unsettled().await {
             return Outcome::Held;
         }
+        let recheck = match self.recheck_request().await {
+            Ok(recheck) => recheck,
+            Err(err) => return Outcome::Failed(err.to_string()),
+        };
         let config = self.load_config().await;
         tracing::info!(
             seasons = seasons.len(),
@@ -338,7 +348,7 @@ impl DetectSegmentsTask {
             Err(err) => return Outcome::Failed(err.to_string()),
         };
         let (_, failed) = self
-            .analyze_queue(queue, &config, &TaskProgress::default())
+            .analyze_queue(queue, &config, &recheck, &TaskProgress::default())
             .await;
         failed_seasons(failed)
     }

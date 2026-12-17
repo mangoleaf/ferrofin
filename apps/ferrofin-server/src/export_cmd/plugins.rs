@@ -105,7 +105,8 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
 /// and the `12.0` (`e29a760`) settings ported so far, in its order
-/// (`ScanTimeoutSeconds` (`6e0cb17`), `UseSettledSeasonChromaprintConsensus`,
+/// (`KeepExistingAnalysis` (PR 1197), `ScanTimeoutSeconds` (`6e0cb17`),
+/// `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
 /// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
 /// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
@@ -119,6 +120,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "MovieExclusions",
     "PathExclusions",
     "AutoDetectIntros",
+    "KeepExistingAnalysis",
     "ReanalyzeSettledSeasons",
     "UseSettledSeasonChromaprintConsensus",
     "SettledSeasonChromaprintConsensusEpisodes",

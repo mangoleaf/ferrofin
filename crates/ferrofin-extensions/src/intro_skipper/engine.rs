@@ -1,18 +1,20 @@
 //! The analysis engine — port of the plugin's `BaseItemAnalyzerTask`,
 //! `QueueManager.VerifyQueueAsync`, `ChromaprintAnalyzer.AnalyzeMediaFiles`
 //! and `TimeAdjustmentHelper` (intro-skipper `db09359`, with the 12.0 hash
-//! model and the failure handling of PR 948).
+//! model and the failure handling of PR 948, and `KeepExistingAnalysis` of
+//! PR 1197).
 //!
 //! Per queued season: each item's per-mode state is read back from its stored
 //! segments and the season state (so an analysed episode is not analysed
 //! again until the settings that shaped it change, and only that change
-//! decides); a settled season can be reset and analysed afresh; then every
-//! scanned mode runs its analyzer chain (credits their credits pass,
-//! [`super::credits_pass`]), records the episodes it analysed
-//! under the configuration hash (not those whose analysis failed: the next
-//! pass analyses them again), and the season's segments are published. A
-//! scan that times out where upstream lets it escape the analyzer ends the
-//! season's pass, retried on the next one.
+//! decides, or with `KeepExistingAnalysis` until the season's own inputs
+//! change or a re-check is requested); a settled season can be reset and
+//! analysed afresh; then every scanned mode runs its analyzer chain (credits
+//! their credits pass, [`super::credits_pass`]), records the episodes it
+//! analysed under the configuration and keep hashes (not those whose analysis
+//! failed: the next pass analyses them again), and the season's segments are
+//! published. A scan that times out where upstream lets it escape the
+//! analyzer ends the season's pass, retried on the next one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -335,6 +337,16 @@ struct ModeCheck {
     action: AnalyzerAction,
     stored: String,
     expected: String,
+    /// The keep hash a pass records with the mode (`ConfigHasher.Keep`).
+    keep: String,
+    /// Settled by `KeepExistingAnalysis` although the stored hash is not
+    /// current (a kept result): the keep hash the state stands under, its
+    /// own when it is current, or the one it is confirmed under when it has
+    /// none yet.
+    kept: Option<String>,
+    /// The keep hash to confirm on the stored state, which settles the mode
+    /// under another or none (`KeepConfirmations`).
+    confirm: Option<String>,
     /// The current hash, when the stored one is what these settings give the
     /// other chapter source: the mode is settled until the season pass's
     /// chapter source check re-stamps it with this one or reopens it
@@ -343,44 +355,73 @@ struct ModeCheck {
 }
 
 impl ModeCheck {
+    /// Whether the stored state settles the mode: its hash is current (or
+    /// the other chapter source's), or its result is kept.
     fn matches(&self) -> bool {
         self.reason == Reason::None
     }
 }
 
-/// `VerifyQueueAsync`'s comparison for one mode (PR 947/948). A state row
-/// the analyzer-action editor created carries an empty hash: never analysed,
-/// not analysed under other settings. Chromaprint availability invalidates
-/// upward only: gaining it reopens what settled without it, losing it does
-/// not discard what it produced. A hash these settings give the other chapter
-/// source settles the mode too, flagged for the chapter source check
-/// (`IsOtherSourceHash`, PR 1093), except under a None action, which
-/// re-records at no cost; one recorded with Chromaprint settles while it is
-/// unavailable, unchecked, since the chain could not reproduce what a check
-/// would discard.
+/// `VerifyQueueAsync`'s comparison for one mode (PR 947/948), with
+/// `QueueVerifier.Judge`'s kept results (PR 1197). A state row the
+/// analyzer-action editor created carries an empty hash: never analysed, not
+/// analysed under other settings. Chromaprint availability invalidates upward
+/// only: gaining it reopens what settled without it, losing it does not
+/// discard what it produced. With `KeepExistingAnalysis` on, a state whose
+/// keep hash is current (or is, with Chromaprint available, while the probe
+/// fails) settles too and keeps its hash, and so does one without a keep
+/// hash, which is confirmed under the keep hash with Chromaprint available,
+/// so it still holds once a failed probe recovers. Otherwise a hash these
+/// settings give the other chapter source settles the mode too, flagged for
+/// the chapter source check (`IsOtherSourceHash`, PR 1093), except under a
+/// None action, which re-records at no cost; one recorded with Chromaprint
+/// settles while it is unavailable, unchecked, since the chain could not
+/// reproduce what a check would discard. `recheck` is the re-check request
+/// the pass read.
 fn check_mode(
     c: &IntroSkipperConfig,
     mode: Mode,
     state: Option<&SeasonState>,
     ffmpeg_valid: bool,
-    season: &SeasonInputs,
+    (season, recheck): (&SeasonInputs, &str),
 ) -> ModeCheck {
     let action = state.map_or(AnalyzerAction::Default, |s| s.action);
     let stored = state
         .map(|s| s.config_hash.as_str())
         .filter(|hash| !hash.is_empty());
+    let stored_keep = state.and_then(|s| s.keep_hash.as_deref());
+    let keep_of = |available| config_hash::keep(mode, action, available, season, recheck);
+    let keep = keep_of(ffmpeg_valid);
     let mut expected = config_hash::analysis(c, mode, action, ffmpeg_valid, season);
-    let mut matches = stored == Some(expected.as_str());
-    if !matches
+    // The keep hash of the hashes the stored one matched (`TryCurrent`).
+    let mut matched_keep = (stored == Some(expected.as_str())).then(|| keep.clone());
+    if matched_keep.is_none()
         && !ffmpeg_valid
         && let Some(stored) = stored
     {
         let with_chromaprint = config_hash::analysis(c, mode, action, true, season);
         if stored == with_chromaprint {
-            matches = true;
+            matched_keep = Some(keep_of(true));
             expected = with_chromaprint;
         }
     }
+    let current = matched_keep.is_some();
+    let (kept, confirm) = match (stored, matched_keep) {
+        (Some(_), Some(current_keep)) => (None, Some(current_keep)),
+        (Some(_), None) if c.keep_existing_analysis => match stored_keep {
+            None => {
+                let available = keep_of(true);
+                (Some(available.clone()), Some(available))
+            }
+            Some(stored_keep) => (
+                (stored_keep == keep || (!ffmpeg_valid && stored_keep == keep_of(true)))
+                    .then(|| stored_keep.to_owned()),
+                None,
+            ),
+        },
+        _ => (None, None),
+    };
+    let mut matches = current || kept.is_some();
     let mut source_check = None;
     if !matches
         && action != AnalyzerAction::None
@@ -409,7 +450,26 @@ fn check_mode(
         action,
         stored: stored.unwrap_or_default().to_owned(),
         expected,
+        keep,
+        kept,
+        confirm: confirm.filter(|confirm| stored_keep != Some(confirm.as_str())),
         source_check,
+    }
+}
+
+/// The configuration and keep hashes a mode's pass records, and stores its
+/// finds under: the stored hash and the keep hash it stands under while it
+/// keeps a result an item still holds, so that result keeps the hashes it was
+/// made and kept under (a re-check, turning the option off, or Chromaprint
+/// returning to a result kept while it failed, then reruns the season's mode
+/// with it), otherwise the `current` hash and the current keep hash. Ferrofin
+/// records a season, where upstream records each episode under its own.
+fn record_hash(check: &ModeCheck, items: &[Item], mode: Mode, current: &str) -> (String, String) {
+    match &check.kept {
+        Some(kept) if items.iter().any(|i| i.get(mode) == EpisodeState::Analyzed) => {
+            (check.stored.clone(), kept.clone())
+        }
+        _ => (current.to_owned(), check.keep.clone()),
     }
 }
 
@@ -462,7 +522,7 @@ fn log_reasons(
                 stored_hash = check.stored,
                 expected_hash = check.expected,
                 chromaprint_available =
-                    if matches!(mode, Mode::Introduction | Mode::Credits | Mode::Recap) {
+                    if config_hash::carries_chromaprint_availability(mode) {
                         if ffmpeg_valid { "true" } else { "false" }
                     } else {
                         "n/a"
@@ -548,6 +608,8 @@ fn season_inputs(
             c.anime_preview_from_credits_end
                 && entries.iter().any(|e| e.category == Category::AnimeEpisode)
         }),
+        subtitle_recap_detection: overrides.subtitle_recap_detection,
+        subtitle_preview_detection: overrides.subtitle_preview_detection,
     }
 }
 
@@ -1176,11 +1238,13 @@ impl DetectSegmentsTask {
     /// itself (PR 1111).
     ///
     /// The queue is taken whole and filtered in place, so the pass holds one
-    /// copy of it, which shrinks as each season's task ends.
+    /// copy of it, which shrinks as each season's task ends. `recheck` is the
+    /// re-check request, read before `config` (see [`Self::recheck_request`]).
     pub(super) async fn analyze_queue(
         &self,
         mut seasons: Queue,
         config: &IntroSkipperConfig,
+        recheck: &str,
         progress: &TaskProgress,
     ) -> (usize, usize) {
         let modes = modes(config);
@@ -1212,7 +1276,7 @@ impl DetectSegmentsTask {
                 self.analyze_season_queue(
                     season,
                     entries,
-                    config,
+                    (config, recheck),
                     &modes,
                     (progress, &processed, total),
                 )
@@ -1231,7 +1295,7 @@ impl DetectSegmentsTask {
         &self,
         season_id: Uuid,
         entries: Vec<QueuedEpisode>,
-        config: &IntroSkipperConfig,
+        (config, recheck): (&IntroSkipperConfig, &str),
         modes: &[Mode],
         (progress, processed, total): (&TaskProgress, &AtomicUsize, usize),
     ) -> (usize, bool) {
@@ -1247,7 +1311,7 @@ impl DetectSegmentsTask {
             watches.push(self.runtime.analyses.watch(entry.episode_id).await);
         }
         let analyzed = self
-            .analyze_season_items(season_id, entries, config, modes)
+            .analyze_season_items(season_id, entries, (config, recheck), modes)
             .await;
         // shortcut: a pass dropped here (a stop it did not answer, shutdown)
         // keeps what it stored after a prune; run this from a drop guard if
@@ -1295,7 +1359,7 @@ impl DetectSegmentsTask {
         &self,
         season_id: Uuid,
         entries: Vec<QueuedEpisode>,
-        config: &IntroSkipperConfig,
+        (config, recheck): (&IntroSkipperConfig, &str),
         modes: &[Mode],
     ) -> Result<usize, ServiceError> {
         let failed =
@@ -1322,7 +1386,14 @@ impl DetectSegmentsTask {
             .first()
             .is_some_and(|e| season_zero_opted_out(e, config));
         let (mut items, checks) = self
-            .verify_queue(entries, modes, &states, config, ffmpeg_valid, &season)
+            .verify_queue(
+                entries,
+                modes,
+                &states,
+                config,
+                ffmpeg_valid,
+                (&season, recheck),
+            )
             .await
             .map_err(|err| failed("could not verify the season's items", err))?;
         // `ShouldCreateCreditsDerivedPreview` (PR 1112).
@@ -1353,6 +1424,19 @@ impl DetectSegmentsTask {
             self.recommend_previews(season_id, (&resolved, recommended), config)
                 .await;
             return Ok(0);
+        }
+        // `ConfirmKeepHashesAsync`: the modes the verification settled under
+        // another keep hash, or none, carry the current one from now on. A
+        // failure fails the season, as upstream's throw does, so the next
+        // pass judges it again.
+        for &mode in modes {
+            let check = &checks[&mode];
+            if let Some(keep) = &check.confirm {
+                self.actions
+                    .confirm_keep_hash(season_id, mode, &check.stored, keep)
+                    .await
+                    .map_err(|err| failed("could not confirm the season's analysis", err))?;
+            }
         }
         for item in &mut items {
             super::queue::season_intro_window(&mut item.entry, &season, config);
@@ -1399,7 +1483,7 @@ impl DetectSegmentsTask {
             .filter(|&m| uses_consensus(config, m, (settled_now, &settled), states.get(&m), &items))
             .collect();
         for &mode in modes {
-            let of = (mode, &season, consensus.contains(&mode));
+            let of = (mode, &season, consensus.contains(&mode), &checks[&mode]);
             match self
                 .analyze_mode(
                     season_id,
@@ -1568,7 +1652,7 @@ impl DetectSegmentsTask {
     /// snapshot of the season, and items whose file is gone are dropped when
     /// the pass can act on them: a mode still to analyse, or settled
     /// reanalysis on. With each mode's comparison, which the chapter source
-    /// check reads.
+    /// check, the keep hash confirmations and the mode's pass read.
     async fn verify_queue(
         &self,
         entries: Vec<QueuedEpisode>,
@@ -1576,7 +1660,7 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         ffmpeg_valid: bool,
-        season: &SeasonInputs,
+        season: (&SeasonInputs, &str),
     ) -> Result<(Vec<Item>, HashMap<Mode, ModeCheck>), ServiceError> {
         // The hash depends on the season's action and the mode, not on the
         // episode: compared once per mode.
@@ -1858,7 +1942,7 @@ impl DetectSegmentsTask {
         &self,
         season_id: Uuid,
         items: &mut [Item],
-        (mode, season, consensus): (Mode, &SeasonInputs, bool),
+        (mode, season, consensus, check): (Mode, &SeasonInputs, bool, &ModeCheck),
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
@@ -1879,7 +1963,8 @@ impl DetectSegmentsTask {
         let action_of = |m: Mode| states.get(&m).map_or(AnalyzerAction::Default, |s| s.action);
         let action = action_of(mode);
         let ffmpeg_valid = fingerprinter.is_some();
-        let hash = config_hash::analysis(config, mode, action, ffmpeg_valid, season);
+        let current = config_hash::analysis(config, mode, action, ffmpeg_valid, season);
+        let (hash, keep) = record_hash(check, items, mode, &current);
         if action == AnalyzerAction::None {
             tracing::debug!(?mode, %season_id, "intro skipper: mode skipped by the season's analyzer action");
             // The action is part of the hash: record it, or the season
@@ -1887,7 +1972,7 @@ impl DetectSegmentsTask {
             // Existing segments stay; another action re-analyses them.
             let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
             self.actions
-                .set_episode_ids(season_id, mode, &ids, &hash)
+                .set_episode_ids(season_id, mode, &ids, &hash, &keep)
                 .await?;
             return Ok(0);
         }
@@ -1911,15 +1996,17 @@ impl DetectSegmentsTask {
                 )
                 .await?;
         } else {
-            let automatic: Vec<Uuid> = items
+            // Only the items this pass analyses (12.0's `cleanableItems`): one
+            // an earlier pass settled keeps its rows, a kept result's too.
+            let cleanable: Vec<Uuid> = items
                 .iter()
-                .filter(|i| i.get(mode) != EpisodeState::UserProvided)
+                .filter(|i| i.needs_analysis(mode))
                 .map(|i| i.entry.episode_id)
                 .collect();
             // 12.0's store mirrors this delete into the published segments.
             *republish |= self
                 .actions
-                .clean_stale_automatic(&automatic, mode, &hash)
+                .clean_stale_automatic(&cleanable, mode, &hash)
                 .await?
                 > 0;
             for analyzer in analyzer_chain(
@@ -1949,8 +2036,11 @@ impl DetectSegmentsTask {
             && season.preview_from_credits_end
             && matches!(mode, Mode::Credits | Mode::Preview)
         {
+            // The current Credits hash, a kept one's too (upstream's
+            // `creditsHashes`): it stands only for a user's credits, whose
+            // rows carry none.
             let credits_hash = if mode == Mode::Credits {
-                hash.clone()
+                current.clone()
             } else {
                 let credits = action_of(Mode::Credits);
                 config_hash::analysis(config, Mode::Credits, credits, ffmpeg_valid, season)
@@ -1971,7 +2061,7 @@ impl DetectSegmentsTask {
             tracing::warn!(?mode, %season_id, failed, "intro skipper: analysis failed for some episodes; they are analysed again on the next pass");
         }
         self.actions
-            .set_episode_ids(season_id, mode, &ids, &hash)
+            .set_episode_ids(season_id, mode, &ids, &hash, &keep)
             .await?;
         Ok(total
             - items
@@ -3369,6 +3459,9 @@ mod tests {
             action: AnalyzerAction::Default,
             stored: "STORED".to_owned(),
             expected: "EXPECTED".to_owned(),
+            keep: "KEEP".to_owned(),
+            kept: None,
+            confirm: None,
             source_check: None,
         };
         let derive = |segments: &[StoredSegment], matches: bool| {
@@ -3443,33 +3536,28 @@ mod tests {
             config_hash: stored.clone(),
             ..SeasonState::default()
         };
-        let checked = check_mode(
-            &c,
-            Mode::Introduction,
-            Some(&state),
-            ffmpeg_valid,
-            &SeasonInputs::default(),
-        );
+        let inputs = (&SeasonInputs::default(), "");
+        let checked = check_mode(&c, Mode::Introduction, Some(&state), ffmpeg_valid, inputs);
         assert_eq!(
-            checked,
-            ModeCheck {
+            (
+                checked.reason,
+                checked.action,
+                checked.stored,
+                checked.expected,
+                checked.source_check
+            ),
+            (
                 reason,
-                action: AnalyzerAction::Default,
+                AnalyzerAction::Default,
                 stored,
-                expected: hash(expected_with_chromaprint),
-                source_check: None,
-            }
+                hash(expected_with_chromaprint),
+                None
+            )
         );
+        assert_eq!(checked.kept, None, "the option is off");
         // No state row at all reads as an empty one.
         assert_eq!(
-            check_mode(
-                &c,
-                Mode::Introduction,
-                None,
-                ffmpeg_valid,
-                &SeasonInputs::default()
-            )
-            .reason,
+            check_mode(&c, Mode::Introduction, None, ffmpeg_valid, inputs).reason,
             Reason::NoStoredState
         );
     }
@@ -3512,7 +3600,7 @@ mod tests {
             Mode::Introduction,
             Some(&state),
             ffmpeg_valid,
-            &SeasonInputs::default(),
+            (&SeasonInputs::default(), ""),
         );
         assert_eq!(check.reason, reason);
         assert_eq!(check.stored, table_hash);
@@ -3569,7 +3657,7 @@ mod tests {
                 &states,
                 &config,
                 true,
-                &SeasonInputs::default(),
+                (&SeasonInputs::default(), ""),
             )
             .await
             .expect("verify");
@@ -3681,7 +3769,7 @@ mod tests {
         let inputs = season_inputs(&SeasonOverrides::default(), &entries, &config);
         let (items, _) = h
             .task
-            .verify_queue(entries, &modes, &states, &config, true, &inputs)
+            .verify_queue(entries, &modes, &states, &config, true, (&inputs, ""))
             .await
             .expect("verify");
         let open: Vec<Mode> = modes
@@ -3745,11 +3833,309 @@ mod tests {
                 &states,
                 &config,
                 true,
-                &SeasonInputs::default(),
+                (&SeasonInputs::default(), ""),
             )
             .await
             .expect("verify");
         assert!(!has_uncached_work(&items, Mode::Introduction));
+    }
+
+    /// `TestQueueVerifier.Season` (PR 1197): what a season's hashes take.
+    #[derive(Debug, Clone, Copy)]
+    struct KeepSeason {
+        action: AnalyzerAction,
+        inputs: SeasonInputs,
+        request: &'static str,
+        ffmpeg_valid: bool,
+    }
+
+    impl Default for KeepSeason {
+        fn default() -> Self {
+            Self {
+                action: AnalyzerAction::Default,
+                inputs: SeasonInputs::default(),
+                request: "",
+                ffmpeg_valid: true,
+            }
+        }
+    }
+
+    impl KeepSeason {
+        fn with(change: fn(&mut Self)) -> Self {
+            let mut season = Self::default();
+            change(&mut season);
+            season
+        }
+
+        fn keep(self, mode: Mode, available: bool) -> String {
+            config_hash::keep(mode, self.action, available, &self.inputs, self.request)
+        }
+
+        /// The `mode` state a pass of this season writes under `c`
+        /// (`Season.Record`).
+        fn record(self, c: &IntroSkipperConfig, mode: Mode) -> SeasonState {
+            SeasonState {
+                action: self.action,
+                episode_ids: [entry(1).episode_id].into(),
+                config_hash: config_hash::analysis(
+                    c,
+                    mode,
+                    self.action,
+                    self.ffmpeg_valid,
+                    &self.inputs,
+                ),
+                keep_hash: Some(self.keep(mode, self.ffmpeg_valid)),
+                ..SeasonState::default()
+            }
+        }
+
+        /// `Season.Verify`: the state checked under this season's action
+        /// and inputs.
+        fn verify(self, c: &IntroSkipperConfig, mode: Mode, mut state: SeasonState) -> ModeCheck {
+            state.action = self.action;
+            check_mode(
+                c,
+                mode,
+                Some(&state),
+                self.ffmpeg_valid,
+                (&self.inputs, self.request),
+            )
+        }
+    }
+
+    /// `OtherPluginWideSettings`: a plugin-wide change every mode's hash
+    /// reads.
+    fn other_plugin_wide_settings() -> IntroSkipperConfig {
+        IntroSkipperConfig {
+            full_length_chapters: !cfg().full_length_chapters,
+            ..cfg()
+        }
+    }
+
+    /// `TestQueueVerifier`'s kept-result cases (PR 1197) that a season's
+    /// state has: whether `KeepExistingAnalysis` is on, the season that
+    /// wrote the state (under `OtherPluginWideSettings` or not, with or
+    /// without a keep hash), the season that verifies it, whether that
+    /// settles it, and whether it is confirmed under the verifying season's
+    /// keep hash with Chromaprint available. The settled state leaves an
+    /// item with a segment `Analyzed`, one without `NoSegments`.
+    #[rstest::rstest]
+    #[case::keep_settles_stale_record_with_current_keep_hash(true, (KeepSeason::default(), true, true), KeepSeason::default(), true, false)]
+    #[case::keep_off_reopens_the_stale_record(false, (KeepSeason::default(), true, true), KeepSeason::default(), false, false)]
+    #[case::keep_reopens_when_the_action_changed_to_chapter(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.action = AnalyzerAction::Chapter), false, false)]
+    #[case::keep_reopens_when_the_action_changed_to_none(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.action = AnalyzerAction::None), false, false)]
+    #[case::keep_reopens_when_the_preview_choice_changed(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.inputs.preview_from_credits_end = true), false, false)]
+    #[case::keep_reopens_result_made_without_chromaprint_once_it_is_available(true, (KeepSeason::with(|s| s.ffmpeg_valid = false), true, true), KeepSeason::default(), false, false)]
+    #[case::keep_failed_probe_keeps_result_made_with_chromaprint(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.ffmpeg_valid = false), true, false)]
+    #[case::keep_recheck_request_sends_stale_record_back(true, (KeepSeason::default(), true, true), KeepSeason::with(|s| s.request = "r1"), false, false)]
+    #[case::recheck_confirms_current_record_without_reopening(false, (KeepSeason::default(), false, true), KeepSeason::with(|s| s.request = "r1"), true, true)]
+    #[case::confirmation_uses_the_available_pair_while_the_probe_fails(true, (KeepSeason::default(), false, true), KeepSeason::with(|s| { s.request = "r1"; s.ffmpeg_valid = false; }), true, true)]
+    #[case::keep_keeps_record_without_keep_hash_under_the_available_keep_hash(true, (KeepSeason::default(), true, false), KeepSeason::with(|s| s.ffmpeg_valid = false), true, true)]
+    #[case::keep_off_record_without_keep_hash_is_judged_by_config_hash(false, (KeepSeason::default(), true, false), KeepSeason::default(), false, false)]
+    fn kept_results_follow_the_queue_verifier(
+        #[case] keep_existing_analysis: bool,
+        #[case] (recorder, other_settings, with_keep_hash): (KeepSeason, bool, bool),
+        #[case] verifier: KeepSeason,
+        #[case] settled: bool,
+        #[case] confirmed: bool,
+    ) {
+        let mode = Mode::Introduction;
+        let recorded_under = if other_settings {
+            other_plugin_wide_settings()
+        } else {
+            cfg()
+        };
+        let mut state = recorder.record(&recorded_under, mode);
+        if !with_keep_hash {
+            state.keep_hash = None;
+        }
+        let c = IntroSkipperConfig {
+            keep_existing_analysis,
+            ..cfg()
+        };
+        let check = verifier.verify(&c, mode, state.clone());
+        assert_eq!(check.matches(), settled, "{check:?}");
+        // A kept state stands under its own keep hash, or the one it is
+        // confirmed under.
+        assert_eq!(
+            check.kept,
+            (settled && other_settings).then(|| {
+                (state.keep_hash.clone()).unwrap_or_else(|| verifier.keep(mode, true))
+            }),
+            "{check:?}"
+        );
+        assert_eq!(
+            check.confirm,
+            confirmed.then(|| verifier.keep(mode, true)),
+            "{check:?}"
+        );
+        let mut automatic = seg(mode, 0.0, 30.0);
+        automatic.config_hash.clone_from(&state.config_hash);
+        let checks = HashMap::from([(mode, check)]);
+        let states = HashMap::from([(mode, state)]);
+        for (segments, when_settled) in [
+            (vec![automatic], EpisodeState::Analyzed),
+            (Vec::new(), EpisodeState::NoSegments),
+        ] {
+            let mut item = Item::new(entry(1));
+            derive_states(&mut item, &segments, &[mode], &states, &checks);
+            let expected = if settled {
+                when_settled
+            } else {
+                EpisodeState::NotAnalyzed
+            };
+            assert_eq!(item.get(mode), expected);
+        }
+    }
+
+    /// `Keep_ReopensWhenASeasonOverrideChanged`: a Recap result kept under
+    /// other plugin-wide settings reopens once the season sets an override
+    /// or changes its preview choice.
+    #[rstest::rstest]
+    #[case::percent(KeepSeason::with(|s| s.inputs.analysis_percent = Some(30)))]
+    #[case::limit(KeepSeason::with(|s| s.inputs.analysis_length_limit = Some(12)))]
+    #[case::derive(KeepSeason::with(|s| s.inputs.preview_from_credits_end = true))]
+    #[case::subtitle_recap(KeepSeason::with(|s| s.inputs.subtitle_recap_detection = Some(false)))]
+    #[case::subtitle_preview(KeepSeason::with(|s| s.inputs.subtitle_preview_detection = Some(true)))]
+    fn keep_reopens_when_a_season_override_changed(#[case] edited: KeepSeason) {
+        let state = KeepSeason::default().record(&other_plugin_wide_settings(), Mode::Recap);
+        let c = IntroSkipperConfig {
+            keep_existing_analysis: true,
+            ..cfg()
+        };
+        let check = edited.verify(&c, Mode::Recap, state);
+        assert_eq!(check.reason, Reason::ConfigHashChanged, "{check:?}");
+    }
+
+    /// `ChapterSourceSwitch_ChecksOnlyWithKeepOff`: a state recorded under
+    /// the other chapter source settles either way, and gets the chapter
+    /// source check only with the option off (with it on, `Judge` keeps it
+    /// first); and `Confirmation_SkipsKeptOtherSourceAndUserProvidedRecords`:
+    /// neither is confirmed, whatever keep hash the other-source one holds.
+    #[rstest::rstest]
+    #[case::keep(true)]
+    #[case::keep_off(false)]
+    fn a_chapter_source_switch_is_checked_only_with_keep_off(#[case] keep: bool) {
+        let season = KeepSeason::default();
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..cfg()
+        };
+        let mut state = season.record(&embedded, Mode::Introduction);
+        if !keep {
+            state.keep_hash = Some("old".to_owned());
+        }
+        let c = IntroSkipperConfig {
+            keep_existing_analysis: keep,
+            ..cfg()
+        };
+        let check = season.verify(&c, Mode::Introduction, state);
+        assert!(check.matches(), "{check:?}");
+        assert_eq!(check.kept.is_some(), keep, "{check:?}");
+        assert_eq!(check.source_check.is_some(), !keep, "{check:?}");
+        assert_eq!(check.confirm, None, "{check:?}");
+    }
+
+    /// A mode records the hashes it kept while an item still holds a kept
+    /// result, so that result keeps the hash it was made under and the keep
+    /// hash it stands under (the one with Chromaprint available, kept while
+    /// the probe fails, too); with none left (a rescan, a settled-season
+    /// reset), or with nothing kept, the current ones.
+    #[rstest::rstest]
+    #[case::kept_with_a_result(true, EpisodeState::Analyzed, ("STORED", "KEPT"))]
+    #[case::kept_without_one(true, EpisodeState::NoSegments, ("CURRENT", "KEEP"))]
+    #[case::not_kept(false, EpisodeState::Analyzed, ("CURRENT", "KEEP"))]
+    fn a_mode_records_the_kept_hash_while_a_kept_result_stands(
+        #[case] kept: bool,
+        #[case] state: EpisodeState,
+        #[case] expected: (&str, &str),
+    ) {
+        let check = ModeCheck {
+            reason: Reason::None,
+            action: AnalyzerAction::Default,
+            stored: "STORED".to_owned(),
+            expected: "CURRENT".to_owned(),
+            keep: "KEEP".to_owned(),
+            kept: kept.then(|| "KEPT".to_owned()),
+            confirm: None,
+            source_check: None,
+        };
+        let mut items = [Item::new(entry(1)), Item::new(entry(2))];
+        items[0].set(Mode::Introduction, state);
+        let (hash, keep) = record_hash(&check, &items, Mode::Introduction, "CURRENT");
+        assert_eq!((hash.as_str(), keep.as_str()), expected);
+    }
+
+    /// B12 (PR 1197): with `KeepExistingAnalysis` on, a settings change
+    /// reruns nothing that has results, and the season keeps the hash they
+    /// were made under; a re-check request then reruns the modes the change
+    /// touched (here even with the fingerprint cache gone) and confirms the
+    /// others under the new request.
+    #[tokio::test]
+    async fn kept_analysis_survives_a_settings_change_until_a_recheck() {
+        use crate::intro_skipper::tests::{SEASON, TWO_EPISODES, harness};
+        use ferrofin_core::ScheduledTask as _;
+        use std::sync::atomic::Ordering::SeqCst;
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"KeepExistingAnalysis":true}"#,
+            true,
+        )
+        .await;
+        let progress = TaskProgress::default();
+        let pass = || h.task.execute(&progress);
+        pass().await.expect("analyse");
+        let analysed = h.task.actions.season_states(SEASON).await.expect("states");
+        let mut config = (*h.task.load_config().await).clone();
+        config.minimum_intro_duration += 1;
+        *h.task.runtime.config.lock().await = Some(Arc::new(config.clone()));
+        std::fs::remove_dir_all(h.task.cache_dir.resolve()).expect("drop the cache");
+        let first = h.calls.load(SeqCst);
+
+        pass().await.expect("kept");
+        assert_eq!(h.calls.load(SeqCst), first, "nothing analysed again");
+        let kept = h.task.actions.season_states(SEASON).await.expect("states");
+        assert_eq!(kept, analysed, "kept as it was");
+
+        h.task
+            .actions
+            .request_analysis_recheck()
+            .await
+            .expect("request");
+        pass().await.expect("rechecked");
+        assert!(h.calls.load(SeqCst) > first, "the changed mode ran again");
+        let request = h
+            .task
+            .actions
+            .analysis_recheck_request()
+            .await
+            .expect("request");
+        let season = SeasonInputs::default();
+        let rechecked = h.task.actions.season_states(SEASON).await.expect("states");
+        for mode in modes(&config) {
+            let state = &rechecked[&mode];
+            let current = config_hash::analysis(&config, mode, state.action, true, &season);
+            assert_eq!(state.config_hash, current, "{mode:?}");
+            assert_eq!(
+                state.keep_hash,
+                Some(config_hash::keep(
+                    mode,
+                    state.action,
+                    true,
+                    &season,
+                    &request
+                )),
+                "{mode:?}"
+            );
+            // Only Introduction reads the minimum intro: the credits pass
+            // keeps its default's literal (`9696ff5`).
+            assert_eq!(
+                state.config_hash != analysed[&mode].config_hash,
+                mode == Mode::Introduction,
+                "{mode:?}"
+            );
+        }
     }
 
     /// `AdjustIntroEndBasedOnSilenceAsync`: the first silence that overlaps

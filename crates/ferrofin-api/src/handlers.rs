@@ -814,6 +814,7 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
     ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
     ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
+    ("post", "/Intros/RecheckAnalysis", "intro-skipper"),
     ("get", "/Intros/ScanStatus/{SeasonId}", "intro-skipper"),
     (
         "get",

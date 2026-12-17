@@ -1280,7 +1280,7 @@ mod tests {
                 .expect("row");
             h.task
                 .actions
-                .set_episode_ids(SEASON, mode, &[EP_A], "HASH")
+                .set_episode_ids(SEASON, mode, &[EP_A], "HASH", "K")
                 .await
                 .expect("recorded");
         }

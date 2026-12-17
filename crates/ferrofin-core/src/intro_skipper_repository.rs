@@ -51,6 +51,10 @@ type SegmentRow = (String, i32, f64, f64, bool, i32, String);
 /// copied into the seasons (upstream's `preview-from-credits-end-migrated`).
 const PREVIEW_SETTING_MIGRATED: &str = "intro_skipper_preview_from_credits_end_migrated";
 
+/// The `FerrofinMeta` key of Intro Skipper's re-check request (upstream's
+/// `PluginMetadata` key `analysis-recheck-request`).
+const RECHECK_REQUEST_KEY: &str = "intro_skipper_analysis_recheck_request";
+
 /// The columns [`SegmentRow`] reads.
 const SEGMENT_COLUMNS: &str =
     r#""ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash""#;
@@ -773,8 +777,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        let rows: Vec<(i32, i32, String, String, String)> = sqlx::query_as(
-            r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "SettledReanalysisEpisodeIds"
+        let rows: Vec<(i32, i32, String, String, Option<String>, String)> = sqlx::query_as(
+            r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "KeepHash",
+                      "SettledReanalysisEpisodeIds"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
         )
         .bind(season_id.to_string())
@@ -783,17 +788,20 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .map(|(mode, action, episodes, config_hash, settled)| {
-                (
-                    AnalysisMode::from_discriminant(mode),
-                    SeasonState {
-                        action: AnalyzerAction::from_discriminant(action),
-                        episode_ids: id_set(&episodes),
-                        config_hash,
-                        settled_episode_ids: id_set(&settled),
-                    },
-                )
-            })
+            .map(
+                |(mode, action, episodes, config_hash, keep_hash, settled)| {
+                    (
+                        AnalysisMode::from_discriminant(mode),
+                        SeasonState {
+                            action: AnalyzerAction::from_discriminant(action),
+                            episode_ids: id_set(&episodes),
+                            config_hash,
+                            keep_hash,
+                            settled_episode_ids: id_set(&settled),
+                        },
+                    )
+                },
+            )
             .collect())
     }
 
@@ -803,21 +811,77 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         episode_ids: &[Uuid],
         config_hash: &str,
+        keep_hash: &str,
     ) -> Result<(), ServiceError> {
         sqlx::query(
-            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "EpisodeIds", "ConfigHash")
-               VALUES (?1, ?2, ?3, ?4)
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
+                   ("SeasonId", "Type", "EpisodeIds", "ConfigHash", "KeepHash")
+               VALUES (?1, ?2, ?3, ?4, ?5)
                ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
-                   "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash""#,
+                   "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash",
+                   "KeepHash" = excluded."KeepHash""#,
         )
         .bind(season_id.to_string())
         .bind(mode.value())
         .bind(json_ids(episode_ids)?)
         .bind(config_hash)
+        .bind(keep_hash)
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn confirm_keep_hash(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
+        keep_hash: &str,
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ?4
+               WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
+        )
+        .bind(season_id.to_string())
+        .bind(mode.value())
+        .bind(config_hash)
+        .bind(keep_hash)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn analysis_recheck_request(&self) -> Result<String, ServiceError> {
+        Ok(self
+            .db
+            .meta_get(RECHECK_REQUEST_KEY)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        sqlx::query(
+            r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
+               ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
+        )
+        .bind(RECHECK_REQUEST_KEY)
+        .bind(Uuid::new_v4().simple().to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        // An empty keep hash matches none, so a state no pass has confirmed
+        // yet is not kept as it stands under the new request either.
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ''
+               WHERE "KeepHash" IS NULL"#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
     }
 
     async fn remove_episode_ids(
@@ -1469,6 +1533,58 @@ mod tests {
         assert!(segments.is_empty(), "{segments:?}");
     }
 
+    /// PR 1197's facade: a state's keep hash is written with it, confirmed
+    /// only while it holds the hash verification judged, and a re-check
+    /// request replaces the token and gives every state without one an
+    /// empty keep hash, which matches none.
+    #[tokio::test]
+    async fn keep_hashes_and_the_recheck_request() {
+        use AnalysisMode::{Credits, Introduction, Recap};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let season = Uuid::from_u128(9);
+        assert_eq!(store.analysis_recheck_request().await.unwrap(), "");
+        store
+            .set_episode_ids(season, Introduction, &[Uuid::from_u128(1)], "H1", "K1")
+            .await
+            .unwrap();
+        store
+            .set_episode_ids(season, Credits, &[], "H2", "K2")
+            .await
+            .unwrap();
+        // An action alone makes a state without a keep hash.
+        store
+            .set_analyzer_actions(season, &[(Recap, AnalyzerAction::Chapter)])
+            .await
+            .unwrap();
+        let keep =
+            |states: &HashMap<AnalysisMode, SeasonState>, mode| states[&mode].keep_hash.clone();
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K1"));
+        assert_eq!(keep(&states, Recap), None);
+
+        store
+            .confirm_keep_hash(season, Introduction, "H1", "K3")
+            .await
+            .unwrap();
+        // Rewritten since it was judged: left as it is.
+        store
+            .confirm_keep_hash(season, Credits, "OLD", "K3")
+            .await
+            .unwrap();
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&states, Credits).as_deref(), Some("K2"));
+
+        store.request_analysis_recheck().await.unwrap();
+        let first = store.analysis_recheck_request().await.unwrap();
+        assert_eq!(first.len(), 32, "{first}");
+        let states = store.season_states(season).await.unwrap();
+        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&states, Recap).as_deref(), Some(""));
+        store.request_analysis_recheck().await.unwrap();
+        assert_ne!(store.analysis_recheck_request().await.unwrap(), first);
+    }
+
     #[tokio::test]
     async fn season_state_tracks_analysed_episodes() {
         use AnalysisMode::{Credits, Introduction};
@@ -1480,11 +1596,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Introduction, &[a, b, c], "H1")
+            .set_episode_ids(season, Introduction, &[a, b, c], "H1", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Credits, &[a, b], "H2")
+            .set_episode_ids(season, Credits, &[a, b], "H2", "K")
             .await
             .unwrap();
         let states = store.season_states(season).await.unwrap();
@@ -1549,7 +1665,7 @@ mod tests {
         // A reset deletes the automatic segments of its modes and empties
         // their lists, together.
         store
-            .set_episode_ids(season, Credits, &[c], "h1")
+            .set_episode_ids(season, Credits, &[c], "h1", "K")
             .await
             .unwrap();
         store
@@ -1587,7 +1703,7 @@ mod tests {
             store.update_timestamp(segment).await.unwrap();
         }
         store
-            .set_episode_ids(season, Introduction, &[a, b], "h1")
+            .set_episode_ids(season, Introduction, &[a, b], "h1", "K")
             .await
             .unwrap();
         // Segments only: the season's record waits for the mode's run.
@@ -1683,7 +1799,7 @@ mod tests {
         }
         for (season, mode) in [(s1, Introduction), (s2, Introduction), (s1, Credits)] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1")
+                .set_episode_ids(season, mode, &[a, b], "h1", "K")
                 .await
                 .unwrap();
         }
@@ -1728,12 +1844,12 @@ mod tests {
         }
         for mode in [Introduction, Credits] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1")
+                .set_episode_ids(season, mode, &[a, b], "h1", "K")
                 .await
                 .unwrap();
         }
         store
-            .set_episode_ids(other, Introduction, &[b], "h1")
+            .set_episode_ids(other, Introduction, &[b], "h1", "K")
             .await
             .unwrap();
 
@@ -2154,7 +2270,7 @@ mod tests {
         };
         for mode in [Credits, Preview] {
             store
-                .set_episode_ids(season, mode, &all, "h")
+                .set_episode_ids(season, mode, &all, "h", "K")
                 .await
                 .unwrap();
         }
@@ -2535,7 +2651,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Introduction, &[episode, other], "H")
+            .set_episode_ids(season, Introduction, &[episode, other], "H", "K")
             .await
             .unwrap();
         store
@@ -2716,11 +2832,11 @@ mod tests {
         }
         store.set_excluded(lost_season, loser, true).await.unwrap();
         store
-            .set_episode_ids(kept_season, Introduction, &[loser, kept], "H")
+            .set_episode_ids(kept_season, Introduction, &[loser, kept], "H", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Introduction, &[loser], "old")
+            .set_episode_ids(lost_season, Introduction, &[loser], "old", "K")
             .await
             .unwrap();
         store
@@ -2728,7 +2844,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Credits, &[loser], "C")
+            .set_episode_ids(lost_season, Credits, &[loser], "C", "K")
             .await
             .unwrap();
 
@@ -2934,7 +3050,7 @@ mod tests {
         seed_item(&db, season, BaseItemKind::Season).await;
         // A list naming the season's id (no list does): not rewritten.
         store
-            .set_episode_ids(holder, Introduction, &[season], "H")
+            .set_episode_ids(holder, Introduction, &[season], "H", "K")
             .await
             .unwrap();
         let done = rekey_rows(
