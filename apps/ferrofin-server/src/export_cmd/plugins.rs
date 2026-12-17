@@ -107,9 +107,9 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// and the `12.0` (`e29a760`) settings ported so far, in its order
 /// (`UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
-/// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`,
-/// `UseHardwareDecoding`); `CacheFingerprints`, which `12.0` removed
-/// (PR 966), is not written.
+/// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
+/// settings and `UseHardwareDecoding`); `CacheFingerprints`, which `12.0`
+/// removed (PR 966), is not written.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -172,7 +172,11 @@ const INTRO_SKIPPER: &[&str] = &[
     "ChapterAnalyzerRecapPattern",
     "ChapterAnalyzerCommercialPattern",
     "IntroEndOffset",
+    "CreditsEndOffset",
+    "IncludeCreditsEndOffsetWhenSnapping",
     "IntroStartOffset",
+    "CreditsStartOffset",
+    "IncludeIntroStartOffsetWhenSnapping",
     "MaximumFingerprintPointDifferences",
     "MaximumTimeSkip",
     "InvertedIndexShift",
@@ -184,6 +188,9 @@ const INTRO_SKIPPER: &[&str] = &[
     "UseHardwareDecoding",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",
+    "AutoSkipIntro",
+    "AutoSkipCredits",
+    "SkipButtonVisibleSeconds",
     "EnableMainMenu",
 ];
 

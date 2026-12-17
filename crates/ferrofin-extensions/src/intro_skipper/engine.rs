@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use chrono::{DateTime, Utc};
 use ferrofin_chromaprint::{AnalysisMode as PrintMode, CompareConfig, TimeRange, compare_episodes};
 use ferrofin_model::entities_media::ChapterInfo;
-use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction};
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{self as intro_store, SeasonState, StoredSegment};
 use ferrofin_traits::tasks::TaskProgress;
@@ -799,11 +799,16 @@ fn chapter_boundary(chapters: &[f64], reference: f64, (start, end): (f64, f64)) 
 }
 
 /// `TimeAdjustmentHelper.AdjustIntroTimesAsync`'s pure part: snap a start
-/// near the episode start to 0 (no start offset then), else move it to the
-/// nearest chapter and apply `IntroStartOffset`; snap an end near the episode
-/// end to it, else move it to the nearest chapter and apply `IntroEndOffset`.
-/// An end not snapped comes with the window silence and keyframe snapping
-/// then search (see [`DetectSegmentsTask::adjust_intro_times`]).
+/// near the episode start to 0, else move it to the nearest chapter; then
+/// apply the mode's start offset, to a snapped start only for Credits or with
+/// `IncludeIntroStartOffsetWhenSnapping`; snap an end near the episode end to
+/// it (less `CreditsEndOffset` with `IncludeCreditsEndOffsetWhenSnapping`),
+/// else move it to the nearest chapter and apply the mode's end offset.
+/// Introduction takes the intro offsets, Credits the credits ones, the other
+/// modes none (intro-skipper `e1c9d80`, `148e6f6`). An end not snapped comes
+/// with the window silence and keyframe snapping then search (see
+/// [`DetectSegmentsTask::adjust_intro_times`]). A start not before the end
+/// leaves no segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Adjusted {
     start: f64,
@@ -811,8 +816,22 @@ struct Adjusted {
     window: Option<(f64, f64)>,
 }
 
+/// The mode's playback offsets, `(start, end)`: the intro ones for
+/// Introduction, the credits ones for Credits, none otherwise.
+pub(super) fn playback_offsets(c: &IntroSkipperConfig, mode: Mode) -> (f64, f64) {
+    match mode {
+        Mode::Introduction => (
+            f64::from(c.intro_start_offset),
+            f64::from(c.intro_end_offset),
+        ),
+        Mode::Credits => (c.credits_start_offset, c.credits_end_offset),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn adjust_times(
     c: &IntroSkipperConfig,
+    mode: Mode,
     duration: f64,
     chapters: &[f64],
     (start, end): (f64, f64),
@@ -831,26 +850,36 @@ fn adjust_times(
             window: None,
         };
     }
-    let adjusted_start = if start < 0.0 || snaps_to_start(start, c.end_snap_threshold) {
+    let (start_offset, end_offset) = playback_offsets(c, mode);
+    let snap_to_start = start < 0.0 || snaps_to_start(start, c.end_snap_threshold);
+    let mut adjusted_start = if snap_to_start {
         0.0
+    } else if chapters.is_empty() {
+        start
     } else {
-        let moved = if chapters.is_empty() {
-            start
-        } else {
-            let range = search_range(
-                start,
-                duration,
-                c.adjust_window_outward,
-                c.adjust_window_inward,
-            );
-            chapter_boundary(chapters, start, range)
-        };
-        (moved + f64::from(c.intro_start_offset)).clamp(0.0, duration.max(0.0))
+        let range = search_range(
+            start,
+            duration,
+            c.adjust_window_outward,
+            c.adjust_window_inward,
+        );
+        chapter_boundary(chapters, start, range)
     };
+    if !snap_to_start
+        || mode == Mode::Credits
+        || (mode == Mode::Introduction && c.include_intro_start_offset_when_snapping)
+    {
+        adjusted_start = (adjusted_start + start_offset).clamp(0.0, duration.max(0.0));
+    }
     if end >= duration - c.end_snap_threshold - EPSILON {
+        let end = if mode == Mode::Credits && c.include_credits_end_offset_when_snapping {
+            (duration - end_offset).clamp(0.0, duration.max(0.0))
+        } else {
+            duration
+        };
         return Adjusted {
             start: adjusted_start,
-            end: duration,
+            end,
             window: None,
         };
     }
@@ -865,7 +894,7 @@ fn adjust_times(
         );
         chapter_boundary(chapters, end, range)
     };
-    let adjusted_end = (moved - f64::from(c.intro_end_offset)).clamp(0.0, duration.max(0.0));
+    let adjusted_end = (moved - end_offset).clamp(0.0, duration.max(0.0));
     Adjusted {
         start: adjusted_start,
         end: adjusted_end,
@@ -876,11 +905,6 @@ fn adjust_times(
             c.adjust_window_outward,
         )),
     }
-}
-
-/// The adjusted times, unless the start is not before the end: the original.
-fn settle_times(original: (f64, f64), start: f64, end: f64) -> (f64, f64) {
-    if start >= end { original } else { (start, end) }
 }
 
 /// `AdjustIntroEndBasedOnSilenceAsync`'s pick: the start of the first
@@ -1073,7 +1097,15 @@ impl DetectSegmentsTask {
         for &mode in modes {
             let of = (mode, consensus.contains(&mode));
             match self
-                .analyze_mode(season_id, &mut items, of, &states, config, fingerprinter)
+                .analyze_mode(
+                    season_id,
+                    &mut items,
+                    of,
+                    &states,
+                    config,
+                    fingerprinter,
+                    &mut update,
+                )
                 .await
             {
                 Ok(analyzed) => {
@@ -1092,17 +1124,7 @@ impl DetectSegmentsTask {
             }
         }
         if update && config.update_media_segments {
-            for &item_id in &ids {
-                if let Err(err) = intro_store::refresh(
-                    self.actions.as_ref(),
-                    self.media_segments.as_ref(),
-                    item_id,
-                )
-                .await
-                {
-                    tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
-                }
-            }
+            self.publish(&ids).await;
         }
         if !completed.is_empty()
             && let Err(err) = self
@@ -1180,6 +1202,9 @@ impl DetectSegmentsTask {
     /// One mode of a season (`AnalyzeItemsAsync(plugin, items, mode)`): how
     /// many items it newly analysed. A store failure is an error, so the
     /// mode's analysed list is not recorded and the items are retried.
+    /// `republish` is set when it cleared stored segments, so the season's
+    /// published ones follow even when nothing replaces them.
+    #[allow(clippy::too_many_arguments)] // the season's state, threaded through
     async fn analyze_mode(
         &self,
         season_id: Uuid,
@@ -1188,6 +1213,7 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
+        republish: &mut bool,
     ) -> Result<usize, ServiceError> {
         if !has_uncached_work(items, mode) {
             return Ok(0);
@@ -1225,9 +1251,12 @@ impl DetectSegmentsTask {
             .filter(|i| i.get(mode) != EpisodeState::UserProvided)
             .map(|i| i.entry.episode_id)
             .collect();
-        self.actions
+        // 12.0's store mirrors this delete into the published segments.
+        *republish |= self
+            .actions
             .clean_stale_automatic(&automatic, mode, &hash)
-            .await?;
+            .await?
+            > 0;
         for analyzer in analyzer_chain(
             mode,
             category,
@@ -1395,7 +1424,8 @@ impl DetectSegmentsTask {
             if let Some(range) = found.get(&index) {
                 let snap = config.adjust_intro_based_on_chapters;
                 let found = (range.start, range.end);
-                self.store_found(&mut items[index], mode, found, config, snap)
+                let source = SegmentSource::Chromaprint;
+                self.store_found(&mut items[index], mode, found, config, snap, source)
                     .await?;
             }
         }
@@ -1508,23 +1538,32 @@ impl DetectSegmentsTask {
             else {
                 continue;
             };
-            self.actions
+            // A higher-ranked preview (a chapter's) or a deleted range refuses it.
+            let stored = self
+                .actions
                 .update_timestamp(StoredSegment {
                     item_id: id,
                     mode: Mode::Preview,
                     start,
                     end,
                     is_user_provided: false,
+                    source: SegmentSource::CreditsDerived,
                     config_hash: preview_hash.to_owned(),
                 })
                 .await?;
-            item.set(Mode::Preview, EpisodeState::Analyzed);
+            if stored {
+                item.set(Mode::Preview, EpisodeState::Analyzed);
+            }
         }
         Ok(())
     }
 
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
-    /// stored under the mode's hash, and the item marked analysed.
+    /// stored under the mode's hash with its `source`, and the item marked
+    /// analysed when the store takes it ([`Self::store_segment`]). A range
+    /// the adjustment leaves empty deletes the item's automatic segment of
+    /// the mode instead (republishing the item, with `UpdateMediaSegments`)
+    /// and marks it as having none.
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
@@ -1532,32 +1571,73 @@ impl DetectSegmentsTask {
         found: (f64, f64),
         config: &IntroSkipperConfig,
         snap_to_chapters: bool,
+        source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        let adjusted = self
+        let (start, end) = self
             .adjust_intro_times(&item.entry, mode, found, config, snap_to_chapters)
             .await;
-        self.store_segment(item, mode, adjusted).await
+        if intro_store::is_valid(start, end) {
+            return self.store_segment(item, mode, (start, end), source).await;
+        }
+        // The offsets consumed the range: no segment, and none left from an
+        // earlier pass (intro-skipper `e1c9d80`), published ones included, as
+        // 12.0's store mirrors the deletion into them.
+        tracing::debug!(
+            item = item.entry.name,
+            ?mode,
+            start,
+            end,
+            "intro skipper: the adjusted start is not before the end; no segment"
+        );
+        let item_id = item.entry.episode_id;
+        self.actions.delete_automatic(item_id, mode).await?;
+        item.set(mode, EpisodeState::NoSegments);
+        if config.update_media_segments {
+            self.publish(&[item_id]).await;
+        }
+        Ok(())
     }
 
-    /// A find stored as it is, under the mode's hash, and the item marked
-    /// analysed.
+    /// The items' segments published to `MediaSegments` again; a failure is
+    /// logged and the rest are still published.
+    async fn publish(&self, ids: &[Uuid]) {
+        for &item_id in ids {
+            if let Err(err) =
+                intro_store::refresh(self.actions.as_ref(), self.media_segments.as_ref(), item_id)
+                    .await
+            {
+                tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
+            }
+        }
+    }
+
+    /// A find stored as it is, under the mode's hash with its `source`, and
+    /// the item marked analysed. A find the store refuses (within a range a
+    /// user deleted, or under a higher-ranked segment) leaves the item to
+    /// the analyzers after this one, as 12.0's analyzers do with a write
+    /// `ReplaceAutoSegmentsAsync` refuses.
     pub(super) async fn store_segment(
         &self,
         item: &mut Item,
         mode: Mode,
         (start, end): (f64, f64),
+        source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        self.actions
+        let stored = self
+            .actions
             .update_timestamp(StoredSegment {
                 item_id: item.entry.episode_id,
                 mode,
                 start,
                 end,
                 is_user_provided: false,
+                source,
                 config_hash: item.config_hash.clone(),
             })
             .await?;
-        item.set(mode, EpisodeState::Analyzed);
+        if stored {
+            item.set(mode, EpisodeState::Analyzed);
+        }
         Ok(())
     }
 
@@ -1580,9 +1660,9 @@ impl DetectSegmentsTask {
         } else {
             Vec::new()
         };
-        let adjusted = adjust_times(config, entry.duration, &chapters, original);
+        let adjusted = adjust_times(config, mode, entry.duration, &chapters, original);
         let Some(window) = adjusted.window else {
-            return settle_times(original, adjusted.start, adjusted.end);
+            return (adjusted.start, adjusted.end);
         };
         let options = ProcessOptions::new(&config.process_priority, config.process_threads);
         let mut end = adjusted.end;
@@ -1609,7 +1689,7 @@ impl DetectSegmentsTask {
                 }
             }
         }
-        settle_times(original, adjusted.start, end)
+        (adjusted.start, end)
     }
 
     /// The item's chapter starts (seconds).
@@ -1660,15 +1740,31 @@ mod tests {
         IntroSkipperConfig::default()
     }
 
-    /// The pure adjustment settled (no silence or keyframe detection).
+    /// The pure Introduction adjustment (no silence or keyframe detection).
     fn adjusted(
         c: &IntroSkipperConfig,
         duration: f64,
         chapters: &[f64],
         original: (f64, f64),
     ) -> (f64, f64) {
-        let a = adjust_times(c, duration, chapters, original);
-        settle_times(original, a.start, a.end)
+        adjusted_as(c, Mode::Introduction, duration, original, chapters)
+    }
+
+    /// The pure adjustment for `mode`; `(0, 0)`, upstream's invalid
+    /// `Segment`, when it leaves no range.
+    fn adjusted_as(
+        c: &IntroSkipperConfig,
+        mode: Mode,
+        duration: f64,
+        original: (f64, f64),
+        chapters: &[f64],
+    ) -> (f64, f64) {
+        let a = adjust_times(c, mode, duration, chapters, original);
+        if intro_store::is_valid(a.start, a.end) {
+            (a.start, a.end)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     fn entry(episode_number: i64) -> QueuedEpisode {
@@ -1698,6 +1794,7 @@ mod tests {
             start,
             end,
             is_user_provided: false,
+            source: ferrofin_model::intro_skipper::SegmentSource::Unknown,
             config_hash: String::new(),
         }
     }
@@ -1755,6 +1852,12 @@ mod tests {
         };
         // A start within EndSnapThreshold (2 s) snaps to 0 and skips the offset.
         assert_eq!(adjusted(&c, 1800.0, &[], (1.5, 60.0)), (0.0, 57.0));
+        // ...unless IncludeIntroStartOffsetWhenSnapping applies it there too.
+        let snapping = IntroSkipperConfig {
+            include_intro_start_offset_when_snapping: true,
+            ..c.clone()
+        };
+        assert_eq!(adjusted(&snapping, 1800.0, &[], (1.5, 60.0)), (2.0, 57.0));
         // Otherwise the offsets apply; an end near the episode end snaps to it.
         assert_eq!(adjusted(&c, 1800.0, &[], (30.0, 1799.0)), (32.0, 1800.0));
         // Chapters inside the window win: start window is [t-2, t+5].
@@ -1762,8 +1865,8 @@ mod tests {
             adjusted(&cfg(), 1800.0, &[34.0, 120.0], (30.0, 118.0)),
             (34.0, 120.0)
         );
-        // A start not before the end keeps the original.
-        assert_eq!(adjusted(&c, 1800.0, &[], (30.0, 31.0)), (30.0, 31.0));
+        // A start not before the end leaves no segment.
+        assert_eq!(adjusted(&c, 1800.0, &[], (30.0, 31.0)), (0.0, 0.0));
     }
 
     #[test]
@@ -2103,17 +2206,25 @@ mod tests {
         ));
     }
 
-    /// `TestTimeAdjustmentHelper` (intro-skipper `db09359`), its configuration:
-    /// a 2 s snap threshold and window, no chapter/silence/keyframe snapping.
+    /// `TestTimeAdjustmentHelper.StartAndEndOffsets` (intro-skipper
+    /// `e29a760`), its configuration: a 2 s snap threshold and window, no
+    /// chapter/silence/keyframe snapping.
     #[rstest::rstest]
-    // StartOffset_IsIgnored_When_SnappingToEpisodeStart
-    #[case(2, 0, 60.0, (1.2, 10.0), (0.0, 10.0))]
-    // StartOffset_IsApplied_When_NotSnapping
-    #[case(2, 0, 60.0, (5.0, 12.0), (7.0, 12.0))]
-    // Start_And_End_Are_Clamped_To_Duration
-    #[case(0, 100, 30.0, (-5.0, 200.0), (0.0, 30.0))]
+    // start within snap threshold: snapped to 0, then offset applied
+    #[case(2, true, 0, 60.0, (1.2, 10.0), (2.0, 10.0))]
+    // start at 0: offset applied when opted in
+    #[case(2, true, 0, 60.0, (0.0, 10.0), (2.0, 10.0))]
+    // start at 0: offset not applied when snapping and option is off
+    #[case(2, false, 0, 60.0, (0.0, 10.0), (0.0, 10.0))]
+    // offset consumes the whole intro: invalid segment
+    #[case(2, true, 0, 60.0, (1.0, 2.0), (0.0, 0.0))]
+    // not snapping: offset always applied
+    #[case(2, false, 0, 60.0, (5.0, 12.0), (7.0, 12.0))]
+    // negative start snaps to 0; end offset cannot push end past 0 or duration
+    #[case(0, false, 100, 30.0, (-5.0, 200.0), (0.0, 30.0))]
     fn time_adjustment_helper_cases(
         #[case] start_offset: i32,
+        #[case] include_start_offset_when_snapping: bool,
         #[case] end_offset: i32,
         #[case] duration: f64,
         #[case] original: (f64, f64),
@@ -2127,10 +2238,67 @@ mod tests {
             adjust_window_inward: 2.0,
             adjust_window_outward: 2.0,
             intro_start_offset: start_offset,
+            include_intro_start_offset_when_snapping: include_start_offset_when_snapping,
             intro_end_offset: end_offset,
             ..cfg()
         };
         assert_eq!(adjusted(&c, duration, &[], original), expected);
+    }
+
+    /// `TestTimeAdjustmentHelper` (intro-skipper `148e6f6`): the credits
+    /// offsets, fractional, apply to Credits alone; the end one at the episode
+    /// end only with `IncludeCreditsEndOffsetWhenSnapping`; Recap, Preview and
+    /// Commercial take no offset.
+    #[test]
+    fn credits_offsets_and_the_modes_without_offsets() {
+        let plain = IntroSkipperConfig {
+            adjust_intro_based_on_chapters: false,
+            adjust_intro_based_on_silence: false,
+            snap_to_keyframe: false,
+            ..cfg()
+        };
+        // CreditsOffsets_PreserveFractionalSeconds
+        let c = IntroSkipperConfig {
+            end_snap_threshold: 0.0,
+            credits_start_offset: 0.5,
+            credits_end_offset: 1.5,
+            ..plain.clone()
+        };
+        assert_eq!(
+            adjusted_as(&c, Mode::Credits, 200.0, (60.0, 90.0), &[]),
+            (60.5, 88.5)
+        );
+        // CreditsEndOffsetWhenSnapping_IsOptIn
+        for (include, expected_end) in [(true, 98.5), (false, 100.0)] {
+            let c = IntroSkipperConfig {
+                end_snap_threshold: 0.2,
+                credits_end_offset: 1.5,
+                include_credits_end_offset_when_snapping: include,
+                ..plain.clone()
+            };
+            let (_, end) = adjusted_as(&c, Mode::Credits, 100.0, (60.0, 99.9), &[]);
+            assert_eq!(end, expected_end, "include {include}");
+        }
+        // PlaybackOffsets_AreLimitedToIntroductionAndCredits
+        let c = IntroSkipperConfig {
+            intro_start_offset: 2,
+            intro_end_offset: 3,
+            credits_start_offset: 4.0,
+            credits_end_offset: 5.0,
+            ..plain
+        };
+        for mode in [Mode::Recap, Mode::Preview, Mode::Commercial] {
+            assert_eq!(
+                adjusted_as(&c, mode, 200.0, (60.0, 90.0), &[]),
+                (60.0, 90.0),
+                "{mode:?}"
+            );
+        }
+        // The credits start offset applies to a snapped start without opting in.
+        assert_eq!(
+            adjusted_as(&c, Mode::Credits, 200.0, (1.0, 90.0), &[]),
+            (4.0, 85.0)
+        );
     }
 
     /// `TestAnimePreviewRefresh`: credits and an existing preview (`(0, 0)` is
@@ -2305,6 +2473,7 @@ mod tests {
         let automatic = [seg(Mode::Introduction, 0.0, 30.0)];
         let user = [StoredSegment {
             is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
             ..seg(Mode::Introduction, 0.0, 30.0)
         }];
         assert_eq!(derive(&[], true), EpisodeState::NoSegments);
@@ -2407,6 +2576,64 @@ mod tests {
             .await
             .expect("verify");
         assert_eq!(items.len(), verified);
+    }
+
+    /// intro-skipper `e1c9d80`: a find the offsets consume stores nothing,
+    /// takes away the item's automatic segment of the mode an earlier pass
+    /// stored and published, and leaves the item with none.
+    #[tokio::test]
+    async fn a_find_the_offsets_consume_leaves_no_segment() {
+        use crate::intro_skipper::tests::{EP_A, TWO_EPISODES, harness, intros_of};
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let config = IntroSkipperConfig {
+            intro_start_offset: 2,
+            include_intro_start_offset_when_snapping: true,
+            ..cfg()
+        };
+        let mut item = Item::new(QueuedEpisode {
+            episode_id: EP_A,
+            ..entry(1)
+        });
+        // Snapped to 0 and moved by the offset, an earlier find was stored
+        // and published.
+        h.task
+            .store_found(
+                &mut item,
+                Mode::Introduction,
+                (1.0, 30.0),
+                &config,
+                false,
+                SegmentSource::Chromaprint,
+            )
+            .await
+            .expect("store");
+        let stored = h.task.actions.segments(EP_A).await.expect("segments");
+        assert_eq!((stored[0].start, stored[0].end), (2.0, 30.0));
+        intro_store::refresh(
+            h.task.actions.as_ref(),
+            h.task.media_segments.as_ref(),
+            EP_A,
+        )
+        .await
+        .expect("publish");
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+
+        h.task
+            .store_found(
+                &mut item,
+                Mode::Introduction,
+                (1.0, 2.0),
+                &config,
+                false,
+                SegmentSource::Chromaprint,
+            )
+            .await
+            .expect("store");
+        assert_eq!(item.get(Mode::Introduction), EpisodeState::NoSegments);
+        let left = h.task.actions.segments(EP_A).await.expect("segments");
+        assert!(left.is_empty(), "{left:?}");
+        let published = intros_of(&h.segments, EP_A).await;
+        assert!(published.is_empty(), "{published:?}");
     }
 
     /// B12 (PR 948): a settings change with no analysis-relevant setting
@@ -2529,9 +2756,12 @@ mod tests {
             intro_end_offset: 1,
             ..cfg()
         };
-        let a = adjust_times(&c, 1800.0, &[], (10.0, 50.0));
+        let a = adjust_times(&c, Mode::Introduction, 1800.0, &[], (10.0, 50.0));
         assert_eq!((a.end, a.window), (49.0, Some((44.0, 51.0))));
-        assert_eq!(adjust_times(&c, 1800.0, &[], (10.0, 1799.0)).window, None);
+        assert_eq!(
+            adjust_times(&c, Mode::Introduction, 1800.0, &[], (10.0, 1799.0)).window,
+            None
+        );
     }
 
     /// A print canned for every window, recording the stream each call maps.

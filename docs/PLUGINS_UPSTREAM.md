@@ -50,7 +50,7 @@ compare with.
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
-    `0036`–`0038` (`Ferrofin*` tables), the seam
+    `0036`–`0038` and `0057` (`Ferrofin*` tables), the seam
     `crates/ferrofin-traits/src/intro_skipper.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
     first-episode filter in `handlers/media_segments.rs`; tests
@@ -76,8 +76,9 @@ compare with.
     features they describe: the credits pass (which freezes Credits' `prefer`,
     `pct` and `minRegion` at the defaults and moves to
     `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end token,
-    subtitles, the chapter source, season overrides, per-mode playback
-    offsets and the newer detection-cache versions;
+    subtitles, the chapter source, season overrides and the newer
+    detection-cache versions (the per-mode playback offsets came with the
+    playback settings, below);
   - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
     instance with a token drawn per scan and reads only that instance's lines,
     and `blackdetect` intervals are clipped to the probed range, in media time,
@@ -96,6 +97,25 @@ compare with.
     disabled items through `GET /Intros/DisabledItems/{SeasonId}` and
     `PUT`/`DELETE /Intros/DisabledItems/{ItemId}`. 10.11's
     `/Intros/DisabledEpisodes/*` routes keep answering over the same flags;
+  - tombstones and provenance (12.0's segment store, `1390a29`, `7c90bfe`,
+    `a1faf99`, `644409e`): every segment records its source (`SegmentSource`),
+    and the editor's delete of an analysed segment keeps it as a tombstone, so
+    an analysis finding that range again (overlapping it and reaching no more
+    than 3 s past either end, `AutoSegmentAdmissionPolicy`) stores nothing and
+    the episode is left to the next analyzer; a user's delete goes for good,
+    and a user's segment on exactly a deleted range takes its tombstone's
+    place. `POST /Intros/EraseTimestamps`, the season and movie erases and
+    `POST /Intros/ExcludedTimestamps/Clear` take `eraseTombstones` (default
+    true; false keeps them refusing), a season rescan erases them, a changed
+    file keeps them, and the clean task forgets those of items that are gone.
+    In Recap and Preview an analysed segment never replaces a higher-ranked
+    one analysed under the same or no hash (chapters, then subtitles, then
+    the other analyzers, then a preview derived from the credits, which
+    compares sources alone). `POST /Intros/RebuildDatabase` keeps only valid
+    rows (a start not negative, an end after it), keeps a user's before a
+    tombstone before an analysed one of the same range, and answers `409`
+    with upstream's message, changing nothing, while a row cannot be read,
+    unless `forceCleanOnBackupFailure=true`;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -156,7 +176,16 @@ compare with.
     does the same): the first pass replaces each with what it detects, or
     deletes it. Hand edits made before `0037`, and the plugin's own records of
     them on an adopted database, are therefore not kept. `docs/UPGRADING.md`
-    tells operators. The plugin's settings are imported: on a boot where it has
+    tells operators. A deleted analysed segment is a row of
+    `FerrofinIntroSkipperTombstones` (migration `0057`), not 12.0's
+    `Suppressed` state on the segment row, so the version before it, running
+    beside it during a rolling update, sees the segment gone instead of
+    serving it; and ranges compare in seconds within 0.001 s
+    (`SEGMENT_COMPARISON_EPSILON`), where 12.0 compares ticks. A forced
+    rebuild discards only the rows it cannot read (a column not of its type):
+    the tier has no database file of its own for 12.0's recreate from the
+    tables read before the failure.
+    The plugin's settings are imported: on a boot where it has
     no `config.json` yet, an adopted Jellyfin's
     `plugins/configurations/IntroSkipper.xml` comes across once
     (`crates/ferrofin-core/src/plugin_config_adoption.rs`; the owner lifted D3
@@ -189,8 +218,9 @@ compare with.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
     hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
     12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
-    `CreditsDerived` provenance the Preview pass leaves alone, which needs the
-    provenance store not ported yet). The Preview hash carries `animePreview`
+    `CreditsDerived` provenance the Preview pass leaves alone; the provenance
+    is recorded now, and the derive moves to the credits rows' hash with
+    12.0's credits pass). The Preview hash carries `animePreview`
     (PR 948), so turning the setting off retires these previews; a changed
     file is analysed again (below).
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
@@ -304,6 +334,21 @@ compare with.
   mode stops at `HasUncachedAnalysisWork` and nothing is published or
   recorded, so which files exist changes nothing; only the debug line naming a
   missing file is not written.
+- **Playback settings** (ahead of the pin, from `12.0`): `AutoSkipIntro`,
+  `AutoSkipCredits` and `SkipButtonVisibleSeconds`, applied by the skip-button
+  step, whose patterns are 12.0's `Injector` (`40365df` PR 826); the credits
+  offsets and `IncludeCreditsEndOffsetWhenSnapping` (`148e6f6` PR 1169); and
+  `IncludeIntroStartOffsetWhenSnapping` (`e1c9d80`, PR 930's 12.0 form).
+  Introduction takes the intro offsets, Credits the credits ones and the other
+  modes none, and the adjustment hash is 12.0's per mode. A range the offsets
+  consume stores no segment: the analyzer deletes the episode's automatic
+  segment of the mode and records none, and a stored segment whose end is not
+  after its start is left out of reads and the queue and cleaned as stale. The
+  `regex` crate has neither the backreferences of `TimeoutAssignmentPattern`
+  nor the balancing groups of `FocusabilityAssignmentPattern`: the first are
+  compared in code and the second walked brace by brace, matching what
+  upstream's patterns match (implementation only). A consumed range is logged
+  at debug, not as a warning per episode.
 
 ### File Transformation
 - Ferrofin files: `crates/ferrofin-extensions/src/file_transformation.rs`,

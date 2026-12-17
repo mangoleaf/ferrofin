@@ -35,7 +35,7 @@ use axum::{Json, Router};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SupportBundle};
+use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{self as intro_store, StoredSegment, SupportBundleHost};
@@ -98,7 +98,7 @@ fn ticks_to_secs(ticks: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A single skippable region, in seconds. Mirrors the plugin `Segment`; `Valid`
-/// is the computed `End > 0` flag it exposes.
+/// is the computed `End > 0 && End > Start` flag it exposes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Segment {
@@ -117,7 +117,7 @@ impl Segment {
             episode_id,
             start,
             end,
-            valid: end > 0.0,
+            valid: intro_store::is_valid(start, end),
         }
     }
 }
@@ -184,14 +184,38 @@ struct EraseQuery {
     /// Also erase the cached fingerprints (`bool eraseCache = false`).
     #[serde(default)]
     erase_cache: Option<bool>,
+    /// Also erase the mode's tombstones (`bool eraseTombstones = true`).
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
 }
 
-/// Query for the season/movie erase: `bool eraseCache = false`.
+/// Query for the season/movie erase: `bool eraseCache = false`,
+/// `bool eraseTombstones = true`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EraseSeasonQuery {
     #[serde(default)]
     erase_cache: Option<bool>,
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
+}
+
+/// Query for `POST /Intros/ExcludedTimestamps/Clear`:
+/// `bool eraseTombstones = true`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EraseTombstonesQuery {
+    #[serde(default)]
+    erase_tombstones: Option<bool>,
+}
+
+/// Query for `POST /Intros/RebuildDatabase`:
+/// `bool forceCleanOnBackupFailure = false`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RebuildQuery {
+    #[serde(default)]
+    force_clean_on_backup_failure: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +305,7 @@ async fn timestamps_for(state: &AppState, item_id: Uuid) -> Result<TimeStamps, A
 /// `POST /Episode/{Id}/Timestamps` — replace an episode/movie's user timestamps.
 ///
 /// Port of `SkipIntroController.UpdateTimestampsAsync`: each present, valid
-/// (`End > 0`) mode replaces that provider/type's stored segment. 404 when the
+/// (`End > 0`, after `Start`) mode replaces that provider/type's stored segment. 404 when the
 /// item is not an Episode or Movie.
 async fn update_timestamps(
     State(state): State<AppState>,
@@ -298,7 +322,7 @@ async fn update_timestamps(
         )));
     }
 
-    // `UpdateTimestampsAsync`: each valid (`End > 0`) mode is stored as
+    // `UpdateTimestampsAsync`: each valid (`End > 0`, after `Start`) mode is stored as
     // user-provided — analysis never replaces it — then published.
     let modes = [
         (AnalysisMode::Introduction, timestamps.introduction),
@@ -308,7 +332,7 @@ async fn update_timestamps(
         (AnalysisMode::Commercial, timestamps.commercial),
     ];
     for (mode, segment) in modes {
-        let Some(seg) = segment.filter(|s| s.end > 0.0) else {
+        let Some(seg) = segment.filter(|s| intro_store::is_valid(s.start, s.end)) else {
             continue;
         };
         state
@@ -319,6 +343,7 @@ async fn update_timestamps(
                 start: seg.start,
                 end: seg.end,
                 is_user_provided: true,
+                source: SegmentSource::User,
                 config_hash: String::new(),
             })
             .await?;
@@ -371,7 +396,8 @@ async fn get_skippable_segments(
 /// `UpdateMediaSegments` is on): the mode's go, then the items that kept a
 /// user segment of it are republished.
 /// `eraseCache` also erases the mode's cached fingerprints (Introduction and
-/// Credits only, as upstream).
+/// Credits only, as upstream); `eraseTombstones` (default on) the segments
+/// of the mode a user deleted, so detection may store them again.
 async fn erase_timestamps(
     State(state): State<AppState>,
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
@@ -384,7 +410,10 @@ async fn erase_timestamps(
             mode.value()
         )));
     };
-    let kept = state.intro_skipper.delete_mode(mode).await?;
+    let kept = state
+        .intro_skipper
+        .delete_mode(mode, query.erase_tombstones != Some(false))
+        .await?;
     if query.erase_cache == Some(true)
         && matches!(mode, AnalysisMode::Introduction | AnalysisMode::Credits)
     {
@@ -410,17 +439,32 @@ async fn erase_timestamps(
 
 /// `POST /Intros/RebuildDatabase` — rebuild the plugin's tier.
 ///
-/// Port of `IntroSkipperDbContext.RebuildDatabaseAsync`: upstream backs up its
-/// rows, recreates its database and restores only valid segments (`End > 0`).
-/// Ferrofin's tables are migration-managed, so the observable effect is the
-/// prune of invalid segments. Not published, as upstream does not refresh.
+/// Port of `SkipIntroController.RebuildDatabase` (12.0): upstream backs up its
+/// rows, recreates its database and restores only valid segments, a user's
+/// before a tombstone before an analysed one of the same range
+/// ([`intro_store::IntroSkipperStore::rebuild`]). Ferrofin's tables are
+/// migration-managed, so the observable effect is the prune. A row that
+/// cannot be read answers `409` and changes nothing, unless
+/// `forceCleanOnBackupFailure` discards it. Not published, as upstream does
+/// not refresh.
 async fn rebuild_database(
     State(state): State<AppState>,
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
-) -> Result<StatusCode, ApiError> {
-    let pruned = state.intro_skipper.prune_invalid().await?;
+    Query(query): Query<RebuildQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let force = query.force_clean_on_backup_failure == Some(true);
+    let Some(pruned) = state.intro_skipper.rebuild(force).await? else {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "message": "The existing database could not be read for backup. Repeat the request with forceCleanOnBackupFailure=true to discard what cannot be read and rebuild."
+            })),
+        )
+            .into_response());
+    };
     tracing::info!(pruned, "intro skipper: database rebuilt");
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +516,7 @@ async fn create_segment(
             start: ticks_to_secs(segment.start_ticks),
             end: ticks_to_secs(segment.end_ticks),
             is_user_provided: true,
+            source: SegmentSource::User,
             config_hash: String::new(),
         })
         .await?;
@@ -505,8 +550,9 @@ struct DeleteSegmentQuery {
 ///
 /// Port of `SegmentEditorController.DeleteSegmentAsync`: the matching row of
 /// the plugin's tier goes first (by type, and by the published segment's
-/// bounds when it exists; a Commercial needs them), then the published
-/// segment.
+/// bounds when it exists; a Commercial needs them), an analysed one kept as a
+/// tombstone so analysis does not store it again (12.0, `1390a29`), then the
+/// published segment.
 /// Then the episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`),
 /// so the next analysis treats it as not analysed. Another provider's
 /// published segment is deleted on its own: it says nothing about the
@@ -558,7 +604,7 @@ async fn delete_segment(
         return Err(ApiError::NotFound(format!("segment {segment_id}")));
     }
     // The tier row goes first; if the published delete then fails, it is put
-    // back (with its user-provided flag), as upstream rolls back.
+    // back as it was, its tombstone gone, as upstream rolls back.
     let removed: Vec<StoredSegment> = state
         .intro_skipper
         .segments(item_id)
@@ -577,10 +623,8 @@ async fn delete_segment(
         .delete_timestamp(item_id, mode, range)
         .await?;
     if let Err(err) = state.media_segments.delete_segment(segment_id).await {
-        for segment in removed {
-            if let Err(restore) = state.intro_skipper.update_timestamp(segment).await {
-                tracing::error!(%restore, %item_id, "intro skipper: could not restore a segment after a failed delete");
-            }
+        if let Err(restore) = state.intro_skipper.undelete(&removed).await {
+            tracing::error!(%restore, %item_id, "intro skipper: could not restore a segment after a failed delete");
         }
         return Err(err.into());
     }
@@ -911,17 +955,25 @@ async fn erase_season(
         .iter()
         .filter_map(|e| Uuid::parse_str(&e.id).ok())
         .collect();
-    erase_items(&state, &ids, query.erase_cache == Some(true)).await?;
+    erase_items(&state, &ids, &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `EraseSeasonAsync`'s body (12.0's `SegmentEraser.EraseItemsAsync`): the
 /// automatic segments of `ids` go and they leave every analysed list, in one
 /// transaction, so they are analysed afresh; user-provided segments stay
-/// (PR 1091). The cache goes with them when asked, then they are republished.
-async fn erase_items(state: &AppState, ids: &[Uuid], erase_cache: bool) -> Result<(), ApiError> {
-    state.intro_skipper.forget_items(ids).await?;
-    if erase_cache {
+/// (PR 1091). The cache goes with them when asked, and the segments a user
+/// deleted unless `eraseTombstones` is off; then they are republished.
+async fn erase_items(
+    state: &AppState,
+    ids: &[Uuid],
+    query: &EraseSeasonQuery,
+) -> Result<(), ApiError> {
+    state
+        .intro_skipper
+        .forget_items(ids, query.erase_tombstones != Some(false))
+        .await?;
+    if query.erase_cache == Some(true) {
         state
             .intro_skipper_analysis
             .erase_cache(Some(ids), None)
@@ -951,7 +1003,7 @@ async fn erase_movie(
     if !is_movie {
         return Err(ApiError::NotFound(format!("movie {movie_id}")));
     }
-    erase_items(&state, &[movie_id], query.erase_cache == Some(true)).await?;
+    erase_items(&state, &[movie_id], &query).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1148,13 +1200,19 @@ struct ClearExcludedTimestampsResponse {
 /// exclusion policy now matches.
 ///
 /// Port of `VisualizationController.ClearExcludedTimestampsAsync`: their
-/// stored segments and cache go and they are republished; a failure is a 500,
+/// stored segments and cache go, with the segments a user deleted unless
+/// `eraseTombstones` is off, and they are republished; a failure is a 500,
 /// as upstream answers.
 async fn clear_excluded_timestamps(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
+    Query(query): Query<EraseTombstonesQuery>,
 ) -> Result<Json<ClearExcludedTimestampsResponse>, ApiError> {
-    match state.intro_skipper_analysis.clear_excluded().await {
+    match state
+        .intro_skipper_analysis
+        .clear_excluded(query.erase_tombstones != Some(false))
+        .await
+    {
         Ok(cleared) => Ok(Json(ClearExcludedTimestampsResponse {
             affected_items: cleared.affected_items,
             removed_segments: cleared.removed_segments,
@@ -1410,6 +1468,8 @@ crate::query::query_parameters! {
     DeleteSegmentQuery {} => [];
     EraseSeasonQuery {} => [];
     EraseQuery {} => [];
+    EraseTombstonesQuery {} => [];
+    RebuildQuery {} => [];
 }
 
 #[cfg(test)]

@@ -92,7 +92,8 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 /// `CacheFingerprints` turned off; and `e29a760`'s `PreferredAudioLanguage`,
 /// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
 /// `UseSettledSeasonChromaprintConsensus`,
-/// `SettledSeasonChromaprintConsensusEpisodes` and `AnchorRecapToColdOpen`.
+/// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen` and the
+/// playback settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -116,6 +117,14 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <PreferredAudioLanguage>jpn</PreferredAudioLanguage>
   <PreferAudioStreamWithMostChannels>false</PreferAudioStreamWithMostChannels>
   <AnchorRecapToColdOpen>true</AnchorRecapToColdOpen>
+  <CreditsEndOffset>1.5</CreditsEndOffset>
+  <IncludeCreditsEndOffsetWhenSnapping>true</IncludeCreditsEndOffsetWhenSnapping>
+  <IntroStartOffset>5</IntroStartOffset>
+  <CreditsStartOffset>2</CreditsStartOffset>
+  <IncludeIntroStartOffsetWhenSnapping>true</IncludeIntroStartOffsetWhenSnapping>
+  <AutoSkipIntro>true</AutoSkipIntro>
+  <AutoSkipCredits>true</AutoSkipCredits>
+  <SkipButtonVisibleSeconds>10</SkipButtonVisibleSeconds>
 </PluginConfiguration>"#;
 
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
@@ -194,6 +203,14 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         intro.get("CacheFingerprints").is_none(),
         "12.0 removed it (PR 966): fingerprints are always cached"
     );
+    assert_eq!(intro["CreditsEndOffset"], 1.5);
+    assert_eq!(intro["IncludeCreditsEndOffsetWhenSnapping"], true);
+    assert_eq!(intro["IntroStartOffset"], 5);
+    assert_eq!(intro["CreditsStartOffset"], 2.0);
+    assert_eq!(intro["IncludeIntroStartOffsetWhenSnapping"], true);
+    assert_eq!(intro["AutoSkipIntro"], true);
+    assert_eq!(intro["AutoSkipCredits"], true);
+    assert_eq!(intro["SkipButtonVisibleSeconds"], 10);
     assert_eq!(
         intro["ScanCredits"], true,
         "a member left out keeps its default"

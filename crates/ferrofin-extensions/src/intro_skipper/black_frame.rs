@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use ferrofin_model::intro_skipper::AnalysisMode as Mode;
+use ferrofin_model::intro_skipper::{AnalysisMode as Mode, SegmentSource};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper as intro_store;
 use uuid::Uuid;
@@ -108,7 +108,7 @@ impl DetectSegmentsTask {
                 );
                 continue;
             };
-            self.store_segment(item, Mode::Credits, (start, end))
+            self.store_segment(item, Mode::Credits, (start, end), SegmentSource::BlackFrame)
                 .await?;
             // The next item's credits are searched for around these.
             search_start = entry.duration - start + minimum;
