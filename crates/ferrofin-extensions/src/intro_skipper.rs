@@ -481,6 +481,11 @@ pub struct IntroSkipperConfig {
     // ---- General ----------------------------------------------------------
     /// Automatically analyze newly added media.
     pub auto_detect_intros: bool,
+    /// Keep existing analysis when the plugin or its plugin-wide settings
+    /// change: a season's results rerun only when its own action, Chromaprint
+    /// availability or files change, or on a re-check (`POST
+    /// /Intros/RecheckAnalysis`).
+    pub keep_existing_analysis: bool,
     /// Re-analyze a season once it has settled (no new episodes for a while).
     pub reanalyze_settled_seasons: bool,
     /// Hours without new episodes before a season is "settled".
@@ -645,6 +650,7 @@ impl Default for IntroSkipperConfig {
         Self {
             // General
             auto_detect_intros: true,
+            keep_existing_analysis: false,
             reanalyze_settled_seasons: false,
             settled_season_delay_hours: 24,
             update_media_segments: true,
@@ -801,12 +807,15 @@ impl ScheduledTask for DetectSegmentsTask {
         if self.chromaprint_unsettled().await {
             return Ok(());
         }
+        let Some(recheck) = self.recheck_request().await else {
+            return Ok(());
+        };
         let config = self.load_config().await;
         // Run inline: the task manager queues the execution on its own spawned
         // task, so this body's runtime IS the dashboard's Running state — a
         // fire-and-forget here would flip the task back to Idle in
         // milliseconds and the run button would appear to do nothing.
-        self.run_analysis(progress, &config).await;
+        self.run_analysis(progress, &config, &recheck).await;
         Ok(())
     }
 }
@@ -909,7 +918,12 @@ impl DetectSegmentsTask {
     /// upstream's `CleanSeasonStateAsync` runs only there, so a library taken
     /// out of analysis keeps its seasons' settings.
     #[tracing::instrument(name = "extension_run", skip_all, fields(extension = "intro_skipper"))]
-    async fn run_analysis(&self, progress: &TaskProgress, config: &IntroSkipperConfig) {
+    async fn run_analysis(
+        &self,
+        progress: &TaskProgress,
+        config: &IntroSkipperConfig,
+        recheck: &str,
+    ) {
         // The bundle lists the failures since the last full pass.
         self.runtime.reset_fingerprint_failures();
         let queue = match self.queue(config, None).await {
@@ -919,7 +933,7 @@ impl DetectSegmentsTask {
                 return;
             }
         };
-        let stored = self.analyze_queue(queue, config, progress).await;
+        let stored = self.analyze_queue(queue, config, recheck, progress).await;
         progress.report(100.0);
         tracing::info!(analyzed = stored, "intro skipper: analysis complete");
     }
@@ -1086,6 +1100,9 @@ impl DetectSegmentsTask {
         if self.chromaprint_unsettled().await {
             return;
         }
+        let Some(recheck) = self.recheck_request().await else {
+            return;
+        };
         let config = self.load_config().await;
         let queue = match self.queue(&config, Some(&HashSet::from([season_id]))).await {
             Ok(queue) => queue,
@@ -1139,6 +1156,7 @@ impl DetectSegmentsTask {
             .analyze_queue(
                 vec![(season_id, entries)],
                 &config,
+                &recheck,
                 &TaskProgress::default(),
             )
             .await;
@@ -1234,6 +1252,21 @@ impl DetectSegmentsTask {
             self.plugins.get_plugin(EXTENSION_ID).await,
             Ok(Some(p)) if p.enabled
         )
+    }
+
+    /// The re-check request (`GetAnalysisRecheckRequestAsync`), which a pass
+    /// reads before its configuration, as upstream's season pass does: a
+    /// request made after the read waits for the next pass, so no result
+    /// analysed under the settings this pass read is kept under it. `None`
+    /// (logged) when it cannot be read: the pass is not run.
+    async fn recheck_request(&self) -> Option<String> {
+        self.actions
+            .analysis_recheck_request()
+            .await
+            .inspect_err(|err| {
+                tracing::error!(%err, "intro skipper: could not read the re-check request; analysis not run");
+            })
+            .ok()
     }
 
     /// The configuration: cached after the first read, until the next save
@@ -3744,7 +3777,7 @@ mod tests {
             queue
         };
         let progress = TaskProgress::default();
-        let run = |queue| h.task.analyze_queue(queue, &config, &progress);
+        let run = |queue| h.task.analyze_queue(queue, &config, "", &progress);
         assert_eq!(run(excluding(&[EP_A, EP_B])).await, 0);
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
         run(excluding(&[EP_B])).await;
@@ -4227,7 +4260,7 @@ mod tests {
             .expect("stale segment");
         let vanished = Uuid::from_u128(0x5ea5_0099);
         h.actions
-            .set_episode_ids(vanished, WireMode::Introduction, &[gone], "H")
+            .set_episode_ids(vanished, WireMode::Introduction, &[gone], "H", "K")
             .await
             .expect("stale state");
         let dir = &h.task.cache_dir.resolve();

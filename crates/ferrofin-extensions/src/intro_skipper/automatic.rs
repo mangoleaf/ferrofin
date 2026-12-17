@@ -370,10 +370,16 @@ impl DetectSegmentsTask {
         }
         // `AnalyzeItemsAsync(seasonsToAnalyze)`: an empty set is nothing to do.
         if !seasons.is_empty() {
+            let Some(recheck) = self.recheck_request().await else {
+                if let Ok(mut auto) = self.runtime.automatic.lock() {
+                    auto.seasons.extend(seasons);
+                }
+                return;
+            };
             let config = self.load_config().await;
             match self.queue(&config, Some(&seasons)).await {
                 Ok(queue) => {
-                    self.analyze_queue(queue, &config, &TaskProgress::default())
+                    self.analyze_queue(queue, &config, &recheck, &TaskProgress::default())
                         .await;
                 }
                 Err(err) => {

@@ -103,13 +103,15 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`.
+/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
+/// with `e29a760`'s `KeepExistingAnalysis` where it has it.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
     "MovieExclusions",
     "PathExclusions",
     "AutoDetectIntros",
+    "KeepExistingAnalysis",
     "ReanalyzeSettledSeasons",
     "SettledSeasonDelayHours",
     "AnalyzeSeasonZero",

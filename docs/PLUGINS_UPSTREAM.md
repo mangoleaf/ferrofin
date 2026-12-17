@@ -49,7 +49,7 @@ compare with.
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
-    `0036`–`0038` (`Ferrofin*` tables), the seam
+    `0036`–`0038` and `0056` (`Ferrofin*` tables), the seam
     `crates/ferrofin-traits/src/intro_skipper.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
     first-episode filter in `handlers/media_segments.rs`; tests
@@ -84,7 +84,20 @@ compare with.
   `blackdetect` log under their class names in jellyfin-ffmpeg 7.1.3, so
   upstream names neither, and neither does Ferrofin. `abca8ef`'s cut-frame
   refactor has no counterpart yet: the cut decode arrives with the `12.0`
-  credits analyzer.
+  credits analyzer. `KeepExistingAnalysis` (`c92605a` PR 1197, which replaced
+  `0a64133` PR 1195's `DisableAutomaticHashValidation`, `UpdateHashesOnce` and
+  `UpdateHashesRequestId` before any release, so none of the three exists
+  here): with it on, a season's state also settles when its
+  keep hash (`ConfigHasher.Keep`: the action, the season's preview choice,
+  Chromaprint availability for Introduction, Credits and Recap, the re-check
+  request) is current, and keeps the hash its results were made under; a state
+  with no keep hash yet is kept and confirmed under the keep hash with
+  Chromaprint available. Passes write and confirm keep hashes with the option
+  off too. `POST /Intros/RecheckAnalysis` (elevated, `[Authorize]` too, 204,
+  queues no pass) stores a new request and gives every state without a keep
+  hash an empty one, so the next pass judges each by its configuration hash.
+  A mode's stale-segment cleanup covers only the items it analyses (12.0's
+  `cleanableItems`), so a kept result keeps its rows.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -109,6 +122,23 @@ compare with.
     (`10.11`'s model, which PR 947 changed as PR 948 changed 12.0's
     per-episode records); the plugin's records are not imported (Storage),
     so a hash only has to agree with Ferrofin's own.
+  - **Kept analysis per season:** the keep hash sits on the season's state of
+    a mode (`KeepHash`, migration `0056`), as the configuration hash does
+    (Hashes). A pass that analyses episodes into a season whose results are
+    kept records the season under its kept hash, so a re-check or turning the
+    option off reruns those episodes with the rest of the season; upstream
+    records each episode under the hash it was analysed under. With no kept
+    result left in the mode (a rescan, a settled-season reset) it records the
+    current hash. Ferrofin has no season overrides yet, so the percentage,
+    length limit and subtitle overrides hash as unset, and the season's
+    preview choice is the plugin-wide `AnimePreviewFromCreditsEnd` for an
+    anime season: with the option on, changing it re-checks anime seasons, as
+    a season's choice does upstream. A pass reads the re-check request once,
+    before its configuration (upstream reads it per season, before the live
+    configuration), so a request made during a pass applies from the next.
+    The request is a `FerrofinMeta` row (upstream's `PluginMetadata`). A
+    derived anime preview keeps the Preview hash (below), not its credits
+    rows' (`AnimePreviewDeriver.SourceHash`).
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
     when neither exists.

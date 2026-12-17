@@ -827,6 +827,8 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     // handlers::intro_skipper).
     ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
     ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
+    // Intro Skipper 12.0's re-check of kept analysis (PR 1197).
+    ("post", "/Intros/RecheckAnalysis", "intro-skipper"),
 ];
 
 /// Every path a handler registers that is neither a contract route nor in

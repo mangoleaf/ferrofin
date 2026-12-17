@@ -88,7 +88,8 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 }
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
-/// `ExclusionList`s as `<string>` entries, enums by name, a double.
+/// `ExclusionList`s as `<string>` entries, enums by name, a double; and
+/// `e29a760`'s `KeepExistingAnalysis`.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -101,6 +102,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <string>/media/tv/kids</string>
   </PathExclusions>
   <AutoDetectIntros>false</AutoDetectIntros>
+  <KeepExistingAnalysis>true</KeepExistingAnalysis>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
@@ -168,6 +170,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         serde_json::json!(["/media/tv/kids"])
     );
     assert_eq!(intro["AutoDetectIntros"], false);
+    assert_eq!(intro["KeepExistingAnalysis"], true);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);

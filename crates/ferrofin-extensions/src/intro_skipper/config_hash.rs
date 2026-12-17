@@ -163,6 +163,42 @@ pub(super) fn analysis(
     hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
 }
 
+/// `ConfigHasher.Keep` (PR 1197): what still reopens a result while
+/// `KeepExistingAnalysis` is on — the season's action for the mode, its
+/// overrides, Chromaprint availability for the modes whose analysis hash
+/// carries it, and the re-check request. Ferrofin has no season overrides
+/// yet, so the percentage, length limit and subtitle ones hash as unset;
+/// `derive` is the season's choice to derive previews from the credits end.
+#[must_use]
+pub(super) fn keep(
+    mode: AnalysisMode,
+    action: AnalyzerAction,
+    ffmpeg_valid: bool,
+    derive: Option<bool>,
+    recheck: &str,
+) -> String {
+    let chromaprint = if carries_chromaprint_availability(mode) {
+        format!("|chromaprint={}", b(ffmpeg_valid))
+    } else {
+        String::new()
+    };
+    hash(&format!(
+        "keep|v1|action={}|pct=|limit=|derive={}|subRecap=|subPreview={chromaprint}|recheck={recheck}",
+        action_name(action),
+        derive.map_or("", b),
+    ))
+}
+
+/// `ConfigHasher.CarriesChromaprintAvailability`: Introduction, Credits and
+/// Recap, whose analysis hash carries Chromaprint availability.
+#[must_use]
+pub(super) fn carries_chromaprint_availability(mode: AnalysisMode) -> bool {
+    matches!(
+        mode,
+        AnalysisMode::Introduction | AnalysisMode::Credits | AnalysisMode::Recap
+    )
+}
+
 /// `ConfigHasher.AdjustmentHash`: the time-adjustment settings every mode
 /// shares.
 fn adjustment(c: &IntroSkipperConfig) -> String {
@@ -423,6 +459,56 @@ mod tests {
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
+        );
+    }
+
+    /// "Keep hash format is pinned: a change re-checks every kept result
+    /// once" (PR 1197), with no season input set.
+    #[test]
+    fn the_keep_hash_format_is_pinned() {
+        assert_eq!(
+            keep(
+                AnalysisMode::Introduction,
+                AnalyzerAction::Default,
+                true,
+                None,
+                ""
+            ),
+            "C161A6AB74AB7C3E"
+        );
+    }
+
+    /// `Keep_ChangesWithEachSeasonInputAndTheRequest`, for the season inputs
+    /// Ferrofin has: the action, the derived-preview choice and the request.
+    #[test]
+    fn the_keep_hash_changes_with_each_season_input_and_the_request() {
+        let keep =
+            |action, derive, request| keep(AnalysisMode::Recap, action, true, derive, request);
+        let hashes = [
+            keep(AnalyzerAction::Default, None, ""),
+            keep(AnalyzerAction::Chapter, None, ""),
+            keep(AnalyzerAction::Default, Some(true), ""),
+            keep(AnalyzerAction::Default, Some(false), ""),
+            keep(AnalyzerAction::Default, None, "r1"),
+        ];
+        let distinct: std::collections::HashSet<&String> = hashes.iter().collect();
+        assert_eq!(distinct.len(), hashes.len());
+    }
+
+    /// `Keep_CarriesAvailabilityExactlyWhereAnalysisDoes`.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Introduction)]
+    #[case(AnalysisMode::Credits)]
+    #[case(AnalysisMode::Recap)]
+    #[case(AnalysisMode::Preview)]
+    #[case(AnalysisMode::Commercial)]
+    fn the_keep_hash_carries_availability_exactly_where_analysis_does(#[case] mode: AnalysisMode) {
+        let c = IntroSkipperConfig::default();
+        let keep = |available| keep(mode, AnalyzerAction::Default, available, None, "");
+        assert_eq!(
+            analysis(&c, mode, AnalyzerAction::Default, true)
+                != analysis(&c, mode, AnalyzerAction::Default, false),
+            keep(true) != keep(false)
         );
     }
 
