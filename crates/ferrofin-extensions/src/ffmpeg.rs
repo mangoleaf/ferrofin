@@ -5,8 +5,10 @@
 //! detections besides Chromaprint (silence, keyframes, the audio-stream
 //! duration). Each filter scan names its filter instance and reads only that
 //! instance's lines, from upstream's `12.0` (`d920687`, `abca8ef`), and
-//! the video scans can decode on hardware ([`hardware`], `3050644`).
+//! the video scans can decode on hardware ([`hardware`], `3050644`). The
+//! chapters embedded in a file are read with ffprobe ([`chapters`]).
 
+pub mod chapters;
 pub mod hardware;
 
 use std::process::{Output, Stdio};
@@ -256,6 +258,18 @@ pub trait FfmpegService: Send + Sync {
 
     /// `ProbeAudioDurationAsync`: the first audio stream's duration, seconds.
     async fn probe_audio_duration(&self, path: &str, options: ProcessOptions) -> Option<f64>;
+
+    /// `GetEmbeddedChaptersAsync`: the chapters embedded in `path`, shaped as
+    /// the server stores them, for an item of `runtime_ticks` whose untitled
+    /// chapters are named by `name_format` (the server's `ChapterNameValue`,
+    /// `{0}` for the number); `None` when ffprobe cannot read the file.
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        runtime_ticks: i64,
+        name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>>;
 
     /// `CheckFFmpegVersionAsync`: whether this ffmpeg can fingerprint, with
     /// each check's output.
@@ -633,6 +647,16 @@ impl FfmpegService for Ffmpeg {
         })
         .ok()?;
         parse_audio_duration(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        runtime_ticks: i64,
+        name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
+        chapters::probe(&self.ffprobe, path, (runtime_ticks, name_format), options).await
     }
 
     async fn check(&self) -> FfmpegCheck {
@@ -1080,6 +1104,9 @@ pub(crate) struct FakeFfmpeg {
     pub fail_keyframe_scan: bool,
     /// It has the `chromaprint` muxer: the capability check passes.
     pub chromaprint: bool,
+    /// Each path's embedded chapters; a path absent here cannot be read.
+    pub embedded:
+        std::collections::HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
 }
@@ -1142,6 +1169,17 @@ impl FfmpegService for FakeFfmpeg {
     async fn probe_audio_duration(&self, path: &str, options: ProcessOptions) -> Option<f64> {
         self.record(("probe", path, 0.0, 0.0, 0, options));
         self.audio_duration
+    }
+
+    async fn embedded_chapters(
+        &self,
+        path: &str,
+        _runtime_ticks: i64,
+        _name_format: &str,
+        options: ProcessOptions,
+    ) -> Option<Vec<ferrofin_model::entities_media::ChapterInfo>> {
+        self.record(("chapters", path, 0.0, 0.0, 0, options));
+        self.embedded.get(path).cloned()
     }
 
     async fn check(&self) -> FfmpegCheck {

@@ -88,8 +88,9 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 }
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
-/// `ExclusionList`s as `<string>` entries, enums by name, a double; and
-/// `e29a760`'s `UseHardwareDecoding`.
+/// `ExclusionList`s as `<string>` entries, enums by name, a double, the
+/// recap chapter pattern it saved as its default; and `e29a760`'s
+/// `UseHardwareDecoding` and `UseEmbeddedChaptersForAnalysis`.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -104,6 +105,8 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <AutoDetectIntros>false</AutoDetectIntros>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <UseHardwareDecoding>true</UseHardwareDecoding>
+  <UseEmbeddedChaptersForAnalysis>true</UseEmbeddedChaptersForAnalysis>
+  <ChapterAnalyzerRecapPattern>(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)</ChapterAnalyzerRecapPattern>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
@@ -173,6 +176,15 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["AutoDetectIntros"], false);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
+    assert_eq!(intro["UseEmbeddedChaptersForAnalysis"], true);
+    // The old default reads as 12.0's, as upstream's `UpgradeLegacyDefaults`.
+    assert!(
+        intro["ChapterAnalyzerRecapPattern"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(r"(^|[-\u2013\u2014|:.()\[\]])\s*(Recap")),
+        "{}",
+        intro["ChapterAnalyzerRecapPattern"]
+    );
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");

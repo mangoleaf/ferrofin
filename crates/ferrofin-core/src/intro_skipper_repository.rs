@@ -514,6 +514,43 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(result.rows_affected())
     }
 
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSegments" SET "ConfigHash" = ?4
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+                 AND "IsUserProvided" = 0 AND "ConfigHash" = ?3"#,
+        )
+        .bind(json_ids(item_ids)?)
+        .bind(mode.value())
+        .bind(previous_hash)
+        .bind(current_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(season_id) = season_id {
+            sqlx::query(
+                r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "ConfigHash" = ?4
+                   WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
+            )
+            .bind(season_id.to_string())
+            .bind(mode.value())
+            .bind(previous_hash)
+            .bind(current_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
     async fn record_settled(
         &self,
         season_id: Uuid,
@@ -1085,6 +1122,77 @@ mod tests {
             store.season_states(season).await.unwrap()[&Credits]
                 .episode_ids
                 .is_empty()
+        );
+    }
+
+    /// `UpgradeAnalysisHashAsync`, for the chapter source check: only the
+    /// listed items' automatic segments of the mode under the previous hash
+    /// move, and the season's record only while it holds that hash.
+    #[tokio::test]
+    async fn a_restamp_moves_only_the_previous_hash() {
+        use AnalysisMode::{Credits, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let season = Uuid::from_u128(9);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for segment in [
+            seg(1, Introduction, 0.0, 30.0, false),
+            seg(1, Credits, 900.0, 960.0, false),
+            seg(2, Introduction, 0.0, 30.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store
+            .set_episode_ids(season, Introduction, &[a, b], "h1")
+            .await
+            .unwrap();
+        // Segments only: the season's record waits for the mode's run.
+        store
+            .restamp_analysis(None, Introduction, &[a], "h1", "h2")
+            .await
+            .unwrap();
+        let hash = |segments: Vec<StoredSegment>, mode| {
+            segments
+                .into_iter()
+                .find(|s| s.mode == mode)
+                .map(|s| s.config_hash)
+        };
+        assert_eq!(
+            hash(store.segments(a).await.unwrap(), Introduction).as_deref(),
+            Some("h2")
+        );
+        assert_eq!(
+            hash(store.segments(a).await.unwrap(), Credits).as_deref(),
+            Some("h1")
+        );
+        assert_eq!(
+            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
+            Some("h1")
+        );
+        assert_eq!(
+            store.season_states(season).await.unwrap()[&Introduction].config_hash,
+            "h1"
+        );
+        // With the season; a record under another hash stays as it is.
+        store
+            .restamp_analysis(Some(season), Introduction, &[b], "h1", "h2")
+            .await
+            .unwrap();
+        assert_eq!(
+            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
+            Some("h2")
+        );
+        let state = &store.season_states(season).await.unwrap()[&Introduction];
+        assert_eq!(
+            (state.config_hash.as_str(), state.episode_ids.len()),
+            ("h2", 2)
+        );
+        store
+            .restamp_analysis(Some(season), Introduction, &[], "h1", "h3")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.season_states(season).await.unwrap()[&Introduction].config_hash,
+            "h2"
         );
     }
 

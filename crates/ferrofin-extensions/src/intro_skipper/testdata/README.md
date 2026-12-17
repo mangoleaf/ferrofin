@@ -7,3 +7,13 @@ github.com/intro-skipper/intro-skipper at `d920687`, GPL-3.0-only like
 Ferrofin), where each line is logged by the scan's `blackframe@TOKEN`
 instance. They are the oracle for `TestBlackFrames.TestFingerprint_Alt*`,
 transliterated in `../credit_scenes.rs`.
+
+`chapter_pattern_oracle.json` is what .NET 10.0.14's
+`Regex.IsMatch(name, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)`
+(the plugin's `ChapterPatternOptions`) answers for each pattern and chapter
+name in it: `matches` lists, per pattern, the indexes of the names it
+matches. The patterns are Intro Skipper `12.0`'s defaults, three older
+defaults and three patterns over `$`, `\Z` and `\w`; the names are every
+chapter name of the plugin's `TestChapterAnalyzer` at `e29a760` and edge cases
+of case, culture, whitespace and trailing newlines. It is the oracle for
+`the_patterns_match_as_dotnet_does` in `../chapter_analyzer.rs`.

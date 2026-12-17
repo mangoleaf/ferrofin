@@ -552,8 +552,7 @@ impl DetectSegmentsTask {
         for item in items.iter_mut().filter(|i| i.needs_analysis(Mode::Credits)) {
             match self.detect_credits(&item.entry, config).await {
                 Ok(Some(credits)) if credits.1 > 0.0 => {
-                    let snap = config.adjust_intro_based_on_chapters;
-                    self.store_found(item, Mode::Credits, credits, config, snap)
+                    self.store_found(item, Mode::Credits, credits, config, false)
                         .await?;
                 }
                 Ok(_) => {

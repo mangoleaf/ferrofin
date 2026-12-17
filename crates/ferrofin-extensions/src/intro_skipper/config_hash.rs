@@ -1,6 +1,7 @@
 //! The analysis configuration hash — port of the plugin's
 //! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
-//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)).
+//! of `2c676a2` (PR 948), the detection-cache keys of `9080fbc` (PR 1163) and
+//! the chapter source token of `fe9e4dc` (PR 1093)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
@@ -160,7 +161,23 @@ pub(super) fn analysis(
             adjustment(c),
         ),
     };
-    hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
+    let source = chapter_source(c);
+    hash(&format!("{input}{source}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `ChapterSourceToken`: with `UseEmbeddedChaptersForAnalysis` on, every
+/// mode's result comes from the chapters embedded in the file (the chapter
+/// analyzer serves all five modes, and chapter snapping and the black-frame
+/// chapter markers read chapters too). Present only while the setting is on,
+/// so the default configuration keeps its hashes; the season pass settles a
+/// switch by comparing the two sources' chapters first
+/// ([`super::engine`]'s chapter source check).
+fn chapter_source(c: &IntroSkipperConfig) -> &'static str {
+    if c.use_embedded_chapters_for_analysis {
+        "|chapterSource=embedded"
+    } else {
+        ""
+    }
 }
 
 /// `ConfigHasher.AdjustmentHash`: the time-adjustment settings every mode
@@ -407,13 +424,16 @@ mod tests {
     /// Pinned, as `6dd8c2e` (PR 965) pins upstream's: a refactor must not
     /// change what a stored hash means. The defaults' hashes of the strings
     /// this phase changed, computed apart from this code from the strings
-    /// (12.0's inputs plus the analyzer-set token).
+    /// (12.0's inputs plus the analyzer-set token). Credits was
+    /// `58A153124FEB51D9` under the credits chapter pattern before `fc9580b`,
+    /// which reruns Credits once in every season, as upstream's new default
+    /// does.
     #[test]
     fn the_changed_default_hashes_are_pinned() {
         let c = IntroSkipperConfig::default();
         assert_eq!(
             default_action(&c, AnalysisMode::Credits),
-            "58A153124FEB51D9"
+            "548DDF8B74610A9B"
         );
         assert_eq!(
             default_action(&c, AnalysisMode::Preview),
@@ -423,6 +443,45 @@ mod tests {
         assert_eq!(
             detection_cache(&c, Detection::BlackInterval),
             "9AD6DBC1FE4C9C39"
+        );
+    }
+
+    /// `fe9e4dc` (PR 1093): with `UseEmbeddedChaptersForAnalysis` on, every
+    /// mode's hash carries the chapter source under every action; off, the
+    /// token is absent, so the default hashes stay as pinned.
+    #[test]
+    fn the_chapter_source_changes_every_modes_hash_only_while_embedded() {
+        let table = IntroSkipperConfig::default();
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..IntroSkipperConfig::default()
+        };
+        for mode in [
+            AnalysisMode::Introduction,
+            AnalysisMode::Credits,
+            AnalysisMode::Recap,
+            AnalysisMode::Preview,
+            AnalysisMode::Commercial,
+        ] {
+            for action in [
+                AnalyzerAction::Default,
+                AnalyzerAction::BlackFrame,
+                AnalyzerAction::None,
+            ] {
+                assert_ne!(
+                    analysis(&table, mode, action, true),
+                    analysis(&embedded, mode, action, true),
+                    "{mode:?} {action:?}"
+                );
+            }
+        }
+        assert_eq!(
+            default_action(&embedded, AnalysisMode::Credits),
+            "96196C1A6C5A5EAB"
+        );
+        assert_eq!(
+            default_action(&embedded, AnalysisMode::Preview),
+            "CF0D08830EEB13DD"
         );
     }
 

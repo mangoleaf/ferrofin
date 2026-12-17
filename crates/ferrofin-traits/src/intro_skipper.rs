@@ -374,6 +374,20 @@ pub trait IntroSkipperStore: Send + Sync {
         config_hash: &str,
     ) -> Result<u64, ServiceError>;
 
+    /// Re-stamps the items' automatic `mode` segments analysed under
+    /// `previous_hash` with `current_hash`, and with a season, that season's
+    /// `mode` state while it still holds `previous_hash`, together
+    /// (`UpgradeAnalysisHashAsync`): what the chapter source check keeps.
+    /// Nothing else changes.
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError>;
+
     /// Records that a settled-season reanalysis of `modes` covered
     /// `episode_ids` (`RecordSettleReanalysisAsync`).
     async fn record_settled(
@@ -909,6 +923,32 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
                 && s.config_hash != config_hash)
         });
         Ok((before - memory.segments.len()) as u64)
+    }
+
+    async fn restamp_analysis(
+        &self,
+        season_id: Option<Uuid>,
+        mode: AnalysisMode,
+        item_ids: &[Uuid],
+        previous_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        for segment in &mut memory.segments {
+            if item_ids.contains(&segment.item_id)
+                && segment.mode == mode
+                && !segment.is_user_provided
+                && segment.config_hash == previous_hash
+            {
+                current_hash.clone_into(&mut segment.config_hash);
+            }
+        }
+        if let Some(state) = season_id.and_then(|id| memory.states.get_mut(&(id, mode)))
+            && state.config_hash == previous_hash
+        {
+            current_hash.clone_into(&mut state.config_hash);
+        }
+        Ok(())
     }
 
     async fn record_settled(

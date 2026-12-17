@@ -46,7 +46,7 @@ compare with.
     test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
     `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
-    `fingerprint.rs` (Chromaprint);
+    `ffmpeg/chapters.rs` (embedded chapters), `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
@@ -76,9 +76,8 @@ compare with.
     features they describe: the credits pass (which freezes Credits' `prefer`,
     `pct` and `minRegion` at the defaults and moves to
     `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end and cold-open
-    tokens, the audio stream choice, subtitles, the chapter source, season
-    overrides, per-mode playback offsets and the newer detection-cache
-    versions;
+    tokens, the audio stream choice, subtitles, season overrides, per-mode
+    playback offsets and the newer detection-cache versions;
   - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
     instance with a token drawn per scan and reads only that instance's lines,
     and `blackdetect` intervals are clipped to the probed range, in media time,
@@ -108,7 +107,37 @@ compare with.
     again in software;
   - a process that exits nonzero is logged at debug (`02be00a`), and a
     Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
-    (`98ee6e3`).
+    (`98ee6e3`);
+  - the chapter patterns (`14929a7` PR 1132, `6a5bb66` PR 1133, `fc9580b`
+    PR 1134): 12.0's introduction, credits and recap defaults, which leave
+    scene titles ("The Intro Scene", "Opening Night", "Happy Ending", "The
+    Last Supper") out. A saved pattern still at an older release's default
+    reads as the current one (`UpgradeLegacyDefaults`) on every read of the
+    settings, `GET /Plugins/{id}/Configuration` and the analysis alike
+    (`Extension::config_view`), and the file keeps it until the next save, as
+    upstream's in-memory upgrade does. The three modes' hashes carry the
+    pattern, so each season runs them once more after the upgrade (D6). An
+    invalid pattern is skipped and a runaway one counts as no match, as 12.0
+    does (PR 1093);
+  - analysis from embedded chapters (`e167e74` PR 1082, `fe9e4dc` PR 1093):
+    with `UseEmbeddedChaptersForAnalysis` on (off by default), the season
+    pass reads each episode's chapters from the file with `ffprobe
+    -show_chapters` (10 s timeout, 4 MiB cap), shaped as the server's probe
+    stores them (milliseconds to even, untitled or timestamp titles named with
+    the server's `ChapterNameValue`, chapters at or past the runtime dropped),
+    instead of the server's chapter table. Chapters are read once per pass,
+    and only when some mode will run an analyzer; every analyzer and the
+    chapter snap read those. An episode ffprobe cannot read sits out the pass
+    and keeps its rows; a failed read of the chapter table fails the season.
+    Every mode's hash carries `|chapterSource=embedded` while the setting is
+    on, and a switch is settled by the chapter source check: a season whose
+    record is the other source's hash stays settled until the pass reads both
+    sources of each analysed episode, re-stamps the ones whose chapters agree
+    and analyses the rest again;
+  - chapter-sourced ends (`8b861eb` PR 1118): a chapter range takes the
+    offsets and the snaps to the episode start and end, but no chapter,
+    silence or keyframe snap; the black-frame recap fallback is snapped like
+    any detected range.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -170,9 +199,29 @@ compare with.
   - **Failures:** a store write failure fails the season, retried next pass,
     in every analyzer (upstream's black-frame analyzers log it per episode and
     go on, the episode left analysed in memory); a failed keyframe
-    detection keeps the end; an invalid or runaway chapter pattern matches
-    nothing, reported once per pattern (upstream fails the pass); a negative
-    adjustment window is logged once, not per segment.
+    detection keeps the end; an invalid or runaway chapter pattern is warned
+    about once per pattern (upstream: an invalid one once per pass, a runaway
+    one per chapter); a negative adjustment window is logged once, not per
+    segment.
+  - **Chapter patterns:** .NET patterns run on fancy-regex. Outside a
+    character class, `$` and `\Z` become `(?=\n?\z)`, .NET's end before one
+    final newline, unless the pattern turns multiline on inline. Against
+    .NET 10's `Regex.IsMatch` with the plugin's options over upstream's chapter
+    names and case, culture and whitespace edges
+    (`intro_skipper/testdata/chapter_pattern_oracle.json`), the one difference
+    is the long s (U+017F) in a title: Rust's Unicode case folding makes it an
+    `s`, .NET's case equivalence leaves it alone.
+  - **Chapter source check:** the record is per season and mode (Hashes), so a
+    check moves the season's record to the current hash only when no checked
+    episode was analysed again; otherwise that mode's run records it. An
+    episode that sits out a pass loses a "no segments" record and is analysed
+    again once readable (upstream keeps the record). Its segments keep the
+    hash they were made under, and an automatic segment counts as analysed
+    only under the hash its season records.
+  - **Settings page:** the page is still `db09359`'s, which has no field for
+    `UseEmbeddedChaptersForAnalysis` until the last phase moves the page; it
+    is set through `POST /Plugins/{id}/Configuration` or adopted from
+    `IntroSkipper.xml`, and exported to it.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`

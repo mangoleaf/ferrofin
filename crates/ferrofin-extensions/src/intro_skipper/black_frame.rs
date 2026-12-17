@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use ferrofin_model::entities_media::ChapterInfo;
 use ferrofin_model::intro_skipper::AnalysisMode as Mode;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper as intro_store;
@@ -59,7 +60,7 @@ impl DetectSegmentsTask {
         for item in items.iter_mut().filter(|i| i.needs_analysis(Mode::Credits)) {
             let entry = item.entry.clone();
             let credits = match self
-                .black_frame_credits(&entry, &mut search_start, config)
+                .black_frame_credits((&entry, &item.chapters), &mut search_start, config)
                 .await
             {
                 Ok(credits) => credits,
@@ -88,12 +89,12 @@ impl DetectSegmentsTask {
     /// when a later detection fails.
     async fn black_frame_credits(
         &self,
-        entry: &QueuedEpisode,
+        (entry, chapters): (&QueuedEpisode, &[ChapterInfo]),
         search_start: &mut f64,
         config: &IntroSkipperConfig,
     ) -> Result<Option<(f64, f64)>, String> {
         if config.use_chapter_markers_black_frame
-            && let Some(credits) = self.credits_from_chapters(entry, config).await?
+            && let Some(credits) = self.credits_from_chapters(entry, chapters, config).await?
         {
             return Ok(Some(credits));
         }
@@ -113,12 +114,11 @@ impl DetectSegmentsTask {
     async fn credits_from_chapters(
         &self,
         entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
         config: &IntroSkipperConfig,
     ) -> Result<Option<(f64, f64)>, String> {
         let latest = entry.duration - f64::from(config.minimum_credits_duration);
-        let mut starts: Vec<f64> = self
-            .item_chapters(entry.episode_id)
-            .await
+        let mut starts: Vec<f64> = chapters
             .iter()
             .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
             .filter(|s| *s >= entry.credits_fingerprint_start && *s <= latest)

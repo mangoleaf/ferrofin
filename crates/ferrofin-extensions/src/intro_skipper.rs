@@ -66,6 +66,91 @@ pub const EXTENSION_ID: Uuid = Uuid::from_u128(0xc83d_86bb_a1e0_4c35_a113_e210_1
 /// reports and adoption imports.
 pub const CONFIGURATION_FILE_NAME: &str = "IntroSkipper.xml";
 
+/// The default introduction chapter pattern (intro-skipper `fc9580b`, PR
+/// 1134): after an optional number or ♪ prefix or a slash, Intro or
+/// Introduction (optionally with Start), or a title starting with OP, Opening,
+/// Abertura, オープニング or (Main) Title(s), optionally followed by Theme, Song,
+/// Music, Credits, Titles, Sequence or Start, that then ends or meets a
+/// separator. "Opening Night" and "Photo Op" stay out, and "Opening Credits"
+/// counts as an introduction.
+const DEFAULT_INTRO_PATTERN: &str = r"(^[\s0-9.\u266A-]*|/\s*)((Intro|Introduction)(\s+Start)?:?$|(OP[0-9]*|Opening|Abertura|\u30AA\u30FC\u30D7\u30CB\u30F3\u30B0|(Main\s+)?Titles?)(\s+(Theme|Song|Music|Credits|Titles?|Sequences?|Start))?(?![\s:]+End)\s*($|[-\u2013\u2014/:(]))";
+
+/// The default end-credits chapter pattern (`fc9580b`): after an optional
+/// number or ♪ prefix, or after `+ , ; :`, a title starting with (The)
+/// Credits, ED, Ending, Outro, Closing, Cast List, Abspann, Encerramento or
+/// エンディング, optionally followed by Theme, Song, Music or Start, that then ends
+/// or meets a colon or a spaced dash; End, Ending, Closing, Early or Final
+/// followed by Credits or Titles anywhere in the title. "Ed Gein", "Happy
+/// Ending" and "Opening Credits" stay out.
+const DEFAULT_CREDITS_PATTERN: &str = r"(^[0-9.\s\u266A]*|[+,;:]\s*)((The\s+)?Credits?|(Mixed\s+)?(ED[0-9]*(v[0-9]+)?|Ending)|Outro|Closing|Cast\s+List|Abspann|Encerramento|\u30A8\u30F3\u30C7\u30A3\u30F3\u30B0)(\s+(Theme|Song|Music|Start))?(?![\s:]+End)\s*($|:|[-\u2013\u2014]\s)|(^|[^a-z])(End|Ending|Closing|Early|Final)\s+(Credits?|Titles?)(?![a-z])(?![\s:]+End)";
+
+/// The default recap chapter pattern (`14929a7`, PR 1132): a recap phrase only
+/// at the start of the title or after a separator (a hyphen, an en or em dash,
+/// or one of `| : . ( ) [ ]`), so "The Last Supper" or "2023 Recap" stay out.
+/// "Recap" may be followed by more text. Summary, Previously, Previous
+/// episode, Earlier, Last time/week/episode/season, Catch up and (The)
+/// Story/Road so far must end the title or meet a separator. Last, Last
+/// time/week/episode/season and Catch up may instead be followed by "on".
+/// Only "Previously on" or "Previously in" may follow other words.
+const DEFAULT_RECAP_PATTERN: &str = r"(^|[-\u2013\u2014|:.()\[\]])\s*(Recap(?![a-z])(?![\s:]+End)|(Last(\s+(time|week|episode|season))?|Catch[ -]?up),?\s+on(?![a-z])|(Summary|Previously|Previous\s+episode|Earlier|Last\s+(time|week|episode|season)|Catch[ -]?up|(The\s+)?(Story|Road)\s+so\s+far)(?![\s:]+End)\s*($|[-\u2013\u2014|:.()\[\]\u2026]))|(^|\s)Previously,?\s+(on|in)(?![a-z])";
+
+/// The default chapter patterns of every release through 12.0.6 that
+/// `UpgradeLegacyDefaults` replaces, newest first (frozen). Introduction: from
+/// 10.11.22 on, from 10.10.10 to 10.11.21, and before 10.10.10.
+const LEGACY_INTRO_PATTERNS: [&str; 3] = [
+    r"(^|\s)(Intro|Introduction|OP|Opening)(?![\s:]+End)(\s|:|$)",
+    r"(^|\s)(Intro|Introduction|OP|Opening)(?!\sEnd)(\s|$)",
+    r"(^|\s)(Intro|Introduction|OP|Opening)(\s|$)",
+];
+
+/// Credits: the same three releases, then 10.8 and 10.9 before v0.2.0.18, and
+/// 2022 to March 2024.
+const LEGACY_CREDITS_PATTERNS: [&str; 5] = [
+    r"(^|\s)(Credits?|ED|Ending|Outro)(?![\s:]+End)(\s|:|$)",
+    r"(^|\s)(Credits?|ED|Ending|Outro)(?!\sEnd)(\s|$)",
+    r"(^|\s)(Credits?|ED|Ending|End|Outro)(\s|$)",
+    r"(^|\s)(Credits?|ED|Ending)(\s|$)",
+    r"(^|\s)(Credits?|Ending)(\s|$)",
+];
+
+/// Recap: from 10.11.22 on, and before it.
+const LEGACY_RECAP_PATTERNS: [&str; 2] = [
+    r"(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)",
+    r"(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?!\sEnd)(\s|:|$)",
+];
+
+/// `PluginConfiguration.UpgradeLegacyDefaults`, as the read view of the
+/// stored settings: a chapter pattern still at a default an earlier release
+/// saved reads as the current default; one the user edited is kept. Like
+/// upstream's call in the plugin's constructor, it changes no file, so the
+/// stored settings keep the old default until the next save from the settings
+/// page.
+fn upgrade_legacy_defaults(config: &mut serde_json::Map<String, serde_json::Value>) {
+    for (member, legacy, current) in [
+        (
+            "ChapterAnalyzerIntroductionPattern",
+            &LEGACY_INTRO_PATTERNS[..],
+            DEFAULT_INTRO_PATTERN,
+        ),
+        (
+            "ChapterAnalyzerEndCreditsPattern",
+            &LEGACY_CREDITS_PATTERNS[..],
+            DEFAULT_CREDITS_PATTERN,
+        ),
+        (
+            "ChapterAnalyzerRecapPattern",
+            &LEGACY_RECAP_PATTERNS[..],
+            DEFAULT_RECAP_PATTERN,
+        ),
+    ] {
+        if let Some(value) = config.get_mut(member)
+            && value.as_str().is_some_and(|saved| legacy.contains(&saved))
+        {
+            *value = current.into();
+        }
+    }
+}
+
 /// The Intro Skipper extension.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IntroSkipperExtension;
@@ -101,6 +186,10 @@ impl Extension for IntroSkipperExtension {
 
     fn default_config(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(&IntroSkipperConfig::default()).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    fn config_view(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
+        Some(upgrade_legacy_defaults)
     }
 
     fn config_pages(&self) -> Vec<PluginConfigPage> {
@@ -227,6 +316,7 @@ fn detector(cx: &ExtensionContext) -> DetectSegmentsTask {
         actions: Arc::clone(&cx.intro_skipper),
         virtual_folders: Arc::clone(&cx.virtual_folders),
         chapters: Arc::clone(&cx.chapters),
+        localization: Arc::clone(&cx.localization),
     }
 }
 
@@ -612,6 +702,10 @@ pub struct IntroSkipperConfig {
     pub chapter_analyzer_commercial_pattern: String,
     /// Also detect known SponsorBlock chapter labels.
     pub enable_sponsor_block_chapter_detection: bool,
+    /// Analysis reads the chapters embedded in the media file instead of the
+    /// server's chapter table, so chapters other plugins add are ignored; each
+    /// analysed episode then costs one ffprobe.
+    pub use_embedded_chapters_for_analysis: bool,
 
     // ---- FFmpeg -----------------------------------------------------------
     /// The maximum number of seasons analysed concurrently (`f0de806`).
@@ -711,15 +805,14 @@ impl Default for IntroSkipperConfig {
             black_frame_minimum_percentage: 85,
             black_frame_threshold: 28,
             // Chapters
-            chapter_analyzer_introduction_pattern:
-                r"(^|\s)(Intro|Introduction|OP|Opening)(?![\s:]+End)(\s|:|$)".to_owned(),
-            chapter_analyzer_end_credits_pattern:
-                r"(^|\s)(Credits?|ED|Ending|Outro)(?![\s:]+End)(\s|:|$)".to_owned(),
+            chapter_analyzer_introduction_pattern: DEFAULT_INTRO_PATTERN.to_owned(),
+            chapter_analyzer_end_credits_pattern: DEFAULT_CREDITS_PATTERN.to_owned(),
             chapter_analyzer_preview_pattern: r"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|Extra|Teaser|Trailer)(?![\s:]+End)(\s|:|$)".to_owned(),
-            chapter_analyzer_recap_pattern: r"(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)".to_owned(),
+            chapter_analyzer_recap_pattern: DEFAULT_RECAP_PATTERN.to_owned(),
             chapter_analyzer_commercial_pattern:
                 r"(^|\s)(Ad(vert(isement)?)?|Commercial|Intermission)(?![\s:]+End)(\s|:|$)".to_owned(),
             enable_sponsor_block_chapter_detection: true,
+            use_embedded_chapters_for_analysis: false,
             // FFmpeg
             max_parallelism: 2,
             process_priority: "BelowNormal".to_owned(),
@@ -758,6 +851,8 @@ struct DetectSegmentsTask {
     virtual_folders: Arc<dyn VirtualFolderManager>,
     /// Items' chapters (segment bounds snap to them).
     chapters: Arc<dyn ferrofin_traits::chapters::ChapterManager>,
+    /// The server's `ChapterNameValue`, for untitled embedded chapters.
+    localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
 }
 
 #[allow(clippy::unnecessary_literal_bound)]
@@ -1819,6 +1914,7 @@ mod tests {
 
     /// Builds the task over an in-memory database seeded with `episodes`
     /// (`(id, path, duration_secs)`), all in one season.
+    #[allow(clippy::too_many_lines)] // one fixture, field by field
     pub(super) async fn harness(
         episodes: &[(Uuid, &str, f64)],
         plugin_enabled: bool,
@@ -1923,6 +2019,7 @@ mod tests {
                 runtime: Arc::clone(&runtime),
                 virtual_folders: Arc::new(MediaLibrary(media.to_string_lossy().into_owned())),
                 chapters: Arc::new(crate::tests::NoChapters),
+                localization: Arc::new(ferrofin_core::LocalizationManager::default()),
                 actions: Arc::clone(&actions)
                     as Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
             },
@@ -3012,6 +3109,7 @@ mod tests {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3038,6 +3136,7 @@ mod tests {
         let h = harness(&TWO_EPISODES, true, config, true).await;
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Part A", 0), ("Part B", 51)])),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3069,6 +3168,7 @@ mod tests {
             .expect("user edit");
         let task = DetectSegmentsTask {
             chapters: Arc::new(FakeChapters(vec![("Episode", 0), ("Preview", 1700)])),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             ..h.task.clone()
         };
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -3098,8 +3198,418 @@ mod tests {
         DetectSegmentsTask {
             ffmpeg: Arc::new(ffmpeg),
             chapters: Arc::new(FakeChapters(chapters)),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
             ..h.task.clone()
         }
+    }
+
+    // ---- The chapter source (`TestEmbeddedChapters`, and `TestSeasonReanalysis`'s
+    // chapter source cases, intro-skipper `12.0`) ----
+
+    /// Introduction only, without SponsorBlock labels, read from the file's
+    /// chapters or not.
+    fn introduction_only(embedded: bool) -> String {
+        format!(
+            r#"{{"ScanCredits":false,"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false,"UseEmbeddedChaptersForAnalysis":{embedded}}}"#
+        )
+    }
+
+    /// An intro chapter from `start` to `end` seconds.
+    fn intro_chapters(start: i64, end: i64) -> Vec<(&'static str, i64)> {
+        vec![("Episode", 0), ("Opening", start), ("Story", end)]
+    }
+
+    /// The same chapters as each harness file's embedded ones.
+    fn embedded_in_both(
+        h: &Harness,
+        chapters: &[(&str, i64)],
+    ) -> HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>> {
+        let infos: Vec<_> = chapters
+            .iter()
+            .map(
+                |(name, seconds)| ferrofin_model::entities_media::ChapterInfo {
+                    start_position_ticks: seconds * 10_000_000,
+                    name: Some((*name).to_owned()),
+                    ..ferrofin_model::entities_media::ChapterInfo::default()
+                },
+            )
+            .collect();
+        TWO_EPISODES
+            .iter()
+            .map(|(_, path, _)| (media_path(h, path), infos.clone()))
+            .collect()
+    }
+
+    /// The harness's file of a `/media/…` path.
+    fn media_path(h: &Harness, path: &str) -> String {
+        h.cache
+            .path()
+            .join("media")
+            .join(path.trim_start_matches("/media/"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// One pass under `config`, the server's chapter table holding `table`
+    /// for every episode and each file the chapters `embedded` gives it (a
+    /// file absent there cannot be read); how many embedded reads it made.
+    async fn pass_with_chapters(
+        h: &Harness,
+        config: &str,
+        table: Vec<(&'static str, i64)>,
+        embedded: &HashMap<String, Vec<ferrofin_model::entities_media::ChapterInfo>>,
+    ) -> usize {
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            embedded: embedded.clone(),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            chapters: Arc::new(FakeChapters(table)),
+            ..with_plugins(h, true, config)
+        }
+        .execute(&TaskProgress::default())
+        .await
+        .expect("pass");
+        let log = ffmpeg.log.lock().expect("log");
+        log.iter().filter(|call| call.0 == "chapters").count()
+    }
+
+    /// The hash a pass under `config` records for Introduction (no
+    /// Chromaprint).
+    fn intro_hash(config: &str) -> String {
+        let config: IntroSkipperConfig = serde_json::from_str(config).expect("config");
+        config_hash::analysis(
+            &config,
+            WireMode::Introduction,
+            ferrofin_model::intro_skipper::AnalyzerAction::Default,
+            false,
+        )
+    }
+
+    /// `SeasonPass_ReadsChaptersFromTheConfiguredSource`: the server's table
+    /// holds an intro chapter another plugin added, the file its own; the pass
+    /// analyses the source in effect, and without the setting it runs no
+    /// ffprobe for chapters (B16).
+    #[rstest]
+    #[case::table(false, (20.0, 60.0), 0)]
+    #[case::embedded(true, (100.0, 140.0), 2)]
+    #[tokio::test]
+    async fn the_season_pass_reads_chapters_from_the_configured_source(
+        #[case] embedded: bool,
+        #[case] intro: (f64, f64),
+        #[case] reads: usize,
+    ) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let files = embedded_in_both(&h, &intro_chapters(100, 140));
+        let made = pass_with_chapters(
+            &h,
+            &introduction_only(embedded),
+            intro_chapters(20, 60),
+            &files,
+        )
+        .await;
+        assert_eq!(made, reads);
+        for id in [EP_A, EP_B] {
+            assert_eq!(
+                segment_of(&h, id, WireMode::Introduction).await,
+                Some(intro)
+            );
+        }
+    }
+
+    /// `SeasonPass_EpisodeWithUnreadableChapters_SitsOutAndKeepsItsRows`: the
+    /// episode whose embedded chapters cannot be read is not analysed or
+    /// recorded in any mode and keeps the intro it had; its sibling is
+    /// analysed. The next pass retries it.
+    #[tokio::test]
+    async fn an_episode_whose_chapters_cannot_be_read_sits_out_and_keeps_its_rows() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let standing = StoredSegment {
+            item_id: EP_B,
+            mode: WireMode::Introduction,
+            start: 10.0,
+            end: 40.0,
+            is_user_provided: false,
+            config_hash: "old-hash".to_owned(),
+        };
+        h.actions
+            .update_timestamp(standing.clone())
+            .await
+            .expect("seed");
+        let mut files = embedded_in_both(&h, &[("Episode", 0), ("Ending", 1700)]);
+        files.remove(&media_path(&h, TWO_EPISODES[1].1));
+        let config = r#"{"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false,"UseEmbeddedChaptersForAnalysis":true}"#;
+        pass_with_chapters(&h, config, Vec::new(), &files).await;
+        let states = h.actions.season_states(SEASON).await.expect("states");
+        for mode in [WireMode::Introduction, WireMode::Credits] {
+            assert_eq!(states[&mode].episode_ids, [EP_A].into(), "{mode:?}");
+        }
+        assert_eq!(
+            segment_of(&h, EP_A, WireMode::Credits).await,
+            Some((1700.0, 1800.0))
+        );
+        assert_eq!(h.actions.segments(EP_B).await.expect("tier"), [standing]);
+    }
+
+    /// `SeasonPass_WithNothingToAnalyze_ReadsNoChapters`: a settled season
+    /// runs no ffprobe for chapters.
+    #[tokio::test]
+    async fn a_season_with_nothing_to_analyze_reads_no_chapters() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let files = embedded_in_both(&h, &intro_chapters(100, 140));
+        let config = introduction_only(true);
+        assert_eq!(pass_with_chapters(&h, &config, Vec::new(), &files).await, 2);
+        assert_eq!(pass_with_chapters(&h, &config, Vec::new(), &files).await, 0);
+    }
+
+    /// A failed read of the server's chapter table fails the season, which
+    /// records nothing and is retried next pass.
+    #[tokio::test]
+    async fn a_failed_chapter_table_read_fails_the_season() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        DetectSegmentsTask {
+            chapters: Arc::new(crate::tests::FailingChapters),
+            ..with_plugins(&h, true, &introduction_only(false))
+        }
+        .execute(&TaskProgress::default())
+        .await
+        .expect("pass");
+        assert!(intro_state(&h).await.episode_ids.is_empty());
+    }
+
+    /// `ChapterSourceSwitch_ReanalyzesFromTheSourceInEffect`: each switch
+    /// reruns Introduction against the source then in effect.
+    #[tokio::test]
+    async fn a_chapter_source_switch_reanalyses_from_the_source_in_effect() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let files = embedded_in_both(&h, &intro_chapters(100, 140));
+        for (embedded, intro) in [
+            (false, (20.0, 60.0)),
+            (true, (100.0, 140.0)),
+            (false, (20.0, 60.0)),
+        ] {
+            pass_with_chapters(
+                &h,
+                &introduction_only(embedded),
+                intro_chapters(20, 60),
+                &files,
+            )
+            .await;
+            assert_eq!(
+                segment_of(&h, EP_A, WireMode::Introduction).await,
+                Some(intro),
+                "{embedded}"
+            );
+        }
+    }
+
+    /// `ChapterSourceSwitch_WithTheSameChaptersInBothSources_KeepsTheResult`:
+    /// both sources hold the same chapters, so a switch probes each episode
+    /// once for the comparison, re-stamps its record and segment, and runs no
+    /// analyzer; the next pass reads nothing. The stored range differs from
+    /// what the chapter analyzer writes, so a rerun would show.
+    #[tokio::test]
+    async fn a_chapter_source_switch_with_the_same_chapters_keeps_the_result() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let chapters = intro_chapters(20, 60);
+        let files = embedded_in_both(&h, &chapters);
+        let (table, embedded) = (introduction_only(false), introduction_only(true));
+        assert_eq!(
+            pass_with_chapters(&h, &table, chapters.clone(), &files).await,
+            0
+        );
+        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&table));
+        let stored = |hash: &str| StoredSegment {
+            item_id: EP_A,
+            mode: WireMode::Introduction,
+            start: 20.0,
+            end: 59.0,
+            is_user_provided: false,
+            config_hash: hash.to_owned(),
+        };
+        h.actions
+            .update_timestamp(stored(&intro_hash(&table)))
+            .await
+            .expect("store");
+
+        assert_eq!(
+            pass_with_chapters(&h, &embedded, chapters.clone(), &files).await,
+            2
+        );
+        assert_eq!(
+            h.actions.segments(EP_A).await.expect("tier"),
+            [stored(&intro_hash(&embedded))]
+        );
+        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&embedded));
+        assert_eq!(
+            pass_with_chapters(&h, &embedded, chapters.clone(), &files).await,
+            0
+        );
+
+        assert_eq!(
+            pass_with_chapters(&h, &table, chapters.clone(), &files).await,
+            2
+        );
+        assert_eq!(
+            h.actions.segments(EP_A).await.expect("tier"),
+            [stored(&intro_hash(&table))]
+        );
+        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&table));
+    }
+
+    /// A switch where one episode's two sources agree and the other's differ:
+    /// the first keeps its (re-stamped) analysis, the second is analysed again
+    /// from the file, and the mode's run records the season.
+    #[tokio::test]
+    async fn a_chapter_source_switch_reopens_only_the_episodes_whose_sources_differ() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let mut files = embedded_in_both(&h, &intro_chapters(20, 60));
+        files.extend(
+            embedded_in_both(&h, &intro_chapters(100, 140))
+                .into_iter()
+                .filter(|(path, _)| *path == media_path(&h, TWO_EPISODES[1].1)),
+        );
+        let (table, embedded) = (introduction_only(false), introduction_only(true));
+        pass_with_chapters(&h, &table, intro_chapters(20, 60), &files).await;
+        let kept = StoredSegment {
+            item_id: EP_A,
+            mode: WireMode::Introduction,
+            start: 20.0,
+            end: 59.0,
+            is_user_provided: false,
+            config_hash: intro_hash(&table),
+        };
+        h.actions
+            .update_timestamp(kept.clone())
+            .await
+            .expect("store");
+
+        assert_eq!(
+            pass_with_chapters(&h, &embedded, intro_chapters(20, 60), &files).await,
+            2
+        );
+        let restamped = StoredSegment {
+            config_hash: intro_hash(&embedded),
+            ..kept
+        };
+        assert_eq!(h.actions.segments(EP_A).await.expect("tier"), [restamped]);
+        assert_eq!(
+            segment_of(&h, EP_B, WireMode::Introduction).await,
+            Some((100.0, 140.0))
+        );
+        let state = intro_state(&h).await;
+        assert_eq!(state.config_hash, intro_hash(&embedded));
+        assert_eq!(state.episode_ids, [EP_A, EP_B].into());
+    }
+
+    /// An episode ffprobe cannot read during the check sits it out: its
+    /// sibling's analysis is re-stamped and the season's record moves without
+    /// it, and its own segment keeps the hash it had, so the next pass
+    /// analyses it once it can be read.
+    #[tokio::test]
+    async fn an_episode_that_cannot_be_read_during_the_check_is_analysed_once_readable() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let readable = embedded_in_both(&h, &intro_chapters(20, 60));
+        let mut only_a = readable.clone();
+        only_a.remove(&media_path(&h, TWO_EPISODES[1].1));
+        let (table, embedded) = (introduction_only(false), introduction_only(true));
+        pass_with_chapters(&h, &table, intro_chapters(20, 60), &readable).await;
+
+        assert_eq!(
+            pass_with_chapters(&h, &embedded, intro_chapters(20, 60), &only_a).await,
+            2
+        );
+        let state = intro_state(&h).await;
+        assert_eq!(state.config_hash, intro_hash(&embedded));
+        assert_eq!(state.episode_ids, [EP_A].into());
+        let hash_of = |segments: Vec<StoredSegment>| {
+            segments
+                .into_iter()
+                .map(|s| s.config_hash)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hash_of(h.actions.segments(EP_A).await.expect("tier")),
+            [intro_hash(&embedded)]
+        );
+        assert_eq!(
+            hash_of(h.actions.segments(EP_B).await.expect("tier")),
+            [intro_hash(&table)]
+        );
+
+        assert_eq!(
+            pass_with_chapters(&h, &embedded, intro_chapters(20, 60), &readable).await,
+            2
+        );
+        assert_eq!(
+            hash_of(h.actions.segments(EP_B).await.expect("tier")),
+            [intro_hash(&embedded)]
+        );
+        assert_eq!(intro_state(&h).await.episode_ids, [EP_A, EP_B].into());
+    }
+
+    /// `ChapterSourceSwitch_WhenTheFileCannotBeProbedForTheComparison_Reanalyzes`:
+    /// the setting goes off and ffprobe can no longer read the files for the
+    /// comparison, so the episodes are analysed again from the table.
+    #[tokio::test]
+    async fn a_chapter_source_switch_without_a_readable_file_reanalyses() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let files = embedded_in_both(&h, &intro_chapters(100, 140));
+        pass_with_chapters(&h, &introduction_only(true), intro_chapters(20, 60), &files).await;
+        assert_eq!(
+            segment_of(&h, EP_A, WireMode::Introduction).await,
+            Some((100.0, 140.0))
+        );
+        pass_with_chapters(
+            &h,
+            &introduction_only(false),
+            intro_chapters(20, 60),
+            &HashMap::new(),
+        )
+        .await;
+        assert_eq!(
+            segment_of(&h, EP_A, WireMode::Introduction).await,
+            Some((20.0, 60.0))
+        );
+    }
+
+    /// `UpgradeLegacyDefaults_ReplacesOnlyAnUntouchedOld{Recap,Intro,Credits}Default`
+    /// (`14929a7`, `fc9580b`): every old default reads as the current one; an
+    /// edited one is kept.
+    #[rstest]
+    #[case("ChapterAnalyzerIntroductionPattern", LEGACY_INTRO_PATTERNS[0], DEFAULT_INTRO_PATTERN)]
+    #[case("ChapterAnalyzerIntroductionPattern", LEGACY_INTRO_PATTERNS[1], DEFAULT_INTRO_PATTERN)]
+    #[case("ChapterAnalyzerIntroductionPattern", LEGACY_INTRO_PATTERNS[2], DEFAULT_INTRO_PATTERN)]
+    #[case("ChapterAnalyzerEndCreditsPattern", LEGACY_CREDITS_PATTERNS[0], DEFAULT_CREDITS_PATTERN)]
+    #[case("ChapterAnalyzerEndCreditsPattern", LEGACY_CREDITS_PATTERNS[1], DEFAULT_CREDITS_PATTERN)]
+    #[case("ChapterAnalyzerEndCreditsPattern", LEGACY_CREDITS_PATTERNS[2], DEFAULT_CREDITS_PATTERN)]
+    #[case("ChapterAnalyzerEndCreditsPattern", LEGACY_CREDITS_PATTERNS[3], DEFAULT_CREDITS_PATTERN)]
+    #[case("ChapterAnalyzerEndCreditsPattern", LEGACY_CREDITS_PATTERNS[4], DEFAULT_CREDITS_PATTERN)]
+    #[case("ChapterAnalyzerRecapPattern", LEGACY_RECAP_PATTERNS[0], DEFAULT_RECAP_PATTERN)]
+    #[case("ChapterAnalyzerRecapPattern", LEGACY_RECAP_PATTERNS[1], DEFAULT_RECAP_PATTERN)]
+    fn an_untouched_old_default_reads_as_the_current_one(
+        #[case] member: &str,
+        #[case] saved: &str,
+        #[case] current: &str,
+    ) {
+        let read = |saved: &str| {
+            let mut config = serde_json::Map::new();
+            config.insert(member.to_owned(), saved.into());
+            upgrade_legacy_defaults(&mut config);
+            config[member].as_str().expect("a string").to_owned()
+        };
+        assert_eq!(read(saved), current);
+        // `LegacyDefault…Pattern + "|Rückblick"` and `"Recap"` stay.
+        let edited = format!("{saved}|R\u{fc}ckblick");
+        assert_eq!(read(&edited), edited);
+        assert_eq!(read("Recap"), "Recap");
+        // Each default parses as its member.
+        let defaults = IntroSkipperConfig::default();
+        assert_eq!(
+            serde_json::to_value(&defaults).expect("json")[member],
+            current
+        );
     }
 
     async fn segment_of(h: &Harness, id: Uuid, mode: WireMode) -> Option<(f64, f64)> {

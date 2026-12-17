@@ -10,7 +10,7 @@
 //! scanned mode runs its analyzer chain, records the episodes it analysed
 //! under the configuration hash, and the season's segments are published.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -66,6 +66,12 @@ pub(super) struct Item {
     states: [EpisodeState; 5],
     /// The hash the current mode is analysed under (`AnalysisConfigHash`).
     config_hash: String,
+    /// The item's chapters, read once by the season pass from the chapter
+    /// source before any mode runs (`QueuedEpisode.Chapters`, fe9e4dc PR
+    /// 1093); the analyzers read only these.
+    pub(super) chapters: Vec<ChapterInfo>,
+    /// Whether the pass has read them (`ChaptersSource` set).
+    chapters_read: bool,
 }
 
 impl Item {
@@ -74,6 +80,8 @@ impl Item {
             entry,
             states: [EpisodeState::NotAnalyzed; 5],
             config_hash: String::new(),
+            chapters: Vec::new(),
+            chapters_read: false,
         }
     }
 
@@ -277,6 +285,11 @@ struct ModeCheck {
     action: AnalyzerAction,
     stored: String,
     expected: String,
+    /// The current hash, when the stored one is what these settings give the
+    /// other chapter source: the mode is settled until the season pass's
+    /// chapter source check re-stamps it with this one or reopens it
+    /// (`ChapterSourceCheck`, fe9e4dc PR 1093).
+    source_check: Option<String>,
 }
 
 impl ModeCheck {
@@ -289,7 +302,12 @@ impl ModeCheck {
 /// the analyzer-action editor created carries an empty hash: never analysed,
 /// not analysed under other settings. Chromaprint availability invalidates
 /// upward only: gaining it reopens what settled without it, losing it does
-/// not discard what it produced.
+/// not discard what it produced. A hash these settings give the other chapter
+/// source settles the mode too, flagged for the chapter source check
+/// (`IsOtherSourceHash`, PR 1093), except under a None action, which
+/// re-records at no cost; one recorded with Chromaprint settles while it is
+/// unavailable, unchecked, since the chain could not reproduce what a check
+/// would discard.
 fn check_mode(
     c: &IntroSkipperConfig,
     mode: Mode,
@@ -312,6 +330,22 @@ fn check_mode(
             expected = with_chromaprint;
         }
     }
+    let mut source_check = None;
+    if !matches
+        && action != AnalyzerAction::None
+        && let Some(stored) = stored
+    {
+        let other = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: !c.use_embedded_chapters_for_analysis,
+            ..c.clone()
+        };
+        if stored == config_hash::analysis(&other, mode, action, ffmpeg_valid) {
+            matches = true;
+            source_check = Some(expected.clone());
+        } else if !ffmpeg_valid && stored == config_hash::analysis(&other, mode, action, true) {
+            matches = true;
+        }
+    }
     let reason = match (stored, matches) {
         (None, _) => Reason::NoStoredState,
         (Some(_), false) => Reason::ConfigHashChanged,
@@ -322,6 +356,7 @@ fn check_mode(
         action,
         stored: stored.unwrap_or_default().to_owned(),
         expected,
+        source_check,
     }
 }
 
@@ -396,9 +431,11 @@ fn log_reasons(
 }
 
 /// `VerifyQueueAsync`'s per-item states: a user-provided segment of a mode
-/// always counts; an automatic one only under the current hash; an analysis
-/// without a result (the item is in the mode's analysed list) only under the
-/// current hash too.
+/// always counts; an automatic one only under the current hash, the season's
+/// and its own (an item that sat out a pass keeps segments of the hash before:
+/// upstream's per-item record); an analysis without a result (the item is in
+/// the mode's analysed list) only under the current hash too. A None action
+/// keeps whatever segments there are.
 fn derive_states(
     item: &mut Item,
     segments: &[StoredSegment],
@@ -407,12 +444,18 @@ fn derive_states(
     checks: &HashMap<Mode, ModeCheck>,
 ) {
     for &mode in modes {
-        let matches = checks.get(&mode).is_some_and(ModeCheck::matches);
+        let check = checks.get(&mode);
+        let matches = check.is_some_and(ModeCheck::matches);
         let of_mode: Vec<&StoredSegment> = segments.iter().filter(|s| s.mode == mode).collect();
         if !of_mode.is_empty() {
             if of_mode.iter().any(|s| s.is_user_provided) {
                 item.set(mode, EpisodeState::UserProvided);
-            } else if matches {
+            } else if matches
+                && check.is_some_and(|c| {
+                    c.action == AnalyzerAction::None
+                        || of_mode.iter().all(|s| s.config_hash == c.stored)
+                })
+            {
                 item.set(mode, EpisodeState::Analyzed);
             }
         } else if matches
@@ -608,6 +651,15 @@ fn silence_end(silences: &[(f64, f64)], window: (f64, f64), minimum: f64, end: f
         .map_or(end, |(start, _)| *start)
 }
 
+/// `SameChapters`: start and name are all the analyzers read from a chapter.
+fn same_chapters(first: &[ChapterInfo], second: &[ChapterInfo]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.start_position_ticks == b.start_position_ticks && a.name == b.name)
+}
+
 /// The Chromaprint mode a plugin mode fingerprints as.
 fn print_mode(mode: Mode) -> Option<PrintMode> {
     match mode {
@@ -738,11 +790,11 @@ impl DetectSegmentsTask {
                 return 0;
             }
         };
-        let mut items = match self
+        let (mut items, checks) = match self
             .verify_queue(entries, modes, &states, config, ffmpeg_valid)
             .await
         {
-            Ok(items) => items,
+            Ok(verified) => verified,
             Err(err) => {
                 tracing::error!(%err, %season_id, "intro skipper: could not read the season's segments");
                 return 0;
@@ -776,6 +828,16 @@ impl DetectSegmentsTask {
                 // Publish even when the recompute finds nothing.
                 update = true;
             }
+        }
+        // An item whose chapters cannot be read sits out the modes, but the
+        // settled-season record keeps the full set (`ids`), so one failed read
+        // does not reset the season again on the next pass.
+        if let Err(err) = self
+            .read_chapters(season_id, &mut items, modes, &checks, config)
+            .await
+        {
+            tracing::error!(%err, %season_id, "intro skipper: could not read the season's chapters; the season is retried next pass");
+            return 0;
         }
         let mut analyzed_total = 0;
         let mut completed = Vec::new();
@@ -826,7 +888,8 @@ impl DetectSegmentsTask {
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
     /// snapshot of the season, and items whose file is gone are dropped when
     /// the pass can act on them: a mode still to analyse, or settled
-    /// reanalysis on.
+    /// reanalysis on. With each mode's comparison, which the chapter source
+    /// check reads.
     async fn verify_queue(
         &self,
         entries: Vec<QueuedEpisode>,
@@ -834,7 +897,7 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         ffmpeg_valid: bool,
-    ) -> Result<Vec<Item>, ServiceError> {
+    ) -> Result<(Vec<Item>, HashMap<Mode, ModeCheck>), ServiceError> {
         // The hash depends on the season's action and the mode, not on the
         // episode: compared once per mode.
         let checks: HashMap<Mode, ModeCheck> = modes
@@ -859,13 +922,17 @@ impl DetectSegmentsTask {
                 item
             })
             .collect();
-        // gl-1326: with no mode left to analyse and no settled reanalysis,
-        // the season's pass uses no item, so which files exist changes
-        // nothing; skip the `stat` per file a network library pays for.
+        // gl-1326: with no mode left to analyse, no chapter source check and
+        // no settled reanalysis, the season's pass uses no item, so which
+        // files exist changes nothing; skip the `stat` per file a network
+        // library pays for.
         if !config.reanalyze_settled_seasons
-            && !modes.iter().any(|&mode| has_uncached_work(&items, mode))
+            && !modes.iter().any(|&mode| {
+                has_uncached_work(&items, mode)
+                    || checks.get(&mode).is_some_and(|c| c.source_check.is_some())
+            })
         {
-            return Ok(items);
+            return Ok((items, checks));
         }
         let mut verified = Vec::with_capacity(items.len());
         for item in items {
@@ -882,7 +949,203 @@ impl DetectSegmentsTask {
             verified.push(item);
         }
         log_reasons(&verified, modes, &checks, ffmpeg_valid, config);
-        Ok(verified)
+        Ok((verified, checks))
+    }
+
+    /// `ReadChaptersAsync` (fe9e4dc PR 1093): settles the chapter source
+    /// checks, then reads each item's chapters from the chapter source into
+    /// [`Item::chapters`], before any mode runs. A checked item whose two
+    /// sources hold the same chapters keeps its analysis, re-stamped with the
+    /// current hash; one whose sources differ, or whose other source cannot be
+    /// read, is analysed again in that mode. The mode's season state moves to
+    /// the current hash only when no item reopened: otherwise the mode's run
+    /// records it. Beyond the checks, nothing is read unless some mode will run
+    /// an analyzer over the season. An item whose embedded chapters ffprobe
+    /// cannot read sits out the pass: it is dropped from `items`, so no mode
+    /// analyses, writes or records it, and it keeps its rows; it is retried on
+    /// the next pass. A failed read of the server's chapter table is an error,
+    /// which fails the season.
+    async fn read_chapters(
+        &self,
+        season_id: Uuid,
+        items: &mut Vec<Item>,
+        modes: &[Mode],
+        checks: &HashMap<Mode, ModeCheck>,
+        config: &IntroSkipperConfig,
+    ) -> Result<(), ServiceError> {
+        let mut unreadable = HashSet::new();
+        let checked: Vec<(Mode, &ModeCheck, &str)> = modes
+            .iter()
+            .filter_map(|&mode| {
+                let check = checks.get(&mode)?;
+                Some((mode, check, check.source_check.as_deref()?))
+            })
+            .collect();
+        if !checked.is_empty() {
+            self.check_chapter_sources(season_id, items, &checked, config, &mut unreadable)
+                .await?;
+        }
+        let opted_out = items
+            .first()
+            .is_some_and(|i| season_zero_opted_out(&i.entry, config));
+        let analyzer_runs = !opted_out
+            && modes.iter().any(|mode| {
+                checks
+                    .get(mode)
+                    .map_or(AnalyzerAction::Default, |c| c.action)
+                    != AnalyzerAction::None
+                    && has_uncached_work(items, *mode)
+            });
+        if analyzer_runs {
+            for item in items.iter_mut() {
+                if !item.chapters_read
+                    && !unreadable.contains(&item.entry.episode_id)
+                    && !self.read_item_chapters(item, config).await?
+                {
+                    unreadable.insert(item.entry.episode_id);
+                }
+            }
+        }
+        if !unreadable.is_empty() {
+            // Once per season, not per episode (LOGGING.md); upstream warns
+            // per episode.
+            tracing::warn!(
+                %season_id,
+                episodes = unreadable.len(),
+                "intro skipper: embedded chapters could not be read; those episodes are skipped until the next pass"
+            );
+        }
+        items.retain(|i| !unreadable.contains(&i.entry.episode_id));
+        Ok(())
+    }
+
+    /// The chapter source check of [`Self::read_chapters`] over the `checked`
+    /// modes (`(mode, its check, the current hash)`); an item whose chapters
+    /// cannot be read joins `unreadable`.
+    async fn check_chapter_sources(
+        &self,
+        season_id: Uuid,
+        items: &mut [Item],
+        checked: &[(Mode, &ModeCheck, &str)],
+        config: &IntroSkipperConfig,
+        unreadable: &mut HashSet<Uuid>,
+    ) -> Result<(), ServiceError> {
+        let embedded = config.use_embedded_chapters_for_analysis;
+        let (mut kept, mut reopened) = (0, 0);
+        let mut keep: HashMap<Mode, Vec<Uuid>> = HashMap::new();
+        let mut reopens = HashSet::new();
+        for item in items.iter_mut() {
+            // An earlier step of the pass may have reset the mode already.
+            let pending: Vec<Mode> = checked
+                .iter()
+                .map(|(mode, ..)| *mode)
+                .filter(|&mode| {
+                    matches!(
+                        item.get(mode),
+                        EpisodeState::Analyzed | EpisodeState::NoSegments
+                    )
+                })
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let id = item.entry.episode_id;
+            if !self.read_item_chapters(item, config).await? {
+                unreadable.insert(id);
+                continue;
+            }
+            let other = self.source_chapters(&item.entry, !embedded, config).await?;
+            let same = other.is_some_and(|other| same_chapters(&item.chapters, &other));
+            for mode in pending {
+                if same {
+                    keep.entry(mode).or_default().push(id);
+                } else {
+                    item.set(mode, EpisodeState::NotAnalyzed);
+                    reopens.insert(mode);
+                }
+            }
+            if same {
+                kept += 1;
+            } else {
+                reopened += 1;
+            }
+        }
+        let sitting_out: Vec<Uuid> = unreadable.iter().copied().collect();
+        for (mode, check, current) in checked {
+            let ids = keep.remove(mode).unwrap_or_default();
+            let season = (!reopens.contains(mode)).then_some(season_id);
+            // Under the current hash, an item that sat out has analysed
+            // nothing yet. Dropped first: should the re-stamp then fail,
+            // the next pass checks the season again.
+            if season.is_some() && !sitting_out.is_empty() {
+                self.actions
+                    .remove_episode_ids(season, Some(*mode), &sitting_out)
+                    .await?;
+            }
+            if season.is_some() || !ids.is_empty() {
+                self.actions
+                    .restamp_analysis(season, *mode, &ids, &check.stored, current)
+                    .await?;
+            }
+        }
+        if let Some(first) = items.first().map(|i| &i.entry) {
+            tracing::info!(
+                series_name = first.series_name,
+                season_number = first.season_number,
+                %season_id,
+                kept,
+                reopened,
+                "intro skipper: chapter source check: episodes whose two chapter sources agree keep their analysis, the rest are analysed again"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Reads the item's chapters from the chapter source in effect; false when
+    /// ffprobe cannot read its embedded ones.
+    async fn read_item_chapters(
+        &self,
+        item: &mut Item,
+        config: &IntroSkipperConfig,
+    ) -> Result<bool, ServiceError> {
+        let embedded = config.use_embedded_chapters_for_analysis;
+        let Some(chapters) = self.source_chapters(&item.entry, embedded, config).await? else {
+            tracing::debug!(
+                item = item.entry.name,
+                item_id = %item.entry.episode_id,
+                "intro skipper: the episode's embedded chapters could not be read; it is skipped until the next pass"
+            );
+            return Ok(false);
+        };
+        item.chapters = chapters;
+        item.chapters_read = true;
+        Ok(true)
+    }
+
+    /// One chapter source's chapters of the item: the server's chapter table,
+    /// or with `embedded` the file's (`None` when ffprobe cannot read it),
+    /// whose untitled chapters take the server's `ChapterNameValue`.
+    async fn source_chapters(
+        &self,
+        entry: &QueuedEpisode,
+        embedded: bool,
+        config: &IntroSkipperConfig,
+    ) -> Result<Option<Vec<ChapterInfo>>, ServiceError> {
+        if !embedded {
+            return self.chapters.get_chapters(entry.episode_id).await.map(Some);
+        }
+        let format = self
+            .localization
+            .get_server_localized_string("ChapterNameValue");
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        // `TickConversions.FromSeconds(episode.Duration)`.
+        #[allow(clippy::cast_possible_truncation)]
+        let runtime_ticks = (entry.duration * 1e7).round() as i64;
+        Ok(self
+            .ffmpeg
+            .embedded_chapters(&entry.path, runtime_ticks, &format, options)
+            .await)
     }
 
     /// One mode of a season (`AnalyzeItemsAsync(plugin, items, mode)`): how
@@ -1087,13 +1350,12 @@ impl DetectSegmentsTask {
                 break;
             }
             if let Some(range) = found.get(&current).copied() {
-                let snap_to_chapters = config.adjust_intro_based_on_chapters;
                 self.store_found(
                     &mut items[current],
                     mode,
                     (range.start, range.end),
                     config,
-                    snap_to_chapters,
+                    false,
                 )
                 .await?;
             }
@@ -1175,16 +1437,17 @@ impl DetectSegmentsTask {
 
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
     /// stored under the mode's hash, and the item marked analysed.
+    /// `chapter_sourced`: the range comes from chapter marks (8b861eb PR 1118).
     pub(super) async fn store_found(
         &self,
         item: &mut Item,
         mode: Mode,
         found: (f64, f64),
         config: &IntroSkipperConfig,
-        snap_to_chapters: bool,
+        chapter_sourced: bool,
     ) -> Result<(), ServiceError> {
         let adjusted = self
-            .adjust_intro_times(&item.entry, mode, found, config, snap_to_chapters)
+            .adjust_intro_times(item, mode, found, config, chapter_sourced)
             .await;
         self.store_segment(item, mode, adjusted).await
     }
@@ -1217,21 +1480,30 @@ impl DetectSegmentsTask {
     /// failed detection leaves the end where it is — for keyframes a
     /// deliberate divergence: upstream's spawn failure there escapes the
     /// analyzer and fails the season, over a refinement.
+    ///
+    /// A `chapter_sourced` range sits on authored marks (8b861eb PR 1118): it
+    /// takes the offsets and the snaps to the episode start and end, but no
+    /// chapter, silence or keyframe snap. Otherwise chapter snapping follows
+    /// `AdjustIntroBasedOnChapters`.
     async fn adjust_intro_times(
         &self,
-        entry: &QueuedEpisode,
+        item: &Item,
         mode: Mode,
         original: (f64, f64),
         config: &IntroSkipperConfig,
-        use_chapters: bool,
+        chapter_sourced: bool,
     ) -> (f64, f64) {
-        let chapters = if use_chapters {
-            self.chapter_starts(entry.episode_id).await
+        let entry = &item.entry;
+        let chapters: Vec<f64> = if !chapter_sourced && config.adjust_intro_based_on_chapters {
+            item.chapters
+                .iter()
+                .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
+                .collect()
         } else {
             Vec::new()
         };
         let adjusted = adjust_times(config, entry.duration, &chapters, original);
-        let Some(window) = adjusted.window else {
+        let Some(window) = adjusted.window.filter(|_| !chapter_sourced) else {
             return settle_times(original, adjusted.start, adjusted.end);
         };
         let options = ProcessOptions::new(&config.process_priority, config.process_threads);
@@ -1260,26 +1532,6 @@ impl DetectSegmentsTask {
             }
         }
         settle_times(original, adjusted.start, end)
-    }
-
-    /// The item's chapter starts (seconds).
-    async fn chapter_starts(&self, item_id: Uuid) -> Vec<f64> {
-        self.item_chapters(item_id)
-            .await
-            .iter()
-            .map(|c| chapter_analyzer::seconds(c.start_position_ticks))
-            .collect()
-    }
-
-    /// The item's chapters; none when they cannot be read.
-    pub(super) async fn item_chapters(&self, item_id: Uuid) -> Vec<ChapterInfo> {
-        self.chapters
-            .get_chapters(item_id)
-            .await
-            .inspect_err(
-                |err| tracing::debug!(%err, %item_id, "intro skipper: chapters unreadable"),
-            )
-            .unwrap_or_default()
     }
 
     /// `HasCachedFingerprint`: with `CacheFingerprints`, the window's print is
@@ -1391,6 +1643,63 @@ mod tests {
             analyzer_chain(Mode::Introduction, Episode, false, d, true),
             [C]
         );
+    }
+
+    /// `TestTimeAdjustmentHelper`'s chapter-sourced cases (8b861eb PR 1118):
+    /// an intro from 60 s to a chapter mark at 90 s, with silence at 88.9 to
+    /// 89.5 s and keyframes at 89.1 and 90.2 s. A chapter-sourced end stays on
+    /// the mark (or takes only the end offset) and probes nothing; any other
+    /// end moves to the silence, then to the keyframe nearest it.
+    #[rstest::rstest]
+    #[case::stays_on_the_mark(true, 0, 90.0, 0)]
+    #[case::takes_the_end_offset(true, 3, 87.0, 0)]
+    #[case::off_mark_end_moves(false, 0, 89.1, 2)]
+    #[tokio::test]
+    async fn a_chapter_sourced_end_stays_on_the_mark(
+        #[case] chapter_sourced: bool,
+        #[case] intro_end_offset: i32,
+        #[case] end: f64,
+        #[case] probes: usize,
+    ) {
+        use crate::intro_skipper::tests::{TWO_EPISODES, harness};
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            silences: vec![(88.9, 89.5)],
+            keyframes: vec![89.1, 90.2],
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn crate::ffmpeg::FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig {
+            intro_end_offset,
+            cache_fingerprints: false,
+            ..cfg()
+        };
+        let mut item = Item::new(QueuedEpisode {
+            duration: 1500.0,
+            ..entry(1)
+        });
+        // A chapter at 88 s, which a snapped end moves to first.
+        item.chapters = [0, 60, 88]
+            .into_iter()
+            .map(|seconds| ChapterInfo {
+                start_position_ticks: seconds * 10_000_000,
+                ..ChapterInfo::default()
+            })
+            .collect();
+        let adjusted = task
+            .adjust_intro_times(
+                &item,
+                Mode::Introduction,
+                (60.0, 90.0),
+                &config,
+                chapter_sourced,
+            )
+            .await;
+        assert_eq!(adjusted, (60.0, end));
+        assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), probes);
     }
 
     #[test]
@@ -1660,6 +1969,7 @@ mod tests {
             action: AnalyzerAction::Default,
             stored: "STORED".to_owned(),
             expected: "EXPECTED".to_owned(),
+            source_check: None,
         };
         let derive = |segments: &[StoredSegment], matches: bool| {
             let mut derived = Item::new(item.clone());
@@ -1667,7 +1977,15 @@ mod tests {
             derive_states(&mut derived, segments, &modes, &states, &checks);
             derived.get(Mode::Introduction)
         };
-        let automatic = [seg(Mode::Introduction, 0.0, 30.0)];
+        let automatic = [StoredSegment {
+            config_hash: "STORED".to_owned(),
+            ..seg(Mode::Introduction, 0.0, 30.0)
+        }];
+        // An item that sat out the pass that recorded the season's hash.
+        let sat_out = [StoredSegment {
+            config_hash: "BEFORE".to_owned(),
+            ..seg(Mode::Introduction, 0.0, 30.0)
+        }];
         let user = [StoredSegment {
             is_user_provided: true,
             ..seg(Mode::Introduction, 0.0, 30.0)
@@ -1676,6 +1994,7 @@ mod tests {
         assert_eq!(derive(&[], false), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&automatic, true), EpisodeState::Analyzed);
         assert_eq!(derive(&automatic, false), EpisodeState::NotAnalyzed);
+        assert_eq!(derive(&sat_out, true), EpisodeState::NotAnalyzed);
         assert_eq!(derive(&user, false), EpisodeState::UserProvided);
         // Not in the mode's analysed list: never analysed.
         let mut other = Item::new(entry(2));
@@ -1724,12 +2043,55 @@ mod tests {
                 action: AnalyzerAction::Default,
                 stored,
                 expected: hash(expected_with_chromaprint),
+                source_check: None,
             }
         );
         // No state row at all reads as an empty one.
         assert_eq!(
             check_mode(&c, Mode::Introduction, None, ffmpeg_valid).reason,
             Reason::NoStoredState
+        );
+    }
+
+    /// `VerifyQueueAsync_RecordFromTheOtherChapterSource_SettlesPendingTheCheck`
+    /// and `…_NoneAction_HasNoChapterSourceCheck` (PR 1093): a hash these
+    /// settings give the other chapter source settles the mode, flagged for the
+    /// check with the current hash; one recorded with Chromaprint settles while
+    /// it is unavailable, unchecked; a None action is not checked.
+    #[rstest::rstest]
+    #[case::checked(AnalyzerAction::Default, true, true, Reason::None, true)]
+    #[case::chromaprint_lost(AnalyzerAction::Default, true, false, Reason::None, false)]
+    #[case::still_without(AnalyzerAction::Default, false, false, Reason::None, true)]
+    #[case::none_action(AnalyzerAction::None, true, true, Reason::ConfigHashChanged, false)]
+    fn a_record_from_the_other_chapter_source_settles_pending_the_check(
+        #[case] action: AnalyzerAction,
+        #[case] stored_with_chromaprint: bool,
+        #[case] ffmpeg_valid: bool,
+        #[case] reason: Reason,
+        #[case] checked: bool,
+    ) {
+        let embedded = IntroSkipperConfig {
+            use_embedded_chapters_for_analysis: true,
+            ..cfg()
+        };
+        let table_hash =
+            config_hash::analysis(&cfg(), Mode::Introduction, action, stored_with_chromaprint);
+        let state = SeasonState {
+            action,
+            config_hash: table_hash.clone(),
+            ..SeasonState::default()
+        };
+        let check = check_mode(&embedded, Mode::Introduction, Some(&state), ffmpeg_valid);
+        assert_eq!(check.reason, reason);
+        assert_eq!(check.stored, table_hash);
+        assert_eq!(
+            check.source_check,
+            checked.then(|| config_hash::analysis(
+                &embedded,
+                Mode::Introduction,
+                action,
+                ffmpeg_valid
+            ))
         );
     }
 
@@ -1766,7 +2128,7 @@ mod tests {
         if change_a_setting {
             config.minimum_intro_duration += 1;
         }
-        let items = h
+        let (items, _) = h
             .task
             .verify_queue(entries, &modes(&config), &states, &config, true)
             .await
@@ -1813,7 +2175,7 @@ mod tests {
         let modes = modes(&config);
         assert_eq!(modes.len(), 5, "every mode scanned");
         change(&mut config);
-        let items = h
+        let (items, _) = h
             .task
             .verify_queue(entries, &modes, &states, &config, true)
             .await
@@ -1865,7 +2227,7 @@ mod tests {
             .expect("queue")
             .pop()
             .expect("one season");
-        let items = h
+        let (items, _) = h
             .task
             .verify_queue(entries, &modes(&config), &states, &config, true)
             .await

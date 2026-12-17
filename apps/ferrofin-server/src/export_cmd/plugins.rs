@@ -104,7 +104,7 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
-/// and `e29a760`'s `UseHardwareDecoding`.
+/// and `e29a760`'s `UseHardwareDecoding` and `UseEmbeddedChaptersForAnalysis`.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -130,6 +130,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "AnalysisLengthLimit",
     "FullLengthChapters",
     "EnableSponsorBlockChapterDetection",
+    "UseEmbeddedChaptersForAnalysis",
     "SkipFirstEpisode",
     "SkipFirstEpisodeAnime",
     "AnimePreviewFromCreditsEnd",
