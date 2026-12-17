@@ -777,13 +777,13 @@ compare with.
 
 ### JavaScript Injector
 - Ferrofin files: `crates/ferrofin-extensions/src/javascript_injector.rs` and `javascript_injector/`
-  (the bundles, the loader, the logo and the registrations), the `JavaScriptInjectorManager` trait
-  in `crates/ferrofin-traits/src/javascript_injector.rs`, the routes in
-  `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers (`inject_web_index`,
-  `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`, and vendored assets
-  `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page, its stylesheet, and
-  the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose notices are in
-  `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
+  (the bundles, the loader, the logo, Ferrofin's name and the registrations), the
+  `JavaScriptInjectorManager` trait in `crates/ferrofin-traits/src/javascript_injector.rs`, the
+  routes in `crates/ferrofin-api/src/handlers/javascript_injector.rs`, the `/web` layers
+  (`inject_web_index`, `brand_web_file`, `replace_web_logo`) in `apps/ferrofin-server/src/lib.rs`,
+  and vendored assets `crates/ferrofin-extensions/assets/javascriptinjector/`: the settings page,
+  its stylesheet, and the code editor (cdnjs's builds of CodeMirror 5.65.16 and JSHint 2.13.6, whose
+  notices are in `about.hbs` and `contrib/debian/copyright`). Ferrofin's own files there are
   `ferrofin-logo-setting.html` and `logo/`.
 - Ported (`1bfbce1`, tag `4.2.0.0`): the configuration and the save-time sanitizer of its entries
   (`XmlSanitizer`; an empty name becomes "My Custom Script"), the settings page with its editor,

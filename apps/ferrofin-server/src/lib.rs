@@ -3296,8 +3296,9 @@ mod tests {
         assert_eq!(index, SHELL);
     }
 
-    /// A branded file that is missing stays a bare `404`; one that is not
-    /// UTF-8 goes out as on disk, still `no-cache` and validated.
+    /// A branded file that is missing (and that no transformation makes) stays
+    /// a bare `404`; one that is not UTF-8 goes out as on disk, still
+    /// `no-cache` and validated.
     #[tokio::test]
     async fn web_files_the_branding_cannot_rewrite_go_out_as_they_came() {
         let injecting = injecting(SHELL);
@@ -3522,6 +3523,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&bytes[..], page);
+    }
+
+    /// A manifest File Transformation makes from nothing (gl-2105) is branded
+    /// as one on disk is, typed, `no-cache`, and revalidated against what was
+    /// sent; a `HEAD` gets the same `ETag`.
+    #[tokio::test]
+    async fn a_web_file_made_from_nothing_is_branded_too() {
+        let injecting = injecting(SHELL);
+        injecting
+            .transformations
+            .add_transformation(
+                uuid::Uuid::from_u128(23),
+                "manifest.json",
+                Arc::new(Makes(MANIFEST)),
+            )
+            .await;
+        assert!(!injecting.web.path().join("manifest.json").exists());
+        let uri = "/web/manifest.json";
+        let branded = MANIFEST.replace("\"Jellyfin\"", "\"Ferrofin\"");
+        let (status, headers, body) = send(&injecting.app, "GET", uri, &[]).await;
+        assert_eq!((status, &body), (StatusCode::OK, &branded));
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["cache-control"], "no-cache");
+        let etag = headers["etag"].to_str().unwrap().to_owned();
+        let (status, _, _) = send(&injecting.app, "GET", uri, &[("if-none-match", &etag)]).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, headers, _) = send(&injecting.app, "HEAD", uri, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["etag"], etag.as_str());
     }
 
     /// A page or a branded file whose body fails to read answers `500` with
