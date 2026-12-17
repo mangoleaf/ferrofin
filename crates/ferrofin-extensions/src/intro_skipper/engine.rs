@@ -22,12 +22,15 @@ use ferrofin_chromaprint::{AnalysisMode as PrintMode, CompareConfig, TimeRange, 
 use ferrofin_model::entities_media::ChapterInfo;
 use ferrofin_model::intro_skipper::{AnalysisMode as Mode, AnalyzerAction};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::{self as intro_store, SeasonState, StoredSegment};
+use ferrofin_traits::intro_skipper::{
+    self as intro_store, SeasonOverrides, SeasonState, StoredSegment,
+};
 use ferrofin_traits::tasks::TaskProgress;
 use ferrofin_util::change_watch::Watch;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
 
+use super::config_hash::SeasonInputs;
 use super::queue::{Category, Queue, QueuedEpisode};
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
 use crate::ffmpeg::ProcessError;
@@ -327,18 +330,19 @@ fn check_mode(
     mode: Mode,
     state: Option<&SeasonState>,
     ffmpeg_valid: bool,
+    season: &SeasonInputs,
 ) -> ModeCheck {
     let action = state.map_or(AnalyzerAction::Default, |s| s.action);
     let stored = state
         .map(|s| s.config_hash.as_str())
         .filter(|hash| !hash.is_empty());
-    let mut expected = config_hash::analysis(c, mode, action, ffmpeg_valid);
+    let mut expected = config_hash::analysis(c, mode, action, ffmpeg_valid, season);
     let mut matches = stored == Some(expected.as_str());
     if !matches
         && !ffmpeg_valid
         && let Some(stored) = stored
     {
-        let with_chromaprint = config_hash::analysis(c, mode, action, true);
+        let with_chromaprint = config_hash::analysis(c, mode, action, true, season);
         if stored == with_chromaprint {
             matches = true;
             expected = with_chromaprint;
@@ -353,10 +357,12 @@ fn check_mode(
             use_embedded_chapters_for_analysis: !c.use_embedded_chapters_for_analysis,
             ..c.clone()
         };
-        if stored == config_hash::analysis(&other, mode, action, ffmpeg_valid) {
+        if stored == config_hash::analysis(&other, mode, action, ffmpeg_valid, season) {
             matches = true;
             source_check = Some(expected.clone());
-        } else if !ffmpeg_valid && stored == config_hash::analysis(&other, mode, action, true) {
+        } else if !ffmpeg_valid
+            && stored == config_hash::analysis(&other, mode, action, true, season)
+        {
             matches = true;
         }
     }
@@ -482,13 +488,62 @@ fn derive_states(
     }
 }
 
-/// `ExpandSettledResetModesForDerivedSegments`: an anime preview derived from
-/// the credits is reset with them.
-fn expand_settled(mut modes: Vec<Mode>, anime_preview_from_credits_end: bool) -> Vec<Mode> {
-    if anime_preview_from_credits_end
-        && modes.contains(&Mode::Credits)
-        && !modes.contains(&Mode::Preview)
-    {
+/// The season's hash inputs as `AnalyzeSeasonAsync` sets them on its
+/// episodes: its overrides, and its preview choice — stored, or before the
+/// preview-setting migration the removed plugin-wide switch's for a season
+/// with an anime episode (`LegacyPreviewFromCreditsEnd`, PR 1180).
+fn season_inputs(
+    overrides: &SeasonOverrides,
+    entries: &[QueuedEpisode],
+    c: &IntroSkipperConfig,
+) -> SeasonInputs {
+    SeasonInputs {
+        analysis_percent: overrides.analysis_percent,
+        analysis_length_limit: overrides.analysis_length_limit,
+        preview_from_credits_end: overrides.preview_from_credits_end.unwrap_or_else(|| {
+            c.anime_preview_from_credits_end
+                && entries.iter().any(|e| e.category == Category::AnimeEpisode)
+        }),
+    }
+}
+
+/// `AnimePreviewDeriver.ShortestTailSeconds` (PR 1180): the derived preview
+/// minimum is the configured one capped at this.
+const SHORTEST_PREVIEW_TAIL: i32 = 5;
+
+/// How many of the `episodes` (id, runtime) have a tail after their last
+/// automatic credits segment of at least the derived preview minimum
+/// (`AnimePreviewDeriver.MinimumDuration`) and at most
+/// `MaximumPreviewDuration` — the count
+/// `RefreshPreviewFromCreditsEndRecommendationAsync` recommends on.
+fn recurring_preview_tails(
+    episodes: &[(Uuid, f64)],
+    segments: &HashMap<Uuid, Vec<StoredSegment>>,
+    c: &IntroSkipperConfig,
+) -> usize {
+    let minimum = f64::from(c.minimum_preview_duration.min(SHORTEST_PREVIEW_TAIL));
+    let maximum = f64::from(c.maximum_preview_duration);
+    episodes
+        .iter()
+        .filter(|(id, duration)| {
+            let last_credits_end = segments
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.mode == Mode::Credits && !s.is_user_provided)
+                .map(|s| s.end)
+                .reduce(f64::max);
+            *duration > 0.0
+                && last_credits_end
+                    .is_some_and(|end| (minimum..=maximum).contains(&(duration - end)))
+        })
+        .count()
+}
+
+/// `ExpandSettledResetModesForDerivedSegments`: a preview derived from the
+/// credits is reset with them, in a season that derives them.
+fn expand_settled(mut modes: Vec<Mode>, derives_previews: bool) -> Vec<Mode> {
+    if derives_previews && modes.contains(&Mode::Credits) && !modes.contains(&Mode::Preview) {
         modes.push(Mode::Preview);
     }
     modes
@@ -817,6 +872,7 @@ impl DetectSegmentsTask {
     /// chapter read and modes; how many items it newly analysed. An error
     /// fails the season (after what it already stored is published); a scan
     /// that times out only ends it (upstream catches `TimeoutException`).
+    #[allow(clippy::too_many_lines)] // upstream's `AnalyzeSeasonAsync`, step by step
     async fn analyze_season_items(
         &self,
         season_id: Uuid,
@@ -833,13 +889,34 @@ impl DetectSegmentsTask {
             .season_states(season_id)
             .await
             .map_err(|err| failed("could not read the season state", err))?;
+        let overrides = self
+            .actions
+            .analysis_overrides(season_id)
+            .await
+            .map_err(|err| failed("could not read the season's overrides", err))?;
+        let season = season_inputs(&overrides, &entries, config);
+        // The recommendation reads every episode the season resolved to,
+        // verified or not, as upstream's `season.Episodes`.
+        let resolved: Vec<(Uuid, f64)> =
+            entries.iter().map(|e| (e.episode_id, e.duration)).collect();
+        let recommended = overrides.preview_from_credits_end_recommended;
+        let zero_opted_out = entries
+            .first()
+            .is_some_and(|e| season_zero_opted_out(e, config));
         let (mut items, checks) = self
-            .verify_queue(entries, modes, &states, config, ffmpeg_valid)
+            .verify_queue(entries, modes, &states, config, ffmpeg_valid, &season)
             .await
             .map_err(|err| failed("could not verify the season's items", err))?;
         if items.is_empty() {
+            self.recommend_previews(season_id, (&resolved, recommended), config)
+                .await;
             return Ok(0);
         }
+        for item in &mut items {
+            super::queue::season_intro_window(&mut item.entry, &season, config);
+        }
+        // `ShouldCreateCreditsDerivedPreview` (PR 1112).
+        let derives_previews = config.scan_preview && season.preview_from_credits_end;
         let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
         let mut update = false;
         // A settled season is analysed again from scratch, so segments first
@@ -849,7 +926,7 @@ impl DetectSegmentsTask {
         if is_settled(&items, config, Utc::now()) {
             settled = settle_modes(&states, &ids, modes, ffmpeg_valid);
             if !settled.is_empty() {
-                let reset = expand_settled(settled.clone(), config.anime_preview_from_credits_end);
+                let reset = expand_settled(settled.clone(), derives_previews);
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
                 self.actions
                     .reset_season(season_id, &ids, &reset)
@@ -874,10 +951,18 @@ impl DetectSegmentsTask {
             .map_err(|err| failed("could not read the season's chapters", err))?;
         let mut analyzed_total = 0;
         let mut failure = None;
+        let mut ended = false;
         let mut completed = Vec::new();
         for &mode in modes {
             match self
-                .analyze_mode(season_id, &mut items, mode, &states, config, fingerprinter)
+                .analyze_mode(
+                    season_id,
+                    &mut items,
+                    (mode, &season),
+                    &states,
+                    config,
+                    fingerprinter,
+                )
                 .await
             {
                 Ok(analyzed) => {
@@ -891,6 +976,7 @@ impl DetectSegmentsTask {
                 // recorded, so the season is retried on the next one.
                 Err(err) if timed_out(&err) => {
                     tracing::warn!(%err, %season_id, ?mode, "intro skipper: an ffmpeg scan timed out during analysis; skipping this season. Raise ScanTimeoutSeconds in the plugin settings if this repeats");
+                    ended = true;
                     break;
                 }
                 Err(err) => {
@@ -920,7 +1006,48 @@ impl DetectSegmentsTask {
         {
             tracing::warn!(%err, %season_id, "intro skipper: could not record the settled reanalysis");
         }
+        // Upstream's pass returns early for an opted-out Season 0, and a
+        // failure or a timeout escapes it, before the recommendation.
+        if failure.is_none() && !ended && !zero_opted_out {
+            self.recommend_previews(season_id, (&resolved, recommended), config)
+                .await;
+        }
         failure.map_or(Ok(analyzed_total), Err)
+    }
+
+    /// `RefreshPreviewFromCreditsEndRecommendationAsync` (PR 1180): the
+    /// season is recommended to derive previews when at least three of its
+    /// episodes have a tail after their last automatic credits segment
+    /// between the derived preview minimum and `MaximumPreviewDuration`.
+    /// Advice for the dashboard only: the season's choice is never changed.
+    /// Written only when it differs from the `stored` advice (upstream writes
+    /// it on every pass; here that would be a write per season per pass). A
+    /// failure is logged; the advice waits for the next pass.
+    async fn recommend_previews(
+        &self,
+        season_id: Uuid,
+        (episodes, stored): (&[(Uuid, f64)], bool),
+        config: &IntroSkipperConfig,
+    ) {
+        let ids: Vec<Uuid> = episodes.iter().map(|(id, _)| *id).collect();
+        let segments = match self.actions.segments_of(&ids).await {
+            Ok(segments) => segments,
+            Err(err) => {
+                tracing::warn!(%err, %season_id, "intro skipper: could not read the season's credits for the preview recommendation");
+                return;
+            }
+        };
+        let recommended = recurring_preview_tails(episodes, &segments, config) >= 3;
+        if recommended == stored {
+            return;
+        }
+        if let Err(err) = self
+            .actions
+            .set_preview_recommendation(season_id, recommended)
+            .await
+        {
+            tracing::warn!(%err, %season_id, "intro skipper: could not store the preview recommendation");
+        }
     }
 
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
@@ -935,6 +1062,7 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         ffmpeg_valid: bool,
+        season: &SeasonInputs,
     ) -> Result<(Vec<Item>, HashMap<Mode, ModeCheck>), ServiceError> {
         // The hash depends on the season's action and the mode, not on the
         // episode: compared once per mode.
@@ -943,7 +1071,7 @@ impl DetectSegmentsTask {
             .map(|&mode| {
                 (
                     mode,
-                    check_mode(config, mode, states.get(&mode), ffmpeg_valid),
+                    check_mode(config, mode, states.get(&mode), ffmpeg_valid, season),
                 )
             })
             .collect();
@@ -1212,7 +1340,7 @@ impl DetectSegmentsTask {
         &self,
         season_id: Uuid,
         items: &mut [Item],
-        mode: Mode,
+        (mode, season): (Mode, &SeasonInputs),
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
@@ -1232,7 +1360,7 @@ impl DetectSegmentsTask {
         let action_of = |m: Mode| states.get(&m).map_or(AnalyzerAction::Default, |s| s.action);
         let action = action_of(mode);
         let ffmpeg_valid = fingerprinter.is_some();
-        let hash = config_hash::analysis(config, mode, action, ffmpeg_valid);
+        let hash = config_hash::analysis(config, mode, action, ffmpeg_valid, season);
         if action == AnalyzerAction::None {
             tracing::debug!(?mode, %season_id, "intro skipper: mode skipped by the season's analyzer action");
             // The action is part of the hash: record it, or the season
@@ -1284,10 +1412,9 @@ impl DetectSegmentsTask {
                 Analyzer::BlackFrame => self.black_frame_analyzer(items, config).await?,
             }
         }
-        if mode == Mode::Credits
-            && category == Category::AnimeEpisode
-            && config.anime_preview_from_credits_end
-        {
+        // `ShouldCreateCreditsDerivedPreview`: the season's choice, any
+        // category (PR 995), and only while previews are scanned (PR 1112).
+        if mode == Mode::Credits && config.scan_preview && season.preview_from_credits_end {
             // Stored under the Preview mode's hash, not the Credits one
             // upstream uses: Preview's own stale-segment cleanup (it runs
             // next, `ScanPreview` being on by default) deletes a preview
@@ -1298,6 +1425,7 @@ impl DetectSegmentsTask {
                 Mode::Preview,
                 action_of(Mode::Preview),
                 ffmpeg_valid,
+                season,
             );
             self.anime_previews(items, &preview_hash).await?;
         }
@@ -1842,6 +1970,72 @@ mod tests {
         assert!(compare_config(&none, Mode::Introduction).is_none());
     }
 
+    /// `RefreshPreviewFromCreditsEndRecommendationAsync` (PR 1180): a tail
+    /// after the last automatic credits segment counts when it is at least
+    /// the preview minimum capped at 5 s and at most `MaximumPreviewDuration`;
+    /// a user's credits, an episode without credits or a runtime count none.
+    #[test]
+    fn recurring_preview_tails_count_as_upstream() {
+        let c = cfg();
+        let id = Uuid::from_u128;
+        let automatic = |end: f64| seg(Mode::Credits, end - 60.0, end);
+        let user = StoredSegment {
+            is_user_provided: true,
+            ..automatic(1400.0)
+        };
+        let segments = HashMap::from([
+            (id(1), vec![automatic(1300.0), automatic(1430.0)]),
+            (id(2), vec![automatic(1435.0)]),
+            (id(3), vec![automatic(1300.0)]),
+            (id(4), vec![user]),
+            (id(5), Vec::new()),
+            (id(6), vec![automatic(1400.0)]),
+        ]);
+        let episodes: Vec<(Uuid, f64)> = (1..=6)
+            .map(|n| (id(n), if n == 6 { 0.0 } else { 1440.0 }))
+            .collect();
+        // 1: 10 s after the last run; 2: 5 s, the cap; 3: 140 s, over the
+        // default 120 s maximum.
+        assert_eq!(recurring_preview_tails(&episodes, &segments, &c), 2);
+        let short_minimum = IntroSkipperConfig {
+            minimum_preview_duration: 2,
+            maximum_preview_duration: 200,
+            ..cfg()
+        };
+        assert_eq!(
+            recurring_preview_tails(&episodes, &segments, &short_minimum),
+            3
+        );
+    }
+
+    /// The season's preview choice (PR 1180): stored, or before the copy of
+    /// the plugin-wide switch that switch's for a season with an anime
+    /// episode.
+    #[test]
+    fn a_seasons_preview_choice_falls_back_to_the_switch_for_anime() {
+        let switch_on = IntroSkipperConfig {
+            anime_preview_from_credits_end: true,
+            ..cfg()
+        };
+        let anime = QueuedEpisode {
+            category: Category::AnimeEpisode,
+            ..entry(1)
+        };
+        let derives = |o: SeasonOverrides, e: &[QueuedEpisode], c: &IntroSkipperConfig| {
+            season_inputs(&o, e, c).preview_from_credits_end
+        };
+        let unset = SeasonOverrides::default();
+        assert!(derives(unset, &[entry(1), anime.clone()], &switch_on));
+        assert!(!derives(unset, &[entry(1)], &switch_on));
+        assert!(!derives(unset, std::slice::from_ref(&anime), &cfg()));
+        let stored = |choice| SeasonOverrides {
+            preview_from_credits_end: Some(choice),
+            ..SeasonOverrides::default()
+        };
+        assert!(!derives(stored(false), &[anime], &switch_on));
+        assert!(derives(stored(true), &[entry(1)], &cfg()));
+    }
+
     #[test]
     fn settled_seasons_and_anime_previews() {
         let state = SeasonState {
@@ -2116,8 +2310,15 @@ mod tests {
         #[case] expected_with_chromaprint: bool,
     ) {
         let c = cfg();
-        let hash =
-            |valid| config_hash::analysis(&c, Mode::Introduction, AnalyzerAction::Default, valid);
+        let hash = |valid| {
+            config_hash::analysis(
+                &c,
+                Mode::Introduction,
+                AnalyzerAction::Default,
+                valid,
+                &SeasonInputs::default(),
+            )
+        };
         // `changed`: a hash of other settings.
         let stored = match stored_with_chromaprint {
             Some(true) => hash(true),
@@ -2129,7 +2330,13 @@ mod tests {
             config_hash: stored.clone(),
             ..SeasonState::default()
         };
-        let checked = check_mode(&c, Mode::Introduction, Some(&state), ffmpeg_valid);
+        let checked = check_mode(
+            &c,
+            Mode::Introduction,
+            Some(&state),
+            ffmpeg_valid,
+            &SeasonInputs::default(),
+        );
         assert_eq!(
             checked,
             ModeCheck {
@@ -2142,7 +2349,14 @@ mod tests {
         );
         // No state row at all reads as an empty one.
         assert_eq!(
-            check_mode(&c, Mode::Introduction, None, ffmpeg_valid).reason,
+            check_mode(
+                &c,
+                Mode::Introduction,
+                None,
+                ffmpeg_valid,
+                &SeasonInputs::default()
+            )
+            .reason,
             Reason::NoStoredState
         );
     }
@@ -2168,14 +2382,25 @@ mod tests {
             use_embedded_chapters_for_analysis: true,
             ..cfg()
         };
-        let table_hash =
-            config_hash::analysis(&cfg(), Mode::Introduction, action, stored_with_chromaprint);
+        let table_hash = config_hash::analysis(
+            &cfg(),
+            Mode::Introduction,
+            action,
+            stored_with_chromaprint,
+            &SeasonInputs::default(),
+        );
         let state = SeasonState {
             action,
             config_hash: table_hash.clone(),
             ..SeasonState::default()
         };
-        let check = check_mode(&embedded, Mode::Introduction, Some(&state), ffmpeg_valid);
+        let check = check_mode(
+            &embedded,
+            Mode::Introduction,
+            Some(&state),
+            ffmpeg_valid,
+            &SeasonInputs::default(),
+        );
         assert_eq!(check.reason, reason);
         assert_eq!(check.stored, table_hash);
         assert_eq!(
@@ -2184,7 +2409,8 @@ mod tests {
                 &embedded,
                 Mode::Introduction,
                 action,
-                ffmpeg_valid
+                ffmpeg_valid,
+                &SeasonInputs::default()
             ))
         );
     }
@@ -2224,7 +2450,14 @@ mod tests {
         }
         let (items, _) = h
             .task
-            .verify_queue(entries, &modes(&config), &states, &config, true)
+            .verify_queue(
+                entries,
+                &modes(&config),
+                &states,
+                &config,
+                true,
+                &SeasonInputs::default(),
+            )
             .await
             .expect("verify");
         assert_eq!(items.len(), verified);
@@ -2237,9 +2470,11 @@ mod tests {
     #[case::unrelated(|c: &mut IntroSkipperConfig| c.skip_first_episode = !c.skip_first_episode, &[])]
     #[case::credits(|c: &mut IntroSkipperConfig| c.maximum_credits_duration += 1, &[Mode::Credits])]
     #[case::preview(|c: &mut IntroSkipperConfig| c.maximum_preview_duration += 1, &[Mode::Preview])]
-    #[case::anime_preview(
+    // PR 1180: the removed plugin-wide switch decides only an anime season's
+    // previews (and only until the migration copies it); this one is not.
+    #[case::anime_preview_switch(
         |c: &mut IntroSkipperConfig| c.anime_preview_from_credits_end = !c.anime_preview_from_credits_end,
-        &[Mode::Credits, Mode::Preview]
+        &[]
     )]
     // PR 1102: credits read `MinimumCreditsDuration`, not the intro minimum.
     #[case::minimum_intro(
@@ -2270,9 +2505,10 @@ mod tests {
         let modes = modes(&config);
         assert_eq!(modes.len(), 5, "every mode scanned");
         change(&mut config);
+        let inputs = season_inputs(&SeasonOverrides::default(), &entries, &config);
         let (items, _) = h
             .task
-            .verify_queue(entries, &modes, &states, &config, true)
+            .verify_queue(entries, &modes, &states, &config, true, &inputs)
             .await
             .expect("verify");
         let open: Vec<Mode> = modes
@@ -2311,7 +2547,13 @@ mod tests {
         let intro = &states[&Mode::Introduction];
         assert_eq!(
             intro.config_hash,
-            config_hash::analysis(&config, Mode::Introduction, AnalyzerAction::None, true)
+            config_hash::analysis(
+                &config,
+                Mode::Introduction,
+                AnalyzerAction::None,
+                true,
+                &SeasonInputs::default()
+            )
         );
         assert_eq!(intro.episode_ids.len(), 2);
         assert_eq!(intros_of(&h.segments, EP_A).await, intros, "kept");
@@ -2324,7 +2566,14 @@ mod tests {
             .expect("one season");
         let (items, _) = h
             .task
-            .verify_queue(entries, &modes(&config), &states, &config, true)
+            .verify_queue(
+                entries,
+                &modes(&config),
+                &states,
+                &config,
+                true,
+                &SeasonInputs::default(),
+            )
             .await
             .expect("verify");
         assert!(!has_uncached_work(&items, Mode::Introduction));

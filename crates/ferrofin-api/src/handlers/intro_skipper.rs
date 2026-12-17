@@ -39,14 +39,14 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SupportBundle}
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    self as intro_store, DisplayedSeason, StoredSegment, SupportBundleHost,
+    self as intro_store, DisplayedSeason, SeasonOverrides, StoredSegment, SupportBundleHost,
 };
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAdminWithDefault, RequireAuth};
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{DotnetGuid, JsonBody, Query};
 use crate::state::AppState;
 
@@ -1181,19 +1181,13 @@ async fn clear_excluded_timestamps(
 /// Port of `VisualizationController.GetAnalyzerAction` →
 /// `Plugin.GetAllAnalyzerActionsAsync`: every mode in declaration order, the
 /// stored action or `Default`. Elevated, as the whole controller is upstream.
-/// 404 unless the id is a known season key (12.0's `SeasonResolver.IsKnownKey`):
-/// a movie, or a season of a series the server knows, in a library the
-/// plugin is not disabled for.
+/// 404 unless the id is a season key ([`is_known_key`]).
 async fn get_analyzer_actions(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<std::collections::BTreeMap<AnalysisMode, AnalyzerAction>>, ApiError> {
-    if !state
-        .intro_skipper_analysis
-        .is_known_season(season_id)
-        .await?
-    {
+    if !is_known_key(&state, season_id).await? {
         return Err(ApiError::NotFound(format!("season {season_id}")));
     }
     let stored = state.intro_skipper.analyzer_actions(season_id).await?;
@@ -1203,6 +1197,145 @@ async fn get_analyzer_actions(
             .map(|mode| (mode, stored.get(&mode).copied().unwrap_or_default()))
             .collect(),
     ))
+}
+
+/// `SeasonResolver.IsKnownKey`: a movie, or a season of a series the server
+/// knows, in a library the plugin is not disabled for.
+async fn is_known_key(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
+    Ok(state.intro_skipper_analysis.is_known_season(id).await?)
+}
+
+/// A season's analysis overrides (`IntroSkipper.Data.AnalysisOverrides`),
+/// null members left out as Jellyfin's JSON writer does.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AnalysisOverridesResponse {
+    /// The season's `AnalysisPercent`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_percent: Option<i32>,
+    /// The season's `AnalysisLengthLimit` (minutes); absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis_length_limit: Option<i32>,
+    /// Whether the season derives previews from the credits end.
+    preview_from_credits_end: bool,
+    /// Whether analysis recommends that.
+    preview_from_credits_end_recommended: bool,
+    /// The season's `EnableSubtitleRecapDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_recap_detection: Option<bool>,
+    /// The season's `EnableSubtitlePreviewDetection`; absent, the setting's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `GET /Intros/AnalysisOverrides/{SeasonId}` — the season's analysis
+/// overrides (`VisualizationController.GetAnalysisOverrides`, PR 994, PR
+/// 1180). A season with no stored preview choice before the plugin-wide one
+/// was copied into the seasons reads what that switch gave it
+/// (`LegacyPreviewFromCreditsEnd`). Elevated, as the whole controller is
+/// upstream; 404 unless the id is a season key (`NotFound()`: a problem
+/// document).
+async fn get_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    Path(DotnetGuid(season_id)): Path<DotnetGuid>,
+) -> Result<Json<AnalysisOverridesResponse>, ApiError> {
+    if !is_known_key(&state, season_id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    let stored = state.intro_skipper.analysis_overrides(season_id).await?;
+    let preview_from_credits_end = match stored.preview_from_credits_end {
+        Some(choice) => choice,
+        None => {
+            state
+                .intro_skipper_analysis
+                .legacy_preview_from_credits_end(season_id)
+                .await
+        }
+    };
+    Ok(Json(AnalysisOverridesResponse {
+        analysis_percent: stored.analysis_percent,
+        analysis_length_limit: stored.analysis_length_limit,
+        preview_from_credits_end,
+        preview_from_credits_end_recommended: stored.preview_from_credits_end_recommended,
+        subtitle_recap_detection: stored.subtitle_recap_detection,
+        subtitle_preview_detection: stored.subtitle_preview_detection,
+    }))
+}
+
+/// The body of `POST /Intros/AnalysisOverrides/UpdateSeason`
+/// (`IntroSkipper.Data.UpdateAnalysisOverridesRequest`), bound by the MVC
+/// binder upstream, so it takes an object only and its names bind ignoring
+/// case.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateAnalysisOverridesRequest {
+    /// The season. `null` is the empty id, as Jellyfin's `JsonGuidConverter` reads it.
+    #[serde(default, with = "ferrofin_model::json::guid")]
+    id: Uuid,
+    /// `AnalysisPercent`, or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_percent: Option<i32>,
+    /// `AnalysisLengthLimit` (minutes), or `null` to inherit the setting.
+    #[serde(default)]
+    analysis_length_limit: Option<i32>,
+    /// Whether to derive previews from the credits end; `null` keeps the
+    /// stored choice (clients of the earlier nullable contract).
+    #[serde(default)]
+    preview_from_credits_end: Option<bool>,
+    /// `EnableSubtitleRecapDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_recap_detection: Option<bool>,
+    /// `EnableSubtitlePreviewDetection`, or `null` to inherit the setting.
+    #[serde(default)]
+    subtitle_preview_detection: Option<bool>,
+}
+
+/// `PluginConfiguration.MinimumAnalysisPercent` and `MaximumAnalysisPercent`.
+const ANALYSIS_PERCENT: std::ops::RangeInclusive<i32> = 1..=50;
+
+/// `POST /Intros/AnalysisOverrides/UpdateSeason` — store the season's
+/// analysis overrides (`VisualizationController.UpdateAnalysisOverrides`):
+/// the season's next analysis follows them, no other season's. 404 unless
+/// the id is a season key (`NotFound()`: a problem document); 400 for a
+/// percentage outside 1–50 or a length limit under 1, its message a bare
+/// JSON string as `BadRequest("…")` writes it. Elevated, as the whole
+/// controller is upstream.
+async fn update_analysis_overrides(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+    JsonBody(request): JsonBody<UpdateAnalysisOverridesRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    if !is_known_key(&state, request.id).await? {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    }
+    if request
+        .analysis_percent
+        .is_some_and(|p| !ANALYSIS_PERCENT.contains(&p))
+        || request.analysis_length_limit.is_some_and(|l| l < 1)
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json("Analysis overrides are outside the supported range."),
+        )
+            .into_response());
+    }
+    state
+        .intro_skipper
+        .set_analysis_overrides(
+            request.id,
+            &SeasonOverrides {
+                analysis_percent: request.analysis_percent,
+                analysis_length_limit: request.analysis_length_limit,
+                preview_from_credits_end: request.preview_from_credits_end,
+                preview_from_credits_end_recommended: false,
+                subtitle_recap_detection: request.subtitle_recap_detection,
+                subtitle_preview_detection: request.subtitle_preview_detection,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The body of `POST /Intros/AnalyzerActions/UpdateSeason`. Port of
@@ -1370,6 +1503,14 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/Intros/AnalyzerActions/UpdateSeason",
             post(update_analyzer_actions),
+        )
+        .route(
+            "/Intros/AnalysisOverrides/{SeasonId}",
+            get(get_analysis_overrides),
+        )
+        .route(
+            "/Intros/AnalysisOverrides/UpdateSeason",
+            post(update_analysis_overrides),
         )
         .route(
             "/Intros/DisabledEpisodes/{SeasonId}",

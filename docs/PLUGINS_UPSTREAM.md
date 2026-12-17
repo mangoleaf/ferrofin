@@ -51,7 +51,7 @@ compare with.
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
-    `0036`–`0038` (`Ferrofin*` tables), the seam
+    `0036`–`0038` and `0058` (`Ferrofin*` tables), the seam
     `crates/ferrofin-traits/src/intro_skipper.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
     first-episode filter in `handlers/media_segments.rs`; tests
@@ -190,7 +190,37 @@ compare with.
     gone;
   - `ExcludeSeries` is dropped (`f04deaa` PR 967): the configuration, the
     adoption of `IntroSkipper.xml` and the export no longer carry it, and a
-    saved value excludes nothing. An exclusion list reads as an array only.
+    saved value excludes nothing. An exclusion list reads as an array only;
+  - per-season analysis overrides (`5378c6e` PR 994, `b29a799` PR 995,
+    `5a44fcc` PR 1180): `GET /Intros/AnalysisOverrides/{SeasonId}` and
+    `POST /Intros/AnalysisOverrides/UpdateSeason` (elevated, `404` unless the
+    id is a season key, as below, `400` for a percentage outside
+    1–50 or a length limit under 1) keep a season's `AnalysisPercent`,
+    `AnalysisLengthLimit`, `PreviewFromCreditsEnd`, `SubtitleRecapDetection`
+    and `SubtitlePreviewDetection` in `FerrofinIntroSkipperSeasonOverrides`
+    (migration `0058`); a save without a preview choice keeps the stored one.
+    The season's percentage and limit set its episodes' intro window and its
+    Introduction and Recap hashes. Its preview choice decides whether its
+    previews derive from the credits end, in any category and only while
+    `ScanPreview` is on (`fe9ada2`'s gate), and enters its Credits and
+    Preview hashes. The plugin-wide `AnimePreviewFromCreditsEnd` is copied
+    into each season with an anime episode once (`PreviewSettingMigration`,
+    plugin-disabled libraries included, retried while an item has no path),
+    before the first pass rather than at startup; until then it decides the
+    anime seasons', and after it a season without a choice derives none. A
+    season is recommended to derive previews when three of its episodes end
+    between the preview minimum (capped at 5 s) and `MaximumPreviewDuration`
+    after their last automatic credits.
+    `FirstEpisodeIntroMode` (`Analyze`, `Ignore`, `IgnoreAnime`) replaces
+    `SkipFirstEpisode` and `SkipFirstEpisodeAnime`, which decide while it is
+    unset; the settings view answers it as the getter does, and the export
+    writes it. The premiere of a series without season folders is found by
+    ancestry (`e72cd93` PR 1160), as the filter here already did. `18c909d`
+    (PR 980), `223a086` (PR 1165) and `a6f9fc5` change only the settings
+    page, which arrives with the pin. The subtitle overrides are stored and
+    answered; subtitle detection (gl-2122) and the keep hash (gl-2113) take
+    them, with the percentage, the limit and the preview choice, from the
+    same season inputs when each lands;
   - the season resolver (the rest of `26e190a` PR 978, `SeasonResolver`):
     an episode is analysed in the season it is stored under; an in-season
     special joins the season of the number it aired in, and an episode not
@@ -203,25 +233,35 @@ compare with.
     all excluded or unprobed hosts nothing, and its special counts as Season
     0; Clean Intro Skipper Cache, which reads the same queue with excluded
     items flagged, keeps that special's Specials key too, where upstream's
-    flagged resolution would key it to the season. A scoped pass (changed items, a manual scan) runs the seasons holding
-    its items, so a changed in-season special reruns its host season. The
-    dashboard's view of a season (`ResolveDisplayed`) is Jellyfin's season
-    view (`IsShownIn`): every episode of the series numbered with the season,
-    from either folder of that number, virtual and unprobed ones included,
-    the in-season specials airing within it while the server's
+    flagged resolution would key it to the season. A scoped pass (changed
+    items, a manual scan) runs the seasons holding its items, so a changed
+    in-season special reruns its host season. The dashboard's view of a
+    season (`ResolveDisplayed`) is Jellyfin's season view (`IsShownIn`):
+    every episode of the series numbered with the season, from either folder
+    of that number, virtual and unprobed ones included, the in-season
+    specials airing within it while the server's
     `DisplaySpecialsWithinSeasons` is on, and Season 0's every special.
     `GET /Intros/Show/{SeriesId}/{SeasonId}` lists those; `DELETE` erases and
     a manual scan (`ScanSeason`) erases and reanalyses those the analysis
-    takes, wherever each is analysed. Those two, `ScanSeason` and
-    `GET /Intros/AnalyzerActions/{SeasonId}` (`IsKnownKey`) answer `404`
-    unless the id is a movie under its own id or a season of a series the
-    server knows (of the series in the route, for the first three), in a
-    library whose `DisabledMediaSegmentProviders` does not name the plugin; a
-    known season with nothing to show lists nothing and erases nothing.
+    takes, wherever each is analysed. These three answer `404` unless the id
+    is a movie under its own id or a season of the series in the route that
+    the server knows, in a library whose `DisabledMediaSegmentProviders` does
+    not name the plugin; `GET /Intros/AnalyzerActions/{SeasonId}` and the two
+    analysis overrides routes apply the same rule without a series
+    (`IsKnownKey`). A known season with nothing to show lists nothing and
+    erases nothing.
     `GET /Intros/DisabledItems/{SeasonId}` reads the episodes shown. The
     audio duration (`ProbeAudioDuration`) is probed only as the credits pass
     starts (`SetCreditsWindowsAsync`), for every item of a season with credits
     work, so a pass that settles a season without it spawns no ffprobe.
+- Not yet ported, from `fe9ada2` (PR 1112), `1433a8d` (PR 1104) and PR 1180
+  (gl-2148): clearing a season's credits-derived previews when it no longer
+  creates them, a user's Credits edit reopening the episode's Preview, 12.0's
+  preview deriver (credits runs, the 5 s capped minimum, the Preview-mode
+  derive), and the credits pass of a season that derives previews (the
+  window-end reach, the neighbour vote, card credits clipped at a Preview
+  chapter, and their hash tokens). They need segment provenance (gl-2124)
+  and the credits combiner (gl-2117).
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -255,8 +295,8 @@ compare with.
     12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
     `CreditsDerived` provenance the Preview pass leaves alone, which needs the
     provenance store not ported yet). The Preview hash carries `animePreview`
-    (PR 948), so turning the setting off retires these previews; a changed
-    file is analysed again (below).
+    (PR 948), the season's choice, so turning it off re-runs the season's
+    Preview; a changed file is analysed again (below).
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
     D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan is

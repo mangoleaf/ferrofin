@@ -29,7 +29,7 @@ use crate::ffmpeg::FfmpegService;
 use crate::library_pages::{self, PAGE};
 
 /// The plugin's name, as a library's `DisabledMediaSegmentProviders` lists it.
-const PLUGIN_NAME: &str = "Intro Skipper";
+pub(super) const PLUGIN_NAME: &str = "Intro Skipper";
 /// Below this many seconds an item is fingerprinted whole (`5 * 60`).
 const FULL_LENGTH_BELOW: f64 = 300.0;
 /// `PluginConfiguration.MinimumAnalysisPercent` / `MaximumAnalysisPercent`.
@@ -781,7 +781,7 @@ fn episode_windows(
             length
         }
     };
-    let intro_end = share(duration).min(60.0 * f64::from(config.analysis_length_limit));
+    let intro_end = intro_end(duration, analysis_percent, config.analysis_length_limit);
     let max_credits =
         share(credits_duration).min(60.0 * f64::from(config.maximum_credits_duration));
     (
@@ -789,6 +789,37 @@ fn episode_windows(
         (credits_duration - max_credits).max(0.0),
         credits_duration,
     )
+}
+
+/// The intro window's end (`IntroFingerprintEnd`): `percent` of an item of
+/// 5 minutes or more, a shorter one whole, capped at `limit` minutes.
+fn intro_end(duration: f64, percent: f64, limit: i32) -> f64 {
+    let share = if duration >= FULL_LENGTH_BELOW {
+        duration * percent
+    } else {
+        duration
+    };
+    share.min(60.0 * f64::from(limit))
+}
+
+/// `AnalyzeSeasonAsync`'s window (PR 994): an episode's intro window under
+/// its season's `AnalysisPercent` and `AnalysisLengthLimit`, each the
+/// setting when the season does not override it. A movie has none.
+pub(super) fn season_intro_window(
+    entry: &mut QueuedEpisode,
+    season: &super::config_hash::SeasonInputs,
+    config: &IntroSkipperConfig,
+) {
+    if entry.category == Category::Movie {
+        return;
+    }
+    let percent = season
+        .analysis_percent
+        .map_or_else(|| analysis_percent(config), |p| f64::from(p) / 100.0);
+    let limit = season
+        .analysis_length_limit
+        .unwrap_or(config.analysis_length_limit);
+    entry.intro_fingerprint_end = intro_end(entry.duration, percent, limit);
 }
 
 /// `SeriesHelper.IsAnime`: a tag or genre equal to "anime", in any case.
@@ -1011,6 +1042,58 @@ mod tests {
         set_credits_window(&ffmpeg, &mut runtime, &IntroSkipperConfig::default()).await;
         assert_eq!(runtime.credits_fingerprint_end, 3_600.0);
         assert_eq!(ffmpeg.take_probes(), Vec::<String>::new());
+    }
+
+    /// PR 994: a season's percentage and length limit replace the settings
+    /// in its episodes' intro window, each on its own; a movie has none.
+    #[test]
+    fn a_seasons_overrides_move_only_the_intro_window() {
+        use super::super::config_hash::SeasonInputs;
+        let cfg = IntroSkipperConfig::default();
+        let episode = |category: Category| {
+            let (intro, credits_start, credits_end) = episode_windows(4000.0, 4000.0, 0.25, &cfg);
+            QueuedEpisode {
+                series_name: String::new(),
+                season_number: 1,
+                series_id: Uuid::nil(),
+                season_id: Uuid::nil(),
+                episode_number: 1,
+                episode_id: Uuid::nil(),
+                name: String::new(),
+                category,
+                is_excluded: false,
+                path: String::new(),
+                duration: 4000.0,
+                date_added: None,
+                intro_fingerprint_end: if category == Category::Movie {
+                    0.0
+                } else {
+                    intro
+                },
+                credits_fingerprint_start: credits_start,
+                credits_fingerprint_end: credits_end,
+            }
+        };
+        let window = |season: SeasonInputs, category| {
+            let mut entry = episode(category);
+            season_intro_window(&mut entry, &season, &cfg);
+            (entry.intro_fingerprint_end, entry.credits_fingerprint_start)
+        };
+        assert_eq!(
+            window(SeasonInputs::default(), Category::Episode),
+            (600.0, 3000.0)
+        );
+        let percent = SeasonInputs {
+            analysis_percent: Some(10),
+            ..SeasonInputs::default()
+        };
+        assert_eq!(window(percent, Category::Episode), (400.0, 3000.0));
+        let limit = SeasonInputs {
+            analysis_length_limit: Some(20),
+            ..SeasonInputs::default()
+        };
+        assert_eq!(window(limit, Category::Episode), (1000.0, 3000.0));
+        assert_eq!(window(percent, Category::Movie), (0.0, 3000.0));
     }
 
     #[test]

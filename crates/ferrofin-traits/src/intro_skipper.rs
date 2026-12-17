@@ -72,6 +72,29 @@ pub struct SeasonState {
     pub settled_episode_ids: HashSet<Uuid>,
 }
 
+/// A season's analysis overrides (`DbSeasonAnalysisOverride`, PR 994, PR 995,
+/// PR 1180). A `None` inherits the plugin-wide setting, except
+/// `preview_from_credits_end`: `None` only for a season with no stored choice
+/// before the preview-setting migration ran, so the removed plugin-wide
+/// `AnimePreviewFromCreditsEnd` still decides it; after the migration an
+/// unset choice reads as `Some(false)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeasonOverrides {
+    /// `AnalysisPercent` for the season.
+    pub analysis_percent: Option<i32>,
+    /// `AnalysisLengthLimit` (minutes) for the season.
+    pub analysis_length_limit: Option<i32>,
+    /// Whether the season derives a Preview from the end of its credits.
+    pub preview_from_credits_end: Option<bool>,
+    /// Whether analysis found recurring short tails after the season's
+    /// credits (advice for the dashboard; never changes the choice).
+    pub preview_from_credits_end_recommended: bool,
+    /// `EnableSubtitleRecapDetection` for the season.
+    pub subtitle_recap_detection: Option<bool>,
+    /// `EnableSubtitlePreviewDetection` for the season.
+    pub subtitle_preview_detection: Option<bool>,
+}
+
 /// What `UpdateTimestampAsync` does with a new segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateDecision {
@@ -262,10 +285,43 @@ pub trait IntroSkipperStore: Send + Sync {
         actions: &[(AnalysisMode, AnalyzerAction)],
     ) -> Result<(), ServiceError>;
 
-    /// Drops the season state and disabled episodes of every season not in
-    /// `season_ids` — the seasons that still have episodes
-    /// (`CleanSeasonStateAsync`).
+    /// Drops the season state, analysis overrides and disabled episodes of
+    /// every season not in `season_ids` — the seasons that still have
+    /// episodes (`CleanSeasonStateAsync`).
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError>;
+
+    /// The season's analysis overrides (`GetAnalysisOverridesAsync`).
+    async fn analysis_overrides(&self, season_id: Uuid) -> Result<SeasonOverrides, ServiceError>;
+
+    /// Stores the season's overrides (`SetAnalysisOverridesAsync`): a `None`
+    /// preview choice keeps the stored one, and with every value `None` the
+    /// others are cleared. The recommendation is left as it is.
+    async fn set_analysis_overrides(
+        &self,
+        season_id: Uuid,
+        overrides: &SeasonOverrides,
+    ) -> Result<(), ServiceError>;
+
+    /// Stores whether analysis recommends deriving the season's previews
+    /// (`SetPreviewFromCreditsEndRecommendationAsync`), leaving its choice.
+    async fn set_preview_recommendation(
+        &self,
+        season_id: Uuid,
+        recommended: bool,
+    ) -> Result<(), ServiceError>;
+
+    /// Whether the plugin-wide preview choice was copied into the seasons
+    /// (`IsPreviewSettingMigrationCompleteAsync`).
+    async fn preview_setting_migrated(&self) -> Result<bool, ServiceError>;
+
+    /// Completes that copy in one transaction
+    /// (`CompletePreviewSettingMigrationAsync`): each of `enabled` without a
+    /// choice derives previews, and the completion is recorded, so every
+    /// other season without one reads as not deriving.
+    async fn complete_preview_setting_migration(
+        &self,
+        enabled: &[Uuid],
+    ) -> Result<(), ServiceError>;
 
     /// Stores a segment under [`decide_update`]'s rules
     /// (`UpdateTimestampAsync`); whether it was stored.
@@ -493,9 +549,18 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn plugin_configuration_changed(&self, plugin_id: Uuid);
 
     /// Whether `GET /MediaSegments/{itemId}` hides the item's Intro segments
-    /// (`MediaSegmentsFirstEpisodeFilter`: a season's first episode, with
-    /// `SkipFirstEpisode`).
+    /// (`MediaSegmentsFirstEpisodeFilter`: a season's first episode, under
+    /// `FirstEpisodeIntroMode`).
     async fn hides_intros(&self, item_id: Uuid) -> bool;
+
+    /// Whether the removed plugin-wide `AnimePreviewFromCreditsEnd` makes the
+    /// season derive previews (`LegacyPreviewFromCreditsEnd`: the switch on
+    /// and the season an anime series'), for a season with no stored choice
+    /// before the preview-setting migration ran. Defaults to `false`, for an
+    /// analysis with no configuration behind it.
+    async fn legacy_preview_from_credits_end(&self, _season_id: Uuid) -> bool {
+        false
+    }
 
     /// The plugin's support bundle (`TroubleshootingController.BuildSupportBundle`),
     /// with the facts the server holds from `host`. Defaults to an overview of
@@ -669,6 +734,8 @@ struct Memory {
     states: HashMap<(Uuid, AnalysisMode), SeasonState>,
     segments: Vec<StoredSegment>,
     disabled: HashSet<(Uuid, Uuid)>,
+    overrides: HashMap<Uuid, SeasonOverrides>,
+    preview_setting_migrated: bool,
     read_only: bool,
 }
 
@@ -728,6 +795,73 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory
             .disabled
             .retain(|(season, _)| season_ids.contains(season));
+        memory
+            .overrides
+            .retain(|season, _| season_ids.contains(season));
+        Ok(())
+    }
+
+    async fn analysis_overrides(&self, season_id: Uuid) -> Result<SeasonOverrides, ServiceError> {
+        let memory = self.lock()?;
+        let mut overrides = memory
+            .overrides
+            .get(&season_id)
+            .copied()
+            .unwrap_or_default();
+        if memory.preview_setting_migrated {
+            overrides.preview_from_credits_end.get_or_insert(false);
+        }
+        Ok(overrides)
+    }
+
+    async fn set_analysis_overrides(
+        &self,
+        season_id: Uuid,
+        overrides: &SeasonOverrides,
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        let stored = memory.overrides.entry(season_id).or_default();
+        *stored = SeasonOverrides {
+            preview_from_credits_end: overrides
+                .preview_from_credits_end
+                .or(stored.preview_from_credits_end),
+            preview_from_credits_end_recommended: stored.preview_from_credits_end_recommended,
+            ..*overrides
+        };
+        Ok(())
+    }
+
+    async fn set_preview_recommendation(
+        &self,
+        season_id: Uuid,
+        recommended: bool,
+    ) -> Result<(), ServiceError> {
+        self.lock()?
+            .overrides
+            .entry(season_id)
+            .or_default()
+            .preview_from_credits_end_recommended = recommended;
+        Ok(())
+    }
+
+    async fn preview_setting_migrated(&self) -> Result<bool, ServiceError> {
+        Ok(self.lock()?.preview_setting_migrated)
+    }
+
+    async fn complete_preview_setting_migration(
+        &self,
+        enabled: &[Uuid],
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        for season in enabled {
+            memory
+                .overrides
+                .entry(*season)
+                .or_default()
+                .preview_from_credits_end
+                .get_or_insert(true);
+        }
+        memory.preview_setting_migrated = true;
         Ok(())
     }
 
