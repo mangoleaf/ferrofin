@@ -441,9 +441,11 @@ compare with.
   - **Kept analysis per season:** the keep hash sits on the season's state of
     a mode (`KeepHash`, migration `0059`), as the configuration hash does
     (Hashes). A pass that analyses episodes into a season whose results are
-    kept records the season under its kept hash, so a re-check or turning the
-    option off reruns those episodes with the rest of the season; upstream
-    records each episode under the hash it was analysed under. With no kept
+    kept records the season under the hash and the keep hash it was kept
+    under, so a re-check, turning the option off or Chromaprint returning to
+    a result kept while its probe failed reruns those episodes with the rest
+    of the season; upstream records each episode under the hashes it was
+    analysed under. With no kept
     result left in the mode (a rescan, a settled-season reset) it records the
     current hash. A pass (the library pass, a manual scan, changed items)
     reads the re-check request once, before its configuration (upstream reads

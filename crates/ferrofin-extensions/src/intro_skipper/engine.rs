@@ -340,8 +340,10 @@ struct ModeCheck {
     /// The keep hash a pass records with the mode (`ConfigHasher.Keep`).
     keep: String,
     /// Settled by `KeepExistingAnalysis` although the stored hash is not
-    /// current: its keep hash is, or it has none yet (a kept result).
-    kept: bool,
+    /// current (a kept result): the keep hash the state stands under, its
+    /// own when it is current, or the one it is confirmed under when it has
+    /// none yet.
+    kept: Option<String>,
     /// The keep hash to confirm on the stored state, which settles the mode
     /// under another or none (`KeepConfirmations`).
     confirm: Option<String>,
@@ -405,17 +407,21 @@ fn check_mode(
     }
     let current = matched_keep.is_some();
     let (kept, confirm) = match (stored, matched_keep) {
-        (Some(_), Some(current_keep)) => (false, Some(current_keep)),
+        (Some(_), Some(current_keep)) => (None, Some(current_keep)),
         (Some(_), None) if c.keep_existing_analysis => match stored_keep {
-            None => (true, Some(keep_of(true))),
+            None => {
+                let available = keep_of(true);
+                (Some(available.clone()), Some(available))
+            }
             Some(stored_keep) => (
-                stored_keep == keep || (!ffmpeg_valid && stored_keep == keep_of(true)),
+                (stored_keep == keep || (!ffmpeg_valid && stored_keep == keep_of(true)))
+                    .then(|| stored_keep.to_owned()),
                 None,
             ),
         },
-        _ => (false, None),
+        _ => (None, None),
     };
-    let mut matches = current || kept;
+    let mut matches = current || kept.is_some();
     let mut source_check = None;
     if !matches
         && action != AnalyzerAction::None
@@ -451,16 +457,19 @@ fn check_mode(
     }
 }
 
-/// The hash a mode's pass records and stores its finds under: the stored
-/// one while it keeps a result an item still holds, so that result keeps
-/// the hash it was made under (a re-check, or turning the option off, then
-/// reruns the season's mode with it), otherwise the `current` one. Ferrofin
+/// The configuration and keep hashes a mode's pass records, and stores its
+/// finds under: the stored hash and the keep hash it stands under while it
+/// keeps a result an item still holds, so that result keeps the hashes it was
+/// made and kept under (a re-check, turning the option off, or Chromaprint
+/// returning to a result kept while it failed, then reruns the season's mode
+/// with it), otherwise the `current` hash and the current keep hash. Ferrofin
 /// records a season, where upstream records each episode under its own.
-fn record_hash(check: &ModeCheck, items: &[Item], mode: Mode, current: &str) -> String {
-    if check.kept && items.iter().any(|i| i.get(mode) == EpisodeState::Analyzed) {
-        check.stored.clone()
-    } else {
-        current.to_owned()
+fn record_hash(check: &ModeCheck, items: &[Item], mode: Mode, current: &str) -> (String, String) {
+    match &check.kept {
+        Some(kept) if items.iter().any(|i| i.get(mode) == EpisodeState::Analyzed) => {
+            (check.stored.clone(), kept.clone())
+        }
+        _ => (current.to_owned(), check.keep.clone()),
     }
 }
 
@@ -1955,7 +1964,7 @@ impl DetectSegmentsTask {
         let action = action_of(mode);
         let ffmpeg_valid = fingerprinter.is_some();
         let current = config_hash::analysis(config, mode, action, ffmpeg_valid, season);
-        let hash = record_hash(check, items, mode, &current);
+        let (hash, keep) = record_hash(check, items, mode, &current);
         if action == AnalyzerAction::None {
             tracing::debug!(?mode, %season_id, "intro skipper: mode skipped by the season's analyzer action");
             // The action is part of the hash: record it, or the season
@@ -1963,7 +1972,7 @@ impl DetectSegmentsTask {
             // Existing segments stay; another action re-analyses them.
             let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
             self.actions
-                .set_episode_ids(season_id, mode, &ids, &hash, &check.keep)
+                .set_episode_ids(season_id, mode, &ids, &hash, &keep)
                 .await?;
             return Ok(0);
         }
@@ -2052,7 +2061,7 @@ impl DetectSegmentsTask {
             tracing::warn!(?mode, %season_id, failed, "intro skipper: analysis failed for some episodes; they are analysed again on the next pass");
         }
         self.actions
-            .set_episode_ids(season_id, mode, &ids, &hash, &check.keep)
+            .set_episode_ids(season_id, mode, &ids, &hash, &keep)
             .await?;
         Ok(total
             - items
@@ -3451,7 +3460,7 @@ mod tests {
             stored: "STORED".to_owned(),
             expected: "EXPECTED".to_owned(),
             keep: "KEEP".to_owned(),
-            kept: false,
+            kept: None,
             confirm: None,
             source_check: None,
         };
@@ -3545,7 +3554,7 @@ mod tests {
                 None
             )
         );
-        assert!(!checked.kept, "the option is off");
+        assert_eq!(checked.kept, None, "the option is off");
         // No state row at all reads as an empty one.
         assert_eq!(
             check_mode(&c, Mode::Introduction, None, ffmpeg_valid, inputs).reason,
@@ -3946,7 +3955,15 @@ mod tests {
         };
         let check = verifier.verify(&c, mode, state.clone());
         assert_eq!(check.matches(), settled, "{check:?}");
-        assert_eq!(check.kept, settled && other_settings, "{check:?}");
+        // A kept state stands under its own keep hash, or the one it is
+        // confirmed under.
+        assert_eq!(
+            check.kept,
+            (settled && other_settings).then(|| {
+                (state.keep_hash.clone()).unwrap_or_else(|| verifier.keep(mode, true))
+            }),
+            "{check:?}"
+        );
         assert_eq!(
             check.confirm,
             confirmed.then(|| verifier.keep(mode, true)),
@@ -4014,23 +4031,24 @@ mod tests {
         };
         let check = season.verify(&c, Mode::Introduction, state);
         assert!(check.matches(), "{check:?}");
-        assert_eq!(check.kept, keep, "{check:?}");
+        assert_eq!(check.kept.is_some(), keep, "{check:?}");
         assert_eq!(check.source_check.is_some(), !keep, "{check:?}");
         assert_eq!(check.confirm, None, "{check:?}");
     }
 
-    /// A mode records the hash it kept while an item still holds a kept
-    /// result, so that result keeps the hash it was made under; with none
-    /// left (a rescan, a settled-season reset), or with nothing kept, the
-    /// current one.
+    /// A mode records the hashes it kept while an item still holds a kept
+    /// result, so that result keeps the hash it was made under and the keep
+    /// hash it stands under (the one with Chromaprint available, kept while
+    /// the probe fails, too); with none left (a rescan, a settled-season
+    /// reset), or with nothing kept, the current ones.
     #[rstest::rstest]
-    #[case::kept_with_a_result(true, EpisodeState::Analyzed, "STORED")]
-    #[case::kept_without_one(true, EpisodeState::NoSegments, "CURRENT")]
-    #[case::not_kept(false, EpisodeState::Analyzed, "CURRENT")]
+    #[case::kept_with_a_result(true, EpisodeState::Analyzed, ("STORED", "KEPT"))]
+    #[case::kept_without_one(true, EpisodeState::NoSegments, ("CURRENT", "KEEP"))]
+    #[case::not_kept(false, EpisodeState::Analyzed, ("CURRENT", "KEEP"))]
     fn a_mode_records_the_kept_hash_while_a_kept_result_stands(
         #[case] kept: bool,
         #[case] state: EpisodeState,
-        #[case] expected: &str,
+        #[case] expected: (&str, &str),
     ) {
         let check = ModeCheck {
             reason: Reason::None,
@@ -4038,16 +4056,14 @@ mod tests {
             stored: "STORED".to_owned(),
             expected: "CURRENT".to_owned(),
             keep: "KEEP".to_owned(),
-            kept,
+            kept: kept.then(|| "KEPT".to_owned()),
             confirm: None,
             source_check: None,
         };
         let mut items = [Item::new(entry(1)), Item::new(entry(2))];
         items[0].set(Mode::Introduction, state);
-        assert_eq!(
-            record_hash(&check, &items, Mode::Introduction, "CURRENT"),
-            expected
-        );
+        let (hash, keep) = record_hash(&check, &items, Mode::Introduction, "CURRENT");
+        assert_eq!((hash.as_str(), keep.as_str()), expected);
     }
 
     /// B12 (PR 1197): with `KeepExistingAnalysis` on, a settings change
