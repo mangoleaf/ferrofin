@@ -539,9 +539,38 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn settings(&self) -> IntroSkipperSettings {
         IntroSkipperSettings::default()
     }
+
+    /// The season (or movie) the plugin's dashboard shows under `key`
+    /// (`SeasonResolver.ResolveDisplayed`): `None` unless `key` is a movie, or
+    /// a season of a series the server knows, in a library the plugin is not
+    /// disabled for. A known season with nothing to show is an empty one.
+    /// Defaults to `None`, for an analysis with nothing behind it.
+    async fn displayed_season(&self, _key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::displayed_season`] resolves `key`
+    /// (`SeasonResolver.IsKnownKey`), without reading its episodes. Defaults
+    /// to asking [`Self::displayed_season`].
+    async fn is_known_season(&self, key: Uuid) -> Result<bool, ServiceError> {
+        Ok(self.displayed_season(key).await?.is_some())
+    }
 }
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
+
+/// A season (or movie) as the plugin's dashboard shows it (`DisplayedSeason`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayedSeason {
+    /// The series it belongs to (a movie's own id).
+    pub series_id: Uuid,
+    /// The episodes Jellyfin shows under it, virtual ones included, with
+    /// their names (`ShownEpisodes`); a movie shows itself.
+    pub shown: Vec<(Uuid, String)>,
+    /// Those of them the analysis takes (`Episodes`): not virtual, with a
+    /// path, probed and not excluded. An erase or a manual scan acts on these.
+    pub episodes: Vec<Uuid>,
+}
 
 /// One season's manual scan as the dashboard polls it (`ScanStatusResponse`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

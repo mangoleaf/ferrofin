@@ -2710,6 +2710,7 @@ mod tests {
             ),
             chapters: Arc::new(crate::tests::NoChapters),
             localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
             users: Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone())),
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(

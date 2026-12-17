@@ -178,16 +178,12 @@ compare with.
     pending: a change waiting out its quiet period does not count),
     `isQueued` (the season's own scan pending or running) and `failed` (its
     last completed scan failed); 10.11's `GET /Intros/ScanStatus` keeps
-    answering `isRunning`. `ScanSeason` answers `404` unless the id is a movie
-    under its own id or a season of the series in the route. A season that
+    answering `isRunning`. A season that
     fails is logged and skipped and the pass goes on; a manual scan or a
     changed-items pass then fails, so the scan reports `failed`. A manual
     scan analyses Season 0 while `AnalyzeSeasonZero` is off, and fails before
     its erase when the Chromaprint check is inconclusive. An episode or movie
-    whose runtime is not probed yet waits, and so does an episode with no
-    season unless its numbered siblings' season takes it; an in-season
-    special joins its aired season only when that season has an episode not
-    excluded, and otherwise counts as Season 0. Queue verification reads each
+    whose runtime is not probed yet waits. Queue verification reads each
     item's row again as its season starts (`eceebf2` PR 1162): its path and
     runtime, and the windows a changed runtime moves. The support bundle's
     "Scan running" and "Queue" describe the queue, and the queue totals are
@@ -195,14 +191,37 @@ compare with.
   - `ExcludeSeries` is dropped (`f04deaa` PR 967): the configuration, the
     adoption of `IntroSkipper.xml` and the export no longer carry it, and a
     saved value excludes nothing. An exclusion list reads as an array only.
-- Not yet ported, from PR 978's `SeasonResolver` (gl-2146): a series'
-  episodes grouped by season number (two season folders sharing a number
-  resolve to one), the dashboard's season routes resolving as 12.0's
-  (`GET`/`DELETE /Intros/Show/{SeriesId}/{SeasonId}` answer `404` only for a
-  season not under the series, and items of a library the plugin is
-  disabled for are unknown to every lookup), the audio duration probe moved
-  into the credits pass, and a changed in-season special rerunning the season
-  it is analysed in rather than its own.
+  - the season resolver (the rest of `26e190a` PR 978, `SeasonResolver`):
+    an episode is analysed in the season it is stored under; an in-season
+    special joins the season of the number it aired in, and an episode not
+    attached to a season yet joins its numbered siblings' season, or waits.
+    A number resolves to the season of the first episode of the series that
+    the analysis keeps (with a path, probed, not excluded), listed by season
+    number descending and episode ascending, so of two season folders sharing
+    a number ("Season 1" and "Season 01", one Season item each), the one
+    holding the lowest episode, on every pass. A season whose episodes are
+    all excluded or unprobed hosts nothing, and its special counts as Season
+    0; Clean Intro Skipper Cache, which reads the same queue with excluded
+    items flagged, keeps that special's Specials key too, where upstream's
+    flagged resolution would key it to the season. A scoped pass (changed items, a manual scan) runs the seasons holding
+    its items, so a changed in-season special reruns its host season. The
+    dashboard's view of a season (`ResolveDisplayed`) is Jellyfin's season
+    view (`IsShownIn`): every episode of the series numbered with the season,
+    from either folder of that number, virtual and unprobed ones included,
+    the in-season specials airing within it while the server's
+    `DisplaySpecialsWithinSeasons` is on, and Season 0's every special.
+    `GET /Intros/Show/{SeriesId}/{SeasonId}` lists those; `DELETE` erases and
+    a manual scan (`ScanSeason`) erases and reanalyses those the analysis
+    takes, wherever each is analysed. Those two, `ScanSeason` and
+    `GET /Intros/AnalyzerActions/{SeasonId}` (`IsKnownKey`) answer `404`
+    unless the id is a movie under its own id or a season of a series the
+    server knows (of the series in the route, for the first three), in a
+    library whose `DisabledMediaSegmentProviders` does not name the plugin; a
+    known season with nothing to show lists nothing and erases nothing.
+    `GET /Intros/DisabledItems/{SeasonId}` reads the episodes shown. The
+    audio duration (`ProbeAudioDuration`) is probed only as the credits pass
+    starts (`SetCreditsWindowsAsync`), for every item of a season with credits
+    work, so a pass that settles a season without it spawns no ffprobe.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -357,15 +376,13 @@ compare with.
   gives them; neither the snapshot nor the whole list promises one. A
   changed-items pass or a manual scan reads only its seasons' series and
   movies (each episode's ancestors hold its series), as 12.0's scoped passes
-  resolve only the owning series (PR 923, PR 978), and probes only the items
-  it analyses: the ids it reads keep the whole snapshot's order, and a
-  season's entries depend only on its series' items, so its seasons are
-  queued exactly as the whole queue has them (given the series link every
-  scanned season and episode row carries). Clean Cache and Clear excluded,
-  which upstream gives the probed queue (`GetMediaItems(includeExcluded:
-  true)`), build it without `ProbeAudioDuration`'s ffprobe: they read only
-  its ids, exclusions and seasons, which the probe never changes, and the
-  credits windows it would move are never read.
+  resolve only the owning series (PR 923, PR 978): the ids it reads keep the
+  whole snapshot's order, and a season's entries depend only on its series'
+  items, so its seasons are queued exactly as the whole queue has them
+  (given the series link every scanned season and episode row carries).
+  Every row is read before any is placed, so the season a number resolves to
+  is its series' first kept episode's, as upstream's one-series-at-a-time
+  resolution has it.
 - **File checks** (implementation only, the behaviour is the same): upstream's
   `VerifyQueueAsync` reads every queued item again and checks its file with
   `File.Exists` on every pass. Here a season's items are read and their files

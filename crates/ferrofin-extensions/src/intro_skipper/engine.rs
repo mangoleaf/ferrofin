@@ -1256,6 +1256,14 @@ impl DetectSegmentsTask {
         self.actions
             .clean_stale_automatic(&automatic, mode, &hash)
             .await?;
+        if mode == Mode::Credits {
+            // Every item of the season, settled ones too: the comparison reads
+            // their cached prints under the same window.
+            for item in items.iter_mut() {
+                super::queue::set_credits_window(self.ffmpeg.as_ref(), &mut item.entry, config)
+                    .await;
+            }
+        }
         for analyzer in analyzer_chain(
             mode,
             category,
