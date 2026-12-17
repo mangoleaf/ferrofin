@@ -662,7 +662,15 @@ impl DetectSegmentsTask {
         let mut completed = Vec::new();
         for &mode in modes {
             match self
-                .analyze_mode(season_id, &mut items, mode, &states, config, fingerprinter)
+                .analyze_mode(
+                    season_id,
+                    &mut items,
+                    mode,
+                    &states,
+                    config,
+                    fingerprinter,
+                    &mut update,
+                )
                 .await
             {
                 Ok(analyzed) => {
@@ -779,6 +787,9 @@ impl DetectSegmentsTask {
     /// One mode of a season (`AnalyzeItemsAsync(plugin, items, mode)`): how
     /// many items it newly analysed. A store failure is an error, so the
     /// mode's analysed list is not recorded and the items are retried.
+    /// `republish` is set when it cleared stored segments, so the season's
+    /// published ones follow even when nothing replaces them.
+    #[allow(clippy::too_many_arguments)] // the season's state, threaded through
     async fn analyze_mode(
         &self,
         season_id: Uuid,
@@ -787,6 +798,7 @@ impl DetectSegmentsTask {
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
+        republish: &mut bool,
     ) -> Result<usize, ServiceError> {
         if !has_uncached_work(items, mode) {
             return Ok(0);
@@ -817,9 +829,12 @@ impl DetectSegmentsTask {
             .filter(|i| i.get(mode) != EpisodeState::UserProvided)
             .map(|i| i.entry.episode_id)
             .collect();
-        self.actions
+        // 12.0's store mirrors this delete into the published segments.
+        *republish |= self
+            .actions
             .clean_stale_automatic(&automatic, mode, &hash)
-            .await?;
+            .await?
+            > 0;
         for analyzer in analyzer_chain(
             mode,
             category,

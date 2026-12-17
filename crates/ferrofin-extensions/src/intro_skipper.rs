@@ -2092,6 +2092,39 @@ mod tests {
         }
     }
 
+    /// A pass that clears a stored segment analysed under other settings and
+    /// finds nothing to replace it takes the published one away too, as
+    /// 12.0's store mirrors the delete; it used to stay, a skip button for a
+    /// segment the plugin no longer has.
+    #[tokio::test]
+    async fn a_pass_that_clears_a_stale_segment_republishes() {
+        // No fingerprinter and no chapters: the pass finds no intro.
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        h.actions
+            .update_timestamp(ferrofin_traits::intro_skipper::StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Introduction,
+                start: 0.0,
+                end: 30.0,
+                is_user_provided: false,
+                config_hash: "OLD".to_owned(),
+            })
+            .await
+            .expect("store");
+        intro_store::refresh(h.actions.as_ref(), h.segments.as_ref(), EP_A)
+            .await
+            .expect("publish");
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("execute");
+        let stored = h.actions.segments(EP_A).await.expect("read");
+        assert!(stored.is_empty(), "{stored:?}");
+        let published = intros_of(&h.segments, EP_A).await;
+        assert!(published.is_empty(), "{published:?}");
+    }
+
     #[tokio::test]
     async fn a_season_whose_intro_action_is_none_is_not_analysed() {
         use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
