@@ -401,7 +401,8 @@ pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentD
 /// real manager runs it as one transaction (upstream's delete and inserts are
 /// separate), so a failure part-way keeps the previous rows. Two refreshes of
 /// one item run one at a time (12.0's `StripedAsyncLock`, 32 stripes), so a
-/// slower one cannot publish what it read before the other's change.
+/// slower one cannot publish what it read before the other's change. A
+/// success forgets the item's [`note_unpublished_delete`] records.
 ///
 /// # Errors
 /// A store or media-segment failure.
@@ -424,7 +425,40 @@ pub async fn refresh(
             None,
             &published(item_id, &segments),
         )
-        .await
+        .await?;
+    unpublished_deletes().retain(|(item, ..)| *item != item_id);
+    Ok(())
+}
+
+/// The published segments of the plugin whose delete committed while their
+/// item's publish was skipped or failed, as `(item, mode, start, end)` in
+/// ticks, until a [`refresh`] of the item succeeds: 12.0's pending-operation
+/// guard (`HasJournaledExternalDeleteAsync`). A segment is still published
+/// until then, so an editor deleting it again finds it, and this is how that
+/// delete answers as done instead of matching another segment.
+/// shortcut: kept in memory, so a restart forgets it; a projection journal
+/// (12.0's `ProjectionExternalOperations`) would keep it.
+fn unpublished_deletes() -> std::sync::MutexGuard<'static, Vec<(Uuid, AnalysisMode, i64, i64)>> {
+    static DELETES: Mutex<Vec<(Uuid, AnalysisMode, i64, i64)>> = Mutex::new(Vec::new());
+    DELETES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records that the item's published segment of `mode` on `start`–`end`
+/// (ticks) was deleted while its publish was skipped or failed.
+pub fn note_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) {
+    let mut deletes = unpublished_deletes();
+    if !deletes.contains(&(item_id, mode, start, end)) {
+        deletes.push((item_id, mode, start, end));
+    }
+}
+
+/// Whether [`note_unpublished_delete`] recorded the published segment and no
+/// publish of its item has succeeded since.
+#[must_use]
+pub fn is_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) -> bool {
+    unpublished_deletes().contains(&(item_id, mode, start, end))
 }
 
 /// `MediaSegmentRefreshService.RemoveIntroSkipperSegmentsAsync`: drops the

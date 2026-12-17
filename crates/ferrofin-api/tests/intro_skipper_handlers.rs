@@ -1112,6 +1112,13 @@ async fn disabled_episodes_list_the_seasons_exclusions() {
 /// A library holding a season with two episodes, and a movie:
 /// `(state, published rows, series, season, [a, b], movie)`.
 fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
+    with_episodes([Uuid::from_u128(0x72), Uuid::from_u128(0x73)])
+}
+
+/// [`with_season`] with the given episodes. The editor delete's record of
+/// deletes waiting for a publish is process-wide, so a test that reads it
+/// takes episodes of its own, should its tests share a process.
+fn with_episodes(episodes: [Uuid; 2]) -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
     use ferrofin_model::data::BaseItemKind;
     let seg = Arc::new(MemSegments::default());
     let (series, season, movie) = (
@@ -1119,7 +1126,6 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
         Uuid::from_u128(0x71),
         Uuid::from_u128(0x74),
     );
-    let episodes = [Uuid::from_u128(0x72), Uuid::from_u128(0x73)];
     let item = |id: Uuid, kind: BaseItemKind| {
         ferrofin_api::test_support::minimal_base_item(
             id,
@@ -2786,10 +2792,8 @@ async fn the_toggle_keeps_its_flag_whatever_publishing_does() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let accepted = json(&body);
-    assert_eq!(
-        (&accepted["ChangeStatus"], &accepted["Projection"]),
-        (&"Accepted".into(), &"Skipped".into())
-    );
+    assert_eq!(accepted["ChangeStatus"], "Accepted");
+    assert_eq!(accepted["Projection"], "Skipped");
     let served = accepted["Segments"].as_array().unwrap();
     assert_eq!(served.len(), 1, "{body}");
     assert_eq!(served[0]["Type"], "Recap");
@@ -2887,4 +2891,374 @@ async fn a_delete_stands_when_publishing_it_fails() {
             "{uri}: {rows:?}"
         );
     }
+}
+
+/// A user's segment of `item`.
+fn users(
+    item: Uuid,
+    mode: Mode,
+    start: f64,
+    end: f64,
+) -> ferrofin_traits::intro_skipper::StoredSegment {
+    ferrofin_traits::intro_skipper::StoredSegment {
+        is_user_provided: true,
+        source: ferrofin_model::intro_skipper::SegmentSource::User,
+        ..stored(item, mode, start, end)
+    }
+}
+
+/// Stores `segments` of `item` as they are, several of a mode too.
+async fn seed(
+    app: &AppState,
+    item: Uuid,
+    segments: Vec<ferrofin_traits::intro_skipper::StoredSegment>,
+) {
+    app.intro_skipper
+        .change_segments(item, &move |_| {
+            ferrofin_traits::intro_skipper::SegmentChange {
+                insert: segments.clone(),
+                ..Default::default()
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// Publishes a segment of `item` the plugin wrote under an id no row's id
+/// names (an older id), as `provider` (the plugin's when `None`); its id.
+fn publish_under(
+    seg: &MemSegments,
+    provider: Option<&str>,
+    item: Uuid,
+    type_: MediaSegmentType,
+    (start_ticks, end_ticks): (i64, i64),
+) -> Uuid {
+    let id = Uuid::new_v4();
+    seg.rows.lock().unwrap().push((
+        provider.map_or_else(ferrofin_traits::intro_skipper::provider_id, str::to_owned),
+        MediaSegmentDto {
+            id,
+            item_id: item,
+            type_,
+            start_ticks,
+            end_ticks,
+        },
+    ));
+    id
+}
+
+/// Every published row of `item`, whoever wrote it, as `(type, start, end)`.
+fn all_published(seg: &MemSegments, item: Uuid) -> Vec<(MediaSegmentType, i64, i64)> {
+    let mut rows: Vec<_> = seg
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, s)| s.item_id == item)
+        .map(|(_, s)| (s.type_, s.start_ticks, s.end_ticks))
+        .collect();
+    rows.sort_by_key(|row| (row.1, row.2));
+    rows
+}
+
+/// B17, gl-2160: 12.0's editor delete of an id that names nothing, neither a
+/// segment of the item nor one published for it, answers `NotFound()` and
+/// changes nothing (`ExternalSegmentNotFound`), whatever its type; the
+/// stand-in deleted every segment of the mode. Another item's segment is
+/// `NotFound()` too (`ExternalItemMismatch`), and stays.
+#[tokio::test]
+async fn an_editor_delete_of_nothing_answers_not_found_and_changes_nothing() {
+    let (app, seg, _, season, [a, b], _) = with_season();
+    seed(
+        &app,
+        a,
+        vec![
+            analysed(a, Mode::Introduction, 10.0, 60.0),
+            users(a, Mode::Introduction, 100.0, 130.0),
+            users(a, Mode::Commercial, 300.0, 330.0),
+        ],
+    )
+    .await;
+    seed(&app, b, vec![analysed(b, Mode::Introduction, 10.0, 60.0)]).await;
+    app.intro_skipper
+        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .await
+        .unwrap();
+    for item in [a, b] {
+        ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), item)
+            .await
+            .unwrap();
+    }
+    let older = publish_under(
+        &seg,
+        None,
+        b,
+        MediaSegmentType::Intro,
+        (100_000_000, 600_000_000),
+    );
+    let before = (
+        app.intro_skipper.item_rows(a).await.unwrap(),
+        all_published(&seg, a),
+        all_published(&seg, b),
+    );
+    let missing = Uuid::from_u128(0x0f0f);
+    for uri in [
+        format!("/MediaSegmentsApi/{missing}?itemId={a}&type=Intro"),
+        format!("/MediaSegmentsApi/{missing}?itemId={a}&type=Commercial"),
+        format!("/MediaSegmentsApi/{missing}?itemId={a}&type=credits"),
+        format!("/MediaSegmentsApi/{older}?itemId={a}&type=Intro"),
+    ] {
+        let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(json(&body)["title"], "Not Found", "{uri}");
+        assert_eq!(
+            (
+                app.intro_skipper.item_rows(a).await.unwrap(),
+                all_published(&seg, a),
+                all_published(&seg, b),
+            ),
+            before,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        std::collections::HashSet::from([a, b])
+    );
+}
+
+/// B17, gl-2160: `DeleteSegment_RejectsMismatchedOrUnsupportedExistingSegmentType_WithoutMutatingEitherStore`:
+/// a published segment of another type than the requested one, a type
+/// without a name too, is `400` with 12.0's message and changes neither the
+/// segments, `MediaSegments` nor the analysis; so is another provider's.
+#[rstest::rstest]
+#[case::outro(None, MediaSegmentType::Outro, "Outro")]
+#[case::unnamed(None, MediaSegmentType::Unrecognized(i32::MAX), "2147483647")]
+#[case::another_providers(Some("Other"), MediaSegmentType::Recap, "Recap")]
+#[tokio::test]
+async fn an_editor_delete_of_another_type_is_refused(
+    #[case] provider: Option<&str>,
+    #[case] existing: MediaSegmentType,
+    #[case] named: &str,
+) {
+    let (app, seg, _, season, [a, _], _) = with_season();
+    for segment in [
+        analysed(a, Mode::Introduction, 100.0, 160.0),
+        analysed(a, Mode::Credits, 1200.0, 1260.0),
+    ] {
+        app.intro_skipper.update_timestamp(segment).await.unwrap();
+    }
+    for mode in [Mode::Introduction, Mode::Credits] {
+        app.intro_skipper
+            .set_episode_ids(season, mode, &[a], "h", "K")
+            .await
+            .unwrap();
+    }
+    let id = publish_under(
+        &seg,
+        provider,
+        a,
+        existing,
+        (12_000_000_000, 12_600_000_000),
+    );
+    let before = (
+        app.intro_skipper.item_rows(a).await.unwrap(),
+        all_published(&seg, a),
+    );
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/MediaSegmentsApi/{id}?itemId={a}&type=intro"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                r#""Segment '{}' is {named}, not the requested type 'Intro'.""#,
+                id.hyphenated()
+            )
+        )
+    );
+    assert_eq!(
+        (
+            app.intro_skipper.item_rows(a).await.unwrap(),
+            all_published(&seg, a),
+        ),
+        before
+    );
+    let states = app.intro_skipper.season_states(season).await.unwrap();
+    for mode in [Mode::Introduction, Mode::Credits] {
+        assert_eq!(
+            states[&mode].episode_ids,
+            std::collections::HashSet::from([a]),
+            "{mode:?}"
+        );
+    }
+}
+
+/// B17, gl-2160: the plugin's published segment under an older id takes its
+/// segment with it by 12.0's `FindUncorrelatedCounterpart`: the one within a
+/// tick of each bound (`EditorDelete_Uncorrelated_MatchesWithinOneTick`),
+/// else the mode's only one (`ModeWideFallback_HealsDrift`), an analysed one
+/// kept as a tombstone; not one of two
+/// (`DeleteSegment_DriftedRow_KeepsExactMatching_WhenModeHasMultipleActiveRows`)
+/// and never a Commercial (`DeleteSegment_DriftedCommercialRow_KeepsExactMatching`).
+/// The published segment goes either way, and the item is published.
+#[rstest::rstest]
+#[case::within_one_tick(vec![(Mode::Introduction, 0.123_839_8, 50.0, true)],
+    MediaSegmentType::Intro, (1_238_397, 500_000_000), vec![], vec![])]
+#[case::the_modes_only_one(vec![(Mode::Introduction, 50.0, 60.0, false)],
+    MediaSegmentType::Intro, (100_000_000, 200_000_000), vec![], vec![(Mode::Introduction, 50.0)])]
+#[case::not_one_of_two(
+    vec![(Mode::Introduction, 10.0, 60.0, true), (Mode::Introduction, 100.0, 160.0, true)],
+    MediaSegmentType::Intro, (2_000_000_000, 2_600_000_000),
+    vec![(MediaSegmentType::Intro, 100_000_000), (MediaSegmentType::Intro, 1_000_000_000)], vec![])]
+#[case::never_a_commercial(vec![(Mode::Commercial, 10.0, 20.0, true)],
+    MediaSegmentType::Commercial, (300_000_000, 400_000_000),
+    vec![(MediaSegmentType::Commercial, 100_000_000)], vec![])]
+#[tokio::test]
+async fn an_older_published_segment_takes_its_counterpart(
+    #[case] segments: Vec<(Mode, f64, f64, bool)>,
+    #[case] type_: MediaSegmentType,
+    #[case] bounds: (i64, i64),
+    #[case] kept: Vec<(MediaSegmentType, i64)>,
+    #[case] tombstones: Vec<(Mode, f64)>,
+) {
+    let (app, seg, _, _, [item, _], _) = with_episodes([Uuid::new_v4(), Uuid::new_v4()]);
+    let segments = segments
+        .into_iter()
+        .map(|(mode, start, end, user)| {
+            if user {
+                users(item, mode, start, end)
+            } else {
+                analysed(item, mode, start, end)
+            }
+        })
+        .collect();
+    seed(&app, item, segments).await;
+    let older = publish_under(&seg, None, item, type_, bounds);
+    let name = serde_json::to_value(type_).unwrap();
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!(
+            "/MediaSegmentsApi/{older}?itemId={item}&type={}",
+            name.as_str().unwrap()
+        ),
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    assert_eq!(published(&seg, item), kept);
+    assert!(published_ids(&seg, item).iter().all(|row| row.2 != older));
+    let rows = app.intro_skipper.item_rows(item).await.unwrap();
+    assert_eq!(rows.segments.len(), kept.len(), "{rows:?}");
+    let gone: Vec<_> = rows.tombstones.iter().map(|t| (t.mode, t.start)).collect();
+    assert_eq!(gone, tombstones);
+}
+
+/// B17, gl-2160: with `UpdateMediaSegments` off, the editor delete answers
+/// `202` `Skipped` with the deleted segment and leaves `MediaSegments` as it
+/// was; the next publish of the item drops the published segment. Deleting
+/// it again meanwhile answers `200` and takes no other segment
+/// (`RetriedDelete_IsIgnored_AndClaimsNoFurtherSegment`, measured on 12.0.8:
+/// `202`, then `200`), by the id the plugin shares and by an older id.
+#[rstest::rstest]
+#[case::shared_id(false)]
+#[case::older_id(true)]
+#[tokio::test]
+async fn an_editor_delete_waits_for_publishing(#[case] older: bool) {
+    let (app, seg, series, season, [a, b], movie) = with_episodes([Uuid::new_v4(), Uuid::new_v4()]);
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    seed(
+        &app,
+        a,
+        vec![
+            users(a, Mode::Introduction, 12.0, 34.0),
+            users(a, Mode::Introduction, 52.0, 61.0),
+        ],
+    )
+    .await;
+    ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+        .await
+        .unwrap();
+    let id = if older {
+        // Published again under an older id, as before ids were shared.
+        let mut rows = seg.rows.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|(_, s)| s.start_ticks == 120_000_000)
+            .unwrap();
+        row.1.id = Uuid::new_v4();
+        row.1.id
+    } else {
+        published_ids(&seg, a)[0].2
+    };
+    let all = all_published(&seg, a);
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let uri = format!("/MediaSegmentsApi/{id}?itemId={a}&type=Intro");
+    let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let accepted = json(&body);
+    assert_eq!(
+        (&accepted["ChangeStatus"], &accepted["Projection"]),
+        (&"Accepted".into(), &"Skipped".into())
+    );
+    assert_eq!(accepted["Segments"][0]["Start"], 12.0);
+    assert_eq!(accepted["Segments"][0]["Source"], "User");
+    assert_eq!(all_published(&seg, a), all);
+    for _ in 0..2 {
+        let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        assert_eq!(all_published(&seg, a), all);
+        assert_eq!(
+            tier(&app, a).await,
+            [("Introduction".to_owned(), 52.0, 61.0, "User".to_owned())]
+        );
+    }
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = post_editor_segment(
+        &app,
+        a,
+        r#"{"Type":"Recap","StartTicks":0,"EndTicks":50000000}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        all_published(&seg, a),
+        [
+            (MediaSegmentType::Recap, 0, 50_000_000),
+            (MediaSegmentType::Intro, 520_000_000, 610_000_000),
+        ]
+    );
+    // Published, the segment is gone: deleting it again is `NotFound()`.
+    let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(tier(&app, a).await.len(), 2);
+}
+
+/// 12.0's `[FromBody] TimeStamps timestamps` is non-nullable, so a JSON
+/// `null` body fails to bind before the action runs and its
+/// `timestamps == null` arm never answers: `400`, as measured on Intro
+/// Skipper 12.0.2.0 under Jellyfin 12.4.
+#[tokio::test]
+async fn a_null_timestamps_body_is_refused_before_the_action() {
+    let (app, _, _, _, [a, _], _) = with_season();
+    let (status, body) = send(app, "POST", &format!("/Episode/{a}/Timestamps"), "null").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json(&body)["errors"],
+        serde_json::json!({
+            "": ["A non-empty request body is required."],
+            "timestamps": ["The timestamps field is required."],
+        })
+    );
 }

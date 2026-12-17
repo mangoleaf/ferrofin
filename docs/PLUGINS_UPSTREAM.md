@@ -258,6 +258,26 @@ compare with.
     `Pending`, no rollback), and `MediaSegmentEditorService` is gone, as in
     12.0. Publishing an item takes one of 32 locks by its id (12.0's
     `StripedAsyncLock`), so two publishes of one item never interleave;
+  - the editor delete of a published segment no row's id names, an older id
+    (12.0's `EditorDeleteSegmentIntent` and `DeleteExternalRowAsync` at
+    `e29a760`, gl-2160): an id that names nothing published for the item is
+    `NotFound()` and changes nothing, another item's segment too
+    (`ExternalItemMismatch`), and one of another type than the requested one
+    is `400` with 12.0's message (another provider's too). The plugin's own
+    takes its segment with it by 12.0's `FindUncorrelatedCounterpart`: the
+    one within a tick of each bound, the closest, then the lowest id; else,
+    but for Commercial, the mode's only segment. It leaves `MediaSegments`
+    when the item is published, so with `UpdateMediaSegments` off it answers
+    `202` `Skipped` and stays published until the next publish; deleting it
+    again meanwhile answers `200` and takes no other segment, as 12.0's
+    pending-operation guard answers. An unknown type is `400` with 12.0's
+    message (`Unknown segment type '…'.`). Measured on Intro Skipper
+    12.0.8.0 (`e29a760`'s editor delete) under Jellyfin 12.4: `404`, `400`,
+    `404`, then `202` `Skipped` and `200`. A JSON `null` body to
+    `POST /Episode/{Id}/Timestamps` stays a `400`: the action's
+    `timestamps == null` arm is never reached, since its non-nullable
+    `[FromBody]` parameter fails to bind first (measured on 12.0.2.0, the
+    last release with the route);
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -618,7 +638,15 @@ compare with.
     a read just before). `POST`'s `Location` is root-relative
     (`/Episode/{itemId}/Segments`), so the server's base URL is kept; 12.0's
     is absolute. With no journal, the disable toggle publishes the item just
-    after it stores the flag, not in that write.
+    after it stores the flag, not in that write. The editor delete's
+    pending-operation guard (a delete of a published segment that is still
+    waiting for its item's publish answers as done) is kept in memory until
+    the item's next publish, so a restart forgets it, and editor deletes run
+    one at a time server-wide rather than per item. Another provider's
+    segment is deleted from `MediaSegments` at once, whatever
+    `UpdateMediaSegments` says, and a failure answers `500`: 12.0 journals
+    that delete and publishes it with the item (`202` `Skipped` while
+    publishing is off, `202` `Pending` on a failure).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode

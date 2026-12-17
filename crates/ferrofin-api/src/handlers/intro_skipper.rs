@@ -574,65 +574,62 @@ struct DeleteSegmentQuery {
     type_: Option<String>,
 }
 
-/// 12.0's correlated arm of the editor delete: the plugin's own segment (or
-/// tombstone) under the id, which its published segment shares; `None` when
-/// the item has none. A type that contradicts it is `400`; a tombstone is
-/// already deleted, and the item is published again, as 12.0 re-projects it.
-async fn delete_own_segment(
+/// A delete's `400` for a segment of another type than the requested one
+/// (`TypeMismatchMessage`).
+fn type_mismatch(
+    segment_id: Uuid,
+    actual: MediaSegmentType,
+    expected: MediaSegmentType,
+) -> Response {
+    message(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "Segment '{}' is {}, not the requested type '{}'.",
+            segment_id.hyphenated(),
+            type_name(actual),
+            type_name(expected)
+        ),
+    )
+}
+
+/// Applies an editor delete through the change path, under the season the
+/// item's state is kept under: `200`, or `202` while publishing is skipped or
+/// failed.
+async fn delete_by(
     state: &AppState,
     item_id: Uuid,
-    segment_id: Uuid,
-    mode: AnalysisMode,
-) -> Result<Option<Response>, ApiError> {
-    let Some(row) = state
-        .intro_skipper
-        .item_rows(item_id)
-        .await?
-        .find(segment_id)
-    else {
-        return Ok(None);
-    };
-    let (Some(actual), Some(expected)) = (
-        intro_store::segment_type(row.segment.mode),
-        intro_store::segment_type(mode),
-    ) else {
-        return Err(ApiError::Problem(ProblemStatus::NotFound));
-    };
-    if actual != expected {
-        return Ok(Some(message(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Segment '{}' is {}, not the requested type '{}'.",
-                segment_id.hyphenated(),
-                type_name(actual),
-                type_name(expected)
-            ),
-        )));
-    }
+    edit: &SegmentEdit,
+) -> Result<Response, ApiError> {
     let item = state.library.get_item_by_id(item_id).await?;
     let season = state_season(state, item.as_ref(), item_id).await?;
-    let edit = SegmentEdit::Delete { id: segment_id };
-    let Some(changed) = apply_edit(state, season, item_id, &edit, &|_| true).await? else {
+    let Some(changed) = apply_edit(state, season, item_id, edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
-    Ok(Some(answer(changed, ok, ok)))
+    Ok(answer(changed, ok, ok))
 }
+
+/// Editor deletes run one at a time, as 12.0 holds the item's stripe while it
+/// decides one: two deletes of one published segment must not both take a
+/// segment for it.
+static EDITOR_DELETES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `DELETE /MediaSegmentsApi/{segmentId}` — delete one segment.
 ///
-/// Port of `SegmentEditorController.DeleteSegmentAsync`: the plugin's own
-/// segment under the id goes as [`delete_own_segment`] deletes it. Otherwise
-/// the matching row of
-/// the plugin's tier goes first (by type, and by the published segment's
-/// bounds when it exists; a Commercial needs them), an analysed one kept as a
-/// tombstone so analysis does not store it again (12.0, `1390a29`), and the
-/// episode leaves the mode's analysed list (`RemoveEpisodeIdAsync`), so the
-/// next analysis treats it as not analysed; then the published segment goes.
-/// If that fails, the tier's delete stands and the answer is `202` `Pending`
-/// (PR 949, which dropped the rollback). Another provider's
-/// published segment is deleted on its own: it says nothing about the
-/// plugin's rows or analysis (12.0, `8d2b7a5`).
+/// Port of `SegmentEditorController.DeleteSegmentAsync` with
+/// `EditorDeleteSegmentIntent` (`IntroSkipperDatabase.Changes.cs` at
+/// `e29a760`): an unknown type is `400`, an empty item or segment id `404`.
+/// The plugin's own segment (or tombstone) under the id, which its published
+/// segment shares, is deleted as the plural delete deletes it, a tombstone
+/// answering as deleted; `400` when it is of another type. Otherwise the
+/// target is the item's published segment under the id: `404` when there is
+/// none (nothing changes), `400` when it is of another type. Another
+/// provider's is deleted on its own: it says nothing about the plugin's
+/// segments or analysis (12.0, `8d2b7a5`). The plugin's own, published under
+/// an older id, takes its segment with it ([`SegmentEdit::DeletePublished`])
+/// and leaves `MediaSegments` when the item is published; one whose delete is
+/// already waiting for that publish answers as deleted. `200`, or `202` while
+/// publishing is skipped or failed.
 async fn delete_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
@@ -644,96 +641,75 @@ async fn delete_segment(
             "itemId and type are required".to_owned(),
         ));
     };
-    let mode = match type_.to_ascii_lowercase().as_str() {
-        "intro" => AnalysisMode::Introduction,
-        "recap" => AnalysisMode::Recap,
-        "preview" => AnalysisMode::Preview,
-        "outro" | "credits" => AnalysisMode::Credits,
-        "commercial" => AnalysisMode::Commercial,
+    let (mode, expected) = match type_.to_ascii_lowercase().as_str() {
+        "intro" => (AnalysisMode::Introduction, MediaSegmentType::Intro),
+        "recap" => (AnalysisMode::Recap, MediaSegmentType::Recap),
+        "preview" => (AnalysisMode::Preview, MediaSegmentType::Preview),
+        "outro" | "credits" => (AnalysisMode::Credits, MediaSegmentType::Outro),
+        "commercial" => (AnalysisMode::Commercial, MediaSegmentType::Commercial),
         _ => {
-            return Err(ApiError::BadRequest(format!(
-                "Unknown segment type '{type_}'"
-            )));
+            return Ok(message(
+                StatusCode::BAD_REQUEST,
+                format!("Unknown segment type '{type_}'."),
+            ));
         }
     };
-    // `EditorDeleteSegmentIntent`'s validation: an empty item or segment id
-    // addresses nothing (`EmptyItemId`, `EmptySegmentId`: `404`).
+    // `EmptyItemId`, `EmptySegmentId`: `404`.
     if item_id.is_nil() || segment_id.is_nil() {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
-    if let Some(response) = delete_own_segment(&state, item_id, segment_id, mode).await? {
-        return Ok(response);
+    let _one_at_a_time = EDITOR_DELETES.lock().await;
+    if let Some(row) = state
+        .intro_skipper
+        .item_rows(item_id)
+        .await?
+        .find(segment_id)
+    {
+        let Some(actual) = intro_store::segment_type(row.segment.mode) else {
+            return Err(ApiError::Problem(ProblemStatus::NotFound));
+        };
+        if actual != expected {
+            return Ok(type_mismatch(segment_id, actual, expected));
+        }
+        return delete_by(&state, item_id, &SegmentEdit::Delete { id: segment_id }).await;
     }
-    let existing = state
+    // `ExternalSegmentNotFound`, and `ExternalItemMismatch` for another
+    // item's segment: `404`.
+    let Some(target) = state
         .media_segments
         .get_segments(item_id, None, false)
         .await?
         .into_iter()
-        .find(|s| s.id == segment_id);
-    if existing.is_some()
-        && !state
-            .media_segments
-            .get_producer_segments(item_id, &intro_store::provider_id())
-            .await?
-            .iter()
-            .any(|s| s.id == segment_id)
+        .find(|s| s.id == segment_id)
+    else {
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
+    };
+    if target.type_ != expected {
+        return Ok(type_mismatch(segment_id, target.type_, expected));
+    }
+    if !state
+        .media_segments
+        .get_producer_segments(item_id, &intro_store::provider_id())
+        .await?
+        .iter()
+        .any(|s| s.id == segment_id)
     {
         state.media_segments.delete_segment(segment_id).await?;
         return Ok(StatusCode::OK.into_response());
     }
-    let range = existing
-        .as_ref()
-        .map(|s| (ticks_to_secs(s.start_ticks), ticks_to_secs(s.end_ticks)));
-    if range.is_none() && mode == AnalysisMode::Commercial {
-        return Err(ApiError::NotFound(format!("segment {segment_id}")));
+    let (start, end) = (target.start_ticks, target.end_ticks);
+    if intro_store::is_unpublished_delete(item_id, mode, start, end) {
+        // `Ignored`: published again, and answered as applied whatever that
+        // publish does.
+        project(&state, item_id).await;
+        return Ok(StatusCode::OK.into_response());
     }
-    // Resolved before anything changes: a failed lookup refuses the delete.
-    let item = state.library.get_item_by_id(item_id).await?;
-    let season_id = state_season(&state, item.as_ref(), item_id).await?;
-    // The tier's delete stands whatever the published delete does (PR 949: no
-    // rollback); a failed one answers `202` `Pending`.
-    let removed: Vec<EditorSegment> = state
-        .intro_skipper
-        .segments(item_id)
-        .await?
-        .into_iter()
-        .filter(|s| {
-            s.mode == mode
-                && range.is_none_or(|(start, end)| {
-                    (s.start - start).abs() <= intro_store::SEGMENT_COMPARISON_EPSILON
-                        && (s.end - end).abs() <= intro_store::SEGMENT_COMPARISON_EPSILON
-                })
-        })
-        .map(|segment| EditorSegment {
-            id: intro_store::segment_id(&segment),
-            suppressed: !segment.is_user_provided,
-            segment,
-        })
-        .collect();
-    state
-        .intro_skipper
-        .delete_timestamp(item_id, mode, range)
-        .await?;
-    state
-        .intro_skipper
-        .remove_episode_ids(Some(season_id), Some(mode), &[item_id])
-        .await?;
-    let projection = match state.media_segments.delete_segment(segment_id).await {
-        Ok(()) => Projection::Applied,
-        Err(err) => {
-            tracing::warn!(%err, %item_id, "intro skipper: deleting a published segment failed; its item's next refresh drops it");
-            Projection::Pending
-        }
-    };
-    let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
-    Ok(answer(
-        ChangeResult {
-            outcome: EditOutcome::Changed(removed),
-            projection,
-        },
-        ok,
-        ok,
-    ))
+    delete_by(
+        &state,
+        item_id,
+        &SegmentEdit::DeletePublished { mode, start, end },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,6 +1010,29 @@ async fn apply_edit(
     } else {
         project(state, item_id).await
     };
+    // A deleted segment stays published until the item is: remember it, as
+    // 12.0 journals the published row's delete.
+    if projection != Projection::Applied
+        && let EditOutcome::Changed(rows) = &plan.outcome
+    {
+        match edit {
+            SegmentEdit::Delete { .. } => {
+                for row in rows {
+                    let s = &row.segment;
+                    intro_store::note_unpublished_delete(
+                        item_id,
+                        s.mode,
+                        intro_store::ticks(s.start),
+                        intro_store::ticks(s.end),
+                    );
+                }
+            }
+            SegmentEdit::DeletePublished { mode, start, end } => {
+                intro_store::note_unpublished_delete(item_id, *mode, *start, *end);
+            }
+            _ => {}
+        }
+    }
     Ok(Some(ChangeResult {
         outcome: plan.outcome,
         projection,
