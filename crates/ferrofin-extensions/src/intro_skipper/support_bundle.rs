@@ -318,13 +318,11 @@ mod tests {
         }
     }
 
-    /// `ConfigurationReport_ReportsChangedValuesWithDefaults`, with
-    /// Ferrofin's flag for the analyzer (`UseLegacyBlackFrameAnalyzer` arrives
-    /// with the settings page).
+    /// `ConfigurationReport_ReportsChangedValuesWithDefaults`.
     #[test]
     fn changed_values_are_reported_with_their_defaults() {
         let config = IntroSkipperConfig {
-            use_alternative_black_frame_analyzer: true,
+            use_legacy_black_frame_analyzer: true,
             maximum_time_skip: 4.25,
             series_exclusions: vec!["Some Show".to_owned()],
             ..IntroSkipperConfig::default()
@@ -342,7 +340,7 @@ mod tests {
                     "0".to_owned()
                 ),
                 (
-                    "UseAlternativeBlackFrameAnalyzer".to_owned(),
+                    "UseLegacyBlackFrameAnalyzer".to_owned(),
                     "true".to_owned(),
                     "false".to_owned()
                 ),

@@ -217,10 +217,94 @@ fn find_matching_chapter(
     None
 }
 
+/// `FindFirstMatchStart`: where the first chapter matching the mode starts
+/// at or after `from`, by the mode's pattern and duration limits but without
+/// [`find_matching_chapter`]'s single-match rules (`f9762a6`, PR 1116). The
+/// credits pass reads it for the preview chapter that ends the story after a
+/// credits chapter.
+fn first_match_start(
+    entry: &QueuedEpisode,
+    chapters: &[ChapterInfo],
+    regex: Option<&Regex>,
+    mode: Mode,
+    (c, sponsor_block): (&IntroSkipperConfig, bool),
+    from: f64,
+) -> Option<f64> {
+    let (min, max) = bounds(c, mode, entry);
+    chapters.iter().enumerate().find_map(|(i, chapter)| {
+        let name = chapter.name.as_deref().filter(|n| !n.trim().is_empty())?;
+        let start = seconds(chapter.start_position_ticks);
+        let end = chapters
+            .get(i + 1)
+            .map_or(entry.duration, |next| seconds(next.start_position_ticks));
+        (start >= from
+            && end - start >= min
+            && end - start <= max
+            && chapter_matches(name, regex, mode, sponsor_block))
+        .then_some(start)
+    })
+}
+
+/// The credits pass's chapter reads, with the credits and preview patterns
+/// compiled once per pass (`ChapterAnalyzer.GetExpression`).
+pub(super) struct CreditsChapters<'a> {
+    config: &'a IntroSkipperConfig,
+    credits: Option<Regex>,
+    preview: Option<Regex>,
+}
+
+impl<'a> CreditsChapters<'a> {
+    pub(super) fn new(config: &'a IntroSkipperConfig) -> Self {
+        Self {
+            config,
+            credits: compile(pattern(config, Mode::Credits)),
+            preview: compile(pattern(config, Mode::Preview)),
+        }
+    }
+
+    /// `FindChapterCandidates(episode, Credits)`: the credits chapter match,
+    /// if any (one at most: credits allow a single match).
+    pub(super) fn matches(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+    ) -> Vec<(f64, f64)> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        find_matching_chapter(
+            entry,
+            chapters,
+            self.credits.as_ref(),
+            Mode::Credits,
+            (self.config, sponsor_block),
+        )
+        .into_iter()
+        .collect()
+    }
+
+    /// `FindFirstMatchStart(episode, Preview, from)`.
+    pub(super) fn first_preview_start(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+        from: f64,
+    ) -> Option<f64> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        first_match_start(
+            entry,
+            chapters,
+            self.preview.as_ref(),
+            Mode::Preview,
+            (self.config, sponsor_block),
+            from,
+        )
+    }
+}
+
 impl DetectSegmentsTask {
     /// `ChapterAnalyzer.AnalyzeMediaFiles`: each item still needing the mode
     /// gets its matching chapter, adjusted (without chapter snapping) and
-    /// stored.
+    /// stored. A recap's black-frame fallback that fails or times out leaves
+    /// the item failed (PR 948).
     pub(super) async fn chapter_analyzer(
         &self,
         items: &mut [Item],
@@ -247,10 +331,17 @@ impl DetectSegmentsTask {
             .filter(|(_, end)| *end > 0.0);
             let mut source = SegmentSource::Chapter;
             if found.is_none() && black_frame_recap {
-                found = self
-                    .recap_from_black_frames(&item.entry, config)
-                    .await?
-                    .filter(|(_, end)| *end > 0.0);
+                let boundary = self.recap_boundary(&item.entry, config).await?;
+                match self
+                    .recap_from_black_frames(&item.entry, boundary, config)
+                    .await
+                {
+                    Ok(recap) => found = recap.filter(|(_, end)| *end > 0.0),
+                    Err(err) => {
+                        item.failed(mode, &err);
+                        continue;
+                    }
+                }
                 source = SegmentSource::BlackFrame;
             }
             let Some(range) = found else {

@@ -39,13 +39,18 @@ compare with.
     config, caches, the analysis seam) and `intro_skipper/` —
     `queue.rs` (`QueueManager`), `engine.rs` (`BaseItemAnalyzerTask`,
     `ChromaprintAnalyzer`, `TimeAdjustmentHelper`), `chapter_analyzer.rs`,
-    `black_frame.rs` (`BlackFrameAnalyzer`, recaps), `credit_scenes.rs`
-    (`CreditsBlackFrameAnalyzer` and `Analyzers/Credits`), `automatic.rs`
+    `black_frame.rs` (`BlackFrameAnalyzer`, the legacy analyzer, and
+    recaps), `keyframe_analyzer.rs` (`Analyzers/Credits/KeyframeAnalyzer`),
+    `keyframe_scan.rs` (`KeyframeScan`, `KeyframeVisualTraits`,
+    `CardRunFinder`, `CutStart`, `BlackFrameThresholdHelper`),
+    `credits_combiner.rs` (`CreditsCandidateCombiner`), `credits_pass.rs`
+    (`Analyzers/Credits/CreditsPass`), `automatic.rs`
     (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
     (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
     test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
-    `FFmpegOutputParser`), `ffmpeg/hardware.rs` (hardware decode),
+    `FFmpegOutputParser`), `ffmpeg/pages.rs` (`RawPageReader`, `PageFacts`),
+    `ffmpeg/hardware.rs` (hardware decode),
     `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
@@ -73,12 +78,21 @@ compare with.
     recorded, an empty hash read as never analysed, Chromaprint availability
     invalidating upward only, the queue reasons logged, and the Silence and
     BlackInterval cache keys. 12.0's later hash changes arrive with the
-    features they describe: the credits pass (which freezes Credits' `prefer`,
-    `pct` and `minRegion` at the defaults and moves to
-    `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end token,
-    subtitles, the chapter source, season overrides and the newer
-    detection-cache versions (the per-mode playback offsets came with the
-    playback settings, below);
+    features they describe: the credits pass (`prefer` frozen at `False`,
+    `bfchap` read only under the legacy analyzer, `bflegacy`/`bfVersion=3`,
+    the chapter enhancement and preview chapter tokens; `pct` and `minRegion`
+    still follow their settings here and freeze with the phases that stop
+    reading them, the scheduler, gl-2126, and Chromaprint's credits minimum,
+    gl-2119), Recap's sting end token, subtitles, the chapter source, season
+    overrides and the newer detection-cache versions (the per-mode playback
+    offsets came with the playback settings, below);
+  - the credits window is the last `MaximumCreditsDuration` seconds, without
+    `AnalysisPercent`'s share or a `60 *` (`1ead5ff`, PR 885); the recap
+    black-frame scan reports every frame (`amount=0`) and keeps those at least
+    `BlackFrameMinimumPercentage` lifted by the window's own darkness
+    (`NormalizeThreshold`), for the chapter and the Chromaprint recaps alike
+    (`0ad3fc5` PR 819, `9d2cee0` PR 873), with Recap's `v3` hash and
+    `|amount=0` in the recap black-frame cache key;
   - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
     instance with a token drawn per scan and reads only that instance's lines,
     and `blackdetect` intervals are clipped to the probed range, in media time,
@@ -86,8 +100,64 @@ compare with.
     can then forge no black frame, keyframe or keyframe visual, nor an interval
     outside the range. `silencedetect` and `blackdetect` log under their class
     names in jellyfin-ffmpeg 7.1.3, so upstream names neither, and neither does
-    Ferrofin. `abca8ef`'s cut-frame refactor has no counterpart yet: the cut
-    decode arrives with the `12.0` credits analyzer;
+    Ferrofin. The cut decode names its `metadata` instance the same way
+    (`abca8ef`);
+  - the keyframe credits analyzer, the default for every install (`300a240`
+    PR 907, `0f6869b`): `UseLegacyBlackFrameAnalyzer` opts back to the legacy
+    `BlackFrameAnalyzer`, and `10.11`'s `UseAlternativeBlackFrameAnalyzer` is
+    not carried over (owner decision D6, 2026-12-16), in a stored
+    configuration, the settings adoption or the export. One keyframe scan
+    pipes every keyframe from the credits window's start to the end of the
+    file as raw `yuv420p`, measured into pages as `blackframe` and
+    `signalstats` report them (`d77a08d` PR 1171; an HEVC scan that breaks the
+    pipe's protocol runs once more without Dolby Vision metadata, `ffee1d0`
+    PR 1210), cached once per episode under `cache|v2|KeyframePage` and
+    clipped to the window when read. The black-frame rules read that one scan
+    (`0012344` PR 1152, `0a70f94` PR 1143): scenes with density gating and
+    `blackdetect` recovery, the dark grey lead-in, the lettering gate, the
+    roll end, every verified scene a candidate, the cut start between two
+    keyframes (decoded in software, cached under `cache|v1|Cut`) and the card
+    run over the card kinds, as `e29a760` has them (with `ca7a40b`,
+    `5f35349`, `07029e4`, `eba2142`, `c75bd40`, `efef91c`, `53c3609`,
+    `7745cbe`, `751d620`, `76680f3`, `635f807`, `7f905eb`, `11d945a`,
+    `25d1eb5`, `92aa426`, `a65e1ff`, `4669212`, `da3d8d5`). The candidates are
+    combined as `CreditsCandidateCombiner.Combine` does, a part with more than
+    180 s of story before the next one dropped (`4787fc6` PR 1151); the
+    Credits hash moves to `bflegacy`/`bfVersion=3` with `|nonblack=` under the
+    keyframe analyzer, so every season's credits are analysed again once. A
+    keyframe snap's keyframes are clipped to its window when read
+    (`0eebbd8` PR 1044);
+  - the credits pass (`a3428a9` PR 958, `bd9ef27` PR 976, `d99ae2e` PR 1080,
+    `c0ce71d` PR 1096, `f9762a6` PR 1116, `b3dd810` PR 1153, `54d4aa1`
+    PR 1154, its side of `ff17746` PR 969 and `751d620` PR 1036) replaces the
+    first-wins chain for credits: a recognized credits chapter that no story
+    follows (less than `MinimumCreditsDuration` from its end to the next
+    preview chapter or the credits window end) settles its episode before
+    any scan; otherwise, and for every chapter under `EnhanceChapterCredits`
+    (off by default), the chapter match, the keyframe analyzer's (or the
+    legacy analyzer's) candidates and the season-wide Chromaprint comparison's
+    candidate are combined as `CreditsCandidateCombiner.Combine` does, a
+    credits chapter's end a hard boundary nothing merges or extends across.
+    A BlackFrame action restricts the pass to the keyframe detector and an
+    available Chromaprint one to the comparison; `PreferChromaprint` plays no
+    part. An analysed sibling is recombined only when its re-derived
+    Chromaprint candidate reaches outside its stored credits, never over an
+    authoritative chapter. A failed analyzer costs its episode its candidate:
+    the others' result settles it, with none it is retried, and a failed
+    keyframe scan never replaces standing credits. Stale credits rows go only
+    once an episode settles, a settled-season reset keeps the automatic
+    credits rows as fallbacks, and the previews derived from the credits are
+    derived again after it even when every credits result is the user's. The
+    Credits hash keeps `v3`, freezes `prefer` at `False`, counts `bfchap` only
+    under the legacy analyzer (`9696ff5` PR 1102), and gains
+    `|enhanceChapterCredits=True` (not under a BlackFrame action) and, when
+    the preview chapter pattern or limits differ from their defaults, the
+    preview chapter token. The legacy analyzer's chapter step considers only
+    the latest chapter in the window, refuses one past the maximum credits
+    duration, and walks back up to 15 s for a second that is not black
+    (12.0's form of `10.11` PR 890: `aba9322`, `a04c1e3`, `891c422`). A card
+    run breaks on the same 20 s gap as a black run (`ab919e3` PR 1155) as the
+    keyframe analyzer already had it;
   - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
     deletes automatic segments only and keeps what a user entered (PR 1091); a
     mode erase empties the mode's analysed lists with its segments, so the next
@@ -123,8 +193,8 @@ compare with.
     measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
     hardware only while the server's ffmpeg lists the hwaccel and no session
     transcodes video, probes the file's video stream first, adds `-xerror`, and
-    a hardware run that fails to start or exits nonzero is thrown away and run
-    again in software;
+    a hardware run that fails to start, times out or exits nonzero is thrown
+    away and run again in software, with a full timeout of its own;
   - a process that exits nonzero is logged at debug (`02be00a`), and a
     Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
     (`98ee6e3`);
@@ -166,7 +236,26 @@ compare with.
     anchored recap is compared with every other episode, not only until its
     first match. The Recap hash carries `coldOpen=True` only when it is on;
   - fingerprints and detections are always cached (`9080478` PR 966):
-    `CacheFingerprints` is gone, and a stored or adopted `false` is ignored.
+    `CacheFingerprints` is gone, and a stored or adopted `false` is ignored;
+  - the failure handling (`2c676a2` PR 948's failure parts, `6e0cb17` PR 973,
+    `4ed6fe7` PR 1159): an episode whose fingerprint, black-frame,
+    credit-scene or recap black-frame analysis failed or timed out is left
+    out of the mode's analysed list (`AnalysisFailed`) and analysed again on
+    the next pass. Every ffmpeg run is bounded and killed past its limit: a
+    scan, a fingerprint or the hardware probe by `ScanTimeoutSeconds` (300 s;
+    0 sets no limit), the audio duration probe by 10 s (it then falls back to
+    the runtime), each capability probe by 15 s. A keyframe scan that times
+    out while an intro, recap or other chain mode's Chromaprint or chapter
+    segment is adjusted, or a recap card's black-frame scan that times out,
+    ends the season's pass, retried on the next one; in the credits pass, as
+    upstream's catches it, a timeout only leaves its episode failed. Clean
+    Intro Skipper Cache removes
+    nothing while the queue is incomplete. PR 1159's probe fallback covers the
+    audio duration probe and the audio stream probe (which falls back to
+    ffmpeg's own pick). Its live ffmpeg path is Ferrofin's already:
+    the extension runs the executable the server validated at startup, the
+    one it stores as `EncoderAppPathDisplay`, and the server changes it only
+    at a restart.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -204,7 +293,8 @@ compare with.
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
     when neither exists. `fpcalc` cannot choose a stream, so with the fallback
     a mapped stream's intro window is decoded to a WAV first, as a credits
-    window is.
+    window is. A print through `fpcalc` runs ffmpeg and then `fpcalc`, each
+    bounded by `ScanTimeoutSeconds`.
   - **Cached prints and their stream:** a print is one file per window that
     names the stream it maps: nothing for ffmpeg's own pick, which every print
     cached before stream selection holds, `stream-index=N` before the points
@@ -229,16 +319,47 @@ compare with.
     file is analysed again (below).
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
-    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan is
-    still `db09359`'s two runs (black frames, then visuals) until the `12.0`
-    keyframe analyzer brings the page pipe; each run decodes on hardware and,
-    on a 10-bit 4:2:0 source, converts through `yuv420p10le` first, as the
-    pipe does. The video stream is probed for each scan (upstream: once per
-    pass). A failed hardware run warns once per run of the server and is
-    logged at debug after that (upstream: information, per file). No ffmpeg
-    run has a timeout yet (`ScanTimeoutSeconds` arrives with the failures
-    phase), so a hardware run that hangs is not cut off and run again in
-    software until then, as upstream's `DecodeAsync` does.
+    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
+    page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
+    through `yuv420p10le` first; a hardware run that exits nonzero, times out
+    or breaks the pipe is thrown away and run again in software. The video
+    stream is probed for each scan, the keyframe scan's in software too
+    (upstream: once per pass). A failed hardware run warns once per run of the server and is
+    logged at debug after that (upstream: information, per file).
+  - **Credits parts:** the store keeps one automatic credits segment per
+    episode, so of the parts the credits pass combines its candidates into,
+    the earliest that stays valid once adjusted is stored (the part
+    `GetTimestampsAsync` would serve first); upstream stores every part. With
+    chapter and Chromaprint candidates in the pass, several parts per episode
+    are common: a credits chapter with story after it and the closing roll
+    after the epilogue, or a part before a mid-credits scene and the one
+    after it, each stored by `12.0` where Ferrofin keeps the first. TODO:
+    store every part once the store keeps several automatic segments per
+    mode (12.0's plural segment store; an open owner question).
+  - **Credits pass, not yet:** the Chromaprint start moved back onto the black
+    it opens on and the comparison told each episode's hard boundaries
+    (`4985fa6` PR 1150, gl-2118), card credits clipped before a preview
+    chapter and the preview boundary votes (`5a44fcc` PR 1180, gl-2127) and
+    chapter-sourced ends kept on the mark (`8b861eb` PR 1118, gl-2121: a chapter part is not
+    snapped to another chapter, but its end still moves to a silence or
+    keyframe). A settled-season reset of Credits still resets Preview while
+    previews derive from the credits end: `12.0` leaves Preview alone and its
+    derive clears a derived preview the new credits no longer give, which
+    needs the `CreditsDerived` provenance not ported yet (gl-2124). An
+    episode whose credits analysis failed (a scan, an adjustment or a write)
+    is logged at debug, the pass warns once with the first write or
+    adjustment error, and the season's warning counts the episodes
+    (upstream: a warning or an error per episode, LOGGING.md's volume rule).
+    A chapter result the store refuses whole (credits over the stored intro)
+    settles the episode like any refused result, its standing rows kept
+    (upstream leaves it open for the next pass).
+  - **Keyframe scan input:** VP9's keyframe select and HEVC's slice threads
+    (`c5ed86d`, `159001d`, `b9347eb`, `be185e5`) are not ported yet (gl-2133),
+    so a VP9 scan reads every frame as a page.
+  - **Settings page:** the vendored `10.11` page still shows
+    `UseAlternativeBlackFrameAnalyzer`, which no longer does anything; the
+    legacy analyzer is chosen through `UseLegacyBlackFrameAnalyzer` in the
+    configuration until the `12.0` page is vendored.
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -252,11 +373,19 @@ compare with.
     the old file's analysis would stand (gl-1694). Nothing else runs the
     cleanup, so an unchanged file is not analysed again.
   - **Failures:** a store write failure fails the season, retried next pass,
-    in every analyzer (upstream's black-frame analyzers log it per episode and
-    go on, the episode left analysed in memory); a failed keyframe
-    detection keeps the end; an invalid or runaway chapter pattern matches
-    nothing, reported once per pattern (upstream fails the pass); a negative
-    adjustment window is logged once, not per segment.
+    in every analyzer (upstream's black-frame analyzers leave that episode
+    failed and go on); a keyframe detection that fails other than by timing
+    out keeps the end, a recap card's black-frame scan that fails so finds
+    no frames, and a failure to start the fingerprinter leaves its episode
+    failed (upstream lets each escape the analyzer and fail the pass); an
+    episode or movie without a path leaves the queue incomplete
+    wherever it is, since items are placed in their library by their path
+    (upstream counts one only in an enabled library); a failed episode is
+    logged at debug, with one warning per season and mode counting them
+    (upstream logs each episode's failure, up to error); an invalid
+    or runaway chapter pattern matches nothing, reported once per pattern
+    (upstream fails the pass); a negative adjustment window is logged once,
+    not per segment.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -298,9 +427,10 @@ compare with.
     replaces them with "Queue" in its phase. The settings are listed in the
     order Ferrofin's configuration declares them, and the legacy
     `ExcludeSeries` (dropped upstream by PR 967) by its number of names, as
-    the lists. Every fingerprint failure reads "chromaprint output was
-    malformed": the fingerprinter has no timeout yet, and a failure to start
-    it, which upstream lets fail the season, is listed too. The settings reset
+    the lists. A fingerprint failure reads "chromaprint fingerprinting timed
+    out" for a print past `ScanTimeoutSeconds`, else "chromaprint output was
+    malformed", which also lists a failure to start the fingerprinter
+    (upstream lets that fail the season). The settings reset
     (`POST /IntroSkipper/Configuration/Reset`) also keeps `ExcludeSeries`, and
     the saved settings reach the analysis through the configuration-changed
     event, as a dashboard save does. The queue counts come from the last
@@ -331,6 +461,12 @@ compare with.
   true)`), build it without `ProbeAudioDuration`'s ffprobe: they read only
   its ids, exclusions and seasons, which the probe never changes, and the
   credits windows it would move are never read.
+- **Pages** (implementation only, the behaviour is the same): each page is
+  measured on the async runtime's blocking pool, where upstream reads both
+  streams on two threads it lowers to nice 10; the cut decode's output is
+  bounded by `ScanTimeoutSeconds` rather than upstream's 64 MiB cap. A page's
+  six significant digits round an exact tie to even, as `signalstats`' `%g`
+  does, where .NET's `G6` rounds it away from zero.
 - **File checks** (implementation only, the behaviour is the same): upstream's
   `VerifyQueueAsync` checks every queued file with `File.Exists` on every pass.
   Here a season's files are checked only when the pass can act on its items:

@@ -89,11 +89,11 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
 /// `ExclusionList`s as `<string>` entries, enums by name, a double, a
-/// `CacheFingerprints` turned off; and `e29a760`'s `PreferredAudioLanguage`,
-/// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
-/// `UseSettledSeasonChromaprintConsensus`,
-/// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen` and the
-/// playback settings.
+/// `CacheFingerprints` turned off; and `12.0`'s `ScanTimeoutSeconds`,
+/// `e29a760`'s `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
+/// `UseHardwareDecoding`, `UseSettledSeasonChromaprintConsensus`,
+/// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen`,
+/// `EnhanceChapterCredits` and the playback settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -111,6 +111,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <CacheFingerprints>false</CacheFingerprints>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <UseHardwareDecoding>true</UseHardwareDecoding>
+  <EnhanceChapterCredits>true</EnhanceChapterCredits>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
@@ -125,7 +126,49 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <AutoSkipIntro>true</AutoSkipIntro>
   <AutoSkipCredits>true</AutoSkipCredits>
   <SkipButtonVisibleSeconds>10</SkipButtonVisibleSeconds>
+  <ScanTimeoutSeconds>900</ScanTimeoutSeconds>
 </PluginConfiguration>"#;
+
+/// The keyframe credits analyzer's opt-out across releases (12.0 PR 907): a
+/// 12.0 document's `UseLegacyBlackFrameAnalyzer` is adopted, and 10.11's
+/// `UseAlternativeBlackFrameAnalyzer` is not carried over, whatever it says
+/// (upstream renamed it and `0f6869b` stopped mapping it), so an install
+/// adopted from 10.11 runs the keyframe analyzer, the 12.0 default.
+#[tokio::test]
+async fn the_intro_skipper_analyzer_choice_is_adopted_under_its_12_0_name() {
+    let document = |member: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  {member}
+</PluginConfiguration>"#
+        )
+    };
+    for (member, legacy) in [
+        (
+            "<UseLegacyBlackFrameAnalyzer>true</UseLegacyBlackFrameAnalyzer>",
+            true,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>false</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>true</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let xml = document(member);
+        let (_config, wired) = boot(temp.path(), &[("IntroSkipper.xml", &xml)]).await;
+        let intro = configuration(&wired, ferrofin_extensions::intro_skipper::EXTENSION_ID).await;
+        assert_eq!(intro["UseLegacyBlackFrameAnalyzer"], legacy, "{member}");
+        assert!(
+            intro.get("UseAlternativeBlackFrameAnalyzer").is_none(),
+            "{member}"
+        );
+    }
+}
 
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
 const MERGE_VERSIONS_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -191,6 +234,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["AutoDetectIntros"], false);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
+    assert_eq!(intro["EnhanceChapterCredits"], true);
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");
@@ -211,6 +255,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["AutoSkipIntro"], true);
     assert_eq!(intro["AutoSkipCredits"], true);
     assert_eq!(intro["SkipButtonVisibleSeconds"], 10);
+    assert_eq!(intro["ScanTimeoutSeconds"], 900);
     assert_eq!(
         intro["ScanCredits"], true,
         "a member left out keeps its default"

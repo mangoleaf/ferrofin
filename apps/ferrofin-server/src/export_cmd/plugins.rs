@@ -105,10 +105,12 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
 /// and the `12.0` (`e29a760`) settings ported so far, in its order
-/// (`UseSettledSeasonChromaprintConsensus`,
+/// (`ScanTimeoutSeconds` (`6e0cb17`), `UseSettledSeasonChromaprintConsensus`,
 /// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
 /// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
-/// settings and `UseHardwareDecoding`); `CacheFingerprints`, which `12.0`
+/// settings, `UseHardwareDecoding`, `UseLegacyBlackFrameAnalyzer` (`300a240`)
+/// for `UseAlternativeBlackFrameAnalyzer`, and `EnhanceChapterCredits`
+/// (`a3428a9`) where `12.0` declares it); `CacheFingerprints`, which `12.0`
 /// removed (PR 966), is not written.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
@@ -122,8 +124,9 @@ const INTRO_SKIPPER: &[&str] = &[
     "SettledSeasonDelayHours",
     "AnalyzeSeasonZero",
     "PreferChromaprint",
+    "EnhanceChapterCredits",
     "CacheCompressionLevel",
-    "UseAlternativeBlackFrameAnalyzer",
+    "UseLegacyBlackFrameAnalyzer",
     "RefineCreditsBoundary",
     "DetectNonBlackCredits",
     "UpdateMediaSegments",
@@ -184,6 +187,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "SilenceDetectionMinimumDuration",
     "MaxParallelism",
     "ProcessThreads",
+    "ScanTimeoutSeconds",
     "ProcessPriority",
     "UseHardwareDecoding",
     "UseFileTransformationPlugin",
