@@ -157,7 +157,24 @@ compare with.
     duration, and walks back up to 15 s for a second that is not black
     (12.0's form of `10.11` PR 890: `aba9322`, `a04c1e3`, `891c422`). A card
     run breaks on the same 20 s gap as a black run (`ab919e3` PR 1155) as the
-    keyframe analyzer already had it;
+    keyframe analyzer already had it. The comparison is told each episode's
+    hard boundaries: the longest credits region takes in the regions of other
+    alignments that lie before it in both episodes, or after it in both,
+    within the combiner's 20 s merge gap and the mode's maximum, unless that
+    would move its start back across a boundary (`WithinMergeGap`,
+    `SameCap`), so a styled end-title sequence a few seconds longer in one
+    episode joins the roll after it; and a Chromaprint candidate starts on
+    the black it opens on, one `blackdetect` probe at the configured black
+    threshold and minimum over the 20 s before it, pieces within 1 s counted
+    as one, a black from the probe's start or across a boundary moving
+    nothing (`4985fa6` PR 1150, the producers' side of `54d4aa1` PR 1154);
+  - every open episode is compared with all the episodes numbered next to it,
+    cached or not, unnumbered ones counting as 0, so an episode without a
+    credits chapter among chapter-settled siblings (whose prints are neither
+    extracted nor cached) is no longer compared only with another open
+    episode far away (`76e0241` PR 1179). It holds for every Chromaprint
+    mode, as upstream's `FindCandidatesAsync` is shared, and adds no hash
+    token;
   - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
     deletes automatic segments only and keeps what a user entered (PR 1091); a
     mode erase empties the mode's analysed lists with its segments, so the next
@@ -252,9 +269,7 @@ compare with.
     after it, each stored by `12.0` where Ferrofin keeps the first. TODO:
     store every part once the store keeps several automatic segments per
     mode (12.0's plural segment store; an open owner question).
-  - **Credits pass, not yet:** the Chromaprint start moved back onto the black
-    it opens on and the comparison told each episode's hard boundaries
-    (`4985fa6` PR 1150, gl-2118), card credits clipped before a preview
+  - **Credits pass, not yet:** card credits clipped before a preview
     chapter and the preview boundary votes (`5a44fcc` PR 1180, gl-2127), the
     settled-season consensus (`28907c5` PR 1099, gl-2120) and chapter-sourced
     ends kept on the mark (`8b861eb` PR 1118, gl-2121: a chapter part is not
@@ -267,6 +282,8 @@ compare with.
     is logged at debug, the pass warns once with the first write or
     adjustment error, and the season's warning counts the episodes
     (upstream: a warning or an error per episode, LOGGING.md's volume rule).
+    A failed black probe before a Chromaprint start, which keeps the start,
+    is logged at debug too (upstream: a warning per episode).
     A chapter result the store refuses whole (credits over the stored intro)
     settles the episode like any refused result, its standing rows kept
     (upstream leaves it open for the next pass).

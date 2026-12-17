@@ -1,8 +1,8 @@
 //! The credits pass — port of the plugin's `Analyzers/Credits/CreditsPass`
 //! (intro-skipper `12.0` `e29a760`: `a3428a9` PR 958, `bd9ef27` PR 976,
 //! the `CreditsPass` side of `ff17746` PR 969 and `751d620` PR 1036,
-//! `d99ae2e` PR 1080, `c0ce71d` PR 1096, `f9762a6` PR 1116, `b3dd810`
-//! PR 1153, `54d4aa1` PR 1154).
+//! `d99ae2e` PR 1080, `c0ce71d` PR 1096, `f9762a6` PR 1116, `4985fa6`
+//! PR 1150, `b3dd810` PR 1153, `54d4aa1` PR 1154, `76e0241` PR 1179).
 //!
 //! Credits do not run the first-wins chain the other modes run: they come in
 //! parts that different evidence finds (a styled section only shared audio
@@ -14,16 +14,17 @@
 //! candidate among the keyframe analyzer's (or the legacy analyzer's) and the
 //! season-wide Chromaprint comparison's. A failed analyzer costs its episode
 //! its candidate, not the pass; a failed keyframe scan never replaces
-//! standing credits.
+//! standing credits. The comparison is told each episode's hard boundaries,
+//! so a region joined across alignments never starts before a credits
+//! chapter's end it did not start before, and a Chromaprint candidate starts
+//! on the black it opens on, under the same rule.
 //!
 //! Not here yet, each with the phase that ports it: storing every part (the
 //! store keeps one automatic credits segment per episode, so the earliest
 //! valid part the store admits is stored; a store that keeps several is the
-//! owner's open question), the Chromaprint start moved onto the
-//! black it opens on and the comparison told the hard boundaries (`4985fa6`,
-//! gl-2118), card credits clipped before a preview chapter and the preview
-//! boundary votes (`5a44fcc`, gl-2127), the settled-season consensus
-//! (`28907c5`, gl-2120), and a chapter-sourced end kept on its mark
+//! owner's open question), card credits clipped before a preview chapter and
+//! the preview boundary votes (`5a44fcc`, gl-2127), the settled-season
+//! consensus (`28907c5`, gl-2120), and a chapter-sourced end kept on its mark
 //! (`8b861eb`, gl-2121).
 
 use std::collections::{HashMap, HashSet};
@@ -45,13 +46,23 @@ use crate::fingerprint::Fingerprinter;
 
 const MODE: Mode = Mode::Credits;
 
-/// `ChapterCredits`: an episode's credits chapter matches and whether they
-/// settle it without combined detection.
+/// `ChapterCredits`: an episode's credits chapter matches, whether they
+/// settle it without combined detection, and the hard boundaries they draw
+/// ([`credits_combiner::hard_boundaries`]).
 #[derive(Debug, Clone, Default)]
 struct ChapterCredits {
     matches: Vec<(f64, f64)>,
     settles: bool,
+    hard_boundaries: Vec<f64>,
 }
+
+/// `BlackBeforeLookBackSeconds`: how far before a Chromaprint start the black
+/// it opens on may begin.
+const BLACK_BEFORE_LOOK_BACK_SECONDS: f64 = 20.0;
+
+/// `BlackBeforeToleranceSeconds`: how far from that start the black may end,
+/// and how close two of its pieces count as one.
+const BLACK_BEFORE_TOLERANCE_SECONDS: f64 = 1.0;
 
 /// The keyframe detector of a season (`CreateKeyframeDetector`): the
 /// keyframe analyzer, or the legacy black-frame analyzer under its toggle,
@@ -88,13 +99,15 @@ fn chapter_credits(
     let Some(end) = matches.iter().map(|(_, end)| *end).max_by(f64::total_cmp) else {
         return ChapterCredits::default();
     };
+    let window_end = credits_window_end(entry);
+    let hard_boundaries = credits_combiner::hard_boundaries(&matches, window_end);
     if config.enhance_chapter_credits {
         return ChapterCredits {
             matches,
             settles: false,
+            hard_boundaries,
         };
     }
-    let window_end = credits_window_end(entry);
     let story_end = chapters
         .first_preview_start(entry, of_item, end)
         .unwrap_or(window_end)
@@ -102,6 +115,7 @@ fn chapter_credits(
     ChapterCredits {
         matches,
         settles: story_end - end < f64::from(config.minimum_credits_duration),
+        hard_boundaries,
     }
 }
 
@@ -194,8 +208,9 @@ impl DetectSegmentsTask {
         // whole season then takes part, a chapter-settled episode as a
         // reference for its siblings.
         let (shared, print_failures) = match fingerprinter {
-            Some(fingerprinter) if pending.iter().any(|i| !chapter_handled.contains(i)) => {
-                self.shared_credits(items, config, fingerprinter).await
+            Some(prints) if pending.iter().any(|i| !chapter_handled.contains(i)) => {
+                let found = chapters.as_ref().map(|c| (c, &mut found_chapters));
+                self.shared_credits(items, config, prints, found).await
             }
             _ => (HashMap::new(), HashSet::new()),
         };
@@ -292,7 +307,8 @@ impl DetectSegmentsTask {
 
     /// The season-wide Chromaprint comparison's candidate per episode
     /// (`FindCandidatesAsync`), and the episodes it was to analyse whose
-    /// print failed. When the comparison fails as a whole, every episode
+    /// print failed. With `chapters`, the comparison is told each episode's
+    /// hard boundaries. When the comparison fails as a whole, every episode
     /// still needing credits counts as failed: the other analyzers still
     /// write what they find, and one they find nothing for stays retriable.
     async fn shared_credits(
@@ -300,9 +316,14 @@ impl DetectSegmentsTask {
         items: &[Item],
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
+        chapters: Option<(&CreditsChapters<'_>, &mut HashMap<Uuid, ChapterCredits>)>,
     ) -> (HashMap<usize, (f64, f64)>, HashSet<usize>) {
+        let boundaries = match chapters {
+            Some((chapters, found)) => self.print_boundaries(items, chapters, found, config).await,
+            None => HashMap::new(),
+        };
         match self
-            .chromaprint_matches(items, MODE, config, fingerprinter)
+            .chromaprint_matches(items, MODE, config, fingerprinter, &boundaries)
             .await
         {
             Ok((found, failures)) => (
@@ -322,6 +343,30 @@ impl DetectSegmentsTask {
                 )
             }
         }
+    }
+
+    /// Each item's hard boundaries on its print's clock, for the comparison:
+    /// a region that joins one before a chapter's end would be capped there
+    /// and lose what lies after it.
+    async fn print_boundaries(
+        &self,
+        items: &[Item],
+        chapters: &CreditsChapters<'_>,
+        found: &mut HashMap<Uuid, ChapterCredits>,
+        config: &IntroSkipperConfig,
+    ) -> HashMap<usize, Vec<f64>> {
+        let mut boundaries = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            let credits = self
+                .chapter_credits_of(found, chapters, &item.entry, config)
+                .await;
+            let offset = item.entry.credits_fingerprint_start;
+            boundaries.insert(
+                i,
+                credits.hard_boundaries.iter().map(|b| b - offset).collect(),
+            );
+        }
+        boundaries
     }
 
     /// The episode's [`ChapterCredits`], found once per pass.
@@ -363,6 +408,7 @@ impl DetectSegmentsTask {
             return Ok(());
         }
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut boundaries = Vec::new();
         if let Some(chapters) = episode.chapters {
             let credits = self
                 .chapter_credits_of(found_chapters, chapters, &item.entry, config)
@@ -378,6 +424,7 @@ impl DetectSegmentsTask {
                     .iter()
                     .map(|range| (*range, Source::Chapter)),
             );
+            boundaries = credits.hard_boundaries;
         }
         let mut analyzer_failed = episode.analyzer_failed;
         // The whole credits window, every time: black and card credits can
@@ -404,8 +451,13 @@ impl DetectSegmentsTask {
                 }
             }
         }
-        if let Some(shared) = episode.shared {
-            candidates.push((shared, Source::Chromaprint));
+        // After the keyframe scan, so a scan that keeps the standing credits
+        // costs no probe.
+        if let Some((start, end)) = episode.shared {
+            let start = self
+                .start_on_black_before(&item.entry, start, &boundaries, config)
+                .await;
+            candidates.push(((start, end), Source::Chromaprint));
         }
         let parts = credits_combiner::combine(
             &candidates,
@@ -432,6 +484,79 @@ impl DetectSegmentsTask {
                 .map(|credits| (credits, Source::BlackFrame))
                 .into_iter()
                 .collect()),
+        }
+    }
+
+    /// `StartOnBlackBeforeAsync` (`4985fa6` PR 1150, `54d4aa1` PR 1154): a
+    /// Chromaprint credits candidate's start moved back to the black it opens
+    /// on. Shared end titles often follow a cut to black that still carries
+    /// each episode's own story sound, so the shared audio, and the match,
+    /// starts only as the black ends. One `blackdetect` probe, at the
+    /// configured black threshold and minimum, covers the look-back before
+    /// the start; the start moves to the beginning of the black that ends
+    /// within the tolerance of it, pieces within the tolerance of each other
+    /// counted as one black. A black that begins within the tolerance of
+    /// where the probe begins may have begun earlier, so it moves nothing,
+    /// and neither does a failed probe or a black that would change the hard
+    /// boundary the combiner caps the candidate at ([`credits_combiner::same_cap`]).
+    async fn start_on_black_before(
+        &self,
+        entry: &QueuedEpisode,
+        start: f64,
+        boundaries: &[f64],
+        config: &IntroSkipperConfig,
+    ) -> f64 {
+        let probe = (
+            (start - BLACK_BEFORE_LOOK_BACK_SECONDS).max(entry.credits_fingerprint_start),
+            start + BLACK_BEFORE_TOLERANCE_SECONDS,
+        );
+        let intervals = match self
+            .black_intervals(
+                entry,
+                probe,
+                (
+                    config.black_frame_threshold,
+                    config.black_frame_minimum_percentage,
+                ),
+                config,
+            )
+            .await
+        {
+            Ok(intervals) => intervals,
+            Err(err) => {
+                tracing::debug!(%err, item = entry.name, "intro skipper: the black probe before the Chromaprint credits failed; keeping their start{}", timeout_hint(&err));
+                return start;
+            }
+        };
+        // Relative to the credits window; a title fading in can split one
+        // black into pieces a few frames apart, walked back as one.
+        let offset = entry.credits_fingerprint_start;
+        let mut blacks: Vec<(f64, f64)> = intervals
+            .iter()
+            .map(|i| (i.start + offset, i.end + offset))
+            .filter(|(black_start, _)| *black_start < start)
+            .collect();
+        blacks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut reach = start - BLACK_BEFORE_TOLERANCE_SECONDS;
+        let mut black = None;
+        for (black_start, black_end) in blacks {
+            if black_end < reach {
+                break;
+            }
+            black = Some(black_start);
+            reach = black_start - BLACK_BEFORE_TOLERANCE_SECONDS;
+        }
+        // A seek lands blackdetect's first frame a frame or more after the
+        // probe start, so a black reported that close to it was already
+        // running when the probe began.
+        match black {
+            Some(black)
+                if black >= probe.0 + BLACK_BEFORE_TOLERANCE_SECONDS
+                    && credits_combiner::same_cap(boundaries, black, start) =>
+            {
+                black
+            }
+            _ => start,
         }
     }
 
@@ -562,7 +687,9 @@ mod tests {
     use crate::intro_skipper::keyframe_scan::tests::keyframes;
     use crate::intro_skipper::keyframe_scan::tests::visuals::BLACK;
     use crate::intro_skipper::queue::Category;
-    use crate::intro_skipper::tests::{EP_A, EP_B, FakeChapters, SEASON, TWO_EPISODES, harness};
+    use crate::intro_skipper::tests::{
+        ChaptersByItem, EP_A, EP_B, FakeChapters, SEASON, TWO_EPISODES, harness, numbered_harness,
+    };
 
     /// `TestCreditsPass`'s episode: 1000 s, its credits window the last 450.
     fn episode(window_end: f64) -> QueuedEpisode {
@@ -690,6 +817,9 @@ mod tests {
     /// Only the credits mode, with the fingerprints not cached.
     const CREDITS_ONLY: &str = r#"{"ScanIntroduction":false,"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false,"CacheFingerprints":false}"#;
 
+    /// A harness season's `(id, path, duration)` episodes.
+    type Episodes<'a> = &'a [(Uuid, &'a str, f64)];
+
     /// The pass through the task over [`harness`]'s two 1800 s episodes
     /// (credits window from 1350): `chapters` for each, a keyframe scan of
     /// `pages`, and Chromaprint when `chromaprint`.
@@ -707,13 +837,36 @@ mod tests {
             ffmpeg: FakeFfmpeg,
         ) -> Self {
             let h = harness(&TWO_EPISODES, true, config, chromaprint).await;
+            Self::over(h, chromaprint, Arc::new(FakeChapters(chapters)), ffmpeg)
+        }
+
+        /// A season of `episodes`, numbered by `numbers`, with each item's
+        /// own chapters and the prints of `prints`.
+        async fn of(
+            (config, episodes, numbers): (&str, Episodes<'_>, &[i64]),
+            chapters: ChaptersByItem,
+            prints: &Arc<Prints>,
+            ffmpeg: FakeFfmpeg,
+        ) -> Self {
+            let h = numbered_harness(episodes, numbers, true, config, true).await;
+            let mut season = Self::over(h, true, Arc::new(chapters), ffmpeg);
+            season.task.fingerprinter = Some(Arc::clone(prints) as Arc<dyn Fingerprinter>);
+            season
+        }
+
+        fn over(
+            h: crate::intro_skipper::tests::Harness,
+            chromaprint: bool,
+            chapters: Arc<dyn ferrofin_traits::chapters::ChapterManager>,
+            ffmpeg: FakeFfmpeg,
+        ) -> Self {
             let ffmpeg = Arc::new(FakeFfmpeg {
                 chromaprint,
                 ..ffmpeg
             });
             let task = DetectSegmentsTask {
                 ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
-                chapters: Arc::new(FakeChapters(chapters)),
+                chapters,
                 ..h.task.clone()
             };
             Self { task, ffmpeg, h }
@@ -1211,5 +1364,362 @@ mod tests {
         let states = h.task.actions.season_states(SEASON).await.expect("states");
         assert!(states[&MODE].episode_ids.is_empty());
         assert!(states[&Mode::Recap].episode_ids.is_empty());
+    }
+
+    /// `TestCreditsPass`'s shared audio: from this point of the credits
+    /// window's print to its `last`.
+    const SHARED_AUDIO_FIRST_POINT: u32 = 1600;
+    const DEFAULT_SHARED_AUDIO_LAST_POINT: u32 = 3499;
+    /// Where the styled titles start in the first episode's print.
+    const TITLES_FIRST_POINT: u32 = 1300;
+
+    /// The file time of a point of a credits print (the window starts at 1350).
+    fn point_time(point: u32) -> f64 {
+        1350.0 + f64::from(point) * ferrofin_chromaprint::SAMPLE_DURATION
+    }
+
+    /// `SharedAudioFingerprint`: 3600 points sharing the region from
+    /// [`SHARED_AUDIO_FIRST_POINT`] to `last` in every episode; outside it the
+    /// audio of two distinct keys differs in at least eight bits.
+    fn shared_audio(key: u32, last: u32) -> Vec<u32> {
+        let mask = 0x1111_1111u32.wrapping_mul(key);
+        (0..3600u32)
+            .map(|i| {
+                if (SHARED_AUDIO_FIRST_POINT..=last).contains(&i) {
+                    0x4000_0000 + i * 7919
+                } else {
+                    i ^ mask
+                }
+            })
+            .collect()
+    }
+
+    /// `TitlesThenRoll`: styled titles shared at points 1300-1499 in episode
+    /// 1 and 1260-1459 in episode 2, a second alignment, before the shared
+    /// roll.
+    #[allow(clippy::unnecessary_wraps)] // a `Prints` print
+    fn titles_then_roll(key: u32) -> Result<Vec<u32>, ProcessError> {
+        let mut points = shared_audio(key, DEFAULT_SHARED_AUDIO_LAST_POINT);
+        let titles = if key == 1 {
+            TITLES_FIRST_POINT
+        } else {
+            TITLES_FIRST_POINT - 40
+        };
+        for k in 0..200 {
+            points[(titles + k) as usize] = 0x5000_0000 + k * 104_729;
+        }
+        Ok(points)
+    }
+
+    /// The default shared audio, keyed by episode.
+    #[allow(clippy::unnecessary_wraps)] // a `Prints` print
+    fn shared_roll(key: u32) -> Result<Vec<u32>, ProcessError> {
+        Ok(shared_audio(key, DEFAULT_SHARED_AUDIO_LAST_POINT))
+    }
+
+    /// Prints by the number in a file's name (`s01e05.mkv` is 5), each
+    /// number logged as it is fingerprinted.
+    struct Prints {
+        print: fn(u32) -> Result<Vec<u32>, ProcessError>,
+        log: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl Prints {
+        fn new(print: fn(u32) -> Result<Vec<u32>, ProcessError>) -> Arc<Self> {
+            Arc::new(Self {
+                print,
+                log: std::sync::Mutex::default(),
+            })
+        }
+
+        /// The fingerprinted numbers, sorted.
+        fn fingerprinted(&self) -> Vec<u32> {
+            let mut log = self.log.lock().expect("log").clone();
+            log.sort_unstable();
+            log
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Fingerprinter for Prints {
+        async fn fingerprint(
+            &self,
+            path: &str,
+            _start: f64,
+            _end: f64,
+            _options: crate::ffmpeg::ProcessOptions,
+        ) -> Result<Vec<u32>, ProcessError> {
+            let key = path
+                .rsplit_once('e')
+                .and_then(|(_, n)| n.trim_end_matches(".mkv").parse().ok())
+                .expect("a numbered file");
+            self.log.lock().expect("log").push(key);
+            (self.print)(key)
+        }
+    }
+
+    /// The one credits start stored for `id`.
+    async fn credits_start(season: &Season, id: Uuid) -> f64 {
+        let credits = season.credits(id).await;
+        assert_eq!(credits.len(), 1, "{credits:?}");
+        credits[0].0
+    }
+
+    /// `EachOpenEpisode_IsComparedWithItsNumberedNeighbours` (`76e0241`,
+    /// found on Frieren season 2): a credits chapter to the end settles
+    /// episodes 1, 5, 7 and 9, whose prints are neither extracted nor
+    /// cached. Episode 6 has no chapters and shares its ending audio with its
+    /// neighbours; the finale, 10, has story after its credits chapter, so it
+    /// stays open too, and shares nothing. Each open episode brings in its
+    /// numbered neighbours: compared only with the finale, episode 6 would
+    /// get no credits. Episode 1 is no one's neighbour and is not
+    /// fingerprinted.
+    #[tokio::test]
+    async fn each_open_episode_is_compared_with_its_numbered_neighbours() {
+        let numbers: [i64; 6] = [1, 5, 6, 7, 9, 10];
+        let paths = numbers.map(|n| format!("/media/s01e{n:02}.mkv"));
+        let episodes: Vec<(Uuid, &str, f64)> = numbers
+            .iter()
+            .zip(&paths)
+            .map(|(&n, path)| {
+                (
+                    Uuid::from_u128(0xB0 + u128::from(n.unsigned_abs())),
+                    path.as_str(),
+                    1800.0,
+                )
+            })
+            .collect();
+        #[allow(clippy::cast_possible_truncation)] // whole seconds
+        let to_the_end = point_time(SHARED_AUDIO_FIRST_POINT) as i64;
+        let chapters = episodes
+            .iter()
+            .zip(numbers)
+            .filter(|(_, n)| *n != 6)
+            .map(|((id, _, _), n)| {
+                let chapters = if n == 10 {
+                    vec![("Main", 0), ("Credits", 1600), ("Epilogue", 1660)]
+                } else {
+                    vec![("Main", 0), ("Credits", to_the_end)]
+                };
+                (*id, chapters)
+            })
+            .collect();
+        let prints = Prints::new(|key| {
+            Ok(if key == 10 {
+                shared_audio(key, SHARED_AUDIO_FIRST_POINT - 1)
+            } else {
+                shared_audio(key, DEFAULT_SHARED_AUDIO_LAST_POINT)
+            })
+        });
+        let season = Season::of(
+            (CREDITS_ONLY, &episodes, &numbers),
+            ChaptersByItem(chapters),
+            &prints,
+            FakeFfmpeg::default(),
+        )
+        .await;
+        season.run().await;
+        let start = credits_start(&season, episodes[2].0).await;
+        assert!(
+            (start - point_time(SHARED_AUDIO_FIRST_POINT)).abs() < 0.5,
+            "{start}"
+        );
+        assert_eq!(prints.fingerprinted(), [5, 6, 7, 9, 10]);
+    }
+
+    /// `LoneOpenEpisode_IsComparedWithAllItsNumberedNeighbours`: specials
+    /// without numbers all count as 0, so each is the others' neighbour. A
+    /// credits chapter to the end settles three of them; the fourth has no
+    /// chapters and is the only open episode. Every neighbour is compared,
+    /// not just the first two: those fail to fingerprint here, and the third
+    /// is the only reference left.
+    #[tokio::test]
+    async fn a_lone_open_episode_is_compared_with_all_its_numbered_neighbours() {
+        let paths = [1, 2, 3, 4].map(|n| format!("/media/s00e{n:02}.mkv"));
+        let episodes: Vec<(Uuid, &str, f64)> = paths
+            .iter()
+            .zip(0xC1u128..)
+            .map(|(path, id)| (Uuid::from_u128(id), path.as_str(), 1800.0))
+            .collect();
+        #[allow(clippy::cast_possible_truncation)] // whole seconds
+        let to_the_end = point_time(SHARED_AUDIO_FIRST_POINT) as i64;
+        let chapters = episodes[..3]
+            .iter()
+            .map(|(id, _, _)| (*id, vec![("Main", 0), ("Credits", to_the_end)]))
+            .collect();
+        let prints = Prints::new(|key| {
+            if key <= 2 {
+                Err(ProcessError::Failed("no audio".to_owned()))
+            } else {
+                shared_roll(key)
+            }
+        });
+        let season = Season::of(
+            (CREDITS_ONLY, &episodes, &[0, 0, 0, 0]),
+            ChaptersByItem(chapters),
+            &prints,
+            FakeFfmpeg::default(),
+        )
+        .await;
+        season.run().await;
+        assert_eq!(prints.fingerprinted(), [1, 2, 3, 4]);
+        let start = credits_start(&season, episodes[3].0).await;
+        assert!(
+            (start - point_time(SHARED_AUDIO_FIRST_POINT)).abs() < 0.5,
+            "{start}"
+        );
+    }
+
+    /// `TitlesOnAnotherAlignment_JoinTheRoll` (`4985fa6`): the titles match
+    /// on another alignment than the roll, 12 s and 17 s before it, and join
+    /// it.
+    #[tokio::test]
+    async fn titles_on_another_alignment_join_the_roll() {
+        let season = Season::of(
+            (CREDITS_ONLY, &TWO_EPISODES, &[1, 2]),
+            ChaptersByItem(HashMap::new()),
+            &Prints::new(titles_then_roll),
+            FakeFfmpeg::default(),
+        )
+        .await;
+        season.run().await;
+        for (id, titles) in [(EP_A, TITLES_FIRST_POINT), (EP_B, TITLES_FIRST_POINT - 40)] {
+            let start = credits_start(&season, id).await;
+            assert!((start - point_time(titles)).abs() < 0.5, "{start}");
+        }
+    }
+
+    /// `TitlesOnAnotherAlignment_NeverJoinAcrossASettledSiblingsChapterEnd`
+    /// (`b3dd810`), and the sibling's side of
+    /// `TitlesOnAnotherAlignment_NeverJoinTheRollAcrossAChapterEnd`: the
+    /// first episode's credits chapter ends between the titles and the roll,
+    /// so joined, its region would start before that end and lose the roll.
+    /// The join is refused for both episodes, in the first pass and again
+    /// once the first is settled and only its cached print takes part.
+    #[tokio::test]
+    async fn titles_never_join_the_roll_across_a_siblings_chapter_end() {
+        #[allow(clippy::cast_possible_truncation)] // whole seconds
+        let boundary = point_time(1550) as i64;
+        let chapters = HashMap::from([(
+            EP_A,
+            vec![("Main", 0), ("Ending", 1500), ("Preview", boundary)],
+        )]);
+        // Prints cached, so the settled episode is compared by its print.
+        let cached = r#"{"ScanIntroduction":false,"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false}"#;
+        let season = Season::of(
+            (cached, &TWO_EPISODES, &[1, 2]),
+            ChaptersByItem(chapters),
+            &Prints::new(titles_then_roll),
+            FakeFfmpeg::default(),
+        )
+        .await;
+        let roll = point_time(SHARED_AUDIO_FIRST_POINT);
+        season.run().await;
+        assert!((credits_start(&season, EP_B).await - roll).abs() < 0.5);
+        season
+            .task
+            .actions
+            .forget_items(&[EP_B])
+            .await
+            .expect("reopen");
+        season.run().await;
+        assert!((credits_start(&season, EP_B).await - roll).abs() < 0.5);
+    }
+
+    /// `ChromaprintCredits_StartOnTheBlackTheyOpenOn` (`4985fa6`): blacks
+    /// given as `(start, end)` offsets from the shared audio's start; the
+    /// probe reads the 20 s before it.
+    #[rstest::rstest]
+    #[case::a_black_split_by_a_fade_in_walks_back_as_one(&[-3.0, -0.4, -0.3, 0.2], -3.0)]
+    #[case::a_black_ending_over_1_s_before_moves_nothing(&[-4.0, -1.5], 0.0)]
+    #[case::a_black_from_the_probes_start(&[-20.0, -0.5], 0.0)]
+    #[case::a_piece_over_1_s_before_the_next_is_apart(&[-6.0, -2.5, -0.5, 0.1], -0.5)]
+    #[case::a_piece_ending_over_1_s_before_joins_through_the_next(&[-5.0, -1.3, -1.2, 0.0], -5.0)]
+    #[case::a_black_a_frame_after_the_probes_start(&[-19.96, -0.5], 0.0)]
+    #[case::a_black_after_the_start_moves_nothing(&[0.3, 0.9], 0.0)]
+    #[tokio::test]
+    async fn chromaprint_credits_start_on_the_black_they_open_on(
+        #[case] blacks: &[f64],
+        #[case] offset: f64,
+    ) {
+        let start = point_time(SHARED_AUDIO_FIRST_POINT);
+        let intervals = blacks
+            .chunks(2)
+            .map(|black| crate::ffmpeg::BlackInterval {
+                start: start + black[0],
+                end: start + black[1],
+            })
+            .collect();
+        let season = Season::of(
+            (CREDITS_ONLY, &TWO_EPISODES, &[1, 2]),
+            ChaptersByItem(HashMap::new()),
+            &Prints::new(shared_roll),
+            FakeFfmpeg {
+                intervals,
+                ..FakeFfmpeg::default()
+            },
+        )
+        .await;
+        season.run().await;
+        for id in [EP_A, EP_B] {
+            let found = credits_start(&season, id).await;
+            assert!((found - (start + offset)).abs() < 0.001, "{found}");
+        }
+    }
+
+    /// `ChromaprintCredits_KeepTheirStartWhenTheBlackProbeFails`.
+    #[tokio::test]
+    async fn chromaprint_credits_keep_their_start_when_the_black_probe_fails() {
+        let season = Season::of(
+            (CREDITS_ONLY, &TWO_EPISODES, &[1, 2]),
+            ChaptersByItem(HashMap::new()),
+            &Prints::new(shared_roll),
+            FakeFfmpeg {
+                fail_intervals: true,
+                ..FakeFfmpeg::default()
+            },
+        )
+        .await;
+        season.run().await;
+        for id in [EP_A, EP_B] {
+            let found = credits_start(&season, id).await;
+            assert!((found - point_time(SHARED_AUDIO_FIRST_POINT)).abs() < 0.001);
+        }
+    }
+
+    /// `ChromaprintCredits_StartOnTheBlackAfterAChapterEnd` (`54d4aa1`) and
+    /// `ChromaprintCredits_KeepTheirStartWhenTheBlackCrossesAChapterEnd`
+    /// (`4985fa6`), at the probe (the single-slot store keeps the chapter
+    /// part these episodes start with): a black from 4 s before a start at
+    /// 750 moves it past a chapter end 15 s before, and not across one 1 s
+    /// before, where the combiner would cap the moved candidate.
+    #[rstest::rstest]
+    #[case::after_a_chapter_end(735.0, 746.0)]
+    #[case::across_a_chapter_end(749.0, 750.0)]
+    #[tokio::test]
+    async fn a_black_start_keeps_to_chapter_ends(#[case] boundary: f64, #[case] expected: f64) {
+        let season = Season::new(
+            CREDITS_ONLY,
+            false,
+            Vec::new(),
+            FakeFfmpeg {
+                intervals: vec![crate::ffmpeg::BlackInterval {
+                    start: 746.0,
+                    end: 749.8,
+                }],
+                ..FakeFfmpeg::default()
+            },
+        )
+        .await;
+        let config = IntroSkipperConfig::default();
+        let found = season
+            .task
+            .start_on_black_before(&episode(1000.0), 750.0, &[boundary], &config)
+            .await;
+        assert_eq!(found, expected);
+        // The probe covers the 20 s before the start and 1 s after it.
+        let log = season.ffmpeg.log.lock().expect("log");
+        let probe = log.iter().find(|c| c.0 == "intervals").expect("a probe");
+        assert_eq!((probe.2, probe.3), (730.0, 751.0));
     }
 }

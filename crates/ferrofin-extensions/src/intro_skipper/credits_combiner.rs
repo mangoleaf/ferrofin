@@ -15,9 +15,9 @@
 //! with a chapter or Chromaprint candidate stays, and so does the latest.
 //! A credits chapter's end is an authored credits-to-content boundary (a
 //! hard boundary): no candidate extends or merges across it, and a keyframe
-//! or Chromaprint candidate reaching past it is capped there. `SameCap`,
-//! which upstream's producers that move a Chromaprint start ask, comes with
-//! those producers (gl-2118).
+//! or Chromaprint candidate reaching past it is capped there. A producer
+//! that grows or moves a candidate before it is combined asks
+//! [`within_merge_gap`] and [`same_cap`], the tests `combine` runs.
 
 /// Where a credits candidate came from (`SegmentSource`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,9 +114,19 @@ pub(super) fn combine(
 }
 
 /// `WithinMergeGap`: whether a candidate starting at `start` lies within the
-/// merge gap of one ending at `end`, overlap included.
-fn within_merge_gap(end: f64, start: f64) -> bool {
+/// merge gap of one ending at `end`, overlap included, so that [`combine`]
+/// merges the two unless a hard boundary lies between them.
+pub(super) fn within_merge_gap(end: f64, start: f64) -> bool {
     start <= end + MERGE_GAP_SECONDS
+}
+
+/// `SameCap`: whether [`combine`] caps a non-chapter candidate at the same
+/// hard boundary, or at none, whether it starts at `start` or at
+/// `other_start`. A producer that moves a start back asks it: a different
+/// cap is a boundary between the two starts, and the moved candidate would
+/// be capped there and lose what lies after it.
+pub(super) fn same_cap(boundaries: &[f64], start: f64, other_start: f64) -> bool {
+    cap(boundaries, start) == cap(boundaries, other_start)
 }
 
 /// `HardBoundaries`: the authored credits-to-content boundaries `combine`
@@ -482,5 +492,24 @@ mod tests {
         ]);
         assert_eq!(result, [((351.0, 420.0), Source::BlackFrame)]);
         assert_eq!(combine_all(&[]), Vec::<Candidate>::new());
+    }
+
+    /// `SameCap`: two starts are capped alike unless a boundary lies more
+    /// than the tolerance after the earlier one and not more after the later.
+    #[rstest::rstest]
+    #[case::no_boundary(&[], 100.0, 140.0, true)]
+    #[case::a_boundary_after_both(&[200.0], 100.0, 140.0, true)]
+    #[case::a_boundary_before_both(&[90.0], 100.0, 140.0, true)]
+    #[case::a_boundary_between(&[120.0], 100.0, 140.0, false)]
+    #[case::within_the_tolerance_of_the_later(&[140.4], 100.0, 140.0, false)]
+    #[case::within_the_tolerance_of_the_earlier(&[100.4], 100.0, 140.0, true)]
+    fn same_cap_compares_the_caps_combine_applies(
+        #[case] boundaries: &[f64],
+        #[case] start: f64,
+        #[case] other_start: f64,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(same_cap(boundaries, start, other_start), expected);
+        assert_eq!(same_cap(boundaries, other_start, start), expected);
     }
 }

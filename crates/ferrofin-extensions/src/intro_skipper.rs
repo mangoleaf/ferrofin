@@ -1916,9 +1916,28 @@ mod tests {
     }
 
     /// Builds the task over an in-memory database seeded with `episodes`
-    /// (`(id, path, duration_secs)`), all in one season.
+    /// (`(id, path, duration_secs)`), all in one season, numbered from 1.
     pub(super) async fn harness(
         episodes: &[(Uuid, &str, f64)],
+        plugin_enabled: bool,
+        config: &str,
+        with_fingerprinter: bool,
+    ) -> Harness {
+        let numbers: Vec<i64> = (1..).take(episodes.len()).collect();
+        numbered_harness(
+            episodes,
+            &numbers,
+            plugin_enabled,
+            config,
+            with_fingerprinter,
+        )
+        .await
+    }
+
+    /// [`harness`] with each episode's number given.
+    pub(super) async fn numbered_harness(
+        episodes: &[(Uuid, &str, f64)],
+        numbers: &[i64],
         plugin_enabled: bool,
         config: &str,
         with_fingerprinter: bool,
@@ -1959,7 +1978,7 @@ mod tests {
             .expect("stored type name");
         let rows: Vec<BaseItemEntity> = episodes
             .iter()
-            .zip(1..)
+            .zip(numbers.iter().copied())
             .map(|((id, path, secs), index)| BaseItemEntity {
                 id: guid_to_db(*id),
                 type_: type_name.to_owned(),
@@ -2992,10 +3011,10 @@ mod tests {
         // the window around the matched end, with the configured noise and
         // process settings.
         let log = ffmpeg.log.lock().expect("log").clone();
-        // The credits' keyframe scans are not the snaps'.
+        // The credits' keyframe scans and black probe are not the snaps'.
         let log: Vec<_> = log
             .into_iter()
-            .filter(|c| c.0 != "blackframe" && c.0 != "pages")
+            .filter(|c| !matches!(c.0, "blackframe" | "pages" | "intervals"))
             .collect();
         assert_eq!(log.len(), 8, "{log:?}");
         let intro_calls: Vec<_> = log.iter().filter(|c| c.2 < 100.0).collect();
@@ -3068,6 +3087,40 @@ mod tests {
 
     /// The same named chapters for every item.
     pub(super) struct FakeChapters(pub(super) Vec<(&'static str, i64)>);
+
+    /// Named chapters per item; none for an item not listed.
+    pub(super) struct ChaptersByItem(pub(super) HashMap<Uuid, Vec<(&'static str, i64)>>);
+
+    #[async_trait]
+    impl ferrofin_traits::chapters::ChapterManager for ChaptersByItem {
+        async fn supports(&self, _item_id: Uuid) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn save_chapters(
+            &self,
+            _item_id: Uuid,
+            _chapters: &[ferrofin_model::entities_media::ChapterInfo],
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn get_chapter(
+            &self,
+            _item_id: Uuid,
+            _index: i32,
+        ) -> Result<Option<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Ok(None)
+        }
+        async fn get_chapters(
+            &self,
+            item_id: Uuid,
+        ) -> Result<Vec<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            let named = FakeChapters(self.0.get(&item_id).cloned().unwrap_or_default());
+            named.get_chapters(item_id).await
+        }
+        async fn delete_chapter_data(&self, _item_id: Uuid) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl ferrofin_traits::chapters::ChapterManager for FakeChapters {
