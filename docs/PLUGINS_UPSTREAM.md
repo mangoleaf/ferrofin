@@ -1,8 +1,9 @@
 # Third-party plugin upstream tracking
 
 One row per Jellyfin plugin ported into Ferrofin as a compiled-in extension
-(`crates/ferrofin-extensions/`). This is the single source of truth for *which
-upstream revision each port is based on*.
+(`crates/ferrofin-extensions/`), and for OpenSubtitles, which the server registers as a
+subtitle provider (`crates/ferrofin-providers/src/opensubtitles.rs`). This is the single
+source of truth for *which upstream revision each port is based on*.
 
 Syncing with upstream: clone the upstream repo, `git log <ported rev>..HEAD`, port each
 behavioural change (or classify it as not-applicable / accepted divergence in the notes
@@ -13,7 +14,9 @@ Conventions:
   Bump it only after the delta is actually ported (or classified as
   not-applicable/accepted-divergence below).
 - Dashboard-asset pins live in `crates/ferrofin-extensions/build.rs`
-  (`*_REPO`/`*_REV` consts) and must be kept equal to **Ported rev**.
+  (`*_REPO`/`*_REV` consts) and must be kept equal to **Ported rev**. OpenSubtitles' two
+  page files have no build step and no `build.rs` pin: they are copied at **Ported rev**
+  into `crates/ferrofin-providers/assets/plugins/`, so a bump copies them again.
 
 | Plugin | Upstream repo | Ported rev | Upstream version | Status |
 |---|---|---|---|---|
@@ -22,6 +25,7 @@ Conventions:
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `49ae79e` | 12.0.1 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 | JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
+| OpenSubtitles | https://github.com/jellyfin/jellyfin-plugin-opensubtitles | `3e1ea64` | 25 | ported |
 
 Ferrofin's own extensions have no row, since they port nothing: Ferrofin Settings, and Single
 Sign-On, which is not the community SSO-Auth plugin (its own id and routes). Single Sign-On's
@@ -1575,3 +1579,69 @@ compare with.
     a line that is not a version alone. It is not a registered script, so it is not under Plugin Scripts and an
     administrator cannot switch it off apart from the box. "Web version", "Build version" and the
     API's `Version` (12.4.0) are unchanged. Upstream has none of this.
+
+### OpenSubtitles
+- Ferrofin files:
+  - the provider: `crates/ferrofin-providers/src/opensubtitles.rs` (`OpenSubtitleDownloader`,
+    `OpenSubtitlesAuthenticator`, `OpenSubtitlesApi`, `RequestHandler` and the plugin's id, name
+    and version), `opensubtitles/client_side_rate_limiter.rs` (`ClientSideRateLimitedHandler`)
+    and `opensubtitles/api_backoff.rs` (`ApiBackoff`);
+  - the settings page, `Web/opensubtitles.html` and `Web/opensubtitles.js` copied unchanged
+    into `crates/ferrofin-providers/assets/plugins/opensubtitles.{html,js}` and served as the
+    pages `opensubtitles` and `opensubtitlesjs` (`config_pages`);
+  - the registration (default settings, pages, the settings-save hook) in
+    `apps/ferrofin-server/src/state.rs`, the move of the settings stored under Ferrofin's
+    earlier id in `crates/ferrofin-core/src/plugin_manager.rs` (`move_plugin_state`), and the
+    export in `apps/ferrofin-server/src/export_cmd/plugins.rs`;
+  - the login check `POST /Jellyfin.Plugin.OpenSubtitles/ValidateLoginInfo` in
+    `crates/ferrofin-api/src/handlers/subtitles.rs`; the search and download routes are
+    Jellyfin's own, whose `handlers::VERIFIED` rows record the provider at this pin;
+  - the rate-limit policy in [`PROVIDER_RATE_LIMITING.md`](PROVIDER_RATE_LIMITING.md#opensubtitles).
+- Ported (`3e1ea64`, v25 and PR 232): the search and the download (`OpenSubtitleDownloader`),
+  the login shared by both and reused until 5 minutes before its expiry, the login backoff and
+  `CredentialsInvalid` (`OpenSubtitlesAuthenticator`), the rate limiter, its backoff and the
+  `426 Upgrade Required` latch (`ClientSideRateLimitedHandler`, `ApiBackoff`), the hash-only
+  search and the once-a-minute 429 warning, the login check, the plugin's identity
+  (`4b9ed42f-5185-48b5-9803-6ff2989014c4`, "Open Subtitles", 25.0.0.0; settings saved under
+  Ferrofin's earlier id move to it), and the settings page, which reads the configuration,
+  checks the account with `ValidateLoginInfo` and saves it with `CredentialsInvalid` cleared.
+  Upstream's `ClientSideRateLimitedHandlerTests`, `ApiBackoffTests` and `LoginInfoTests` are
+  transliterated beside the code.
+- Adoption and export: on a boot where the plugin has no `config.json` yet, an adopted
+  Jellyfin's `plugins/configurations/Jellyfin.Plugin.OpenSubtitles.xml` is imported once
+  (`Username`, `Password`; not `CredentialsInvalid`, which the first login finds again).
+  `export-jellyfin` writes all three.
+- Accepted divergences:
+  - **Ferrofin's `User-Agent`.** Every request sends `Ferrofin/<release>`; the plugin sends
+    the server's name and version and `Jellyfin-Plugin-OpenSubtitles/<version>`.
+  - **An `ApiKey` setting.** Ferrofin's configuration has an `ApiKey` member that replaces the
+    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set. The settings
+    page does not show it, and keeps it on save, since it saves the configuration it read.
+  - **The 426 messages name Ferrofin** (gl-2107). After a `426 Upgrade Required`, the failed
+    download, the login check and the log line say to update Ferrofin, which carries the
+    provider; the plugin's say to update the plugin.
+  - **Each redirect of the download link takes a place in the rate limiter's window** (gl-2107).
+    The plugin's handler sees only the final response.
+  - **The download link is checked against private addresses** (gl-1160, owner decision
+    2026-11-03), on the link and every redirect, unless `subtitle_private_http_allow` lists the
+    host ([CONFIG.md](CONFIG.md)). The plugin fetches it with a default `HttpClient`.
+  - **A refused account is marked only while the settings still name it** (gl-2106). The plugin
+    marks whatever its settings hold when the refusal comes back. **A login check that works
+    clears the mark** for the account it checked; the plugin leaves that to its settings page's
+    save, which clears it here too.
+  - **A failed `/download` reply is read** (gl-1644): its 406 count and reset time stop downloads
+    until the reset, where the plugin's `ApiResponse` reads no data from a failed reply and its
+    406 branch never runs; past the reset time, a spent session whose token expired or whose
+    quota read is refused logs in afresh; a reply with a `null` `remaining` or a `reset_time_utc`
+    that is not a date is still read. A reply that does not parse leaves its body out of the
+    message (it may hold the one-time link).
+  - **The subtitle file's bytes** (gl-1644): bytes not valid in the file's charset are handed on as
+    sent, where `ReadAsStringAsync` writes U+FFFD; UTF-32 is not read, and a declared ISO-8859-1
+    or us-ascii reads as windows-1252.
+  - **A perfect-match search without a hash logs the item id** (gl-2108), not the media path
+    (`docs/conventions/LOGGING.md`).
+  - **An absent `upload_date`** leaves the candidate's `DateCreated` out, where the plugin's
+    `DateTime` sends 0001-01-01.
+- Not yet ported, each with its fix path: with an API key and no account, a manual search still
+  searches, where the plugin's finds nothing (gl-808, owner decision); the download link is
+  fetched without the `Api-Key` header the plugin sends on it (gl-2132, owner decision).
