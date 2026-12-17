@@ -614,12 +614,20 @@ pub struct IntroSkipperConfig {
     pub enable_sponsor_block_chapter_detection: bool,
 
     // ---- FFmpeg -----------------------------------------------------------
-    /// Maximum simultaneous episode-analysis operations.
+    /// The maximum number of seasons analysed concurrently (`f0de806`).
     pub max_parallelism: i32,
-    /// ffmpeg process priority (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
+    /// The relative priority of analysis ffmpeg processes
+    /// (`Idle`/`BelowNormal`/`Normal`/`AboveNormal`/`High`/`RealTime`).
     pub process_priority: String,
-    /// ffmpeg threads (0 = auto).
+    /// The codec worker threads of each ffmpeg process; 0 lets ffmpeg choose.
+    /// It does not limit how many processes run: `MaxParallelism` does.
     pub process_threads: i32,
+    /// Decode H.264 and HEVC for the keyframe scan, the recap black-frame
+    /// scan and the black interval probe on the hardware the server's
+    /// playback uses (NVENC, VAAPI or QSV), in software while a session
+    /// transcodes video (`12.0`, `3050644`). In no hash: the scans measure
+    /// the same either way.
+    pub use_hardware_decoding: bool,
     /// Probe the audio-stream duration for credits fingerprinting.
     pub probe_audio_duration: bool,
     /// Detection-cache compression (`NoCompression`/`Fastest`/`Optimal`/`SmallestSize`).
@@ -716,6 +724,7 @@ impl Default for IntroSkipperConfig {
             max_parallelism: 2,
             process_priority: "BelowNormal".to_owned(),
             process_threads: 0,
+            use_hardware_decoding: false,
             probe_audio_duration: false,
             cache_compression_level: "Optimal".to_owned(),
             // Advanced matching
@@ -1381,7 +1390,10 @@ impl DetectSegmentsTask {
         minimum: i32,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        // Only the recap scan decodes on hardware: upstream never measured
+        // the legacy analyzer's scans there.
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding && mode == WireMode::Recap);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackFrame(mode));
         let frames = self
             .detection_cached(
@@ -1409,7 +1421,8 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(
             config,
             config_hash::Detection::BlackFrame(WireMode::Credits),
@@ -1440,7 +1453,8 @@ impl DetectSegmentsTask {
         (threshold, minimum): (i32, i32),
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::BlackInterval>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackInterval);
         let offset = entry.credits_fingerprint_start;
         let found = self
@@ -1482,7 +1496,8 @@ impl DetectSegmentsTask {
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
     ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+            .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframeVisual);
         let start = entry.credits_fingerprint_start;
         let end = if entry.credits_fingerprint_end > 0.0 {
@@ -3352,6 +3367,60 @@ mod tests {
             ffmpeg.calls.load(Ordering::SeqCst),
             1,
             "the second read is the cache's"
+        );
+    }
+
+    /// `UseHardwareDecoding` reaches the scans upstream decodes on hardware:
+    /// the keyframe scan, the black interval probe and the recap's black-frame
+    /// scan, not the credits' (the legacy analyzer's).
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn the_video_scans_ask_for_hardware_decode_as_upstream(#[case] enabled: bool) {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg::default());
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        let config = IntroSkipperConfig {
+            use_hardware_decoding: enabled,
+            ..IntroSkipperConfig::default()
+        };
+        let queued = task.queue(&config, None).await.expect("queue");
+        let entry = &queued[0].1[0];
+        task.black_frames(entry, WireMode::Recap, (0.0, 30.0), &config)
+            .await
+            .expect("recap");
+        task.black_frames(entry, WireMode::Credits, (10.0, 12.0), &config)
+            .await
+            .expect("credits");
+        task.keyframe_black_frames(entry, &config)
+            .await
+            .expect("keyframes");
+        task.keyframe_visuals(entry, &config)
+            .await
+            .expect("visuals");
+        task.black_intervals(entry, (10.0, 12.0), (32, 85), &config)
+            .await
+            .expect("intervals");
+        let asked: Vec<(&str, bool)> = ffmpeg
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .map(|call| (call.0, call.5.hardware_decoding))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("blackframe", enabled),
+                ("blackframe", false),
+                ("keyframe-blackframes", enabled),
+                ("visuals", enabled),
+                ("intervals", enabled),
+            ]
         );
     }
 

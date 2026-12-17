@@ -172,8 +172,10 @@ impl Fingerprinter for ChromaprintFingerprinter {
             // Upstream reads whatever was written; an empty or torn print is
             // the failure (with ffmpeg's own words, when it had any).
             return parse_raw_points(&out.stdout).map_err(|err| {
+                // ffmpeg quotes its input, a `.strm` item's URL (LOGGING.md).
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                format!("{err} ({}): {}", out.status, stderr.trim())
+                let stderr = ferrofin_util::source_url::redact_urls_in(stderr.trim());
+                format!("{err} ({}): {stderr}", out.status)
             });
         }
         let Some(fpcalc) = &self.fpcalc else {
@@ -248,10 +250,11 @@ fn check_status(program: &str, out: &Output) -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
     Err(format!(
         "{program} exited {}: {}",
         out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
+        ferrofin_util::source_url::redact_urls_in(stderr.trim())
     ))
 }
 
