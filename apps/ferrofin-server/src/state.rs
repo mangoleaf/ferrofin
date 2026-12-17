@@ -4289,12 +4289,6 @@ mod tests {
                 .expect("lock")
                 .push(format!("settings {plugin_id}"));
         }
-        async fn support_bundle(&self) -> String {
-            String::new()
-        }
-        fn operating_system(&self) -> String {
-            String::new()
-        }
         async fn create_or_replace_segment(
             &self,
             _segment: &ferrofin_model::media_segments::MediaSegmentDto,

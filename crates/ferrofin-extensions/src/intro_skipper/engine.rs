@@ -1120,7 +1120,13 @@ impl DetectSegmentsTask {
                     .fingerprint_cached(&item.entry, (start, end), print, fingerprinter, config)
                     .await
                     .unwrap_or_else(|err| {
-                        self.runtime.warn(super::automatic::INVALID_CHROMAPRINT_FINGERPRINT);
+                        // Upstream's FingerprintException message, never ffmpeg's
+                        // words, which name the file. shortcut: a spawn failure
+                        // reads "malformed" too; gl-2114 adds "timed out".
+                        self.runtime.record_fingerprint_failure(format!(
+                            "{}: chromaprint output was malformed",
+                            item.entry.episode_id.simple()
+                        ));
                         tracing::debug!(%err, path = item.entry.path, ?mode, "intro skipper: fingerprint failed — no segment for this window");
                         Vec::new()
                     }),
