@@ -41,8 +41,8 @@ const FILE_TRANSFORMATION_ASSETS: &[&str] = &["config.html"];
 
 /// The Merge Versions plugin repository.
 const MERGE_VERSIONS_REPO: &str = "https://github.com/danieladov/jellyfin-plugin-mergeversions.git";
-/// The pinned revision its vendored settings page is copied from (tag 12.0.0).
-const MERGE_VERSIONS_REV: &str = "e6f58d63eb600ba57a4b578e2a29cd745d7c6834";
+/// The pinned revision its vendored settings page is copied from (12.0.1 + 3).
+const MERGE_VERSIONS_REV: &str = "49ae79e668e62ef1906180f8c518aa217a297f5b";
 /// Its dashboard assets — one static page, no web build step.
 const MERGE_VERSIONS_ASSETS: &[&str] = &["configurationpage.html"];
 

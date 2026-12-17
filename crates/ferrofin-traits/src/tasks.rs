@@ -592,7 +592,7 @@ const CSHARP_TASK_TYPE_NAMES: &[(&str, &str)] = &[
         "CPBIntroSkipperCleanCache",
         "IntroSkipper.ScheduledTasks.CleanCacheTask",
     ),
-    // jellyfin-plugin-mergeversions @ e6f58d6 —
+    // jellyfin-plugin-mergeversions @ 49ae79e —
     // Jellyfin.Plugin.MergeVersions/ScheduledTasks/RefreshLibraryTask.cs.
     (
         "MergeMoviesTask",

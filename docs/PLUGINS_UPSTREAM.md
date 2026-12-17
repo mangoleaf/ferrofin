@@ -19,7 +19,7 @@ Conventions:
 |---|---|---|---|---|
 | Intro Skipper | https://github.com/intro-skipper/intro-skipper | `db09359` | 10.11/prerelease | ported |
 | File Transformation | https://github.com/IAmParadox27/jellyfin-plugin-file-transformation | `2dd4279` | 3.0.0.0 | ported |
-| Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `e6f58d6` | 12.0.0 | ported |
+| Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `49ae79e` | 12.0.1 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 | JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
 
@@ -230,35 +230,34 @@ compare with.
   Jellyfin's `plugins/configurations/Jellyfin.Plugin.MergeVersions.xml`
   (`LocationsExcluded`) is imported once
   (`crates/ferrofin-core/src/plugin_config_adoption.rs`).
-- Ported at 12.0 semantics (`e6f58d6`): provider-first episode merge key
-  (Tvdb→Tmdb→Imdb → numbers → title, case-insensitive), transitive
-  version-group expansion, existing-primary-preserving primary selection,
+- Ported at 12.0.1 semantics (`49ae79e`): every bulk merge goes through the
+  core merge behind `POST /Videos/MergeVersions` (`LibraryManager::merge_versions`,
+  playlist and collection entries rerouted to the primary) and every split
+  through the core split behind `DELETE /Videos/{itemId}/AlternateSources`, as
+  upstream calls `VideosController` since `23eee6a`; the loops run one group
+  at a time, stop between groups when the task is stopped and report progress
+  after each; the four routes require an administrator
+  (`Policies.RequiresElevation`; owner decision D1, 2026-12-16, replacing the
+  2026-10-24 decision to keep the plain `[Authorize]`). Numbers-first episode
+  merge key (`f834b34`: numbers → Tvdb→Tmdb→Imdb → title, case-insensitive);
+  a group is merged only while one member is neither a version nor has
+  versions of its own (`a2cd6b3` for episodes; the movies' filter, which the
+  plugin's own owned-version merges never tripped, now holds for them too).
   `LocationsExcluded` config + inactive-library eligibility filters, the two
-  24-hour dashboard tasks, and the vendored settings page. Routes and tasks
-  self-gate on the plugin's enabled flag (disabled → routes 404, tasks no-op).
-- Divergence PENDING OWNER DECISION: the pinned plugin (`e6f58d6`,
-  `MergeVersionsManager.cs:211-233`) writes a merge as OWNED local versions —
-  each alternate gets `OwnerId` = the primary and the primary's
-  `LocalAlternateVersions` lists it, so the save writes `ChildType` 2 rows —
-  and its split (`:282-299`) unlinks local versions too. Ferrofin writes a
-  merge as a linked version (`PrimaryVersionId` plus a `ChildType` 3 row, as
-  core `VideosController.MergeVersions` does), never merges or splits an
-  owned row, and leaves `OwnerId`/type-2 rows to the scanner, which owns the
-  files it groups (`ItemPersistenceService::sync_local_versions`). An
-  adopted database's plugin merges (owned, type 2) therefore read as local
-  versions here. The linked-child reroute is not ported.
-- Accepted divergences (do NOT "fix" during sync): Upstream's
-  `Parallel.ForEach` fire-and-forget async merges (error-dropping) run
-  sequentially in Ferrofin. The four bulk operations (the routes and both
-  daily tasks) also run one at a time: upstream has no lock, so a merge and a
-  split started together interleave their link writes; here a second call
-  waits for the first. The routes keep upstream's plain `[Authorize]` (any
-  signed-in user), unlike core `POST /Videos/MergeVersions`, which requires
-  elevation: owner decision 2026-10-24. The episode merge key is scoped to
-  the series *row* (`SeriesPresentationUniqueKey`), not the series name as upstream
-  does: a show present in two libraries (hot/cold tiers) has two series rows
-  with one name, and the name-scoped key merged episodes across them —
-  hiding each alternate from its own series' list and skewing season counts.
+  24-hour dashboard tasks, and the vendored settings page (unchanged since
+  `e6f58d6`). Routes and tasks self-gate on the plugin's enabled flag
+  (disabled → routes 404, tasks no-op).
+- Accepted divergences (do NOT "fix" during sync): The four bulk operations
+  (the routes and both daily tasks) run one at a time: upstream has no lock,
+  so a merge and a split started together interleave their link writes; here
+  a second call waits for the first. A group with fewer than two videos left
+  when it is merged (deleted since the scan read it) is skipped, where
+  upstream's run fails on the controller's `400`. The episode merge key is
+  scoped to the series *row* (`SeriesPresentationUniqueKey`), not the series
+  name as upstream does: a show present in two libraries (hot/cold tiers) has
+  two series rows with one name, and the name-scoped key merged episodes
+  across them — hiding each alternate from its own series' list and skewing
+  season counts.
   The bulk episode task self-heals links whose key no longer matches their
   primary's (unlink + regroup within the series). The key's title fallback (no
   provider id, no episode number) also carries the core resolver's version
@@ -288,13 +287,11 @@ compare with.
   the `Tmdb` id alone: the same film held in a cold (NAS) and a hot (local)
   library is two intentional entries, and merging them hid one behind the
   other. The bulk movie task self-heals existing cross-library links between
-  `Tmdb`-carrying movies, and a group's `GetAllAlternateVersions` expansion
-  drops any member it reaches outside that group's library, so a partner that
-  never reaches the scan (excluded location, inactive library) cannot be
-  re-merged through a stale pointer; such a member is unlinked only when it
-  points back into the scanned library, never when its own primary is also
-  outside (that is the other library's group, which this scan could not
-  repair). Accepted cost, deliberately not configurable: the
+  `Tmdb`-carrying movies, and before a group is merged, a merged version of
+  one of its members that sits in another library is unlinked (the core merge
+  would move it to the group's primary), so a partner that never reaches the
+  scan (excluded location, inactive library) cannot be re-merged through a
+  stale pointer. Accepted cost, deliberately not configurable: the
   separate-4K-library setup that upstream's Tmdb-only key served — one item
   offering the HD and 4K copies as versions — no longer merges, and a
   cross-library group made by hand via `POST /Videos/MergeVersions` (which
