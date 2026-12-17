@@ -14,7 +14,12 @@
         same rule with the ceiling as a higher-is-better cell (gate.toml `[ramp]`)
     gate.py scan PREVIOUS CANDIDATE [--pairs N] [--testdata DIR] [--out DIR] [--dry-run]
         the same interleaved pairs, each run `scan.py` (library-scan and adoption-migration
-        wall time and peak anon memory, B7/B8) instead of run.sh; every cell gates (D6)
+        wall time and peak anon memory, B7/B8) instead of run.sh; every cell gates (D6). The
+        report splits each run's migration wall time into the migration chain, its largest
+        migration and the rest of the boot
+    gate.py scan-aa IMAGE [--runs N] [--testdata DIR] [--out DIR] [--dry-run]
+        `scan.py` on the same image N times (default 6): the A/A noise table of the scan
+        session's four cells, as `aa` gives it for run.sh's
     gate.py endpoints PREVIOUS CANDIDATE [--pairs N] [--testdata DIR] [--out DIR] [--dry-run]
         the per-endpoint latency pass (`run.sh --only endpoints`, Ferrofin only here) interleaved the
         same way: every GET of the parity catalogue, p50/p95/p99 per run, regressed / within noise /
@@ -45,8 +50,8 @@ release its branch pins (owner decision 2026-10-25, which replaced the earlier r
 behind the latest release): a newer release is noted with the oracle in gate.json, the verdict
 JSON and the report, never refused.
 
-Each run is `run.sh --servers ferrofin --only PHASES[mode]` (below; `scan` runs `scan.py`
-instead) into SESSION_DIR/NN-a or
+Each run is `run.sh --servers ferrofin --only PHASES[mode]` (below; `scan` and `scan-aa` run
+`scan.py` instead) into SESSION_DIR/NN-a or
 NN-b. The shape pass is what makes a cell comparable: without it every cell is caveated
 for a missing phase and the change in the responses behind a cell cannot be seen.
 `ferrofin:bench` is only ever inspected by run.sh, so the driver retags it before every run,
@@ -66,6 +71,7 @@ import html
 import json
 import math
 import os
+import re
 import signal
 import statistics
 import subprocess
@@ -94,6 +100,8 @@ def gates_dir(path):
     return found.stdout.strip()
 
 
+#: The modes that run one image to measure noise, and the modes whose runs are scan.py.
+AA_MODES, SCAN_MODES = ("aa", "scan-aa"), ("scan", "scan-aa")
 PHASES = {"aa": "shape,unloaded,loaded", "ab": "shape,unloaded,loaded", "ramp": "ramp", "soak": "soak",
           "endpoints": "endpoints"}
 #: The levels whose cells can block a release; `stress` is reported, never gated (B5).
@@ -141,11 +149,43 @@ def noise_table(m, gate):
         for metric, part in (("p50" if c.gate != "memory" else "value", c), ("p95", c.sub.get("p95"))):
             if part is not None and len(part.vals) >= 2:
                 row[metric] = spread(part.vals)
-        main = row.get("p50") or row.get("value")
-        b = row["band"]
-        row["exceeds_band"] = bool(main and b and main["range_pct"] > b["relative_pct"] and main["range"] > b["absolute"])
+        row["exceeds_band"] = exceeds(row.get("p50") or row.get("value"), row["band"])
         out[key] = row
     return out
+
+
+def exceeds(main, b):
+    """Whether a `spread` spanned more than both thresholds of band `b`."""
+    return bool(main and b and main["range_pct"] > b["relative_pct"] and main["range"] > b["absolute"])
+
+
+def scan_band(key, kind, gate):
+    """A scan cell's own gate.toml band, else its row's."""
+    return (gate.get("cells") or {}).get(key) or gate.get(kind)
+
+
+def scan_noise(runs, gate):
+    """Per SCAN_CELLS cell of a scan A/A (the same image, every run), in `noise_table`'s shape:
+    the spread of each run's value, the band it is judged by, and whether the runs alone
+    spanned more than that band."""
+    out = {}
+    for key, part, field, unit, kind in SCAN_CELLS:
+        main, band = spread([r[part][field] for r in runs]), scan_band(key, kind, gate)
+        out[key] = {"kind": kind, "unit": unit, "flag": None, "band": band, "value": main, "exceeds_band": exceeds(main, band)}
+    return out
+
+
+def migration_boot(run, m):
+    """Where one run's migration wall time went: the migration chain's total, its largest
+    migration ([version, s]) and the rest of the boot; None for each when the run's scan.json
+    has no `migrations_s` (scan.py could not read it, `error` says why, or predates recording it)."""
+    row = {"run": run, "wall_s": m["wall_s"], "chain_s": None, "largest": None, "outside_s": None,
+           "error": m.get("breakdown_error")}
+    times = m.get("migrations_s")
+    if times:
+        top = max(times, key=times.get)
+        row.update(chain_s=sum(times.values()), largest=[top, times[top]], outside_s=m["wall_s"] - sum(times.values()))
+    return row
 
 
 def round_up(v):
@@ -287,7 +327,7 @@ def scan_verdicts(results, gate):
     out = {}
     for key, part, field, unit, kind in SCAN_CELLS:
         a, b = ([r[part][field] for r in results[role]] for role in ("a", "b"))
-        band = (gate.get("cells") or {}).get(key) or gate.get(kind)
+        band = scan_band(key, kind, gate)
         v, diff, pct, slower = verdict(a, b, band)
         out[key] = {"kind": kind, "unit": unit, "a": a, "b": b, "band": band, "verdict": v, "diff": diff, "pct": pct,
                     "slower": slower, "a_median": statistics.median(a), "b_median": statistics.median(b), "gated": True}
@@ -318,7 +358,7 @@ def schedule(mode, images, count):
     """`(run dir name, role, image)` in run order. A/A: one image `count` times; A/B: the
     previous release then the candidate, `count` pairs, so every candidate run has the
     previous release's run just before it as its pair."""
-    roles = ["a"] * count if mode == "aa" else ["a", "b"] * count
+    roles = ["a"] * count if mode in AA_MODES else ["a", "b"] * count
     return [(f"{i:02d}-{role}", role, images[role]) for i, role in enumerate(roles, 1)]
 
 
@@ -354,7 +394,7 @@ def run_sh(cmd):
 
 def run_session(session, plan, testdata):
     """Run the schedule; stop at the first run that fails or measured the wrong image."""
-    if plan.get("mode") == "scan":
+    if plan.get("mode") in SCAN_MODES:
         return scan_session(session, plan, testdata)
     original = image_ref(TAG)
     try:
@@ -452,7 +492,7 @@ def session_result(session, plan, result, block):
         runs[r] = runs.get(r, 0) + 1
     detail = {"mode": plan["mode"], "name": plan["name"], "images": plan["images"], "runs": runs, "verdicts": verdicts,
               "blocking": block}
-    verdict = "measured" if plan["mode"] == "aa" else "blocked" if block else "passed"
+    verdict = "measured" if plan["mode"] in AA_MODES else "blocked" if block else "passed"
     counts = {v: sum(1 for c in gated if c.get("verdict") == v) for v in VERDICT_COUNTS}
     return report.gate_result().envelope("bench", verdict, counts, source, plan["date"], None, detail)   # its runs record their own ends
 
@@ -491,15 +531,25 @@ def render(session):
                 for role, dirs in run_dirs(session, plan).items()}
         result = {"verdicts": ramp_verdicts(docs["a"], docs["b"], gate), "ramps": docs}
         name, block = "verdict.json", blocking(result["verdicts"])
-    elif plan["mode"] == "scan":
-        results = {}
+    elif plan["mode"] in SCAN_MODES:
+        results, boots = {}, []
         for run, role, _ in plan["schedule"]:
             measured = report.load(os.path.join(session, run, "scan.json"))
             if not measured:
                 raise ValueError(f"{session}/{run} has no scan.json")
             results.setdefault(role, []).append(measured)
-        result = {"verdicts": scan_verdicts(results, gate)}
-        name, block = "verdict.json", blocking(result["verdicts"])
+            boots.append(migration_boot(run, measured["migration"]))
+        if plan["mode"] == "scan":
+            result = {"verdicts": scan_verdicts(results, gate)}
+            name, block = "verdict.json", blocking(result["verdicts"])
+        else:
+            runs = results["a"]
+            result = {"noise": scan_noise(runs, gate),
+                      "false_alarms": scan_verdicts({"a": runs[0::2], "b": runs[1::2]}, gate)}
+            result["proposed_cells"] = proposed_cells(result["noise"])
+            result["kinds"] = kind_summary(result["noise"], gate)
+            name, block = "noise.json", []
+        result["boots"] = boots
     elif plan["mode"] == "aa":
         built, by_role = models(session, plan)
         runs = by_role["a"]
@@ -607,6 +657,22 @@ def ramp_run_rows(ramps):
                    d.get("stopped_at") or "—", d.get("reason", "—"))
 
 
+BOOT_HEAD = ("run", "migration wall time", "migration chain", "largest migration", "rest of the boot")
+BOOT_LEDE = ("Each run's migration wall time split by the migrated database's `_sqlx_migrations` "
+             "(each migration's own time) and the rest of the boot: adoption, snapshots, repairs and "
+             "startup (the run's `scan.json` times every migration and each step). A released migration never "
+             "changes, so one that every run applies is the same SQL each time: far above its time in the "
+             "other runs, it stalled.")
+
+
+def boot_rows(boots):
+    for b in boots:
+        top = b["largest"]
+        missing = "unreadable (scan.json says why)" if b.get("error") else "—"
+        yield (b["run"], fmt(b["wall_s"], "s"), fmt(b["chain_s"], "s"),
+               f"{int(top[0]):04d}: {fmt(top[1], 's')}" if top else missing, fmt(b["outside_s"], "s"))
+
+
 def md_table(head, rows):
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     lines += ["| " + " | ".join(str(c).replace("|", "\\|") for c in row) + " |" for row in rows]
@@ -623,10 +689,10 @@ def header(plan):
 
 def render_md(plan, result):
     parts = [f"# Benchmark gate — {plan['mode'].upper()}\n\n{header(plan)}\n"]
-    if plan["mode"] == "aa":
+    if plan["mode"] in AA_MODES:
         parts += ["\n## Noise per gate.toml row (what re-derived D1–D3 rows are read against)\n\n",
                   md_table(KIND_HEAD, kind_rows(result["kinds"])),
-                  "\n## Noise per cell (p50 for latency, the value for memory)\n\n", md_table(NOISE_HEAD, noise_rows(result["noise"])),
+                  "\n## Noise per cell (p50 for a run.sh latency cell, else each run's value)\n\n", md_table(NOISE_HEAD, noise_rows(result["noise"])),
                   "\n## Interleaved halves of the A/A (any verdict but within noise is a false alarm)\n\n",
                   md_table(VERDICT_HEAD, verdict_rows(result["false_alarms"]))]
         if result["proposed_cells"]:
@@ -645,6 +711,8 @@ def render_md(plan, result):
     else:
         parts += ["\n## Verdict per cell\n\n", md_table(VERDICT_HEAD, verdict_rows(result["verdicts"])),
                   "\n" + (f"**BLOCKED**: {', '.join(result['blocking'])}\n" if result["blocking"] else "**PASS**: no gated cell regressed.\n")]
+    if result.get("boots"):
+        parts += ["\n## Migration boot per run\n\n", BOOT_LEDE + "\n\n", md_table(BOOT_HEAD, boot_rows(result["boots"]))]
     return "".join(parts)
 
 
@@ -674,7 +742,7 @@ def render_html(plan, result):
     parts = ["<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>",
              f"<title>{e(title)}</title><style>{report.CSS}</style></head><body><main><h1>{e(title)}</h1>",
              f"<p class='meta'>{e(header(plan))}</p>"]
-    if plan["mode"] == "aa":
+    if plan["mode"] in AA_MODES:
         parts += ["<h2>Noise per gate.toml row</h2><p class='lede'>The widest range any cell of a row spanned: "
                   "what a re-derived row is read against.</p>", html_table(KIND_HEAD, kind_rows(result["kinds"])),
                   "<h2>Noise per cell</h2><p class='lede'>The same image every run: the range and spread are what "
@@ -703,11 +771,14 @@ def render_html(plan, result):
                         else "<b>Pass</b>: no gated cell regressed.")
         parts += [f"<h2>Verdict per cell</h2><p class='lede'>{verdict_text}</p>",
                   html_table(VERDICT_HEAD, verdict_rows(result["verdicts"]), verdict_col=7)]
+    if result.get("boots"):
+        lede = re.sub(r"`([^`]+)`", r"<code>\1</code>", e(BOOT_LEDE))
+        parts += [f"<h2>Migration boot per run</h2><p class='lede'>{lede}</p>", html_table(BOOT_HEAD, boot_rows(result["boots"]))]
     return "".join(parts) + "</main></body></html>"
 
 
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ("aa", "ab", "ramp", "scan", "soak", "endpoints", "render"):
+    if len(argv) < 2 or argv[0] not in ("aa", "ab", "ramp", "scan", "scan-aa", "soak", "endpoints", "render"):
         sys.exit(__doc__)
     mode, args = argv[0], argv[1:]
     if mode == "render":
@@ -728,27 +799,28 @@ def main(argv):
             sys.exit(f"unknown option {a}\n{__doc__}")
         else:
             positional.append(a)
-    if len(positional) != (1 if mode == "aa" else 2) or (mode == "aa" and opts["--release"]):
+    aa = mode in AA_MODES
+    if len(positional) != (1 if aa else 2) or (aa and opts["--release"]):
         sys.exit(__doc__)
-    if mode != "aa":
+    if not aa:
         try:
             why = baseline.check(positional[0], opts["--release"])
         except ValueError as err:
             why = str(err)
         if why:
             sys.exit(f"gate: refusing: {why}")
-    count = opts["--runs"] if mode == "aa" else opts["--pairs"]
+    count = opts["--runs"] if aa else opts["--pairs"]
     # The A/A is judged in two interleaved halves; the D4 majority needs at least one pair.
-    if not (count.isascii() and count.isdigit()) or int(count) < 1 or (mode == "aa" and int(count) % 2):
+    if not (count.isascii() and count.isdigit()) or int(count) < 1 or (aa and int(count) % 2):
         sys.exit("gate: --runs must be an even number of at least 2, --pairs at least 1")
     count = int(count)
-    images = {"a": positional[0]} if mode == "aa" else {"a": positional[0], "b": positional[1]}
+    images = {"a": positional[0]} if aa else {"a": positional[0], "b": positional[1]}
     stamp = datetime.now(timezone.utc)
     session = os.path.abspath(opts["--out"] or gates_dir(f"runs/bench-gate-{mode}-{stamp:%Y%m%d-%H%M}"))
     plan = {"mode": mode, "name": os.path.basename(session), "date": stamp.isoformat(timespec="seconds"),
             "schedule": schedule(mode, images, count)}
     print(f"{mode} session {session}:")
-    what = "scan.py" if mode == "scan" else f"run.sh --servers ferrofin --only {PHASES[mode]}"
+    what = "scan.py" if mode in SCAN_MODES else f"run.sh --servers ferrofin --only {PHASES[mode]}"
     for name, role, image in plan["schedule"]:
         print(f"  {name}  {role}  {image}  {what}")
     if flags:

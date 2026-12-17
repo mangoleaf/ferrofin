@@ -1,11 +1,13 @@
 """Reporter correctness only: python3 -m unittest discover -s gates/bench -p test_report.py."""
 import copy
+from datetime import datetime
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1611,6 +1613,98 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.stdout.count('scan.py'), 6)
         self.assertNotIn('run.sh', result.stdout)
         self.assertFalse(out.exists())
+
+    def test_scan_session_splits_each_migration_boot_and_still_reads_an_older_scan_json(self):
+        out = self.scan_session('boots', [100, 100, 100])
+        # 06-b as the v1.6.0 gate measured it: 0032 stalled at 2.27 s
+        self.edit(out / '06-b/scan.json', lambda x: x['migration'].update(
+            wall_s=5.08, migrations_s={'9': 0.247, '32': 2.272, '54': 0.0}))
+        md, _ = gate.render(str(out))
+        self.assertIn('| 06-b | 5.08 s | 2.52 s | 0032: 2.27 s | 2.56 s |', md)
+        self.assertIn('| 01-a | 2.50 s | — | — | — |', md)  # recorded before scan.py kept the breakdown
+        self.edit(out / '04-b/scan.json', lambda x: x['migration'].update(breakdown_error='x: OperationalError'))
+        md, _ = gate.render(str(out))
+        self.assertIn('| 04-b | 2.50 s | — | unreadable (scan.json says why) | — |', md)
+        self.assertIn('<code>_sqlx_migrations</code>', (out / 'report.html').read_text())
+        self.assertEqual(json.loads((out / 'verdict.json').read_text())['boots'][5]['largest'], ['32', 2.272])
+
+    def scan_aa_session(self, name, migration_walls):
+        """A scan A/A session: one image, a run per `migration_walls` entry; the scan and the
+        peaks are equal in every run."""
+        out = self.root / name
+        plan = {'mode': 'scan-aa', 'name': name, 'date': '2026-12-17T00:00:00+00:00',
+                'schedule': gate.schedule('scan-aa', {'a': 'img'}, len(migration_walls)),
+                'images': {'a': {'ref': 'img', 'id': 'sha256:img'}}}
+        for (run, _, _), wall in zip(plan['schedule'], migration_walls):
+            self.write(out / run / 'scan.json', {'scan': {'wall_s': 100, 'peak_anon_mib': 500},
+                                                 'migration': {'wall_s': wall, 'peak_anon_mib': 300}})
+        self.write(out / 'gate.json', plan)
+        return out
+
+    def test_scan_aa_measures_the_scan_cells_noise_and_blocks_nothing(self):
+        # one stalled boot in six spans past the [scan] row (15 % and 1 s): a band is proposed
+        out = self.scan_aa_session('scan-aa', [2.5, 2.6, 4.4, 2.5, 2.6, 2.5])
+        md, block = gate.render(str(out))
+        self.assertEqual(block, [])
+        noise = json.loads((out / 'noise.json').read_text())
+        self.assertEqual(list(noise['noise']), [c[0] for c in gate.SCAN_CELLS])
+        self.assertEqual([k for k, r in noise['noise'].items() if r['exceeds_band']], ['migration/wall time'])
+        self.assertEqual(noise['proposed_cells'], {'migration/wall time': {'relative_pct': 75, 'absolute': 1.9}})
+        self.assertEqual(set(noise['false_alarms']), {c[0] for c in gate.SCAN_CELLS})
+        self.assertEqual([b['run'] for b in noise['boots']], ['01-a', '02-a', '03-a', '04-a', '05-a', '06-a'])
+        self.assertIn('[cells."migration/wall time"]', md)
+        self.assertIn('Noise per cell', (out / 'report.html').read_text())
+        self.assertEqual(report.gate_result().read(str(out), 'bench')['verdict'], 'measured')
+
+    def test_scan_aa_dry_run_lists_one_image_and_refuses_what_an_aa_refuses(self):
+        def dry(*args):
+            return subprocess.run([sys.executable, str(Path(__file__).parent / 'gate.py'), 'scan-aa', *args, '--dry-run',
+                                   '--out', str(self.root / 'session')], capture_output=True, text=True,
+                                  env=dict(os.environ, PATH=''))  # no docker reachable
+        result = dry('img')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('  a  img  scan.py'), 6)
+        self.assertNotIn('run.sh', result.stdout)
+        for args in (('img', 'other'), ('img', '--release', 'v1.6.1'), ('img', '--runs', '3')):
+            with self.subTest(args):
+                self.assertNotEqual(dry(*args).returncode, 0)
+        self.assertFalse((self.root / 'session').exists())
+
+    def test_scan_records_each_migrations_own_time_and_the_boot_steps(self):
+        db = self.root / 'out?#%' / 'jellyfin.db'  # --out is the caller's: a URI must not read it as a query
+        db.parent.mkdir()
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, '
+                    'success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)')
+        con.executemany("INSERT INTO _sqlx_migrations VALUES (?, '', 1, x'00', ?)",
+                        [(32, 2_272_000_000), (9, 247_000_000), (54, 0)])  # 54 baselined at adoption
+        con.commit()
+        con.close()
+        self.assertEqual(scan.migration_times(db), {'9': 0.247, '32': 2.272, '54': 0.0})
+        with self.assertRaises(sqlite3.Error):
+            scan.migration_times(self.root / 'missing.db')
+
+        def line(ts, msg):
+            return json.dumps({'timestamp': ts, 'level': 'INFO', 'fields': {'message': msg}, 'target': 'x'})
+        log = self.root / 'server.log'
+        log.write_text('\n'.join([line('2026-12-13T06:27:36.481000Z', 'adopted an existing Jellyfin database in place'),
+                                  line('2026-12-13T06:27:36.500000Z', 'paths'),
+                                  'thread main panicked', '5',  # raw output, and JSON that is no log record
+                                  line('2026-12-13T06:27:40.950000Z', 'ferrofin-server ready')]) + '\n')
+        t0 = datetime.fromisoformat('2026-12-13T06:27:36Z').timestamp()
+        self.assertEqual(scan.boot_markers(log, t0), [
+            {'message': 'adopted an existing Jellyfin database in place', 'at_s': 0.481},
+            {'message': 'ferrofin-server ready', 'at_s': 4.95}])
+        # a part it cannot read never costs the measurement or the other part
+        bad = self.root / 'bad.log'
+        bad.write_text(json.dumps({'fields': {'message': 'database ready'}}) + '\n')  # no timestamp
+        with patch('sys.stderr', new_callable=io.StringIO) as err:
+            got = scan.boot_breakdown(self.root / 'missing.db', bad, t0)
+        self.assertEqual(got, {'breakdown_error': f"{self.root / 'missing.db'}: OperationalError: unable to open database file; "
+                                                  f"{bad}: KeyError: 'timestamp'"})
+        self.assertIn(got['breakdown_error'], err.getvalue())
+        with patch('sys.stderr', new_callable=io.StringIO):
+            self.assertEqual(set(scan.boot_breakdown(db, bad, t0)), {'migrations_s', 'breakdown_error'})
 
     def test_scan_peak_is_the_largest_anon_sample_inside_the_span(self):
         path = self.root / 'mem.csv'
