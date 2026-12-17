@@ -15,9 +15,7 @@
 //! [`watch`], at most the timeout. sqlx pings a returned connection before it
 //! takes it back (`return_to_pool`, with no timeout), so a connection can
 //! also be handed back and still not reach the pool: that gets its own
-//! warning. The ping sqlx sends when it hands out an idle connection runs
-//! before the acquire hook, but it is no hold: the acquire's timeout ends it
-//! and drops that connection.
+//! warning.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

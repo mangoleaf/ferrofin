@@ -326,8 +326,9 @@ impl EpisodePos {
 
 /// A row of the episode projection: `(series key, id, season, episode,
 /// premiere date, is virtual, primary version id, played, resume position,
-/// last played, accessible, played through a linked version, a version has a
-/// Played row, the latest date of those rows)`. The three user-data columns
+/// last played, accessible, played through a linked version (`0` on a row
+/// that is played itself, where nothing reads it), a version has a Played
+/// row, the latest date of those rows)`. The three user-data columns
 /// come off a `LEFT JOIN`, so they are `NULL` for an episode the user has no
 /// data on; the last two are `0, NULL` unless rewatching asked for them.
 type ProjectionRow = (
@@ -840,8 +841,13 @@ fn projection_query(
                   CASE WHEN 1 = 1"#,
     );
     push_access(&mut qb, access);
+    qb.push(" THEN 1 ELSE 0 END,");
+    // The linked-version probe runs only for a row that is not played itself:
+    // `episode_projection` reads the flag off an episode's first row, and
+    // only when that row is not played.
     qb.push(
-        r#" THEN 1 ELSE 0 END,
+        r#"
+            CASE WHEN ud."Played" = 1 THEN 0 ELSE
             EXISTS (SELECT 1 FROM "LinkedChildren" lc
                     JOIN "UserData" cu ON cu."ItemId" = lc."ChildId"
                     WHERE lc."ParentId" = bi."Id" AND lc."ChildType" IN ("#,
@@ -851,7 +857,7 @@ fn projection_query(
     .push_bind(i32::from(LinkedChildType::LinkedAlternateVersion))
     .push(r#") AND cu."UserId" = "#)
     .push_bind(user_id.to_owned())
-    .push(r#" AND cu."Played" = 1),"#);
+    .push(r#" AND cu."Played" = 1) END,"#);
     if rewatching {
         // `CROSS JOIN`: a plan pin. Left to itself the planner starts the two
         // version probes from every Played row of the user's and filters by
@@ -2965,9 +2971,15 @@ mod tests {
     /// Port of v12.2 `NextUpServiceTests`
     /// `GetNextUpEpisodesBatch_EpisodePlayedThroughItsAlternateVersion_OffersTheOneAfterIt`:
     /// `DescendantQueryHelper.IsPlayedBy` counts an episode played when a
-    /// version linked under it (`LinkedChildren` type 2/3) is played.
+    /// version linked under it (`LinkedChildren` type 2/3) is played, whether
+    /// or not it has an unplayed row of its own.
+    #[rstest]
+    #[case::no_row_of_its_own(false)]
+    #[case::an_unplayed_row_of_its_own(true)]
     #[tokio::test]
-    async fn an_episode_played_through_its_alternate_version_is_last_watched() {
+    async fn an_episode_played_through_its_alternate_version_is_last_watched(
+        #[case] own_row: bool,
+    ) {
         let db = test_db().await;
         let top = Uuid::new_v4();
         let user = seed_user(&db, Uuid::new_v4()).await;
@@ -2979,6 +2991,9 @@ mod tests {
         set_primary_version(&db, e1_alt, e1).await;
         link_child(&db, e1, e1_alt, 2).await;
         seed_user_data(&db, user_id, e1_alt, true, Some(ts("2021-01-01T00:00:00Z"))).await;
+        if own_row {
+            seed_user_data(&db, user_id, e1, false, None).await;
+        }
 
         let batch = FerrofinNextUpService::new(db)
             .get_next_up_episodes_batch(

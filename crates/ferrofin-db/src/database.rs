@@ -140,6 +140,8 @@ pub(crate) fn writer_pool_options(
     let (connected, acquired, released) = (Arc::clone(holds), Arc::clone(holds), Arc::clone(holds));
     SqlitePoolOptions::new()
         .max_connections(1)
+        // As on the reader pool (`Database::connect_with`).
+        .test_before_acquire(false)
         .after_connect(move |conn, _| {
             let checkpoints = Arc::clone(&take_over);
             let holds = Arc::clone(&connected);
@@ -221,6 +223,13 @@ impl Database {
                     usize::try_from(n).unwrap_or(DEFAULT_STATEMENT_CACHE_CAPACITY)
                 }),
             );
+        // Linux: a commit no longer makes every other connection unmap the
+        // database (`sqlite_mapping`).
+        #[cfg(target_os = "linux")]
+        let read_options = match crate::sqlite_mapping::vfs_name() {
+            Some(vfs) => read_options.vfs(vfs),
+            None => read_options,
+        };
         // The writer, the snapshot pool and the migration connection below
         // inherit the read options, statement cache included.
         let write_options = read_options
@@ -348,6 +357,11 @@ impl Database {
         let checkpoints = Arc::new(crate::wal_checkpoints::WalCheckpoints::default());
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
+            // No ping before each acquire: an idle SQLite connection is a
+            // handle and a thread of this process, with no peer to lose, so the
+            // ping only costs every statement a round trip to that thread. The
+            // pool still pings a connection when it comes back.
+            .test_before_acquire(false)
             .connect_with(read_options)
             .await?;
         let writer_holds = Arc::new(crate::writer_holds::WriterHolds::default());
@@ -2503,6 +2517,9 @@ const MMAP_SIZE_BYTES: i64 = 0x7FFF_0000;
 /// one lock further on: SQLite's `RANDOM()` serializes every row of a random
 /// sort on the global PRNG mutex.
 ///
+/// On Linux it also registers the VFS that keeps a connection's mapping of the
+/// database when another connection commits (`sqlite_mapping`).
+///
 /// Must run before the first connection is opened — `sqlite3_config` fails once
 /// SQLite has initialized, which is why this is a process-wide one-shot on the
 /// connect path rather than per-pool setup. Every path in this crate that opens
@@ -2536,6 +2553,8 @@ pub fn init_sqlite() -> bool {
         // once that has happened.
         crate::sqlite_random::register_random_function();
         crate::sqlite_casing::register();
+        #[cfg(target_os = "linux")]
+        crate::sqlite_mapping::register();
         rc == libsqlite3_sys::SQLITE_OK
     })
 }
