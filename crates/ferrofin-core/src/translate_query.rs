@@ -130,6 +130,8 @@ const UHD_HEIGHT: i64 = 2100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryShape {
     /// Select every column (`SELECT bi.*`) — materializes `BaseItemEntity` rows.
+    /// An ungrouped page with a positive limit, resume queries aside, sorts its
+    /// rows' keys first (`KEYS_PAGE`).
     FullRows,
     /// Select only the id column (`SELECT bi."Id"`).
     IdsOnly,
@@ -310,6 +312,18 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
     // A box-set collapse returned above, so these are [`page_carries_total`]'s
     // grouped pages.
     let counted_groups = shape == QueryShape::CountedRows && groups && !page_movie_keys;
+    let leaves_user = in_progress_leaves_user(filter);
+    let candidates_user = if leaves_user.is_none() {
+        resume_user(filter)
+    } else {
+        None
+    };
+    // Not the resume shapes: their own pins drive them from the user's rows.
+    let keys_page = shape == QueryShape::FullRows
+        && !groups
+        && filter.limit.is_some_and(|limit| limit > 0)
+        && candidates_user.is_none()
+        && leaves_user.is_none();
     let select = match shape {
         // One row per presentation key: the representative's id and sort
         // keys. A single `MIN` makes the bare columns those of its row
@@ -327,6 +341,8 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::CountedRows if counted_groups => {
             concat!("WITH page_reps AS MATERIALIZED (", group_representative!())
         }
+        // [`KEYS_PAGE`]: the page's own statement, selecting rowids.
+        QueryShape::FullRows if keys_page => r#"SELECT bi.* FROM (SELECT bi.rowid AS "RowId""#,
         QueryShape::FullRows | QueryShape::CountedRows => "SELECT bi.*",
         QueryShape::IdsOnly => r#"SELECT bi."Id""#,
         QueryShape::IdAndCleanName => r#"SELECT bi."Id", bi."CleanName""#,
@@ -335,12 +351,12 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
     };
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
-    let leaves_user = in_progress_leaves_user(filter);
-    let candidates_user = if leaves_user.is_none() {
-        resume_user(filter)
-    } else {
-        None
-    };
+    if keys_page {
+        // As wide as `bi.*`: see [`BASE_ITEMS_COLUMNS`].
+        for _ in 1..BASE_ITEMS_COLUMNS {
+            qb.push(", NULL");
+        }
+    }
     if let Some(uid) = leaves_user {
         // `CROSS JOIN` and `INDEXED BY`: plan pins. The rows are the user's
         // in-progress items ([`push_in_progress_ids`]), a handful, each read
@@ -448,6 +464,10 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         }
     }
 
+    if keys_page {
+        qb.push(KEYS_PAGE);
+    }
+
     if page_movie_keys {
         // Keep the page as the outer loop: at most LIMIT full rows are read.
         // The final sort sees only the page, and sorts it by the page's own
@@ -485,6 +505,43 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
 /// further key.
 pub(crate) const RESUME_CANDIDATE_TIES: &str =
     r#", bi."TopParentId", bi."Type", bi."IsVirtualItem", bi."DateCreated", bi.rowid"#;
+
+/// Closes an ungrouped page that sorts the keys of its rows, not the rows
+/// (gl-2152): [`build_query`] opens it with `SELECT bi.rowid` in a subquery
+/// holding the page's own `WHERE`, `ORDER BY` and `LIMIT`, and this reads the
+/// page's rows whole by rowid.
+///
+/// SQLite plans the subquery as it planned the full-row page, the same
+/// driving loop and the same sort (`a_keys_page_keeps_the_page_loop` pins it
+/// over a matrix of filters), and a `LIMIT` sort keeps rows that tie on every
+/// key in the order the loop read them, so the rows and their order are the
+/// full-row page's. What changes is what the sorter holds: the full-row page
+/// built a whole row, `Data` included, for each row that entered its best
+/// `LIMIT + OFFSET` so far; the keys page holds a rowid and `NULL`s, and reads
+/// only the rows it returns.
+///
+/// No outer `ORDER BY`: `CROSS JOIN` keeps the page the outer loop, read in
+/// its order, and each rowid finds one row. The `LIMIT` is what keeps the
+/// subquery's `ORDER BY` (SQLite drops it from a joined subquery that has no
+/// `LIMIT` clause), so a page with no limit stays the full-row statement. So
+/// do a limit of 0 and an offset alone (`LIMIT -1`), which this change did not
+/// measure as keys pages.
+///
+/// TODO(gl-2162): the subquery's driving loop is still the planner's choice
+/// by cost; pin it, and steer the orders proven to keep tie order onto an
+/// ordered index.
+const KEYS_PAGE: &str =
+    r#") AS page_rowids CROSS JOIN "BaseItems" AS bi ON bi.rowid = page_rowids."RowId""#;
+
+/// The number of columns in `BaseItems`, which `bi.*` selects. The keys
+/// page ([`KEYS_PAGE`]) selects as many, its rowid and `NULL`s: SQLite
+/// estimates a sort's cost from the number of columns it carries, so a
+/// one-column select can choose another driving index than the full-row page
+/// did, which would read rows that tie on every key in another order. The
+/// columns it reads differ too, which matters only to an index that covers
+/// them: none holds `Id` with a sort key, and `a_keys_page_keeps_the_page_loop`
+/// would show one that did.
+const BASE_ITEMS_COLUMNS: usize = 72;
 
 /// The column of a page that carries its own total ([`page_carries_total`]):
 /// what [`QueryShape::GroupedCount`] would count for the same filter.
@@ -4383,7 +4440,249 @@ mod tests {
         .into_sql()
         .as_str()
         .to_owned();
-        assert!(sql.ends_with(" LIMIT 50 OFFSET ?"), "{sql}");
+        assert!(
+            sql.ends_with(&format!(" LIMIT 50 OFFSET ?{}", super::KEYS_PAGE)),
+            "{sql}"
+        );
+    }
+
+    /// A page without a positive limit stays the full-row statement
+    /// ([`super::KEYS_PAGE`]).
+    #[test]
+    fn a_page_without_a_positive_limit_reads_full_rows() {
+        for (limit, start_index) in [
+            (None, None),
+            (None, Some(10)),
+            (Some(0), None),
+            (Some(-1), Some(10)),
+        ] {
+            let sql = build_query(
+                &InternalItemsQuery {
+                    limit,
+                    start_index,
+                    ..InternalItemsQuery::default()
+                },
+                QueryShape::FullRows,
+            )
+            .into_sql()
+            .as_str()
+            .to_owned();
+            assert!(sql.starts_with("SELECT bi.* FROM \"BaseItems\""), "{sql}");
+            assert!(!sql.contains(super::KEYS_PAGE), "{sql}");
+        }
+    }
+
+    /// An ungrouped page sorts its rows' keys and then reads the page's rows
+    /// ([`super::KEYS_PAGE`], gl-2152), and the subquery that sorts them is
+    /// planned step for step as the full-row page was: the same driving index,
+    /// the same sort. That is what keeps rows that tie on every key in today's
+    /// order. Today's page is the ids statement with the full-row projection,
+    /// which the change leaves alone. The matrix: kinds, scopes (all
+    /// libraries, one, the two a library view binds, a folder), orders and
+    /// filters (broad and selective; ids, a box set's or playlist's members in
+    /// stored or linked order, a virtual child's parent), with a user and
+    /// without.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the matrix of page shapes
+    async fn a_keys_page_keeps_the_page_loop() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let user = std::sync::Arc::new(
+            crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x2152)).await,
+        );
+        let plan = async |sql: String, args| -> Vec<String> {
+            sqlx::query_with(
+                sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")),
+                args,
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {sql}"))
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+        };
+        let (asc, desc) = (SortOrder::Ascending, SortOrder::Descending);
+        let orders: Vec<Vec<(ItemSortBy, SortOrder)>> = vec![
+            vec![],
+            vec![(ItemSortBy::SortName, asc)],
+            vec![(ItemSortBy::SortName, desc)],
+            vec![(ItemSortBy::Name, asc)],
+            vec![(ItemSortBy::Album, asc), (ItemSortBy::SortName, asc)],
+            vec![
+                (ItemSortBy::Artist, asc),
+                (ItemSortBy::Album, asc),
+                (ItemSortBy::SortName, asc),
+            ],
+            vec![(ItemSortBy::AlbumArtist, asc), (ItemSortBy::SortName, asc)],
+            vec![(ItemSortBy::DateCreated, desc)],
+            vec![
+                (ItemSortBy::PremiereDate, desc),
+                (ItemSortBy::SortName, asc),
+            ],
+            vec![
+                (ItemSortBy::SortName, asc),
+                (ItemSortBy::ProductionYear, asc),
+            ],
+            vec![(ItemSortBy::IsFolder, asc), (ItemSortBy::SortName, asc)],
+            vec![(ItemSortBy::StartDate, asc)],
+            vec![(ItemSortBy::CommunityRating, desc)],
+            vec![(ItemSortBy::Runtime, asc)],
+            vec![(ItemSortBy::PlayCount, desc)],
+            vec![(ItemSortBy::DatePlayed, desc)],
+            vec![(ItemSortBy::IsFavoriteOrLiked, desc)],
+            vec![(ItemSortBy::SeriesSortName, asc)],
+            vec![(ItemSortBy::Random, asc)],
+            vec![(ItemSortBy::IsPlayed, asc)],
+            vec![(ItemSortBy::Studio, asc)],
+            vec![(ItemSortBy::SeriesDatePlayed, desc)],
+            vec![
+                (ItemSortBy::ParentIndexNumber, asc),
+                (ItemSortBy::IndexNumber, asc),
+            ],
+            vec![(ItemSortBy::OfficialRating, asc)],
+            vec![(ItemSortBy::CriticRating, desc)],
+            vec![(ItemSortBy::ProductionYear, desc)],
+            vec![(ItemSortBy::DateLastContentAdded, desc)],
+            vec![(ItemSortBy::VideoBitRate, desc)],
+        ];
+        let library = uuid::Uuid::from_u128(0x2153);
+        let scopes: Vec<(Vec<uuid::Uuid>, uuid::Uuid)> = vec![
+            (Vec::new(), uuid::Uuid::nil()),
+            (vec![library], uuid::Uuid::nil()),
+            (
+                vec![library, uuid::Uuid::from_u128(0x2154)],
+                uuid::Uuid::nil(),
+            ),
+            (Vec::new(), uuid::Uuid::from_u128(0x2155)),
+        ];
+        let kinds = [
+            vec![BaseItemKind::Audio],
+            vec![BaseItemKind::MusicAlbum],
+            vec![BaseItemKind::Photo, BaseItemKind::Video],
+            vec![BaseItemKind::Movie],
+            vec![BaseItemKind::Episode],
+            vec![BaseItemKind::Series, BaseItemKind::Season],
+            Vec::new(),
+        ];
+        let filters: Vec<InternalItemsQuery> = vec![
+            InternalItemsQuery::default(),
+            InternalItemsQuery {
+                genre_ids: vec![uuid::Uuid::from_u128(0x2156)],
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                name_starts_with: Some("b".to_owned()),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                years: vec![2001, 2002],
+                is_virtual_item: Some(false),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                is_favorite: Some(true),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                is_played: Some(false),
+                is_folder: Some(false),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                search_term: Some("crimson".to_owned()),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                item_ids: vec![uuid::Uuid::from_u128(0x2157), uuid::Uuid::from_u128(0x2158)],
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                descendant_of_id: Some(uuid::Uuid::from_u128(0x2159)),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                descendant_of_id: Some(uuid::Uuid::from_u128(0x2159)),
+                linked_order_of: Some(uuid::Uuid::from_u128(0x2159)),
+                ..InternalItemsQuery::default()
+            },
+            InternalItemsQuery {
+                virtual_child_parent_id: Some(uuid::Uuid::from_u128(0x2159)),
+                ..InternalItemsQuery::default()
+            },
+        ];
+        let mut shapes = Vec::new();
+        for kind in &kinds {
+            for (top_parent_ids, parent_id) in &scopes {
+                for order_by in &orders {
+                    for (n, base) in filters.iter().enumerate() {
+                        for with_user in [false, true] {
+                            let shape = format!(
+                                "{kind:?} in {top_parent_ids:?} under {parent_id} \
+                                 by {order_by:?}, filter {n}, user {with_user}"
+                            );
+                            shapes.push((
+                                shape,
+                                InternalItemsQuery {
+                                    user: with_user.then(|| user.clone()),
+                                    recursive: parent_id.is_nil(),
+                                    parent_id: *parent_id,
+                                    top_parent_ids: top_parent_ids.clone(),
+                                    include_item_types: kind.clone(),
+                                    order_by: order_by.clone(),
+                                    limit: Some(100),
+                                    start_index: (n % 2 == 1).then_some(300),
+                                    ..base.clone()
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut pages = 0;
+        for (shape, filter) in shapes {
+            let mut page = build_query(&filter, QueryShape::FullRows);
+            let mut page = page.build();
+            let args = page.take_arguments().expect("arguments").expect("binds");
+            let text = page.sql().as_str().to_owned();
+            let grouped = super::group_by_presentation_unique_key(&filter);
+            assert_eq!(
+                text.contains(super::KEYS_PAGE),
+                !grouped,
+                "an ungrouped page sorts keys: {shape}"
+            );
+            if grouped {
+                continue;
+            }
+            pages += 1;
+            let keys = plan(text, args).await;
+            let mut today = build_query(&filter, QueryShape::IdsOnly);
+            let mut today = today.build();
+            let args = today.take_arguments().expect("arguments").expect("binds");
+            let today_text =
+                today
+                    .sql()
+                    .as_str()
+                    .replacen(r#"SELECT bi."Id" FROM"#, "SELECT bi.* FROM", 1);
+            let mut expected = vec!["CO-ROUTINE page_rowids".to_owned()];
+            expected.extend(plan(today_text, args).await);
+            expected.push("SCAN page_rowids".to_owned());
+            expected.push("SEARCH bi USING INTEGER PRIMARY KEY (rowid=?)".to_owned());
+            assert_eq!(keys, expected, "{shape}");
+        }
+        // 17,248 shapes less the grouped ones.
+        assert_eq!(pages, 11_088);
+        let columns: i64 =
+            sqlx::query_scalar(r"SELECT COUNT(*) FROM pragma_table_info('BaseItems')")
+                .fetch_one(db.pool())
+                .await
+                .expect("columns");
+        assert_eq!(
+            usize::try_from(columns).ok(),
+            Some(super::BASE_ITEMS_COLUMNS),
+            "the keys page selects as many columns as bi.*"
+        );
     }
 
     /// The movies arm of the grouped Latest (`build_latest_movies_query`), as
