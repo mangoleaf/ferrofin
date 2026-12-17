@@ -39,7 +39,7 @@ use ferrofin_traits::tasks::{ScheduledTask, TaskProgress};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ffmpeg::{FfmpegService, ProcessOptions};
+use crate::ffmpeg::{FfmpegService, ProcessError, ProcessOptions};
 use crate::fingerprint::Fingerprinter;
 
 mod automatic;
@@ -327,6 +327,7 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         let mut ids: Vec<Uuid> = self
             .queue_unprobed(&config)
             .await?
+            .0
             .into_iter()
             .flat_map(|(_, entries)| entries)
             .filter(|e| e.is_excluded)
@@ -622,6 +623,9 @@ pub struct IntroSkipperConfig {
     /// The codec worker threads of each ffmpeg process; 0 lets ffmpeg choose.
     /// It does not limit how many processes run: `MaxParallelism` does.
     pub process_threads: i32,
+    /// Seconds a fingerprint or detection scan may run before its ffmpeg is
+    /// killed (0 = no limit).
+    pub scan_timeout_seconds: i32,
     /// Decode H.264 and HEVC for the keyframe scan, the recap black-frame
     /// scan and the black interval probe on the hardware the server's
     /// playback uses (NVENC, VAAPI or QSV), in software while a session
@@ -646,6 +650,18 @@ pub struct IntroSkipperConfig {
     /// extension is compiled in, so this is always `true` (the settings page
     /// uses it to enable the `UseFileTransformationPlugin` toggle).
     pub file_transformation_plugin_enabled: bool,
+}
+
+impl IntroSkipperConfig {
+    /// How the analysis runs ffmpeg: `ProcessPriority`, `ProcessThreads` and
+    /// `ScanTimeoutSeconds`.
+    fn process_options(&self) -> ProcessOptions {
+        ProcessOptions::new(
+            &self.process_priority,
+            self.process_threads,
+            self.scan_timeout_seconds,
+        )
+    }
 }
 
 impl Default for IntroSkipperConfig {
@@ -724,6 +740,7 @@ impl Default for IntroSkipperConfig {
             max_parallelism: 2,
             process_priority: "BelowNormal".to_owned(),
             process_threads: 0,
+            scan_timeout_seconds: crate::ffmpeg::DEFAULT_SCAN_TIMEOUT_SECONDS,
             use_hardware_decoding: false,
             probe_audio_duration: false,
             cache_compression_level: "Optimal".to_owned(),
@@ -866,12 +883,12 @@ impl DetectSegmentsTask {
     async fn queue_unprobed(
         &self,
         config: &IntroSkipperConfig,
-    ) -> Result<queue::Queue, ServiceError> {
+    ) -> Result<(queue::Queue, usize), ServiceError> {
         let config = IntroSkipperConfig {
             probe_audio_duration: false,
             ..config.clone()
         };
-        self.queue(&config, None).await
+        self.inventory(&config, None).await
     }
 
     /// The queue (`QueueManager.GetMediaItems(includeExcluded: true)`): every
@@ -882,8 +899,18 @@ impl DetectSegmentsTask {
         config: &IntroSkipperConfig,
         only: Option<&HashSet<Uuid>>,
     ) -> Result<queue::Queue, ServiceError> {
+        Ok(self.inventory(config, only).await?.0)
+    }
+
+    /// [`Self::queue`] (`GetMediaInventory`), with how many items it could
+    /// not queue for want of a path ([`queue::build`]).
+    async fn inventory(
+        &self,
+        config: &IntroSkipperConfig,
+        only: Option<&HashSet<Uuid>>,
+    ) -> Result<(queue::Queue, usize), ServiceError> {
         let folders = self.virtual_folders.get_virtual_folders().await?;
-        let queue = queue::build(
+        let (queue, missing) = queue::build(
             self.library.as_ref(),
             self.ffmpeg.as_ref(),
             &folders,
@@ -895,7 +922,7 @@ impl DetectSegmentsTask {
         if only.is_some() {
             // No whole-library count: the support bundle makes one.
             self.runtime.counts_stale.store(true, Ordering::Relaxed);
-            return Ok(queue);
+            return Ok((queue, missing));
         }
         // `TotalQueued` / `TotalSeasons`, for the support bundle.
         let queued = queue
@@ -909,7 +936,7 @@ impl DetectSegmentsTask {
             .count();
         self.runtime.seasons.store(seasons, Ordering::Relaxed);
         self.runtime.counts_stale.store(false, Ordering::Relaxed);
-        Ok(queue)
+        Ok((queue, missing))
     }
 
     /// The background analysis pass (`DetectSegmentsTask` →
@@ -1011,12 +1038,21 @@ impl DetectSegmentsTask {
     /// `CleanCacheTask.ExecuteAsync`, holding the analysis latch (waiting
     /// out a running pass): upstream takes no lock, so a pass analysing a new
     /// episode between the clean's queue snapshot and its delete could lose
-    /// that episode's segments — an accepted divergence.
+    /// that episode's segments — an accepted divergence. An incomplete queue
+    /// removes nothing (PR 948): every removal below starts from what is not
+    /// in it.
     async fn clean_cache(&self) -> Result<(), ServiceError> {
         let _release = self.running.acquire().await?;
         let config = self.load_config().await;
         // Excluded items keep their state: only leaving a library is stale.
-        let queue = self.queue_unprobed(&config).await?;
+        let (queue, missing) = self.queue_unprobed(&config).await?;
+        if missing > 0 {
+            tracing::warn!(
+                items = missing,
+                "intro skipper: skipping cache cleanup: items without a path could not be queued, so stale-data detection would over-delete"
+            );
+            return Ok(());
+        }
         let live: HashSet<Uuid> = queue
             .iter()
             .flat_map(|(_, entries)| entries.iter().map(|e| e.episode_id))
@@ -1280,7 +1316,7 @@ impl DetectSegmentsTask {
         mode: AnalysisMode,
         fingerprinter: &dyn Fingerprinter,
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<Vec<u32>, ProcessError> {
         let cache = self.print_path(entry.episode_id, start, end, mode);
         if config.cache_fingerprints
             && let Ok(bytes) = tokio::fs::read(&cache).await
@@ -1288,7 +1324,7 @@ impl DetectSegmentsTask {
         {
             return Ok(points);
         }
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads);
+        let options = config.process_options();
         let points = fingerprinter
             .fingerprint(&entry.path, start, end, options)
             .await?;
@@ -1309,10 +1345,10 @@ impl DetectSegmentsTask {
         (entry, mode, window): (&queue::QueuedEpisode, WireMode, (f64, f64)),
         (kind, hash, enabled): (&str, &str, bool),
         detect: F,
-    ) -> Result<Vec<T>, String>
+    ) -> Result<Vec<T>, ProcessError>
     where
         T: Serialize + serde::de::DeserializeOwned,
-        F: Future<Output = Result<Vec<T>, String>>,
+        F: Future<Output = Result<Vec<T>, ProcessError>>,
     {
         let cache = self.cache_dir.join(format!(
             "{}.{}.{}-{}.{hash}.{kind}",
@@ -1343,7 +1379,7 @@ impl DetectSegmentsTask {
         window: (f64, f64),
         config: &IntroSkipperConfig,
         options: ProcessOptions,
-    ) -> Result<Vec<(f64, f64)>, String> {
+    ) -> Result<Vec<(f64, f64)>, ProcessError> {
         let hash = config_hash::detection_cache(config, config_hash::Detection::Silence);
         self.detection_cached(
             (entry, mode, window),
@@ -1367,7 +1403,7 @@ impl DetectSegmentsTask {
         mode: WireMode,
         window: (f64, f64),
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
+    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
         self.black_frames_at(
             entry,
             mode,
@@ -1392,10 +1428,11 @@ impl DetectSegmentsTask {
         window: (f64, f64),
         minimum: i32,
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
+    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
         // Only the recap scan decodes on hardware: upstream never measured
         // the legacy analyzer's scans there.
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+        let options = config
+            .process_options()
             .with_hardware_decoding(config.use_hardware_decoding && mode == WireMode::Recap);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackFrame(mode));
         let amount = if mode == WireMode::Recap { 0 } else { 50 };
@@ -1425,8 +1462,9 @@ impl DetectSegmentsTask {
         &self,
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+    ) -> Result<Vec<crate::ffmpeg::BlackFrame>, ProcessError> {
+        let options = config
+            .process_options()
             .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(
             config,
@@ -1457,8 +1495,9 @@ impl DetectSegmentsTask {
         window: (f64, f64),
         (threshold, minimum): (i32, i32),
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::BlackInterval>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+    ) -> Result<Vec<crate::ffmpeg::BlackInterval>, ProcessError> {
+        let options = config
+            .process_options()
             .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::BlackInterval);
         let offset = entry.credits_fingerprint_start;
@@ -1500,8 +1539,9 @@ impl DetectSegmentsTask {
         &self,
         entry: &queue::QueuedEpisode,
         config: &IntroSkipperConfig,
-    ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, String> {
-        let options = ProcessOptions::new(&config.process_priority, config.process_threads)
+    ) -> Result<Vec<crate::ffmpeg::KeyframeVisual>, ProcessError> {
+        let options = config
+            .process_options()
             .with_hardware_decoding(config.use_hardware_decoding);
         let hash = config_hash::detection_cache(config, config_hash::Detection::KeyframeVisual);
         let start = entry.credits_fingerprint_start;
@@ -1536,7 +1576,7 @@ impl DetectSegmentsTask {
         window: (f64, f64),
         config: &IntroSkipperConfig,
         options: ProcessOptions,
-    ) -> Result<Vec<f64>, String> {
+    ) -> Result<Vec<f64>, ProcessError> {
         let hash = config_hash::detection_cache(config, config_hash::Detection::Keyframe);
         self.detection_cached(
             (entry, mode, window),
@@ -1756,12 +1796,17 @@ mod tests {
             _start: f64,
             _end: f64,
             _options: ProcessOptions,
-        ) -> Result<Vec<u32>, String> {
+        ) -> Result<Vec<u32>, ProcessError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.prints
-                .get(path)
-                .cloned()
-                .ok_or_else(|| format!("no canned fingerprint for {path}"))
+            self.prints.get(path).cloned().ok_or_else(|| {
+                // A path named for a hang stands for a print past its limit.
+                let message = format!("no canned fingerprint for {path}");
+                if path.contains("hang") {
+                    ProcessError::TimedOut(message)
+                } else {
+                    ProcessError::Failed(message)
+                }
+            })
         }
     }
 
@@ -2416,8 +2461,8 @@ mod tests {
 
     /// `QueueManager.GetMediaItems`: a disabled library is skipped, an
     /// in-season special joins the season it aired in, an excluded series is
-    /// flagged, a movie is queued under its own id, and anime is read off the
-    /// series.
+    /// flagged, a movie is queued under its own id, anime is read off the
+    /// series, and an episode without a path is counted, not queued.
     #[tokio::test]
     async fn the_queue_follows_queue_manager() {
         let h = harness(&[], true, "{}", true).await;
@@ -2450,6 +2495,7 @@ mod tests {
             special,
             episode(0x64, "/media/other/s01e01.mkv", id(0x55), other, 1),
             episode(0x65, "/disabled/show/s01e01.mkv", id(0x56), series, 1),
+            episode(0x67, "", season, series, 1),
             BaseItemEntity {
                 id: guid_to_db(id(0x66)),
                 type_: ty(BaseItemKind::Movie).to_owned(),
@@ -2476,7 +2522,7 @@ mod tests {
         ];
         let config: IntroSkipperConfig =
             serde_json::from_str(r#"{"SeriesExclusions":"Other"}"#).expect("legacy string list");
-        let queue = queue::build(
+        let (queue, missing) = queue::build(
             h.task.library.as_ref(),
             h.task.ffmpeg.as_ref(),
             &folders,
@@ -2486,6 +2532,7 @@ mod tests {
         )
         .await
         .expect("queue");
+        assert_eq!(missing, 1, "the episode without a path");
         let find = |key: Uuid| queue.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
         let shows = find(season).expect("season 1");
         let ids: Vec<Uuid> = shows.iter().map(|e| e.episode_id).collect();
@@ -2512,7 +2559,8 @@ mod tests {
             None,
         )
         .await
-        .expect("queue");
+        .expect("queue")
+        .0;
         assert!(strict.iter().all(|(k, _)| *k != id(0x55)));
     }
 
@@ -2617,7 +2665,8 @@ mod tests {
             None,
         )
         .await
-        .expect("queue");
+        .expect("queue")
+        .0;
 
         let kids = (0..count).filter(|n| n % 3 == 0);
         let rest = (0..count).filter(|n| n % 3 != 0);
@@ -2701,14 +2750,14 @@ mod tests {
         };
         let config: IntroSkipperConfig =
             serde_json::from_str(r#"{"ProbeAudioDuration":true}"#).expect("config");
-        let whole = queue::build(&library, &ffmpeg, &folders, &config, true, None)
+        let (whole, _) = queue::build(&library, &ffmpeg, &folders, &config, true, None)
             .await
             .expect("whole queue");
         items.1.lock().expect("read").clear();
         ffmpeg.take_probes();
 
         let only = HashSet::from([season, id(0x66)]);
-        let some = queue::build(&library, &ffmpeg, &folders, &config, true, Some(&only))
+        let (some, _) = queue::build(&library, &ffmpeg, &folders, &config, true, Some(&only))
             .await
             .expect("queue for some seasons");
 
@@ -4030,6 +4079,178 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
+    /// The season's recorded state for `mode`.
+    async fn state_of(h: &Harness, mode: WireMode) -> Option<SeasonState> {
+        h.actions
+            .season_states(SEASON)
+            .await
+            .expect("states")
+            .remove(&mode)
+    }
+
+    /// PR 948: a fingerprint that fails (here: past its time limit) leaves
+    /// its episode out of the mode's analysed list, instead of "analysed,
+    /// nothing found", and the bundle says it timed out; the next pass
+    /// fingerprints it again and finds the shared intro.
+    #[tokio::test]
+    async fn a_failed_fingerprint_is_analysed_again_on_the_next_pass() {
+        let episodes = [
+            (EP_A, "/media/s01e01.mkv", 1800.0),
+            (EP_B, "/media/hang-s01e02.mkv", 1800.0),
+        ];
+        let h = harness(&episodes, true, "{}", true).await;
+        let path_a = h.cache.path().join("media/s01e01.mkv");
+        let hanging = DetectSegmentsTask {
+            fingerprinter: Some(Arc::new(FakeFingerprinter {
+                prints: HashMap::from([(
+                    path_a.to_string_lossy().into_owned(),
+                    shared_intro_prints().0,
+                )]),
+                calls: Arc::clone(&h.calls),
+            })),
+            ..h.task.clone()
+        };
+        hanging
+            .execute(&TaskProgress::default())
+            .await
+            .expect("first pass");
+        assert_eq!(
+            intro_state(&h).await.episode_ids,
+            HashSet::from([EP_A]),
+            "the failed episode is not recorded"
+        );
+        let bundle = IntroSkipperAnalysis::support_bundle(&h.task, host()).await;
+        let failures = bundle.sections[3].text.as_deref().expect("failures");
+        // One per fingerprinted mode (intros, credits, recaps).
+        let timed_out = format!("{}: chromaprint fingerprinting timed out", EP_B.simple());
+        assert!(
+            failures.lines().count() > 1 && failures.lines().all(|line| line == timed_out),
+            "{failures}"
+        );
+
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("retry");
+        for id in [EP_A, EP_B] {
+            assert_eq!(intros_of(&h.segments, id).await.len(), 1, "{id}");
+        }
+        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+    }
+
+    /// PR 948: a keyframe scan that times out while an intro is adjusted
+    /// escapes the analyzer, as upstream's `TimeoutException` does: the
+    /// season's pass ends, recording nothing more, and the next pass
+    /// analyses it again.
+    #[tokio::test]
+    async fn a_keyframe_scan_that_times_out_skips_the_season() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let hanging = crate::ffmpeg::FakeFfmpeg {
+            keyframes_error: Some(ProcessError::TimedOut("ffmpeg was killed".to_owned())),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, hanging, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("first pass");
+        assert_eq!(intros_of(&h.segments, EP_A).await, Vec::new());
+        assert!(state_of(&h, WireMode::Introduction).await.is_none());
+        assert!(
+            state_of(&h, WireMode::Credits).await.is_none(),
+            "the season's later modes are skipped"
+        );
+
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("retry");
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+    }
+
+    /// PR 948: a keyframe scan that fails otherwise keeps the end, as before
+    /// (the "Failures" divergence).
+    #[tokio::test]
+    async fn a_keyframe_scan_that_fails_keeps_the_end() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let failing = crate::ffmpeg::FakeFfmpeg {
+            keyframes_error: Some(ProcessError::Failed("spawn ffmpeg".to_owned())),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, failing, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+    }
+
+    /// PR 948: a recap's black-frame scan that fails leaves the episodes
+    /// failed (the chapter analyzer's fallback; Chromaprint's recap step then
+    /// finds no frames), so the Recap list stays empty; one that times out
+    /// under a shared recap card ends the season's pass, as upstream's
+    /// escaping `TimeoutException`, so nothing is recorded.
+    #[rstest]
+    #[case::failed(ProcessError::Failed("spawn ffmpeg".to_owned()), true)]
+    #[case::timed_out(ProcessError::TimedOut("ffmpeg was killed".to_owned()), false)]
+    #[tokio::test]
+    async fn recap_black_frame_failures(#[case] err: ProcessError, #[case] recorded: bool) {
+        // No intro: it would bound the recap search before the card.
+        let config = r#"{"ScanIntroduction":false,"DetectRecapUsingBlackFrames":true}"#;
+        let h = harness(&TWO_EPISODES, true, config, true).await;
+        let failing = crate::ffmpeg::FakeFfmpeg {
+            black_frames_error: Some(err),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, failing, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        // The pass reached the recaps: the credits before them are recorded.
+        assert!(state_of(&h, WireMode::Credits).await.is_some());
+        let recap = state_of(&h, WireMode::Recap).await;
+        if recorded {
+            assert_eq!(recap.expect("recorded").episode_ids, HashSet::new());
+        } else {
+            assert!(recap.is_none(), "{recap:?}");
+        }
+    }
+
+    /// PR 948 (`BlackFrameAnalyzer`): a black-frame scan that fails leaves
+    /// the episode out of the Credits list, so the next pass analyses it
+    /// again.
+    #[tokio::test]
+    async fn a_failed_black_frame_scan_is_analysed_again() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let failing = crate::ffmpeg::FakeFfmpeg {
+            black_frames_error: Some(ProcessError::Failed("spawn ffmpeg".to_owned())),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, failing, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("first pass");
+        let credits = state_of(&h, WireMode::Credits).await.expect("recorded");
+        assert!(credits.episode_ids.is_empty(), "{credits:?}");
+
+        let black = crate::ffmpeg::FakeFfmpeg {
+            black_from: Some(1700.0),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        };
+        with_ffmpeg(&h, black, Vec::new())
+            .execute(&TaskProgress::default())
+            .await
+            .expect("retry");
+        for id in [EP_A, EP_B] {
+            assert!(
+                segment_of(&h, id, WireMode::Credits).await.is_some(),
+                "{id}"
+            );
+        }
+        let credits = state_of(&h, WireMode::Credits).await.expect("recorded");
+        assert_eq!(credits.episode_ids.len(), 2);
+    }
+
     /// The bundle's facts from the server.
     fn host() -> intro_store::SupportBundleHost {
         intro_store::SupportBundleHost {
@@ -4390,6 +4611,50 @@ mod tests {
         );
     }
 
+    /// PR 948: an episode or movie without a path makes the queue
+    /// incomplete, and the clean removes nothing, since every removal starts
+    /// from what is not in the queue.
+    #[tokio::test]
+    async fn the_clean_task_stops_on_an_incomplete_inventory() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("detect");
+        let gone = Uuid::from_u128(0x99);
+        h.actions
+            .update_timestamp(StoredSegment {
+                item_id: gone,
+                mode: WireMode::Introduction,
+                start: 0.0,
+                end: 30.0,
+                is_user_provided: false,
+                config_hash: String::new(),
+            })
+            .await
+            .expect("stale segment");
+        let stale = h
+            .task
+            .cache_dir
+            .resolve()
+            .join(format!("{gone}.intro2.0-450.fp"));
+        std::fs::write(&stale, b"x").expect("stale file");
+        let mut pathless = h
+            .task
+            .library
+            .get_item_by_id(EP_B)
+            .await
+            .expect("read")
+            .expect("item");
+        pathless.path = None;
+        h.persistence.save_items(&[pathless]).await.expect("save");
+
+        h.task.clean_cache().await.expect("clean");
+        assert_eq!(h.actions.segments(gone).await.expect("tier").len(), 1);
+        assert!(stale.exists());
+        assert_ne!(cache_files(&h, EP_B), Vec::<String>::new());
+    }
+
     /// Moves an episode out of every library (its file elsewhere).
     async fn move_out_of_the_libraries(h: &Harness, id: Uuid) {
         let mut item = h
@@ -4598,7 +4863,7 @@ mod tests {
             start: f64,
             end: f64,
             options: ProcessOptions,
-        ) -> Result<Vec<u32>, String> {
+        ) -> Result<Vec<u32>, ProcessError> {
             let hold = self.hold.lock().expect("hold").take();
             if let Some((entered, release)) = hold {
                 entered.notify_one();

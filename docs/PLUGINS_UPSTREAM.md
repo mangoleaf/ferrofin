@@ -110,11 +110,29 @@ compare with.
     measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
     hardware only while the server's ffmpeg lists the hwaccel and no session
     transcodes video, probes the file's video stream first, adds `-xerror`, and
-    a hardware run that fails to start or exits nonzero is thrown away and run
-    again in software;
+    a hardware run that fails to start, times out or exits nonzero is thrown
+    away and run again in software, with a full timeout of its own;
   - a process that exits nonzero is logged at debug (`02be00a`), and a
     Matroska `DURATION` tag reads as `HH:MM:SS` at any fraction length
-    (`98ee6e3`).
+    (`98ee6e3`);
+  - the failure handling (`2c676a2` PR 948's failure parts, `6e0cb17` PR 973,
+    `4ed6fe7` PR 1159): an episode whose fingerprint, black-frame,
+    credit-scene or recap black-frame analysis failed or timed out is left
+    out of the mode's analysed list (`AnalysisFailed`) and analysed again on
+    the next pass. Every ffmpeg run is bounded and killed past its limit: a
+    scan, a fingerprint or the hardware probe by `ScanTimeoutSeconds` (300 s;
+    0 sets no limit), the audio duration probe by 10 s (it then falls back to
+    the runtime), each capability probe by 15 s. A keyframe scan that times
+    out while a Chromaprint or chapter segment is adjusted, or a recap card's
+    black-frame scan that times out, ends the season's pass, retried on the
+    next one; in the credit-scene analyzer, as upstream's catches it, the
+    timeout only leaves its episode failed. Clean Intro Skipper Cache removes
+    nothing while the queue is incomplete. PR 1159's probe fallback covers the
+    audio duration probe here; the audio stream choice it also covers arrives
+    with the Chromaprint phase. Its live ffmpeg path is Ferrofin's already:
+    the extension runs the executable the server validated at startup, the
+    one it stores as `EncoderAppPathDisplay`, and the server changes it only
+    at a restart.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -141,7 +159,8 @@ compare with.
     so a hash only has to agree with Ferrofin's own.
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
-    when neither exists.
+    when neither exists. A credits print through `fpcalc` runs ffmpeg and
+    then `fpcalc`, each bounded by `ScanTimeoutSeconds`.
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
     hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
     12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
@@ -157,10 +176,7 @@ compare with.
     on a 10-bit 4:2:0 source, converts through `yuv420p10le` first, as the
     pipe does. The video stream is probed for each scan (upstream: once per
     pass). A failed hardware run warns once per run of the server and is
-    logged at debug after that (upstream: information, per file). No ffmpeg
-    run has a timeout yet (`ScanTimeoutSeconds` arrives with the failures
-    phase), so a hardware run that hangs is not cut off and run again in
-    software until then, as upstream's `DecodeAsync` does.
+    logged at debug after that (upstream: information, per file).
   - **Changed files:** when a library scan finds a video's file changed, it
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
@@ -174,11 +190,19 @@ compare with.
     the old file's analysis would stand (gl-1694). Nothing else runs the
     cleanup, so an unchanged file is not analysed again.
   - **Failures:** a store write failure fails the season, retried next pass,
-    in every analyzer (upstream's black-frame analyzers log it per episode and
-    go on, the episode left analysed in memory); a failed keyframe
-    detection keeps the end; an invalid or runaway chapter pattern matches
-    nothing, reported once per pattern (upstream fails the pass); a negative
-    adjustment window is logged once, not per segment.
+    in every analyzer (upstream's black-frame analyzers leave that episode
+    failed and go on); a keyframe detection that fails other than by timing
+    out keeps the end, a recap card's black-frame scan that fails so finds
+    no frames, and a failure to start the fingerprinter leaves its episode
+    failed (upstream lets each escape the analyzer and fail the pass); an
+    episode or movie without a path leaves the queue incomplete
+    wherever it is, since items are placed in their library by their path
+    (upstream counts one only in an enabled library); a failed episode is
+    logged at debug, with one warning per season and mode counting them
+    (upstream logs each episode's failure, up to error); an invalid
+    or runaway chapter pattern matches nothing, reported once per pattern
+    (upstream fails the pass); a negative adjustment window is logged once,
+    not per segment.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -220,9 +244,10 @@ compare with.
     replaces them with "Queue" in its phase. The settings are listed in the
     order Ferrofin's configuration declares them, and the legacy
     `ExcludeSeries` (dropped upstream by PR 967) by its number of names, as
-    the lists. Every fingerprint failure reads "chromaprint output was
-    malformed": the fingerprinter has no timeout yet, and a failure to start
-    it, which upstream lets fail the season, is listed too. The settings reset
+    the lists. A fingerprint failure reads "chromaprint fingerprinting timed
+    out" for a print past `ScanTimeoutSeconds`, else "chromaprint output was
+    malformed", which also lists a failure to start the fingerprinter
+    (upstream lets that fail the season). The settings reset
     (`POST /IntroSkipper/Configuration/Reset`) also keeps `ExcludeSeries`, and
     the saved settings reach the analysis through the configuration-changed
     event, as a dashboard save does. The queue counts come from the last

@@ -20,20 +20,21 @@ use std::process::{Output, Stdio};
 
 use async_trait::async_trait;
 
-use crate::ffmpeg::{self, ProcessOptions};
+use crate::ffmpeg::{self, ProcessError, ProcessOptions};
 
 /// Produces Chromaprint points for an audio window of a media file.
 #[async_trait]
 pub trait Fingerprinter: Send + Sync {
-    /// Fingerprints `[start, end]` seconds of `path` into Chromaprint points, or
-    /// an error string on any spawn/parse failure.
+    /// Fingerprints `[start, end]` seconds of `path` into Chromaprint points,
+    /// or why not: a process past `options`' limit, or any spawn or parse
+    /// failure.
     async fn fingerprint(
         &self,
         path: &str,
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<u32>, String>;
+    ) -> Result<Vec<u32>, ProcessError>;
 
     /// The backend in use, for the support bundle.
     fn backend(&self) -> &'static str {
@@ -139,7 +140,7 @@ impl Fingerprinter for ChromaprintFingerprinter {
         start: f64,
         end: f64,
         options: ProcessOptions,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<Vec<u32>, ProcessError> {
         let length = (end - start).max(1.0).ceil();
         if self.ffmpeg_chromaprint {
             // One pass: ffmpeg seeks, decodes and fingerprints the window, and
@@ -175,11 +176,11 @@ impl Fingerprinter for ChromaprintFingerprinter {
                 // ffmpeg quotes its input, a `.strm` item's URL (LOGGING.md).
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stderr = ferrofin_util::source_url::redact_urls_in(stderr.trim());
-                format!("{err} ({}): {stderr}", out.status)
+                format!("{err} ({}): {stderr}", out.status).into()
             });
         }
         let Some(fpcalc) = &self.fpcalc else {
-            return Err("no Chromaprint backend".to_owned());
+            return Err("no Chromaprint backend".to_owned().into());
         };
         if start <= 0.0 {
             // Intro window: fpcalc reads the file directly, limited by -length.
@@ -260,9 +261,13 @@ fn check_status(program: &str, out: &Output) -> Result<(), String> {
 
 /// Runs ffmpeg as the analysis does (see [`ffmpeg::ffmpeg`]), failing on a
 /// non-zero exit with the status and stderr.
-async fn run_ffmpeg(program: &str, args: &[&str], options: ProcessOptions) -> Result<(), String> {
+async fn run_ffmpeg(
+    program: &str,
+    args: &[&str],
+    options: ProcessOptions,
+) -> Result<(), ProcessError> {
     let out = ffmpeg::ffmpeg(program, args, options).await?;
-    check_status(program, &out)
+    Ok(check_status(program, &out)?)
 }
 
 /// Runs `fpcalc args…` and parses its points.
@@ -275,13 +280,13 @@ async fn fpcalc_points(
     fpcalc: &str,
     args: &[&str],
     options: ProcessOptions,
-) -> Result<Vec<u32>, String> {
+) -> Result<Vec<u32>, ProcessError> {
     let out = ffmpeg::output(fpcalc, args, options).await?;
     match parse_fpcalc(&String::from_utf8_lossy(&out.stdout)) {
         Ok(points) => Ok(points),
         Err(parse_err) => {
             check_status(fpcalc, &out)?;
-            Err(parse_err)
+            Err(parse_err.into())
         }
     }
 }
@@ -420,7 +425,8 @@ mod tests {
     async fn run_reports_a_missing_program() {
         let err = run_ffmpeg("ferrofin-no-such-program", &[], ProcessOptions::default())
             .await
-            .expect_err("spawn");
+            .expect_err("spawn")
+            .to_string();
         assert!(err.starts_with("spawn ferrofin-no-such-program:"), "{err}");
     }
 
@@ -600,7 +606,8 @@ echo "FINGERPRINT=1,2,3""#
         // A non-zero exit carries the status and stderr.
         let err = run_ffmpeg(&boom, &[], ProcessOptions::default())
             .await
-            .expect_err("non-zero exit");
+            .expect_err("non-zero exit")
+            .to_string();
         assert!(err.contains("exit"), "{err}");
         assert!(err.ends_with("it broke"), "{err}");
 

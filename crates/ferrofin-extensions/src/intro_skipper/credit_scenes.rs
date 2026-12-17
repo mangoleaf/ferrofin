@@ -18,7 +18,7 @@ use ferrofin_traits::error::ServiceError;
 use super::engine::Item;
 use super::queue::QueuedEpisode;
 use super::{DetectSegmentsTask, IntroSkipperConfig};
-use crate::ffmpeg::{BlackFrame, BlackInterval};
+use crate::ffmpeg::{BlackFrame, BlackInterval, ProcessError};
 
 /// `CreditDetectionPolicy`.
 mod policy {
@@ -544,25 +544,29 @@ mod entropy {
 impl DetectSegmentsTask {
     /// `CreditsBlackFrameAnalyzer.AnalyzeMediaFiles`: each item still needing
     /// credits gets them from its credit scenes, adjusted and stored. A
-    /// failed detection skips the item.
+    /// detection or an adjustment that fails or times out leaves the item
+    /// failed (PR 948).
     pub(super) async fn credit_scene_analyzer(
         &self,
         items: &mut [Item],
         config: &IntroSkipperConfig,
     ) -> Result<(), ServiceError> {
         for item in items.iter_mut().filter(|i| i.needs_analysis(Mode::Credits)) {
-            match self.detect_credits(&item.entry, config).await {
+            let snap = config.adjust_intro_based_on_chapters;
+            let found = match self.detect_credits(&item.entry, config).await {
                 Ok(Some(credits)) if credits.1 > 0.0 => {
-                    let snap = config.adjust_intro_based_on_chapters;
-                    self.store_found(item, Mode::Credits, credits, config, snap)
-                        .await?;
+                    self.adjust_intro_times(&item.entry, Mode::Credits, credits, config, snap)
+                        .await
                 }
                 Ok(_) => {
                     tracing::debug!(item = item.entry.name, "intro skipper: no credit scene");
+                    continue;
                 }
-                Err(err) => {
-                    tracing::debug!(%err, item = item.entry.name, "intro skipper: credit scene analysis failed");
-                }
+                Err(err) => Err(err),
+            };
+            match found {
+                Ok(credits) => self.store_segment(item, Mode::Credits, credits).await?,
+                Err(err) => item.failed(Mode::Credits, &err),
             }
         }
         Ok(())
@@ -574,7 +578,7 @@ impl DetectSegmentsTask {
         &self,
         entry: &QueuedEpisode,
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, String> {
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         let frames = self.keyframe_black_frames(entry, config).await?;
         if !frames.is_empty()
             && let Some(credits) = self.scene_credits(entry, &frames, config).await?
@@ -598,7 +602,7 @@ impl DetectSegmentsTask {
         entry: &QueuedEpisode,
         frames: &[BlackFrame],
         config: &IntroSkipperConfig,
-    ) -> Result<Option<(f64, f64)>, String> {
+    ) -> Result<Option<(f64, f64)>, ProcessError> {
         let minimum_duration = config.minimum_credits_duration;
         let (minimum, scene_change) =
             normalize_threshold(frames, config.black_frame_minimum_percentage);
@@ -693,7 +697,7 @@ impl DetectSegmentsTask {
         scene: &CreditScene,
         scene_change: i32,
         config: &IntroSkipperConfig,
-    ) -> Result<f64, String> {
+    ) -> Result<f64, ProcessError> {
         let Some((last_keyframe, first_black)) = boundary_keyframes(frames, scene) else {
             return Ok(scene.start_time);
         };
@@ -1529,7 +1533,8 @@ mod tests {
     /// by `UseAlternativeBlackFrameAnalyzer`, it stores each item's credits
     /// (adjusted), skips one whose credits are the user's
     /// (`SkipsAlreadyAnalyzedEpisodes`), and goes on past a failed scan
-    /// (`DetectionException_Continues`).
+    /// (`DetectionException_Continues`), whose episode is left unrecorded
+    /// (PR 948).
     #[tokio::test]
     async fn the_alternative_analyzer_runs_in_the_chain() {
         use ferrofin_core::ScheduledTask as _;
@@ -1582,11 +1587,19 @@ mod tests {
             let parsed: IntroSkipperConfig = serde_json::from_str(config).expect("config");
             let window_start =
                 task.queue(&parsed, None).await.expect("queue")[0].1[1].credits_fingerprint_start;
-            (scanned, credits, window_start)
+            let recorded = task
+                .actions
+                .season_states(crate::intro_skipper::tests::SEASON)
+                .await
+                .expect("states")
+                .remove(&Mode::Credits)
+                .expect("credits state")
+                .episode_ids;
+            (scanned, credits, window_start, recorded)
         };
         // A failed scan stores nothing and stops nothing; the user's credits
         // are not scanned for.
-        let (scanned, credits, _) = pass(FakeFfmpeg {
+        let (scanned, credits, _, recorded) = pass(FakeFfmpeg {
             fail_keyframe_scan: true,
             ..FakeFfmpeg::default()
         })
@@ -1594,14 +1607,16 @@ mod tests {
         assert_eq!(scanned.len(), 1, "{scanned:?}");
         assert!(scanned[0].ends_with("s01e02.mkv"));
         assert_eq!(credits, [Some((1500.0, 1600.0, true)), None]);
+        assert_eq!(recorded, std::collections::HashSet::from([ep_a]));
         // Black from 350 s into the credits window: credits, adjusted (the
         // end snaps to the episode's).
-        let (scanned, credits, window_start) = pass(FakeFfmpeg {
+        let (scanned, credits, window_start, recorded) = pass(FakeFfmpeg {
             keyframe_frames: dense(350.0, 448.0, 95, None),
             ..FakeFfmpeg::default()
         })
         .await;
         assert_eq!(scanned.len(), 1);
+        assert_eq!(recorded.len(), 2);
         assert_eq!(
             credits,
             [
