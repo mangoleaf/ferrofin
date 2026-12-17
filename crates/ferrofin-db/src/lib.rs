@@ -24,6 +24,7 @@ pub mod row_cache;
 mod sqlite_casing;
 #[cfg(target_os = "linux")]
 mod sqlite_mapping;
+mod sqlite_plans;
 pub mod sqlite_random;
 pub mod store;
 mod wal_checkpoints;

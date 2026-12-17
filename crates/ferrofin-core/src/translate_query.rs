@@ -622,7 +622,8 @@ pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> Query
     append_predicates(&mut qb, filter);
     qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#);
     if let Some(limit) = filter.limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit).max(0));
+        // A literal, as in `append_paging`.
+        qb.push(" LIMIT ").push(limit.max(0));
     }
     qb
 }
@@ -923,7 +924,8 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
         }
         qb.push(r#" ORDER BY "DateCreated" DESC, "Id" DESC"#);
         if let Some(limit) = limit {
-            qb.push(" LIMIT ").push_bind(limit);
+            // A literal, as in `append_paging`.
+            qb.push(" LIMIT ").push(limit);
         }
         qb.push(
             r#") SELECT bi.* FROM latest_albums
@@ -975,7 +977,8 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
     // mirrored into the tvshows builders, which would only move those
     // statements further from both upstream and the generic path.
     if let Some(limit) = limit {
-        qb.push(" LIMIT ").push_bind(limit);
+        // A literal, as in `append_paging`.
+        qb.push(" LIMIT ").push(limit);
     }
     qb
 }
@@ -1193,7 +1196,15 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     append_dimension_bounds(qb, filter);
 
     if let Some(locked) = filter.is_locked {
-        qb.push(r#" AND bi."IsLocked" = "#).push_bind(locked);
+        // A literal, never a bind: the planner reads no bound value
+        // (`ferrofin_db`'s `sqlite_plans`), and only the constant lets it
+        // prove that the partial `FerrofinIX_BaseItems_IsLocked`
+        // (`WHERE "IsLocked" = 1`) holds the rows.
+        qb.push(if locked {
+            r#" AND bi."IsLocked" = 1"#
+        } else {
+            r#" AND bi."IsLocked" = 0"#
+        });
     }
 
     // Sports/News/Kids are tag sugar in C#; fold them into the tag sets.
@@ -2609,6 +2620,8 @@ fn push_primary_versions_matching(
 /// blocks at `BaseItemRepository.TranslateQuery.cs:514-603` (v12).
 ///
 /// `IsPlayed` is [`push_is_played`]: a leaf's own state, a folder's roll-up.
+/// A query for listed ids tests each leaf by itself
+/// ([`push_leaf_is_played_per_row`]).
 fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     let Some(user_id) = filter.user_id() else {
         return;
@@ -2628,7 +2641,12 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
     }
     if let Some(want) = filter.is_played {
         qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played(qb, "bi", &uid, filter);
+        let leaf = if filter.item_ids.is_empty() {
+            push_leaf_is_played
+        } else {
+            push_leaf_is_played_per_row
+        };
+        push_is_played_with(qb, "bi", &uid, filter, leaf);
     }
     if let Some(want) = filter.is_resumable {
         push_resumable_predicate(qb, &uid, want, filter);
@@ -2726,12 +2744,19 @@ fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// Only for small anchored row sets, where the lists cost more to build than
 /// the rows cost to test: one folder's descendants or children
 /// ([`build_is_played_query`]), the newest series' recent episodes
-/// ([`build_latest_tv_episodes_query`]) and a library's newest rows, read
+/// ([`build_latest_tv_episodes_query`]), a library's newest rows, read
 /// until the caller has enough ([`push_newest_first_arms`], which names what
-/// a caller who never has enough pays); the counts' per-row test,
-/// [`push_is_played_by`], is per row for the same reason. The `IsPlayed`
-/// filter and sort keys elsewhere keep the list form, which suits the large
-/// result sets they range over.
+/// a caller who never has enough pays), and a query for listed ids
+/// ([`append_user_data_predicates`]: the similar-items filter pass, a
+/// client's `Ids`); the counts' per-row test,
+/// [`push_is_played_by`], is per row for the same reason. A client may list
+/// any number of ids, and no count switches the form back: past some hundreds
+/// of tested rows the lists win again, by a tenth or so at 7,490
+/// ([`build_latest_tv_episodes_query`] has the figures). The `IsPlayed`
+/// filter of every other query, and the `IsPlayed` and `IsUnplayed` sort keys
+/// of all of them (no caller in the server sorts listed ids by one; for a
+/// client that does, the key builds the lists), keep the list form,
+/// which suits the large result sets they range over.
 fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {alias}."Id" AND ud."UserId" = "#
@@ -4031,9 +4056,15 @@ fn order_column(by: ItemSortBy, _has_user: bool) -> &'static str {
 }
 
 /// Appends `LIMIT`/`OFFSET` from `start_index`/`limit` (C# `ApplyQueryPaging`).
+///
+/// The count is a literal, never a bind: which index serves a page depends
+/// on it (a known count makes sorting what a filter leaves cheaper than an
+/// ordered walk), and the planner reads no bound value (`ferrofin_db`'s
+/// `sqlite_plans`, which has the numbers). The offset plans nothing and
+/// stays bound.
 fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     if let Some(limit) = filter.limit {
-        qb.push(" LIMIT ").push_bind(i64::from(limit));
+        qb.push(" LIMIT ").push(limit);
         let offset = filter.start_index.unwrap_or(0);
         if offset > 0 {
             qb.push(" OFFSET ").push_bind(i64::from(offset));
@@ -4182,6 +4213,55 @@ mod tests {
             );
             assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:?}");
         }
+    }
+
+    /// An `IsLocked=true` filter reads the locked rows through the partial
+    /// `FerrofinIX_BaseItems_IsLocked`, never a walk of every item. Its
+    /// statement writes the constant the index's `WHERE` names; bound, the
+    /// planner could not tell that the index holds the rows.
+    #[tokio::test]
+    async fn a_locked_filter_seeks_the_partial_index() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let filter = InternalItemsQuery {
+            is_locked: Some(true),
+            limit: Some(50),
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = build_query(&filter, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| d
+                .starts_with("SEARCH bi USING INDEX FerrofinIX_BaseItems_IsLocked (IsLocked=?)")),
+            "{plan:?}"
+        );
+    }
+
+    /// A page writes its count into the statement and binds its offset
+    /// (`append_paging`): the planner needs the one and never reads the other.
+    #[test]
+    fn a_page_writes_its_count_and_binds_its_offset() {
+        let sql = build_query(
+            &InternalItemsQuery {
+                limit: Some(50),
+                start_index: Some(100),
+                ..InternalItemsQuery::default()
+            },
+            QueryShape::FullRows,
+        )
+        .into_sql()
+        .as_str()
+        .to_owned();
+        assert!(sql.ends_with(" LIMIT 50 OFFSET ?"), "{sql}");
     }
 
     /// The movies arm of the grouped Latest (`build_latest_movies_query`), as
@@ -4811,7 +4891,7 @@ mod tests {
         assert!(sql.contains(r#"bi."Type" IN"#), "{sql}");
         assert!(
             sql.ends_with(
-                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT ?"#
+                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT 3"#
             ),
             "{sql}"
         );
@@ -4923,7 +5003,7 @@ mod tests {
                 r#"WITH latest_albums AS MATERIALIZED (SELECT bi."Id" AS "Id","#,
                 r#" bi."DateCreated" AS "DateCreated" FROM "BaseItems" AS bi"#,
                 r#" WHERE bi."Type" = ? AND bi."IsVirtualItem" = 0 AND bi."TopParentId" = ?"#,
-                r#" ORDER BY "DateCreated" DESC, "Id" DESC LIMIT ?)"#,
+                r#" ORDER BY "DateCreated" DESC, "Id" DESC LIMIT 16)"#,
                 r#" SELECT bi.* FROM latest_albums"#,
                 r#" CROSS JOIN "BaseItems" AS bi ON bi."Id" = latest_albums."Id""#,
                 r#" ORDER BY latest_albums."DateCreated" DESC, latest_albums."Id" DESC"#,
@@ -4948,7 +5028,7 @@ mod tests {
                 r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Type" = ?"#,
                 r#" AND bi."IsVirtualItem" = 0 AND bi."TopParentId" IS NOT NULL"#,
                 r#" AND bi."TopParentId" IN (?"#,
-            )) && sql.ends_with(r#") ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT ?"#),
+            )) && sql.ends_with(r#") ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT 16"#),
             "{sql}"
         );
     }
@@ -5098,6 +5178,54 @@ mod tests {
         }
     }
 
+    /// An `Ids` list tests each listed leaf's played state by itself, a seek
+    /// of the user's `(UserId, Played, ItemId)` rows per id; a query without
+    /// one builds the leaf test's lists from the whole history as well.
+    #[tokio::test]
+    async fn an_id_list_tests_the_played_state_row_by_row() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D0)).await;
+        let user = std::sync::Arc::new(user);
+        let plan = async |item_ids: Vec<uuid::Uuid>| {
+            let filter = InternalItemsQuery {
+                user: Some(user.clone()),
+                is_played: Some(false),
+                item_ids,
+                ..InternalItemsQuery::default()
+            };
+            let mut builder = build_query(&filter, QueryShape::FullRows);
+            let mut query = builder.build();
+            let args = query.take_arguments().expect("arguments").expect("binds");
+            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+            sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+                .fetch_all(db.pool())
+                .await
+                .expect("explain query plan")
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+        };
+        let per_row = "SEARCH ud USING COVERING INDEX IX_UserData_UserId_Played_ItemId (UserId=? AND Played=? AND ItemId=?)";
+        let lists = |plan: &[String]| {
+            plan.iter()
+                .filter(|d| d.starts_with("LIST SUBQUERY"))
+                .count()
+        };
+
+        let listed = plan(vec![uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)]).await;
+        assert!(
+            listed
+                .iter()
+                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{listed:#?}"
+        );
+        assert!(listed.iter().any(|d| d == per_row), "{listed:#?}");
+        let browse = plan(Vec::new()).await;
+        assert!(!browse.iter().any(|d| d == per_row), "{browse:#?}");
+        assert!(lists(&browse) > lists(&listed), "{browse:#?} {listed:#?}");
+    }
+
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the
     /// key lookups must drive the query, not a `Type` index — see
     /// `append_type_filters`); without one the column stays indexable.
@@ -5165,7 +5293,7 @@ mod tests {
             "the fallback has no top-parent test: {sql}"
         );
         assert!(
-            sql.ends_with(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT ?"#),
+            sql.ends_with(r#" ORDER BY bi."DateCreated" DESC, bi."Id" DESC LIMIT 16"#),
             "{sql}"
         );
     }

@@ -1650,12 +1650,9 @@ fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
     qb.push(r#" ORDER BY p."Name" COLLATE NOCASE"#);
     let start = filter.start_index.unwrap_or(0);
     if filter.limit > 0 || start > 0 {
+        // A literal, as in `translate_query`'s `append_paging`.
         qb.push(" LIMIT ");
-        qb.push_bind(if filter.limit > 0 {
-            i64::from(filter.limit)
-        } else {
-            -1
-        });
+        qb.push(if filter.limit > 0 { filter.limit } else { -1 });
         if start > 0 {
             qb.push(" OFFSET ");
             qb.push_bind(i64::from(start));
@@ -4350,39 +4347,36 @@ mod tests {
                  persisted index key is portability-sensitive — the UPPER() on \
                  the narrowed path is a transient comparison and is fine: {sql}"
             );
-        }
 
-        // …and SQLite agrees: planning the unpaged form (identical plan to the
-        // paged one, which only adds a bound LIMIT) shows a single aggregate
-        // pass, and — the whole point of the dedup *predicate* — no temp B-tree
-        // sort, so the paged form's `LIMIT` can stop the scan early instead of
-        // ordering every person in the library first. `EXPLAIN QUERY PLAN` names
-        // each extra materialization pass `(subquery-N)`.
-        let sql = super::by_name_page_query(&InternalPeopleQuery::default())
-            .into_sql()
-            .as_str()
-            .to_owned();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                .fetch_all(db.pool())
-                .await
-                .expect("plan");
-        let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
-        assert!(
-            !details.iter().any(|d| d.contains("(subquery")),
-            "unnarrowed page plans one aggregate pass, got {details:?}"
-        );
-        assert!(
-            details
-                .iter()
-                .any(|d| d.contains("FerrofinIX_Peoples_NameNoCase_Cover")),
-            "the dedup pass must stay index-only, got {details:?}"
-        );
-        assert!(
-            !details.iter().any(|d| d.contains("TEMP B-TREE")),
-            "the page must come off the name index in order, not a sort of \
-             every person, got {details:?}"
-        );
+            // …and SQLite agrees, for the page as for the whole list (the
+            // page's count is in its text, so the planner sees it): a single
+            // aggregate pass, and — the whole point of the dedup *predicate* —
+            // no temp B-tree sort, so the page's `LIMIT` can stop the scan
+            // early instead of ordering every person in the library first.
+            // `EXPLAIN QUERY PLAN` names each extra materialization pass
+            // `(subquery-N)`.
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("plan");
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            assert!(
+                !details.iter().any(|d| d.contains("(subquery")),
+                "unnarrowed page plans one aggregate pass, got {details:?}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("FerrofinIX_Peoples_NameNoCase_Cover")),
+                "the dedup pass must stay index-only, got {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                "the page must come off the name index in order, not a sort of \
+                 every person, got {details:?}"
+            );
+        }
 
         // A narrowed query deliberately keeps the window function: it spans
         // only the matching rows there, which measures faster than any shape
@@ -4900,35 +4894,38 @@ mod tests {
             "{sql}"
         );
 
-        // The bound LIMIT is planned the same as none; plan the unpaged form.
+        // The page, whose count the planner sees in its text, and the whole
+        // list plan alike.
         let unpaged = InternalPeopleQuery {
             must_have_item: true,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&unpaged)
-            .into_sql()
-            .as_str()
-            .to_owned();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                .fetch_all(db.pool())
-                .await
-                .expect("plan");
-        let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
-        let item_probes: Vec<&&str> = details
-            .iter()
-            .filter(|d| d.contains(" b ") || d.ends_with(" b"))
-            .collect();
-        assert_eq!(item_probes.len(), 3, "outer, dedup and count: {details:?}");
-        assert!(
-            item_probes.iter().all(|d| d.starts_with("SEARCH b ")
-                && d.ends_with("USING INDEX IX_BaseItems_Name (Name=?)")),
-            "every item probe seeks the name index: {details:?}"
-        );
-        assert!(
-            !details.iter().any(|d| d.contains("TEMP B-TREE")),
-            "the page still comes off the name index in order: {details:?}"
-        );
+        for form in [&query, &unpaged] {
+            let sql = super::by_name_page_query(form)
+                .into_sql()
+                .as_str()
+                .to_owned();
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("plan");
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            let item_probes: Vec<&&str> = details
+                .iter()
+                .filter(|d| d.contains(" b ") || d.ends_with(" b"))
+                .collect();
+            assert_eq!(item_probes.len(), 3, "outer, dedup and count: {details:?}");
+            assert!(
+                item_probes.iter().all(|d| d.starts_with("SEARCH b ")
+                    && d.ends_with("USING INDEX IX_BaseItems_Name (Name=?)")),
+                "every item probe seeks the name index: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                "the page still comes off the name index in order: {details:?}"
+            );
+        }
     }
 
     /// C# `IsFavorite` (v12.2 `PeopleRepository.cs:402-416`): the people
