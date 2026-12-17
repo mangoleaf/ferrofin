@@ -75,8 +75,8 @@ compare with.
     BlackInterval cache keys. 12.0's later hash changes arrive with the
     features they describe: the credits pass (which freezes Credits' `prefer`,
     `pct` and `minRegion` at the defaults and moves to
-    `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end and cold-open
-    tokens, subtitles, the chapter source, season overrides, per-mode playback
+    `bflegacy`/`bfVersion=3`), Recap's `v3` with its sting end token,
+    subtitles, the chapter source, season overrides, per-mode playback
     offsets and the newer detection-cache versions;
   - each ffmpeg filter scan names its `blackframe`, `showinfo` or `metadata`
     instance with a token drawn per scan and reads only that instance's lines,
@@ -122,7 +122,27 @@ compare with.
     join across a gap of up to half the shorter one, except in recaps; a
     shifted alignment compares its whole overlap; the pair is picked by its
     left range, the first on a tie; and a point lasts 1365/11025 s. A region
-    discarded for exceeding the maximum is logged at `debug`.
+    discarded for exceeding the maximum is logged at `debug`;
+  - Chromaprint's settled-season consensus (`28907c5` PR 1099, `a6cd8c4`
+    PR 1113): with `UseSettledSeasonChromaprintConsensus` (on by default), a
+    settled season's reanalysis keeps an intro or credits region only when a
+    local group of neighbouring episodes shares it, a group of
+    `SettledSeasonChromaprintConsensusEpisodes` (10, read as 2 to 1000)
+    episodes, fewer when comparable groups or three quarters of the season
+    agree, never one. The Introduction and Credits hashes carry
+    `settledChromaprintConsensus=local-v2:N` only while settled-season
+    reanalysis is on, so a default install keeps its hashes. `34a9647`
+    (PR 1108, a settled sibling another analyzer found is not re-derived)
+    needs each segment's analyzer source, which the store gets with the
+    provenance phase: it is ported after it (gl-2145);
+  - the cold-open recap anchor (`752f2f0` PR 955): with
+    `AnchorRecapToColdOpen` (off by default), a Chromaprint recap starts at the
+    last black frame up to 10 s before its sting, or at the sting, when the
+    sting starts after 5 s; such a recap beats one that snaps to 0:00, so an
+    anchored recap is compared with every other episode, not only until its
+    first match. The Recap hash carries `coldOpen=True` only when it is on;
+  - fingerprints and detections are always cached (`9080478` PR 966):
+    `CacheFingerprints` is gone, and a stored or adopted `false` is ignored.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes

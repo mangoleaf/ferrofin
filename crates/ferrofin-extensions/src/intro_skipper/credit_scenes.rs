@@ -1205,10 +1205,7 @@ mod tests {
             ffmpeg: Arc::clone(&fake) as Arc<dyn crate::ffmpeg::FfmpegService>,
             ..h.task.clone()
         };
-        let mut config = IntroSkipperConfig {
-            cache_fingerprints: false,
-            ..IntroSkipperConfig::default()
-        };
+        let mut config = IntroSkipperConfig::default();
         configure(&mut config);
         let queued = task.queue(&config, None).await.expect("queue");
         let entry = QueuedEpisode {
@@ -1521,7 +1518,7 @@ mod tests {
     #[tokio::test]
     async fn the_alternative_analyzer_runs_in_the_chain() {
         use ferrofin_core::ScheduledTask as _;
-        let config = r#"{"UseAlternativeBlackFrameAnalyzer":true,"CacheFingerprints":false}"#;
+        let config = r#"{"UseAlternativeBlackFrameAnalyzer":true}"#;
         let (ep_a, ep_b) = (TWO_EPISODES[0].0, TWO_EPISODES[1].0);
         // One fresh pass (analysed items are not analysed again): the
         // keyframe scans made, and each episode's credits.

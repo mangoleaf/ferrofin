@@ -71,10 +71,11 @@ pub(super) fn analysis(
         b(ffmpeg_valid),
         chromaprint_stream(c),
     );
+    let settled = settled_consensus(c, mode, action, ffmpeg_valid);
     let input = match mode {
         AnalysisMode::Introduction => format!(
             "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
-             |pct={}|limit={}|min={}|max={}{fingerprint}{}",
+             |pct={}|limit={}|min={}|max={}{fingerprint}{settled}{}",
             b(c.prefer_chromaprint),
             c.chapter_analyzer_introduction_pattern,
             b(c.full_length_chapters),
@@ -95,7 +96,7 @@ pub(super) fn analysis(
              |pct={}|maxCredits={}|maxMovie={}|probe={}\
              |minRegion={}\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
-             |bfalt={}|bfrefine={}|bfaltVersion=2{}{fingerprint}\
+             |bfalt={}|bfrefine={}|bfaltVersion=2{}{fingerprint}{settled}\
              |animePreview={}{}",
             b(c.prefer_chromaprint),
             c.chapter_analyzer_end_credits_pattern,
@@ -124,7 +125,7 @@ pub(super) fn analysis(
         AnalysisMode::Recap => format!(
             "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
              |detMin={}|detMax={}\
-             |recapBlackFrames={}|bfmin={}|bfthr={}\
+             |recapBlackFrames={}|bfmin={}|bfthr={}{}\
              |pct={}|limit={}{fingerprint}{}",
             b(c.prefer_chromaprint),
             c.chapter_analyzer_recap_pattern,
@@ -137,6 +138,7 @@ pub(super) fn analysis(
             b(c.detect_recap_using_black_frames),
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
+            recap_cold_open(c),
             c.analysis_percent,
             c.analysis_length_limit,
             adjustment(c),
@@ -187,6 +189,38 @@ fn chromaprint_stream(c: &IntroSkipperConfig) -> String {
     format!(
         "|audioLanguage={language}|audioMostChannels={}{rank}",
         b(c.prefer_audio_stream_with_most_channels)
+    )
+}
+
+/// `ConfigHasher.RecapColdOpenToken` (PR 955): only when on, so the default
+/// keeps its hash.
+fn recap_cold_open(c: &IntroSkipperConfig) -> &'static str {
+    if c.anchor_recap_to_cold_open {
+        "|coldOpen=True"
+    } else {
+        ""
+    }
+}
+
+/// `ConfigHasher.SettledConsensusToken` (PR 1099, `local-v2` since PR 1113):
+/// the consensus changes what a settled-season reanalysis stores, so it is
+/// hashed only while one can use it, and a default install keeps its hash.
+fn settled_consensus(
+    c: &IntroSkipperConfig,
+    mode: AnalysisMode,
+    action: AnalyzerAction,
+    ffmpeg_valid: bool,
+) -> String {
+    if !ffmpeg_valid
+        || !c.reanalyze_settled_seasons
+        || (mode == AnalysisMode::Credits && action == AnalyzerAction::BlackFrame)
+        || !c.use_settled_season_chromaprint_consensus
+    {
+        return String::new();
+    }
+    format!(
+        "|settledChromaprintConsensus=local-v2:{}",
+        c.settled_consensus_episodes()
     )
 }
 
@@ -507,6 +541,91 @@ mod tests {
         // policy, so a language under the lowest-index policy hashes apart.
         assert_eq!(
             hash(&config("eng", false)) != hash(&config("", false)),
+            changes
+        );
+    }
+
+    /// `TestConfigHasher.SettledConsensusHash_PreservesDisabledHashAndTracksEnabledAlgorithm`
+    /// (PR 1113): the consensus enters the hash only with settled-season
+    /// reanalysis on, and then follows its episode target.
+    #[test]
+    fn the_settled_consensus_is_hashed_only_while_it_can_run() {
+        let hash = |c: &IntroSkipperConfig| default_action(c, AnalysisMode::Introduction);
+        let config = |reanalyze, consensus, episodes| IntroSkipperConfig {
+            reanalyze_settled_seasons: reanalyze,
+            use_settled_season_chromaprint_consensus: consensus,
+            settled_season_chromaprint_consensus_episodes: episodes,
+            ..IntroSkipperConfig::default()
+        };
+        let disabled = config(true, false, 10);
+        let enabled = config(true, true, 10);
+        let changed_minimum = config(true, true, 11);
+        let reanalysis_off = config(false, true, 10);
+        assert_eq!(hash(&IntroSkipperConfig::default()), hash(&disabled));
+        assert_eq!(hash(&reanalysis_off), hash(&config(false, false, 10)));
+        assert_ne!(hash(&disabled), hash(&enabled));
+        assert_ne!(hash(&enabled), hash(&changed_minimum));
+        // The token as 12.0 writes it, with the target as its setter clamps
+        // it; Credits carry it unless black frames find them, and Recap,
+        // which no consensus confirms, never.
+        assert_eq!(
+            settled_consensus(
+                &enabled,
+                AnalysisMode::Credits,
+                AnalyzerAction::Default,
+                true
+            ),
+            "|settledChromaprintConsensus=local-v2:10"
+        );
+        assert_eq!(
+            settled_consensus(
+                &config(true, true, 0),
+                AnalysisMode::Introduction,
+                AnalyzerAction::Default,
+                true
+            ),
+            "|settledChromaprintConsensus=local-v2:2"
+        );
+        assert_eq!(
+            settled_consensus(
+                &enabled,
+                AnalysisMode::Credits,
+                AnalyzerAction::BlackFrame,
+                true
+            ),
+            ""
+        );
+        assert_eq!(
+            settled_consensus(
+                &enabled,
+                AnalysisMode::Introduction,
+                AnalyzerAction::Default,
+                false
+            ),
+            ""
+        );
+        assert_eq!(
+            default_action(&disabled, AnalysisMode::Recap),
+            default_action(&enabled, AnalysisMode::Recap)
+        );
+    }
+
+    /// `TestAnalysisConfigHash`'s `AnchorRecapToColdOpen` case (PR 955): it
+    /// changes the Recap hash only, and only when on.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Recap, true)]
+    #[case(AnalysisMode::Introduction, false)]
+    #[case(AnalysisMode::Credits, false)]
+    fn the_cold_open_anchor_changes_only_the_recap_hash(
+        #[case] mode: AnalysisMode,
+        #[case] changes: bool,
+    ) {
+        let anchored = IntroSkipperConfig {
+            anchor_recap_to_cold_open: true,
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&IntroSkipperConfig::default(), mode) != default_action(&anchored, mode),
             changes
         );
     }

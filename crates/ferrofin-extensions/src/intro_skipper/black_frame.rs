@@ -23,14 +23,15 @@ use crate::ffmpeg::BlackFrame;
 
 /// `_maximumError`: the bisection stops when its bounds are this close.
 const MAXIMUM_ERROR: f64 = 4.0;
+/// A sting starting this close to 0:00 opens the episode: there is no cold
+/// open to keep (`RecapDetectionHelper.ColdOpenStartThreshold`).
+const COLD_OPEN_START_THRESHOLD: f64 = 5.0;
+/// The fade between a cold open and the recap is looked for this many seconds
+/// before the sting (`ColdOpenLeadInWindow`).
+const COLD_OPEN_LEAD_IN: f64 = 10.0;
 
-/// `BuildRecapFromBlackFrames`: from the start to the latest black frame
-/// between `minimum` and `maximum`.
-pub(super) fn recap_from_black_frames(
-    frames: &[BlackFrame],
-    minimum: f64,
-    maximum: f64,
-) -> Option<(f64, f64)> {
+/// `LatestBlackFrameTime`: the latest black frame in `[minimum, maximum]`.
+fn latest_black_frame(frames: &[BlackFrame], minimum: f64, maximum: f64) -> Option<f64> {
     let mut latest: Option<f64> = None;
     for frame in frames {
         if frame.time < minimum || frame.time > maximum {
@@ -40,7 +41,39 @@ pub(super) fn recap_from_black_frames(
             latest = Some(frame.time);
         }
     }
-    latest.map(|t| (0.0, t))
+    latest
+}
+
+/// `BuildRecapFromBlackFrames`: from the start to the latest black frame
+/// between `minimum` and `maximum`.
+pub(super) fn recap_from_black_frames(
+    frames: &[BlackFrame],
+    minimum: f64,
+    maximum: f64,
+) -> Option<(f64, f64)> {
+    latest_black_frame(frames, minimum, maximum).map(|t| (0.0, t))
+}
+
+/// `BuildRecapFromSting` (PR 955): a recap around a shared Chromaprint
+/// sting, ending at the latest black frame before the boundary, as the
+/// black-frame fallback's. It starts at 0 unless `anchor` is on and the sting
+/// starts after [`COLD_OPEN_START_THRESHOLD`]: then at the latest black frame
+/// [`COLD_OPEN_LEAD_IN`] before the sting, or at the sting, and an anchored
+/// recap shorter than `minimum` is none. The time adjustment still snaps a
+/// start near 0 to 0.
+fn recap_from_sting(
+    sting: (f64, f64),
+    frames: &[BlackFrame],
+    minimum: f64,
+    boundary: f64,
+    anchor: bool,
+) -> Option<(f64, f64)> {
+    let recap = recap_from_black_frames(frames, minimum.max(sting.1.ceil()), boundary)?;
+    if !anchor || sting.0 <= COLD_OPEN_START_THRESHOLD {
+        return Some(recap);
+    }
+    let start = latest_black_frame(frames, sting.0 - COLD_OPEN_LEAD_IN, sting.0).unwrap_or(sting.0);
+    (recap.1 - start >= minimum).then_some((start, recap.1))
 }
 
 impl DetectSegmentsTask {
@@ -267,9 +300,9 @@ impl DetectSegmentsTask {
     }
 
     /// `BuildRecapFromChromaprintCandidateAsync`: a shared recap card (`card`)
-    /// becomes a recap from the start to the last black frame after it,
-    /// before the boundary. `frames` caches each item's black frames for the
-    /// pass.
+    /// becomes a recap to the last black frame after it, before the boundary
+    /// ([`recap_from_sting`]). `frames` caches each item's black frames for
+    /// the pass.
     pub(super) async fn recap_from_card(
         &self,
         entry: &QueuedEpisode,
@@ -295,9 +328,13 @@ impl DetectSegmentsTask {
                     .unwrap_or_default(),
             ),
         };
-        // `Math.Max(MinimumRecapDetectionDuration, (int)Math.Ceiling(card.End))`.
-        let minimum = f64::from(config.minimum_recap_detection_duration).max(card.1.ceil());
-        Ok(recap_from_black_frames(frames, minimum, boundary))
+        Ok(recap_from_sting(
+            card,
+            frames,
+            f64::from(config.minimum_recap_detection_duration),
+            boundary,
+            config.anchor_recap_to_cold_open,
+        ))
     }
 }
 
@@ -328,5 +365,49 @@ mod tests {
         #[case] expected: Option<(f64, f64)>,
     ) {
         assert_eq!(recap_from_black_frames(frames, 5.0, maximum), expected);
+    }
+
+    /// `TestRecapDetection.BuildRecapFromSting_StartsAtColdOpenFadeOnlyWhenAnchored`:
+    /// black frames at 28 s (the fade after a cold open), 50 s (inside the
+    /// recap) and 90 s (the montage end); a 5 s sting; the scan ends at 120 s.
+    #[rstest::rstest]
+    #[case(true, 35.0, 28.0)]
+    #[case(false, 35.0, 0.0)]
+    #[case(true, 4.0, 0.0)]
+    #[case(true, 75.0, 75.0)]
+    fn a_recap_starts_at_the_cold_open_fade_only_when_anchored(
+        #[case] anchor: bool,
+        #[case] sting_start: f64,
+        #[case] expected_start: f64,
+    ) {
+        let frames = [
+            frame(100, 28.0, 0),
+            frame(100, 50.0, 1),
+            frame(100, 90.0, 2),
+        ];
+        assert_eq!(
+            recap_from_sting(
+                (sting_start, sting_start + 5.0),
+                &frames,
+                15.0,
+                120.0,
+                anchor
+            ),
+            Some((expected_start, 90.0))
+        );
+    }
+
+    /// `BuildRecapFromSting_ReturnsNull_WhenNoBlackFrameClosesTheRecap` and
+    /// `…_WhenAnchoredRecapIsShorterThanMinimum`: black frames at 28 and 41
+    /// close a 0–41 recap, but anchoring it at 28 leaves 13 s, under the
+    /// minimum.
+    #[rstest::rstest]
+    #[case(&[frame(100, 28.0, 0)])]
+    #[case(&[frame(100, 28.0, 0), frame(100, 41.0, 1)])]
+    fn an_anchored_recap_needs_its_end_and_its_minimum(#[case] frames: &[BlackFrame]) {
+        assert_eq!(
+            recap_from_sting((35.0, 40.0), frames, 15.0, 120.0, true),
+            None
+        );
     }
 }

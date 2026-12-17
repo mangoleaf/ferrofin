@@ -484,6 +484,13 @@ pub struct IntroSkipperConfig {
     pub auto_detect_intros: bool,
     /// Re-analyze a season once it has settled (no new episodes for a while).
     pub reanalyze_settled_seasons: bool,
+    /// A settled season's reanalysis keeps a Chromaprint intro or credits
+    /// only when neighbouring episodes share it
+    /// (`UseSettledSeasonChromaprintConsensus`, PR 1099).
+    pub use_settled_season_chromaprint_consensus: bool,
+    /// The episodes such a consensus group aims for, read as 2 to 1000
+    /// (`SettledSeasonChromaprintConsensusEpisodes`, PR 1099).
+    pub settled_season_chromaprint_consensus_episodes: i32,
     /// Hours without new episodes before a season is "settled".
     pub settled_season_delay_hours: i32,
     /// Update missing media segments during a library scan.
@@ -527,8 +534,6 @@ pub struct IntroSkipperConfig {
     pub analysis_percent: i32,
     /// Hard cap (minutes) on the analysis window.
     pub analysis_length_limit: i32,
-    /// Cache fingerprints to disk between runs.
-    pub cache_fingerprints: bool,
     /// Minimum recap length (seconds).
     pub minimum_recap_duration: i32,
     /// Maximum recap length (seconds).
@@ -587,6 +592,10 @@ pub struct IntroSkipperConfig {
     // ---- Black Frame ------------------------------------------------------
     /// Fall back to black-frame detection for recaps.
     pub detect_recap_using_black_frames: bool,
+    /// Start a Chromaprint recap at the fade before its shared sting instead
+    /// of 0:00, so a cold open before it is not skipped
+    /// (`AnchorRecapToColdOpen`, PR 955).
+    pub anchor_recap_to_cold_open: bool,
     /// Use the experimental alternative black-frame analyzer.
     pub use_alternative_black_frame_analyzer: bool,
     /// Frame-level refine of the credits boundary (alt analyzer).
@@ -663,6 +672,8 @@ impl Default for IntroSkipperConfig {
             // General
             auto_detect_intros: true,
             reanalyze_settled_seasons: false,
+            use_settled_season_chromaprint_consensus: true,
+            settled_season_chromaprint_consensus_episodes: 10,
             settled_season_delay_hours: 24,
             update_media_segments: true,
             exclude_series: String::new(),
@@ -683,7 +694,6 @@ impl Default for IntroSkipperConfig {
             full_length_chapters: false,
             analysis_percent: 25,
             analysis_length_limit: 10,
-            cache_fingerprints: true,
             minimum_recap_duration: 15,
             maximum_recap_duration: 120,
             minimum_recap_detection_duration: 15,
@@ -713,6 +723,7 @@ impl Default for IntroSkipperConfig {
             intro_end_offset: 0,
             // Black Frame
             detect_recap_using_black_frames: false,
+            anchor_recap_to_cold_open: false,
             use_alternative_black_frame_analyzer: false,
             refine_credits_boundary: true,
             detect_non_black_credits: true,
@@ -746,6 +757,14 @@ impl Default for IntroSkipperConfig {
             // always "installed" (the upstream flag = plugin presence).
             file_transformation_plugin_enabled: true,
         }
+    }
+}
+
+impl IntroSkipperConfig {
+    /// `SettledSeasonChromaprintConsensusEpisodes` as its setter clamps it.
+    pub(crate) fn settled_consensus_episodes(&self) -> i32 {
+        self.settled_season_chromaprint_consensus_episodes
+            .clamp(2, 1000)
     }
 }
 
@@ -1276,8 +1295,9 @@ impl DetectSegmentsTask {
     }
 
     /// Fingerprints an episode window from the item's audio stream
-    /// ([`audio_stream::resolve`]), through its cache file when
-    /// `CacheFingerprints`.
+    /// ([`audio_stream::resolve`]), through its cache file, always (PR 966
+    /// removed `CacheFingerprints`: a new episode is compared with its
+    /// analysed siblings' cached prints).
     ///
     /// A print is keyed by the item, the mode and the window in whole
     /// seconds, and holds its stream ([`decode_print`]); like 12.0's since PR
@@ -1310,37 +1330,33 @@ impl DetectSegmentsTask {
         .await;
         let cache_mode = fingerprint_cache_mode(mode);
         let cache = self.print_path(entry.episode_id, start, end, cache_mode);
-        if config.cache_fingerprints {
-            if let Some(points) = read_print(&cache, selection).await {
-                return Ok(points);
-            }
-            let own = self.print_path(entry.episode_id, start, end, mode);
-            if cache_mode != mode
-                && let Some(points) = read_print(&own, selection).await
-            {
-                let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
-                return Ok(points);
-            }
+        if let Some(points) = read_print(&cache, selection).await {
+            return Ok(points);
+        }
+        let own = self.print_path(entry.episode_id, start, end, mode);
+        if cache_mode != mode
+            && let Some(points) = read_print(&own, selection).await
+        {
+            let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
+            return Ok(points);
         }
         let points = fingerprinter
             .fingerprint(&entry.path, start, end, selection.stream, options)
             .await?;
-        if config.cache_fingerprints {
-            let _ = tokio::fs::create_dir_all(self.cache_dir.resolve()).await;
-            let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
-        }
+        let _ = tokio::fs::create_dir_all(self.cache_dir.resolve()).await;
+        let _ = tokio::fs::write(&cache, encode_print(selection, &points)).await;
         Ok(points)
     }
 
-    /// A silence or keyframe detection, through its cache file when
-    /// `CacheFingerprints` (`DetectionCacheService.TryRead`/`Write`, kept as
-    /// files beside the prints): keyed by the item, the mode, the exact window
-    /// and the detection's `ConfigHasher.DetectionCache` hash, so a setting the
+    /// A silence or keyframe detection, through its cache file
+    /// (`DetectionCacheService.TryRead`/`Write`, kept as files beside the
+    /// prints): keyed by the item, the mode, the exact window and the
+    /// detection's `ConfigHasher.DetectionCache` hash, so a setting the
     /// detection reads misses the cache.
     async fn detection_cached<T, F>(
         &self,
         (entry, mode, window): (&queue::QueuedEpisode, WireMode, (f64, f64)),
-        (kind, hash, enabled): (&str, &str, bool),
+        (kind, hash): (&str, &str),
         detect: F,
     ) -> Result<Vec<T>, String>
     where
@@ -1354,14 +1370,13 @@ impl DetectSegmentsTask {
             window.0,
             window.1
         ));
-        if enabled
-            && let Ok(bytes) = tokio::fs::read(&cache).await
+        if let Ok(bytes) = tokio::fs::read(&cache).await
             && let Ok(found) = serde_json::from_slice(&bytes)
         {
             return Ok(found);
         }
         let found = detect.await?;
-        if enabled && let Ok(bytes) = serde_json::to_vec(&found) {
+        if let Ok(bytes) = serde_json::to_vec(&found) {
             let _ = tokio::fs::create_dir_all(self.cache_dir.resolve()).await;
             let _ = tokio::fs::write(&cache, bytes).await;
         }
@@ -1380,7 +1395,7 @@ impl DetectSegmentsTask {
         let hash = config_hash::detection_cache(config, config_hash::Detection::Silence);
         self.detection_cached(
             (entry, mode, window),
-            (SILENCE_CACHE, &hash, config.cache_fingerprints),
+            (SILENCE_CACHE, &hash),
             self.ffmpeg.detect_silence(
                 &entry.path,
                 window.0,
@@ -1431,7 +1446,7 @@ impl DetectSegmentsTask {
         let frames = self
             .detection_cached(
                 (entry, mode, window),
-                (BLACK_FRAME_CACHE, &hash, config.cache_fingerprints),
+                (BLACK_FRAME_CACHE, &hash),
                 self.ffmpeg.detect_black_frames(
                     &entry.path,
                     window.0,
@@ -1463,7 +1478,7 @@ impl DetectSegmentsTask {
         let start = entry.credits_fingerprint_start;
         self.detection_cached(
             (entry, WireMode::Credits, (start, 0.0)),
-            (BLACK_FRAME_CACHE, &hash, config.cache_fingerprints),
+            (BLACK_FRAME_CACHE, &hash),
             self.ffmpeg.detect_keyframe_black_frames(
                 &entry.path,
                 start,
@@ -1493,7 +1508,7 @@ impl DetectSegmentsTask {
         let found = self
             .detection_cached(
                 (entry, WireMode::Credits, window),
-                (BLACK_INTERVAL_CACHE, &hash, config.cache_fingerprints),
+                (BLACK_INTERVAL_CACHE, &hash),
                 self.ffmpeg.detect_black_intervals(
                     &entry.path,
                     window,
@@ -1550,7 +1565,7 @@ impl DetectSegmentsTask {
         };
         self.detection_cached(
             (entry, WireMode::Credits, (start, end)),
-            (KEYFRAME_VISUAL_CACHE, &hash, config.cache_fingerprints),
+            (KEYFRAME_VISUAL_CACHE, &hash),
             detect,
         )
         .await
@@ -1568,7 +1583,7 @@ impl DetectSegmentsTask {
         let hash = config_hash::detection_cache(config, config_hash::Detection::Keyframe);
         self.detection_cached(
             (entry, mode, window),
-            (KEYFRAME_CACHE, &hash, config.cache_fingerprints),
+            (KEYFRAME_CACHE, &hash),
             self.ffmpeg
                 .detect_keyframes(&entry.path, window.0, window.1, options),
         )
@@ -3016,7 +3031,7 @@ mod tests {
     }
 
     /// A detection is cached under the settings it reads
-    /// (`ConfigHasher.DetectionCache`), and only with `CacheFingerprints`.
+    /// (`ConfigHasher.DetectionCache`).
     #[tokio::test]
     async fn detections_are_cached_under_their_settings() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
@@ -3055,14 +3070,6 @@ mod tests {
         };
         detect(noisier).await;
         assert_eq!(calls(), 2, "a setting the detection reads misses");
-        let uncached = IntroSkipperConfig {
-            cache_fingerprints: false,
-            silence_detection_maximum_noise: -30,
-            ..base
-        };
-        detect(uncached.clone()).await;
-        detect(uncached).await;
-        assert_eq!(calls(), 4, "CacheFingerprints off: always detected");
     }
 
     /// The same named chapters for every item.
@@ -3989,6 +3996,189 @@ mod tests {
         assert_eq!(h.actions.segments(EP_A).await.expect("tier"), before);
     }
 
+    /// The harness task over `config`, fingerprinting each `/media/…` path as
+    /// `prints` gives, and with `ffmpeg`'s detections.
+    fn printed(
+        h: &Harness,
+        config: &str,
+        prints: &[(&str, Vec<u32>)],
+        ffmpeg: Arc<crate::ffmpeg::FakeFfmpeg>,
+    ) -> DetectSegmentsTask {
+        let media = h.cache.path().join("media");
+        let prints = prints
+            .iter()
+            .map(|(path, print)| {
+                let real = media.join(path.trim_start_matches("/media/"));
+                (real.to_string_lossy().into_owned(), print.clone())
+            })
+            .collect();
+        DetectSegmentsTask {
+            fingerprinter: Some(Arc::new(FakeFingerprinter {
+                prints,
+                calls: Arc::clone(&h.calls),
+            })),
+            ffmpeg,
+            ..configured(h, config)
+        }
+    }
+
+    /// `TestRecapDetection.AnalyzeMediaFiles_AnchoredRecapSurvivesAnEarlierPairMatchingAtEpisodeStart`
+    /// (PR 955): A opens with a logo B also has at 0:00 and, after a cold
+    /// open, a sting at 35 s that C also has; black frames sit at 28 s (the
+    /// fade before the sting), 50 s and 90 s. In every order, A's recap starts
+    /// at the fade, and each episode's black frames are scanned once however
+    /// many pairs it takes part in.
+    #[rstest]
+    #[case("ABC")]
+    #[case("ACB")]
+    #[case("BAC")]
+    #[case("BCA")]
+    #[case("CAB")]
+    #[case("CBA")]
+    #[tokio::test]
+    async fn an_anchored_recap_survives_an_earlier_pair_matching_at_the_start(#[case] order: &str) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let position =
+            |seconds: f64| (seconds / ferrofin_chromaprint::SAMPLE_DURATION).round() as u32;
+        // Sixty seconds of points unique to one episode, overlaid with runs
+        // shared with others.
+        let print = |unique: u32, runs: &[(f64, f64, u32)]| -> Vec<u32> {
+            let mut points: Vec<u32> = (0..position(60.0)).map(|i| unique + i).collect();
+            for &(start, end, shared) in runs {
+                for i in position(start)..position(end) {
+                    points[i as usize] = shared + i - position(start);
+                }
+            }
+            points
+        };
+        let path = |name: char| format!("/media/{name}.mkv");
+        let episodes: Vec<(Uuid, String, f64)> = order
+            .chars()
+            .map(|name| (Uuid::from_u128(u128::from(name)), path(name), 1800.0))
+            .collect();
+        let seeded: Vec<(Uuid, &str, f64)> = episodes
+            .iter()
+            .map(|(id, path, duration)| (*id, path.as_str(), *duration))
+            .collect();
+        let h = harness(&seeded, true, "{}", true).await;
+        let (a, b, c) = (path('A'), path('B'), path('C'));
+        let prints = [
+            (
+                a.as_str(),
+                print(0x10000, &[(0.0, 5.0, 0x1000), (35.0, 40.0, 0x2000)]),
+            ),
+            (b.as_str(), print(0x20000, &[(0.0, 5.0, 0x1000)])),
+            (c.as_str(), print(0x30000, &[(35.0, 40.0, 0x2000)])),
+        ];
+        let black = |time, frame| crate::ffmpeg::BlackFrame {
+            percentage: 100,
+            time,
+            frame,
+        };
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            chromaprint: true,
+            range_frames: Some(vec![black(28.0, 0), black(50.0, 1), black(90.0, 2)]),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = printed(
+            &h,
+            r#"{"ScanIntroduction":false,"ScanCredits":false,"ScanPreview":false,"ScanCommercial":false,
+                "AnchorRecapToColdOpen":true,"MaximumFingerprintPointDifferences":0,"MaximumTimeSkip":0.2,
+                "InvertedIndexShift":0,"AdjustIntroBasedOnChapters":false,"AdjustIntroBasedOnSilence":false,
+                "SnapToKeyframe":false}"#,
+            &prints,
+            Arc::clone(&ffmpeg),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let recap: Vec<(f64, f64)> = h
+            .actions
+            .segments(Uuid::from_u128(u128::from('A')))
+            .await
+            .expect("segments")
+            .iter()
+            .filter(|s| s.mode == WireMode::Recap)
+            .map(|s| (s.start, s.end))
+            .collect();
+        assert_eq!(recap, [(28.0, 90.0)]);
+        let scans = ffmpeg
+            .log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|call| call.0 == "blackframe")
+            .count();
+        assert_eq!(scans, 3);
+    }
+
+    /// A settled season's reanalysis keeps a Chromaprint intro only where a
+    /// local group of neighbours shares it (`UseSettledSeasonChromaprintConsensus`,
+    /// PR 1099): five of six episodes share an opening, and the sixth shares a
+    /// shorter one with the fifth alone. The consensus drops the sixth's;
+    /// with the setting off, the sixth keeps it.
+    #[rstest]
+    #[case(true, 0)]
+    #[case(false, 1)]
+    #[tokio::test]
+    async fn a_settled_season_keeps_only_intros_its_neighbours_share(
+        #[case] consensus: bool,
+        #[case] sixth: usize,
+    ) {
+        let points = |count: u32, base: u32, step: u32| -> Vec<u32> {
+            (0..count)
+                .map(|i| base.wrapping_add(i.wrapping_mul(step)))
+                .collect()
+        };
+        let (opening, other) = (
+            points(201, 0x4000_0000, 7919),
+            points(151, 0x2000_0000, 5003),
+        );
+        let episodes: Vec<(Uuid, String, f64)> = (1..=6u32)
+            .map(|n| {
+                (
+                    Uuid::from_u128(0xB0 + u128::from(n)),
+                    format!("/media/e{n}.mkv"),
+                    1800.0,
+                )
+            })
+            .collect();
+        let seeded: Vec<(Uuid, &str, f64)> = episodes
+            .iter()
+            .map(|(id, path, duration)| (*id, path.as_str(), *duration))
+            .collect();
+        let prints: Vec<(&str, Vec<u32>)> = (1..=6u32)
+            .zip(&seeded)
+            .map(|(n, (_, path, _))| {
+                let mut print = points(1200, 0x8000_0000 + n * 104_729, 3571);
+                if n <= 5 {
+                    print[200..401].copy_from_slice(&opening);
+                }
+                if n >= 5 {
+                    print[700..851].copy_from_slice(&other);
+                }
+                (*path, print)
+            })
+            .collect();
+        let h = harness(&seeded, true, "{}", true).await;
+        let task = printed(
+            &h,
+            &format!(
+                r#"{{"ReanalyzeSettledSeasons":true,"UseSettledSeasonChromaprintConsensus":{consensus},
+                    "ScanCredits":false,"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false}}"#
+            ),
+            &prints,
+            Arc::new(crate::ffmpeg::FakeFfmpeg {
+                chromaprint: true,
+                ..crate::ffmpeg::FakeFfmpeg::default()
+            }),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        assert_eq!(intro_state(&h).await.settled_episode_ids.len(), 6);
+        for (id, _, _) in &seeded[..5] {
+            assert_eq!(intros_of(&h.segments, *id).await.len(), 1);
+        }
+        assert_eq!(intros_of(&h.segments, seeded[5].0).await.len(), sixth);
+    }
+
     /// An anime preview derived from the credits survives the Preview mode's
     /// stale-segment cleanup that follows it (upstream stores it under the
     /// Credits hash, so that cleanup deletes it — a bug not ported).
@@ -4609,39 +4799,38 @@ mod tests {
         );
     }
 
-    /// Without `CacheFingerprints` nothing is cached and nothing cached is
-    /// read.
+    /// Fingerprints are always cached (PR 966): a configuration that turned
+    /// `CacheFingerprints` off, as an older version or an adopted
+    /// `IntroSkipper.xml` stored it, still caches every print, and a
+    /// re-analysis reads them instead of fingerprinting again.
     #[tokio::test]
-    async fn caching_follows_cache_fingerprints() {
+    async fn prints_are_cached_with_caching_formerly_off() {
         let h = harness(&TWO_EPISODES, true, r#"{"CacheFingerprints":false}"#, true).await;
         h.task.execute(&TaskProgress::default()).await.expect("run");
-        assert!(h.calls.load(Ordering::SeqCst) > 0);
+        let fingerprinted = h.calls.load(Ordering::SeqCst);
+        assert_eq!(fingerprinted, 4, "an intro and a credits print each");
         assert!(
-            cache_files(&h, EP_A).is_empty(),
+            cache_files(&h, EP_A).iter().any(|f| std::path::Path::new(f)
+                .extension()
+                .is_some_and(|e| e == "fp")),
             "{:?}",
             cache_files(&h, EP_A)
         );
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
-    }
-
-    /// Without `CacheFingerprints` a print already on disk is not read either:
-    /// the episodes are fingerprinted afresh.
-    #[tokio::test]
-    async fn a_cached_print_is_ignored_without_cache_fingerprints() {
-        let h = harness(&TWO_EPISODES, true, "{}", true).await;
-        h.task
-            .execute(&TaskProgress::default())
-            .await
-            .expect("cache");
-        let cached = h.calls.load(Ordering::SeqCst);
-        let off = configured(
+        let changed = configured(
             &h,
             r#"{"CacheFingerprints":false,"MaximumIntroDuration":119}"#,
         );
-        off.execute(&TaskProgress::default())
+        changed
+            .execute(&TaskProgress::default())
             .await
             .expect("re-analyse");
-        assert!(h.calls.load(Ordering::SeqCst) > cached, "re-fingerprinted");
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            fingerprinted,
+            "the re-analysis read the cached prints"
+        );
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
     }
 
     /// The plugin's `SegmentProvider`: an episode or movie while the plugin

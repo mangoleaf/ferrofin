@@ -88,9 +88,11 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 }
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
-/// `ExclusionList`s as `<string>` entries, enums by name, a double; and
-/// `e29a760`'s `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`
-/// and `UseHardwareDecoding`.
+/// `ExclusionList`s as `<string>` entries, enums by name, a double, a
+/// `CacheFingerprints` turned off; and `e29a760`'s `PreferredAudioLanguage`,
+/// `PreferAudioStreamWithMostChannels`, `UseHardwareDecoding`,
+/// `UseSettledSeasonChromaprintConsensus`,
+/// `SettledSeasonChromaprintConsensusEpisodes` and `AnchorRecapToColdOpen`.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -103,6 +105,9 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <string>/media/tv/kids</string>
   </PathExclusions>
   <AutoDetectIntros>false</AutoDetectIntros>
+  <UseSettledSeasonChromaprintConsensus>false</UseSettledSeasonChromaprintConsensus>
+  <SettledSeasonChromaprintConsensusEpisodes>6</SettledSeasonChromaprintConsensusEpisodes>
+  <CacheFingerprints>false</CacheFingerprints>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <UseHardwareDecoding>true</UseHardwareDecoding>
   <MaximumIntroDuration>90</MaximumIntroDuration>
@@ -110,6 +115,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <ProcessPriority>Idle</ProcessPriority>
   <PreferredAudioLanguage>jpn</PreferredAudioLanguage>
   <PreferAudioStreamWithMostChannels>false</PreferAudioStreamWithMostChannels>
+  <AnchorRecapToColdOpen>true</AnchorRecapToColdOpen>
 </PluginConfiguration>"#;
 
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
@@ -181,6 +187,13 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["ProcessPriority"], "Idle");
     assert_eq!(intro["PreferredAudioLanguage"], "jpn");
     assert_eq!(intro["PreferAudioStreamWithMostChannels"], false);
+    assert_eq!(intro["UseSettledSeasonChromaprintConsensus"], false);
+    assert_eq!(intro["SettledSeasonChromaprintConsensusEpisodes"], 6);
+    assert_eq!(intro["AnchorRecapToColdOpen"], true);
+    assert!(
+        intro.get("CacheFingerprints").is_none(),
+        "12.0 removed it (PR 966): fingerprints are always cached"
+    );
     assert_eq!(
         intro["ScanCredits"], true,
         "a member left out keeps its default"

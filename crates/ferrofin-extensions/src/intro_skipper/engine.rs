@@ -10,7 +10,7 @@
 //! scanned mode runs its analyzer chain, records the episodes it analysed
 //! under the configuration hash, and the season's segments are published.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -43,6 +43,19 @@ const ANIME_PREVIEW_TOLERANCE: f64 = 0.5;
 const SETTLED_MINIMUM_EPISODES: usize = 3;
 /// `PluginConfiguration.MaximumSettledSeasonDelayHours`.
 const MAXIMUM_SETTLED_DELAY_HOURS: i32 = 87_600;
+/// A consensus compares each episode with this many fingerprinted episodes
+/// numbered after it (`ConsensusNeighborRadius`): a local window lets an
+/// opening change mid-season without one theme ruling the season.
+const CONSENSUS_NEIGHBOR_RADIUS: usize = 2;
+/// Two of an episode's ranges join one group when they overlap by this share
+/// of the longer (`ConsensusMinimumRangeOverlap`).
+const CONSENSUS_MINIMUM_RANGE_OVERLAP: f64 = 0.8;
+/// A group this share of the fingerprinted episodes holds qualifies below the
+/// target (`ConsensusSupermajorityNumerator`/`Denominator`).
+const CONSENSUS_SUPERMAJORITY: (usize, usize) = (3, 4);
+/// The fewest episodes a consensus group has
+/// (`MinimumSettledSeasonChromaprintConsensusEpisodes`, PR 1113).
+const CONSENSUS_MINIMUM_EPISODES: usize = 2;
 
 /// Where an item stands for one mode (`EpisodeState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -238,14 +251,37 @@ fn settle_modes(
             let action = state.map_or(AnalyzerAction::Default, |s| s.action);
             action != AnalyzerAction::None
                 && can_settle_run(*mode, action, ffmpeg_valid)
-                && state.is_none_or(|s| {
-                    s.settled_episode_ids.len() != episode_ids.len()
-                        || episode_ids
-                            .iter()
-                            .any(|id| !s.settled_episode_ids.contains(id))
-                })
+                && state.is_none_or(|s| !settled_over(s, episode_ids))
         })
         .collect()
+}
+
+/// Whether the mode's last settled run covered exactly these episodes
+/// (`SettledReanalysisEpisodeIds.SetEquals`).
+fn settled_over(state: &SeasonState, episode_ids: &[Uuid]) -> bool {
+    state.settled_episode_ids.len() == episode_ids.len()
+        && episode_ids
+            .iter()
+            .all(|id| state.settled_episode_ids.contains(id))
+}
+
+/// Whether the mode's Chromaprint results need the local consensus
+/// (`BaseItemAnalyzerTask`'s `useLocalConsensus`, PR 1099): the setting is on
+/// and the mode is reanalysed for a settled season, now (`reset`) or still,
+/// some episode of the season it settled over needing analysis again.
+fn uses_consensus(
+    c: &IntroSkipperConfig,
+    mode: Mode,
+    (settled_now, reset): (bool, &[Mode]),
+    state: Option<&SeasonState>,
+    items: &[Item],
+) -> bool {
+    let episode_ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+    c.use_settled_season_chromaprint_consensus
+        && (reset.contains(&mode)
+            || (settled_now
+                && state.is_some_and(|s| settled_over(s, &episode_ids))
+                && items.iter().any(|i| i.needs_analysis(mode))))
 }
 
 /// `CanSettleReanalysisRun`: an intro can only be settled through Chromaprint
@@ -518,6 +554,221 @@ fn rejected(
     too_long
 }
 
+/// `TimeAdjustmentHelper.IsWithinStartSnapThreshold`: a start this close to
+/// the episode start snaps to 0.
+fn snaps_to_start(start: f64, end_snap_threshold: f64) -> bool {
+    start <= end_snap_threshold + EPSILON
+}
+
+/// `ChromaprintAnalyzer.IsBetterCandidate` (PR 955): whether a region found
+/// in a later pair replaces the one kept for the episode. Longer wins, except
+/// in an anchored recap: its candidates share their end, so one whose start
+/// survives the start snap holds the sting after a cold open, and beats one
+/// that snaps to 0:00 however long that is.
+fn is_better(candidate: TimeRange, saved: TimeRange, mode: Mode, c: &IntroSkipperConfig) -> bool {
+    if mode == Mode::Recap && c.anchor_recap_to_cold_open {
+        let snaps = snaps_to_start(candidate.start, c.end_snap_threshold);
+        if snaps != snaps_to_start(saved.start, c.end_snap_threshold) {
+            return !snaps;
+        }
+    }
+    candidate.duration() > saved.duration()
+}
+
+/// Keeps each found region that beats the one kept for its item.
+fn keep_better(
+    found: &mut HashMap<usize, TimeRange>,
+    pair: [(usize, TimeRange); 2],
+    mode: Mode,
+    c: &IntroSkipperConfig,
+) {
+    for (index, range) in pair {
+        if found
+            .get(&index)
+            .is_none_or(|kept| is_better(range, *kept, mode, c))
+        {
+            found.insert(index, range);
+        }
+    }
+}
+
+/// One compared episode of a consensus: its item index, number and id (the
+/// order), its print, its mode's maximum and where its print starts in the
+/// file (the credits window).
+struct ConsensusEpisode {
+    index: usize,
+    number: i64,
+    id: Uuid,
+    print: Arc<Vec<u32>>,
+    maximum: f64,
+    offset: f64,
+}
+
+/// The compared items' prints, by item index.
+type Prints = HashMap<usize, Arc<Vec<u32>>>;
+
+/// An episode's range in whole seconds (`ConsensusRangeKey`, C#'s
+/// `MidpointRounding.AwayFromZero`, as `f64::round`).
+type RangeKey = (usize, i64, i64);
+
+#[allow(clippy::cast_possible_truncation)] // whole seconds of a media file
+fn range_key(index: usize, range: TimeRange) -> RangeKey {
+    (index, range.start.round() as i64, range.end.round() as i64)
+}
+
+/// `ConfirmLocalConsensus` (PR 1099, with PR 1113's minimum): keeps a
+/// season comparison's candidate only when its range belongs to a local
+/// group of matches across enough distinct episodes. Each fingerprinted
+/// episode, in episode order, is compared with the next
+/// [`CONSENSUS_NEIGHBOR_RADIUS`]; a pair whose two regions are valid joins
+/// them, and an episode's ranges that overlap by
+/// [`CONSENSUS_MINIMUM_RANGE_OVERLAP`] of the longer join too. A group needs
+/// `target` episodes (at most the fingerprinted ones); comparably large
+/// groups (half the largest) lower it to the smallest of them, a group of
+/// three quarters of the episodes qualifies at its size, and no group of one
+/// episode does. Returns the confirmed candidates and that minimum.
+fn confirm_local_consensus(
+    episodes: &[ConsensusEpisode],
+    candidates: &HashMap<usize, TimeRange>,
+    target: usize,
+    print: PrintMode,
+    cmp: &CompareConfig,
+) -> (HashMap<usize, TimeRange>, usize) {
+    if candidates.is_empty() {
+        return (HashMap::new(), 0);
+    }
+    let mut ordered: Vec<&ConsensusEpisode> =
+        episodes.iter().filter(|e| !e.print.is_empty()).collect();
+    ordered.sort_by(|a, b| a.number.cmp(&b.number).then(a.id.cmp(&b.id)));
+    let maximum_group = target.min(ordered.len());
+
+    let mut local: HashMap<RangeKey, TimeRange> = HashMap::new();
+    let mut neighbours: HashMap<RangeKey, HashSet<RangeKey>> = HashMap::new();
+    let keep = |local: &mut HashMap<RangeKey, TimeRange>, index: usize, range: TimeRange| {
+        let kept = local.entry(range_key(index, range)).or_insert(range);
+        if range.duration() > kept.duration() {
+            *kept = range;
+        }
+    };
+    let join = |neighbours: &mut HashMap<RangeKey, HashSet<RangeKey>>, a: RangeKey, b: RangeKey| {
+        neighbours.entry(a).or_default().insert(b);
+        neighbours.entry(b).or_default().insert(a);
+    };
+    for (position, left) in ordered.iter().enumerate() {
+        for right in ordered
+            .iter()
+            .skip(position + 1)
+            .take(CONSENSUS_NEIGHBOR_RADIUS)
+        {
+            let (l, r) = compare_episodes(&left.print, &right.print, print, cmp);
+            let valid = |range: Option<TimeRange>, e: &ConsensusEpisode| {
+                range
+                    .filter(|x| x.end > 0.0 && x.duration() <= e.maximum)
+                    .map(|x| TimeRange::new(x.start + e.offset, x.end + e.offset))
+            };
+            let (l, r) = (valid(l, left), valid(r, right));
+            if let Some(range) = l {
+                keep(&mut local, left.index, range);
+            }
+            if let Some(range) = r {
+                keep(&mut local, right.index, range);
+            }
+            if let (Some(l), Some(r)) = (l, r) {
+                join(
+                    &mut neighbours,
+                    range_key(left.index, l),
+                    range_key(right.index, r),
+                );
+            }
+        }
+    }
+    // The consensus confirms the season's own picks: it adds no range a
+    // pair found that the season comparison did not choose.
+    for (&index, &range) in candidates {
+        keep(&mut local, index, range);
+    }
+    // Pairs find slightly different ends for one opening; an episode's
+    // ranges that mostly overlap are one, so a longer cold open does not
+    // borrow the support of a shorter intro that starts with it.
+    let mut by_episode: HashMap<usize, Vec<(RangeKey, TimeRange)>> = HashMap::new();
+    for (&key, &range) in &local {
+        by_episode.entry(key.0).or_default().push((key, range));
+    }
+    for ranges in by_episode.values() {
+        for (i, &(a, left)) in ranges.iter().enumerate() {
+            for &(b, right) in &ranges[i + 1..] {
+                let overlap = (left.end.min(right.end) - left.start.max(right.start)).max(0.0);
+                let longer = left.duration().max(right.duration());
+                if longer > 0.0 && overlap / longer >= CONSENSUS_MINIMUM_RANGE_OVERLAP {
+                    join(&mut neighbours, a, b);
+                }
+            }
+        }
+    }
+
+    let groups = connected_groups(&neighbours);
+    let episodes_in = |group: &[RangeKey]| group.iter().map(|k| k.0).collect::<HashSet<_>>().len();
+    let sizes: Vec<usize> = groups.iter().map(|g| episodes_in(g)).collect();
+    let minimum = group_minimum(&sizes, maximum_group, ordered.len());
+    let supported: HashSet<RangeKey> = groups
+        .iter()
+        .zip(&sizes)
+        .filter(|(_, size)| **size >= minimum)
+        .flat_map(|(group, _)| group.iter().copied())
+        .collect();
+    let confirmed = candidates
+        .iter()
+        .filter(|&(&index, &range)| supported.contains(&range_key(index, range)))
+        .map(|(&index, &range)| (index, range))
+        .collect();
+    (confirmed, minimum)
+}
+
+/// The connected groups of ranges the consensus joined.
+fn connected_groups(neighbours: &HashMap<RangeKey, HashSet<RangeKey>>) -> Vec<Vec<RangeKey>> {
+    let mut groups = Vec::new();
+    let mut visited = HashSet::new();
+    for &start in neighbours.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut group = Vec::new();
+        let mut pending = vec![start];
+        while let Some(key) = pending.pop() {
+            group.push(key);
+            for &next in &neighbours[&key] {
+                if visited.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// The episodes a consensus group needs, from the groups' sizes in episodes:
+/// `maximum_group`, lowered to the smallest of several comparable groups
+/// (half the largest or more) and to a group holding three quarters of the
+/// `usable` episodes, and never under [`CONSENSUS_MINIMUM_EPISODES`].
+fn group_minimum(sizes: &[usize], maximum_group: usize, usable: usize) -> usize {
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let comparable: Vec<usize> = sizes
+        .iter()
+        .copied()
+        .filter(|&n| n * 2 >= largest)
+        .collect();
+    let mut minimum = match comparable.iter().min() {
+        Some(&smallest) if comparable.len() > 1 => maximum_group.min(smallest),
+        _ => maximum_group,
+    };
+    let (numerator, denominator) = CONSENSUS_SUPERMAJORITY;
+    if largest >= (usable * numerator).div_ceil(denominator) {
+        minimum = minimum.min(largest);
+    }
+    minimum.max(CONSENSUS_MINIMUM_EPISODES)
+}
+
 /// `TimeAdjustmentHelper`'s nearest-candidate pick.
 fn nearest(candidates: impl Iterator<Item = f64>, reference: f64) -> f64 {
     let mut best = (f64::MAX, reference);
@@ -580,7 +831,7 @@ fn adjust_times(
             window: None,
         };
     }
-    let adjusted_start = if start < 0.0 || start <= c.end_snap_threshold + EPSILON {
+    let adjusted_start = if start < 0.0 || snaps_to_start(start, c.end_snap_threshold) {
         0.0
     } else {
         let moved = if chapters.is_empty() {
@@ -792,7 +1043,8 @@ impl DetectSegmentsTask {
         // derived from part of it are recomputed against all of it (from the
         // cached fingerprints: only the comparison re-runs).
         let mut settled = Vec::new();
-        if is_settled(&items, config, Utc::now()) {
+        let settled_now = is_settled(&items, config, Utc::now());
+        if settled_now {
             settled = settle_modes(&states, &ids, modes, ffmpeg_valid);
             if !settled.is_empty() {
                 let reset = expand_settled(settled.clone(), config.anime_preview_from_credits_end);
@@ -814,9 +1066,14 @@ impl DetectSegmentsTask {
         }
         let mut analyzed_total = 0;
         let mut completed = Vec::new();
+        // Read before any mode runs: a mode changes only its own states.
+        let consensus: Vec<Mode> = (modes.iter().copied())
+            .filter(|&m| uses_consensus(config, m, (settled_now, &settled), states.get(&m), &items))
+            .collect();
         for &mode in modes {
+            let of = (mode, consensus.contains(&mode));
             match self
-                .analyze_mode(season_id, &mut items, mode, &states, config, fingerprinter)
+                .analyze_mode(season_id, &mut items, of, &states, config, fingerprinter)
                 .await
             {
                 Ok(analyzed) => {
@@ -927,7 +1184,7 @@ impl DetectSegmentsTask {
         &self,
         season_id: Uuid,
         items: &mut [Item],
-        mode: Mode,
+        (mode, consensus): (Mode, bool),
         states: &HashMap<Mode, SeasonState>,
         config: &IntroSkipperConfig,
         fingerprinter: Option<&dyn Fingerprinter>,
@@ -981,7 +1238,14 @@ impl DetectSegmentsTask {
             match analyzer {
                 Analyzer::Chromaprint => {
                     if let Some(fingerprinter) = fingerprinter {
-                        self.chromaprint(items, mode, config, fingerprinter).await?;
+                        // 12.0's credits pass runs no Chromaprint under a
+                        // black-frame action, so its hash leaves the
+                        // consensus out there; here Chromaprint still takes
+                        // what black frames left, as found.
+                        let consensus = consensus
+                            && !(mode == Mode::Credits && action == AnalyzerAction::BlackFrame);
+                        self.chromaprint(items, (mode, consensus), config, fingerprinter)
+                            .await?;
                     }
                 }
                 Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
@@ -1022,12 +1286,15 @@ impl DetectSegmentsTask {
     /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: fingerprint the items still
     /// needing analysis (and analysed ones whose prints are cached), then walk
     /// them as a queue — each compared with the rest until its first valid
-    /// match — keeping each episode's longest shared region, adjusted and
-    /// stored as it leaves the queue.
+    /// match (an anchored recap with all of them, PR 955) — keeping each
+    /// episode's best shared region ([`is_better`]). With `consensus`, a
+    /// settled season's intros and credits keep only the regions their
+    /// neighbours share ([`confirm_local_consensus`], PR 1099). Each is then
+    /// adjusted and stored.
     async fn chromaprint(
         &self,
         items: &mut [Item],
-        mode: Mode,
+        (mode, consensus): (Mode, bool),
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
     ) -> Result<(), ServiceError> {
@@ -1038,7 +1305,7 @@ impl DetectSegmentsTask {
         for (index, item) in items.iter().enumerate() {
             if item.needs_analysis(mode)
                 || (item.get(mode) == EpisodeState::Analyzed
-                    && self.has_cached_print(item, mode, config).await)
+                    && self.has_cached_print(item, mode).await)
             {
                 queue.push(index);
             }
@@ -1066,9 +1333,8 @@ impl DetectSegmentsTask {
             .await;
         let mut found: HashMap<usize, TimeRange> = HashMap::new();
         let mut recap_frames = HashMap::new();
-        while !queue.is_empty() {
-            let current = queue.remove(0);
-            for &remaining in &queue {
+        for (position, &current) in queue.iter().enumerate() {
+            for &remaining in &queue[position + 1..] {
                 // CPU-bound: off the async workers, so parallel seasons
                 // compare in parallel.
                 let (lhs, rhs) = (
@@ -1111,29 +1377,78 @@ impl DetectSegmentsTask {
                     lhs = TimeRange::new(lhs.start + l, lhs.end + l);
                     rhs = TimeRange::new(rhs.start + r, rhs.end + r);
                 }
-                for (index, range) in [(current, lhs), (remaining, rhs)] {
-                    if found
-                        .get(&index)
-                        .is_none_or(|kept| range.duration() > kept.duration())
-                    {
-                        found.insert(index, range);
-                    }
+                keep_better(&mut found, [(current, lhs), (remaining, rhs)], mode, config);
+                // An anchored recap keeps comparing: the first pair may share
+                // an opening logo at 0:00, a later one the sting after the
+                // cold open, which `is_better` prefers.
+                if mode != Mode::Recap || !config.anchor_recap_to_cold_open {
+                    break;
                 }
-                break;
             }
-            if let Some(range) = found.get(&current).copied() {
-                let snap_to_chapters = config.adjust_intro_based_on_chapters;
-                self.store_found(
-                    &mut items[current],
-                    mode,
-                    (range.start, range.end),
-                    config,
-                    snap_to_chapters,
-                )
+        }
+        if consensus && matches!(mode, Mode::Introduction | Mode::Credits) {
+            found = self
+                .consensus(items, &queue, (&prints, &found), (mode, print, cmp), config)
                 .await?;
+        }
+        for &index in &queue {
+            if let Some(range) = found.get(&index) {
+                let snap = config.adjust_intro_based_on_chapters;
+                let found = (range.start, range.end);
+                self.store_found(&mut items[index], mode, found, config, snap)
+                    .await?;
             }
         }
         Ok(())
+    }
+
+    /// [`confirm_local_consensus`] over the compared items, off the async
+    /// workers (it compares up to two pairs per episode); the candidates it
+    /// removes are logged.
+    async fn consensus(
+        &self,
+        items: &[Item],
+        queue: &[usize],
+        (prints, found): (&Prints, &HashMap<usize, TimeRange>),
+        (mode, print, cmp): (Mode, PrintMode, CompareConfig),
+        config: &IntroSkipperConfig,
+    ) -> Result<HashMap<usize, TimeRange>, ServiceError> {
+        let episodes: Vec<ConsensusEpisode> = queue
+            .iter()
+            .map(|&index| {
+                let entry = &items[index].entry;
+                ConsensusEpisode {
+                    index,
+                    number: entry.episode_number,
+                    id: entry.episode_id,
+                    print: Arc::clone(&prints[&index]),
+                    maximum: maximum_duration(entry, mode, config),
+                    offset: if mode == Mode::Credits {
+                        entry.credits_fingerprint_start
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect();
+        let candidates = found.clone();
+        let target = usize::try_from(config.settled_consensus_episodes()).unwrap_or(1);
+        let (confirmed, minimum) = tokio::task::spawn_blocking(move || {
+            confirm_local_consensus(&episodes, &candidates, target, print, &cmp)
+        })
+        .await
+        .map_err(|e| ServiceError::backend(e.to_string()))?;
+        let removed = found.len() - confirmed.len();
+        if removed > 0 {
+            tracing::debug!(
+                ?mode,
+                removed,
+                minimum,
+                confirmed = confirmed.len(),
+                "intro skipper: the Chromaprint consensus removed candidates no local group of episodes supports"
+            );
+        }
+        Ok(confirmed)
     }
 
     /// The queued items' prints for `mode` (cached on disk); a failed one is
@@ -1317,20 +1632,17 @@ impl DetectSegmentsTask {
             .unwrap_or_default()
     }
 
-    /// `HasCachedFingerprint`: with `CacheFingerprints`, the window's print is
-    /// on disk, under the key it shares (a recap's is the introduction's) or
-    /// one an older version wrote under its own (PR 954). A print of any
+    /// `HasCachedFingerprint`: the window's print is on disk, under the key
+    /// it shares (a recap's is the introduction's) or one an older version
+    /// wrote under its own (PR 954). A print of any
     /// stream counts: whether it is still the item's audio is decided when it
     /// is read, and a mismatch costs one fresh print, not the item's place in
     /// the comparison (PR 971).
-    async fn has_cached_print(&self, item: &Item, mode: Mode, config: &IntroSkipperConfig) -> bool {
+    async fn has_cached_print(&self, item: &Item, mode: Mode) -> bool {
         let (Some((start, end)), Some(print)) = (item.fingerprint_range(mode), print_mode(mode))
         else {
             return false;
         };
-        if !config.cache_fingerprints {
-            return false;
-        }
         let exists =
             |key| tokio::fs::try_exists(self.print_path(item.entry.episode_id, start, end, key));
         let shared = super::fingerprint_cache_mode(print);
@@ -1517,6 +1829,278 @@ mod tests {
         both.insert(Mode::Preview, seg(Mode::Preview, 1400.2, 1440.0));
         assert_eq!(anime_preview(1440.0, &both), None);
         assert_eq!(anime_preview(1400.0, &credits), None);
+    }
+
+    /// `TestRecapDetection.IsBetterCandidate_PrefersAnchoredRecapOnlyWhenAnchoring`:
+    /// an anchored recap (start 28) and a 0:00 one share their end at 90.
+    #[rstest::rstest]
+    #[case(Mode::Recap, true, 28.0, 0.0, true)]
+    #[case(Mode::Recap, true, 0.0, 28.0, false)]
+    #[case(Mode::Recap, false, 28.0, 0.0, false)]
+    #[case(Mode::Introduction, true, 28.0, 0.0, false)]
+    fn an_anchored_recap_is_preferred_only_when_anchoring(
+        #[case] mode: Mode,
+        #[case] anchor: bool,
+        #[case] candidate_start: f64,
+        #[case] saved_start: f64,
+        #[case] expected: bool,
+    ) {
+        let c = IntroSkipperConfig {
+            anchor_recap_to_cold_open: anchor,
+            end_snap_threshold: 2.0,
+            ..cfg()
+        };
+        assert_eq!(
+            is_better(
+                TimeRange::new(candidate_start, 90.0),
+                TimeRange::new(saved_start, 90.0),
+                mode,
+                &c
+            ),
+            expected
+        );
+    }
+
+    /// `IsBetterCandidate_PrefersOnlyAnchorsThatSurviveStartSnapping`: the
+    /// candidate preferred is the one whose start the time adjustment keeps.
+    #[rstest::rstest]
+    #[case(2.0, 1.0, 0.0, false, 0.0)]
+    #[case(2.0, 0.0, 1.0, true, 0.0)]
+    #[case(2.0, 2.0, 0.0, false, 0.0)]
+    #[case(2.0, 2.001, 0.0, false, 0.0)]
+    #[case(2.0, 2.002, 0.0, true, 2.002)]
+    #[case(2.0, 0.0, 2.002, false, 2.002)]
+    #[case(5.0, 4.0, 0.0, false, 0.0)]
+    #[case(0.0, 0.001, 0.0, false, 0.0)]
+    #[case(0.0, 0.002, 0.0, true, 0.002)]
+    #[case(2.0, 28.0, 1.0, true, 28.0)]
+    #[case(2.0, 1.0, 28.0, false, 28.0)]
+    #[case(2.0, 28.0, 35.0, true, 28.0)]
+    #[case(2.0, 35.0, 28.0, false, 28.0)]
+    fn only_anchors_that_survive_the_start_snap_are_preferred(
+        #[case] snap_threshold: f64,
+        #[case] candidate_start: f64,
+        #[case] saved_start: f64,
+        #[case] expected_better: bool,
+        #[case] expected_start: f64,
+    ) {
+        let c = IntroSkipperConfig {
+            anchor_recap_to_cold_open: true,
+            end_snap_threshold: snap_threshold,
+            adjust_intro_based_on_chapters: false,
+            adjust_intro_based_on_silence: false,
+            snap_to_keyframe: false,
+            intro_start_offset: 0,
+            intro_end_offset: 0,
+            ..cfg()
+        };
+        let (candidate, saved) = (
+            TimeRange::new(candidate_start, 90.0),
+            TimeRange::new(saved_start, 90.0),
+        );
+        let better = is_better(candidate, saved, Mode::Recap, &c);
+        let kept = if better { candidate } else { saved };
+        assert_eq!(better, expected_better);
+        assert_eq!(
+            adjusted(&c, 300.0, &[], (kept.start, kept.end)),
+            (expected_start, 90.0)
+        );
+    }
+
+    /// Chromaprint points at 1365/11025 s each, `count` of them from `base`.
+    fn points(count: u32, base: u32, step: u32) -> Vec<u32> {
+        (0..count)
+            .map(|i| base.wrapping_add(i.wrapping_mul(step)))
+            .collect()
+    }
+
+    fn consensus_episode(
+        index: usize,
+        number: i64,
+        print: Vec<u32>,
+        maximum: f64,
+    ) -> ConsensusEpisode {
+        ConsensusEpisode {
+            index,
+            number,
+            id: Uuid::from_u128(u128::try_from(number).expect("number")),
+            print: Arc::new(print),
+            maximum,
+            offset: 0.0,
+        }
+    }
+
+    fn consensus(
+        episodes: &[ConsensusEpisode],
+        candidates: &[(usize, TimeRange)],
+    ) -> HashMap<usize, TimeRange> {
+        let c = cfg();
+        let cmp = compare_config(&c, Mode::Credits).expect("compare");
+        confirm_local_consensus(
+            episodes,
+            &candidates.iter().copied().collect(),
+            usize::try_from(c.settled_consensus_episodes()).expect("target"),
+            PrintMode::Credits,
+            &cmp,
+        )
+        .0
+    }
+
+    /// `TestAudioFingerprinting.LocalConsensus_RejectsGroupsSupportedByOnlyOneEpisode`
+    /// (PR 1113): episodes 1 and 2 share one pattern, 3 and 4 another, but
+    /// episodes 2 and 3 are too short for credits that long, so each pattern
+    /// is supported by one episode alone, and neither candidate stands.
+    /// Upstream's candidates join no range; the second pair nearly repeats
+    /// each episode's own pair range, so two groups of one episode each form,
+    /// which only the two-episode minimum rejects.
+    #[test]
+    fn a_group_of_one_episode_confirms_nothing() {
+        let durations = [1800.0, 15.0, 15.0, 1800.0];
+        let first = points(251, 0x4000_0000 + 200 * 7919, 7919);
+        let second = points(251, 0x6000_0000 + 200 * 6151, 6151);
+        let episodes: Vec<ConsensusEpisode> = (1..=4u32)
+            .map(|number| {
+                let mut print = points(1200, 0x8000_0000 + number * 104_729, 3571);
+                let pattern = if number <= 2 { &first } else { &second };
+                print[200..451].copy_from_slice(pattern);
+                let index = usize::try_from(number).expect("index") - 1;
+                // `GetMaximumSegmentDuration` for credits.
+                let maximum = (durations[index] - 1.0_f64).trunc();
+                consensus_episode(index, i64::from(number), print, maximum)
+            })
+            .collect();
+        for candidates in [
+            [
+                (0, TimeRange::new(0.0, 32.0)),
+                (3, TimeRange::new(0.0, 32.0)),
+            ],
+            [
+                (0, TimeRange::new(24.0, 55.0)),
+                (3, TimeRange::new(24.0, 55.0)),
+            ],
+        ] {
+            assert!(
+                consensus(&episodes, &candidates).is_empty(),
+                "{candidates:?}"
+            );
+        }
+    }
+
+    /// The consensus keeps what neighbouring episodes share, a mid-season
+    /// theme change included (two comparable groups lower the target to the
+    /// smaller), and drops a region only one neighbour shares beside a group
+    /// of three quarters of the season.
+    #[test]
+    fn a_local_group_confirms_its_candidates() {
+        let (opening, theme) = (
+            points(201, 0x4000_0000, 7919),
+            points(201, 0x6000_0000, 6151),
+        );
+        let other = points(151, 0x2000_0000, 5003);
+        let season = |patterns: &[&[(usize, &Vec<u32>)]]| -> Vec<ConsensusEpisode> {
+            patterns
+                .iter()
+                .zip(1..)
+                .map(|(shared, number)| {
+                    let mut print = points(1200, 0x8000_0000 + number * 104_729, 3571);
+                    for (at, pattern) in *shared {
+                        print[*at..*at + pattern.len()].copy_from_slice(pattern);
+                    }
+                    let index = usize::try_from(number).expect("index") - 1;
+                    consensus_episode(index, i64::from(number), print, 600.0)
+                })
+                .collect()
+        };
+        let shared = |episodes: &[ConsensusEpisode], pairs: &[(usize, usize)]| {
+            let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+            let mut found = Vec::new();
+            for &(left, right) in pairs {
+                let (a, b) = compare_episodes(
+                    &episodes[left].print,
+                    &episodes[right].print,
+                    PrintMode::Credits,
+                    &cmp,
+                );
+                found.push((left, a.expect("shared")));
+                found.push((right, b.expect("shared")));
+            }
+            found
+        };
+        // A theme change after episode 2: both themes stand.
+        let changed = season(&[
+            &[(200, &opening)],
+            &[(200, &opening)],
+            &[(200, &theme)],
+            &[(200, &theme)],
+        ]);
+        let candidates = shared(&changed, &[(0, 1), (2, 3)]);
+        assert_eq!(consensus(&changed, &candidates).len(), 4);
+        // Five of six share the opening; the sixth shares another region
+        // only with the fifth.
+        let both = [(200, &opening), (700, &other)];
+        let (first, sixth) = ([(200, &opening)], [(700, &other)]);
+        let lone = season(&[&first, &first, &first, &first, &both, &sixth]);
+        let candidates = shared(&lone, &[(0, 1), (2, 3), (3, 4), (4, 5)]);
+        let mut by_episode: HashMap<usize, TimeRange> = HashMap::new();
+        for (index, range) in candidates {
+            if by_episode
+                .get(&index)
+                .is_none_or(|kept| range.duration() > kept.duration())
+            {
+                by_episode.insert(index, range);
+            }
+        }
+        let candidates: Vec<(usize, TimeRange)> = by_episode.into_iter().collect();
+        let confirmed = consensus(&lone, &candidates);
+        assert_eq!(confirmed.len(), 5, "{confirmed:?}");
+        assert!(!confirmed.contains_key(&5));
+    }
+
+    /// `useLocalConsensus`: on for a mode reset for a settled season, and for
+    /// one the last settled run covered that still has an episode to analyse;
+    /// never with the setting off.
+    #[test]
+    fn the_consensus_runs_for_a_settled_reanalysis() {
+        let items: Vec<Item> = (1..=3).map(|n| Item::new(entry(n))).collect();
+        let ids: HashSet<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        let covered = SeasonState {
+            settled_episode_ids: ids,
+            ..SeasonState::default()
+        };
+        let on = cfg();
+        let off = IntroSkipperConfig {
+            use_settled_season_chromaprint_consensus: false,
+            ..cfg()
+        };
+        let intro = Mode::Introduction;
+        assert!(uses_consensus(&on, intro, (true, &[intro]), None, &items));
+        assert!(!uses_consensus(&off, intro, (true, &[intro]), None, &items));
+        assert!(uses_consensus(
+            &on,
+            intro,
+            (true, &[]),
+            Some(&covered),
+            &items
+        ));
+        assert!(!uses_consensus(
+            &on,
+            intro,
+            (false, &[]),
+            Some(&covered),
+            &items
+        ));
+        assert!(!uses_consensus(&on, intro, (true, &[]), None, &items));
+        let mut analysed = items;
+        for item in &mut analysed {
+            item.set(intro, EpisodeState::Analyzed);
+        }
+        assert!(!uses_consensus(
+            &on,
+            intro,
+            (true, &[]),
+            Some(&covered),
+            &analysed
+        ));
     }
 
     /// `TestTimeAdjustmentHelper` (intro-skipper `db09359`), its configuration:
@@ -2048,41 +2632,21 @@ mod tests {
 
         // A recap print an older version cached under its own key.
         let item = Item::new(new.clone());
-        assert!(task.has_cached_print(&item, Mode::Recap, &cfg()).await);
-        assert!(
-            !task
-                .has_cached_print(&item, Mode::Introduction, &cfg())
-                .await
-        );
+        assert!(task.has_cached_print(&item, Mode::Recap).await);
+        assert!(!task.has_cached_print(&item, Mode::Introduction).await);
         assert_eq!(read(&new, PrintMode::Recap, cfg()).await, [2]);
         assert_eq!(read(&new, PrintMode::Introduction, cfg()).await, [2]);
         assert_eq!(calls(), []);
-        assert!(
-            task.has_cached_print(&item, Mode::Introduction, &cfg())
-                .await
-        );
+        assert!(task.has_cached_print(&item, Mode::Introduction).await);
 
         // A print of any stream keeps an item in the comparison; one of
-        // another window does not, nor anything without CacheFingerprints.
+        // another window does not.
         let german = Item::new(old.clone());
-        assert!(task.has_cached_print(&german, Mode::Recap, &cfg()).await);
+        assert!(task.has_cached_print(&german, Mode::Recap).await);
         let longer = Item::new(QueuedEpisode {
             intro_fingerprint_end: 900.0,
             ..old.clone()
         });
-        assert!(
-            !task
-                .has_cached_print(&longer, Mode::Introduction, &cfg())
-                .await
-        );
-        let uncached = IntroSkipperConfig {
-            cache_fingerprints: false,
-            ..cfg()
-        };
-        assert!(
-            !task
-                .has_cached_print(&german, Mode::Introduction, &uncached)
-                .await
-        );
+        assert!(!task.has_cached_print(&longer, Mode::Introduction).await);
     }
 }

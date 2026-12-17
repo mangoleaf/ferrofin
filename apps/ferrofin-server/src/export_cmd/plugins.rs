@@ -105,8 +105,11 @@ const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
 /// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
 /// and the `12.0` (`e29a760`) settings ported so far, in its order
-/// (`PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
-/// `UseHardwareDecoding`).
+/// (`UseSettledSeasonChromaprintConsensus`,
+/// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
+/// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`,
+/// `UseHardwareDecoding`); `CacheFingerprints`, which `12.0` removed
+/// (PR 966), is not written.
 const INTRO_SKIPPER: &[&str] = &[
     "ExcludeSeries",
     "SeriesExclusions",
@@ -114,10 +117,11 @@ const INTRO_SKIPPER: &[&str] = &[
     "PathExclusions",
     "AutoDetectIntros",
     "ReanalyzeSettledSeasons",
+    "UseSettledSeasonChromaprintConsensus",
+    "SettledSeasonChromaprintConsensusEpisodes",
     "SettledSeasonDelayHours",
     "AnalyzeSeasonZero",
     "PreferChromaprint",
-    "CacheFingerprints",
     "CacheCompressionLevel",
     "UseAlternativeBlackFrameAnalyzer",
     "RefineCreditsBoundary",
@@ -148,6 +152,7 @@ const INTRO_SKIPPER: &[&str] = &[
     "MinimumRecapDetectionDuration",
     "MaximumRecapDetectionDuration",
     "DetectRecapUsingBlackFrames",
+    "AnchorRecapToColdOpen",
     "MinimumPreviewDuration",
     "MaximumPreviewDuration",
     "MinimumCommercialDuration",
