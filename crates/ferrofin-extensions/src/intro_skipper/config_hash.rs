@@ -89,14 +89,19 @@ pub(super) fn analysis(
         // for credits is `MinimumIntroDuration`, so it re-analyses credits.
         // `bflegacy`/`bfVersion=3` (PR 907): the keyframe analyzer is the
         // default, so every season's credits are analysed again with it.
+        // Kept at v3, and `ANALYZERS` unchanged, when the credits pass
+        // replaced the chain, as upstream did: `bfVersion=3` already
+        // re-analyses every season's credits once, with the pass. The pass
+        // does not read `PreferChromaprint`, so its token keeps the
+        // default's literal, and the chapter-marker toggle counts only for
+        // the legacy analyzer that reads it (PR 1102 `9696ff5`).
         AnalysisMode::Credits => format!(
-            "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
+            "analysis|v3|mode={m}|action={a}|prefer=False|chap={}|fullchap={}|sbchap={}\
              |pct={}|maxCredits={}|maxMovie={}|probe={}\
              |minRegion={}\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
              |bflegacy={}|bfrefine={}|bfVersion=3{}{fingerprint}\
-             |animePreview={}{}",
-            b(c.prefer_chromaprint),
+             |animePreview={}{}{}{}",
             c.chapter_analyzer_end_credits_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
@@ -108,7 +113,7 @@ pub(super) fn analysis(
             c.minimum_credits_duration,
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
-            b(c.use_chapter_markers_black_frame),
+            b(!c.use_legacy_black_frame_analyzer || c.use_chapter_markers_black_frame),
             b(c.use_legacy_black_frame_analyzer),
             b(c.refine_credits_boundary),
             // Only the keyframe analyzer reads DetectNonBlackCredits.
@@ -118,6 +123,8 @@ pub(super) fn analysis(
                 format!("|nonblack={}", b(c.detect_non_black_credits))
             },
             b(c.anime_preview_from_credits_end),
+            chapter_enhancement(c, action),
+            preview_chapters(c, action),
             adjustment(c),
         ),
         // v3 (PR 819 v2, PR 873 v3): recap black frames are normalized
@@ -166,6 +173,55 @@ pub(super) fn analysis(
         ),
     };
     hash(&format!("{input}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `ChapterEnhancementToken` (`bd9ef27`, PR 976): present only while
+/// `EnhanceChapterCredits` is on, so the default keeps its hash, and not under
+/// a BlackFrame action, whose credits pass never consults chapters.
+fn chapter_enhancement(c: &IntroSkipperConfig, action: AnalyzerAction) -> &'static str {
+    if c.enhance_chapter_credits && action != AnalyzerAction::BlackFrame {
+        "|enhanceChapterCredits=True"
+    } else {
+        ""
+    }
+}
+
+/// The default preview chapter pattern before 10.11.22, which installs from
+/// then still carry (`LegacyDefaultPreviewPattern`).
+const LEGACY_DEFAULT_PREVIEW_PATTERN: &str = r"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|Extra|Teaser|Trailer)(?!\sEnd)(\s|:|$)";
+
+/// `PreviewChapterToken` (`f9762a6`, PR 1116, as `e29a760` has it): the
+/// preview chapter pattern and duration limits decide whether story follows
+/// a credits chapter, so they join the credits hash, present only when one
+/// differs from its default (the pre-10.11.22 pattern counts as default) and
+/// not under a BlackFrame action. Under `FullLengthChapters` the limits are
+/// inert and count as their defaults.
+fn preview_chapters(c: &IntroSkipperConfig, action: AnalyzerAction) -> String {
+    if action == AnalyzerAction::BlackFrame {
+        return String::new();
+    }
+    let defaults = IntroSkipperConfig::default();
+    let (minimum, maximum) = if c.full_length_chapters {
+        (
+            defaults.minimum_preview_duration,
+            defaults.maximum_preview_duration,
+        )
+    } else {
+        (c.minimum_preview_duration, c.maximum_preview_duration)
+    };
+    let custom = c.chapter_analyzer_preview_pattern != defaults.chapter_analyzer_preview_pattern
+        && c.chapter_analyzer_preview_pattern != LEGACY_DEFAULT_PREVIEW_PATTERN;
+    if custom
+        || minimum != defaults.minimum_preview_duration
+        || maximum != defaults.maximum_preview_duration
+    {
+        format!(
+            "|previewChap={}|previewMin={minimum}|previewMax={maximum}",
+            c.chapter_analyzer_preview_pattern
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// `ConfigHasher.AdjustmentHash`: the time-adjustment settings every mode
@@ -395,12 +451,8 @@ mod tests {
                 true
             )
         );
-        // The Preview hash carries the preview minimum; Credits does not.
+        // The Preview hash carries the preview minimum.
         let preview_minimum = with(|c| c.minimum_preview_duration = 30);
-        assert_eq!(
-            default_action(&defaults, AnalysisMode::Credits),
-            default_action(&preview_minimum, AnalysisMode::Credits)
-        );
         assert_ne!(
             default_action(&defaults, AnalysisMode::Preview),
             default_action(&preview_minimum, AnalysisMode::Preview)
@@ -427,6 +479,76 @@ mod tests {
         assert_ne!(
             default_action(&legacy(true), AnalysisMode::Credits),
             default_action(&default_analyzer(true), AnalysisMode::Credits)
+        );
+    }
+
+    /// `TestConfigHasher`'s credits pass cases (`bd9ef27` PR 976, `f9762a6`
+    /// PR 1116, `9696ff5` PR 1102): `(setting changed, action, whether the
+    /// Credits hash stays)`.
+    #[rstest::rstest]
+    #[case::prefer_chromaprint(|c: &mut IntroSkipperConfig| c.prefer_chromaprint = true, AnalyzerAction::Default, true)]
+    #[case::chapter_markers_outside_the_legacy_analyzer(|c: &mut IntroSkipperConfig| c.use_chapter_markers_black_frame = false, AnalyzerAction::Default, true)]
+    #[case::chapter_enhancement(|c: &mut IntroSkipperConfig| c.enhance_chapter_credits = true, AnalyzerAction::Default, false)]
+    #[case::chapter_enhancement_under_a_black_frame_action(|c: &mut IntroSkipperConfig| c.enhance_chapter_credits = true, AnalyzerAction::BlackFrame, true)]
+    #[case::the_preview_chapter_pattern(|c: &mut IntroSkipperConfig| c.chapter_analyzer_preview_pattern = "Next".to_owned(), AnalyzerAction::Default, false)]
+    #[case::the_preview_minimum(|c: &mut IntroSkipperConfig| c.minimum_preview_duration = 30, AnalyzerAction::Default, false)]
+    #[case::the_preview_maximum(|c: &mut IntroSkipperConfig| c.maximum_preview_duration = 60, AnalyzerAction::Default, false)]
+    #[case::the_preview_pattern_under_a_black_frame_action(|c: &mut IntroSkipperConfig| c.chapter_analyzer_preview_pattern = "Next".to_owned(), AnalyzerAction::BlackFrame, true)]
+    #[case::the_pre_10_11_22_default_preview_pattern(|c: &mut IntroSkipperConfig| c.chapter_analyzer_preview_pattern = LEGACY_DEFAULT_PREVIEW_PATTERN.to_owned(), AnalyzerAction::Default, true)]
+    fn the_credits_hash_follows_what_the_credits_pass_reads(
+        #[case] change: fn(&mut IntroSkipperConfig),
+        #[case] action: AnalyzerAction,
+        #[case] stays: bool,
+    ) {
+        let defaults = IntroSkipperConfig::default();
+        let mut changed = IntroSkipperConfig::default();
+        change(&mut changed);
+        let credits = |c| analysis(c, AnalysisMode::Credits, action, true);
+        assert_eq!(credits(&defaults) == credits(&changed), stays);
+    }
+
+    /// The preview limits are inert under `FullLengthChapters` (they count
+    /// as their defaults), and the chapter-marker toggle counts under the
+    /// legacy analyzer, its one reader.
+    #[test]
+    fn inert_chapter_settings_keep_the_credits_hash() {
+        let credits = |change: fn(&mut IntroSkipperConfig)| {
+            let mut c = IntroSkipperConfig::default();
+            change(&mut c);
+            default_action(&c, AnalysisMode::Credits)
+        };
+        assert_eq!(
+            credits(|c| c.full_length_chapters = true),
+            credits(|c| {
+                c.full_length_chapters = true;
+                c.minimum_preview_duration = 30;
+                c.maximum_preview_duration = 60;
+            })
+        );
+        assert_ne!(
+            credits(|c| c.use_legacy_black_frame_analyzer = true),
+            credits(|c| {
+                c.use_legacy_black_frame_analyzer = true;
+                c.use_chapter_markers_black_frame = false;
+            })
+        );
+    }
+
+    /// `ChapterEnhancement_OnlyInvalidatesCreditsAnalysis`.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Introduction)]
+    #[case(AnalysisMode::Credits)]
+    #[case(AnalysisMode::Recap)]
+    #[case(AnalysisMode::Preview)]
+    #[case(AnalysisMode::Commercial)]
+    fn chapter_enhancement_only_invalidates_credits(#[case] mode: AnalysisMode) {
+        let enhanced = IntroSkipperConfig {
+            enhance_chapter_credits: true,
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&IntroSkipperConfig::default(), mode) == default_action(&enhanced, mode),
+            mode != AnalysisMode::Credits
         );
     }
 

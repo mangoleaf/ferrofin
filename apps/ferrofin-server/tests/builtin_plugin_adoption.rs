@@ -89,7 +89,8 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
 /// `ExclusionList`s as `<string>` entries, enums by name, a double; and
-/// `12.0`'s `ScanTimeoutSeconds` and `e29a760`'s `UseHardwareDecoding`.
+/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `UseHardwareDecoding` and
+/// `EnhanceChapterCredits`.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <ExcludeSeries />
@@ -104,6 +105,7 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <AutoDetectIntros>false</AutoDetectIntros>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
   <UseHardwareDecoding>true</UseHardwareDecoding>
+  <EnhanceChapterCredits>true</EnhanceChapterCredits>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
@@ -215,6 +217,7 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     assert_eq!(intro["AutoDetectIntros"], false);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
     assert_eq!(intro["UseHardwareDecoding"], true);
+    assert_eq!(intro["EnhanceChapterCredits"], true);
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");

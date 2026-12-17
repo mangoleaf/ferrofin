@@ -43,7 +43,8 @@ compare with.
     recaps), `keyframe_analyzer.rs` (`Analyzers/Credits/KeyframeAnalyzer`),
     `keyframe_scan.rs` (`KeyframeScan`, `KeyframeVisualTraits`,
     `CardRunFinder`, `CutStart`, `BlackFrameThresholdHelper`),
-    `credits_combiner.rs` (`CreditsCandidateCombiner`), `automatic.rs`
+    `credits_combiner.rs` (`CreditsCandidateCombiner`), `credits_pass.rs`
+    (`Analyzers/Credits/CreditsPass`), `automatic.rs`
     (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
     (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
     test data `testdata/`;
@@ -77,9 +78,12 @@ compare with.
     recorded, an empty hash read as never analysed, Chromaprint availability
     invalidating upward only, the queue reasons logged, and the Silence and
     BlackInterval cache keys. 12.0's later hash changes arrive with the
-    features they describe: the credits pass (which freezes Credits' `prefer`,
-    `pct` and `minRegion` at the defaults and moves to
-    `bflegacy`/`bfVersion=3`), Recap's sting end and cold-open tokens, the
+    features they describe: the credits pass (`prefer` frozen at `False`,
+    `bfchap` read only under the legacy analyzer, `bflegacy`/`bfVersion=3`,
+    the chapter enhancement and preview chapter tokens; `pct` and `minRegion`
+    still follow their settings here and freeze with the phases that stop
+    reading them, the scheduler, gl-2126, and Chromaprint's credits minimum,
+    gl-2119), Recap's sting end and cold-open tokens, the
     audio stream choice, subtitles, the chapter source, season overrides,
     per-mode playback offsets and the newer detection-cache versions;
   - the credits window is the last `MaximumCreditsDuration` seconds, without
@@ -123,6 +127,37 @@ compare with.
     keyframe analyzer, so every season's credits are analysed again once. A
     keyframe snap's keyframes are clipped to its window when read
     (`0eebbd8` PR 1044);
+  - the credits pass (`a3428a9` PR 958, `bd9ef27` PR 976, `d99ae2e` PR 1080,
+    `c0ce71d` PR 1096, `f9762a6` PR 1116, `b3dd810` PR 1153, `54d4aa1`
+    PR 1154, its side of `ff17746` PR 969 and `751d620` PR 1036) replaces the
+    first-wins chain for credits: a recognized credits chapter that no story
+    follows (less than `MinimumCreditsDuration` from its end to the next
+    preview chapter or the credits window end) settles its episode before
+    any scan; otherwise, and for every chapter under `EnhanceChapterCredits`
+    (off by default), the chapter match, the keyframe analyzer's (or the
+    legacy analyzer's) candidates and the season-wide Chromaprint comparison's
+    candidate are combined as `CreditsCandidateCombiner.Combine` does, a
+    credits chapter's end a hard boundary nothing merges or extends across.
+    A BlackFrame action restricts the pass to the keyframe detector and an
+    available Chromaprint one to the comparison; `PreferChromaprint` plays no
+    part. An analysed sibling is recombined only when its re-derived
+    Chromaprint candidate reaches outside its stored credits, never over an
+    authoritative chapter. A failed analyzer costs its episode its candidate:
+    the others' result settles it, with none it is retried, and a failed
+    keyframe scan never replaces standing credits. Stale credits rows go only
+    once an episode settles, a settled-season reset keeps the automatic
+    credits rows as fallbacks, and the previews derived from the credits are
+    derived again after it even when every credits result is the user's. The
+    Credits hash keeps `v3`, freezes `prefer` at `False`, counts `bfchap` only
+    under the legacy analyzer (`9696ff5` PR 1102), and gains
+    `|enhanceChapterCredits=True` (not under a BlackFrame action) and, when
+    the preview chapter pattern or limits differ from their defaults, the
+    preview chapter token. The legacy analyzer's chapter step considers only
+    the latest chapter in the window, refuses one past the maximum credits
+    duration, and walks back up to 15 s for a second that is not black
+    (12.0's form of `10.11` PR 890: `aba9322`, `a04c1e3`, `891c422`). A card
+    run breaks on the same 20 s gap as a black run (`ab919e3` PR 1155) as the
+    keyframe analyzer already had it;
   - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
     deletes automatic segments only and keeps what a user entered (PR 1091); a
     mode erase empties the mode's analysed lists with its segments, so the next
@@ -152,10 +187,11 @@ compare with.
     scan, a fingerprint or the hardware probe by `ScanTimeoutSeconds` (300 s;
     0 sets no limit), the audio duration probe by 10 s (it then falls back to
     the runtime), each capability probe by 15 s. A keyframe scan that times
-    out while a Chromaprint or chapter segment is adjusted, or a recap card's
-    black-frame scan that times out, ends the season's pass, retried on the
-    next one; in the credit-scene analyzer, as upstream's catches it, the
-    timeout only leaves its episode failed. Clean Intro Skipper Cache removes
+    out while an intro, recap or other chain mode's Chromaprint or chapter
+    segment is adjusted, or a recap card's black-frame scan that times out,
+    ends the season's pass, retried on the next one; in the credits pass, as
+    upstream's catches it, a timeout only leaves its episode failed. Clean
+    Intro Skipper Cache removes
     nothing while the queue is incomplete. PR 1159's probe fallback covers the
     audio duration probe here; the audio stream choice it also covers arrives
     with the Chromaprint phase. Its live ffmpeg path is Ferrofin's already:
@@ -207,14 +243,33 @@ compare with.
     (upstream: once per pass). A failed hardware run warns once per run of the server and is
     logged at debug after that (upstream: information, per file).
   - **Credits parts:** the store keeps one automatic credits segment per
-    episode, so of the parts the keyframe candidates combine into, the
-    earliest that stays valid once adjusted is stored (the part
-    `GetTimestampsAsync` would serve first); upstream stores every part.
-    TODO: store every part once the store keeps several automatic segments
-    per mode (12.0's plural segment store). Until 12.0's credits pass is
-    ported, the analyzer runs in `10.11`'s first-wins chain (after
-    Chromaprint and chapters) and the combiner sees only its own candidates:
-    no chapter or Chromaprint candidate, hard boundary or vouching yet.
+    episode, so of the parts the credits pass combines its candidates into,
+    the earliest that stays valid once adjusted is stored (the part
+    `GetTimestampsAsync` would serve first); upstream stores every part. With
+    chapter and Chromaprint candidates in the pass, several parts per episode
+    are common: a credits chapter with story after it and the closing roll
+    after the epilogue, or a part before a mid-credits scene and the one
+    after it, each stored by `12.0` where Ferrofin keeps the first. TODO:
+    store every part once the store keeps several automatic segments per
+    mode (12.0's plural segment store; an open owner question).
+  - **Credits pass, not yet:** the Chromaprint start moved back onto the black
+    it opens on and the comparison told each episode's hard boundaries
+    (`4985fa6` PR 1150, gl-2118), card credits clipped before a preview
+    chapter and the preview boundary votes (`5a44fcc` PR 1180, gl-2127), the
+    settled-season consensus (`28907c5` PR 1099, gl-2120) and chapter-sourced
+    ends kept on the mark (`8b861eb` PR 1118, gl-2121: a chapter part is not
+    snapped to another chapter, but its end still moves to a silence or
+    keyframe). A settled-season reset of Credits still resets Preview while
+    previews derive from the credits end: `12.0` leaves Preview alone and its
+    derive clears a derived preview the new credits no longer give, which
+    needs the `CreditsDerived` provenance not ported yet (gl-2124). An
+    episode whose credits analysis failed (a scan, an adjustment or a write)
+    is logged at debug, the pass warns once with the first write or
+    adjustment error, and the season's warning counts the episodes
+    (upstream: a warning or an error per episode, LOGGING.md's volume rule).
+    A chapter result the store refuses whole (credits over the stored intro)
+    settles the episode like any refused result, its standing rows kept
+    (upstream leaves it open for the next pass).
   - **Keyframe scan input:** VP9's keyframe select and HEVC's slice threads
     (`c5ed86d`, `159001d`, `b9347eb`, `be185e5`) are not ported yet (gl-2133),
     so a VP9 scan reads every frame as a page.

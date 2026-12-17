@@ -7,15 +7,12 @@
 //! scenes of black keyframes ([`KeyframeScan::scenes`]), started after their
 //! dark grey lead-in, kept only when lettered on more than half their pages,
 //! ended at their roll end and started on the cut before their first page.
-//! At most one card run comes from the visuals. The candidates are combined
-//! ([`credits_combiner::combine`]) into the parts to store. Times are
-//! relative to the credits window's start until a candidate is made.
+//! At most one card run comes from the visuals. The credits pass combines the
+//! candidates with the chapter and Chromaprint ones ([`super::credits_pass`]).
+//! Times are relative to the credits window's start until a candidate is
+//! made.
 
-use ferrofin_model::intro_skipper::AnalysisMode as Mode;
-use ferrofin_traits::error::ServiceError;
-
-use super::credits_combiner::{self, Candidate, Source};
-use super::engine::Item;
+use super::credits_combiner::{Candidate, Source};
 use super::keyframe_scan::{
     self, CardKind, CardPage, CreditScene, KeyframeScan, TEXT_CONTRAST_MINIMUM, is_card_like,
     is_lettered, is_solid_white,
@@ -49,70 +46,6 @@ const DARK_PICTURE_LUMA_MAXIMUM: f64 = 200.0;
 type BlackFrameCredits = (Vec<(f64, f64)>, Vec<(f64, f64)>, Vec<(f64, f64)>);
 
 impl DetectSegmentsTask {
-    /// The keyframe analyzer in the chain's black-frame slot: each item still
-    /// needing credits gets its candidates combined, adjusted and stored. A
-    /// failed keyframe scan or adjustment leaves the item failed (PR 948).
-    /// `derives_preview` is a season that derives its previews from the
-    /// credits end, whose credits leave the tail a short preview needs.
-    pub(super) async fn keyframe_analyzer(
-        &self,
-        items: &mut [Item],
-        config: &IntroSkipperConfig,
-        derives_preview: bool,
-    ) -> Result<(), ServiceError> {
-        let reach = derives_preview.then(|| {
-            credits_combiner::preview_window_end_reach(
-                config.minimum_credits_duration,
-                config.minimum_preview_duration,
-            )
-        });
-        for item in items.iter_mut().filter(|i| i.needs_analysis(Mode::Credits)) {
-            let candidates = match self.detect_keyframe_credits(&item.entry, config).await {
-                Ok(candidates) => candidates,
-                Err(err) => {
-                    item.failed(Mode::Credits, &err);
-                    continue;
-                }
-            };
-            let window_end = credits_window_end(&item.entry);
-            let parts = credits_combiner::combine(
-                &candidates,
-                window_end,
-                config.minimum_credits_duration,
-                reach,
-            );
-            // shortcut: the store keeps one credits segment per episode, so
-            // the earliest part that stays valid once adjusted stands for
-            // upstream's several; store every part when the store keeps more.
-            let mut found = None;
-            for ((start, end), _) in parts {
-                let snap = config.adjust_intro_based_on_chapters;
-                match self
-                    .adjust_intro_times(&item.entry, Mode::Credits, (start, end), config, snap)
-                    .await
-                {
-                    Ok((start, end)) if end > 0.0 && end > start => {
-                        found = Some(Ok((start, end)));
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        found = Some(Err(err));
-                        break;
-                    }
-                }
-            }
-            match found {
-                Some(Ok(credits)) => self.store_segment(item, Mode::Credits, credits).await?,
-                Some(Err(err)) => item.failed(Mode::Credits, &err),
-                None => {
-                    tracing::debug!(item = item.entry.name, "intro skipper: no keyframe credits");
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// `DetectCreditsAsync`: one episode's credits candidates, absolute:
     /// black-frame candidates and at most one card run (with
     /// `DetectNonBlackCredits`). A failed keyframe scan fails the detection;
@@ -549,6 +482,7 @@ mod tests {
         LIFTED_BLACK, RED_TEXT, TINTED, WHITE_SCREEN, visual,
     };
     use crate::intro_skipper::tests::{Harness, TWO_EPISODES, harness};
+    use ferrofin_model::intro_skipper::AnalysisMode as Mode;
 
     type Span = (f64, f64, i32, Option<KeyframeVisual>);
 
@@ -1417,11 +1351,12 @@ mod tests {
         assert_eq!(kinds_run(&pages, &accepted, &rejected, 15), expected);
     }
 
-    /// The analyzer through the task: the keyframe analyzer by default
-    /// (PR 907), the legacy one under `UseLegacyBlackFrameAnalyzer`. It
-    /// stores each item's credits (adjusted), skips one whose credits are the
-    /// user's, and goes on past a failed scan, whose episode is left
-    /// unrecorded (PR 948).
+    /// The analyzer through the task's credits pass: the keyframe analyzer by
+    /// default (PR 907), the legacy one under `UseLegacyBlackFrameAnalyzer`.
+    /// The pass stores each item's credits (adjusted), skips one whose
+    /// credits are the user's, and goes on past a failed scan, whose episode
+    /// is left unrecorded when nothing else found its credits (PR 948,
+    /// `c0ce71d`).
     #[rstest::rstest]
     #[case::keyframe(r#"{"CacheFingerprints":false}"#, false, 1)]
     #[case::keyframe_scan_failed(r#"{"CacheFingerprints":false}"#, true, 1)]
@@ -1431,7 +1366,7 @@ mod tests {
         0
     )]
     #[tokio::test]
-    async fn the_analyzer_runs_in_the_chain(
+    async fn the_analyzer_runs_in_the_credits_pass(
         #[case] config: &str,
         #[case] fail: bool,
         #[case] page_scans: usize,

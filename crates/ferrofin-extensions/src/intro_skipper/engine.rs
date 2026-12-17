@@ -7,13 +7,14 @@
 //! segments and the season state (so an analysed episode is not analysed
 //! again until the settings that shaped it change, and only that change
 //! decides); a settled season can be reset and analysed afresh; then every
-//! scanned mode runs its analyzer chain, records the episodes it analysed
+//! scanned mode runs its analyzer chain (credits their credits pass,
+//! [`super::credits_pass`]), records the episodes it analysed
 //! under the configuration hash (not those whose analysis failed: the next
 //! pass analyses them again), and the season's segments are published. A
 //! scan that times out where upstream lets it escape the analyzer ends the
 //! season's pass, retried on the next one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -87,7 +88,7 @@ impl Item {
         slot(mode).map_or(EpisodeState::NotAnalyzed, |i| self.states[i])
     }
 
-    fn set(&mut self, mode: Mode, state: EpisodeState) {
+    pub(super) fn set(&mut self, mode: Mode, state: EpisodeState) {
         if let Some(i) = slot(mode) {
             self.states[i] = state;
         }
@@ -99,6 +100,11 @@ impl Item {
     pub(super) fn failed(&mut self, mode: Mode, err: &ProcessError) {
         tracing::debug!(%err, item = self.entry.name, ?mode, "intro skipper: analysis failed; retried next pass");
         self.set(mode, EpisodeState::AnalysisFailed);
+    }
+
+    /// The hash the current mode is analysed under.
+    pub(super) fn config_hash(&self) -> &str {
+        &self.config_hash
     }
 
     /// `NeedsAnalysis`: neither analysed nor user-provided.
@@ -151,12 +157,12 @@ pub(super) fn modes(c: &IntroSkipperConfig) -> Vec<Mode> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Analyzer {
     Chapter,
-    BlackFrame,
     Chromaprint,
 }
 
-/// `AnalyzeItemsAsync`'s chain for `mode`: the chapter analyzer first, then
-/// the mode's own, with the season's action (or `PreferChromaprint`)
+/// `AnalyzeItemsAsync`'s first-wins chain for `mode`, every mode but
+/// credits (the credits pass, `a3428a9` PR 958): the chapter analyzer first,
+/// then the mode's own, with the season's action (or `PreferChromaprint`)
 /// promoting one to the front.
 fn analyzer_chain(
     mode: Mode,
@@ -165,30 +171,16 @@ fn analyzer_chain(
     action: AnalyzerAction,
     prefer_chromaprint: bool,
 ) -> Vec<Analyzer> {
-    let movie = category == Category::Movie;
     let mut chain = vec![Analyzer::Chapter];
-    match mode {
-        Mode::Credits if category == Category::AnimeEpisode => {
-            if ffmpeg_valid {
-                chain.push(Analyzer::Chromaprint);
-            }
-            chain.push(Analyzer::BlackFrame);
-        }
-        Mode::Credits => {
-            chain.push(Analyzer::BlackFrame);
-            if !movie && ffmpeg_valid {
-                chain.push(Analyzer::Chromaprint);
-            }
-        }
-        Mode::Introduction | Mode::Recap if !movie && ffmpeg_valid => {
-            chain.push(Analyzer::Chromaprint);
-        }
-        _ => {}
+    if matches!(mode, Mode::Introduction | Mode::Recap)
+        && category != Category::Movie
+        && ffmpeg_valid
+    {
+        chain.push(Analyzer::Chromaprint);
     }
     let promote = match action {
         AnalyzerAction::Chapter => Some(Analyzer::Chapter),
         AnalyzerAction::Chromaprint => Some(Analyzer::Chromaprint),
-        AnalyzerAction::BlackFrame => Some(Analyzer::BlackFrame),
         _ if prefer_chromaprint && ffmpeg_valid => Some(Analyzer::Chromaprint),
         _ => None,
     };
@@ -440,7 +432,11 @@ fn derive_states(
 }
 
 /// `ExpandSettledResetModesForDerivedSegments`: an anime preview derived from
-/// the credits is reset with them.
+/// the credits is reset with them. `12.0` dropped it (`c0ce71d`, PR 1096),
+/// as its derive clears a derived preview the new credits no longer give,
+/// which needs the `CreditsDerived` provenance not ported yet; until then the
+/// reset clears it, and [`DetectSegmentsTask::refresh_derived_previews`]
+/// derives it again.
 fn expand_settled(mut modes: Vec<Mode>, anime_preview_from_credits_end: bool) -> Vec<Mode> {
     if anime_preview_from_credits_end
         && modes.contains(&Mode::Credits)
@@ -786,7 +782,7 @@ impl DetectSegmentsTask {
             if !settled.is_empty() {
                 let reset = expand_settled(settled.clone(), config.anime_preview_from_credits_end);
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
-                if let Err(err) = self.actions.reset_season(season_id, &ids, &reset).await {
+                if let Err(err) = self.reset_settled(season_id, &ids, &reset).await {
                     tracing::error!(%err, %season_id, "intro skipper: could not reset the settled season");
                     return 0;
                 }
@@ -827,6 +823,10 @@ impl DetectSegmentsTask {
                 }
             }
         }
+        if completed.contains(&Mode::Credits) {
+            self.refresh_derived_previews(&mut items, &states, config, ffmpeg_valid)
+                .await;
+        }
         if update && config.update_media_segments {
             for &item_id in &ids {
                 if let Err(err) = intro_store::refresh(
@@ -849,6 +849,60 @@ impl DetectSegmentsTask {
             tracing::warn!(%err, %season_id, "intro skipper: could not record the settled reanalysis");
         }
         analyzed_total
+    }
+
+    /// The settled-season reset: the automatic credits rows stay as
+    /// fallbacks until the credits pass settles each episode, so a failed
+    /// scan does not blank them, and only the mode's analysed list is
+    /// emptied (`c0ce71d`, PR 1096); every other mode loses its automatic
+    /// rows with its list.
+    pub(super) async fn reset_settled(
+        &self,
+        season_id: Uuid,
+        ids: &[Uuid],
+        modes: &[Mode],
+    ) -> Result<(), ServiceError> {
+        let others: Vec<Mode> = modes
+            .iter()
+            .copied()
+            .filter(|m| *m != Mode::Credits)
+            .collect();
+        if !others.is_empty() {
+            self.actions.reset_season(season_id, ids, &others).await?;
+        }
+        if modes.contains(&Mode::Credits) {
+            self.actions
+                .clear_episode_ids(season_id, Some(&[Mode::Credits]))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// After a settled Credits reset, the previews derived from the credits
+    /// are derived again (`c0ce71d`, PR 1096): with every credits result the
+    /// user's, the Credits mode runs no analyzer and derives nothing, and the
+    /// reset cleared them ([`expand_settled`]).
+    async fn refresh_derived_previews(
+        &self,
+        items: &mut [Item],
+        states: &HashMap<Mode, SeasonState>,
+        config: &IntroSkipperConfig,
+        ffmpeg_valid: bool,
+    ) {
+        if !config.anime_preview_from_credits_end
+            || items
+                .first()
+                .is_none_or(|i| i.entry.category != Category::AnimeEpisode)
+        {
+            return;
+        }
+        let action = states
+            .get(&Mode::Preview)
+            .map_or(AnalyzerAction::Default, |s| s.action);
+        let preview_hash = config_hash::analysis(config, Mode::Preview, action, ffmpeg_valid);
+        if let Err(err) = self.anime_previews(items, &preview_hash).await {
+            tracing::warn!(%err, "intro skipper: could not derive the previews of a settled season");
+        }
     }
 
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
@@ -956,38 +1010,42 @@ impl DetectSegmentsTask {
         for item in items.iter_mut() {
             hash.clone_into(&mut item.config_hash);
         }
-        let automatic: Vec<Uuid> = items
-            .iter()
-            .filter(|i| i.get(mode) != EpisodeState::UserProvided)
-            .map(|i| i.entry.episode_id)
-            .collect();
-        self.actions
-            .clean_stale_automatic(&automatic, mode, &hash)
+        if mode == Mode::Credits {
+            // The season derives its previews from the credits end, so
+            // credits keep the tail a short preview needs.
+            let derives_preview =
+                category == Category::AnimeEpisode && config.anime_preview_from_credits_end;
+            self.credits_pass(
+                items,
+                (action, &hash),
+                config,
+                fingerprinter,
+                derives_preview,
+            )
             .await?;
-        for analyzer in analyzer_chain(
-            mode,
-            category,
-            ffmpeg_valid,
-            action,
-            config.prefer_chromaprint,
-        ) {
-            match analyzer {
-                Analyzer::Chromaprint => {
-                    if let Some(fingerprinter) = fingerprinter {
-                        self.chromaprint(items, mode, config, fingerprinter).await?;
+        } else {
+            let automatic: Vec<Uuid> = items
+                .iter()
+                .filter(|i| i.get(mode) != EpisodeState::UserProvided)
+                .map(|i| i.entry.episode_id)
+                .collect();
+            self.actions
+                .clean_stale_automatic(&automatic, mode, &hash)
+                .await?;
+            for analyzer in analyzer_chain(
+                mode,
+                category,
+                ffmpeg_valid,
+                action,
+                config.prefer_chromaprint,
+            ) {
+                match analyzer {
+                    Analyzer::Chromaprint => {
+                        if let Some(fingerprinter) = fingerprinter {
+                            self.chromaprint(items, mode, config, fingerprinter).await?;
+                        }
                     }
-                }
-                Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
-                Analyzer::BlackFrame if config.use_legacy_black_frame_analyzer => {
-                    self.black_frame_analyzer(items, config).await?;
-                }
-                Analyzer::BlackFrame => {
-                    // The season derives its previews from the credits end,
-                    // so credits keep the tail a short preview needs.
-                    let derives_preview =
-                        category == Category::AnimeEpisode && config.anime_preview_from_credits_end;
-                    self.keyframe_analyzer(items, config, derives_preview)
-                        .await?;
+                    Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
                 }
             }
         }
@@ -1029,11 +1087,9 @@ impl DetectSegmentsTask {
                 .count())
     }
 
-    /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: fingerprint the items still
-    /// needing analysis (and analysed ones whose prints are cached), then walk
-    /// them as a queue — each compared with the rest until its first valid
-    /// match — keeping each episode's longest shared region, adjusted and
-    /// stored as it leaves the queue.
+    /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: the shared regions
+    /// ([`Self::chromaprint_matches`]) adjusted and stored, and the items
+    /// whose print failed left failed.
     async fn chromaprint(
         &self,
         items: &mut [Item],
@@ -1041,8 +1097,43 @@ impl DetectSegmentsTask {
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
     ) -> Result<(), ServiceError> {
+        let (found, failures) = self
+            .chromaprint_matches(items, mode, config, fingerprinter)
+            .await?;
+        for index in failures {
+            items[index].set(mode, EpisodeState::AnalysisFailed);
+        }
+        let snap_to_chapters = config.adjust_intro_based_on_chapters;
+        for (index, range) in found {
+            self.store_found(
+                &mut items[index],
+                mode,
+                (range.start, range.end),
+                config,
+                snap_to_chapters,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// `ChromaprintAnalyzer.FindCandidatesAsync` (`a3428a9`, PR 958):
+    /// fingerprint the items still needing analysis (and analysed ones whose
+    /// prints are cached), then walk them as a queue — each compared with the
+    /// rest until its first valid match — keeping each episode's longest
+    /// shared region (in file seconds), in the order the items leave the
+    /// queue, without adjusting or storing. Also the items still needing
+    /// analysis whose print failed; their state is left to the caller.
+    pub(super) async fn chromaprint_matches(
+        &self,
+        items: &[Item],
+        mode: Mode,
+        config: &IntroSkipperConfig,
+        fingerprinter: &dyn Fingerprinter,
+    ) -> Result<(Vec<(usize, TimeRange)>, HashSet<usize>), ServiceError> {
+        let none = || Ok((Vec::new(), HashSet::new()));
         let Some(print) = print_mode(mode) else {
-            return Ok(());
+            return none();
         };
         let mut queue: Vec<usize> = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -1058,10 +1149,10 @@ impl DetectSegmentsTask {
                 .iter()
                 .all(|&i| items[i].get(mode) == EpisodeState::Analyzed)
         {
-            return Ok(());
+            return none();
         }
         let Some(cmp) = compare_config(config, mode) else {
-            return Ok(());
+            return none();
         };
         // At least two prints: a lone episode is compared with its neighbours.
         if let [lone] = queue[..] {
@@ -1071,10 +1162,11 @@ impl DetectSegmentsTask {
                     .filter(|&i| i != lone && (items[i].entry.episode_number - number).abs() <= 1),
             );
         }
-        let prints = self
+        let (prints, failures) = self
             .prints(items, &queue, (mode, print), fingerprinter, config)
             .await;
         let mut found: HashMap<usize, TimeRange> = HashMap::new();
+        let mut departed = Vec::new();
         let mut recap_frames = HashMap::new();
         while !queue.is_empty() {
             let current = queue.remove(0);
@@ -1131,36 +1223,30 @@ impl DetectSegmentsTask {
                 }
                 break;
             }
+            // An item's region is final once it leaves the queue.
             if let Some(range) = found.get(&current).copied() {
-                let snap_to_chapters = config.adjust_intro_based_on_chapters;
-                self.store_found(
-                    &mut items[current],
-                    mode,
-                    (range.start, range.end),
-                    config,
-                    snap_to_chapters,
-                )
-                .await?;
+                departed.push((current, range));
             }
         }
-        Ok(())
+        Ok((departed, failures))
     }
 
     /// The queued items' prints for `mode` (cached on disk); a failed one is
     /// empty, as upstream falls back to `[]`, and an item it was to analyse
-    /// is left failed. A completed neighbour, queued only to be compared
+    /// is reported failed. A completed neighbour, queued only to be compared
     /// with, keeps its result.
     async fn prints(
         &self,
-        items: &mut [Item],
+        items: &[Item],
         queue: &[usize],
         (mode, print): (Mode, PrintMode),
         fingerprinter: &dyn Fingerprinter,
         config: &IntroSkipperConfig,
-    ) -> HashMap<usize, Arc<Vec<u32>>> {
+    ) -> (HashMap<usize, Arc<Vec<u32>>>, HashSet<usize>) {
         let mut prints = HashMap::new();
+        let mut failures = HashSet::new();
         for &index in queue {
-            let item = &mut items[index];
+            let item = &items[index];
             let fingerprint = match item.fingerprint_range(mode) {
                 Some((start, end)) => match self
                     .fingerprint_cached(&item.entry, (start, end), print, fingerprinter, config)
@@ -1182,7 +1268,7 @@ impl DetectSegmentsTask {
                         ));
                         tracing::debug!(%err, path = %ferrofin_util::source_url::redact_url(&item.entry.path), ?mode, "intro skipper: fingerprint failed — no segment for this window");
                         if item.needs_analysis(mode) {
-                            item.set(mode, EpisodeState::AnalysisFailed);
+                            failures.insert(index);
                         }
                         Vec::new()
                     }
@@ -1191,7 +1277,7 @@ impl DetectSegmentsTask {
             };
             prints.insert(index, Arc::new(fingerprint));
         }
-        prints
+        (prints, failures)
     }
 
     /// `CreateAnimePreviewFromCreditsAsync` (under the Preview hash, see the
@@ -1414,7 +1500,7 @@ mod tests {
 
     #[test]
     fn the_chain_follows_analyze_items_async() {
-        use Analyzer::{BlackFrame as B, Chapter as C, Chromaprint as P};
+        use Analyzer::{Chapter as C, Chromaprint as P};
         use Category::{AnimeEpisode, Episode, Movie};
         let d = AnalyzerAction::Default;
         assert_eq!(
@@ -1422,33 +1508,28 @@ mod tests {
             [C, P]
         );
         assert_eq!(
+            analyzer_chain(Mode::Recap, AnimeEpisode, true, d, false),
+            [C, P]
+        );
+        assert_eq!(
             analyzer_chain(Mode::Introduction, Movie, true, d, false),
             [C]
         );
-        assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, false),
-            [C, B, P]
-        );
-        assert_eq!(
-            analyzer_chain(Mode::Credits, AnimeEpisode, true, d, false),
-            [C, P, B]
-        );
-        assert_eq!(analyzer_chain(Mode::Credits, Movie, true, d, false), [C, B]);
         assert_eq!(analyzer_chain(Mode::Preview, Episode, true, d, false), [C]);
-        // Promotion: the action wins over PreferChromaprint.
+        // Promotion: PreferChromaprint, and the action over it.
         assert_eq!(
-            analyzer_chain(Mode::Credits, Episode, true, d, true),
-            [P, C, B]
+            analyzer_chain(Mode::Introduction, Episode, true, d, true),
+            [P, C]
         );
         assert_eq!(
             analyzer_chain(
-                Mode::Credits,
+                Mode::Introduction,
                 Episode,
                 true,
-                AnalyzerAction::BlackFrame,
+                AnalyzerAction::Chapter,
                 true
             ),
-            [B, C, P]
+            [C, P]
         );
         assert_eq!(
             analyzer_chain(Mode::Introduction, Episode, false, d, true),
@@ -1672,15 +1753,6 @@ mod tests {
         assert_eq!(can_settle_run(mode, action, ffmpeg_valid), expected);
     }
 
-    #[test]
-    fn expand_settled_reset_modes_for_derived_segments() {
-        assert_eq!(expand_settled(vec![Mode::Credits], false), [Mode::Credits]);
-        assert_eq!(
-            expand_settled(vec![Mode::Credits, Mode::Preview], true),
-            [Mode::Credits, Mode::Preview]
-        );
-    }
-
     /// `HasUncachedAnalysisWork_*`.
     #[rstest::rstest]
     #[case::not_analyzed(&[EpisodeState::NotAnalyzed], true)]
@@ -1843,7 +1915,9 @@ mod tests {
     #[rstest::rstest]
     #[case::unrelated(|c: &mut IntroSkipperConfig| c.skip_first_episode = !c.skip_first_episode, &[])]
     #[case::credits(|c: &mut IntroSkipperConfig| c.maximum_credits_duration += 1, &[Mode::Credits])]
-    #[case::preview(|c: &mut IntroSkipperConfig| c.maximum_preview_duration += 1, &[Mode::Preview])]
+    // The preview limits decide whether story follows a credits chapter
+    // (`f9762a6`, PR 1116).
+    #[case::preview(|c: &mut IntroSkipperConfig| c.maximum_preview_duration += 1, &[Mode::Credits, Mode::Preview])]
     #[case::anime_preview(
         |c: &mut IntroSkipperConfig| c.anime_preview_from_credits_end = !c.anime_preview_from_credits_end,
         &[Mode::Credits, Mode::Preview]

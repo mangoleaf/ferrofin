@@ -47,6 +47,7 @@ mod black_frame;
 mod chapter_analyzer;
 mod config_hash;
 mod credits_combiner;
+mod credits_pass;
 mod editor;
 mod engine;
 mod keyframe_analyzer;
@@ -599,7 +600,8 @@ pub struct IntroSkipperConfig {
     /// Also detect credits on a near-uniform (non-black) card (the keyframe
     /// analyzer's card run).
     pub detect_non_black_credits: bool,
-    /// Use chapter markers to locate credits via nearby black frames.
+    /// Use chapter markers to locate credits via nearby black frames (the
+    /// legacy analyzer only).
     pub use_chapter_markers_black_frame: bool,
     /// Minimum percent of black pixels for a frame to count as black.
     pub black_frame_minimum_percentage: i32,
@@ -607,6 +609,11 @@ pub struct IntroSkipperConfig {
     pub black_frame_threshold: i32,
 
     // ---- Chapters ---------------------------------------------------------
+    /// Combine a recognized credits chapter with the keyframe and Chromaprint
+    /// candidates (`12.0` PR 958, PR 976); off, a credits chapter that no
+    /// story follows settles its episode. Season analyzer actions still
+    /// restrict the credits pass.
+    pub enhance_chapter_credits: bool,
     /// Regex identifying introduction chapters.
     pub chapter_analyzer_introduction_pattern: String,
     /// Regex identifying end-credits chapters.
@@ -733,6 +740,7 @@ impl Default for IntroSkipperConfig {
             black_frame_minimum_percentage: 85,
             black_frame_threshold: 28,
             // Chapters
+            enhance_chapter_credits: false,
             chapter_analyzer_introduction_pattern:
                 r"(^|\s)(Intro|Introduction|OP|Opening)(?![\s:]+End)(\s|:|$)".to_owned(),
             chapter_analyzer_end_credits_pattern:
@@ -2144,7 +2152,7 @@ mod tests {
     }
 
     pub(super) const EP_A: Uuid = Uuid::from_u128(0xA1);
-    const EP_B: Uuid = Uuid::from_u128(0xA2);
+    pub(super) const EP_B: Uuid = Uuid::from_u128(0xA2);
     pub(super) const TWO_EPISODES: [(Uuid, &str, f64); 2] = [
         (EP_A, "/media/s01e01.mkv", 1800.0),
         (EP_B, "/media/s01e02.mkv", 1800.0),
@@ -3059,7 +3067,7 @@ mod tests {
     }
 
     /// The same named chapters for every item.
-    struct FakeChapters(Vec<(&'static str, i64)>);
+    pub(super) struct FakeChapters(pub(super) Vec<(&'static str, i64)>);
 
     #[async_trait]
     impl ferrofin_traits::chapters::ChapterManager for FakeChapters {
@@ -3216,7 +3224,7 @@ mod tests {
     /// `BlackFrameAnalyzer`, the legacy analyzer: credits on a black card
     /// are found by bisection (to within a two-second window), or exactly from
     /// a chapter that starts on black (`UseChapterMarkersBlackFrame`), and
-    /// stored unadjusted.
+    /// stored through the credits pass, adjusted like any candidate.
     #[rstest]
     #[case::bisection(vec![("Episode", 0)], 2.1)]
     #[case::chapter_marker(vec![("Part A", 0), ("Part B", 1700)], 0.0)]
@@ -4054,6 +4062,57 @@ mod tests {
             preview(h.actions.segments(EP_A).await.expect("tier")),
             Some(first)
         );
+    }
+
+    /// `c0ce71d` (PR 1096): a settled reset of an anime season whose credits
+    /// are all the user's derives its previews again, though the Credits mode
+    /// runs no analyzer and the reset cleared them.
+    #[tokio::test]
+    async fn a_settled_reset_derives_the_previews_of_user_credits() {
+        let h = harness(
+            &THREE_EPISODES,
+            true,
+            r#"{"AnimePreviewFromCreditsEnd":true,"ReanalyzeSettledSeasons":true}"#,
+            true,
+        )
+        .await;
+        let series_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
+            .expect("stored type name");
+        h.persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(SERIES),
+                type_: series_type.to_owned(),
+                name: Some("Show".to_owned()),
+                genres: Some("Anime".to_owned()),
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("anime series");
+        for (id, _, _) in THREE_EPISODES {
+            h.actions
+                .update_timestamp(StoredSegment {
+                    item_id: id,
+                    mode: WireMode::Credits,
+                    start: 1700.0,
+                    end: 1750.0,
+                    is_user_provided: true,
+                    config_hash: String::new(),
+                })
+                .await
+                .expect("user credits");
+        }
+        h.task.execute(&TaskProgress::default()).await.expect("run");
+        for (id, _, _) in THREE_EPISODES {
+            let preview = h
+                .actions
+                .segments(id)
+                .await
+                .expect("tier")
+                .into_iter()
+                .find(|s| s.mode == WireMode::Preview)
+                .map(|s| (s.start, s.end));
+            assert_eq!(preview, Some((1750.0, 1800.0)), "{id}");
+        }
     }
 
     #[tokio::test]
