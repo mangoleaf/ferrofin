@@ -155,6 +155,19 @@ fn source_rank(mode: AnalysisMode, source: SegmentSource) -> u8 {
     }
 }
 
+/// Whether an automatic segment is `mode`'s pass's to judge stale or
+/// re-stamp: a preview derived from the credits carries the credits' hash, so
+/// the Credits pass owns it and the Preview pass leaves it alone (12.0's
+/// `CleanStaleAutomaticSegmentsAsync` and `UpgradeAnalysisHashAsync`).
+#[must_use]
+pub fn belongs_to_pass(mode: AnalysisMode, segment: &StoredSegment) -> bool {
+    if segment.source == SegmentSource::CreditsDerived {
+        mode == AnalysisMode::Credits
+    } else {
+        segment.mode == mode
+    }
+}
+
 /// `Plugin.UpdateTimestampAsync`'s rules, given every stored segment of the
 /// item (its tombstones are [`within_deleted_range`]'s): a Commercial is
 /// added unless an equal one exists; otherwise an analysis result never
@@ -400,7 +413,10 @@ pub trait IntroSkipperStore: Send + Sync {
 
     /// Stores a segment under [`decide_update`]'s rules
     /// (`UpdateTimestampAsync`); whether it is stored (an equal one already
-    /// there counts).
+    /// there counts). A user's Credits segment also drops the item from every
+    /// season's Preview analysed list, together, so the next pass derives its
+    /// preview from the changed credits (12.0's `ApplyChangeAsync`,
+    /// `1433a8d`).
     async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError>;
 
     /// Every stored segment of the item (`GetSegmentsAsync`).
@@ -427,7 +443,8 @@ pub trait IntroSkipperStore: Send + Sync {
     /// user's segment goes for good; an analysed one is kept as a tombstone,
     /// which stops analysis from storing that range again
     /// ([`within_deleted_range`]) until an erase removes it (12.0's
-    /// `StageDelete`).
+    /// `StageDelete`). Deleting Credits also drops the item from every
+    /// season's Preview analysed list, together (`1433a8d`).
     async fn delete_timestamp(
         &self,
         item_id: Uuid,
@@ -518,9 +535,10 @@ pub trait IntroSkipperStore: Send + Sync {
         modes: Option<&[AnalysisMode]>,
     ) -> Result<(), ServiceError>;
 
-    /// Deletes the items' automatic `mode` segments analysed under another
-    /// hash or not valid ([`is_valid`]) (`CleanStaleAutomaticSegmentsAsync`);
-    /// user-provided ones stay.
+    /// Deletes the items' automatic segments of `mode`'s pass
+    /// ([`belongs_to_pass`]) analysed under another hash or not valid
+    /// ([`is_valid`]) (`CleanStaleAutomaticSegmentsAsync`); user-provided ones
+    /// stay.
     async fn clean_stale_automatic(
         &self,
         item_ids: &[Uuid],
@@ -528,8 +546,9 @@ pub trait IntroSkipperStore: Send + Sync {
         config_hash: &str,
     ) -> Result<u64, ServiceError>;
 
-    /// Re-stamps the items' automatic `mode` segments analysed under
-    /// `previous_hash` with `current_hash`, and with a season, that season's
+    /// Re-stamps the items' automatic segments of `mode`'s pass
+    /// ([`belongs_to_pass`]) analysed under `previous_hash` with
+    /// `current_hash`, and with a season, that season's
     /// `mode` state while it still holds `previous_hash`, together
     /// (`UpgradeAnalysisHashAsync`): what the chapter source check keeps.
     /// Nothing else changes.
@@ -541,6 +560,12 @@ pub trait IntroSkipperStore: Send + Sync {
         previous_hash: &str,
         current_hash: &str,
     ) -> Result<(), ServiceError>;
+
+    /// Deletes the items' automatic Preview segments derived from the credits
+    /// and drops the items that had one from every season's Preview analysed
+    /// list, together (12.0's `ClearCreditsDerivedPreviewsAsync`): a season
+    /// that no longer derives previews. The items cleared.
+    async fn clear_derived_previews(&self, item_ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError>;
 
     /// Records that a settled-season reanalysis of `modes` covered
     /// `episode_ids` (`RecordSettleReanalysisAsync`).
@@ -820,6 +845,17 @@ struct Memory {
     unreadable: bool,
 }
 
+impl Memory {
+    /// Drops the items from every season's Preview analysed list.
+    fn reopen_preview(&mut self, item_ids: &[Uuid]) {
+        for ((_, mode), state) in &mut self.states {
+            if *mode == AnalysisMode::Preview {
+                state.episode_ids.retain(|id| !item_ids.contains(id));
+            }
+        }
+    }
+}
+
 /// Whether two segments of one item and mode share a range (within
 /// [`SEGMENT_COMPARISON_EPSILON`]).
 fn same_range(a: &StoredSegment, b: &StoredSegment) -> bool {
@@ -988,6 +1024,9 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         // A user's segment over a deleted range takes the tombstone's place.
         if segment.is_user_provided {
             memory.tombstones.retain(|t| !same_range(t, &segment));
+            if segment.mode == AnalysisMode::Credits {
+                memory.reopen_preview(&[segment.item_id]);
+            }
         }
         memory.segments.push(segment);
         Ok(true)
@@ -1062,6 +1101,9 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory
             .tombstones
             .extend(deleted.into_iter().filter(|s| !s.is_user_provided));
+        if count > 0 && mode == AnalysisMode::Credits {
+            memory.reopen_preview(&[item_id]);
+        }
         Ok(count)
     }
 
@@ -1278,11 +1320,28 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         let before = memory.segments.len();
         memory.segments.retain(|s| {
             !(item_ids.contains(&s.item_id)
-                && s.mode == mode
+                && belongs_to_pass(mode, s)
                 && !s.is_user_provided
                 && (s.config_hash != config_hash || !is_valid(s.start, s.end)))
         });
         Ok((before - memory.segments.len()) as u64)
+    }
+
+    async fn clear_derived_previews(&self, item_ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError> {
+        let mut memory = self.lock()?;
+        let mut cleared: Vec<Uuid> = Vec::new();
+        memory.segments.retain(|s| {
+            let derived = item_ids.contains(&s.item_id)
+                && s.mode == AnalysisMode::Preview
+                && !s.is_user_provided
+                && s.source == SegmentSource::CreditsDerived;
+            if derived && !cleared.contains(&s.item_id) {
+                cleared.push(s.item_id);
+            }
+            !derived
+        });
+        memory.reopen_preview(&cleared);
+        Ok(cleared)
     }
 
     async fn restamp_analysis(
@@ -1296,7 +1355,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         let mut memory = self.lock()?;
         for segment in &mut memory.segments {
             if item_ids.contains(&segment.item_id)
-                && segment.mode == mode
+                && belongs_to_pass(mode, segment)
                 && !segment.is_user_provided
                 && segment.config_hash == previous_hash
             {

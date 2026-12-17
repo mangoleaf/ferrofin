@@ -367,6 +367,25 @@ impl<'a> CreditsChapters<'a> {
         .collect()
     }
 
+    /// `FindChapterCandidates(episode, Preview)`: the preview chapter match,
+    /// if any, whose range keeps card credits out of a preview (PR 1180).
+    pub(super) fn preview_matches(
+        &self,
+        entry: &QueuedEpisode,
+        chapters: &[ChapterInfo],
+    ) -> Vec<(f64, f64)> {
+        let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
+        find_matching_chapter(
+            entry,
+            chapters,
+            self.preview.as_ref(),
+            Mode::Preview,
+            (self.config, sponsor_block),
+        )
+        .into_iter()
+        .collect()
+    }
+
     /// `FindFirstMatchStart(episode, Preview, from)`.
     pub(super) fn first_preview_start(
         &self,
@@ -426,7 +445,9 @@ impl DetectSegmentsTask {
                         .recap_from_black_frames(&item.entry, boundary, config)
                         .await
                     {
-                        Ok(Some(range)) if range.1 > 0.0 => (range, false, SegmentSource::BlackFrame),
+                        Ok(Some(range)) if range.1 > 0.0 => {
+                            (range, false, SegmentSource::BlackFrame)
+                        }
                         Ok(_) => continue,
                         Err(err) => {
                             item.failed(mode, &err);

@@ -2,7 +2,7 @@
 //! (intro-skipper `12.0` `e29a760`: `a3428a9` PR 958, `bd9ef27` PR 976,
 //! the `CreditsPass` side of `ff17746` PR 969 and `751d620` PR 1036,
 //! `d99ae2e` PR 1080, `c0ce71d` PR 1096, `f9762a6` PR 1116, `b3dd810`
-//! PR 1153, `54d4aa1` PR 1154).
+//! PR 1153, `54d4aa1` PR 1154, the credits side of `5a44fcc` PR 1180).
 //!
 //! Credits do not run the first-wins chain the other modes run: they come in
 //! parts that different evidence finds (a styled section only shared audio
@@ -21,9 +21,10 @@
 //! valid part the store admits is stored; a store that keeps several is the
 //! owner's open question), the Chromaprint start moved onto the
 //! black it opens on and the comparison told the hard boundaries (`4985fa6`,
-//! gl-2118), and card credits clipped before a preview chapter and the
-//! preview boundary votes (`5a44fcc`, gl-2127). A chapter part sits on its
-//! marks (`8b861eb`): no chapter, silence or keyframe snap moves it.
+//! gl-2118). A chapter part sits on its marks (`8b861eb`): no chapter,
+//! silence or keyframe snap moves it. A keyframe card is cut at a preview
+//! chapter, and in a season that derives previews the credits leave a short
+//! tail for the preview (`5a44fcc`, PR 1180).
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,6 +38,7 @@ use super::chapter_analyzer::CreditsChapters;
 use super::credits_combiner::{self, Candidate, Source};
 use super::engine::{EpisodeState, Item};
 use super::keyframe_analyzer::credits_window_end;
+use super::preview_deriver;
 use super::queue::QueuedEpisode;
 use super::{DetectSegmentsTask, IntroSkipperConfig};
 use crate::ffmpeg::ProcessError;
@@ -44,11 +46,13 @@ use crate::fingerprint::Fingerprinter;
 
 const MODE: Mode = Mode::Credits;
 
-/// `ChapterCredits`: an episode's credits chapter matches and whether they
-/// settle it without combined detection.
+/// `ChapterCredits`: an episode's credits chapter matches, its preview
+/// chapter matches, and whether the credits settle it without combined
+/// detection.
 #[derive(Debug, Clone, Default)]
 struct ChapterCredits {
     matches: Vec<(f64, f64)>,
+    previews: Vec<(f64, f64)>,
     settles: bool,
 }
 
@@ -84,24 +88,51 @@ fn chapter_credits(
     config: &IntroSkipperConfig,
 ) -> ChapterCredits {
     let matches = chapters.matches(entry, of_item);
-    let Some(end) = matches.iter().map(|(_, end)| *end).max_by(f64::total_cmp) else {
-        return ChapterCredits::default();
-    };
-    if config.enhance_chapter_credits {
-        return ChapterCredits {
-            matches,
-            settles: false,
-        };
-    }
-    let window_end = credits_window_end(entry);
-    let story_end = chapters
-        .first_preview_start(entry, of_item, end)
-        .unwrap_or(window_end)
-        .min(window_end);
+    let previews = chapters.preview_matches(entry, of_item);
+    let end = matches.iter().map(|(_, end)| *end).max_by(f64::total_cmp);
+    let settles = end
+        .filter(|_| !config.enhance_chapter_credits)
+        .is_some_and(|end| {
+            let window_end = credits_window_end(entry);
+            let story_end = chapters
+                .first_preview_start(entry, of_item, end)
+                .unwrap_or(window_end)
+                .min(window_end);
+            story_end - end < f64::from(config.minimum_credits_duration)
+        });
     ChapterCredits {
         matches,
-        settles: story_end - end < f64::from(config.minimum_credits_duration),
+        previews,
+        settles,
     }
+}
+
+/// `KeepCardCreditsBeforePreview` (PR 1180): a keyframe card candidate is
+/// cut at the first preview chapter it reaches into, keeping the card
+/// credits before it; none when it starts inside one or what is left is
+/// under `minimum_credits`. Every other candidate passes unchanged.
+fn keep_card_credits_before_preview(
+    candidate: Candidate,
+    previews: &[(f64, f64)],
+    minimum_credits: i32,
+) -> Option<Candidate> {
+    let ((start, end), source) = candidate;
+    if source != Source::KeyframeVisuals {
+        return Some(candidate);
+    }
+    let mut previews = previews.to_vec();
+    previews.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some(&(preview_start, _)) = previews
+        .iter()
+        .find(|(p_start, p_end)| start < *p_end && *p_start < end)
+    else {
+        return Some(candidate);
+    };
+    if start >= preview_start {
+        return None;
+    }
+    (preview_start - start >= f64::from(minimum_credits))
+        .then_some(((start, preview_start), source))
 }
 
 /// `CandidateIsCoveredByStoredCredits`: whether a standing credits row
@@ -151,6 +182,7 @@ impl DetectSegmentsTask {
     ///
     /// # Errors
     /// The stale-row cleanup failed.
+    #[allow(clippy::too_many_lines)] // upstream's `RunAsync`, step by step
     pub(super) async fn credits_pass(
         &self,
         items: &mut [Item],
@@ -209,19 +241,19 @@ impl DetectSegmentsTask {
         // Only when an episode is pending without a chapter decision: the
         // whole season then takes part, a chapter-settled episode as a
         // reference for its siblings.
-        let (shared, print_failures) = match fingerprinter {
+        let (shared, print_failures, preview_boundaries) = match fingerprinter {
             Some(fingerprinter) if pending.iter().any(|i| !chapter_handled.contains(i)) => {
-                self.shared_credits(items, consensus, config, fingerprinter)
-                    .await
+                let of = (consensus, derives_preview);
+                self.shared_credits(items, of, config, fingerprinter).await
             }
-            _ => (HashMap::new(), HashSet::new()),
+            _ => Default::default(),
         };
 
         let reach = derives_preview.then(|| {
-            credits_combiner::preview_window_end_reach(
+            f64::from(preview_deriver::credits_window_end_reach(
                 config.minimum_credits_duration,
                 config.minimum_preview_duration,
-            )
+            ))
         });
         for (i, item) in items.iter_mut().enumerate() {
             // The comparison may pad with a user-provided neighbour; its
@@ -237,6 +269,7 @@ impl DetectSegmentsTask {
                 chapters: chapters.as_ref(),
                 shared: candidate,
                 analyzer_failed: print_failures.contains(&i),
+                boundary_moved: preview_boundaries.contains(&i),
                 reach,
             };
             let result = self
@@ -307,27 +340,32 @@ impl DetectSegmentsTask {
     }
 
     /// The season-wide Chromaprint comparison's candidate per episode
-    /// (`FindCandidatesAsync`), and the episodes it was to analyse whose
-    /// print failed. When the comparison fails as a whole, every episode
-    /// still needing credits counts as failed: the other analyzers still
-    /// write what they find, and one they find nothing for stays retriable.
+    /// (`FindCandidatesAsync`), the episodes it was to analyse whose print
+    /// failed, and those whose candidate the shared-preview vote shortened
+    /// (`PreviewBoundaryChanges`). When the comparison fails as a whole,
+    /// every episode still needing credits counts as failed: the other
+    /// analyzers still write what they find, and one they find nothing for
+    /// stays retriable.
     async fn shared_credits(
         &self,
         items: &[Item],
-        consensus: bool,
+        (consensus, derives_preview): (bool, bool),
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
-    ) -> (HashMap<usize, (f64, f64)>, HashSet<usize>) {
+    ) -> (HashMap<usize, (f64, f64)>, HashSet<usize>, HashSet<usize>) {
+        let of = (MODE, consensus, derives_preview);
         match self
-            .chromaprint_matches(items, (MODE, consensus), config, fingerprinter)
+            .chromaprint_matches(items, of, config, fingerprinter)
             .await
         {
-            Ok((found, failures)) => (
-                found
+            Ok(matches) => (
+                matches
+                    .found
                     .into_iter()
                     .map(|(i, range)| (i, (range.start, range.end)))
                     .collect(),
-                failures,
+                matches.failures,
+                matches.preview_boundaries,
             ),
             Err(err) => {
                 tracing::warn!(%err, season = items[0].entry.season_number, series = items[0].entry.series_name, "intro skipper: the Chromaprint credits comparison failed; continuing with the other analyzers");
@@ -336,6 +374,7 @@ impl DetectSegmentsTask {
                     (0..items.len())
                         .filter(|&i| items[i].needs_analysis(MODE))
                         .collect(),
+                    HashSet::new(),
                 )
             }
         }
@@ -355,14 +394,17 @@ impl DetectSegmentsTask {
         let needs = item.needs_analysis(MODE);
         let id = item.entry.episode_id;
         // A re-derived candidate the stored credits already hold cannot
-        // change them, so the episode is not scanned.
+        // change them, so the episode is not scanned; a vote-shortened end
+        // moves the old boundary even inside them.
         if !needs
+            && !episode.boundary_moved
             && let Some(shared) = episode.shared
             && covered(&self.standing_credits(id).await?, shared, config)
         {
             return Ok(());
         }
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut previews = Vec::new();
         if let Some(chapters) = episode.chapters {
             let credits = chapter_credits_of(found_chapters, chapters, item, config);
             // A settled sibling's authoritative chapter stays over the
@@ -376,16 +418,17 @@ impl DetectSegmentsTask {
                     .iter()
                     .map(|range| (*range, Source::Chapter)),
             );
+            previews = credits.previews;
         }
         let mut analyzer_failed = episode.analyzer_failed;
         // The whole credits window, every time: black and card credits can
         // sit anywhere in it, and the keyframe scan is cached.
         if let Some(detector) = detector {
-            match self
-                .keyframe_candidates(detector, item, config)
-                .await
-            {
-                Ok(found) => candidates.extend(found),
+            match self.keyframe_candidates(detector, item, config).await {
+                Ok(found) => candidates.extend(found.into_iter().filter_map(|candidate| {
+                    let minimum = config.minimum_credits_duration;
+                    keep_card_credits_before_preview(candidate, &previews, minimum)
+                })),
                 Err(err) => {
                     tracing::debug!(%err, item = item.entry.name, "intro skipper: keyframe credits analysis failed{}", timeout_hint(&err));
                     // Without the keyframe result the other candidates alone
@@ -546,6 +589,7 @@ struct EpisodeCredits<'a> {
     chapters: Option<&'a CreditsChapters<'a>>,
     shared: Option<(f64, f64)>,
     analyzer_failed: bool,
+    boundary_moved: bool,
     reach: Option<f64>,
 }
 
@@ -564,6 +608,30 @@ mod tests {
     use crate::intro_skipper::keyframe_scan::tests::visuals::BLACK;
     use crate::intro_skipper::queue::Category;
     use crate::intro_skipper::tests::{EP_A, EP_B, FakeChapters, SEASON, TWO_EPISODES, harness};
+
+    /// `ShortCardRemnantBeforePreviewChapter_IsNotStoredAsCredits` and the
+    /// rest of `KeepCardCreditsBeforePreview`: a card run is cut at the
+    /// first preview chapter it reaches into; one starting inside it, or
+    /// leaving less than the 15 s minimum, is none; other sources and a
+    /// card clear of every preview pass unchanged.
+    #[rstest::rstest]
+    #[case::remnant_too_short(((970.0, 1000.0), Source::KeyframeVisuals), Some((975.0, 1000.0)), None)]
+    #[case::clipped(((940.0, 1000.0), Source::KeyframeVisuals), Some((975.0, 1000.0)), Some(((940.0, 975.0), Source::KeyframeVisuals)))]
+    #[case::starts_inside(((980.0, 1000.0), Source::KeyframeVisuals), Some((975.0, 1000.0)), None)]
+    #[case::before_the_preview(((900.0, 960.0), Source::KeyframeVisuals), Some((975.0, 1000.0)), Some(((900.0, 960.0), Source::KeyframeVisuals)))]
+    #[case::black_roll(((940.0, 1000.0), Source::BlackFrame), Some((975.0, 1000.0)), Some(((940.0, 1000.0), Source::BlackFrame)))]
+    #[case::no_preview(((940.0, 1000.0), Source::KeyframeVisuals), None, Some(((940.0, 1000.0), Source::KeyframeVisuals)))]
+    fn card_credits_stop_at_a_preview_chapter(
+        #[case] candidate: Candidate,
+        #[case] preview: Option<(f64, f64)>,
+        #[case] expected: Option<Candidate>,
+    ) {
+        let previews: Vec<(f64, f64)> = preview.into_iter().collect();
+        assert_eq!(
+            keep_card_credits_before_preview(candidate, &previews, 15),
+            expected
+        );
+    }
 
     /// `TestCreditsPass`'s episode: 1000 s, its credits window the last 450.
     fn episode(window_end: f64) -> QueuedEpisode {

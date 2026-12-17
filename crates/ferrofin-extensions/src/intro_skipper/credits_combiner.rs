@@ -71,7 +71,8 @@ pub(super) fn is_valid((start, end): (f64, f64)) -> bool {
 /// `Combine`: the parts to store, ordered by start; empty when no candidate
 /// is valid. `window_end_reach` is how close to the window end a candidate
 /// must end to be extended to it; `None` for the minimum duration. A season
-/// that derives its previews passes [`preview_window_end_reach`], so a short
+/// that derives its previews passes
+/// [`super::preview_deriver::credits_window_end_reach`], so a short
 /// preview after the credits is not swallowed by them.
 pub(super) fn combine(
     candidates: &[Candidate],
@@ -197,20 +198,6 @@ fn bound(
 /// Whether a candidate is the keyframe analyzer's.
 fn is_keyframe(source: Source) -> bool {
     matches!(source, Source::BlackFrame | Source::KeyframeVisuals)
-}
-
-/// `AnimePreviewDeriver.ShortestTailSeconds`.
-const SHORTEST_TAIL_SECONDS: i32 = 5;
-
-/// `AnimePreviewDeriver.CreditsWindowEndReach`: how close to the window end
-/// a credits candidate may end before it is extended to the end instead of
-/// leaving the tail for a derived preview.
-pub(super) fn preview_window_end_reach(
-    minimum_credits_duration: i32,
-    minimum_preview_duration: i32,
-) -> f64 {
-    let minimum_preview = minimum_preview_duration.min(SHORTEST_TAIL_SECONDS);
-    f64::from(SHORTEST_TAIL_SECONDS.min(minimum_credits_duration.max(minimum_preview)))
 }
 
 #[cfg(test)]
@@ -397,7 +384,9 @@ mod tests {
     #[case(445.0, 445.0)]
     #[case(446.0, 450.0)]
     fn a_preview_season_extends_only_over_the_short_reach(#[case] end: f64, #[case] expected: f64) {
-        let reach = preview_window_end_reach(MINIMUM_DURATION, 15);
+        let reach = f64::from(
+            crate::intro_skipper::preview_deriver::credits_window_end_reach(MINIMUM_DURATION, 15),
+        );
         assert_eq!(reach, 5.0);
         assert_eq!(
             combine(

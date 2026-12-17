@@ -139,6 +139,36 @@ async fn insert_segment(
     Ok(())
 }
 
+/// [`ferrofin_traits::intro_skipper::belongs_to_pass`] in SQL, `?2` being
+/// the pass's mode: a preview derived from the credits is the Credits pass's.
+fn of_pass() -> String {
+    format!(
+        r#"(CASE WHEN "Source" = {derived} THEN ?2 = {credits} ELSE "Type" = ?2 END)"#,
+        derived = SegmentSource::CreditsDerived.value(),
+        credits = AnalysisMode::Credits.value(),
+    )
+}
+
+/// Drops the items (`ids`, [`json_ids`]) from every season's Preview analysed
+/// list, in the caller's transaction (12.0's `ClearItemAnalysisCoreAsync` of
+/// Preview): the next pass analyses their Preview again.
+async fn reopen_preview(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
+    sqlx::query(
+        r#"UPDATE "FerrofinIntroSkipperSeasonStates"
+           SET "EpisodeIds" = (
+               SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
+               WHERE e.value NOT IN (SELECT value FROM json_each(?1)))
+           WHERE "Type" = ?2 AND EXISTS (SELECT 1 FROM json_each("EpisodeIds") e
+                                         WHERE e.value IN (SELECT value FROM json_each(?1)))"#,
+    )
+    .bind(ids)
+    .bind(AnalysisMode::Preview.value())
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// `ids` as a JSON array for `json_each`.
 fn json_ids(ids: &[Uuid]) -> Result<String, ServiceError> {
     let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
@@ -389,6 +419,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             UpdateDecision::Insert => {}
         }
         insert_segment(&mut tx, &segment).await?;
+        // A preview derived from the old credits end would stay: the user's
+        // Credits settle the mode, which never derives again (`1433a8d`).
+        if segment.is_user_provided && segment.mode == AnalysisMode::Credits {
+            reopen_preview(&mut tx, &json_ids(&[segment.item_id])?).await?;
+        }
         // A user's segment over a deleted range takes the tombstone's place.
         if segment.is_user_provided {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -490,6 +525,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .await
                 .map_err(db_err)?
                 .rows_affected();
+        }
+        if deleted > 0 && mode == AnalysisMode::Credits {
+            reopen_preview(&mut tx, &json_ids(&[item_id])?).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
@@ -833,12 +871,13 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         config_hash: &str,
     ) -> Result<u64, ServiceError> {
-        let result = sqlx::query(
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
                  AND "IsUserProvided" = 0
                  AND ("ConfigHash" <> ?3 OR "End" <= 0 OR "End" <= "Start")"#,
-        )
+            of_pass()
+        )))
         .bind(json_ids(item_ids)?)
         .bind(mode.value())
         .bind(config_hash)
@@ -846,6 +885,39 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+
+    async fn clear_derived_previews(&self, item_ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = json_ids(item_ids)?;
+        // One transaction: an episode never keeps its Preview record without
+        // the derived preview, so the next pass can derive or find another.
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let cleared: Vec<(String,)> = sqlx::query_as(
+            r#"DELETE FROM "FerrofinIntroSkipperSegments"
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+                 AND "IsUserProvided" = 0 AND "Source" = ?3
+               RETURNING "ItemId""#,
+        )
+        .bind(&ids)
+        .bind(AnalysisMode::Preview.value())
+        .bind(SegmentSource::CreditsDerived.value())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut cleared: Vec<Uuid> = cleared
+            .iter()
+            .filter_map(|(id,)| Uuid::parse_str(id).ok())
+            .collect();
+        cleared.sort_unstable();
+        cleared.dedup();
+        if !cleared.is_empty() {
+            reopen_preview(&mut tx, &json_ids(&cleared)?).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(cleared)
     }
 
     async fn restamp_analysis(
@@ -857,11 +929,12 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         current_hash: &str,
     ) -> Result<(), ServiceError> {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"UPDATE "FerrofinIntroSkipperSegments" SET "ConfigHash" = ?4
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
                  AND "IsUserProvided" = 0 AND "ConfigHash" = ?3"#,
-        )
+            of_pass()
+        )))
         .bind(json_ids(item_ids)?)
         .bind(mode.value())
         .bind(previous_hash)
@@ -1990,6 +2063,192 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// The provenance rules of a preview derived from the credits, on
+    /// `store`: the Preview pass's stale cleanup leaves it alone and the
+    /// Credits pass's judges and re-stamps it (12.0's
+    /// `CleanStaleAutomaticSegmentsAsync`, `UpgradeAnalysisHashAsync`);
+    /// `ClearCreditsDerivedPreviewsAsync` deletes only derived previews and
+    /// reopens only their episodes' Preview (`fe9ada2`); a user's change to
+    /// an episode's Credits reopens its Preview and a disable does not
+    /// (`TestSegmentChange.CreditsEdit_ReopensPreview_ButHidingOrShowingTheItemDoesNot`,
+    /// `1433a8d`).
+    #[allow(clippy::too_many_lines)] // one scenario, step by step
+    async fn derived_preview_rules(store: &dyn IntroSkipperStore) {
+        use AnalysisMode::{Credits, Preview};
+        let season = Uuid::from_u128(9);
+        let (one, two, three) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let row = |item: u128, mode, (start, end), source, hash: &str| StoredSegment {
+            item_id: Uuid::from_u128(item),
+            mode,
+            start,
+            end,
+            is_user_provided: false,
+            source,
+            config_hash: hash.to_owned(),
+        };
+        for segment in [
+            row(
+                1,
+                Credits,
+                (1200.0, 1260.0),
+                SegmentSource::BlackFrame,
+                "credits",
+            ),
+            row(
+                1,
+                Preview,
+                (1260.0, 1320.0),
+                SegmentSource::CreditsDerived,
+                "credits",
+            ),
+            row(
+                2,
+                Credits,
+                (1200.0, 1250.0),
+                SegmentSource::BlackFrame,
+                "credits",
+            ),
+            row(
+                2,
+                Preview,
+                (1250.0, 1320.0),
+                SegmentSource::Chapter,
+                "preview",
+            ),
+            row(
+                3,
+                Credits,
+                (1200.0, 1250.0),
+                SegmentSource::BlackFrame,
+                "credits",
+            ),
+        ] {
+            assert!(store.update_timestamp(segment).await.unwrap());
+        }
+        let all = [one, two, three];
+        let listed = |mode| async move {
+            let mut ids: Vec<Uuid> = store.season_states(season).await.unwrap()[&mode]
+                .episode_ids
+                .iter()
+                .copied()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let previews = || async {
+            let mut rows = Vec::new();
+            for id in all {
+                rows.extend(
+                    store
+                        .segments(id)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(|s| s.mode == Preview)
+                        .map(|s| (s.item_id, s.source, s.config_hash)),
+                );
+            }
+            rows
+        };
+        for mode in [Credits, Preview] {
+            store
+                .set_episode_ids(season, mode, &all, "h")
+                .await
+                .unwrap();
+        }
+
+        // The Preview pass deletes the stale chapter preview, not the derived one.
+        assert_eq!(
+            store
+                .clean_stale_automatic(&all, Preview, "preview2")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            previews().await,
+            [(one, SegmentSource::CreditsDerived, "credits".to_owned())]
+        );
+        // The Credits pass re-stamps it with its credits, and judges it.
+        store
+            .restamp_analysis(None, Credits, &[one], "credits", "credits2")
+            .await
+            .unwrap();
+        assert_eq!(
+            previews().await,
+            [(one, SegmentSource::CreditsDerived, "credits2".to_owned())]
+        );
+        store
+            .update_timestamp(row(
+                2,
+                Preview,
+                (1250.0, 1320.0),
+                SegmentSource::Chapter,
+                "p",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .clean_stale_automatic(&[one, two], Credits, "credits3")
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            previews().await,
+            [(two, SegmentSource::Chapter, "p".to_owned())]
+        );
+
+        // Only a derived preview is cleared, and only its episode reopens.
+        store
+            .update_timestamp(row(
+                1,
+                Preview,
+                (1260.0, 1320.0),
+                SegmentSource::CreditsDerived,
+                "c",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(store.clear_derived_previews(&all).await.unwrap(), [one]);
+        assert_eq!(
+            previews().await,
+            [(two, SegmentSource::Chapter, "p".to_owned())]
+        );
+        assert_eq!(listed(Preview).await, [two, three]);
+        assert_eq!(listed(Credits).await, [one, two, three]);
+        assert_eq!(
+            store.clear_derived_previews(&all).await.unwrap(),
+            Vec::<Uuid>::new()
+        );
+
+        // A disable changes no credits; a user's credits and a deleted
+        // automatic credits row each reopen their episode's Preview.
+        store.set_excluded(season, two, true).await.unwrap();
+        store.set_excluded(season, two, false).await.unwrap();
+        assert_eq!(listed(Preview).await, [two, three]);
+        let mut user = row(2, Credits, (1190.0, 1255.0), SegmentSource::User, "");
+        user.is_user_provided = true;
+        assert!(store.update_timestamp(user).await.unwrap());
+        assert_eq!(listed(Preview).await, [three]);
+        assert_eq!(
+            store.delete_timestamp(three, Credits, None).await.unwrap(),
+            1
+        );
+        assert_eq!(listed(Preview).await, Vec::<Uuid>::new());
+        assert_eq!(listed(Credits).await, [one, two, three]);
+    }
+
+    #[tokio::test]
+    async fn derived_previews_follow_their_credits() {
+        derived_preview_rules(&FerrofinIntroSkipperStore::new(test_db().await)).await;
+        derived_preview_rules(
+            &ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default(),
+        )
+        .await;
     }
 
     /// A row the version before 0057 stored names no `Source`: a user's reads

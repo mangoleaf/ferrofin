@@ -34,7 +34,9 @@ use uuid::Uuid;
 use super::audio_stream::AudioStreamSelection;
 use super::config_hash::SeasonInputs;
 use super::queue::{Category, Queue, QueuedEpisode};
-use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash};
+use super::{
+    DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash, preview_deriver,
+};
 use crate::ffmpeg::ProcessError;
 use crate::fingerprint::Fingerprinter;
 
@@ -42,9 +44,6 @@ use crate::fingerprint::Fingerprinter;
 const EPSILON: f64 = 1e-3;
 /// A recap card's minimum match length (`ChromaprintAnalyzer.RecapCardMinimumDuration`).
 const RECAP_CARD_MINIMUM: f64 = 3.0;
-/// How close an anime preview must already be to be left alone
-/// (`AnimePreviewStartTolerance`).
-const ANIME_PREVIEW_TOLERANCE: f64 = 0.5;
 /// A settled-season reanalysis needs at least this many episodes
 /// (`SeasonReanalysisPlanner.MinimumEpisodes`).
 const SETTLED_MINIMUM_EPISODES: usize = 3;
@@ -103,7 +102,7 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn new(entry: QueuedEpisode) -> Self {
+    pub(super) fn new(entry: QueuedEpisode) -> Self {
         Self {
             entry,
             states: [EpisodeState::NotAnalyzed; 5],
@@ -488,8 +487,10 @@ fn log_reasons(
 /// always counts; an automatic one only under the current hash, the season's
 /// and its own (an item that sat out a pass keeps segments of the hash before:
 /// upstream's per-item record); an analysis without a result (the item is in
-/// the mode's analysed list) only under the current hash too. A None action
-/// keeps whatever segments there are.
+/// the mode's analysed list) only under the current hash too. A preview
+/// derived from the credits carries their hash, not Preview's, so only the
+/// list settles it (Analyzed, as it has a segment). A None action keeps
+/// whatever segments there are.
 fn derive_states(
     item: &mut Item,
     segments: &[StoredSegment],
@@ -501,23 +502,32 @@ fn derive_states(
         let check = checks.get(&mode);
         let matches = check.is_some_and(ModeCheck::matches);
         let of_mode: Vec<&StoredSegment> = segments.iter().filter(|s| s.mode == mode).collect();
-        if !of_mode.is_empty() {
-            if of_mode.iter().any(|s| s.is_user_provided) {
-                item.set(mode, EpisodeState::UserProvided);
-            } else if matches
-                && check.is_some_and(|c| {
-                    c.action == AnalyzerAction::None
-                        || of_mode.iter().all(|s| s.config_hash == c.stored)
-                })
-            {
-                item.set(mode, EpisodeState::Analyzed);
-            }
-        } else if matches
-            && states
+        let id = item.entry.episode_id;
+        let listed = || {
+            states
                 .get(&mode)
-                .is_some_and(|s| s.episode_ids.contains(&item.entry.episode_id))
+                .is_some_and(|s| s.episode_ids.contains(&id))
+        };
+        let derived = of_mode
+            .iter()
+            .all(|s| s.source == SegmentSource::CreditsDerived);
+        if of_mode.is_empty() {
+            if matches && listed() {
+                item.set(mode, EpisodeState::NoSegments);
+            }
+        } else if of_mode.iter().any(|s| s.is_user_provided) {
+            item.set(mode, EpisodeState::UserProvided);
+        } else if matches
+            && check.is_some_and(|c| {
+                c.action == AnalyzerAction::None
+                    || if derived {
+                        listed()
+                    } else {
+                        of_mode.iter().all(|s| s.config_hash == c.stored)
+                    }
+            })
         {
-            item.set(mode, EpisodeState::NoSegments);
+            item.set(mode, EpisodeState::Analyzed);
         }
     }
 }
@@ -541,10 +551,6 @@ fn season_inputs(
     }
 }
 
-/// `AnimePreviewDeriver.ShortestTailSeconds` (PR 1180): the derived preview
-/// minimum is the configured one capped at this.
-const SHORTEST_PREVIEW_TAIL: i32 = 5;
-
 /// How many of the `episodes` (id, runtime) have a tail after their last
 /// automatic credits segment of at least the derived preview minimum
 /// (`AnimePreviewDeriver.MinimumDuration`) and at most
@@ -555,7 +561,9 @@ fn recurring_preview_tails(
     segments: &HashMap<Uuid, Vec<StoredSegment>>,
     c: &IntroSkipperConfig,
 ) -> usize {
-    let minimum = f64::from(c.minimum_preview_duration.min(SHORTEST_PREVIEW_TAIL));
+    let minimum = f64::from(preview_deriver::minimum_duration(
+        c.minimum_preview_duration,
+    ));
     let maximum = f64::from(c.maximum_preview_duration);
     episodes
         .iter()
@@ -572,36 +580,6 @@ fn recurring_preview_tails(
                     .is_some_and(|end| (minimum..=maximum).contains(&(duration - end)))
         })
         .count()
-}
-
-/// `ExpandSettledResetModesForDerivedSegments`: a preview derived from the
-/// credits is reset with them, in a season that derives them. `12.0` dropped
-/// it (`c0ce71d`, PR 1096), as its derive clears a derived preview the new
-/// credits no longer give, which needs the `CreditsDerived` provenance not
-/// ported yet; until then the reset clears it, and
-/// [`DetectSegmentsTask::refresh_derived_previews`] derives it again.
-fn expand_settled(mut modes: Vec<Mode>, derives_previews: bool) -> Vec<Mode> {
-    if derives_previews && modes.contains(&Mode::Credits) && !modes.contains(&Mode::Preview) {
-        modes.push(Mode::Preview);
-    }
-    modes
-}
-
-/// `ComputeAnimePreviewFromCredits`: from the end of valid credits to the end
-/// of the episode, unless such a preview is already there.
-fn anime_preview(duration: f64, timestamps: &HashMap<Mode, StoredSegment>) -> Option<(f64, f64)> {
-    let credits = timestamps.get(&Mode::Credits).filter(|c| c.end > 0.0)?;
-    if credits.end >= duration {
-        return None;
-    }
-    if timestamps.get(&Mode::Preview).is_some_and(|p| {
-        p.end > 0.0
-            && (p.start - credits.end).abs() <= ANIME_PREVIEW_TOLERANCE
-            && (p.end - duration).abs() <= ANIME_PREVIEW_TOLERANCE
-    }) {
-        return None;
-    }
-    Some((credits.end, duration))
 }
 
 /// `GetMaximumSegmentDuration` (C# `int` truncation kept).
@@ -698,6 +676,140 @@ fn keep_better(
             found.insert(index, range);
         }
     }
+}
+
+/// How many episodes, the ones numbered nearest, a credits candidate that
+/// leaves no room for a derived preview is compared with again
+/// (`PreviewVotePartners`), and how many of them must share its credits audio
+/// for their ends to outvote it (`PreviewVoteMinimum`).
+const PREVIEW_VOTE_PARTNERS: usize = 8;
+const PREVIEW_VOTE_MINIMUM: usize = 3;
+
+/// `ChromaprintCandidates`: each compared item's shared region, in file
+/// seconds and in the order the items left the queue; the items still
+/// needing analysis whose print failed; and the items whose credits the
+/// shared-preview vote shortened (`PreviewBoundaryChanges`).
+#[derive(Debug, Default)]
+pub(super) struct ChromaprintMatches {
+    pub found: Vec<(usize, TimeRange)>,
+    pub failures: HashSet<usize>,
+    pub preview_boundaries: HashSet<usize>,
+}
+
+/// One episode of the shared-preview vote: its item index and number, its
+/// print, its maximum credits duration, where its print starts in the file
+/// and where its credits window ends.
+struct VoteEpisode {
+    index: usize,
+    number: i64,
+    print: Arc<Vec<u32>>,
+    maximum: f64,
+    offset: f64,
+    window_end: f64,
+}
+
+/// `ChromaprintAnalyzer.EndBeforeSharedPreviews` (PR 1180): in a season that
+/// derives previews from the credits end, a credits candidate whose tail is
+/// under `minimum_tail` is compared again with up to
+/// [`PREVIEW_VOTE_PARTNERS`] episodes numbered nearest to it. Within a story
+/// arc consecutive episodes can close on the same next-episode preview
+/// music, so their pair matches the ending and the preview as one region to
+/// the end of the file, while the rest of the season shares only the ending.
+/// Each partner whose match overlaps the candidate by at least
+/// `minimum_credits` votes with its match's end; with
+/// [`PREVIEW_VOTE_MINIMUM`] votes the candidate ends at the latest end a
+/// strict majority reach, when that leaves a tail between `minimum_tail` and
+/// `maximum_preview` and at least `minimum_credits` of credits. Only the
+/// prints already made are compared. The items whose candidate moved.
+fn end_before_shared_previews(
+    episodes: &[VoteEpisode],
+    candidates: &mut HashMap<usize, TimeRange>,
+    (minimum_tail, minimum_credits, maximum_preview): (f64, f64, f64),
+    (print, cmp): (PrintMode, &CompareConfig),
+) -> HashSet<usize> {
+    let usable: Vec<&VoteEpisode> = episodes.iter().filter(|e| !e.print.is_empty()).collect();
+    let mut changed = HashSet::new();
+    for episode in &usable {
+        let Some(candidate) = candidates.get(&episode.index).copied() else {
+            continue;
+        };
+        if episode.window_end - candidate.end >= minimum_tail {
+            continue;
+        }
+        let mut partners: Vec<&&VoteEpisode> =
+            usable.iter().filter(|p| p.index != episode.index).collect();
+        partners.sort_by_key(|p| ((p.number - episode.number).abs(), p.number));
+        let mut ends: Vec<f64> = partners
+            .iter()
+            .take(PREVIEW_VOTE_PARTNERS)
+            .filter_map(|partner| {
+                let (shared, _) = compare_episodes(&episode.print, &partner.print, print, cmp);
+                let shared = shared.filter(|m| m.end - m.start <= episode.maximum)?;
+                let (start, end) = (shared.start + episode.offset, shared.end + episode.offset);
+                (end.min(candidate.end) - start.max(candidate.start) >= minimum_credits)
+                    .then_some(end)
+            })
+            .collect();
+        if ends.len() < PREVIEW_VOTE_MINIMUM {
+            continue;
+        }
+        // Latest first: the end at n/2 is reached by n/2 + 1 votes.
+        ends.sort_by(|a, b| b.total_cmp(a));
+        let majority = ends[ends.len() / 2];
+        let tail = episode.window_end - majority;
+        if tail >= minimum_tail
+            && tail <= maximum_preview
+            && majority - candidate.start >= minimum_credits
+        {
+            tracing::debug!(
+                shared_end = candidate.end,
+                end = majority,
+                votes = ends.len(),
+                "intro skipper: credits end where most neighbours end their match; the rest is a preview only some share"
+            );
+            candidates.insert(episode.index, TimeRange::new(candidate.start, majority));
+            changed.insert(episode.index);
+        }
+    }
+    changed
+}
+
+/// [`end_before_shared_previews`] over the compared items, off the async
+/// workers: the candidates, some shortened, and the items it shortened.
+async fn vote_shared_previews(
+    items: &[Item],
+    (queue, prints): (&[usize], &Prints),
+    mut found: HashMap<usize, TimeRange>,
+    (print, cmp): (PrintMode, CompareConfig),
+    config: &IntroSkipperConfig,
+) -> Result<(HashMap<usize, TimeRange>, HashSet<usize>), ServiceError> {
+    let episodes: Vec<VoteEpisode> = queue
+        .iter()
+        .map(|&index| {
+            let item = &items[index];
+            VoteEpisode {
+                index,
+                number: item.entry.episode_number,
+                print: Arc::clone(&prints[&index]),
+                maximum: maximum_duration(&item.entry, Mode::Credits, config),
+                offset: item.entry.credits_fingerprint_start,
+                window_end: item.fingerprint_range(Mode::Credits).map_or(0.0, |r| r.1),
+            }
+        })
+        .collect();
+    let limits = (
+        f64::from(preview_deriver::minimum_duration(
+            config.minimum_preview_duration,
+        )),
+        f64::from(config.minimum_credits_duration),
+        f64::from(config.maximum_preview_duration),
+    );
+    tokio::task::spawn_blocking(move || {
+        let changed = end_before_shared_previews(&episodes, &mut found, limits, (print, &cmp));
+        (found, changed)
+    })
+    .await
+    .map_err(|e| ServiceError::backend(e.to_string()))
 }
 
 /// One compared episode of a consensus: its item index, number and id (the
@@ -1213,6 +1325,30 @@ impl DetectSegmentsTask {
             .verify_queue(entries, modes, &states, config, ffmpeg_valid, &season)
             .await
             .map_err(|err| failed("could not verify the season's items", err))?;
+        // `ShouldCreateCreditsDerivedPreview` (PR 1112).
+        let derives_previews = config.scan_preview && season.preview_from_credits_end;
+        let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
+        // A season that creates no derived previews loses the ones it has,
+        // even with nothing to analyse (`fe9ada2`), and a Preview pass of
+        // this one analyses those episodes again.
+        let mut update = false;
+        if !derives_previews {
+            let cleared = self
+                .actions
+                .clear_derived_previews(&ids)
+                .await
+                .map_err(|err| failed("could not clear the season's derived previews", err))?;
+            update = !cleared.is_empty();
+            if config.scan_preview && modes.contains(&Mode::Preview) {
+                for item in &mut items {
+                    if cleared.contains(&item.entry.episode_id)
+                        && item.get(Mode::Preview) != EpisodeState::UserProvided
+                    {
+                        item.set(Mode::Preview, EpisodeState::NotAnalyzed);
+                    }
+                }
+            }
+        }
         if items.is_empty() {
             self.recommend_previews(season_id, (&resolved, recommended), config)
                 .await;
@@ -1221,10 +1357,6 @@ impl DetectSegmentsTask {
         for item in &mut items {
             super::queue::season_intro_window(&mut item.entry, &season, config);
         }
-        // `ShouldCreateCreditsDerivedPreview` (PR 1112).
-        let derives_previews = config.scan_preview && season.preview_from_credits_end;
-        let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
-        let mut update = false;
         // A settled season is analysed again from scratch, so segments first
         // derived from part of it are recomputed against all of it (from the
         // cached fingerprints: only the comparison re-runs).
@@ -1233,7 +1365,10 @@ impl DetectSegmentsTask {
         if settled_now {
             settled = settle_modes(&states, &ids, modes, ffmpeg_valid);
             if !settled.is_empty() {
-                let reset = expand_settled(settled.clone(), derives_previews);
+                // A Credits reset never reopens Preview (`c0ce71d`): the
+                // derive after the credits retires a derived preview they no
+                // longer give.
+                let reset = settled.clone();
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
                 self.reset_settled(season_id, &ids, &reset)
                     .await
@@ -1297,9 +1432,21 @@ impl DetectSegmentsTask {
                 }
             }
         }
-        if completed.contains(&Mode::Credits) {
-            self.refresh_derived_previews(&mut items, (&states, &season), config, ffmpeg_valid)
-                .await;
+        if completed.contains(&Mode::Credits) && derives_previews {
+            let action = states
+                .get(&Mode::Credits)
+                .map_or(AnalyzerAction::Default, |s| s.action);
+            let credits_hash =
+                config_hash::analysis(config, Mode::Credits, action, ffmpeg_valid, &season);
+            match self
+                .refresh_derived_previews(&mut items, &credits_hash, config)
+                .await
+            {
+                Ok(changed) => update |= changed,
+                Err(err) => {
+                    tracing::warn!(%err, %season_id, "intro skipper: could not derive the previews of a settled season");
+                }
+            }
         }
         if update && config.update_media_segments {
             self.publish(&ids).await;
@@ -1383,29 +1530,38 @@ impl DetectSegmentsTask {
         Ok(())
     }
 
-    /// After a settled Credits reset, the previews derived from the credits
-    /// are derived again (`c0ce71d`, PR 1096): with every credits result the
-    /// user's, the Credits mode runs no analyzer and derives nothing, and the
-    /// reset cleared them ([`expand_settled`]).
+    /// After a settled Credits reset, once every mode ran, the previews
+    /// derived from the credits are derived again (`c0ce71d`, PR 1096): with
+    /// every credits result the user's, the Credits mode runs no analyzer and
+    /// derives nothing. A settled episode derives under `credits_hash`; a
+    /// failed or unread one from the automatic credits rows it kept, under
+    /// their hash. Whether anything changed.
     async fn refresh_derived_previews(
         &self,
         items: &mut [Item],
-        (states, season): (&HashMap<Mode, SeasonState>, &SeasonInputs),
+        credits_hash: &str,
         config: &IntroSkipperConfig,
-        ffmpeg_valid: bool,
-    ) {
-        // `ShouldCreateCreditsDerivedPreview` (PR 1112).
-        if !(config.scan_preview && season.preview_from_credits_end) {
-            return;
+    ) -> Result<bool, ServiceError> {
+        let mut selected = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let keeps_credits = match item.get(Mode::Credits) {
+                EpisodeState::Analyzed | EpisodeState::NoSegments | EpisodeState::UserProvided => {
+                    true
+                }
+                EpisodeState::NotAnalyzed | EpisodeState::AnalysisFailed => self
+                    .actions
+                    .segments(item.entry.episode_id)
+                    .await?
+                    .iter()
+                    .any(|s| s.mode == Mode::Credits && !s.is_user_provided),
+            };
+            if keeps_credits {
+                selected.push(index);
+            }
         }
-        let action = states
-            .get(&Mode::Preview)
-            .map_or(AnalyzerAction::Default, |s| s.action);
-        let preview_hash =
-            config_hash::analysis(config, Mode::Preview, action, ffmpeg_valid, season);
-        if let Err(err) = self.anime_previews(items, &preview_hash).await {
-            tracing::warn!(%err, "intro skipper: could not derive the previews of a settled season");
-        }
+        let minimum = preview_deriver::minimum_duration(config.minimum_preview_duration);
+        self.derive_previews((items, &selected), (credits_hash, minimum), true)
+            .await
     }
 
     /// `VerifyQueueAsync`: each item's per-mode state is read back from one
@@ -1697,6 +1853,7 @@ impl DetectSegmentsTask {
     /// `republish` is set when it cleared stored segments, so the season's
     /// published ones follow even when nothing replaces them.
     #[allow(clippy::too_many_arguments)] // the season's state, threaded through
+    #[allow(clippy::too_many_lines)] // upstream's `AnalyzeItemsAsync`, step by step
     async fn analyze_mode(
         &self,
         season_id: Uuid,
@@ -1785,20 +1942,22 @@ impl DetectSegmentsTask {
         }
         // `ShouldCreateCreditsDerivedPreview`: the season's choice, any
         // category (PR 995), and only while previews are scanned (PR 1112).
-        if mode == Mode::Credits && config.scan_preview && season.preview_from_credits_end {
-            // Stored under the Preview mode's hash, not the Credits one
-            // upstream uses: Preview's own stale-segment cleanup (it runs
-            // next, `ScanPreview` being on by default) deletes a preview
-            // under any other hash, after which the analysed credits never
-            // recreate it — an upstream bug not ported.
-            let preview_hash = config_hash::analysis(
-                config,
-                Mode::Preview,
-                action_of(Mode::Preview),
-                ffmpeg_valid,
-                season,
-            );
-            self.anime_previews(items, &preview_hash).await?;
+        // Derived after the credits settle, and in the Preview mode for the
+        // episodes no preview analyzer settled: a season whose credits are
+        // all the user's never runs the credits pass.
+        if config.scan_preview
+            && season.preview_from_credits_end
+            && matches!(mode, Mode::Credits | Mode::Preview)
+        {
+            let credits_hash = if mode == Mode::Credits {
+                hash.clone()
+            } else {
+                let credits = action_of(Mode::Credits);
+                config_hash::analysis(config, Mode::Credits, credits, ffmpeg_valid, season)
+            };
+            *republish |= self
+                .derive_after_mode(items, (mode, &credits_hash), config)
+                .await?;
         }
         // `GetPersistableEpisodeIds`: a failed item stays unrecorded, so the
         // next pass analyses it again instead of taking it for "no segments".
@@ -1821,6 +1980,40 @@ impl DetectSegmentsTask {
                 .count())
     }
 
+    /// The derive after a mode (`AnalyzeItemsAsync`): after Credits, of the
+    /// episodes whose credits settled, settling their Preview; in the Preview
+    /// mode, of those no preview analyzer settled, under the season's Credits
+    /// hash. Whether anything changed.
+    async fn derive_after_mode(
+        &self,
+        items: &mut [Item],
+        (mode, credits_hash): (Mode, &str),
+        config: &IntroSkipperConfig,
+    ) -> Result<bool, ServiceError> {
+        let states = if mode == Mode::Credits {
+            [
+                EpisodeState::Analyzed,
+                EpisodeState::NoSegments,
+                EpisodeState::UserProvided,
+            ]
+        } else {
+            [
+                EpisodeState::NotAnalyzed,
+                EpisodeState::NoSegments,
+                EpisodeState::AnalysisFailed,
+            ]
+        };
+        let selected: Vec<usize> = (0..items.len())
+            .filter(|&i| states.contains(&items[i].get(mode)))
+            .collect();
+        let minimum = preview_deriver::minimum_duration(config.minimum_preview_duration);
+        // TODO(gl-2122): with subtitle Preview detection ported, the derive
+        // after Credits settles nothing while it will run in this pass
+        // (`settlePreviewState: !subtitlePreviewWillRun`).
+        self.derive_previews((items, &selected), (credits_hash, minimum), true)
+            .await
+    }
+
     /// `ChromaprintAnalyzer.AnalyzeMediaFiles`: the shared regions
     /// ([`Self::chromaprint_matches`]) adjusted and stored, except on an
     /// analysed item holding a segment of the mode from another source (PR
@@ -1832,8 +2025,10 @@ impl DetectSegmentsTask {
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
     ) -> Result<(), ServiceError> {
-        let (found, failures) = self
-            .chromaprint_matches(items, (mode, consensus), config, fingerprinter)
+        let ChromaprintMatches {
+            found, failures, ..
+        } = self
+            .chromaprint_matches(items, (mode, consensus, false), config, fingerprinter)
             .await?;
         for index in failures {
             items[index].set(mode, EpisodeState::AnalysisFailed);
@@ -1858,16 +2053,20 @@ impl DetectSegmentsTask {
     /// in file seconds), in the order the items leave the queue, without
     /// adjusting or storing. With `consensus`, a settled season's intros and
     /// credits keep only the regions their neighbours share
-    /// ([`confirm_local_consensus`], PR 1099). Also the items still needing
-    /// analysis whose print failed; their state is left to the caller.
+    /// ([`confirm_local_consensus`], PR 1099); before it, with
+    /// `derives_preview`, credits that leave no room for a derived preview
+    /// are put to a vote ([`end_before_shared_previews`]). Also the items
+    /// still needing analysis whose print failed, their state left to the
+    /// caller, and the items the vote shortened.
+    #[allow(clippy::too_many_lines)] // upstream's `FindCandidatesAsync`, step by step
     pub(super) async fn chromaprint_matches(
         &self,
         items: &[Item],
-        (mode, consensus): (Mode, bool),
+        (mode, consensus, derives_preview): (Mode, bool, bool),
         config: &IntroSkipperConfig,
         fingerprinter: &dyn Fingerprinter,
-    ) -> Result<(Vec<(usize, TimeRange)>, HashSet<usize>), ServiceError> {
-        let none = || Ok((Vec::new(), HashSet::new()));
+    ) -> Result<ChromaprintMatches, ServiceError> {
+        let none = || Ok(ChromaprintMatches::default());
         let Some(print) = print_mode(mode) else {
             return none();
         };
@@ -1956,17 +2155,27 @@ impl DetectSegmentsTask {
                 }
             }
         }
+        // Before the consensus, so it confirms the voted range.
+        let mut preview_boundaries = HashSet::new();
+        if derives_preview && mode == Mode::Credits {
+            (found, preview_boundaries) =
+                vote_shared_previews(items, (&queue, &prints), found, (print, cmp), config).await?;
+        }
         if consensus && matches!(mode, Mode::Introduction | Mode::Credits) {
             found = self
                 .consensus(items, &queue, (&prints, &found), (mode, print, cmp), config)
                 .await?;
         }
         // An item's region is final once it leaves the queue.
-        let departed = queue
+        let found = queue
             .iter()
             .filter_map(|&index| found.get(&index).map(|range| (index, *range)))
             .collect();
-        Ok((departed, failures))
+        Ok(ChromaprintMatches {
+            found,
+            failures,
+            preview_boundaries,
+        })
     }
 
     /// Whether Chromaprint leaves an analysed item alone (`34a9647`, PR
@@ -2083,47 +2292,6 @@ impl DetectSegmentsTask {
             prints.insert(index, Arc::new(fingerprint));
         }
         (prints, failures)
-    }
-
-    /// `CreateAnimePreviewFromCreditsAsync` (under the Preview hash, see the
-    /// caller).
-    async fn anime_previews(
-        &self,
-        items: &mut [Item],
-        preview_hash: &str,
-    ) -> Result<(), ServiceError> {
-        for item in items.iter_mut() {
-            let id = item.entry.episode_id;
-            let segments = self.actions.segments(id).await?;
-            if segments
-                .iter()
-                .any(|s| s.mode == Mode::Preview && s.is_user_provided)
-            {
-                continue;
-            }
-            let Some((start, end)) =
-                anime_preview(item.entry.duration, &intro_store::timestamps(&segments))
-            else {
-                continue;
-            };
-            // A higher-ranked preview (a chapter's) or a deleted range refuses it.
-            let stored = self
-                .actions
-                .update_timestamp(StoredSegment {
-                    item_id: id,
-                    mode: Mode::Preview,
-                    start,
-                    end,
-                    is_user_provided: false,
-                    source: SegmentSource::CreditsDerived,
-                    config_hash: preview_hash.to_owned(),
-                })
-                .await?;
-            if stored {
-                item.set(Mode::Preview, EpisodeState::Analyzed);
-            }
-        }
-        Ok(())
     }
 
     /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
@@ -2588,7 +2756,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_seasons_and_anime_previews() {
+    fn settled_seasons() {
         let state = SeasonState {
             settled_episode_ids: [Uuid::from_u128(1), Uuid::from_u128(2)].into(),
             ..SeasonState::default()
@@ -2604,16 +2772,6 @@ mod tests {
         // Without Chromaprint an intro can only be settled through chapters.
         let found = settle_modes(&states, &ids, &modes, false);
         assert!(found.is_empty(), "{found:?}");
-        assert_eq!(
-            expand_settled(vec![Mode::Credits], true),
-            [Mode::Credits, Mode::Preview]
-        );
-        let credits = HashMap::from([(Mode::Credits, seg(Mode::Credits, 1300.0, 1400.0))]);
-        assert_eq!(anime_preview(1440.0, &credits), Some((1400.0, 1440.0)));
-        let mut both = credits.clone();
-        both.insert(Mode::Preview, seg(Mode::Preview, 1400.2, 1440.0));
-        assert_eq!(anime_preview(1440.0, &both), None);
-        assert_eq!(anime_preview(1400.0, &credits), None);
     }
 
     /// `TestRecapDetection.IsBetterCandidate_PrefersAnchoredRecapOnlyWhenAnchoring`:
@@ -2769,6 +2927,111 @@ mod tests {
                 "{candidates:?}"
             );
         }
+    }
+
+    /// `TestCreditsPass`'s season for the shared-preview vote: 1000 s
+    /// episodes whose 450 s credits window holds 3600 points, sharing an
+    /// ending from point 1600 to `ending_last`; the `sharers` also share the
+    /// preview after it from point 3330 to the end, as a story arc's
+    /// episodes do (`EndingThenArcPreview`).
+    fn arc_season(count: i64, ending_last: u32, sharers: &[i64]) -> Vec<VoteEpisode> {
+        (1..=count)
+            .map(|number| {
+                let own = u32::try_from(number)
+                    .expect("number")
+                    .wrapping_mul(0x9E37_79B9);
+                let print: Vec<u32> = (0..3600u32)
+                    .map(|i| {
+                        if (1600..=ending_last).contains(&i) {
+                            0x4000_0000u32.wrapping_add(i.wrapping_mul(7919))
+                        } else if i >= 3330 && sharers.contains(&number) {
+                            0x6000_0000u32.wrapping_add(i.wrapping_mul(6151))
+                        } else {
+                            i.wrapping_mul(2_654_435_761) ^ own
+                        }
+                    })
+                    .collect();
+                VoteEpisode {
+                    index: usize::try_from(number - 1).expect("index"),
+                    number,
+                    print: Arc::new(print),
+                    maximum: 999.0,
+                    offset: 550.0,
+                    window_end: 1000.0,
+                }
+            })
+            .collect()
+    }
+
+    /// Each episode's candidate as the comparison keeps it: the longest
+    /// region any partner shares with it, in file seconds.
+    fn longest_shared(episodes: &[VoteEpisode]) -> HashMap<usize, TimeRange> {
+        let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+        let mut found: HashMap<usize, TimeRange> = HashMap::new();
+        for episode in episodes {
+            for partner in episodes.iter().filter(|p| p.index != episode.index) {
+                let (Some(shared), _) =
+                    compare_episodes(&episode.print, &partner.print, PrintMode::Credits, &cmp)
+                else {
+                    continue;
+                };
+                let shared = TimeRange::new(shared.start + 550.0, shared.end + 550.0);
+                if found
+                    .get(&episode.index)
+                    .is_none_or(|f| shared.end - shared.start > f.end - f.start)
+                {
+                    found.insert(episode.index, shared);
+                }
+            }
+        }
+        found
+    }
+
+    fn vote(episodes: &[VoteEpisode], found: &mut HashMap<usize, TimeRange>) -> HashSet<usize> {
+        let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
+        end_before_shared_previews(
+            episodes,
+            found,
+            (5.0, 15.0, 120.0),
+            (PrintMode::Credits, &cmp),
+        )
+    }
+
+    /// `PreviewMusicSharedByOneArc_StaysOutOfTheCreditsInAPreviewSeason`:
+    /// episodes 2 and 3 share the preview music, so their pair matches the
+    /// ending and the preview as one region to the end; the neighbours
+    /// outvote it and their credits end where the ending does.
+    #[test]
+    fn a_preview_one_arc_shares_is_voted_out_of_the_credits() {
+        let episodes = arc_season(5, 3300, &[2, 3]);
+        let mut found = longest_shared(&episodes);
+        let ending_end = 550.0 + 3300.0 * ferrofin_chromaprint::SAMPLE_DURATION;
+        assert!(found[&1].end > 995.0, "{found:?}");
+        let changed = vote(&episodes, &mut found);
+        assert_eq!(changed, HashSet::from([1, 2]));
+        for (index, range) in &found {
+            assert!((range.end - ending_end).abs() <= 0.5, "{index}: {range:?}");
+        }
+    }
+
+    /// `EndingToTheEndOfEveryEpisode_InAPreviewSeason_KeepsTheCreditsToTheEnd`
+    /// and `PreviewMusicSharedByOneArc_WithTooFewVotes_KeepsTheLongestMatch`:
+    /// every neighbour reaching the end keeps the credits there, and two
+    /// partners are under the three votes a cut needs.
+    #[rstest::rstest]
+    #[case::ending_to_the_end(5, 3599, &[])]
+    #[case::too_few_votes(3, 3300, &[1, 2])]
+    fn the_vote_keeps_credits_without_a_majority_before_the_end(
+        #[case] count: i64,
+        #[case] ending_last: u32,
+        #[case] sharers: &[i64],
+    ) {
+        let episodes = arc_season(count, ending_last, sharers);
+        let before = longest_shared(&episodes);
+        let mut found = before.clone();
+        assert!(vote(&episodes, &mut found).is_empty());
+        assert_eq!(found, before);
+        assert!(found[&0].end > 995.0, "{found:?}");
     }
 
     /// The consensus keeps what neighbouring episodes share, a mid-season
@@ -2981,36 +3244,6 @@ mod tests {
             adjusted_as(&c, Mode::Credits, 200.0, (1.0, 90.0), &[]),
             (4.0, 85.0)
         );
-    }
-
-    /// `TestAnimePreviewRefresh`: credits and an existing preview (`(0, 0)` is
-    /// an invalid, default segment) on a 22-minute episode.
-    #[rstest::rstest]
-    #[case::new_preview(Some((1200.0, 1260.0)), None, 1320.0, Some((1260.0, 1320.0)))]
-    #[case::credits_end_shifts(Some((1200.0, 1260.0)), Some((1080.0, 1320.0)), 1320.0, Some((1260.0, 1320.0)))]
-    #[case::idempotent(Some((1200.0, 1260.0)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::sub_second_drift(Some((1200.0, 1260.3)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::exact_boundary_drift(Some((1200.0, 1260.5)), Some((1260.0, 1320.0)), 1320.0, None)]
-    #[case::duration_changes(Some((1200.0, 1260.0)), Some((1260.0, 1320.0)), 1380.0, Some((1260.0, 1380.0)))]
-    #[case::drift_beyond_tolerance(Some((1200.0, 1260.0)), Some((1259.0, 1320.0)), 1320.0, Some((1260.0, 1320.0)))]
-    #[case::no_credits(None, None, 1320.0, None)]
-    #[case::invalid_credits(Some((0.0, 0.0)), None, 1320.0, None)]
-    #[case::credits_reach_the_end(Some((1200.0, 1320.0)), None, 1320.0, None)]
-    #[case::invalid_existing_preview(Some((1200.0, 1260.0)), Some((0.0, 0.0)), 1320.0, Some((1260.0, 1320.0)))]
-    fn anime_preview_refresh_cases(
-        #[case] credits: Option<(f64, f64)>,
-        #[case] preview: Option<(f64, f64)>,
-        #[case] duration: f64,
-        #[case] expected: Option<(f64, f64)>,
-    ) {
-        let mut timestamps = HashMap::new();
-        if let Some((start, end)) = credits {
-            timestamps.insert(Mode::Credits, seg(Mode::Credits, start, end));
-        }
-        if let Some((start, end)) = preview {
-            timestamps.insert(Mode::Preview, seg(Mode::Preview, start, end));
-        }
-        assert_eq!(anime_preview(duration, &timestamps), expected);
     }
 
     /// `TestSeasonReanalysis.Season`: `count` episodes, the newest added at

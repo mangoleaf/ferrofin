@@ -53,6 +53,7 @@ mod engine;
 mod keyframe_analyzer;
 mod keyframe_scan;
 mod platform;
+mod preview_deriver;
 mod queue;
 mod scheduler;
 mod support_bundle;
@@ -5392,8 +5393,9 @@ mod tests {
     }
 
     /// An anime preview derived from the credits survives the Preview mode's
-    /// stale-segment cleanup that follows it (upstream stores it under the
-    /// Credits hash, so that cleanup deletes it — a bug not ported).
+    /// stale-segment cleanup that follows it: it carries its credits' hash
+    /// and the `CreditsDerived` provenance, which that cleanup leaves to the
+    /// Credits pass (12.0's `AnimePreviewDeriver`).
     #[tokio::test]
     async fn an_anime_preview_survives_the_preview_pass() {
         let h = harness(
@@ -5419,8 +5421,18 @@ mod tests {
         let preview = |segments: Vec<StoredSegment>| {
             segments.into_iter().find(|s| s.mode == WireMode::Preview)
         };
-        let first = preview(h.actions.segments(EP_A).await.expect("tier")).expect("anime preview");
-        assert_eq!(first.end, 1800.0);
+        let segments = h.actions.segments(EP_A).await.expect("tier");
+        let first = preview(segments.clone()).expect("anime preview");
+        let credits = segments
+            .iter()
+            .find(|s| s.mode == WireMode::Credits)
+            .expect("credits");
+        assert_eq!((first.start, first.end), (credits.end, 1800.0));
+        assert_eq!(
+            first.source,
+            ferrofin_model::intro_skipper::SegmentSource::CreditsDerived
+        );
+        assert_eq!(first.config_hash, credits.config_hash);
         h.task
             .execute(&TaskProgress::default())
             .await
@@ -5428,6 +5440,122 @@ mod tests {
         assert_eq!(
             preview(h.actions.segments(EP_A).await.expect("tier")),
             Some(first)
+        );
+    }
+
+    /// A season whose preview choice is on, analysed; its derived previews.
+    async fn derived_season(h: &Harness) -> Vec<(Uuid, f64, f64)> {
+        let derives = SeasonOverrides {
+            preview_from_credits_end: Some(true),
+            ..SeasonOverrides::default()
+        };
+        h.actions
+            .set_analysis_overrides(SEASON, &derives)
+            .await
+            .expect("override");
+        h.task.execute(&TaskProgress::default()).await.expect("run");
+        derived_previews(h).await
+    }
+
+    async fn derived_previews(h: &Harness) -> Vec<(Uuid, f64, f64)> {
+        let mut previews = Vec::new();
+        for (id, _, _) in TWO_EPISODES {
+            previews.extend(
+                h.actions
+                    .segments(id)
+                    .await
+                    .expect("tier")
+                    .into_iter()
+                    .filter(|s| s.mode == WireMode::Preview)
+                    .map(|s| (s.item_id, s.start, s.end)),
+            );
+        }
+        previews
+    }
+
+    /// `TestSeasonReanalysis`'s cases of `fe9ada2` (PR 1112): a season that
+    /// stops deriving previews loses them on the next pass, with `ScanPreview`
+    /// on (its Preview pass analyses those episodes again) and off (no mode
+    /// has work, and they go all the same); the other season's choice is not
+    /// read.
+    #[rstest::rstest]
+    #[case::scan_preview_on("{}")]
+    #[case::scan_preview_off(r#"{"ScanPreview":false}"#)]
+    #[tokio::test]
+    async fn a_season_that_stops_deriving_loses_its_derived_previews(#[case] config: &str) {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        assert_eq!(derived_season(&h).await.len(), 2);
+        h.actions
+            .set_analysis_overrides(
+                SEASON,
+                &SeasonOverrides {
+                    preview_from_credits_end: Some(false),
+                    ..SeasonOverrides::default()
+                },
+            )
+            .await
+            .expect("override");
+        configured(&h, config)
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        assert_eq!(derived_previews(&h).await, []);
+        let published = h
+            .segments
+            .get_segments(EP_A, Some(&[MediaSegmentType::Preview]), false)
+            .await
+            .expect("published");
+        assert!(published.is_empty(), "{published:?}");
+    }
+
+    /// `TestSegmentChange.CreditsEdit_ReopensPreview_ButHidingOrShowingTheItemDoesNot`
+    /// through the task (`1433a8d` PR 1104): a user's Credits settle the
+    /// mode, so the next pass derives the preview from them in the Preview
+    /// mode; a disable and enable of the episode changes nothing.
+    #[tokio::test]
+    async fn a_users_credits_edit_derives_the_preview_again() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let before = derived_season(&h).await;
+        h.actions
+            .set_excluded(SEASON, EP_A, true)
+            .await
+            .expect("hide");
+        h.actions
+            .set_excluded(SEASON, EP_A, false)
+            .await
+            .expect("show");
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("rerun");
+        assert_eq!(derived_season(&h).await, before);
+        h.actions
+            .update_timestamp(StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Credits,
+                start: 1600.0,
+                end: 1700.0,
+                is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
+                config_hash: String::new(),
+            })
+            .await
+            .expect("user credits");
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("rerun");
+        let after = derived_previews(&h).await;
+        assert!(after.contains(&(EP_A, 1700.0, 1800.0)), "{after:?}");
+        let published = h
+            .segments
+            .get_segments(EP_A, Some(&[MediaSegmentType::Preview]), false)
+            .await
+            .expect("published");
+        assert_eq!(
+            published.iter().map(|s| s.start_ticks).collect::<Vec<_>>(),
+            [1700 * 10_000_000],
+            "{published:?}"
         );
     }
 

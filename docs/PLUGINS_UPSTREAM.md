@@ -351,14 +351,36 @@ compare with.
     answered; subtitle detection (gl-2122) and the keep hash (gl-2113) take
     them, with the percentage, the limit and the preview choice, from the
     same season inputs when each lands.
-- Not yet ported, from `fe9ada2` (PR 1112), `1433a8d` (PR 1104) and PR 1180
-  (gl-2148): clearing a season's credits-derived previews when it no longer
-  creates them, a user's Credits edit reopening the episode's Preview, 12.0's
-  preview deriver (credits runs, the 5 s capped minimum, the Preview-mode
-  derive), and the credits pass of a season that derives previews (the
-  window-end reach, the neighbour vote, card credits clipped at a Preview
-  chapter, and their hash tokens). They need segment provenance (gl-2124)
-  and the credits combiner (gl-2117).
+  - previews derived from the credits (`AnimePreviewDeriver`, with
+    `fe9ada2` PR 1112, `1433a8d` PR 1104, `c0ce71d`'s settled reset and PR
+    1180; gl-2148): a derived preview runs from the end of the episode's last
+    credits run (rows that touch or overlap are one) to its end, needs at
+    least the preview minimum capped at 5 s, and carries the hash of the
+    credits rows it derives from (the current Credits hash for a user's) with
+    the `CreditsDerived` provenance. The Credits pass's stale cleanup and
+    re-stamp own it, the Preview pass's leave it alone, and any other preview
+    outranks it. It is derived after the credits settle and again in the
+    Preview mode for the episodes no preview analyzer settled; a derived
+    preview the credits no longer give is deleted, and a matching one takes
+    its credits' hash. A settled Credits reset no longer resets Preview; once
+    every mode ran it derives again from the settled credits and from those a
+    failed episode kept. A season that creates no derived previews (its
+    choice off, or `ScanPreview` off) deletes them at the start of every pass,
+    and drops those episodes from Preview's analysed list in the same
+    transaction. A user's change to an episode's Credits (a save, or a
+    delete) drops it from Preview's analysed list in the same transaction, so
+    the next Preview pass derives from the changed credits. In a season that
+    derives previews the credits pass extends credits to the window end only
+    from within 5 s, a Chromaprint candidate leaving less than the derived
+    minimum is put to a vote of up to 8 numbered neighbours
+    (`EndBeforeSharedPreviews`, and an episode it shortened is re-scanned even
+    inside its stored credits), and its Credits and Preview hashes carry
+    `PreviewCreditsToken`, `PreviewAnchorToken` and
+    `PreviewDerivedMinimumToken`, so those seasons analyse Credits and Preview
+    once more. A keyframe card candidate is cut at a preview chapter in every
+    season (`KeepCardCreditsBeforePreview`). Erasing Preview does not reopen
+    Credits as 12.0's `DeleteSegmentsByModeAsync` does: the Preview-mode derive
+    makes the preview again.
 - Not yet ported, from PR 978's `SeasonResolver` (gl-2146): a series'
   episodes grouped by season number (two season folders sharing a number
   resolve to one), the dashboard's season routes resolving as 12.0's
@@ -420,14 +442,14 @@ compare with.
     page brings them with the pin (gl-2131), and until then they are set
     through the plugin configuration API or come across with an adopted
     `IntroSkipper.xml`.
-  - **Upstream bugs not ported:** an anime preview is stored under the Preview
-    hash (`10.11`'s Credits hash lets the Preview pass delete it for good;
-    12.0's `AnimePreviewDeriver` stores it under its credits rows' hash with a
-    `CreditsDerived` provenance the Preview pass leaves alone; the provenance
-    is recorded now, and the derive moves to the credits rows' hash with
-    12.0's credits pass). The Preview hash carries `animePreview`
-    (PR 948), the season's choice, so turning it off re-runs the season's
-    Preview; a changed file is analysed again (below).
+  - **Derived previews, one per episode:** the store keeps one automatic
+    Preview segment per episode, so a chapter preview replaces a derived one
+    where 12.0's plural store keeps both and serves the higher-ranked; what is
+    served is the same. TODO: keep both once the store keeps several
+    automatic segments per mode (12.0's plural segment store; an open owner
+    question). A preview the version before migration `0057` derived has no
+    provenance (`Unknown`), so the Preview pass's stale cleanup takes it
+    under the Preview hash it was stored with, and the derive makes it again.
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
     D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
@@ -449,14 +471,7 @@ compare with.
     mode (12.0's plural segment store; an open owner question).
   - **Credits pass, not yet:** the Chromaprint start moved back onto the black
     it opens on and the comparison told each episode's hard boundaries
-    (`4985fa6` PR 1150, gl-2118), card credits clipped before a preview
-    chapter and the preview boundary votes (`5a44fcc` PR 1180, gl-2127) and
-    chapter-sourced ends kept on the mark (`8b861eb` PR 1118, gl-2121: a chapter part is not
-    snapped to another chapter, but its end still moves to a silence or
-    keyframe). A settled-season reset of Credits still resets Preview while
-    previews derive from the credits end: `12.0` leaves Preview alone and its
-    derive clears a derived preview the new credits no longer give, which
-    needs the `CreditsDerived` provenance not ported yet (gl-2124). An
+    (`4985fa6` PR 1150, gl-2118). An
     episode whose credits analysis failed (a scan, an adjustment or a write)
     is logged at debug, the pass warns once with the first write or
     adjustment error, and the season's warning counts the episodes

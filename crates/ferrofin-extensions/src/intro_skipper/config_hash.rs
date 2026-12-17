@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
 use sha2::{Digest, Sha256};
 
-use super::IntroSkipperConfig;
+use super::{IntroSkipperConfig, preview_deriver};
 
 /// Which analyzers and adjustments this build runs, folded into every hash.
 /// Bumped as each landed (silence/keyframe snapping, the chapter, black-frame
@@ -74,6 +74,7 @@ pub(super) struct SeasonInputs {
 
 /// `ConfigHasher.Analysis(config, mode, action, ffmpegValid, season)`.
 #[must_use]
+#[allow(clippy::too_many_lines)] // upstream's input strings, mode by mode
 pub(super) fn analysis(
     c: &IntroSkipperConfig,
     mode: AnalysisMode,
@@ -130,7 +131,7 @@ pub(super) fn analysis(
              |minRegion=15\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
              |bflegacy={}|bfrefine={}|bfVersion=3{}{fingerprint}{settled}\
-             |animePreview={}{}{}{}",
+             |animePreview={}{}{}{}{}",
             c.chapter_analyzer_end_credits_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
@@ -150,6 +151,7 @@ pub(super) fn analysis(
                 format!("|nonblack={}", b(c.detect_non_black_credits))
             },
             derive,
+            preview_credits(c, season),
             chapter_enhancement(c, action),
             preview_chapters(c, action),
             adjustment(c, mode),
@@ -177,17 +179,24 @@ pub(super) fn analysis(
             limit,
             adjustment(c, mode),
         ),
-        // v2 with `animePreview` (PR 948): the setting writes Preview
-        // segments, so turning it off retires them.
+        // v2 with `animePreview` (PR 948): the season's choice writes
+        // Preview segments, so turning it off retires them. A season that
+        // derives previews also carries the derive's rule (from the last
+        // credits run, the capped minimum), so it derives again once.
         AnalysisMode::Preview => format!(
             "analysis|v2|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
-             |animePreview={}{}",
+             |animePreview={}{}{}",
             c.chapter_analyzer_preview_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_preview_duration,
             c.maximum_preview_duration,
             derive,
+            if season.preview_from_credits_end {
+                PREVIEW_ANCHOR
+            } else {
+                ""
+            },
             adjustment(c, mode),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
@@ -202,6 +211,31 @@ pub(super) fn analysis(
     };
     let source = chapter_source(c);
     hash(&format!("{input}{source}|ferrofin-analyzers={ANALYZERS}"))
+}
+
+/// `PreviewAnchorToken` and `PreviewDerivedMinimumToken` (PR 1180): a
+/// derived preview runs from the end of the last credits run, and its
+/// minimum is capped at [`preview_deriver::SHORTEST_TAIL_SECONDS`]. Bump it
+/// when that rule changes.
+const PREVIEW_ANCHOR: &str = "|previewAnchor=lastCredits|previewDerivedMin=cap5";
+
+/// `PreviewCreditsToken` (PR 1180): in a season that derives previews the
+/// credits pass extends credits to the window end only from within the
+/// reach, and the Chromaprint vote reads the derived minimum and
+/// `MaximumPreviewDuration`; present only there.
+fn preview_credits(c: &IntroSkipperConfig, season: &SeasonInputs) -> String {
+    if !season.preview_from_credits_end {
+        return String::new();
+    }
+    format!(
+        "|previewTail={}|previewVote=majority:min={}:max={}",
+        preview_deriver::credits_window_end_reach(
+            c.minimum_credits_duration,
+            c.minimum_preview_duration
+        ),
+        preview_deriver::minimum_duration(c.minimum_preview_duration),
+        c.maximum_preview_duration,
+    )
 }
 
 /// `ChapterSourceToken`: with `UseEmbeddedChaptersForAnalysis` on, every
@@ -809,6 +843,66 @@ mod tests {
         assert_eq!(
             default_action(&IntroSkipperConfig::default(), mode) == default_action(&enhanced, mode),
             mode != AnalysisMode::Credits
+        );
+    }
+
+    /// `TestConfigHasher`'s cases of a season that derives previews (PR
+    /// 1180): its Credits hash follows the tail and the vote limits, under
+    /// chapter enhancement and full-length chapters too, and its Credits and
+    /// Preview hashes carry the derive's tokens, pinned (computed apart from
+    /// this code from 12.0's strings); a season that derives none carries
+    /// none of them.
+    #[test]
+    fn a_deriving_season_hashes_the_preview_tail_and_vote() {
+        let derives = SeasonInputs {
+            preview_from_credits_end: true,
+            ..SeasonInputs::default()
+        };
+        let hash = |c: &IntroSkipperConfig, mode| {
+            analysis(c, mode, AnalyzerAction::Default, true, &derives)
+        };
+        let with = |f: fn(&mut IntroSkipperConfig)| {
+            let mut c = IntroSkipperConfig::default();
+            f(&mut c);
+            c
+        };
+        let defaults = IntroSkipperConfig::default();
+        assert_ne!(
+            hash(&defaults, AnalysisMode::Credits),
+            hash(
+                &with(|c| c.maximum_preview_duration = 60),
+                AnalysisMode::Credits
+            )
+        );
+        let enhanced = with(|c| c.enhance_chapter_credits = true);
+        let enhanced_minimum = with(|c| {
+            c.enhance_chapter_credits = true;
+            c.minimum_preview_duration = 30;
+        });
+        assert_ne!(
+            hash(&enhanced, AnalysisMode::Credits),
+            hash(&enhanced_minimum, AnalysisMode::Credits)
+        );
+        let full = with(|c| c.full_length_chapters = true);
+        let full_limits = with(|c| {
+            c.full_length_chapters = true;
+            c.minimum_preview_duration = 30;
+            c.maximum_preview_duration = 60;
+        });
+        assert_ne!(
+            hash(&full, AnalysisMode::Credits),
+            hash(&full_limits, AnalysisMode::Credits)
+        );
+        assert_eq!(
+            preview_credits(&defaults, &derives),
+            "|previewTail=5|previewVote=majority:min=5:max=120"
+        );
+        assert_eq!(preview_credits(&defaults, &SeasonInputs::default()), "");
+        assert_eq!(hash(&defaults, AnalysisMode::Credits), "B6FC1DCBE78B3A14");
+        assert_eq!(hash(&defaults, AnalysisMode::Preview), "ACA781C0722B4D74");
+        assert_eq!(
+            hash(&defaults, AnalysisMode::Recap),
+            default_action(&defaults, AnalysisMode::Recap)
         );
     }
 
