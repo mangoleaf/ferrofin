@@ -603,7 +603,10 @@ mod tests {
         config: &IntroSkipperConfig,
     ) -> Result<(), ServiceError> {
         match config.active_subtitle_pattern(mode, None) {
-            Some(expression) => task.subtitle_analyzer(items, mode, expression, config).await,
+            Some(expression) => {
+                task.subtitle_analyzer(items, mode, expression, config)
+                    .await
+            }
             None => Ok(()),
         }
     }

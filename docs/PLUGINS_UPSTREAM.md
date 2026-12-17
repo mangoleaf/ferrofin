@@ -533,7 +533,7 @@ compare with.
     `|subtitleRecapEnd=black2`) in 12.0's compound
     `subtitle-v1:{conventional}:{full}` form. `a5a327f` only relabels the
     settings page's fields.
-- Not yet ported, from `7a9b3b7`, `67c224a` and `a83b385` (gl-2122): rerunning
+- Not yet ported, from `7a9b3b7`, `67c224a` and `a83b385` (gl-2147): rerunning
   subtitle detection alone after a change of the subtitle settings
   (`IsSubtitleOnlyHashChange`, `RunSubtitleOnlyAnalysisAsync`; today the whole
   Recap or Preview chain runs again, from cached prints) or of a sidecar
@@ -583,7 +583,10 @@ compare with.
     mode, a restore's re-arm) is written just after the change commits, not
     in its transaction, and the image's `ETag` is read after it. A restore
     counts the item analysed again only when its season was analysed under
-    the restored segment's hash (the hashes are per season, below).
+    the restored segment's hash (the hashes are per season, below). That
+    season, where every segment route reopens or re-arms an item, is the one
+    the analysis takes it in, so an in-season special's is its host season
+    (the season resolver), not the Specials season it is stored under.
     `If-Match` passes when any strong tag in it is the image's revision
     inside the transaction that applies the image (12.0 picks one tag against
     a read just before). `POST`'s `Location` is root-relative
@@ -592,11 +595,11 @@ compare with.
     analysis still stores one per mode besides Commercial: a find replaces the
     mode's analysed segments and is skipped while a user's segment holds the
     mode, where 12.0's `ReplaceAutoSegmentsAsync` keeps several and skips only
-    a find overlapping a user's (an owner question, raised with this port).
+    a find overlapping a user's (a phase of this release, gl-2155).
     `POST /MediaSegmentsApi/{itemId}` and `POST /Episode/{Id}/Timestamps`
     still replace every segment of their type, as 10.11's
     `MediaSegmentEditorService` did; 12.0 routes them through the same add as
-    the editor (PR 949, `9c6f278`), a follow-up.
+    the editor (PR 949, `9c6f278`), a phase of this release (gl-2154).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode
@@ -640,11 +643,11 @@ compare with.
   - **Derived previews, one per episode:** the store keeps one automatic
     Preview segment per episode, so a chapter preview replaces a derived one
     where 12.0's plural store keeps both and serves the higher-ranked; what is
-    served is the same. TODO: keep both once the store keeps several
-    automatic segments per mode (12.0's plural segment store; an open owner
-    question). A preview the version before migration `0057` derived has no
-    provenance (`Unknown`), so the Preview pass's stale cleanup takes it
-    under the Preview hash it was stored with, and the derive makes it again.
+    served is the same. TODO(gl-2155): keep both once the store keeps
+    several automatic segments per mode (12.0's plural segment store). A
+    preview the version before migration `0057` derived has no provenance
+    (`Unknown`), so the Preview pass's stale cleanup takes it under the
+    Preview hash it was stored with, and the derive makes it again.
   - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
     2026-08-26): under AMF and VideoToolbox, which upstream decodes through
     D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
@@ -666,9 +669,9 @@ compare with.
     chapter and Chromaprint candidates in the pass, several parts per episode
     are common: a credits chapter with story after it and the closing roll
     after the epilogue, or a part before a mid-credits scene and the one
-    after it, each stored by `12.0` where Ferrofin keeps the first. TODO:
-    store every part once the store keeps several automatic segments per
-    mode (12.0's plural segment store; an open owner question).
+    after it, each stored by `12.0` where Ferrofin keeps the first.
+    TODO(gl-2155): store every part once the store keeps several automatic
+    segments per mode (12.0's plural segment store).
   - **Credits pass, logging and refusals:** an
     episode whose credits analysis failed (a scan, an adjustment or a write)
     is logged at debug, the pass warns once with the first write or

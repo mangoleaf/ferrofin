@@ -508,6 +508,17 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn displayed_season(&self, key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
         Ok(self.displayed.lock().unwrap().get(&key).cloned())
     }
+
+    /// The season whose analysed episodes hold the item.
+    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        Ok(self
+            .displayed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, season)| season.episodes.contains(&item_id))
+            .map(|(key, _)| *key))
+    }
 }
 
 /// `ExcludedTimestamps/Clear` answers the dashboard's PascalCase counts.
@@ -1136,6 +1147,92 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
         series, season, episodes, movie,
     )));
     (app, seg, series, season, episodes, movie)
+}
+
+/// The segment routes keep an item's analysis state in the season the
+/// analysis takes it in: a change to an in-season special, stored under its
+/// Specials season, reopens and re-arms it in its host season's list.
+#[tokio::test]
+async fn a_hosted_specials_change_reopens_its_host_season() {
+    use ferrofin_model::data::BaseItemKind;
+    let (series, host, specials, special, sibling) = (
+        Uuid::from_u128(0x80),
+        Uuid::from_u128(0x81),
+        Uuid::from_u128(0x82),
+        Uuid::from_u128(0x83),
+        Uuid::from_u128(0x84),
+    );
+    let episode = |id: Uuid, season: Uuid| {
+        let mut row = ferrofin_api::test_support::minimal_base_item(
+            id,
+            "item",
+            BaseItemKind::Episode
+                .stored_type_name()
+                .expect("stored name"),
+        );
+        row.season_id = Some(season.to_string());
+        row
+    };
+    let seg = Arc::new(MemSegments::default());
+    let app = build_app_over(
+        Arc::new(ferrofin_api::test_support::ItemsLibrary(vec![
+            episode(special, specials),
+            episode(sibling, host),
+        ])),
+        seg.clone(),
+        Arc::new(MemTasks {
+            running: false,
+            started: Mutex::new(Vec::new()),
+        }),
+        Arc::new(MemConfig::default()),
+        Arc::new(ferrofin_api::test_support::ApiKeyAuthService),
+    )
+    .with_intro_skipper_analysis(Arc::new(FakeAnalysis::of_season(
+        series,
+        host,
+        [special, sibling],
+        Uuid::from_u128(0x85),
+    )));
+    app.intro_skipper
+        .update_timestamp(analysed(special, Mode::Introduction, 10.0, 60.0))
+        .await
+        .unwrap();
+    app.intro_skipper
+        .set_episode_ids(host, Mode::Introduction, &[special, sibling], "h", "K")
+        .await
+        .unwrap();
+    let listed = || async {
+        app.intro_skipper.season_states(host).await.unwrap()[&Mode::Introduction]
+            .episode_ids
+            .clone()
+    };
+    let (status, body) = send(
+        app.clone(),
+        "GET",
+        &format!("/Episode/{special}/Segments"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let intro = json(&body)[0]["Id"].as_str().unwrap().to_owned();
+    let segment = format!("/Episode/{special}/Segments/{intro}");
+    let (status, _) = send(app.clone(), "DELETE", &segment, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(listed().await, std::collections::HashSet::from([sibling]));
+    let (status, _) = send(app.clone(), "POST", &format!("{segment}/Restore"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed().await,
+        std::collections::HashSet::from([special, sibling])
+    );
+    assert!(
+        app.intro_skipper
+            .season_states(specials)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing kept under the special's Specials season"
+    );
 }
 
 /// The plugin's published rows of `item`, as `(type, start ticks)`.

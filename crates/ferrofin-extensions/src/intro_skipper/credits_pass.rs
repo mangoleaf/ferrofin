@@ -22,8 +22,8 @@
 //!
 //! Not here yet, each with the phase that ports it: storing every part (the
 //! store keeps one automatic credits segment per episode, so the earliest
-//! valid part the store admits is stored; a store that keeps several is the
-//! owner's open question). A chapter part sits on its marks (`8b861eb`): no
+//! valid part the store admits is stored; a store that keeps several is
+//! gl-2155). A chapter part sits on its marks (`8b861eb`): no
 //! chapter, silence or keyframe snap moves it. A keyframe card is cut at a
 //! preview chapter, and in a season that derives previews the credits leave
 //! a short tail for the preview (`5a44fcc`, PR 1180).

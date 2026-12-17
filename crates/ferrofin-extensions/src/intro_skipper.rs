@@ -435,6 +435,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         queue::is_known_key(self.library.as_ref(), &folders, key).await
     }
 
+    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        DetectSegmentsTask::analysis_season(self, item_id).await
+    }
+
     async fn legacy_preview_from_credits_end(&self, season_id: Uuid) -> bool {
         self.legacy_preview_from_credits_end(season_id).await
     }
@@ -1179,6 +1183,18 @@ impl DetectSegmentsTask {
     ) -> Result<(queue::Queue, usize), ServiceError> {
         let folders = self.virtual_folders.get_virtual_folders().await?;
         queue::build(self.library.as_ref(), &folders, config, true, scope).await
+    }
+
+    /// The season `item_id` is analysed in: the key of the season holding it
+    /// in a queue scoped by it (`SeasonsInScope`), so a hosted special's host
+    /// season; `None` when no season the analysis takes holds it.
+    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        let config = self.load_config().await;
+        let queue = self.queue(&config, Some(&HashSet::from([item_id]))).await?;
+        Ok(queue
+            .into_iter()
+            .find(|(_, entries)| entries.iter().any(|e| e.episode_id == item_id))
+            .map(|(key, _)| key))
     }
 
     /// `SeasonResolver.ResolveDisplayed` ([`queue::displayed`]), with the
@@ -3574,6 +3590,37 @@ mod tests {
             ],
             "the fifth season's episode waits for its season"
         );
+    }
+
+    /// The season an item is analysed in, where the segment routes keep its
+    /// analysis state (`analysis_season`): an in-season special's host
+    /// season, an episode's own, and none for an item the analysis does not
+    /// take.
+    #[tokio::test]
+    async fn an_item_is_analysed_in_its_resolved_season() {
+        let id = Uuid::from_u128;
+        let (season, specials) = (id(0xA1), id(0xA3));
+        let (episode, special) = (id(0xB1), id(0xB3));
+        let (_p, library) = seed_show(&[
+            season_row(season, 1),
+            season_row(specials, 0),
+            episode_row(episode, Some(season), Some(1), 1),
+            special_row(special, specials, 1, Some(1)),
+        ])
+        .await;
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let task = DetectSegmentsTask {
+            library: Arc::new(library),
+            virtual_folders: Arc::new(MediaLibrary("/media".to_owned())),
+            ..h.task.clone()
+        };
+        let analysed_in = |item| {
+            let task = task.clone();
+            async move { task.analysis_season(item).await.expect("resolved") }
+        };
+        assert_eq!(analysed_in(special).await, Some(season));
+        assert_eq!(analysed_in(episode).await, Some(season));
+        assert_eq!(analysed_in(id(0xFF)).await, None);
     }
 
     /// Only an episode the analysis keeps seeds the season its number

@@ -788,6 +788,16 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn is_known_season(&self, key: Uuid) -> Result<bool, ServiceError> {
         Ok(self.displayed_season(key).await?.is_some())
     }
+
+    /// The season (a movie's own id) the analysis takes `item_id` in
+    /// (`SeasonResolver.Place`): its own season, or for an in-season special
+    /// or an episode not attached to a season yet the season of its number.
+    /// `None` when no season the analysis takes holds it, and by default.
+    /// Upstream keeps an item's analysis records per item; here they are the
+    /// season's, so the segment routes reopen and re-arm the item there.
+    async fn analysis_season(&self, _item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
+        Ok(None)
+    }
 }
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}

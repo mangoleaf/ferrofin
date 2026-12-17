@@ -91,6 +91,24 @@ fn season_key(item: &BaseItemEntity, item_id: Uuid) -> Uuid {
         .unwrap_or(item_id)
 }
 
+/// The season the plugin keeps `item_id`'s analysis state under: the one the
+/// analysis takes it in (an in-season special's host season,
+/// `IntroSkipperAnalysis::analysis_season`), else its stored [`season_key`].
+async fn state_season(
+    state: &AppState,
+    item: Option<&BaseItemEntity>,
+    item_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    if let Some(season) = state
+        .intro_skipper_analysis
+        .analysis_season(item_id)
+        .await?
+    {
+        return Ok(season);
+    }
+    Ok(item.map_or(item_id, |item| season_key(item, item_id)))
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn ticks_to_secs(ticks: i64) -> f64 {
     ticks as f64 / TICKS_PER_SECOND_F64
@@ -608,11 +626,8 @@ async fn delete_own_segment(
             ),
         )));
     }
-    let season = state
-        .library
-        .get_item_by_id(item_id)
-        .await?
-        .map_or(item_id, |item| season_key(&item, item_id));
+    let item = state.library.get_item_by_id(item_id).await?;
+    let season = state_season(state, item.as_ref(), item_id).await?;
     let edit = SegmentEdit::Delete { id: segment_id };
     let Some(changed) = apply_edit(state, season, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
@@ -688,6 +703,9 @@ async fn delete_segment(
     if range.is_none() && mode == AnalysisMode::Commercial {
         return Err(ApiError::NotFound(format!("segment {segment_id}")));
     }
+    // Resolved before anything changes: a failed lookup refuses the delete.
+    let item = state.library.get_item_by_id(item_id).await?;
+    let season_id = state_season(&state, item.as_ref(), item_id).await?;
     // The tier row goes first; if the published delete then fails, it is put
     // back as it was, its tombstone gone, as upstream rolls back.
     let removed: Vec<StoredSegment> = state
@@ -713,11 +731,6 @@ async fn delete_segment(
         }
         return Err(err.into());
     }
-    let season_id = state
-        .library
-        .get_item_by_id(item_id)
-        .await?
-        .map_or(item_id, |item| season_key(&item, item_id));
     state
         .intro_skipper
         .remove_episode_ids(Some(season_id), Some(mode), &[item_id])
@@ -1125,9 +1138,13 @@ async fn create_episode_segment(
         start,
         end,
     };
-    let Some(changed) = apply_edit(&state, season_key(&item, item_id), item_id, &edit, &|_| {
-        true
-    })
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
     .await?
     else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
@@ -1187,9 +1204,13 @@ async fn update_episode_segment(
         start,
         end,
     };
-    let Some(changed) = apply_edit(&state, season_key(&item, item_id), item_id, &edit, &|_| {
-        true
-    })
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
     .await?
     else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
@@ -1217,9 +1238,13 @@ async fn delete_episode_segment(
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let edit = SegmentEdit::Delete { id: segment_id };
-    let Some(changed) = apply_edit(&state, season_key(&item, item_id), item_id, &edit, &|_| {
-        true
-    })
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
     .await?
     else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
@@ -1248,9 +1273,13 @@ async fn restore_episode_segment(
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let edit = SegmentEdit::Restore { id: segment_id };
-    let Some(changed) = apply_edit(&state, season_key(&item, item_id), item_id, &edit, &|_| {
-        true
-    })
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &|_| true,
+    )
     .await?
     else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
@@ -1422,8 +1451,14 @@ async fn replace_editor_image(
     }
     let edit = SegmentEdit::Replace { segments: image };
     let current = |rows: &ItemRows| wildcard || tags.contains(&revision(rows));
-    let Some(changed) =
-        apply_edit(&state, season_key(&item, item_id), item_id, &edit, &current).await?
+    let Some(changed) = apply_edit(
+        &state,
+        state_season(&state, Some(&item), item_id).await?,
+        item_id,
+        &edit,
+        &current,
+    )
+    .await?
     else {
         return Ok(message(
             StatusCode::PRECONDITION_FAILED,

@@ -847,7 +847,8 @@ fn end_before_shared_previews(
             .take(PREVIEW_VOTE_PARTNERS)
             .filter_map(|partner| {
                 let bounds = (&episode.bounds[..], &partner.bounds[..]);
-                let (shared, _) = compare_prints(&episode.print, &partner.print, (print, cmp), bounds);
+                let (shared, _) =
+                    compare_prints(&episode.print, &partner.print, (print, cmp), bounds);
                 let shared = shared.filter(|m| m.end - m.start <= episode.maximum)?;
                 let (start, end) = (shared.start + episode.offset, shared.end + episode.offset);
                 (end.min(candidate.end) - start.max(candidate.start) >= minimum_credits)
@@ -2196,7 +2197,8 @@ impl DetectSegmentsTask {
                 )
                 .await?;
         } else {
-            let subtitle_pattern = config.active_subtitle_pattern(mode, season.subtitle_detection(mode));
+            let subtitle_pattern =
+                config.active_subtitle_pattern(mode, season.subtitle_detection(mode));
             // Only the items this pass analyses (12.0's `cleanableItems`): one
             // an earlier pass settled keeps its rows, a kept result's too.
             // With subtitle detection active the chain cleans up after itself
@@ -2268,8 +2270,9 @@ impl DetectSegmentsTask {
             // still supersede the derived preview, so the derive after
             // Credits leaves the Preview state to it.
             let subtitle_preview = season.subtitle_detection(Mode::Preview);
-            let subtitle_preview_will_run =
-                config.active_subtitle_pattern(Mode::Preview, subtitle_preview).is_some();
+            let subtitle_preview_will_run = config
+                .active_subtitle_pattern(Mode::Preview, subtitle_preview)
+                .is_some();
             let settle = mode != Mode::Credits || !subtitle_preview_will_run;
             *republish |= self
                 .derive_after_mode(items, (mode, &credits_hash), settle, config)
@@ -2485,15 +2488,14 @@ impl DetectSegmentsTask {
         // Before the consensus, so it confirms the voted range.
         let mut preview_boundaries = HashSet::new();
         if derives_preview && mode == Mode::Credits {
-            (found, preview_boundaries) =
-                vote_shared_previews(
-                    items,
-                    (&queue, &prints, boundaries),
-                    found,
-                    (print, cmp),
-                    config,
-                )
-                .await?;
+            (found, preview_boundaries) = vote_shared_previews(
+                items,
+                (&queue, &prints, boundaries),
+                found,
+                (print, cmp),
+                config,
+            )
+            .await?;
         }
         if consensus && matches!(mode, Mode::Introduction | Mode::Credits) {
             found = self
@@ -2543,7 +2545,11 @@ impl DetectSegmentsTask {
         &self,
         items: &[Item],
         queue: &[usize],
-        (prints, found, boundaries): (&Prints, &HashMap<usize, TimeRange>, &HashMap<usize, Vec<f64>>),
+        (prints, found, boundaries): (
+            &Prints,
+            &HashMap<usize, TimeRange>,
+            &HashMap<usize, Vec<f64>>,
+        ),
         (mode, print, cmp): (Mode, PrintMode, CompareConfig),
         config: &IntroSkipperConfig,
     ) -> Result<HashMap<usize, TimeRange>, ServiceError> {

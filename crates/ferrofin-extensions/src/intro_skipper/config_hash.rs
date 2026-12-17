@@ -123,8 +123,7 @@ pub(super) fn analysis(
     season: &SeasonInputs,
 ) -> String {
     let conventional = mode_hash(c, (mode, action), ffmpeg_valid, season, false);
-    if c
-        .active_subtitle_pattern(mode, season.subtitle_detection(mode))
+    if c.active_subtitle_pattern(mode, season.subtitle_detection(mode))
         .is_none()
     {
         return conventional;
@@ -1427,7 +1426,13 @@ mod tests {
             AnalysisMode::Commercial,
         ] {
             assert_eq!(
-                analysis(&off, mode, AnalyzerAction::Default, true, &season(Some(true))),
+                analysis(
+                    &off,
+                    mode,
+                    AnalyzerAction::Default,
+                    true,
+                    &season(Some(true))
+                ),
                 default_action(&off, mode)
             );
         }
