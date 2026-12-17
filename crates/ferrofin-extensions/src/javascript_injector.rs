@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::{Extension, ExtensionContext};
 
+mod branding;
 mod bundle;
 mod loader;
 mod logo;
@@ -100,9 +101,10 @@ pub struct JavaScriptInjectorConfig {
     pub disable_script_injection_middleware: bool,
     /// Whether a script may load from another host (an `http(s)` URL).
     pub allow_external_script_urls: bool,
-    /// Ferrofin's own: whether the web client shows Ferrofin's mark in place
-    /// of Jellyfin's square logo. A configuration without it does, as a fresh
-    /// one does. Not exported: Jellyfin has no such setting.
+    /// Ferrofin's own, the "Use Ferrofin branding" checkbox: whether the web
+    /// client shows Ferrofin's mark in place of Jellyfin's square logo, and
+    /// Ferrofin's name where it names this server. A configuration without it
+    /// does, as a fresh one does. Not exported: Jellyfin has no such setting.
     pub replace_jellyfin_logo: bool,
 }
 
@@ -406,9 +408,9 @@ pub struct JavaScriptInjectorService {
     /// first request until the next save. Upstream builds them on every
     /// request; `public.js` is anonymous, so they are built once.
     bundles: tokio::sync::Mutex<Option<(Arc<str>, Arc<str>)>>,
-    /// The "Replace Jellyfin logo" switch of the saved configuration, from
-    /// the first logo request until the next save, for the same reason: the
-    /// logo files are anonymous.
+    /// The "Use Ferrofin branding" switch of the saved configuration, from
+    /// the first request that reads it until the next save, for the same
+    /// reason: the logo, manifest and translation files are anonymous.
     replace_logo: tokio::sync::Mutex<Option<bool>>,
     /// Held across a registration's read, change and write of the
     /// configuration, so two at once both land. A save from the settings page
@@ -452,17 +454,17 @@ impl JavaScriptInjectorService {
         Ok(outcome)
     }
 
-    /// Forgets the kept bundles and logo switch, so the next request reads
+    /// Forgets the kept bundles and branding switch, so the next request reads
     /// them from the saved configuration.
     async fn configuration_saved(&self) {
         *self.bundles.lock().await = None;
         *self.replace_logo.lock().await = None;
     }
 
-    /// Whether the saved configuration's "Replace Jellyfin logo" switch is
-    /// on. A configuration that cannot be read keeps Jellyfin's logo and is
-    /// read again at the next request; one whose switch cannot be parsed keeps
-    /// it until the next save, as the bundles do.
+    /// Whether the saved configuration's "Use Ferrofin branding" switch is
+    /// on. A configuration that cannot be read keeps Jellyfin's logo and name
+    /// and is read again at the next request; one whose switch cannot be
+    /// parsed keeps it until the next save, as the bundles do.
     async fn replaces_logo(&self) -> bool {
         // Held while reading, so a save's reset waits for a read before it.
         let mut kept = self.replace_logo.lock().await;
@@ -474,7 +476,7 @@ impl JavaScriptInjectorService {
             Err(err) => {
                 tracing::debug!(
                     error = %err,
-                    "JavaScript Injector configuration not read; Jellyfin's logo served"
+                    "JavaScript Injector configuration not read; Jellyfin's logo and name served"
                 );
                 return false;
             }
@@ -484,11 +486,17 @@ impl JavaScriptInjectorService {
             tracing::warn!(
                 line = err.line(),
                 column = err.column(),
-                "JavaScript Injector logo switch unreadable; Jellyfin's logo served until the next save"
+                "JavaScript Injector branding switch unreadable; Jellyfin's logo and name served until the next save"
             );
             false
         });
         *kept.insert(replace)
+    }
+
+    /// Whether the web client gets Ferrofin's branding: the plugin enabled
+    /// and its "Use Ferrofin branding" switch on.
+    async fn brands(&self) -> bool {
+        self.enabled().await && self.replaces_logo().await
     }
 
     /// Whether the plugin is registered and enabled. A plugin manager that
@@ -541,20 +549,35 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
     }
 
     async fn rewrite_index(&self, html: &str) -> Option<String> {
-        let block = self
-            .enabled()
-            .await
-            .then(|| loader::injection_block(loader::ticks(std::time::SystemTime::now())));
-        loader::rewrite_index(html, block.as_deref())
+        let enabled = self.enabled().await;
+        let block =
+            enabled.then(|| loader::injection_block(loader::ticks(std::time::SystemTime::now())));
+        let shell = if enabled && self.replaces_logo().await {
+            branding::page_shell(html)
+        } else {
+            None
+        };
+        loader::rewrite_index(shell.as_deref().unwrap_or(html), block.as_deref()).or(shell)
     }
 
     async fn logo_override(&self, web_path: &str) -> Option<WebLogo> {
         let image = logo::image(web_path)?;
-        Some(if self.enabled().await && self.replaces_logo().await {
+        Some(if self.brands().await {
             WebLogo::Replaced(image)
         } else {
             WebLogo::Kept
         })
+    }
+
+    fn brands_web_file(&self, web_path: &str) -> bool {
+        branding::brands(web_path)
+    }
+
+    async fn rebrand_web_file(&self, web_path: &str, text: &str) -> Option<String> {
+        if !branding::brands(web_path) || !self.brands().await {
+            return None;
+        }
+        branding::rebrand(web_path, text)
     }
 
     async fn register_script(&self, script: ScriptRegistration) -> Result<(), ServiceError> {
@@ -606,7 +629,7 @@ impl JavaScriptInjectorManager for JavaScriptInjectorService {
     }
 }
 
-/// Has `service` forget its bundles and logo switch on every plugin
+/// Has `service` forget its bundles and branding switch on every plugin
 /// configuration save (`PluginConfigurationChanged`); the save awaits it, so
 /// the next request serves what it saved. Called once by the composition root.
 pub fn subscribe(events: &dyn EventSubscriber, service: &Arc<JavaScriptInjectorService>) {

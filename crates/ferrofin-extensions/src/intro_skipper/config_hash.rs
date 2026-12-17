@@ -1,12 +1,14 @@
 //! The analysis configuration hash — port of the plugin's
-//! `ConfigHasher.Analysis` (intro-skipper `db09359`).
+//! `ConfigHasher.Analysis` (intro-skipper `db09359`, with the 12.0 hash model
+//! of `2c676a2` (PR 948) and the detection-cache keys of `9080fbc` (PR 1163)).
 //!
 //! Every setting that changes a mode's result goes into a fixed string; its
 //! hash is stored with each analysed segment and with the season state, so a
-//! settings change re-analyses exactly what it affects. The string follows
-//! upstream's (C# `FormattableString.Invariant`: `True`/`False`, shortest
-//! round-trip numbers); the hash is the first 8 bytes of its SHA-256, upper-
-//! case hex.
+//! settings change re-analyses exactly what it affects, and nothing else
+//! does: the hash alone decides (PR 948 removed `AnalyzeAgain`). The string
+//! follows upstream's (C# `FormattableString.Invariant`: `True`/`False`,
+//! shortest round-trip numbers); the hash is the first 8 bytes of its
+//! SHA-256, upper-case hex.
 
 use std::fmt::Write as _;
 
@@ -82,9 +84,12 @@ pub(super) fn analysis(
             c.maximum_intro_duration,
             adjustment(c),
         ),
+        // v3 with `minRegion` (PR 948): Chromaprint's minimum shared region
+        // for credits is `MinimumIntroDuration`, so it re-analyses credits.
         AnalysisMode::Credits => format!(
-            "analysis|v1|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
+            "analysis|v3|mode={m}|action={a}|prefer={}|chap={}|fullchap={}|sbchap={}\
              |pct={}|maxCredits={}|maxMovie={}|probe={}\
+             |minRegion={}\
              |min={}|bfmin={}|bfthr={}|bfchap={}\
              |bfalt={}|bfrefine={}|bfaltVersion=2{}{fingerprint}\
              |animePreview={}{}",
@@ -96,6 +101,7 @@ pub(super) fn analysis(
             c.maximum_credits_duration,
             c.maximum_movie_credits_duration,
             b(c.probe_audio_duration),
+            c.minimum_intro_duration,
             c.minimum_credits_duration,
             c.black_frame_minimum_percentage,
             c.black_frame_threshold,
@@ -131,13 +137,17 @@ pub(super) fn analysis(
             c.analysis_length_limit,
             adjustment(c),
         ),
+        // v2 with `animePreview` (PR 948): the setting writes Preview
+        // segments, so turning it off retires them.
         AnalysisMode::Preview => format!(
-            "analysis|v1|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}{}",
+            "analysis|v2|mode={m}|action={a}|chap={}|fullchap={}|sbchap={}|min={}|max={}\
+             |animePreview={}{}",
             c.chapter_analyzer_preview_pattern,
             b(c.full_length_chapters),
             b(c.enable_sponsor_block_chapter_detection),
             c.minimum_preview_duration,
             c.maximum_preview_duration,
+            b(c.anime_preview_from_credits_end),
             adjustment(c),
         ),
         AnalysisMode::Commercial | AnalysisMode::Unrecognized(_) => format!(
@@ -189,9 +199,12 @@ pub(super) enum Detection {
 #[must_use]
 pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> String {
     hash(&match detection {
+        // silencedetect always runs at duration=0.1 and the minimum duration
+        // filters its output afterwards, so only the noise floor is baked into
+        // the row (PR 1163).
         Detection::Silence => format!(
-            "cache|v1|Silence|noise={}|dur={}",
-            c.silence_detection_maximum_noise, c.silence_detection_minimum_duration
+            "cache|v1|Silence|noise={}",
+            c.silence_detection_maximum_noise
         ),
         Detection::Keyframe => "cache|v1|Keyframe".to_owned(),
         Detection::BlackFrame(mode) => format!(
@@ -199,9 +212,11 @@ pub(super) fn detection_cache(c: &IntroSkipperConfig, detection: Detection) -> S
             mode_name(mode),
             c.black_frame_threshold
         ),
-        // Both are Credits-only scans.
+        // Both are Credits-only scans. v3 (PR 1163): the rows hold absolute
+        // media times; v1 rows held times relative to the credits window
+        // start, which the key does not carry.
         Detection::BlackInterval => format!(
-            "cache|v1|BlackInterval|Credits|blackdetect=v1|threshold={}|bfmin={}|duration={}",
+            "cache|v3|BlackInterval|Credits|blackdetect=v1|threshold={}|bfmin={}|duration={}",
             c.black_frame_threshold,
             c.black_frame_minimum_percentage,
             crate::ffmpeg::BLACK_INTERVAL_MINIMUM_DURATION
@@ -261,6 +276,154 @@ mod tests {
             )
         );
         assert_eq!(intro(&base).len(), 16);
+    }
+
+    fn default_action(c: &IntroSkipperConfig, mode: AnalysisMode) -> String {
+        analysis(c, mode, AnalyzerAction::Default, true)
+    }
+
+    /// `TestAnalysisConfigHash` (PR 947/948): the settings named for one mode
+    /// that change another's result. `MinimumIntroDuration` is Chromaprint's
+    /// minimum region for credits too (recaps use a card's fixed 3 s), and
+    /// `AnimePreviewFromCreditsEnd` writes Preview segments while credits are
+    /// analysed.
+    #[rstest::rstest]
+    #[case::intro_minimum_intro(AnalysisMode::Introduction, true)]
+    #[case::intro_minimum_credits(AnalysisMode::Credits, true)]
+    #[case::intro_minimum_recap(AnalysisMode::Recap, false)]
+    fn minimum_intro_duration_changes_the_modes_chromaprint_applies_it_to(
+        #[case] mode: AnalysisMode,
+        #[case] changes: bool,
+    ) {
+        let before = IntroSkipperConfig {
+            minimum_intro_duration: 15,
+            ..IntroSkipperConfig::default()
+        };
+        let after = IntroSkipperConfig {
+            minimum_intro_duration: 30,
+            ..IntroSkipperConfig::default()
+        };
+        assert_eq!(
+            default_action(&before, mode) != default_action(&after, mode),
+            changes
+        );
+    }
+
+    /// `AnimePreviewFromCreditsEnd_ChangesHash_ForBothModesItProduces`.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Credits)]
+    #[case(AnalysisMode::Preview)]
+    fn anime_preview_changes_both_modes_it_produces(#[case] mode: AnalysisMode) {
+        let on = IntroSkipperConfig {
+            anime_preview_from_credits_end: true,
+            ..IntroSkipperConfig::default()
+        };
+        let off = IntroSkipperConfig {
+            anime_preview_from_credits_end: false,
+            ..IntroSkipperConfig::default()
+        };
+        assert_ne!(default_action(&on, mode), default_action(&off, mode));
+    }
+
+    /// `TestConfigHasher` cases of the 12.0 hash model (`2c676a2`, `6dd8c2e`,
+    /// `9080fbc`) whose settings exist here: which settings a hash follows.
+    #[test]
+    fn hashes_follow_only_the_settings_that_change_their_data() {
+        let defaults = IntroSkipperConfig::default();
+        let with = |change: fn(&mut IntroSkipperConfig)| {
+            let mut c = IntroSkipperConfig::default();
+            change(&mut c);
+            c
+        };
+        let cache = |c: &IntroSkipperConfig| detection_cache(c, Detection::Silence);
+        // silencedetect runs at a fixed duration and the minimum filters its
+        // output afterwards, so only the noise floor is baked into a row.
+        assert_ne!(
+            cache(&defaults),
+            cache(&with(|c| c.silence_detection_maximum_noise = -40))
+        );
+        assert_eq!(
+            cache(&defaults),
+            cache(&with(|c| c.silence_detection_minimum_duration = 1.0))
+        );
+        assert_ne!(
+            default_action(&defaults, AnalysisMode::Introduction),
+            default_action(
+                &with(|c| c.silence_detection_minimum_duration = 1.0),
+                AnalysisMode::Introduction
+            )
+        );
+        // BlackFrameMinimumPercentage is blackdetect's pic_th, baked into the
+        // cached intervals.
+        assert_ne!(
+            detection_cache(
+                &with(|c| c.black_frame_minimum_percentage = 85),
+                Detection::BlackInterval
+            ),
+            detection_cache(
+                &with(|c| c.black_frame_minimum_percentage = 95),
+                Detection::BlackInterval
+            )
+        );
+        assert_ne!(
+            default_action(&defaults, AnalysisMode::Credits),
+            analysis(
+                &defaults,
+                AnalysisMode::Credits,
+                AnalyzerAction::BlackFrame,
+                true
+            )
+        );
+        // The Preview hash carries the preview minimum; Credits does not.
+        let preview_minimum = with(|c| c.minimum_preview_duration = 30);
+        assert_eq!(
+            default_action(&defaults, AnalysisMode::Credits),
+            default_action(&preview_minimum, AnalysisMode::Credits)
+        );
+        assert_ne!(
+            default_action(&defaults, AnalysisMode::Preview),
+            default_action(&preview_minimum, AnalysisMode::Preview)
+        );
+        // Only the alternative analyzer reads DetectNonBlackCredits.
+        let alternative = |non_black| IntroSkipperConfig {
+            use_alternative_black_frame_analyzer: true,
+            detect_non_black_credits: non_black,
+            ..IntroSkipperConfig::default()
+        };
+        let default_analyzer = |non_black| IntroSkipperConfig {
+            detect_non_black_credits: non_black,
+            ..IntroSkipperConfig::default()
+        };
+        assert_ne!(
+            default_action(&alternative(true), AnalysisMode::Credits),
+            default_action(&alternative(false), AnalysisMode::Credits)
+        );
+        assert_eq!(
+            default_action(&default_analyzer(true), AnalysisMode::Credits),
+            default_action(&default_analyzer(false), AnalysisMode::Credits)
+        );
+    }
+
+    /// Pinned, as `6dd8c2e` (PR 965) pins upstream's: a refactor must not
+    /// change what a stored hash means. The defaults' hashes of the strings
+    /// this phase changed, computed apart from this code from the strings
+    /// (12.0's inputs plus the analyzer-set token).
+    #[test]
+    fn the_changed_default_hashes_are_pinned() {
+        let c = IntroSkipperConfig::default();
+        assert_eq!(
+            default_action(&c, AnalysisMode::Credits),
+            "58A153124FEB51D9"
+        );
+        assert_eq!(
+            default_action(&c, AnalysisMode::Preview),
+            "0161674400ACE74F"
+        );
+        assert_eq!(detection_cache(&c, Detection::Silence), "DDD7BD820C39FC7B");
+        assert_eq!(
+            detection_cache(&c, Detection::BlackInterval),
+            "9AD6DBC1FE4C9C39"
+        );
     }
 
     /// `AnalysisHash_ChangesWithChromaprintAvailability_ForChromaprintModes`

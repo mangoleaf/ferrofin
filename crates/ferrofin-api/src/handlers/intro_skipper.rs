@@ -35,10 +35,10 @@ use axum::{Json, Router};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
+use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SupportBundle};
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::{self as intro_store, StoredSegment};
+use ferrofin_traits::intro_skipper::{self as intro_store, StoredSegment, SupportBundleHost};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
@@ -763,32 +763,84 @@ async fn troubleshooting_metadata(
     Json(serde_json::json!({ "version": plugin_version(&state).await }))
 }
 
-/// `GET /IntroSkipper/SupportBundle` — a plain-text Markdown troubleshooting
-/// bundle (`TroubleshootingController.GetSupportBundle`): the versions and
-/// platform, then the analysis's own report (queue contents, warnings, the
-/// server ffmpeg's capability checks).
-async fn support_bundle(
-    State(state): State<AppState>,
-    RequireAdmin(_auth): RequireAdmin,
-) -> String {
-    let version = plugin_version(&state).await;
+/// The detection task's key (mirrors `DetectSegmentsTask` in
+/// `ferrofin-extensions`), which the bundle's last scan and scan state read.
+const DETECT_TASK_KEY: &str = "IntroSkipperDetectSegmentsTask";
+
+/// `TroubleshootingController.BuildSupportBundle`: the analysis's bundle,
+/// with the server's facts.
+async fn build_support_bundle(state: &AppState) -> SupportBundle {
     // `ApplicationVersionString`: the version `/System/Info` reports.
     let server = state
         .system
         .get_public_system_info(&ferrofin_traits::net::RequestContext::default())
         .await
+        .inspect_err(
+            |err| tracing::debug!(%err, "intro skipper: support bundle without the server version"),
+        )
         .ok()
         .and_then(|info| info.version)
-        .unwrap_or_default();
-    format!(
-        "* Jellyfin version: {server} (Ferrofin {ferrofin})\n\
-         * Plugin version: {version}\n\
-         * Runs on: {os}\n\
-         {analysis}",
-        ferrofin = ferrofin_health::RELEASE_VERSION,
-        os = state.intro_skipper_analysis.operating_system(),
-        analysis = state.intro_skipper_analysis.support_bundle().await,
-    )
+        .filter(|version| !version.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    // `Plugin.FFmpegPath`: the encoding options' `EncoderAppPathDisplay`.
+    let ffmpeg_path = state
+        .config
+        .get_encoding_options()
+        .await
+        .inspect_err(
+            |err| tracing::debug!(%err, "intro skipper: support bundle without the ffmpeg path"),
+        )
+        .ok()
+        .and_then(|options| options.encoder_app_path_display);
+    let detect_task = state
+        .tasks
+        .get_tasks()
+        .await
+        .inspect_err(
+            |err| tracing::debug!(%err, "intro skipper: support bundle without the detection task"),
+        )
+        .ok()
+        .and_then(|tasks| {
+            tasks
+                .into_iter()
+                .find(|task| task.key.as_deref() == Some(DETECT_TASK_KEY))
+        });
+    let host = SupportBundleHost {
+        jellyfin_version: format!("{server} (Ferrofin {})", ferrofin_health::RELEASE_VERSION),
+        plugin_version: plugin_version(state).await,
+        ffmpeg_path,
+        detect_task,
+    };
+    state.intro_skipper_analysis.support_bundle(host).await
+}
+
+/// `GET /IntroSkipper/SupportBundle` — the support bundle as Markdown, ready
+/// to paste into a bug report (`TroubleshootingController.GetSupportBundle`).
+async fn support_bundle(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+) -> String {
+    build_support_bundle(&state).await.markdown
+}
+
+/// `GET /IntroSkipper/SupportBundle/Json` — the support bundle as sections for
+/// the dashboard, with its Markdown
+/// (`TroubleshootingController.GetSupportBundleJson`).
+async fn support_bundle_json(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+) -> Json<SupportBundle> {
+    Json(build_support_bundle(&state).await)
+}
+
+/// `POST /IntroSkipper/Configuration/Reset` — every setting back to its
+/// default, the exclusion lists kept (`TroubleshootingController.ResetConfiguration`).
+async fn reset_configuration(
+    State(state): State<AppState>,
+    RequireAdmin(_auth): RequireAdmin,
+) -> Result<StatusCode, ApiError> {
+    state.intro_skipper_analysis.reset_configuration().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,6 +1356,11 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/IntroSkipper", get(troubleshooting_metadata))
         .route("/IntroSkipper/SupportBundle", get(support_bundle))
+        .route("/IntroSkipper/SupportBundle/Json", get(support_bundle_json))
+        .route(
+            "/IntroSkipper/Configuration/Reset",
+            post(reset_configuration),
+        )
         .route(
             "/Intros/AnalyzerActions/{SeasonId}",
             get(get_analyzer_actions),
