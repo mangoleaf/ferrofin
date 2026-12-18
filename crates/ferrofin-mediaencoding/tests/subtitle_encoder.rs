@@ -83,7 +83,7 @@ impl SubtitleIo for FakeIo {
         Ok(String::new())
     }
 
-    fn file_size(&self, path: &str) -> Option<u64> {
+    async fn file_size(&self, path: &str) -> Option<u64> {
         self.files.lock().unwrap().get(path).map(|v| v.len() as u64)
     }
 
