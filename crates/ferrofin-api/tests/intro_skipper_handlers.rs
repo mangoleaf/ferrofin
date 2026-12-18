@@ -3507,3 +3507,61 @@ async fn changes_made_while_publishing_is_off_are_published_at_once_later() {
         Vec::<Uuid>::new()
     );
 }
+
+/// Owner decision of 2026-12-18 (gl-2164): a user's erase journals every
+/// item it addresses, as 12.0's `EraseItemsAsync` does, rows deleted or not.
+/// A season erased while `UpdateMediaSegments` is off leaves an episode
+/// without a segment, whose published row of the plugin's is stale, behind
+/// until publishing is on; then the projection worker's publish removes it,
+/// and the other episode's automatic segment goes with its row.
+#[tokio::test]
+async fn a_season_erased_while_publishing_is_off_is_published_when_it_is_on() {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    // `a`: no segment, a stale published row; `b`: an analysed intro, published.
+    publish_under(&seg, None, a, MediaSegmentType::Intro, (0, 300_000_000));
+    seed(&app, b, vec![stored(b, Mode::Introduction, 10.0, 40.0)]).await;
+    ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), b)
+        .await
+        .unwrap();
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/Intros/Show/{series}/{season}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        all_published(&seg, a),
+        [(MediaSegmentType::Intro, 0, 300_000_000)]
+    );
+    assert_eq!(all_published(&seg, b).len(), 1);
+    let mut journaled = vec![a, b];
+    journaled.sort_unstable();
+    assert_eq!(
+        app.intro_skipper.projection_items(None).await.unwrap(),
+        journaled
+    );
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // What the projection worker does with each journaled item.
+    for item in app.intro_skipper.projection_items(None).await.unwrap() {
+        assert!(
+            ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), item)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(all_published(&seg, a), Vec::new());
+    assert_eq!(all_published(&seg, b), Vec::new());
+    assert_eq!(
+        app.intro_skipper.projection_items(None).await.unwrap(),
+        Vec::<Uuid>::new()
+    );
+}

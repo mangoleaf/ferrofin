@@ -1798,7 +1798,7 @@ async fn erase_items(
 ) -> Result<(), ApiError> {
     state
         .intro_skipper
-        .forget_items(ids, query.erase_tombstones != Some(false))
+        .forget_items(ids, query.erase_tombstones != Some(false), true)
         .await?;
     if query.erase_cache == Some(true) {
         state

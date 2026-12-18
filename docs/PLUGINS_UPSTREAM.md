@@ -312,8 +312,14 @@ compare with.
     item at startup, whatever its backoff, then the due ones every 10
     seconds and when the settings are saved, while `UpdateMediaSegments` is
     on and the plugin enabled. Work journaled while publishing is off carries
-    no backoff, so it is published once publishing is turned on. A re-keyed
-    item's journal moves with its rows;
+    no backoff, so it is published once publishing is turned on. A user's
+    erase (a season, a movie, Clear Excluded, a manual season scan) journals
+    every item it addresses, as 12.0 does. A changed file's prune journals
+    only the items that held a segment and reaches the same result: its scan
+    clears the item's published rows itself, every provider's
+    (`delete_segments`), so an item without a segment already serves what a
+    publish would give it, and a kept user segment is published back. A
+    re-keyed item's journal moves with its rows;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -675,16 +681,7 @@ compare with.
     once after a change when `UpdateMediaSegments` is on (12.0's analysis and
     maintenance writers leave it to the worker), so the worker publishes what
     those publishes left behind; the work each publish retires is the same.
-    An erase of items (a season, a movie, Clear Excluded, a changed file's
-    prune) journals those that held a segment, where 12.0 journals every item
-    it addresses: one without a segment has nothing to publish back, since
-    Ferrofin's scan of a changed file clears the item's published rows itself
-    and the erase routes publish their items at once, and a scan of an
-    unchanged library writes nothing. So an item without a segment whose
-    published rows are stale stays so after an erase made with
-    `UpdateMediaSegments` off, until its next publish, where 12.0 would
-    publish it when the setting is turned on. Times are Unix milliseconds,
-    not 12.0's `DateTime` text. A journaled
+    Times are Unix milliseconds, not 12.0's `DateTime` text. A journaled
     delete or marker that cannot be read (a column not of its type, an id
     that is not a GUID) is logged and dropped rather than failing the item's
     publish. The version before `0061`, running beside it in a rolling

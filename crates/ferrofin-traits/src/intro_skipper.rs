@@ -907,13 +907,17 @@ pub trait IntroSkipperStore: Send + Sync {
     /// together, so the next pass analyses them again; user-provided segments
     /// stay (12.0's `EraseItemsAsync`: the season, movie and Clear Excluded
     /// erases and a rescan erase tombstones as asked, a changed file keeps
-    /// them). The items that held a segment are journaled for publishing
-    /// (12.0 journals every addressed item). How many segments and
-    /// tombstones went.
+    /// them). With `journal_every_item` (the erases a user asks for), every
+    /// addressed item's publish is journaled, as 12.0 journals them, so a
+    /// publish brings each to what it serves; without it (a changed file's
+    /// prune, whose scan clears the item's published rows itself), only the
+    /// items that held a segment, whose kept ones are published back. How
+    /// many segments and tombstones went.
     async fn forget_items(
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError>;
 
     /// Rebuilds the segment tier as 12.0's `RebuildDatabaseAsync` restores
@@ -1920,15 +1924,20 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError> {
         let mut memory = self.lock()?;
-        // The addressed items holding a segment, as the SQLite store.
-        let held: Vec<Uuid> = memory
-            .segments
-            .iter()
-            .filter(|s| item_ids.contains(&s.item_id))
-            .map(|s| s.item_id)
-            .collect();
+        // What is journaled, as the SQLite store decides it.
+        let held: Vec<Uuid> = if journal_every_item {
+            item_ids.to_vec()
+        } else {
+            memory
+                .segments
+                .iter()
+                .filter(|s| item_ids.contains(&s.item_id))
+                .map(|s| s.item_id)
+                .collect()
+        };
         let before = memory.segments.len() + memory.tombstones.len();
         memory
             .segments

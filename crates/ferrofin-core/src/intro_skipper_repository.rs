@@ -1330,6 +1330,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError> {
         if item_ids.is_empty() {
             return Ok(0);
@@ -1338,19 +1339,23 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        // The addressed items holding a segment, deleted or kept: a kept
-        // user segment may need publishing back (a changed file's scan
-        // clears the item's published rows), and a deleted one unpublishing.
-        // 12.0 journals every addressed item; one without a segment has
-        // nothing to publish here, so it is left alone.
-        let held: Option<String> = sqlx::query_scalar(
-            r#"SELECT json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
-        )
-        .bind(&ids)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        // A user's erase journals every addressed item, rows deleted or not,
+        // as 12.0 does: only a publish heals stale published rows. A changed
+        // file's prune journals the items holding a segment, deleted or kept
+        // (a kept user segment is published back): its scan clears the
+        // item's published rows itself, so an item without one is done.
+        let held: Option<String> = if journal_every_item {
+            Some(ids.clone())
+        } else {
+            sqlx::query_scalar(
+                r#"SELECT json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments"
+                   WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
+            )
+            .bind(&ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
         let mut removed = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
@@ -2121,7 +2126,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.forget_items(&[a], true).await.unwrap(),
+            store.forget_items(&[a], true, true).await.unwrap(),
             1,
             "rows deleted"
         );
@@ -2453,7 +2458,10 @@ mod tests {
             .unwrap();
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(
-            store.forget_items(&[a, b], erase_tombstones).await.unwrap(),
+            store
+                .forget_items(&[a, b], erase_tombstones, true)
+                .await
+                .unwrap(),
             u64::from(erase_tombstones),
             "the item erase counts the tombstone it erases"
         );
@@ -3593,10 +3601,7 @@ mod tests {
         write(Credits, 30.0, 40.0, "hash").await;
         assert!(queued(&store).await.is_empty(), "a write refused whole");
 
-        // `EraseItems_JournalsEveryAddressedItem`: rows deleted or not, but
-        // only items holding a segment (an item without one has nothing to
-        // publish, and a scan's prune of an untouched library must write
-        // nothing for it).
+        // `EraseItems_JournalsEveryAddressedItem`: rows deleted or not.
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let (automatic, user, bare) = (
             Uuid::from_u128(0x11),
@@ -3613,12 +3618,20 @@ mod tests {
             .unwrap();
         clear_queue(&store).await;
         store
-            .forget_items(&[automatic, user, bare], true)
+            .forget_items(&[automatic, user, bare], true, true)
             .await
             .unwrap();
-        let mut want = vec![automatic, user];
+        let mut want = vec![automatic, user, bare];
         want.sort_unstable();
         assert_eq!(queued(&store).await, want);
+        // A changed file's prune journals the items holding a segment only:
+        // its scan clears their published rows itself.
+        clear_queue(&store).await;
+        store
+            .forget_items(&[automatic, user, bare], false, false)
+            .await
+            .unwrap();
+        assert_eq!(queued(&store).await, [user]);
 
         // `DeleteSegmentsByMode_JournalsEveryAffectedItem` and
         let store = FerrofinIntroSkipperStore::new(test_db().await);
@@ -3725,7 +3738,7 @@ mod tests {
             (read.version, read.attempts, read.next_attempt),
             (1, 0, None)
         );
-        store.forget_items(&[item], true).await.unwrap();
+        store.forget_items(&[item], true, true).await.unwrap();
         assert!(
             !store
                 .complete_projection(item, read.version, &read.operations)
@@ -3759,7 +3772,7 @@ mod tests {
         assert_eq!(store.projection_items(Some(5_000)).await.unwrap(), [item]);
         assert_eq!(store.projection_items(None).await.unwrap(), [item]);
 
-        store.forget_items(&[item], true).await.unwrap();
+        store.forget_items(&[item], true, true).await.unwrap();
         let superseded = store.projection_work(item).await.unwrap().unwrap();
         assert_eq!(
             (
