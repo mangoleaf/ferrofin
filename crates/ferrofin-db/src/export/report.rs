@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 23] = [
+const TABLE_NOTES: [(&str, &str); 25] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -19,6 +19,14 @@ const TABLE_NOTES: [(&str, &str); 23] = [
     (
         "FerrofinIntroSkipperDisabledEpisodes",
         "the episodes Intro Skipper was told to skip",
+    ),
+    (
+        "FerrofinIntroSkipperProjectionOperations",
+        "the deletes of published media segments Intro Skipper still owed: another provider's segment deleted in its segment editor while publishing was off or failing stays in Jellyfin's MediaSegments",
+    ),
+    (
+        "FerrofinIntroSkipperProjectionQueue",
+        "the items whose Intro Skipper segments were not yet published; Jellyfin's MediaSegments keeps what was last published, until Jellyfin's Intro Skipper plugin publishes them again",
     ),
     (
         "FerrofinIntroSkipperSeasonOverrides",
