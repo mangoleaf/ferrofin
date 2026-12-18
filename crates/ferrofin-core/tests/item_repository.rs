@@ -135,12 +135,10 @@ async fn plan(db: &Database, sql: &str) -> String {
         .join(" | ")
 }
 
-/// Execute the old full-row projection using the unchanged ID-query builder.
+/// Today's full-row page: the ids statement, which neither the movie keys
+/// page nor the ungrouped keys page changes, with the full-row projection.
 /// This keeps the oracle's predicates, grouping, ordering and binds identical.
-async fn movie_page_before_hydration_change(
-    db: &Database,
-    filter: &InternalItemsQuery,
-) -> Vec<BaseItemEntity> {
+async fn full_row_page(db: &Database, filter: &InternalItemsQuery) -> Vec<BaseItemEntity> {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::Execute as _;
 
@@ -154,7 +152,7 @@ async fn movie_page_before_hydration_change(
     sqlx::query_as_with(sqlx::AssertSqlSafe(sql), args)
         .fetch_all(db.pool())
         .await
-        .expect("original movie page")
+        .expect("full-row page")
 }
 
 async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
@@ -269,7 +267,7 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
             include_owned_items,
             ..base.clone()
         };
-        let all = movie_page_before_hydration_change(&db, &unpaged).await;
+        let all = full_row_page(&db, &unpaged).await;
         if unpaged.years.is_empty() {
             assert_eq!(
                 all.len(),
@@ -294,7 +292,7 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
                     start_index: Some(offset),
                     ..unpaged.clone()
                 };
-                let expected = movie_page_before_hydration_change(&db, &filter).await;
+                let expected = full_row_page(&db, &filter).await;
                 let actual = repository.get_items(&filter).await.expect("page");
                 assert_eq!(actual.items, expected, "limit={limit}, offset={offset}");
                 assert_eq!(
@@ -317,7 +315,7 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
             .await
             .expect("name page")
             .items,
-        movie_page_before_hydration_change(&db, &by_name).await,
+        full_row_page(&db, &by_name).await,
     );
 }
 
@@ -369,6 +367,143 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
         !hydration.contains("SCAN bi"),
         "must not scan full library: {plan}"
     );
+}
+
+/// An ungrouped page sorts its rows' keys, then reads the page's rows by
+/// rowid (gl-2152). Rows that tie on every sort key must come back in the
+/// order today's full-row page gives them: the order of the index that drives
+/// it. Here that is `IX_BaseItems_Type_TopParentId_StartDate`, and `StartDate`
+/// runs against the insertion order, so a page driven by another index (or
+/// read in rowid order) would turn the ties around. A one-column keys select
+/// is driven by `IX_BaseItems_TopParentId_IsFolder_IsVirtualItem_DateCreated`
+/// when the page filters `IsFolder` in one library, which is why the keys
+/// select is as wide as `bi.*`. Every page, at every boundary, and its total
+/// match today's statement.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // the fixture, then the matrix of pages
+async fn a_keys_page_keeps_rows_ties_and_totals() {
+    let db = fresh_db().await;
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0x2150)).await;
+    let (library, other_library) = (Uuid::from_u128(0x2151), Uuid::from_u128(0x2152));
+    let mut rows = vec![
+        item(library, BaseItemKind::CollectionFolder, "Music"),
+        item(other_library, BaseItemKind::CollectionFolder, "Other"),
+    ];
+    for n in 0_u128..30 {
+        let mut row = item(
+            Uuid::from_u128(0x2200 + (n * 7) % 30),
+            BaseItemKind::Audio,
+            "Same",
+        );
+        row.album = Some(if n % 3 == 0 { "B" } else { "A" }.to_owned());
+        row.sort_name = Some(if n % 4 == 0 { "other" } else { "same" }.to_owned());
+        let epoch = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        row.date_created = Some(epoch);
+        let n_days = i64::try_from(n).expect("n");
+        row.start_date = Some(epoch + chrono::Duration::days(100 - n_days));
+        row.top_parent_id = Some(
+            if n % 5 == 0 { other_library } else { library }
+                .to_string()
+                .to_uppercase(),
+        );
+        row.overview = Some(format!("Full payload for {n}: {}", "x".repeat(2048)));
+        rows.push(row);
+    }
+    for row in &mut rows {
+        row.id = row.id.to_uppercase();
+    }
+    persist.save_items(&rows).await.expect("save");
+    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
+        .bind(Uuid::from_u128(0x2203).to_string().to_uppercase())
+        .bind(type_name(BaseItemKind::Audio))
+        .execute(db.writer())
+        .await
+        .expect("nullable sort keys");
+    let repository = repo(&db);
+    let (asc, desc) = (SortOrder::Ascending, SortOrder::Descending);
+    // The fixture turns ties around only under this index. (The driving
+    // index also follows the `LIMIT` literal.)
+    for (top_parent_ids, is_folder, limit) in [
+        (vec![library, other_library], None, 4),
+        (vec![library], Some(false), 100),
+    ] {
+        let filter = InternalItemsQuery {
+            recursive: true,
+            top_parent_ids,
+            is_folder,
+            include_item_types: vec![BaseItemKind::Audio],
+            order_by: vec![(ItemSortBy::SortName, desc)],
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let plan = plan_rows(
+            &db,
+            &filter,
+            ferrofin_core::translate_query::QueryShape::FullRows,
+        )
+        .await;
+        assert!(
+            plan.iter()
+                .any(|(_, _, detail)| detail.contains("IX_BaseItems_Type_TopParentId_StartDate")),
+            "{plan:?}"
+        );
+    }
+    let orders = [
+        vec![],
+        vec![(ItemSortBy::SortName, asc)],
+        vec![(ItemSortBy::SortName, desc)],
+        vec![(ItemSortBy::Name, asc)],
+        vec![(ItemSortBy::Album, asc), (ItemSortBy::SortName, asc)],
+        vec![(ItemSortBy::Album, desc), (ItemSortBy::SortName, asc)],
+        vec![(ItemSortBy::DateCreated, desc)],
+        vec![(ItemSortBy::StartDate, asc)],
+    ];
+    let mut pages = 0;
+    for order_by in orders {
+        for top_parent_ids in [vec![library], vec![library, other_library]] {
+            for (user, is_folder) in [
+                (None, None),
+                (Some(Arc::new(user.clone())), None),
+                (None, Some(false)),
+            ] {
+                let unpaged = InternalItemsQuery {
+                    user,
+                    recursive: true,
+                    top_parent_ids: top_parent_ids.clone(),
+                    is_folder,
+                    include_item_types: vec![BaseItemKind::Audio],
+                    order_by: order_by.clone(),
+                    enable_total_record_count: true,
+                    ..Default::default()
+                };
+                let all = full_row_page(&db, &unpaged).await;
+                assert_eq!(all.len(), if top_parent_ids.len() == 1 { 24 } else { 30 });
+                for limit in [1, 4, 7, 100] {
+                    for offset in [0, 3, 7, 21, 29, 40] {
+                        let filter = InternalItemsQuery {
+                            limit: Some(limit),
+                            start_index: Some(offset),
+                            ..unpaged.clone()
+                        };
+                        let expected = full_row_page(&db, &filter).await;
+                        let page = repository.get_items(&filter).await.expect("page");
+                        assert_eq!(
+                            page.items, expected,
+                            "{order_by:?} in {top_parent_ids:?}, folders {is_folder:?}, \
+                             limit={limit}, offset={offset}"
+                        );
+                        assert_eq!(
+                            page.total_record_count,
+                            i32::try_from(all.len()).expect("count")
+                        );
+                        pages += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(pages, 8 * 2 * 3 * 4 * 6);
 }
 
 /// The grouped browse picks one row per `PresentationUniqueKey` in a subquery
@@ -424,6 +559,410 @@ async fn grouped_browse_plan_computes_representatives_once() {
         !grouping.contains("SCAN bi"),
         "must not scan the library: {plan}"
     );
+}
+
+/// A library of movies and episodes for the grouped pages that carry their
+/// own total: rows that tie on every sort key (inserted against id order, so
+/// a change of driving order shows), a primary and its alternate sharing a
+/// key in each kind, two rows with no key, which group as one, and a box set
+/// outside the library that collapses two of the movies.
+async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
+    let db = fresh_db().await;
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xE00)).await;
+    let library = Uuid::from_u128(0xE01);
+    let id = |n: u128| Uuid::from_u128(0xE00 + n);
+    let upper = |id: Uuid| id.to_string().to_uppercase();
+    let at = |day: i64| chrono::DateTime::from_timestamp(1_700_000_000 + day * 86_400, 0);
+    let mut rows = vec![item(library, BaseItemKind::CollectionFolder, "Mixed")];
+    for n in (1_u128..=2).rev() {
+        let mut series = item(id(0x10 + n), BaseItemKind::Series, "Show");
+        series.is_folder = true;
+        series.presentation_unique_key = Some(format!("series-{n}"));
+        series.date_created = at(5);
+        rows.push(series);
+    }
+    for n in (1_u128..=10).rev() {
+        let mut movie = item(
+            id(0x20 + n),
+            BaseItemKind::Movie,
+            &format!("Movie {}", n % 3),
+        );
+        movie.presentation_unique_key = (n < 9).then(|| format!("movie-{n}"));
+        movie.date_created = at(i64::try_from(n % 4).expect("day"));
+        movie.production_year = Some(2000);
+        rows.push(movie);
+    }
+    for n in (1_u128..=8).rev() {
+        let series = 0x10 + 1 + n % 2;
+        let mut episode = item(
+            id(0x40 + n),
+            BaseItemKind::Episode,
+            &format!("Episode {}", n / 4),
+        );
+        episode.presentation_unique_key = Some(format!("episode-{n}"));
+        episode.series_id = Some(upper(id(series)));
+        episode.series_name = Some(format!("Show {}", series - 0x10));
+        episode.date_created = at(i64::try_from(n % 3).expect("day"));
+        rows.push(episode);
+    }
+    // The alternates: a newer copy of a movie and of an episode under the
+    // same key. The default browse hides each behind its primary; with owned
+    // items included, a year filter can leave the movie's alternate alone.
+    let mut alternate = item(id(0x60), BaseItemKind::Movie, "Movie 1");
+    alternate.presentation_unique_key = Some("movie-1".to_owned());
+    alternate.primary_version_id = Some(upper(id(0x21)));
+    alternate.date_created = at(9);
+    alternate.production_year = Some(1999);
+    rows.push(alternate);
+    let mut alternate = item(id(0x61), BaseItemKind::Episode, "Episode 0");
+    alternate.presentation_unique_key = Some("episode-1".to_owned());
+    alternate.primary_version_id = Some(upper(id(0x41)));
+    alternate.date_created = at(9);
+    rows.push(alternate);
+    for row in &mut rows {
+        row.id = row.id.to_uppercase();
+        if row.type_ != type_name(BaseItemKind::CollectionFolder) {
+            row.top_parent_id = Some(upper(library));
+        }
+    }
+    let mut box_set = item(id(0x70), BaseItemKind::BoxSet, "Movie set");
+    box_set.is_folder = true;
+    box_set.presentation_unique_key = Some("box-set".to_owned());
+    box_set.date_created = at(2);
+    box_set.id = upper(id(0x70));
+    rows.push(box_set);
+    persist.save_items(&rows).await.expect("save");
+    for (order, member) in [id(0x23), id(0x24)].into_iter().enumerate() {
+        sqlx::query(
+            r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
+               VALUES (?, ?, 0, ?)"#,
+        )
+        .bind(upper(id(0x70)))
+        .bind(upper(member))
+        .bind(i64::try_from(order).expect("order"))
+        .execute(db.writer())
+        .await
+        .expect("box set member");
+    }
+    // The writer fills a missing key; a guide airing has none.
+    sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" IN (?, ?)"#)
+        .bind(upper(id(0x29)))
+        .bind(upper(id(0x2A)))
+        .execute(db.writer())
+        .await
+        .expect("keyless rows");
+    let base = InternalItemsQuery {
+        user: Some(Arc::new(user)),
+        recursive: true,
+        top_parent_ids: vec![library],
+        enable_total_record_count: true,
+        ..Default::default()
+    };
+    (db, base)
+}
+
+/// The grouped pages of [`grouped_page_fixture`], in orders other than the
+/// movies' default one (`movie_page_hydration_preserves_versions_filters_ties_and_totals`).
+fn grouped_pages(base: &InternalItemsQuery) -> Vec<InternalItemsQuery> {
+    let newest = vec![(ItemSortBy::DateCreated, SortOrder::Descending)];
+    vec![
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            order_by: newest.clone(),
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Episode],
+            order_by: vec![
+                (ItemSortBy::SeriesSortName, SortOrder::Ascending),
+                (ItemSortBy::SortName, SortOrder::Ascending),
+            ],
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Episode],
+            order_by: newest.clone(),
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Series],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Descending)],
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            order_by: newest.clone(),
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            include_owned_items: true,
+            years: vec![1999],
+            order_by: newest.clone(),
+            ..base.clone()
+        },
+        // jellyfin-web's shows tab, and the orders with SQL of their own.
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Series],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Series],
+            order_by: vec![(ItemSortBy::SeriesDatePlayed, SortOrder::Descending)],
+            ..base.clone()
+        },
+        InternalItemsQuery {
+            search_term: Some("Movie".to_owned()),
+            order_by: newest,
+            ..base.clone()
+        },
+    ]
+}
+
+/// The box-set collapses of [`grouped_page_fixture`]: grouped, with the
+/// movies collapsed (and a letter range, which the collapsed rows pass
+/// through), every linked kind collapsed, and ungrouped.
+fn collapsed_pages(base: &InternalItemsQuery) -> Vec<InternalItemsQuery> {
+    let collapsed = InternalItemsQuery {
+        include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Series],
+        collapse_box_set_items: Some(true),
+        collapse_box_set_item_types: vec![BaseItemKind::Movie],
+        order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+        ..base.clone()
+    };
+    vec![
+        collapsed.clone(),
+        InternalItemsQuery {
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            name_starts_with_or_greater: Some("Movie 1".to_owned()),
+            ..collapsed.clone()
+        },
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            collapse_box_set_item_types: Vec::new(),
+            ..collapsed.clone()
+        },
+        InternalItemsQuery {
+            group_by_presentation_unique_key: false,
+            ..collapsed
+        },
+    ]
+}
+
+/// A grouped page in any order, and a box-set collapse, carry their own
+/// total, as the movies' default page does: `get_items` groups the library
+/// once and sends no count statement (gl-2153).
+#[tokio::test]
+async fn a_grouped_page_and_its_total_are_one_statement() {
+    sql_statements::record_statements();
+    let (db, base) = grouped_page_fixture().await;
+    let repository = repo(&db);
+    for filter in grouped_pages(&base)
+        .into_iter()
+        .chain(collapsed_pages(&base))
+    {
+        let filter = InternalItemsQuery {
+            limit: Some(1),
+            ..filter
+        };
+        let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
+        let page = page.expect("page");
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+            "no count statement: {statements:#?}"
+        );
+        assert_eq!(page.items.len(), 1, "{statements:#?}");
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|statement| {
+                    statement.contains("page_reps") || statement.contains("collapsed_ids")
+                })
+                .count(),
+            1,
+            "{statements:#?}"
+        );
+    }
+}
+
+/// The rows and the total of a counted grouped page are those of the page
+/// statement and of the count statement it replaces, at every limit and
+/// offset: rows that tie keep their order, the empty page past the end still
+/// counts, and an uncounted or unpaged request answers the page's length.
+#[tokio::test]
+async fn a_grouped_page_carries_the_total_its_count_reported() {
+    use ferrofin_core::translate_query::{QueryShape, build_query};
+
+    let (db, base) = grouped_page_fixture().await;
+    let repository = repo(&db);
+    for grouped in grouped_pages(&base)
+        .into_iter()
+        .chain(collapsed_pages(&base))
+    {
+        let all: i64 = build_query(&grouped, QueryShape::GroupedCount)
+            .build_query_scalar()
+            .fetch_one(db.pool())
+            .await
+            .expect("count");
+        assert!(all > 0, "{grouped:?}");
+        if grouped.collapse_box_set_items == Some(true) {
+            let rows: Vec<BaseItemEntity> = build_query(&grouped, QueryShape::FullRows)
+                .build_query_as()
+                .fetch_all(db.pool())
+                .await
+                .expect("collapsed rows");
+            assert!(
+                rows.iter()
+                    .any(|row| row.type_ == type_name(BaseItemKind::BoxSet)),
+                "the set replaces its movies: {grouped:?}"
+            );
+        }
+        for enable_total_record_count in [true, false] {
+            for limit in [None, Some(-1), Some(0), Some(1), Some(3), Some(100)] {
+                for offset in [0, 1, 4, 50] {
+                    let filter = InternalItemsQuery {
+                        enable_total_record_count,
+                        limit,
+                        start_index: Some(offset),
+                        ..grouped.clone()
+                    };
+                    let expected: Vec<BaseItemEntity> = build_query(&filter, QueryShape::FullRows)
+                        .build_query_as()
+                        .fetch_all(db.pool())
+                        .await
+                        .expect("page");
+                    let page = repository.get_items(&filter).await.expect("get_items");
+                    let context = format!("{filter:?}");
+                    assert_eq!(page.items, expected, "{context}");
+                    let counted = enable_total_record_count && (limit.is_some() || offset > 0);
+                    let total = if counted {
+                        all
+                    } else {
+                        i64::try_from(expected.len()).expect("length")
+                    };
+                    assert_eq!(i64::from(page.total_record_count), total, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// `EXPLAIN QUERY PLAN` for `filter` in `shape`, as `(id, parent, detail)`.
+async fn plan_rows(
+    db: &Database,
+    filter: &InternalItemsQuery,
+    shape: ferrofin_core::translate_query::QueryShape,
+) -> Vec<(i64, i64, String)> {
+    use sqlx::{Execute as _, Row as _};
+
+    let mut builder = ferrofin_core::translate_query::build_query(filter, shape);
+    let mut query = builder.build();
+    let args = query.take_arguments().expect("arguments").expect("binds");
+    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        .fetch_all(db.pool())
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| (row.get("id"), row.get("parent"), row.get("detail")))
+        .collect()
+}
+
+/// A counted grouped page lists its groups once, for its rows and for its
+/// total, and reads its rows as the uncounted page does: the plan of
+/// `QueryShape::CountedRows` is that of `QueryShape::FullRows` with the
+/// grouping materialized instead of run as a co-routine, and one more scan of
+/// it for the total. So the driving loop, and the order in which rows that
+/// tie reach the sort, are the page's. A box-set collapse already
+/// materializes its collapsed rows, and its total scans them a second time.
+#[tokio::test]
+async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
+    use ferrofin_core::translate_query::QueryShape;
+
+    let (db, base) = grouped_page_fixture().await;
+    let mut filters = grouped_pages(&base);
+    for filter in grouped_pages(&base) {
+        // A season's episodes, a search, a person and a played-state sort.
+        filters.push(InternalItemsQuery {
+            recursive: false,
+            top_parent_ids: Vec::new(),
+            parent_id: Uuid::from_u128(0xE05),
+            ..filter.clone()
+        });
+        filters.push(InternalItemsQuery {
+            search_term: Some("Movie".to_owned()),
+            ..filter.clone()
+        });
+        filters.push(InternalItemsQuery {
+            person: Some("Chris Maker".to_owned()),
+            ..filter.clone()
+        });
+        filters.push(InternalItemsQuery {
+            order_by: vec![(ItemSortBy::PlayCount, SortOrder::Descending)],
+            ..filter
+        });
+    }
+    filters.extend(collapsed_pages(&base));
+    // Each line as `<depth> <detail>`, numbered subqueries unnumbered and the
+    // grouping named alike in both forms, without the subtree of `skip`.
+    let numbers = regex::Regex::new(r"(subquery-|SUBQUERY )\d+").expect("regex");
+    let lines = |rows: &[(i64, i64, String)], skip: Option<i64>| {
+        let mut depth = std::collections::HashMap::from([(0_i64, 0_usize)]);
+        let mut skipped = std::collections::HashSet::new();
+        let mut lines = Vec::new();
+        for (id, parent, detail) in rows {
+            let level = depth.get(parent).copied().unwrap_or(0) + 1;
+            depth.insert(*id, level);
+            if skip == Some(*id) || skipped.contains(parent) {
+                skipped.insert(*id);
+                continue;
+            }
+            let detail = numbers
+                .replace_all(detail, "${1}N")
+                .replace("CO-ROUTINE (subquery-N)", "GROUPS")
+                .replace("MATERIALIZE page_reps", "GROUPS")
+                .replace("SCAN (subquery-N)", "SCAN GROUPS")
+                .replace("SCAN page_reps", "SCAN GROUPS");
+            lines.push(format!("{level} {detail}"));
+        }
+        lines
+    };
+    for filter in filters {
+        let filter = InternalItemsQuery {
+            limit: Some(100),
+            ..filter
+        };
+        let page = plan_rows(&db, &filter, QueryShape::FullRows).await;
+        let counted = plan_rows(&db, &filter, QueryShape::CountedRows).await;
+        let details: Vec<&str> = counted.iter().map(|(_, _, d)| d.as_str()).collect();
+        let lines_of = |line: &str| details.iter().filter(|d| **d == line).count();
+        let (grouped, read) = if filter.collapse_box_set_items == Some(true) {
+            assert_eq!(lines_of("MATERIALIZE candidate_ids"), 1, "{details:#?}");
+            ("MATERIALIZE collapsed_ids", "SCAN collapsed_ids")
+        } else {
+            ("MATERIALIZE page_reps", "SCAN page_reps")
+        };
+        assert_eq!(lines_of(grouped), 1, "grouped once: {details:#?}");
+        assert_eq!(
+            lines_of(read),
+            2,
+            "read by the page and by its total: {details:#?}"
+        );
+        // The total: one scalar subquery of the statement itself.
+        let total = counted
+            .iter()
+            .find(|(_, parent, detail)| *parent == 0 && detail.starts_with("SCALAR SUBQUERY"))
+            .map(|(id, _, _)| *id);
+        assert!(total.is_some(), "{details:#?}");
+        assert_eq!(lines(&counted, total), lines(&page, None), "{filter:?}");
+    }
 }
 
 /// `Person` and `PersonIds` (movie recommendations' "directed by" and

@@ -152,6 +152,15 @@ pub const REMOVED_SETTINGS: [&str; 3] = [
     "UseAlternativeBlackFrameAnalyzer",
 ];
 
+/// The Intro Skipper's configuration document read as `T`, or why it cannot
+/// be, naming the setting (`IntroStartOffset: invalid type: …`).
+pub(crate) fn read_config<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut document = serde_json::Deserializer::from_slice(bytes);
+    let config = serde_path_to_error::deserialize(&mut document).map_err(|e| e.to_string())?;
+    document.end().map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
 /// `PluginConfiguration.UpgradeLegacyDefaults`, as the read view of the
 /// stored settings: a chapter pattern still at a default an earlier release
 /// saved reads as the current default; one the user edited is kept; and
@@ -1739,17 +1748,28 @@ impl DetectSegmentsTask {
     }
 
     /// The configuration: cached after the first read, until the next save
-    /// (`plugin_configuration_changed`); defaults when unreadable, which are
-    /// not cached, so a transient failure does not hide the saved settings.
+    /// (`plugin_configuration_changed`); defaults when it cannot be read,
+    /// which are not cached, so a transient failure does not hide the saved
+    /// settings. A stored document its type cannot read is the defaults until
+    /// the next save, with a warning naming the setting ([`read_config`]).
     async fn load_config(&self) -> Arc<IntroSkipperConfig> {
         let mut cached = self.runtime.config.lock().await;
         if let Some(config) = &*cached {
             return Arc::clone(config);
         }
-        let Ok(bytes) = self.plugins.get_plugin_configuration(EXTENSION_ID).await else {
-            return Arc::new(IntroSkipperConfig::default());
+        let bytes = match self.plugins.get_plugin_configuration(EXTENSION_ID).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // Not cached, so it repeats on every read: `debug` (LOGGING.md §1).
+                tracing::debug!(error = %e, "Intro Skipper configuration not read; using the defaults");
+                return Arc::new(IntroSkipperConfig::default());
+            }
         };
-        let config = Arc::new(serde_json::from_slice(&bytes).unwrap_or_default());
+        let config = Arc::new(read_config(&bytes).unwrap_or_else(|e| {
+            // Cached until the next save, so this warns once per save.
+            tracing::warn!(error = %e, "Intro Skipper configuration unusable; analysing with the defaults");
+            IntroSkipperConfig::default()
+        }));
         *cached = Some(Arc::clone(&config));
         config
     }
@@ -6753,6 +6773,33 @@ mod tests {
     async fn a_malformed_stored_config_falls_back_to_defaults() {
         let h = harness(&TWO_EPISODES, true, "not json", true).await;
         assert_eq!(h.task.load_config().await.analysis_percent, 25);
+    }
+
+    /// A stored member its type cannot read (a fractional offset, which
+    /// v1.6.0 and v1.6.1 saved for an `int`, gl-2159) leaves the analysis on
+    /// the defaults, so that is warned about, once until the next save.
+    #[tokio::test]
+    async fn an_unreadable_stored_config_is_warned_about_once() {
+        let h = harness(
+            &TWO_EPISODES,
+            true,
+            r#"{"IntroStartOffset":1.5,"AnalysisPercent":10}"#,
+            true,
+        )
+        .await;
+        let logs = crate::tests::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        assert_eq!(h.task.load_config().await.analysis_percent, 25);
+        h.task.load_config().await;
+        let text = logs.text();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{text}");
+        assert!(warned[0].contains("IntroStartOffset"), "{text}");
     }
 
     #[tokio::test]
