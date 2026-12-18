@@ -1,0 +1,13 @@
+-- 0062: add SubtitleFileVersions to FerrofinIntroSkipperSeasonStates, the version of the subtitle sidecars each episode's subtitle detection last read.
+--
+-- Port of intro-skipper 12.0's `SubtitleFileVersion` (`a83b385` PR 1078): while a Recap or Preview
+-- mode detects from subtitles, each episode it records carries the version of the text sidecars it
+-- read (their names, lengths and write times), so adding, rewriting or removing one reruns that
+-- mode's subtitle detection for that episode. Ferrofin records a season's analysis per mode, so the
+-- versions sit on the season state, a JSON object from lowercase hyphenated episode ids to versions;
+-- an episode without a sidecar has none.
+--
+-- Additive, for the previous version running beside this one: it never reads or writes the column,
+-- and its writes leave it as they find it. An episode it analyses keeps the version recorded before,
+-- so this version reruns subtitle detection for it once when a sidecar changed in between.
+ALTER TABLE "FerrofinIntroSkipperSeasonStates" ADD COLUMN "SubtitleFileVersions" TEXT NOT NULL DEFAULT '{}';

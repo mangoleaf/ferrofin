@@ -39,13 +39,13 @@ use uuid::Uuid;
 use super::audio_stream::AudioStreamSelection;
 use super::config_hash::SeasonInputs;
 use super::queue::{Category, Queue, QueuedEpisode};
-use super::subtitle_analyzer::SubtitleOutcome;
+use super::subtitle_analyzer::{FolderListings, SubtitleOutcome};
 use super::{
     DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer, config_hash, credits_combiner,
-    preview_deriver,
+    preview_deriver, subtitle_analyzer,
 };
 use crate::ffmpeg::ProcessError;
-use crate::ffmpeg::subtitles::SubtitleStreamListing;
+use crate::ffmpeg::subtitles::{Languages, SubtitleStreamListing};
 use crate::fingerprint::Fingerprinter;
 
 /// One millisecond, the helpers' float tolerance (`TimeAdjustmentHelper.Epsilon`).
@@ -113,6 +113,14 @@ pub(super) struct Item {
     /// The embedded subtitle streams, listed once per pass for both modes
     /// (`EpisodeProbeMemo`); a failed listing is not kept.
     pub(super) subtitle_streams: Option<SubtitleStreamListing>,
+    /// The modes where only what subtitle detection reads changed since the
+    /// item was analysed (`MarkSubtitleOnlyReanalysis`): its result stands
+    /// while subtitle detection alone runs again.
+    subtitle_only: [bool; 5],
+    /// The version of the sidecars subtitle detection reads
+    /// (`SubtitleFileVersion`), read by the verification while a mode of the
+    /// pass detects from subtitles; `None` without one.
+    pub(super) subtitle_file_version: Option<i64>,
 }
 
 impl Item {
@@ -126,6 +134,27 @@ impl Item {
             chapters_read: false,
             subtitle_outcomes: [SubtitleOutcome::None; 5],
             subtitle_streams: None,
+            subtitle_only: [false; 5],
+            subtitle_file_version: None,
+        }
+    }
+
+    /// `MarkSubtitleOnlyReanalysis`.
+    pub(super) fn mark_subtitle_only(&mut self, mode: Mode) {
+        if let Some(i) = slot(mode) {
+            self.subtitle_only[i] = true;
+        }
+    }
+
+    /// `NeedsSubtitleOnlyReanalysis`.
+    pub(super) fn subtitle_only(&self, mode: Mode) -> bool {
+        slot(mode).is_some_and(|i| self.subtitle_only[i])
+    }
+
+    /// `ClearSubtitleOnlyReanalysis`: the item runs the full chain.
+    pub(super) fn clear_subtitle_only(&mut self, mode: Mode) {
+        if let Some(i) = slot(mode) {
+            self.subtitle_only[i] = false;
         }
     }
 
@@ -164,12 +193,14 @@ impl Item {
         &self.config_hash
     }
 
-    /// `NeedsAnalysis`: neither analysed nor user-provided.
+    /// `NeedsAnalysis`: neither analysed nor user-provided. Nor settled by
+    /// the subtitle-only rerun ([`Self::subtitle_only`], `NoSegments` or
+    /// failed): upstream runs the chain over the other items only
+    /// (`conventionalItems`), so no analyzer of it takes this one.
     pub(super) fn needs_analysis(&self, mode: Mode) -> bool {
-        !matches!(
-            self.get(mode),
-            EpisodeState::Analyzed | EpisodeState::UserProvided
-        )
+        let state = self.get(mode);
+        !matches!(state, EpisodeState::Analyzed | EpisodeState::UserProvided)
+            && !(self.subtitle_only(mode) && state != EpisodeState::NotAnalyzed)
     }
 
     /// `GetFingerprintRange`: the intro window for intros and recaps, the
@@ -391,6 +422,9 @@ struct ModeCheck {
     /// chapter source check re-stamps it with this one or reopens it
     /// (`ChapterSourceCheck`, fe9e4dc PR 1093).
     source_check: Option<String>,
+    /// A Recap or Preview hash that still has the current configuration in
+    /// everything but the subtitle settings (`IsConventionalHashCurrent`).
+    conventional_current: bool,
 }
 
 impl ModeCheck {
@@ -398,6 +432,12 @@ impl ModeCheck {
     /// the other chapter source's), or its result is kept.
     fn matches(&self) -> bool {
         self.reason == Reason::None
+    }
+
+    /// Only the subtitle settings changed (`RecordVerdict.SubtitleOnly`):
+    /// the mode's items rerun subtitle detection alone.
+    fn subtitle_only(&self) -> bool {
+        !self.matches() && self.conventional_current
     }
 }
 
@@ -484,6 +524,14 @@ fn check_mode(
         (Some(_), false) => Reason::ConfigHashChanged,
         (Some(_), true) => Reason::None,
     };
+    // With the same Chromaprint-availability fallback as the current hash.
+    let conventional_of = |available| config_hash::conventional(c, mode, action, available, season);
+    let conventional_current = matches!(mode, Mode::Recap | Mode::Preview)
+        && stored.is_some_and(|stored| {
+            config_hash::is_subtitle_only_hash_change(stored, &conventional_of(ffmpeg_valid))
+                || (!ffmpeg_valid
+                    && config_hash::is_subtitle_only_hash_change(stored, &conventional_of(true)))
+        });
     ModeCheck {
         reason,
         action,
@@ -493,6 +541,7 @@ fn check_mode(
         kept,
         confirm: confirm.filter(|confirm| stored_keep != Some(confirm.as_str())),
         source_check,
+        conventional_current,
     }
 }
 
@@ -521,7 +570,7 @@ fn record_hash(check: &ModeCheck, items: &[Item], mode: Mode, current: &str) -> 
 fn log_reasons(
     items: &[Item],
     modes: &[Mode],
-    checks: &HashMap<Mode, ModeCheck>,
+    (checks, sidecars_changed): (&HashMap<Mode, ModeCheck>, &HashSet<Mode>),
     ffmpeg_valid: bool,
     c: &IntroSkipperConfig,
 ) {
@@ -551,6 +600,15 @@ fn log_reasons(
             continue;
         }
         match check.reason {
+            Reason::None if sidecars_changed.contains(&mode) => tracing::info!(
+                ?mode,
+                pending,
+                total,
+                series_name,
+                season_number,
+                %season_id,
+                "intro skipper: queuing a season for analysis: subtitle files changed since analysis"
+            ),
             Reason::ConfigHashChanged => tracing::info!(
                 ?mode,
                 pending,
@@ -632,7 +690,52 @@ fn derive_states(
         {
             item.set(mode, EpisodeState::Analyzed);
         }
+        // `Classify`: a recorded item (listed) whose hash changed only in its
+        // subtitle settings reruns subtitle detection alone.
+        if check.is_some_and(ModeCheck::subtitle_only)
+            && item.get(mode) == EpisodeState::NotAnalyzed
+            && listed()
+        {
+            item.mark_subtitle_only(mode);
+        }
     }
+}
+
+/// `QueueVerifier.ClassifyFileVersion` for the `active` modes (Recap and
+/// Preview detecting from subtitles): a recorded item (listed) whose sidecar
+/// version is not the one recorded with the mode reopens it, unless a user's
+/// segment holds it; for subtitle detection alone while the mode's hash has
+/// the current configuration in everything but the subtitle settings, for
+/// its full chain otherwise. Ferrofin records no media version, so nothing
+/// here resets a replaced file (the scan's prune does), and a recorded
+/// item's media counts as confirmed. The settled modes it reopened.
+fn classify_sidecars(
+    item: &mut Item,
+    active: &[Mode],
+    states: &HashMap<Mode, SeasonState>,
+    checks: &HashMap<Mode, ModeCheck>,
+) -> Vec<Mode> {
+    let id = item.entry.episode_id;
+    let mut reopened = Vec::new();
+    for &mode in active {
+        let (Some(state), Some(check)) = (states.get(&mode), checks.get(&mode)) else {
+            continue;
+        };
+        if !state.episode_ids.contains(&id)
+            || state.subtitle_file_versions.get(&id).copied() == item.subtitle_file_version
+            || item.get(mode) == EpisodeState::UserProvided
+        {
+            continue;
+        }
+        if item.get(mode) != EpisodeState::NotAnalyzed {
+            reopened.push(mode);
+        }
+        item.set(mode, EpisodeState::NotAnalyzed);
+        if check.conventional_current {
+            item.mark_subtitle_only(mode);
+        }
+    }
+    reopened
 }
 
 /// The season's hash inputs as `AnalyzeSeasonAsync` sets them on its
@@ -1658,6 +1761,7 @@ impl DetectSegmentsTask {
                     for mode in &reset {
                         if item.get(*mode) != EpisodeState::UserProvided {
                             item.set(*mode, EpisodeState::NotAnalyzed);
+                            item.clear_subtitle_only(*mode);
                         }
                     }
                 }
@@ -1883,11 +1987,23 @@ impl DetectSegmentsTask {
                 item
             })
             .collect();
-        // gl-1326: with no mode left to analyse, no chapter source check and
-        // no settled reanalysis, the season's pass uses no item, so which
-        // files exist changes nothing; skip the `stat` per file a network
-        // library pays for.
+        // The modes detecting from subtitles, whose sidecars each item's
+        // verification reads (`SubtitleFileVersion`).
+        let active: Vec<Mode> = modes
+            .iter()
+            .copied()
+            .filter(|&mode| {
+                config
+                    .active_subtitle_pattern(mode, season.0.subtitle_detection(mode))
+                    .is_some()
+            })
+            .collect();
+        // gl-1326: with no mode left to analyse, no chapter source check, no
+        // settled reanalysis and no sidecar to compare, the season's pass
+        // uses no item, so which files exist changes nothing; skip the `stat`
+        // per file a network library pays for.
         if !config.reanalyze_settled_seasons
+            && active.is_empty()
             && !modes.iter().any(|&mode| {
                 has_uncached_work(&items, mode)
                     || checks.get(&mode).is_some_and(|c| c.source_check.is_some())
@@ -1912,6 +2028,9 @@ impl DetectSegmentsTask {
             }
         }
         let mut verified = Vec::with_capacity(items.len());
+        let languages = Languages::parse(&config.subtitle_languages);
+        let mut listings = FolderListings::default();
+        let mut sidecars_changed = HashSet::new();
         for mut item in items {
             let available = rows
                 .get(&item.entry.episode_id)
@@ -1926,9 +2045,37 @@ impl DetectSegmentsTask {
                 );
                 continue;
             }
+            if !active.is_empty() {
+                let metadata_folder = self
+                    .paths
+                    .as_ref()
+                    .and_then(|paths| paths.item_metadata_folder(item.entry.episode_id));
+                let version = subtitle_analyzer::file_version(
+                    &item.entry.path,
+                    metadata_folder.as_deref(),
+                    &languages,
+                    &mut listings,
+                )
+                .await;
+                // Upstream's per-episode catch: the item sits out the pass.
+                match version {
+                    Ok(version) => item.subtitle_file_version = version,
+                    Err(err) => {
+                        tracing::debug!(%err, item = item.entry.name, "intro skipper: skipping, its subtitle files could not be listed");
+                        continue;
+                    }
+                }
+                sidecars_changed.extend(classify_sidecars(&mut item, &active, states, &checks));
+            }
             verified.push(item);
         }
-        log_reasons(&verified, modes, &checks, ffmpeg_valid, config);
+        log_reasons(
+            &verified,
+            modes,
+            (&checks, &sidecars_changed),
+            ffmpeg_valid,
+            config,
+        );
         Ok((verified, checks))
     }
 
@@ -2168,17 +2315,23 @@ impl DetectSegmentsTask {
             // mismatches on every pass, queued and skipped forever (PR 948).
             // Existing segments stay; another action re-analyses them.
             let ids: Vec<Uuid> = items.iter().map(|i| i.entry.episode_id).collect();
-            self.actions
-                .set_episode_ids(season_id, mode, &ids, &hash, &keep)
-                .await?;
+            self.record(
+                season_id,
+                (mode, &hash, &keep),
+                items,
+                &ids,
+                (season, config),
+            )
+            .await?;
             return Ok(0);
         }
-        tracing::debug!(?mode, %season_id, items = items.len(), "intro skipper: analyzing files");
         for item in items.iter_mut() {
             hash.clone_into(&mut item.config_hash);
         }
+        // The items the subtitle analyzer took, in the chain or alone.
         let mut subtitle_items: Vec<usize> = Vec::new();
         if mode == Mode::Credits {
+            tracing::debug!(?mode, %season_id, items = items.len(), "intro skipper: analyzing files");
             // `SetCreditsWindowsAsync`: every item of the season, settled
             // ones too, since the comparison reads their cached prints under
             // the same window.
@@ -2203,6 +2356,31 @@ impl DetectSegmentsTask {
         } else {
             let subtitle_pattern =
                 config.active_subtitle_pattern(mode, season.subtitle_detection(mode));
+            // The items where only what subtitle detection reads changed
+            // rerun it alone; the ones it hands back join the chain.
+            let marked: Vec<usize> = (0..items.len())
+                .filter(|&i| {
+                    items[i].get(mode) == EpisodeState::NotAnalyzed && items[i].subtitle_only(mode)
+                })
+                .collect();
+            if !marked.is_empty() {
+                tracing::debug!(?mode, %season_id, items = marked.len(), "intro skipper: rerunning subtitle detection alone");
+                let (changed, alone) = self
+                    .subtitle_only(
+                        (items, &marked),
+                        (mode, action, &hash),
+                        subtitle_pattern,
+                        config,
+                    )
+                    .await?;
+                *republish |= changed;
+                subtitle_items = alone;
+            }
+            // `conventionalRuns`: the chain reruns the items settled without
+            // segments only when an open one starts it.
+            let conventional_runs = items
+                .iter()
+                .any(|i| !i.subtitle_only(mode) && i.get(mode) == EpisodeState::NotAnalyzed);
             // Only the items this pass analyses (12.0's `cleanableItems`): one
             // an earlier pass settled keeps its rows, a kept result's too.
             // With subtitle detection active the chain cleans up after itself
@@ -2218,39 +2396,45 @@ impl DetectSegmentsTask {
                 .clean_stale_automatic(&cleanable, mode, &hash)
                 .await?
                 > 0;
-            subtitle_items = (0..items.len())
-                .filter(|&i| subtitle_pattern.is_some() && items[i].needs_analysis(mode))
+            let chained: Vec<usize> = (0..items.len())
+                .filter(|&i| {
+                    conventional_runs && subtitle_pattern.is_some() && items[i].needs_analysis(mode)
+                })
                 .collect();
-            let chain = (
-                config.prefer_chromaprint,
-                !subtitle_items.is_empty(),
-                config.detect_recap_using_black_frames,
-            );
-            for analyzer in analyzer_chain(mode, category, ffmpeg_valid, action, chain) {
-                match analyzer {
-                    Analyzer::Chromaprint => {
-                        if let Some(fingerprinter) = fingerprinter {
-                            self.chromaprint(items, (mode, consensus), config, fingerprinter)
-                                .await?;
+            if conventional_runs {
+                tracing::debug!(?mode, %season_id, items = items.len(), "intro skipper: analyzing files");
+                let chain = (
+                    config.prefer_chromaprint,
+                    !chained.is_empty(),
+                    config.detect_recap_using_black_frames,
+                );
+                for analyzer in analyzer_chain(mode, category, ffmpeg_valid, action, chain) {
+                    match analyzer {
+                        Analyzer::Chromaprint => {
+                            if let Some(fingerprinter) = fingerprinter {
+                                self.chromaprint(items, (mode, consensus), config, fingerprinter)
+                                    .await?;
+                            }
                         }
-                    }
-                    Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
-                    Analyzer::Subtitle => {
-                        if let Some(expression) = subtitle_pattern {
-                            self.subtitle_analyzer(items, mode, expression, config)
-                                .await?;
+                        Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
+                        Analyzer::Subtitle => {
+                            if let Some(expression) = subtitle_pattern {
+                                self.subtitle_analyzer((items, &chained), mode, expression, config)
+                                    .await?;
+                            }
                         }
-                    }
-                    Analyzer::RecapBlackFrame => {
-                        self.recap_black_frame_analyzer(items, config).await?;
+                        Analyzer::RecapBlackFrame => {
+                            self.recap_black_frame_analyzer(items, config).await?;
+                        }
                     }
                 }
             }
-            if !subtitle_items.is_empty() {
+            if !chained.is_empty() {
                 *republish |= self
-                    .settle_subtitle_outcomes(items, &subtitle_items, mode, &hash)
+                    .settle_subtitle_outcomes(items, &chained, mode, &hash)
                     .await?;
             }
+            subtitle_items.extend(chained);
         }
         // `ShouldCreateCreditsDerivedPreview`: the season's choice, any
         // category (PR 995), and only while previews are scanned (PR 1112).
@@ -2297,14 +2481,50 @@ impl DetectSegmentsTask {
         if failed > 0 {
             tracing::warn!(?mode, %season_id, failed, "intro skipper: analysis failed for some episodes; they are analysed again on the next pass");
         }
-        self.actions
-            .set_episode_ids(season_id, mode, &ids, &hash, &keep)
-            .await?;
+        self.record(
+            season_id,
+            (mode, &hash, &keep),
+            items,
+            &ids,
+            (season, config),
+        )
+        .await?;
         Ok(total
             - items
                 .iter()
                 .filter(|i| i.get(mode) != EpisodeState::Analyzed)
                 .count())
+    }
+
+    /// Records the items `mode` analysed (`ids`) under its hashes
+    /// (`MarkItemsAnalyzedAsync`), with the version of the sidecars each one
+    /// had while the mode detects from subtitles (`RecordedFileVersion`).
+    async fn record(
+        &self,
+        season_id: Uuid,
+        (mode, hash, keep): (Mode, &str, &str),
+        items: &[Item],
+        ids: &[Uuid],
+        (season, config): (&SeasonInputs, &IntroSkipperConfig),
+    ) -> Result<(), ServiceError> {
+        self.actions
+            .set_episode_ids(season_id, mode, ids, hash, keep)
+            .await?;
+        if config
+            .active_subtitle_pattern(mode, season.subtitle_detection(mode))
+            .is_some()
+        {
+            let recorded: HashSet<&Uuid> = ids.iter().collect();
+            let versions = items
+                .iter()
+                .filter(|i| recorded.contains(&i.entry.episode_id))
+                .filter_map(|i| Some((i.entry.episode_id, i.subtitle_file_version?)))
+                .collect();
+            self.actions
+                .set_subtitle_file_versions(season_id, mode, &versions)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The derive after a mode (`AnalyzeItemsAsync`): after Credits, of the
@@ -2365,7 +2585,11 @@ impl DetectSegmentsTask {
             items[index].set(mode, EpisodeState::AnalysisFailed);
         }
         for (index, range) in found {
-            if self.settled_by_another_source(&items[index], mode).await? {
+            // A subtitle-only item is only a comparison reference
+            // (`chromaprintReferences`).
+            if items[index].subtitle_only(mode)
+                || self.settled_by_another_source(&items[index], mode).await?
+            {
                 continue;
             }
             let found = [(range.start, range.end)];
@@ -3755,6 +3979,7 @@ mod tests {
             kept: None,
             confirm: None,
             source_check: None,
+            conventional_current: false,
         };
         let derive = |segments: &[StoredSegment], matches: bool| {
             let mut derived = Item::new(item.clone());
@@ -3795,6 +4020,166 @@ mod tests {
         let checks = HashMap::from([(Mode::Introduction, check(true))]);
         derive_states(&mut other, &[], &modes, &states, &checks);
         assert_eq!(other.get(Mode::Introduction), EpisodeState::NotAnalyzed);
+    }
+
+    /// `QueueVerifier.Judge`'s `SubtitleOnly` verdict (`7a9b3b7` PR 1075):
+    /// a Recap hash that changed only in its subtitle settings (the pattern,
+    /// the languages, detection turned on or off) marks each item the season
+    /// recorded to rerun subtitle detection alone; any other change runs the
+    /// full chain, and a new item or a user's segment is never marked.
+    #[rstest::rstest]
+    #[case::pattern(true, |c: &mut IntroSkipperConfig| "recap".clone_into(&mut c.subtitle_recap_pattern), true)]
+    #[case::languages(true, |c: &mut IntroSkipperConfig| "deu".clone_into(&mut c.subtitle_languages), true)]
+    #[case::detection_off(true, |c: &mut IntroSkipperConfig| c.enable_subtitle_recap_detection = false, true)]
+    #[case::detection_on(false, |c: &mut IntroSkipperConfig| c.enable_subtitle_recap_detection = true, true)]
+    #[case::conventional(true, |c: &mut IntroSkipperConfig| c.minimum_recap_duration += 1, false)]
+    #[case::both(true, |c: &mut IntroSkipperConfig| { "recap".clone_into(&mut c.subtitle_recap_pattern); c.full_length_chapters = true; }, false)]
+    fn a_subtitle_settings_change_marks_the_recorded_items(
+        #[case] detection_before: bool,
+        #[case] change: fn(&mut IntroSkipperConfig),
+        #[case] subtitle_only: bool,
+    ) {
+        let before = IntroSkipperConfig {
+            enable_subtitle_recap_detection: detection_before,
+            ..IntroSkipperConfig::default()
+        };
+        let mut after = before.clone();
+        change(&mut after);
+        let season = SeasonInputs::default();
+        let (recorded, new, user) = (entry(1), entry(2), entry(3));
+        let states = HashMap::from([(
+            Mode::Recap,
+            SeasonState {
+                episode_ids: [recorded.episode_id, user.episode_id].into(),
+                config_hash: config_hash::analysis(
+                    &before,
+                    Mode::Recap,
+                    AnalyzerAction::Default,
+                    true,
+                    &season,
+                ),
+                ..SeasonState::default()
+            },
+        )]);
+        let check = check_mode(
+            &after,
+            Mode::Recap,
+            states.get(&Mode::Recap),
+            true,
+            (&season, ""),
+        );
+        assert_eq!(check.reason, Reason::ConfigHashChanged);
+        assert_eq!(check.subtitle_only(), subtitle_only);
+        let checks = HashMap::from([(Mode::Recap, check)]);
+        let derive = |e: QueuedEpisode, segments: &[StoredSegment]| {
+            let mut item = Item::new(e);
+            derive_states(&mut item, segments, &[Mode::Recap], &states, &checks);
+            (item.get(Mode::Recap), item.subtitle_only(Mode::Recap))
+        };
+        assert_eq!(
+            derive(recorded, &[]),
+            (EpisodeState::NotAnalyzed, subtitle_only)
+        );
+        assert_eq!(derive(new, &[]), (EpisodeState::NotAnalyzed, false));
+        let users = [StoredSegment {
+            is_user_provided: true,
+            source: SegmentSource::User,
+            ..seg(Mode::Recap, 0.0, 30.0)
+        }];
+        assert_eq!(derive(user, &users), (EpisodeState::UserProvided, false));
+    }
+
+    /// `QueueVerifier.ClassifyFileVersion`
+    /// (`VerifyQueueAsync_SubtitleDetectingRecord_ReopensOnlyItsMode`,
+    /// `Keep_SidecarChangeReopensKeptRecapForItsFullChain`): a sidecar
+    /// version other than the one recorded with Recap (rewritten, removed,
+    /// or added to a record without one) reopens Recap alone, for subtitle
+    /// detection alone while its hash is current; a kept result whose
+    /// conventional settings drifted runs its full chain. Introduction,
+    /// which reads no sidecar, stays settled. Ferrofin records no media
+    /// version (the scan forgets a changed file), so the media counts as
+    /// confirmed, where 12.0 without one runs the full chain.
+    #[rstest::rstest]
+    #[case::unchanged(Some(7), Some(7), false, (EpisodeState::NoSegments, false))]
+    #[case::rewritten(Some(7), Some(8), false, (EpisodeState::NotAnalyzed, true))]
+    #[case::removed(Some(7), None, false, (EpisodeState::NotAnalyzed, true))]
+    #[case::added(None, Some(8), false, (EpisodeState::NotAnalyzed, true))]
+    #[case::still_none(None, None, false, (EpisodeState::NoSegments, false))]
+    #[case::kept_drift(Some(7), Some(8), true, (EpisodeState::NotAnalyzed, false))]
+    fn a_sidecar_change_reopens_only_its_mode(
+        #[case] recorded: Option<i64>,
+        #[case] current: Option<i64>,
+        #[case] kept: bool,
+        #[case] expected: (EpisodeState, bool),
+    ) {
+        let config = IntroSkipperConfig {
+            enable_subtitle_recap_detection: true,
+            keep_existing_analysis: kept,
+            ..IntroSkipperConfig::default()
+        };
+        let drifted = IntroSkipperConfig {
+            full_length_chapters: kept,
+            ..config.clone()
+        };
+        let season = SeasonInputs::default();
+        let e = entry(1);
+        let id = e.episode_id;
+        let hash = |c: &IntroSkipperConfig, mode| {
+            config_hash::analysis(c, mode, AnalyzerAction::Default, true, &season)
+        };
+        let keep = config_hash::keep(Mode::Recap, AnalyzerAction::Default, true, &season, "");
+        let states = HashMap::from([
+            (
+                Mode::Introduction,
+                SeasonState {
+                    episode_ids: [id].into(),
+                    config_hash: hash(&config, Mode::Introduction),
+                    ..SeasonState::default()
+                },
+            ),
+            (
+                Mode::Recap,
+                SeasonState {
+                    episode_ids: [id].into(),
+                    config_hash: hash(&drifted, Mode::Recap),
+                    keep_hash: Some(keep),
+                    subtitle_file_versions: recorded.map(|v| (id, v)).into_iter().collect(),
+                    ..SeasonState::default()
+                },
+            ),
+        ]);
+        let modes = [Mode::Introduction, Mode::Recap];
+        let checks: HashMap<Mode, ModeCheck> = modes
+            .iter()
+            .map(|&m| {
+                (
+                    m,
+                    check_mode(&config, m, states.get(&m), true, (&season, "")),
+                )
+            })
+            .collect();
+        let mut item = Item::new(e);
+        derive_states(&mut item, &[], &modes, &states, &checks);
+        assert_eq!(
+            item.get(Mode::Recap),
+            EpisodeState::NoSegments,
+            "settled by its hash"
+        );
+        item.subtitle_file_version = current;
+        let reopened = classify_sidecars(&mut item, &[Mode::Recap], &states, &checks);
+        assert_eq!(
+            (item.get(Mode::Recap), item.subtitle_only(Mode::Recap)),
+            expected
+        );
+        assert_eq!(
+            reopened,
+            if expected.0 == EpisodeState::NotAnalyzed {
+                vec![Mode::Recap]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(item.get(Mode::Introduction), EpisodeState::NoSegments);
     }
 
     /// `VerifyQueueAsync`'s per-mode comparison (PR 947/948): an empty or
@@ -4409,6 +4794,7 @@ mod tests {
             kept: kept.then(|| "KEPT".to_owned()),
             confirm: None,
             source_check: None,
+            conventional_current: false,
         };
         let mut items = [Item::new(entry(1)), Item::new(entry(2))];
         items[0].set(Mode::Introduction, state);

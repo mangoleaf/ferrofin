@@ -5387,6 +5387,116 @@ mod tests {
         assert!(!settings.update_media_segments);
     }
 
+    /// gl-2147 (12.0's `SubtitleOnly` and `SubtitleFileVersion`): with
+    /// subtitle recap detection on, a change of the subtitle pattern reruns
+    /// subtitle detection alone for every recorded episode, and a sidecar
+    /// added later reruns it for its episode only: no fingerprint is taken
+    /// again though the print cache is gone, and nothing but the subtitle
+    /// scans runs. The season records the new hash, and the sidecar's
+    /// version for its episode.
+    #[tokio::test]
+    async fn a_subtitle_change_reruns_subtitle_detection_alone() {
+        use ferrofin_model::intro_skipper::AnalyzerAction;
+        let settings = |pattern: &str| {
+            format!(
+                r#"{{"EnableSubtitleRecapDetection":true,"SubtitleRecapPattern":"{pattern}","ScanIntroduction":false,"ScanCredits":false,"ScanPreview":false,"ScanCommercial":false}}"#
+            )
+        };
+        let h = harness(&TWO_EPISODES, true, &settings("previously"), true).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("first pass");
+        let prints = h.calls.load(Ordering::SeqCst);
+        assert!(prints > 0, "the recap chain fingerprinted");
+        let pass = |pattern: &str| {
+            let cache = tempfile::tempdir().expect("cache");
+            let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+                chromaprint: true,
+                ..crate::ffmpeg::FakeFfmpeg::default()
+            });
+            let task = DetectSegmentsTask {
+                plugins: Arc::new(FakePlugins {
+                    enabled: true,
+                    config: settings(pattern).into_bytes(),
+                }),
+                ffmpeg: Arc::clone(&ffmpeg) as _,
+                cache_dir: cache.path().join("introskipper").into(),
+                ..h.task.clone()
+            };
+            (task, ffmpeg, cache)
+        };
+        let scans = |ffmpeg: &crate::ffmpeg::FakeFfmpeg| -> Vec<(&'static str, String)> {
+            let log = ffmpeg.log.lock().expect("log");
+            log.iter().map(|call| (call.0, call.1.clone())).collect()
+        };
+        let path = |name: &str| h.cache.path().join("media").join(name);
+        let file = |name: &str| path(name).to_string_lossy().into_owned();
+        // A new pattern.
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.plugin_configuration_changed(EXTENSION_ID).await;
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("pattern pass");
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            prints,
+            "no fingerprint taken again"
+        );
+        let both: Vec<(&str, String)> = [file("s01e01.mkv"), file("s01e02.mkv")]
+            .into_iter()
+            .flat_map(|p| [("subtitle-streams", p.clone()), ("subtitles", p)])
+            .collect();
+        assert_eq!(scans(&ffmpeg), both);
+        let config = task.load_config().await;
+        let recap = config_hash::analysis(
+            &config,
+            WireMode::Recap,
+            AnalyzerAction::Default,
+            true,
+            &config_hash::SeasonInputs::default(),
+        );
+        let state = &h.actions.season_states(SEASON).await.expect("states")[&WireMode::Recap];
+        assert_eq!((state.episode_ids.len(), &state.config_hash), (2, &recap));
+        // A sidecar downloaded for the first episode.
+        std::fs::write(
+            path("s01e01.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        )
+        .expect("sidecar");
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("sidecar pass");
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            prints,
+            "no fingerprint taken again"
+        );
+        assert_eq!(
+            scans(&ffmpeg),
+            [
+                ("subtitle-streams", file("s01e01.mkv")),
+                ("subtitles", file("s01e01.mkv"))
+            ]
+        );
+        let state = &h.actions.season_states(SEASON).await.expect("states")[&WireMode::Recap];
+        assert_eq!(
+            state
+                .subtitle_file_versions
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [EP_A]
+        );
+        // Nothing changed since: the mode stays settled.
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled pass");
+        assert!(scans(&ffmpeg).is_empty(), "{:?}", scans(&ffmpeg));
+    }
+
     /// A detection pass keeps the settings of seasons outside its queue (a
     /// library taken out of analysis, say): only the clean task drops them.
     #[tokio::test]

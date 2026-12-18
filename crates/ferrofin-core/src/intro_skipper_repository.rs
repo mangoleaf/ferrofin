@@ -121,6 +121,16 @@ fn id_set(json: &str) -> HashSet<Uuid> {
         .collect()
 }
 
+/// A stored JSON object of episode ids to sidecar versions (an unreadable
+/// one reads as empty, so the episodes rerun subtitle detection).
+fn version_map(json: &str) -> HashMap<Uuid, i64> {
+    serde_json::from_str::<HashMap<String, i64>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, version)| Some((Uuid::parse_str(&id).ok()?, version)))
+        .collect()
+}
+
 /// Inserts `segment` as a new row; a user's is stored with `Source` User.
 async fn insert_segment(
     conn: &mut sqlx::SqliteConnection,
@@ -997,9 +1007,10 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        let rows: Vec<(i32, i32, String, String, Option<String>, String)> = sqlx::query_as(
+        type Row = (i32, i32, String, String, Option<String>, String, String);
+        let rows: Vec<Row> = sqlx::query_as(
             r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "KeepHash",
-                      "SettledReanalysisEpisodeIds"
+                      "SettledReanalysisEpisodeIds", "SubtitleFileVersions"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
         )
         .bind(season_id.to_string())
@@ -1009,7 +1020,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(rows
             .into_iter()
             .map(
-                |(mode, action, episodes, config_hash, keep_hash, settled)| {
+                |(mode, action, episodes, config_hash, keep_hash, settled, versions)| {
                     (
                         AnalysisMode::from_discriminant(mode),
                         SeasonState {
@@ -1018,6 +1029,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                             config_hash,
                             keep_hash,
                             settled_episode_ids: id_set(&settled),
+                            subtitle_file_versions: version_map(&versions),
                         },
                     )
                 },
@@ -1046,6 +1058,29 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .bind(json_ids(episode_ids)?)
         .bind(config_hash)
         .bind(keep_hash)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn set_subtitle_file_versions(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        versions: &HashMap<Uuid, i64>,
+    ) -> Result<(), ServiceError> {
+        let versions: HashMap<String, i64> = versions
+            .iter()
+            .map(|(id, v)| (id.to_string(), *v))
+            .collect();
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "SubtitleFileVersions" = ?3
+               WHERE "SeasonId" = ?1 AND "Type" = ?2"#,
+        )
+        .bind(season_id.to_string())
+        .bind(mode.value())
+        .bind(serde_json::to_string(&versions).map_err(|e| ServiceError::backend(e.to_string()))?)
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
@@ -1846,6 +1881,58 @@ mod tests {
         assert_eq!(keep(&states, Recap).as_deref(), Some(""));
         store.request_analysis_recheck().await.unwrap();
         assert_ne!(store.analysis_recheck_request().await.unwrap(), first);
+    }
+
+    /// The sidecar versions a subtitle-detecting pass records with a mode
+    /// (12.0's `RecordedFileVersion`, migration 0062) replace the mode's
+    /// earlier ones and outlast a later write of its analysed list, which
+    /// the version before 0062 also makes; an unreadable column reads as
+    /// none.
+    #[tokio::test]
+    async fn subtitle_file_versions_are_recorded_per_mode() {
+        use AnalysisMode::{Preview, Recap};
+        let db = test_db().await;
+        let store = FerrofinIntroSkipperStore::new(db.clone());
+        let season = Uuid::from_u128(9);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let versions = |store: &FerrofinIntroSkipperStore, mode| {
+            let store = store.clone();
+            async move {
+                store.season_states(season).await.unwrap()[&mode]
+                    .subtitle_file_versions
+                    .clone()
+            }
+        };
+        store
+            .set_episode_ids(season, Recap, &[a, b], "H", "K")
+            .await
+            .unwrap();
+        store
+            .set_episode_ids(season, Preview, &[a], "H", "K")
+            .await
+            .unwrap();
+        assert!(versions(&store, Recap).await.is_empty());
+        store
+            .set_subtitle_file_versions(season, Recap, &HashMap::from([(a, -7), (b, i64::MAX)]))
+            .await
+            .unwrap();
+        store
+            .set_subtitle_file_versions(season, Recap, &HashMap::from([(a, 5)]))
+            .await
+            .unwrap();
+        store
+            .set_episode_ids(season, Recap, &[a, b], "H2", "K")
+            .await
+            .unwrap();
+        assert_eq!(versions(&store, Recap).await, HashMap::from([(a, 5)]));
+        assert!(versions(&store, Preview).await.is_empty());
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "SubtitleFileVersions" = 'x'"#,
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+        assert!(versions(&store, Recap).await.is_empty());
     }
 
     #[tokio::test]

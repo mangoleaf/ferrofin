@@ -1,8 +1,10 @@
 //! Recap and preview detection from subtitles — port of the plugin's
-//! `SubtitleAnalyzer`, `SubtitleSidecarFiles.FindTextSources` and the
-//! subtitle half of `BaseItemAnalyzerTask.RunAnalyzerChainAsync`
-//! (intro-skipper `12.0` at `e29a760`: `e5f447b` PR 1072, `7a9b3b7` PR 1075,
-//! `67c224a` PR 1076, `a83b385` PR 1078).
+//! `SubtitleAnalyzer`, `SubtitleSidecarFiles` (`FindTextSources`,
+//! `FileVersion`, `FolderListings`), the subtitle half of
+//! `BaseItemAnalyzerTask.RunAnalyzerChainAsync` and its
+//! `RunSubtitleOnlyAnalysisAsync` (intro-skipper `12.0` at `e29a760`:
+//! `e5f447b` PR 1072, `7a9b3b7` PR 1075, `67c224a` PR 1076, `a83b385` PR
+//! 1078).
 //!
 //! With `EnableSubtitleRecapDetection` or `EnableSubtitlePreviewDetection`
 //! on, the analyzer runs after the chapter one, so a chapter match outranks a
@@ -24,13 +26,16 @@
 //! analysis, and a rejected one's standing rows are re-stamped with the
 //! current hash, recorded as upstream records the episode.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use fancy_regex::Regex;
+use ferrofin_model::intro_skipper::AnalyzerAction;
 use ferrofin_model::intro_skipper::{AnalysisMode as Mode, SegmentSource};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::intro_skipper::StoredSegment;
+use ferrofin_traits::intro_skipper::{ItemRows, SegmentChange, StoredSegment};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::black_frame::{MINIMUM_ENDING_BLACK_RUN, first_black_run_start};
@@ -156,10 +161,37 @@ fn sidecar_rest<'a>(name: &'a str, stem: &str) -> Option<&'a str> {
     rest.starts_with('.').then_some(rest)
 }
 
-/// The subtitle files in `folder`, as `FolderListings.List` lists them: files
-/// (hidden ones too) with a subtitle extension; none when the folder does not
-/// exist.
-async fn subtitle_files(folder: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+/// A file with a subtitle extension, as a folder listing reports it
+/// (`SidecarFile`): its path, length and last write time in .NET ticks.
+#[derive(Debug, Clone)]
+struct SidecarFile {
+    path: String,
+    length: u64,
+    write_ticks: i64,
+}
+
+/// `SubtitleSidecarFiles.FolderListings`: the folder listings one
+/// verification pass shares. A season's episodes usually share a folder,
+/// which is then listed once rather than once per episode (round trips on a
+/// network share); a file written after its folder was listed counts from
+/// the next pass. A listing that failed is listed again when next asked for.
+#[derive(Debug, Default)]
+pub(super) struct FolderListings(HashMap<std::path::PathBuf, Vec<SidecarFile>>);
+
+impl FolderListings {
+    /// `List`: the subtitle files in `folder`, listed on first use: files
+    /// (hidden ones too) with a subtitle extension, with one `stat` each;
+    /// none when the folder does not exist.
+    async fn list(&mut self, folder: &Path) -> std::io::Result<&[SidecarFile]> {
+        if !self.0.contains_key(folder) {
+            let files = subtitle_files(folder).await?;
+            self.0.insert(folder.to_path_buf(), files);
+        }
+        Ok(self.0.get(folder).map_or(&[], Vec::as_slice))
+    }
+}
+
+async fn subtitle_files(folder: &Path) -> std::io::Result<Vec<SidecarFile>> {
     let mut entries = match tokio::fs::read_dir(folder).await {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -173,8 +205,18 @@ async fn subtitle_files(folder: &Path) -> std::io::Result<Vec<std::path::PathBuf
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(e))
         });
-        if subtitle && !entry.file_type().await?.is_dir() {
-            files.push(path);
+        if !subtitle {
+            continue;
+        }
+        let metadata = entry.metadata().await?;
+        if !metadata.is_dir() {
+            files.push(SidecarFile {
+                path: path.to_string_lossy().into_owned(),
+                length: metadata.len(),
+                write_ticks: metadata
+                    .modified()
+                    .map_or(0, ferrofin_util::ticks::from_system_time),
+            });
         }
     }
     Ok(files)
@@ -192,6 +234,51 @@ pub(super) async fn find_text_sources(
     metadata_folder: Option<&str>,
     languages: &Languages,
 ) -> std::io::Result<Vec<String>> {
+    let mut listings = FolderListings::default();
+    let files = find_text_files(path, metadata_folder, languages, &mut listings).await?;
+    Ok(files.into_iter().map(|file| file.path).collect())
+}
+
+/// `SubtitleSidecarFiles.FileVersion` for an item without a media version
+/// (Ferrofin records none: the scan forgets a changed file's analysis): the
+/// SHA-256 of the names, lengths and write times of the sidecars
+/// [`find_text_sources`] reads, its first eight bytes as a little-endian
+/// integer; `None` when it reads none. So adding, rewriting or removing a
+/// sidecar subtitle detection reads changes it; one in an unselected language
+/// or a `VobSub` pair never does. The folders are listed through `listings`.
+pub(super) async fn file_version(
+    path: &str,
+    metadata_folder: Option<&str>,
+    languages: &Languages,
+    listings: &mut FolderListings,
+) -> std::io::Result<Option<i64>> {
+    let files = find_text_files(path, metadata_folder, languages, listings).await?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    // Upstream's first line is the media version, empty without one.
+    let mut signature = String::from("\n");
+    for file in &files {
+        let name = Path::new(&file.path)
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let _ = writeln!(signature, "{name}|{}|{}", file.length, file.write_ticks);
+    }
+    let digest = Sha256::digest(signature.as_bytes());
+    let mut first = [0; 8];
+    first.copy_from_slice(&digest[..8]);
+    Ok(Some(i64::from_le_bytes(first)))
+}
+
+/// `FindTextFiles`: [`find_text_sources`] with each file's length and write
+/// time.
+async fn find_text_files(
+    path: &str,
+    metadata_folder: Option<&str>,
+    languages: &Languages,
+    listings: &mut FolderListings,
+) -> std::io::Result<Vec<SidecarFile>> {
     let media = Path::new(path);
     let Some(stem) = media
         .file_stem()
@@ -205,20 +292,22 @@ pub(super) async fn find_text_sources(
         .into_iter()
         .flatten()
     {
-        for file in subtitle_files(folder).await? {
-            let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        for file in listings.list(folder).await? {
+            let Some(name) = Path::new(&file.path).file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let full = file.to_string_lossy().into_owned();
-            if sidecar_rest(name, stem).is_some() && !full.eq_ignore_ascii_case(path) {
-                found.push(full);
+            if sidecar_rest(name, stem).is_some() && !file.path.eq_ignore_ascii_case(path) {
+                found.push(file.clone());
             }
         }
     }
+    // `OrdinalIgnoreCase`, which compares upper-cased characters, then
+    // `Ordinal`.
     found.sort_by(|a, b| {
-        a.to_lowercase()
-            .cmp(&b.to_lowercase())
-            .then_with(|| a.cmp(b))
+        a.path
+            .to_uppercase()
+            .cmp(&b.path.to_uppercase())
+            .then_with(|| a.path.cmp(&b.path))
     });
     let without_extension = |p: &str| {
         Path::new(p)
@@ -235,18 +324,18 @@ pub(super) async fn find_text_sources(
     };
     let vob_sub: HashSet<String> = found
         .iter()
-        .filter(|p| extension(p) == "idx")
-        .map(|p| without_extension(p))
+        .filter(|f| extension(&f.path) == "idx")
+        .map(|f| without_extension(&f.path))
         .collect();
     Ok(found
         .into_iter()
-        .filter(|p| {
-            let ext = extension(p);
-            ext != "idx" && !(ext == "sub" && vob_sub.contains(&without_extension(p)))
+        .filter(|f| {
+            let ext = extension(&f.path);
+            ext != "idx" && !(ext == "sub" && vob_sub.contains(&without_extension(&f.path)))
         })
-        .filter(|p| {
+        .filter(|f| {
             // The segments between the media file's name and the extension.
-            let name = Path::new(p)
+            let name = Path::new(&f.path)
                 .file_stem()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
@@ -256,20 +345,22 @@ pub(super) async fn find_text_sources(
 }
 
 impl DetectSegmentsTask {
-    /// `SubtitleAnalyzer.AnalyzeMediaFiles`: each item still needing `mode`
-    /// gets its cues read around the mode's window, and a recap or preview
-    /// from the first match, stored as found under the mode's hash; the
-    /// outcome the rest of the chain settles is set on the item. A black
-    /// scan that timed out ends the season's pass, as upstream's escaping
-    /// `TimeoutException`.
+    /// `SubtitleAnalyzer.AnalyzeMediaFiles`: each item of `selected` still
+    /// needing `mode` gets its cues read around the mode's window, and a
+    /// recap or preview from the first match, stored as found under the
+    /// mode's hash; the outcome the rest of the chain settles is set on the
+    /// item. A black scan that timed out ends the season's pass, as
+    /// upstream's escaping `TimeoutException`.
     pub(super) async fn subtitle_analyzer(
         &self,
-        items: &mut [Item],
+        (items, selected): (&mut [Item], &[usize]),
         mode: Mode,
         expression: &str,
         config: &IntroSkipperConfig,
     ) -> Result<(), ServiceError> {
-        let pending: Vec<usize> = (0..items.len())
+        let pending: Vec<usize> = selected
+            .iter()
+            .copied()
             .filter(|&i| items[i].needs_analysis(mode))
             .collect();
         if pending.is_empty() {
@@ -529,31 +620,151 @@ impl DetectSegmentsTask {
                 SubtitleOutcome::Unresolved => item.set(mode, EpisodeState::AnalysisFailed),
                 SubtitleOutcome::Rejected if item.get(mode) == EpisodeState::NotAnalyzed => {
                     item.set(mode, EpisodeState::Analyzed);
-                    let id = item.entry.episode_id;
-                    let stale: HashSet<String> = self
-                        .actions
-                        .segments(id)
-                        .await?
-                        .into_iter()
-                        .filter(|s| {
-                            // A restored row keeps no hash, so the stale cleanup keeps it.
-                            s.mode == mode
-                                && !s.is_user_provided
-                                && !s.config_hash.is_empty()
-                                && s.config_hash != hash
-                        })
-                        .map(|s| s.config_hash)
-                        .collect();
-                    for previous in stale {
-                        self.actions
-                            .restamp_analysis(None, mode, &[id], &previous, hash)
-                            .await?;
-                    }
+                    self.restamp_standing(item.entry.episode_id, mode, hash)
+                        .await?;
                 }
                 _ => {}
             }
         }
         Ok(cleaned)
+    }
+
+    /// Re-stamps the item's standing automatic rows of `mode` with `hash`,
+    /// Ferrofin's record of a settled item (the module docs). A restored row
+    /// keeps no hash, so the stale cleanup keeps it.
+    async fn restamp_standing(&self, id: Uuid, mode: Mode, hash: &str) -> Result<(), ServiceError> {
+        let stale: HashSet<String> = self
+            .actions
+            .segments(id)
+            .await?
+            .into_iter()
+            .filter(|s| {
+                s.mode == mode
+                    && !s.is_user_provided
+                    && !s.config_hash.is_empty()
+                    && s.config_hash != hash
+            })
+            .map(|s| s.config_hash)
+            .collect();
+        for previous in stale {
+            self.actions
+                .restamp_analysis(None, mode, &[id], &previous, hash)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the item's subtitle rows of `mode`, every other analyzer's
+    /// and the tombstones kept (`ClearSubtitleSegmentsAsync`); whether any
+    /// went, so the item is published again.
+    async fn clear_subtitle_segments(&self, id: Uuid, mode: Mode) -> Result<bool, ServiceError> {
+        let plan = |rows: &ItemRows| -> SegmentChange {
+            let remove: Vec<StoredSegment> = rows
+                .segments
+                .iter()
+                .filter(|s| {
+                    s.mode == mode && !s.is_user_provided && s.source == SegmentSource::Subtitle
+                })
+                .cloned()
+                .collect();
+            SegmentChange {
+                republish: !remove.is_empty(),
+                remove,
+                ..SegmentChange::default()
+            }
+        };
+        let seen = self.actions.change_segments(id, &plan).await?;
+        Ok(!plan(&seen).remove.is_empty())
+    }
+
+    /// `RunSubtitleOnlyAnalysisAsync` (`7a9b3b7` PR 1075, `a83b385` PR 1078):
+    /// the `marked` items, whose result stands while only what subtitle
+    /// detection reads changed ([`Item::subtitle_only`]), rerun subtitle
+    /// detection alone. A chapter result, or a Chromaprint one the season
+    /// prefers (its action, or `PreferChromaprint` under the default),
+    /// outranks any subtitle match, so the item keeps it and loses its
+    /// subtitle rows without a scan; so does an item whose subtitle detection
+    /// is off now (`expression` is `None`). An item whose standing result
+    /// came from subtitles never ran the analyzers ranked below them, so it
+    /// is unmarked and runs the full chain. The rest get the subtitle
+    /// analyzer, settled as the chain settles it. The rows a settled item
+    /// keeps are re-stamped with `hash` (upstream keeps them under their old
+    /// hash, its per-episode record moving on). Whether a row went, and the
+    /// items the analyzer took.
+    pub(super) async fn subtitle_only(
+        &self,
+        (items, marked): (&mut [Item], &[usize]),
+        (mode, action, hash): (Mode, AnalyzerAction, &str),
+        expression: Option<&str>,
+        config: &IntroSkipperConfig,
+    ) -> Result<(bool, Vec<usize>), ServiceError> {
+        let chromaprint_first = mode == Mode::Recap
+            && (action == AnalyzerAction::Chromaprint
+                || (action == AnalyzerAction::Default && config.prefer_chromaprint));
+        let mut changed = false;
+        let mut candidates = Vec::new();
+        for &i in marked {
+            let id = items[i].entry.episode_id;
+            let rows: Vec<StoredSegment> = self
+                .actions
+                .segments(id)
+                .await?
+                .into_iter()
+                .filter(|s| s.mode == mode && !s.is_user_provided)
+                .collect();
+            let outranks = rows.iter().any(|s| {
+                s.source == SegmentSource::Chapter
+                    || (chromaprint_first && s.source == SegmentSource::Chromaprint)
+            });
+            let from_subtitles = rows.iter().any(|s| s.source == SegmentSource::Subtitle);
+            if !outranks && from_subtitles {
+                items[i].clear_subtitle_only(mode);
+            } else if outranks || expression.is_none() {
+                if from_subtitles {
+                    changed |= self.clear_subtitle_segments(id, mode).await?;
+                }
+                self.restamp_standing(id, mode, hash).await?;
+                let kept = rows.iter().any(|s| s.source != SegmentSource::Subtitle);
+                items[i].set(
+                    mode,
+                    if kept {
+                        EpisodeState::Analyzed
+                    } else {
+                        EpisodeState::NoSegments
+                    },
+                );
+            } else {
+                candidates.push(i);
+            }
+        }
+        let Some(expression) = expression.filter(|_| !candidates.is_empty()) else {
+            return Ok((changed, candidates));
+        };
+        self.subtitle_analyzer((items, &candidates), mode, expression, config)
+            .await?;
+        for &i in &candidates {
+            if items[i].subtitle_outcome(mode) == SubtitleOutcome::Unresolved {
+                items[i].set(mode, EpisodeState::AnalysisFailed);
+            } else if items[i].get(mode) == EpisodeState::NotAnalyzed {
+                let id = items[i].entry.episode_id;
+                self.restamp_standing(id, mode, hash).await?;
+                let standing = self
+                    .actions
+                    .segments(id)
+                    .await?
+                    .iter()
+                    .any(|s| s.mode == mode);
+                items[i].set(
+                    mode,
+                    if standing {
+                        EpisodeState::Analyzed
+                    } else {
+                        EpisodeState::NoSegments
+                    },
+                );
+            }
+        }
+        Ok((changed, candidates))
     }
 
     /// The rows an unresolved item still holds under `hash` (a match from an
@@ -610,7 +821,8 @@ mod tests {
     ) -> Result<(), ServiceError> {
         match config.active_subtitle_pattern(mode, None) {
             Some(expression) => {
-                task.subtitle_analyzer(items, mode, expression, config)
+                let all: Vec<usize> = (0..items.len()).collect();
+                task.subtitle_analyzer((items, &all), mode, expression, config)
                     .await
             }
             None => Ok(()),
@@ -1252,8 +1464,338 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         ];
-        expected.sort_by_key(|p| p.to_lowercase());
+        expected.sort_by_key(|p| p.to_uppercase());
         assert_eq!(found, expected);
+    }
+
+    /// `SubtitleSidecarFiles.FileVersion` for an item without a media
+    /// version: pinned from 12.0's signature, computed apart from this code
+    /// (two sidecars, by path; their names, lengths and write times).
+    #[tokio::test]
+    async fn the_sidecar_version_is_pinned() {
+        let dir = tempfile::tempdir().expect("dir");
+        let y2k = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(10_957 * 24);
+        for (name, text, written) in [
+            (
+                "episode.en.srt",
+                "hello",
+                y2k + std::time::Duration::from_secs(1),
+            ),
+            ("episode.de.srt", "hey", y2k),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).expect("file");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(written))
+                .expect("write time");
+        }
+        std::fs::write(dir.path().join("episode.mkv"), b"").expect("media");
+        let media = dir
+            .path()
+            .join("episode.mkv")
+            .to_string_lossy()
+            .into_owned();
+        let version = |languages: &str| {
+            let media = media.clone();
+            let languages = Languages::parse(languages);
+            async move {
+                file_version(&media, None, &languages, &mut FolderListings::default())
+                    .await
+                    .expect("version")
+            }
+        };
+        assert_eq!(version("").await, Some(7_723_059_758_386_385_824));
+        // A sidecar in an unselected language is never read.
+        assert_eq!(version("eng").await, Some(-1_929_302_643_914_833_071));
+        assert_eq!(version("fra").await, None);
+    }
+
+    /// `SubtitleSidecarFiles_ListEachFolderOncePerPass`: a pass lists each
+    /// folder once for every episode in it, so a sidecar written after the
+    /// folder was listed changes an episode's version from the next pass;
+    /// and one in the item's metadata folder counts.
+    #[tokio::test]
+    async fn each_folder_is_listed_once_per_pass() {
+        let dir = tempfile::tempdir().expect("dir");
+        let metadata = tempfile::tempdir().expect("metadata");
+        let media = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").expect("media");
+            path.to_string_lossy().into_owned()
+        };
+        let (first, second) = (media("episode1.mkv"), media("episode2.mkv"));
+        let languages = Languages::parse("");
+        let mut pass = FolderListings::default();
+        let version = async |path: &str, pass: &mut FolderListings| {
+            file_version(path, None, &languages, pass)
+                .await
+                .expect("version")
+        };
+        assert_eq!(version(&first, &mut pass).await, None);
+        std::fs::write(dir.path().join("episode2.en.srt"), "1\n").expect("sidecar");
+        assert_eq!(version(&second, &mut pass).await, None);
+        let next = version(&second, &mut FolderListings::default()).await;
+        assert!(next.is_some());
+        // Downloaded into the metadata folder.
+        std::fs::write(metadata.path().join("episode1.de.srt"), "1\n").expect("sidecar");
+        let downloaded = file_version(
+            &first,
+            Some(&metadata.path().to_string_lossy()),
+            &languages,
+            &mut FolderListings::default(),
+        )
+        .await
+        .expect("version");
+        assert!(downloaded.is_some());
+    }
+
+    /// A Recap or Preview row standing for an item, as an analyzer stored it.
+    fn row(
+        mode: Mode,
+        (start, end): (f64, f64),
+        source: SegmentSource,
+        hash: &str,
+    ) -> StoredSegment {
+        StoredSegment {
+            item_id: ID,
+            mode,
+            start,
+            end,
+            is_user_provided: false,
+            source,
+            config_hash: hash.to_owned(),
+        }
+    }
+
+    /// Stores `rows` as they are, beside each other.
+    async fn stand(task: &DetectSegmentsTask, rows: Vec<StoredSegment>) {
+        let plan = move |_: &ItemRows| SegmentChange {
+            insert: rows.clone(),
+            ..SegmentChange::default()
+        };
+        task.actions.change_segments(ID, &plan).await.expect("rows");
+    }
+
+    /// The subtitle-only rerun of `mode` for one marked item, under the
+    /// helper item's hash (`subtitle`).
+    async fn rerun(
+        task: &DetectSegmentsTask,
+        mode: Mode,
+        action: AnalyzerAction,
+        config: &IntroSkipperConfig,
+    ) -> (Item, bool, Vec<usize>) {
+        let mut items = [item(180.0, 45.0, &[])];
+        items[0].mark_subtitle_only(mode);
+        let (changed, alone) = task
+            .subtitle_only(
+                (&mut items, &[0]),
+                (mode, action, "subtitle"),
+                config.active_subtitle_pattern(mode, None),
+                config,
+            )
+            .await
+            .expect("rerun");
+        let [item] = items;
+        (item, changed, alone)
+    }
+
+    fn sources(rows: &[StoredSegment], mode: Mode) -> Vec<(SegmentSource, String)> {
+        rows.iter()
+            .filter(|s| s.mode == mode)
+            .map(|s| (s.source, s.config_hash.clone()))
+            .collect()
+    }
+
+    /// `SubtitleOnlyRecapRefresh_PreservesPreferredChromaprintResult`: a
+    /// Chromaprint recap the season prefers (its action, or
+    /// `PreferChromaprint` under the default) outranks any subtitle match, so
+    /// the rerun keeps it without reading a subtitle; here under the new
+    /// hash, Ferrofin's record of it.
+    #[rstest]
+    #[case(AnalyzerAction::Chromaprint, false)]
+    #[case(AnalyzerAction::Default, true)]
+    #[tokio::test]
+    async fn a_preferred_chromaprint_recap_outranks_a_subtitle_only_rerun(
+        #[case] action: AnalyzerAction,
+        #[case] prefer_chromaprint: bool,
+    ) {
+        let (task, ffmpeg, _h) = analyzer(complete(vec![]), None).await;
+        stand(
+            &task,
+            vec![row(
+                Mode::Recap,
+                (20.0, 40.0),
+                SegmentSource::Chromaprint,
+                "old",
+            )],
+        )
+        .await;
+        let config = IntroSkipperConfig {
+            prefer_chromaprint,
+            ..recap_config()
+        };
+        let (item, changed, alone) = rerun(&task, Mode::Recap, action, &config).await;
+        assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(item.get(Mode::Recap), EpisodeState::Analyzed);
+        assert!(!changed && alone.is_empty());
+        assert_eq!(
+            stored(&task, Mode::Recap).await,
+            [(20.0, 40.0, "subtitle".to_owned())]
+        );
+    }
+
+    /// A chapter result outranks any subtitle match: the item keeps it and
+    /// its subtitle rows go without a scan (`ClearSubtitleSegmentsAsync`).
+    /// An item whose subtitle detection is off now settles by what stands,
+    /// without one (`SubtitleOnlyPassSettledEarlier_KeepsItsRowsWhenTheSeasonReopens`'s
+    /// first pass). A derived preview is the Credits pass's and keeps its
+    /// hash.
+    #[rstest]
+    #[case::chapter(true, Some(SegmentSource::Chapter), EpisodeState::Analyzed)]
+    #[case::detection_off(false, Some(SegmentSource::Chromaprint), EpisodeState::Analyzed)]
+    #[case::detection_off_derived(
+        false,
+        Some(SegmentSource::CreditsDerived),
+        EpisodeState::Analyzed
+    )]
+    #[case::detection_off_nothing(false, None, EpisodeState::NoSegments)]
+    #[tokio::test]
+    async fn an_outranked_or_switched_off_subtitle_rerun_keeps_the_rest(
+        #[case] detection: bool,
+        #[case] kept: Option<SegmentSource>,
+        #[case] state: EpisodeState,
+    ) {
+        let (task, ffmpeg, _h) = analyzer(complete(vec![]), None).await;
+        let mut rows: Vec<StoredSegment> = kept
+            .iter()
+            .map(|&source| row(Mode::Preview, (150.0, 180.0), source, "old"))
+            .collect();
+        if detection {
+            rows.push(row(
+                Mode::Preview,
+                (100.0, 180.0),
+                SegmentSource::Subtitle,
+                "old",
+            ));
+        }
+        stand(&task, rows).await;
+        let config = IntroSkipperConfig {
+            enable_subtitle_preview_detection: detection,
+            ..IntroSkipperConfig::default()
+        };
+        let (item, changed, alone) =
+            rerun(&task, Mode::Preview, AnalyzerAction::Default, &config).await;
+        assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(changed, detection);
+        assert!(alone.is_empty());
+        assert_eq!(item.get(Mode::Preview), state);
+        let rows = task.actions.segments(ID).await.expect("rows");
+        let expected: Vec<(SegmentSource, String)> = kept
+            .iter()
+            .map(|&source| {
+                let hash = if source == SegmentSource::CreditsDerived {
+                    "old"
+                } else {
+                    "subtitle"
+                };
+                (source, hash.to_owned())
+            })
+            .collect();
+        assert_eq!(sources(&rows, Mode::Preview), expected);
+    }
+
+    /// An item whose standing result came from subtitles never ran the
+    /// analyzers ranked below them: it is unmarked and left to the full
+    /// chain, untouched (`AnalyzeItemsAsync_SidecarRewriteBehindASubtitleRecap_RunsTheFullChain`).
+    #[tokio::test]
+    async fn a_subtitle_result_goes_to_the_full_chain() {
+        let (task, ffmpeg, _h) = analyzer(complete(vec![]), None).await;
+        stand(
+            &task,
+            vec![row(
+                Mode::Recap,
+                (10.0, 40.0),
+                SegmentSource::Subtitle,
+                "old",
+            )],
+        )
+        .await;
+        let (item, changed, alone) =
+            rerun(&task, Mode::Recap, AnalyzerAction::Default, &recap_config()).await;
+        assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!item.subtitle_only(Mode::Recap) && !changed && alone.is_empty());
+        assert_eq!(item.get(Mode::Recap), EpisodeState::NotAnalyzed);
+        assert_eq!(
+            stored(&task, Mode::Recap).await,
+            [(10.0, 40.0, "old".to_owned())]
+        );
+    }
+
+    /// The rest get the subtitle analyzer alone: a match replaces what
+    /// stands; without one the item settles with its rows (re-stamped) or
+    /// without; an unreadable pattern leaves it failed, its row under the old
+    /// hash (`SubtitleOnlyRecapRefresh_InvalidPatternDoesNotSettleNewHash`).
+    #[rstest]
+    #[case::found("Here's the preview", "", Some((150.0, 180.0, SegmentSource::Subtitle, "subtitle")), EpisodeState::Analyzed)]
+    #[case::kept("Dialogue", "", Some((120.0, 180.0, SegmentSource::Chromaprint, "subtitle")), EpisodeState::Analyzed)]
+    #[case::invalid("Here's the preview", "[", Some((120.0, 180.0, SegmentSource::Chromaprint, "old")), EpisodeState::AnalysisFailed)]
+    #[tokio::test]
+    async fn the_rest_rerun_the_subtitle_analyzer_alone(
+        #[case] text: &str,
+        #[case] pattern: &str,
+        #[case] expected: Option<(f64, f64, SegmentSource, &str)>,
+        #[case] state: EpisodeState,
+    ) {
+        let (task, ffmpeg, _h) = analyzer(complete(vec![cue(150.0, 153.0, text)]), None).await;
+        stand(
+            &task,
+            vec![row(
+                Mode::Preview,
+                (120.0, 180.0),
+                SegmentSource::Chromaprint,
+                "old",
+            )],
+        )
+        .await;
+        let mut config = IntroSkipperConfig {
+            enable_subtitle_preview_detection: true,
+            minimum_preview_duration: 5,
+            ..IntroSkipperConfig::default()
+        };
+        if !pattern.is_empty() {
+            pattern.clone_into(&mut config.subtitle_preview_pattern);
+        }
+        let (item, _, alone) = rerun(&task, Mode::Preview, AnalyzerAction::Default, &config).await;
+        assert_eq!(alone, [0]);
+        assert_eq!(item.get(Mode::Preview), state);
+        let read = ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        assert_eq!(read, pattern.is_empty());
+        let rows: Vec<_> = task
+            .actions
+            .segments(ID)
+            .await
+            .expect("rows")
+            .into_iter()
+            .map(|s| (s.start, s.end, s.source, s.config_hash))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(start, end, source, hash)| (start, end, source, hash.to_owned()))
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    /// Without a row or a match, the item settles with none.
+    #[tokio::test]
+    async fn a_rerun_that_finds_nothing_settles_without_segments() {
+        let (task, _, _h) = analyzer(complete(vec![]), None).await;
+        let (item, changed, alone) =
+            rerun(&task, Mode::Recap, AnalyzerAction::Default, &recap_config()).await;
+        assert_eq!(item.get(Mode::Recap), EpisodeState::NoSegments);
+        assert!(!changed);
+        assert_eq!(alone, [0]);
     }
 
     /// `SubtitleText`: markup out, whitespace collapsed, an unclosed tag kept.
