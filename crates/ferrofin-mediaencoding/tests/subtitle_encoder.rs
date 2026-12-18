@@ -87,12 +87,12 @@ impl SubtitleIo for FakeIo {
         self.files.lock().unwrap().get(path).map(|v| v.len() as u64)
     }
 
-    fn delete_file(&self, path: &str) -> Result<(), String> {
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
 
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
         self.files
             .lock()
             .unwrap()

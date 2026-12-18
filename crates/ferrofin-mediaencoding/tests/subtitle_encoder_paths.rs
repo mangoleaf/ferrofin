@@ -122,12 +122,12 @@ impl SubtitleIo for RecordingIo {
         self.files.lock().unwrap().get(path).map(|v| v.len() as u64)
     }
 
-    fn delete_file(&self, path: &str) -> Result<(), String> {
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
 
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
         self.files
             .lock()
             .unwrap()
@@ -549,11 +549,11 @@ impl SubtitleIo for ArcIo {
     async fn file_size(&self, path: &str) -> Option<u64> {
         self.0.file_size(path).await
     }
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        self.0.delete_file(path)
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        self.0.delete_file(path).await
     }
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        self.0.write_file(path, content)
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        self.0.write_file(path, content).await
     }
     async fn file_exists(&self, path: &str) -> bool {
         self.0.file_exists(path).await
@@ -1104,11 +1104,11 @@ impl SubtitleIo for FailableIo {
     async fn file_size(&self, path: &str) -> Option<u64> {
         self.inner.file_size(path).await
     }
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        self.inner.delete_file(path)
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        self.inner.delete_file(path).await
     }
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        self.inner.write_file(path, content)
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, content).await
     }
 }
 
@@ -1139,11 +1139,11 @@ impl SubtitleIo for ArcFailable {
     async fn file_size(&self, p: &str) -> Option<u64> {
         self.0.file_size(p).await
     }
-    fn delete_file(&self, p: &str) -> Result<(), String> {
-        self.0.delete_file(p)
+    async fn delete_file(&self, p: &str) -> Result<(), String> {
+        self.0.delete_file(p).await
     }
-    fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
-        self.0.write_file(p, c)
+    async fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
+        self.0.write_file(p, c).await
     }
 }
 
@@ -1186,11 +1186,11 @@ impl SubtitleIo for ContentIo {
     async fn file_size(&self, p: &str) -> Option<u64> {
         self.inner.file_size(p).await
     }
-    fn delete_file(&self, p: &str) -> Result<(), String> {
-        self.inner.delete_file(p)
+    async fn delete_file(&self, p: &str) -> Result<(), String> {
+        self.inner.delete_file(p).await
     }
-    fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
-        self.inner.write_file(p, c)
+    async fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
+        self.inner.write_file(p, c).await
     }
 }
 
@@ -1670,6 +1670,31 @@ async fn the_default_seam_stats_files_as_dotnet_does() {
     assert_eq!(NoopSubtitleIo.file_size("/no/such/file").await, None);
 }
 
+/// The default seam writes a file whole (replacing what was there), deletes
+/// one, counts a missing one as deleted, and reports what it cannot do.
+#[tokio::test]
+async fn the_default_seam_writes_and_deletes_files() {
+    use ferrofin_mediaencoding::subtitles::encoder::NoopSubtitleIo;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("0.srt.meta");
+    let path = path.to_string_lossy();
+
+    NoopSubtitleIo.write_file(&path, b"1000:1").await.unwrap();
+    NoopSubtitleIo.write_file(&path, b"5:2").await.unwrap();
+    assert_eq!(std::fs::read(&*path).unwrap(), b"5:2");
+
+    NoopSubtitleIo.delete_file(&path).await.unwrap();
+    assert!(!std::path::Path::new(&*path).exists());
+    NoopSubtitleIo.delete_file(&path).await.unwrap();
+
+    let dir = dir.path().to_string_lossy();
+    let error = NoopSubtitleIo.delete_file(&dir).await.unwrap_err();
+    assert!(error.starts_with(&format!("delete {dir}: ")), "{error}");
+    let missing = format!("{dir}/no/such/dir/0.srt");
+    let error = NoopSubtitleIo.write_file(&missing, b"x").await.unwrap_err();
+    assert!(error.starts_with(&format!("write {missing}: ")), "{error}");
+}
+
 // -- ffmpeg stream index: `GetSubtitleStreamIndexForFfmpeg` (v12.2) -------
 
 /// An embedded track is mapped by its position among the video file's own
@@ -1894,11 +1919,11 @@ async fn ffmpegs_stderr_is_logged_once_for_a_run_that_left_outputs_empty(
 /// A conversion ffmpeg left empty fails with what ffmpeg wrote to stderr.
 #[tokio::test]
 async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
-    let io = FailableIo {
+    let io = std::sync::Arc::new(FailableIo {
         empty_outputs: Mutex::new(vec!["/cache/guid-sami/2.srt".to_owned()]),
         stderr: NOTHING_ENCODED.to_owned(),
         ..FailableIo::default()
-    };
+    });
     io.inner
         .files
         .lock()
@@ -1907,7 +1932,7 @@ async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
     let stream = sidecar("sami", "/media/movie.en.smi");
     let source = source_with("guid-sami", "/media/movie.mkv", vec![stream.clone()]);
 
-    let error = SubtitleEncoder::new(SubtitleEditParser::new(), io)
+    let error = SubtitleEncoder::new(SubtitleEditParser::new(), ArcFailable(io.clone()))
         .get_subtitles(&source, &stream, "vtt", 0, 0, false)
         .await
         .unwrap_err()
@@ -1919,5 +1944,10 @@ async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
              {NOTHING_ENCODED}"
         )),
         "{error}"
+    );
+    let files = io.inner.files.lock().unwrap();
+    assert!(
+        !files.contains_key("/cache/guid-sami/2.srt"),
+        "the empty output is deleted"
     );
 }

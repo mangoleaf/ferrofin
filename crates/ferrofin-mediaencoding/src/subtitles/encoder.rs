@@ -245,8 +245,8 @@ pub trait SubtitleIo: Send + Sync {
     /// # Errors
     ///
     /// Returns an error message when the file exists but cannot be deleted.
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        match std::fs::remove_file(path) {
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("delete {path}: {e}")),
@@ -255,14 +255,17 @@ pub trait SubtitleIo: Send + Sync {
 
     /// Writes `content` to the file at `path`, creating or truncating it.
     ///
-    /// Used by the ASS font fix-up to rewrite a successfully extracted subtitle
-    /// with `Arial Unicode MS` in place of `Arial`.
+    /// Used for a cache's `.meta` sidecar, and by the ASS font fix-up to
+    /// rewrite a successfully extracted subtitle with `Arial Unicode MS` in
+    /// place of `Arial`.
     ///
     /// # Errors
     ///
     /// Returns an error message if the write fails.
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        tokio::fs::write(path, content)
+            .await
+            .map_err(|e| format!("write {path}: {e}"))
     }
 
     /// The size in bytes and the last-write time, in .NET ticks (100 ns
@@ -622,6 +625,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             if let Err(err) = self
                 .io
                 .write_file(&cache_meta_path(cache_path), meta.as_bytes())
+                .await
             {
                 tracing::warn!(path = %cache_path, error = %err, "failed to record subtitle cache metadata");
             }
@@ -1014,7 +1018,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                 // upstream's `exitCode == -1` branch.
                 for path in output_paths {
                     tracing::warn!(path = %path, "deleting extracted subtitle due to failure");
-                    if let Err(e) = self.io.delete_file(path) {
+                    if let Err(e) = self.io.delete_file(path).await {
                         tracing::error!(error = %e, path = %path, "error deleting extracted subtitle");
                     }
                 }
@@ -1042,7 +1046,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                                 "ffmpeg subtitle extraction failed"
                             );
                             tracing::warn!(path = %path, "deleting extracted subtitle due to failure");
-                            if let Err(e) = self.io.delete_file(path) {
+                            if let Err(e) = self.io.delete_file(path).await {
                                 tracing::error!(error = %e, path = %path, "error deleting extracted subtitle");
                             }
                         }
@@ -1120,7 +1124,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                 Ok(())
             }
             _ => {
-                let _ = self.io.delete_file(output_path);
+                let _ = self.io.delete_file(output_path).await;
                 let mut message =
                     format!("ffmpeg subtitle conversion produced no output for {output_path}");
                 if !stderr.is_empty() {
@@ -1148,7 +1152,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         };
         if let Some(replaced) = set_ass_font_text(text) {
             tracing::info!(path = %path, "setting ASS font within extracted subtitle");
-            if let Err(e) = self.io.write_file(path, replaced.as_bytes()) {
+            if let Err(e) = self.io.write_file(path, replaced.as_bytes()).await {
                 tracing::warn!(error = %e, path = %path, "could not write ASS font fix-up");
             }
         }

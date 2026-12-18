@@ -383,10 +383,10 @@ mod tests {
         async fn file_size(&self, _path: &str) -> Option<u64> {
             None
         }
-        fn delete_file(&self, _path: &str) -> Result<(), String> {
+        async fn delete_file(&self, _path: &str) -> Result<(), String> {
             Ok(())
         }
-        fn write_file(&self, _path: &str, _content: &[u8]) -> Result<(), String> {
+        async fn write_file(&self, _path: &str, _content: &[u8]) -> Result<(), String> {
             Ok(())
         }
         async fn file_stamp(&self, _path: &str) -> Option<(u64, i64)> {
