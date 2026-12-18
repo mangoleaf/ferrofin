@@ -8473,7 +8473,9 @@ pub const VERIFIED: &[Verified] = &[
                attachments/extractor.rs get_attachment, run_to_completion (the extraction \
                on a task of its own: upstream passes CancellationToken.None), \
                extract_attachment (AttachmentExtractor.GetAttachment, GetAttachmentStream, \
-               ExtractAttachment, ExtractAttachmentInternal) → apps/ferrofin-server \
+               ExtractAttachment, ExtractAttachmentInternal; extract_individually, \
+               ExtractAllAttachmentsIndividuallyInternal's run, while another attachment \
+               is missing) → apps/ferrofin-server \
                media_encoding.rs MediaSourceManagerResolver (GetPlaybackMediaSources(item, \
                null, true, false): ferrofin-core media_source_manager.rs \
                get_playback_media_sources, playback_sources over static_sources \
@@ -8485,9 +8487,17 @@ pub const VERIFIED: &[Verified] = &[
                ResolveSymlinkPaths: a file source's link to an existing file is read from \
                its final target), FfmpegAttachmentIo open_file, \
                run_ffmpeg → handlers/streaming.rs opened_file_response (FileStreamResult)",
-        date: "2026-11-26",
+        date: "2026-12-18",
         divergences: &[
             "A nil videoId is a 404, not GetItemById's 400. Fix path: gl-1695.",
+            "A miss while another attachment of the source is missing too dumps every \
+         missing one in one ffmpeg run (ExtractAllAttachmentsIndividuallyInternal's \
+         arguments, mjpeg skipped) instead of ExtractAttachmentInternal's run for the one \
+         requested: a client rendering ASS asks for every font at once, and each run opens \
+         the whole file. The paths are the same, and so are the bytes served, except \
+         where two attachments share a file name and so a cache path: the first one in \
+         the run fills it, not the first one requested. When that run fails, the \
+         requested attachment is then dumped alone. gl-2178.",
             "A mediaSourceId selects its source in any GUID spelling; upstream compares the N \
          form, ignoring case. Clients echo the id they were given, and an adopted database \
          may hold the hyphenated form.",
