@@ -1620,6 +1620,118 @@ async fn editor_and_rebuild_routes_validate_like_upstream() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The plugin's `[Required]` and non-nullable query parameters go through the
+/// query binder, as Jellyfin's own routes' do (gl-2161): absent, the binder
+/// names the missing member; empty, a non-nullable one (`Guid itemId`,
+/// `AnalysisMode mode`, `bool eraseCache = false`) is refused before the
+/// action runs, so an empty `mode` erases nothing.
+#[tokio::test]
+async fn required_and_non_nullable_query_members_reach_the_binder() {
+    let (_seg, app) = state();
+    let item = Uuid::from_u128(0x52);
+    let segment = Uuid::from_u128(0x53);
+    let editor = |query: &str| format!("/MediaSegmentsApi/{segment}{query}");
+    let segment_body = r#"{"Type":"Intro","StartTicks":0,"EndTicks":10}"#;
+    for (method, uri, body, member, complaint) in [
+        (
+            "DELETE",
+            editor(""),
+            "",
+            "itemId",
+            "The itemId field is required.",
+        ),
+        (
+            "DELETE",
+            editor(&format!("?itemId={item}")),
+            "",
+            "type",
+            "The type field is required.",
+        ),
+        (
+            "DELETE",
+            editor("?itemId=&type=Intro"),
+            "",
+            "itemId",
+            "The value '' is invalid.",
+        ),
+        // Jellyfin's complaint about a blank `string` is "The type field is
+        // required."; the binder's wording is every route's (gl-1672).
+        (
+            "DELETE",
+            editor(&format!("?itemId={item}&type=%20")),
+            "",
+            "type",
+            "The value ' ' is invalid.",
+        ),
+        (
+            "POST",
+            format!("/MediaSegmentsApi/{item}"),
+            segment_body,
+            "providerId",
+            "The providerId field is required.",
+        ),
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=".to_owned(),
+            "",
+            "mode",
+            "The value '' is invalid.",
+        ),
+        (
+            "POST",
+            "/Intros/EraseTimestamps?eraseCache=".to_owned(),
+            "",
+            "eraseCache",
+            "The value '' is invalid.",
+        ),
+        (
+            "POST",
+            "/Intros/RebuildDatabase?forceCleanOnBackupFailure=%20".to_owned(),
+            "",
+            "forceCleanOnBackupFailure",
+            "The value ' ' is invalid.",
+        ),
+        (
+            "POST",
+            "/Intros/ExcludedTimestamps/Clear?eraseTombstones=".to_owned(),
+            "",
+            "eraseTombstones",
+            "The value '' is invalid.",
+        ),
+        (
+            "DELETE",
+            format!("/Intros/Show/{item}/{segment}?eraseTombstones="),
+            "",
+            "eraseTombstones",
+            "The value '' is invalid.",
+        ),
+        (
+            "GET",
+            format!("/Episode/{item}/Segments?includeSuppressed="),
+            "",
+            "includeSuppressed",
+            "The value '' is invalid.",
+        ),
+    ] {
+        let (status, answer) = send(app.clone(), method, &uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {answer}");
+        assert_eq!(
+            answer,
+            format!("Failed to deserialize query string: {member}: {complaint}"),
+            "{method} {uri}"
+        );
+    }
+    // A padded id binds, as `Guid.Parse` trims it: no such segment, `404`.
+    let (status, answer) = send(
+        app,
+        "DELETE",
+        &editor(&format!("?itemId=%20{item}%20&type=Intro")),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+}
+
 /// 12.0's `8d2b7a5`: the editor's delete of another provider's segment
 /// deletes only it; the plugin's own segment of the same bounds and its
 /// analysis stay.
