@@ -80,7 +80,9 @@ pub struct BuiltinPlugin {
     /// persists into, reported verbatim on `GET /Plugins`.
     pub configuration_file_name: &'static str,
     /// The plugin's default configuration, as the JSON
-    /// `GET /Plugins/{id}/Configuration` returns before an admin saves.
+    /// `GET /Plugins/{id}/Configuration` returns before an admin saves. A C#
+    /// `double` is written with a fraction (`1.0`): a save reads an integer
+    /// default as an `int`, which refuses a fraction (gl-2159).
     pub default_config: &'static str,
     /// The `Configuration/config.html` embedded resource, byte-for-byte.
     pub config_page: &'static [u8],
@@ -135,7 +137,7 @@ pub const MUSICBRAINZ: BuiltinPlugin = BuiltinPlugin {
     name: "MusicBrainz",
     description: "Get artist and album metadata from any MusicBrainz server.",
     configuration_file_name: "Jellyfin.Plugin.MusicBrainz.xml",
-    default_config: r#"{"Server":"https://musicbrainz.org","RateLimit":1,"ReplaceArtistName":false}"#,
+    default_config: r#"{"Server":"https://musicbrainz.org","RateLimit":1.0,"ReplaceArtistName":false}"#,
     config_page: include_bytes!("../assets/plugins/musicbrainz.config.html"),
     notice: None,
     config_view: None,
@@ -176,7 +178,7 @@ pub const LISTENBRAINZ: BuiltinPlugin = BuiltinPlugin {
     // ignores it, as upstream's deserializer does.
     default_config: concat!(
         r#"{"LabsServer":"https://labs.api.listenbrainz.org","#,
-        r#""Algorithm":"SessionBased1825Days","RateLimit":1,"SimilarItemsCacheDays":14}"#
+        r#""Algorithm":"SessionBased1825Days","RateLimit":1.0,"SimilarItemsCacheDays":14}"#
     ),
     config_page: include_bytes!("../assets/plugins/listenbrainz.config.html"),
     notice: Some(include_bytes!("../assets/plugins/listenbrainz.NOTICE.md")),
@@ -287,7 +289,7 @@ mod tests {
             serde_json::json!({
                 "LabsServer": "https://labs.api.listenbrainz.org",
                 "Algorithm": "SessionBased1825Days",
-                "RateLimit": 1,
+                "RateLimit": 1.0,
                 "SimilarItemsCacheDays": 14,
                 "AlgorithmString": "session_based_days_1825_session_300_contribution_3_threshold_10_limit_100_filter_True_skip_30"
             })
