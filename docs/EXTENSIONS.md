@@ -65,6 +65,15 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
 - **They surface through `/Plugins`.** `registered_plugins()` turns each extension into a
   plugin descriptor with its seed config, so jellyfin-web's dashboard shows them and links
   their settings page (served via `GET /web/ConfigurationPage`).
+- **The seed config types a save.** A save binds each posted value against the seed config,
+  and a number there tells a C# `int` from a `double` by how it is written: an integer
+  (`8`) is an `int`, so a fraction posted for it is refused with `400`, as Jellyfin's
+  deserializer refuses it; a number with a fraction (`1.0`) is a `double`. Serializing the
+  configuration struct writes every `f64` that way; a hand-written seed writes `1.0`. A
+  server test (`compiled_in_defaults_write_a_double_with_a_fraction`) lists every number
+  member of every compiled-in plugin as an `int` or a `double`, from its C#, and fails on one
+  written the other way or not listed. A WASM plugin's seed carries no such rule: its number
+  members take any number.
 - **Runtime enable/disable, no restart.** The persisted enabled flag lives in the
   `PluginManager`; each extension self-gates on it (disabled → its routes return `404`, its
   scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
@@ -115,7 +124,7 @@ every user's browser, in [JavaScript Injector](#javascript-injector).
 
 | Extension | Upstream | Ported rev | What it does |
 |---|---|---|---|
-| **Intro Skipper** | [intro-skipper/intro-skipper](https://github.com/intro-skipper/intro-skipper) | `db09359` | Intro, credits, recap, preview and commercial detection (audio fingerprints, chapters, black frames), exposed as media segments |
+| **Intro Skipper** | [intro-skipper/intro-skipper](https://github.com/intro-skipper/intro-skipper) | `e29a760` | Intro, credits, recap, preview and commercial detection (audio fingerprints, chapters, black frames), exposed as media segments |
 | **File Transformation** | [IAmParadox27/jellyfin-plugin-file-transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) | `2dd4279` | Transform-on-serve hook other extensions build on |
 | **Merge Versions** | [danieladov/jellyfin-plugin-mergeversions](https://github.com/danieladov/jellyfin-plugin-mergeversions) | `49ae79e` | Bulk-merge duplicate movie/episode versions into one item, two 24h tasks |
 | **LDAP-Auth** | [jellyfin/jellyfin-plugin-ldapauth](https://github.com/jellyfin/jellyfin-plugin-ldapauth) | `d11c86a` | Sign users in against an LDAP directory: accounts created on first sign-in, the admin filter, password changes and reset links, profile pictures, referrals, and an adopted Jellyfin's settings imported |

@@ -103,19 +103,9 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`,
-/// and the `12.0` (`e29a760`) settings ported so far, in its order
-/// (`KeepExistingAnalysis` (PR 1197), `ScanTimeoutSeconds` (`6e0cb17`),
-/// `UseSettledSeasonChromaprintConsensus`,
-/// `SettledSeasonChromaprintConsensusEpisodes`, `PreferredAudioLanguage`,
-/// `PreferAudioStreamWithMostChannels`, `AnchorRecapToColdOpen`, the playback
-/// settings, `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`, the
-/// subtitle detection settings (`e5f447b` PR 1072, `67c224a` PR 1076),
-/// `b29a799`'s `FirstEpisodeIntroMode`, `UseLegacyBlackFrameAnalyzer`
-/// (`300a240`) for `UseAlternativeBlackFrameAnalyzer`, and
-/// `EnhanceChapterCredits` (`a3428a9`) where `12.0` declares it);
-/// `CacheFingerprints`, which `12.0` removed (PR 966), and the
-/// `ExcludeSeries` it dropped (`f04deaa`) are not written.
+/// `e29a760` (`12.0`), in its order, without the `[XmlIgnore]`
+/// `FileTransformationPluginEnabled`; the settings `12.0` removed
+/// (`ferrofin_extensions::intro_skipper::REMOVED_SETTINGS`) are not written.
 const INTRO_SKIPPER: &[&str] = &[
     "SeriesExclusions",
     "MovieExclusions",
@@ -526,6 +516,13 @@ pub(super) async fn export(
                 }
             }
         }
+        // Settings 12.0 removed, which the 10.11 port may have saved: neither
+        // side has them, so they are no loss to report.
+        if counterpart.id == ferrofin_extensions::intro_skipper::EXTENSION_ID {
+            for setting in ferrofin_extensions::intro_skipper::REMOVED_SETTINGS {
+                settings.remove(setting);
+            }
+        }
         if counterpart.id == ferrofin_extensions::javascript_injector::EXTENSION_ID {
             settings.insert(
                 JAVASCRIPT_INJECTOR_REGISTERED.to_owned(),
@@ -913,6 +910,70 @@ mod tests {
                 .not_exported
                 .iter()
                 .any(|n| n.setting == "ReplaceJellyfinLogo"),
+            "{:?}",
+            export.files.not_exported
+        );
+    }
+
+    /// Intro Skipper's settings are written as Intro Skipper `12.0.8.0` on
+    /// `jellyfin/jellyfin:12.4` wrote them (`testdata/IntroSkipper.xml`, every
+    /// setting saved away from its default; `testdata/IntroSkipper.json`, what
+    /// it served back), byte for byte, with `KeepExistingAnalysis`, which
+    /// `c92605a` added after `12.0.8.0`, where `e29a760` declares it.
+    #[test]
+    fn intro_skipper_settings_have_the_shape_jellyfin_writes() {
+        let export = export_defaults(
+            ferrofin_extensions::intro_skipper::EXTENSION_ID,
+            include_str!("testdata/IntroSkipper.json"),
+        );
+        let auto_detect = "  <AutoDetectIntros>false</AutoDetectIntros>\n";
+        let theirs = include_str!("testdata/IntroSkipper.xml").replacen(
+            auto_detect,
+            &format!("{auto_detect}  <KeepExistingAnalysis>false</KeepExistingAnalysis>\n"),
+            1,
+        );
+        assert_eq!(export.files[0].contents, theirs);
+        assert!(export.not_exported.is_empty(), "{:?}", export.not_exported);
+    }
+
+    /// Intro Skipper settings the `10.11` port saved and `12.0` removed are
+    /// neither written nor reported as lost (gl-2131); the others are written.
+    #[tokio::test]
+    async fn intro_skipper_settings_12_0_removed_are_no_loss() {
+        use ferrofin_extensions::intro_skipper::{EXTENSION_ID, REMOVED_SETTINGS};
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "CacheFingerprints": false,
+            "ExcludeSeries": "Old Show",
+            "UseAlternativeBlackFrameAnalyzer": true,
+            "MaximumIntroDuration": 90,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/IntroSkipper.xml"))
+            .expect("written");
+        let written = members(&file.contents);
+        assert_eq!(written["MaximumIntroDuration"], "90");
+        for setting in REMOVED_SETTINGS {
+            assert!(!written.contains_key(setting), "{setting}");
+        }
+        assert!(
+            export.files.not_exported.is_empty(),
             "{:?}",
             export.files.not_exported
         );

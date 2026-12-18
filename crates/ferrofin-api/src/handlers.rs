@@ -4679,7 +4679,11 @@ pub const VERIFIED: &[Verified] = &[
                music/musicvideos library parent → get_music_genres) → handlers/by_name.rs → \
                ferrofin-core item_repository.rs get_genres / get_music_genres \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4693,7 +4697,11 @@ pub const VERIFIED: &[Verified] = &[
                ValueListQuery::genres: the declared parameters only; items.rs \
                resolve_user_or_api_key) → handlers/by_name.rs → ferrofin-core \
                item_repository.rs get_music_genres (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4707,7 +4715,11 @@ pub const VERIFIED: &[Verified] = &[
                the declared parameters only; items.rs resolve_user_or_api_key) → \
                handlers/by_name.rs → ferrofin-core item_repository.rs get_studios \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering"],
@@ -7111,6 +7123,45 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["task-queue"],
+    },
+    Verified {
+        method: "get",
+        path: "/Items/Filters",
+        upstream_file: "Jellyfin.Api/Controllers/FilterController.cs",
+        upstream_method: "GetQueryFiltersLegacy",
+        ferrofin: "handlers/filter.rs get_query_filters_legacy (items.rs resolve_user_opt for \
+               RequestHelpers.GetUserId and GetUserById, an id naming no account leaving no \
+               user; parse_csv_enums_lenient for the comma-delimited includeItemTypes and \
+               mediaTypes; is_trailer_or_program skipping GetParentItem; by_name.rs \
+               resolve_parent for GetParentItem's 400s, a nil id or one naming no item, and \
+               require_scope_visible; is_folder for `item is not Folder`; AncestorIds = \
+               [parentId], Recursive) → ferrofin-core item_repository.rs \
+               get_query_filters_legacy (LibraryManager.GetQueryFiltersLegacy: \
+               top_parent_or_ancestor_scope for SetTopParentOrAncestorIds and resolve_views \
+               for AddUserToQuery, query_restrictions.rs resolve for SetUser's preferences; \
+               BaseItemRepository.GetQueryFiltersLegacy: distinct_years_and_ratings over \
+               years_and_ratings_statement for the years and official ratings, \
+               distinct_genres_and_tags over genres_and_tags_statement, or two \
+               item_values_statement under an ancestor scope, for the genres and tags \
+               grouped by CleanValue, MIN(Value), ordered); translate_query.rs \
+               append_predicates for the TranslateQuery fields the query sets, which no \
+               query-translation row covers yet (gl-1769)",
+        date: "2026-12-17",
+        divergences: &[
+            "With a user and no parentId, upstream's GetParentItem answers the user root \
+             folder, under which the libraries are linked rather than nested, so AncestorIds \
+             = [user root] matches nothing and all four lists are empty; Ferrofin answers the \
+             values of everything the user can see, scoped as the user's unscoped browse. \
+             Jellyfin bug not ported (owner decision 2026-10-24, gl-862).",
+            "With no user (an API key naming none) and no parentId, upstream scopes the \
+             facets to the root folder's descendants (AncestorIds = [RootFolder]); Ferrofin \
+             runs them over every item, so a value on a row in no library can be listed. Fix \
+             path: gl-972.",
+            "The 400 (a nil parentId, one naming no item, or a value the query binder cannot \
+             convert) and 403 (another user's id without the administrator role) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering"],
     },
     Verified {
         method: "get",
@@ -9660,21 +9711,25 @@ pub const VERIFIED: &[Verified] = &[
              their exact name, an undeclared top-level member dropped and an omitted one at its \
              default, a number or a bool read into a string field as its text \
              (JsonStringConverter), a string holding a number into a number field \
-             (AllowReadingFromString), and a nested object's members and a list's elements \
-             bound against the default's) → the plugin's config_save, where a compiled-in \
-             extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
-             plugin never stores in its configuration, D16; JavaScript Injector runs its \
+             (AllowReadingFromString), a fraction refused for an int, which a compiled-in \
+             plugin's default writes as an integer and a double with a fraction \
+             (compiled_in_defaults_write_a_double_with_a_fraction pins each against the \
+             plugin's C#; a WASM plugin's number field takes any number), and a nested \
+             object's members and a list's elements bound against the default's) → the \
+             plugin's config_save, where a compiled-in extension declares one (Single \
+             Sign-On drops a provider's ClientSecret, which the plugin never stores in its \
+             configuration, D16; JavaScript Injector runs its \
              entries' setters, XmlSanitizer.Sanitize, and their initializers for an omitted \
              member) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-16",
+        date: "2026-12-17",
         divergences: &[
-            "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
-             the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
-             which maps no JsonException, so it answers 500 \"Error processing request.\". \
-             Jellyfin bug not ported.",
+            "A body that does not bind (not JSON, empty, an array or a scalar, a member of \
+             the wrong kind, or a fraction for an int) is a 400. Upstream's JsonException \
+             reaches ExceptionMiddleware, which maps no JsonException, so it answers 500 \
+             \"Error processing request.\". Jellyfin bug not ported.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             "A field whose default is null takes any JSON kind, where its C# property's type \
              refuses the wrong one. Fix path: gl-1735.",
@@ -9684,8 +9739,9 @@ pub const VERIFIED: &[Verified] = &[
              Jellyfin bug not ported.",
             "A built-in plugin's C# property setters are not run on the save (save for those a \
              config_save ports, JavaScript Injector's), an enum member \
-             takes any string and an int field a number it cannot hold, which upstream's typed \
-             deserialize settles or refuses. Fix path: gl-1978.",
+             takes any string, and an int field a whole number past its range or one written \
+             with a fraction or an exponent (2.0, \"2.0\", 1e1, stored as the integer), which \
+             upstream's typed deserialize settles or refuses. Fix path: gl-1978.",
             "A null is stored for any field, then left out of every later GET, a restart's \
              included; upstream refuses it for a non-nullable value type (an int, a bool, an \
              enum) with its JsonException's 500, and the default document cannot tell those \

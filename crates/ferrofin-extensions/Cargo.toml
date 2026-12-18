@@ -55,6 +55,8 @@ rand.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Names the Intro Skipper setting a stored configuration cannot read.
+serde_path_to_error.workspace = true
 # The Intro Skipper support bundle lists the settings in declaration order.
 indexmap.workspace = true
 tracing.workspace = true

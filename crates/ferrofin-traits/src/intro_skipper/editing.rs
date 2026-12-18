@@ -183,6 +183,18 @@ pub enum SegmentEdit {
         /// The segment.
         id: Uuid,
     },
+    /// Delete the segment behind one of the plugin's published segments that
+    /// no row's id names, as [`Self::Delete`] deletes it: its
+    /// [`counterpart`] (`EditorDeleteSegmentIntent`'s uncorrelated arm,
+    /// `DeleteExternalRowAsync`). None deletes nothing.
+    DeletePublished {
+        /// The published segment's mode.
+        mode: AnalysisMode,
+        /// Its start, in ticks.
+        start: i64,
+        /// Its end, in ticks.
+        end: i64,
+    },
     /// Bring a tombstone back (`RestoreSegmentIntent`).
     Restore {
         /// The tombstone.
@@ -284,6 +296,47 @@ fn stage_delete(row: &StoredSegment, change: &mut SegmentChange) -> EditorSegmen
     }
 }
 
+/// `DeleteOwnedRowAsync`: the segment deleted as [`stage_delete`] deletes
+/// it, and its mode reopened.
+fn delete(row: &StoredSegment) -> EditPlan {
+    let mut change = SegmentChange::default();
+    let deleted = stage_delete(row, &mut change);
+    let mut plan = EditPlan::new(EditOutcome::Changed(vec![deleted]), change);
+    plan.reopen.push(row.mode);
+    plan
+}
+
+/// How far (`UncorrelatedTickTolerance`) a published segment's bound may sit
+/// from its segment's, in ticks.
+const UNCORRELATED_TICK_TOLERANCE: u64 = 1;
+
+/// `FindUncorrelatedCounterpart`: the segment of `mode` whose bounds each lie
+/// within [`UNCORRELATED_TICK_TOLERANCE`] of the published `start`–`end`
+/// (ticks), the closest, then the lowest id; else, but for Commercial (many
+/// per item), the mode's only segment.
+fn counterpart(
+    segments: &[StoredSegment],
+    mode: AnalysisMode,
+    start: i64,
+    end: i64,
+) -> Option<&StoredSegment> {
+    let of_mode = || segments.iter().filter(move |s| s.mode == mode);
+    let off = |s: &StoredSegment| (ticks(s.start).abs_diff(start), ticks(s.end).abs_diff(end));
+    of_mode()
+        .filter(|s| {
+            let (a, b) = off(s);
+            a <= UNCORRELATED_TICK_TOLERANCE && b <= UNCORRELATED_TICK_TOLERANCE
+        })
+        .min_by_key(|s| {
+            let (a, b) = off(s);
+            (a + b, segment_id(s))
+        })
+        .or_else(|| match of_mode().collect::<Vec<_>>()[..] {
+            [only] if mode != AnalysisMode::Commercial => Some(only),
+            _ => None,
+        })
+}
+
 /// `AddUserSegmentCoreAsync` given the rows it reads: the segment on exactly
 /// the range becomes the user's (a tombstone comes back as the user's), else
 /// a user's segment is added beside the mode's others. The user's segment,
@@ -336,10 +389,7 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
         } => update(rows, item_id, *id, *mode, (*start, *end)),
         SegmentEdit::Delete { id } => {
             if let Some(row) = rows.segments.iter().find(|s| segment_id(s) == *id) {
-                let deleted = stage_delete(row, &mut change);
-                let mut plan = EditPlan::new(EditOutcome::Changed(vec![deleted]), change);
-                plan.reopen.push(row.mode);
-                plan
+                delete(row)
             } else if let Some(tombstone) = rows.tombstones.iter().find(|s| segment_id(s) == *id) {
                 EditPlan::new(
                     EditOutcome::Unchanged(vec![EditorSegment::tombstone(tombstone.clone())]),
@@ -348,6 +398,12 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
             } else {
                 EditPlan::new(EditOutcome::Missing, change)
             }
+        }
+        SegmentEdit::DeletePublished { mode, start, end } => {
+            counterpart(&rows.segments, *mode, *start, *end).map_or_else(
+                || EditPlan::new(EditOutcome::Changed(Vec::new()), change),
+                delete,
+            )
         }
         SegmentEdit::Restore { id } => {
             if let Some(tombstone) = rows.tombstones.iter().find(|s| segment_id(s) == *id) {
@@ -1125,5 +1181,73 @@ mod tests {
         let tombstone = segment_id(&item.tombstones[0]);
         assert!(item.find(tombstone).is_some_and(|r| r.suppressed));
         assert!(item.find(Uuid::from_u128(9)).is_none());
+    }
+
+    /// 12.0's `FindUncorrelatedCounterpart` behind an editor delete of a
+    /// published segment under an older id (`TestSegmentChange`,
+    /// `TestSegmentEditorController`): the segment of the mode within one
+    /// tick of each bound (`EditorDelete_Uncorrelated_MatchesWithinOneTick`),
+    /// the closest of several (`…_SeveralRowsWithinTolerance_DeletesTheExactMatch`),
+    /// else the mode's only segment (`ModeWideFallback_HealsDrift`), not one
+    /// of two (`DeleteSegment_DriftedRow_KeepsExactMatching_…`), never a
+    /// Commercial (`DeleteSegment_DriftedCommercialRow_KeepsExactMatching`)
+    /// and never a tombstone. With none, nothing changes.
+    #[rstest]
+    #[case::within_one_tick(vec![users(Introduction, 0.123_839_8, 50.0)], vec![], Introduction,
+        (1_238_397, 500_000_000), Some(0))]
+    #[case::the_exact_one_of_two_in_tolerance(
+        vec![users(Introduction, 0.123_839_7, 50.0), users(Introduction, 0.123_839_8, 50.0)], vec![],
+        Introduction, (1_238_398, 500_000_000), Some(1))]
+    #[case::two_ticks_off_is_a_drift(vec![auto(Introduction, 50.0, 60.0)], vec![], Introduction,
+        (500_000_002, 600_000_000), Some(0))]
+    #[case::the_modes_only_segment(vec![auto(Introduction, 50.0, 60.0), auto(Recap, 1.0, 2.0)], vec![],
+        Introduction, (100_000_000, 200_000_000), Some(0))]
+    #[case::not_one_of_two(vec![users(Introduction, 10.0, 60.0), users(Introduction, 100.0, 160.0)], vec![],
+        Introduction, (2_000_000_000, 2_600_000_000), None)]
+    #[case::never_a_commercial(vec![users(Commercial, 10.0, 20.0)], vec![], Commercial,
+        (300_000_000, 400_000_000), None)]
+    #[case::a_commercial_within_one_tick(vec![users(Commercial, 10.0, 20.0)], vec![], Commercial,
+        (100_000_001, 200_000_000), Some(0))]
+    #[case::never_a_tombstone(vec![], vec![auto(Introduction, 10.0, 20.0)], Introduction,
+        (100_000_000, 200_000_000), None)]
+    fn a_published_segment_takes_its_counterpart(
+        #[case] segments: Vec<StoredSegment>,
+        #[case] tombstones: Vec<StoredSegment>,
+        #[case] mode: AnalysisMode,
+        #[case] (start, end): (i64, i64),
+        #[case] taken: Option<usize>,
+    ) {
+        let before = rows(segments, tombstones);
+        let plan = plan_edit(
+            &before,
+            ITEM,
+            &SegmentEdit::DeletePublished { mode, start, end },
+        );
+        let want = taken.map_or_else(
+            || EditPlan::new(EditOutcome::Changed(Vec::new()), SegmentChange::default()),
+            |i| delete(&before.segments[i]),
+        );
+        assert_eq!(plan, want);
+    }
+
+    /// Two segments one tick off either way: the lower id is taken, as 12.0
+    /// orders a tie by id.
+    #[test]
+    fn a_tie_takes_the_lower_id() {
+        let pair = vec![
+            users(Introduction, 0.123_839_7, 50.0),
+            users(Introduction, 0.123_839_9, 50.0),
+        ];
+        let lower = pair.iter().min_by_key(|s| segment_id(s)).unwrap().clone();
+        let edit = SegmentEdit::DeletePublished {
+            mode: Introduction,
+            start: 1_238_398,
+            end: 500_000_000,
+        };
+        assert_eq!(plan_edit(&rows(pair, vec![]), ITEM, &edit), delete(&lower));
+    }
+
+    fn users(mode: AnalysisMode, start: f64, end: f64) -> StoredSegment {
+        promoted(&auto(mode, start, end))
     }
 }

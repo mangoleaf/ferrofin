@@ -17,9 +17,9 @@
 //! expression leaves every pending episode unresolved, so the mode stays open
 //! until it is fixed.
 //!
-//! Ferrofin's store keeps one automatic row per mode with the hash it was
-//! analysed under, and no record of which analyzer wrote it; the hash is the
-//! record. So an unresolved episode's rows are kept under a hash no
+//! Ferrofin keeps no analysis record per episode (12.0's analysed items):
+//! the hash an episode's automatic rows carry is the record. So an
+//! unresolved episode's rows are kept under a hash no
 //! configuration gives ([`UNRESOLVED_HASH`]), served but not taken for an
 //! analysis, and a rejected one's standing rows are re-stamped with the
 //! current hash, recorded as upstream records the episode.
@@ -535,7 +535,13 @@ impl DetectSegmentsTask {
                         .segments(id)
                         .await?
                         .into_iter()
-                        .filter(|s| s.mode == mode && !s.is_user_provided && s.config_hash != hash)
+                        .filter(|s| {
+                            // A restored row keeps no hash, so the stale cleanup keeps it.
+                            s.mode == mode
+                                && !s.is_user_provided
+                                && !s.config_hash.is_empty()
+                                && s.config_hash != hash
+                        })
                         .map(|s| s.config_hash)
                         .collect();
                     for previous in stale {
