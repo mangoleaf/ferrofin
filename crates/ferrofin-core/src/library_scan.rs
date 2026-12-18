@@ -17735,11 +17735,27 @@ impl LibraryScanner {
         // `season.nfo` resolves its files one by one, as plain videos
         // (`MovieResolver.cs:167-186,256-263`).
         let per_file = untyped && holds_tv_nfo(&entries);
+        // A folder's own content-type override is the type its children resolve with
+        // (`GetContentType(folder)`): a folder of a movies library set to Home videos or
+        // Photos holds no movie in its own folder either, so its videos resolve one by
+        // one under the folder's own row.
+        let own_type = ferrofin_model::content_type_overrides::content_type_override(
+            ctx.content_types,
+            dir,
+            false,
+        );
         let movie = (dir != root
             && !extras_folder
             && !per_file
             && !matches!(
                 walk.collection_type,
+                Some(
+                    ferrofin_model::data::CollectionType::homevideos
+                        | ferrofin_model::data::CollectionType::photos
+                )
+            )
+            && !matches!(
+                own_type,
                 Some(
                     ferrofin_model::data::CollectionType::homevideos
                         | ferrofin_model::data::CollectionType::photos

@@ -331,6 +331,34 @@ async fn a_movie_library_folder_set_to_shows_holds_series() {
     assert_eq!(below, 3, "the series, its season and its episode");
 }
 
+/// In a typed library a folder's override is what its children resolve with
+/// (`GetContentType(folder)`): a movies library's folder set to Home videos holds
+/// Videos and keeps its own row, never one movie made of its version group.
+#[tokio::test]
+async fn a_movie_library_folder_set_to_home_videos_holds_its_videos() {
+    let files = ["Clips/Clips - First.mp4", "Clips/Clips - Second.mp4"];
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db, _) = library(
+        tmp.path(),
+        Some(CollectionTypeOptions::movies),
+        &files,
+        &[("Clips", "homevideos")],
+    )
+    .await;
+    scanner.scan_all().await.expect("scan");
+    let tree = tree(&db).await;
+    assert!(
+        tree.contains(&row("Folder", "Clips", "Library")),
+        "{tree:?}"
+    );
+    assert_eq!(
+        tree.iter().filter(|(kind, _, _)| kind == "Video").count(),
+        2,
+        "{tree:?}"
+    );
+    assert!(!tree.iter().any(|(kind, _, _)| kind == "Movie"), "{tree:?}");
+}
+
 /// An override set after a scan applies from the next one, as upstream's
 /// (the editor's change takes effect on the folder's next refresh): the
 /// series it replaces goes.
