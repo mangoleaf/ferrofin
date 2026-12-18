@@ -907,7 +907,9 @@ pub trait IntroSkipperStore: Send + Sync {
     /// together, so the next pass analyses them again; user-provided segments
     /// stay (12.0's `EraseItemsAsync`: the season, movie and Clear Excluded
     /// erases and a rescan erase tombstones as asked, a changed file keeps
-    /// them). How many segments and tombstones went.
+    /// them). The items that held a segment are journaled for publishing
+    /// (12.0 journals every addressed item). How many segments and
+    /// tombstones went.
     async fn forget_items(
         &self,
         item_ids: &[Uuid],
@@ -1194,9 +1196,11 @@ struct Memory {
 
 impl Memory {
     /// Journals the items' publishing (12.0's `EnqueueProjectionsAsync`):
-    /// a new marker, or a raised version due now.
+    /// a new marker, or a raised version due now; once per item, however
+    /// often it is named.
     fn enqueue(&mut self, item_ids: impl IntoIterator<Item = Uuid>) {
-        for item_id in item_ids {
+        let mut named = HashSet::new();
+        for item_id in item_ids.into_iter().filter(|id| named.insert(*id)) {
             let marker = self.queue.entry(item_id).or_default();
             marker.version += 1;
             marker.next_attempt = None;
@@ -1918,6 +1922,13 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         erase_tombstones: bool,
     ) -> Result<u64, ServiceError> {
         let mut memory = self.lock()?;
+        // The addressed items holding a segment, as the SQLite store.
+        let held: Vec<Uuid> = memory
+            .segments
+            .iter()
+            .filter(|s| item_ids.contains(&s.item_id))
+            .map(|s| s.item_id)
+            .collect();
         let before = memory.segments.len() + memory.tombstones.len();
         memory
             .segments
@@ -1929,7 +1940,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         for state in memory.states.values_mut() {
             state.episode_ids.retain(|id| !item_ids.contains(id));
         }
-        memory.enqueue(item_ids.iter().copied());
+        memory.enqueue(held);
         Ok(removed)
     }
 }

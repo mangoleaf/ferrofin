@@ -1338,6 +1338,19 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // The addressed items holding a segment, deleted or kept: a kept
+        // user segment may need publishing back (a changed file's scan
+        // clears the item's published rows), and a deleted one unpublishing.
+        // 12.0 journals every addressed item; one without a segment has
+        // nothing to publish here, so it is left alone.
+        let held: Option<String> = sqlx::query_scalar(
+            r#"SELECT json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments"
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
+        )
+        .bind(&ids)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let mut removed = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
@@ -1370,9 +1383,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        // Every addressed item, rows deleted or not: a kept user segment may
-        // need publishing back, and only a publish heals a stale one.
-        enqueue(&mut tx, &ids).await?;
+        enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(removed)
     }
@@ -3582,7 +3593,10 @@ mod tests {
         write(Credits, 30.0, 40.0, "hash").await;
         assert!(queued(&store).await.is_empty(), "a write refused whole");
 
-        // `EraseItems_JournalsEveryAddressedItem`: rows deleted or not.
+        // `EraseItems_JournalsEveryAddressedItem`: rows deleted or not, but
+        // only items holding a segment (an item without one has nothing to
+        // publish, and a scan's prune of an untouched library must write
+        // nothing for it).
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let (automatic, user, bare) = (
             Uuid::from_u128(0x11),
@@ -3602,7 +3616,7 @@ mod tests {
             .forget_items(&[automatic, user, bare], true)
             .await
             .unwrap();
-        let mut want = vec![automatic, user, bare];
+        let mut want = vec![automatic, user];
         want.sort_unstable();
         assert_eq!(queued(&store).await, want);
 
