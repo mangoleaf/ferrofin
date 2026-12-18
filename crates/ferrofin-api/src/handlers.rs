@@ -7114,6 +7114,45 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Items/Filters",
+        upstream_file: "Jellyfin.Api/Controllers/FilterController.cs",
+        upstream_method: "GetQueryFiltersLegacy",
+        ferrofin: "handlers/filter.rs get_query_filters_legacy (items.rs resolve_user_opt for \
+               RequestHelpers.GetUserId and GetUserById, an id naming no account leaving no \
+               user; parse_csv_enums_lenient for the comma-delimited includeItemTypes and \
+               mediaTypes; is_trailer_or_program skipping GetParentItem; by_name.rs \
+               resolve_parent for GetParentItem's 400s, a nil id or one naming no item, and \
+               require_scope_visible; is_folder for `item is not Folder`; AncestorIds = \
+               [parentId], Recursive) → ferrofin-core item_repository.rs \
+               get_query_filters_legacy (LibraryManager.GetQueryFiltersLegacy: \
+               top_parent_or_ancestor_scope for SetTopParentOrAncestorIds and resolve_views \
+               for AddUserToQuery, query_restrictions.rs resolve for SetUser's preferences; \
+               BaseItemRepository.GetQueryFiltersLegacy: distinct_years_and_ratings over \
+               years_and_ratings_statement for the years and official ratings, \
+               distinct_genres_and_tags over genres_and_tags_statement, or two \
+               item_values_statement under an ancestor scope, for the genres and tags \
+               grouped by CleanValue, MIN(Value), ordered); translate_query.rs \
+               append_predicates for the TranslateQuery fields the query sets, which no \
+               query-translation row covers yet (gl-1769)",
+        date: "2026-12-17",
+        divergences: &[
+            "With a user and no parentId, upstream's GetParentItem answers the user root \
+             folder, under which the libraries are linked rather than nested, so AncestorIds \
+             = [user root] matches nothing and all four lists are empty; Ferrofin answers the \
+             values of everything the user can see, scoped as the user's unscoped browse. \
+             Jellyfin bug not ported (owner decision 2026-10-24, gl-862).",
+            "With no user (an API key naming none) and no parentId, upstream scopes the \
+             facets to the root folder's descendants (AncestorIds = [RootFolder]); Ferrofin \
+             runs them over every item, so a value on a row in no library can be listed. Fix \
+             path: gl-972.",
+            "The 400 (a nil parentId, one naming no item, or a value the query binder cannot \
+             convert) and 403 (another user's id without the administrator role) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering"],
+    },
+    Verified {
+        method: "get",
         path: "/Items/Filters2",
         upstream_file: "Jellyfin.Api/Controllers/FilterController.cs",
         upstream_method: "GetQueryFilters",
