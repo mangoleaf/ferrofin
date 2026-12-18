@@ -140,7 +140,9 @@ was left behind and what to do about it:
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
   plugins) have no counterpart, and their settings are not carried. Ferrofin never ran
-  Jellyfin's .NET plugins: install the ones you use again.
+  Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that holds a
+  fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
+  nearest whole number and named here.
 - **Files and stored paths**: what was left out of the copy (Ferrofin's cache, logs and web
   client) and why.
 - **Backups and scheduled tasks**: Ferrofin's backup archives, which Jellyfin cannot restore,

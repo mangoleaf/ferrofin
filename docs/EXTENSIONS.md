@@ -73,7 +73,10 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   server test (`compiled_in_defaults_write_a_double_with_a_fraction`) lists every number
   member of every compiled-in plugin as an `int` or a `double`, from its C#, and fails on one
   written the other way or not listed. A WASM plugin's seed carries no such rule: its number
-  members take any number.
+  members take any number. A fraction v1.6.0 or v1.6.1 saved for an `int` (Intro Skipper's
+  page steps its offsets by 0.5) is read and exported rounded to the nearest whole number,
+  halves away from zero, with a warning naming the setting; the next save stores the whole
+  number.
 - **Runtime enable/disable, no restart.** The persisted enabled flag lives in the
   `PluginManager`; each extension self-gates on it (disabled → its routes return `404`, its
   scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
