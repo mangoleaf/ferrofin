@@ -9,10 +9,10 @@
 //! The method is the plugin's own table (`HardwareDecodeMethod`), not the
 //! transcode's input arguments: those keep the frames on the device for the
 //! hardware filters, and the scans' filters run on the CPU. It follows
-//! NVENC, VAAPI and QSV only, the accelerators the server supports (owner
-//! decision 2026-08-26, the planner's `hardware_path_is_ported`): under AMF
-//! or VideoToolbox, which upstream decodes through D3D11VA and VideoToolbox,
-//! the scans stay in software, as under RKMPP and V4L2M2M.
+//! NVENC, VAAPI and QSV only: under AMF (not supported, owner decision
+//! 2026-08-26), which upstream decodes through D3D11VA, the scans stay in
+//! software, as under RKMPP and V4L2M2M. VideoToolbox is supported, but its
+//! decode here is open work (gl-2175), so its scans stay in software too.
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -194,8 +194,9 @@ pub(crate) fn hardware_decode_method(encoding: &EncodingOptions) -> Vec<String> 
                 "d3d11va".to_owned(),
             ];
         }
-        // AMF and VideoToolbox are not supported (owner decision
-        // 2026-08-26); RKMPP and V4L2M2M decode in software upstream too.
+        // AMF is not supported (owner decision 2026-08-26); VideoToolbox's
+        // decode is open work (gl-2175); RKMPP and V4L2M2M decode in software
+        // upstream too.
         _ => Vec::new(),
     };
     method.into_iter().map(str::to_owned).collect()

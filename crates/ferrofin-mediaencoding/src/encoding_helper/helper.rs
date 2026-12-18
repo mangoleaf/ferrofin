@@ -343,10 +343,11 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// `-bufsize`) and `libsvtav1` (`-b:v`/`-bufsize`) arms, plus the generic
     /// fallback every encoder with no arm of its own takes — NVENC among them —
     /// and the QSV and VAAPI arms. `-mbbrc` is not here: v12.2 moved it into
-    /// `GetEncoderParam`. AMF and VideoToolbox are not supported. The VAAPI
-    /// arm reads the driver from `capabilities`, which must be the planner's
-    /// per-job probe (see [`Self::video_quality_param_with`]): this helper's
-    /// own capabilities never carry the driver, so they always read as VBR.
+    /// `GetEncoderParam`. AMF is not supported; VideoToolbox's arm is open
+    /// work (gl-2172). The VAAPI arm reads the driver from `capabilities`,
+    /// which must be the planner's per-job probe (see
+    /// [`Self::video_quality_param_with`]): this helper's own capabilities
+    /// never carry the driver, so they always read as VBR.
     /// Returns empty when no output bitrate is set.
     #[must_use]
     pub fn video_bitrate_param(
@@ -1087,7 +1088,8 @@ fn codec_specific_quality_args(
 
 /// Builds the encoder's preset/quality argument. Port of `GetEncoderParam`:
 /// the libx264/libx265, libsvtav1, VAAPI, QSV and NVENC arms. AMF has no arm,
-/// as it is out of scope (CLAUDE.md, "Current scope").
+/// as it is out of scope (CLAUDE.md, "Current scope"); VideoToolbox's is open
+/// work (gl-2172).
 ///
 /// `vaapi_intel_ihd` is `IMediaEncoder.IsVaapiDeviceInteliHD`, which gates
 /// the VAAPI arm.

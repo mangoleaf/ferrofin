@@ -700,9 +700,10 @@ compare with.
     derived has no provenance (`Unknown`), so the Preview pass's stale
     cleanup takes it under the Preview hash it was stored with, and the
     derive makes it again.
-  - **Hardware decode:** NVENC, VAAPI and QSV only (owner decision
-    2026-08-26): under AMF and VideoToolbox, which upstream decodes through
-    D3D11VA and VideoToolbox, the scans stay in software. The keyframe scan's
+  - **Hardware decode:** NVENC, VAAPI and QSV only: under AMF (not
+    supported, owner decision 2026-08-26), which upstream decodes through
+    D3D11VA, the scans stay in software, and so they do under VideoToolbox
+    until its decode is ported here. The keyframe scan's
     page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
     through `yuv420p10le` first; a hardware run that exits nonzero, times out
     or breaks the pipe is thrown away and run again in software. The video

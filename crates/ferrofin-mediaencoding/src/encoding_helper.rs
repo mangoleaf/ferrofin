@@ -11,7 +11,8 @@
 //!   `can_stream_copy_{video,audio}`.
 //! - [`hw`] holds the hardware-acceleration half: the probed environment, the
 //!   version gates, the device-init graphs, decoder/encoder selection, and the
-//!   NVENC, VAAPI and QSV filter chains. See that module's own docs.
+//!   NVENC, VAAPI, QSV and VideoToolbox filter chains. See that module's own
+//!   docs.
 //! - [`bitstream`] holds the Dolby Vision / HDR10+ metadata removal the
 //!   stream-copy decision and the copy path both consult.
 //!

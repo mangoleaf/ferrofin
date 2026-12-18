@@ -864,6 +864,8 @@ fn accelerated_command(
             options,
             Some(stream),
         ),
+        vt_tonemap_available: hw::tonemap::is_videotoolbox_tonemap_available(options, Some(stream)),
+        pixel_format: stream.pixel_format.as_deref(),
         source_codec: stream.codec.as_deref(),
         requires_dovi_reshaping: hw::tonemap::requires_dovi_reshaping(Some(stream)),
         is_hevc_rext: hw::decoder::is_video_stream_hevc_rext(Some(stream)),
@@ -873,16 +875,18 @@ fn accelerated_command(
         HardwareAccelerationType::vaapi => hw::vaapi::vaapi_vid_filter_chain(&chain_input),
         HardwareAccelerationType::qsv => hw::qsv::intel_vid_filter_chain(&chain_input),
         HardwareAccelerationType::nvenc => hw::nvidia::nvidia_vid_filter_chain(&chain_input),
-        // AMF, VideoToolbox, RKMPP and V4L2M2M have no ported filter chain.
-        // That is the owner's scope decision (CLAUDE.md, "Current scope"), not
-        // an oversight, and it is why `supports_keyframe_only_decode` can say
-        // `true` for three of them while this returns `None` — that predicate
+        // AMF, RKMPP and V4L2M2M have no ported filter chain. That is the
+        // owner's scope decision (CLAUDE.md, "Current scope"), not an
+        // oversight, and it is why `supports_keyframe_only_decode` can say
+        // `true` for two of them while this returns `None` — that predicate
         // is a faithful port of upstream's, and the chain is the part that
         // does not exist. Supporting one means porting its chain, its
         // `GetEncoderParam`/`GetVideoBitrateParam` arms, its trickplay extras
-        // (`-hwaccel_flags +low_priority` for VideoToolbox, `-allow_sw 1`, and
-        // the VideoToolbox/RKMPP arms of `mjpeg_quality`), and verifying on
-        // the real device.
+        // (`-allow_sw 1` and the RKMPP arm of `mjpeg_quality`), and verifying
+        // on the real device. TODO(gl-2174): VideoToolbox has its chain
+        // (`hw::apple`); its trickplay arms (`-hwaccel_flags +low_priority`,
+        // the `mjpeg_videotoolbox` quality) are open work, so it stays in
+        // software here until they land.
         HardwareAccelerationType::amf
         | HardwareAccelerationType::videotoolbox
         | HardwareAccelerationType::rkmpp
@@ -1024,8 +1028,9 @@ fn frame_matrix(stream: &MediaStream, graph: &str) -> Option<&'static str> {
 /// The `100 / 30` in the C# is **integer** division, so the step is 3 and the
 /// top of the range is 100, not 100.0 with a 3.33 step. Reproduce the integer.
 ///
-/// The VideoToolbox and RKMPP arms are not ported; they belong with those
-/// vendors' filter chains, which are out of scope (see the `match` above).
+/// The RKMPP arm is not ported: it belongs with that vendor's filter chain,
+/// which is out of scope (see the `match` above). TODO(gl-2174): the
+/// VideoToolbox arm (`mjpeg_videotoolbox`) comes with its trickplay wiring.
 fn mjpeg_quality(video_encoder: &str, qscale: i32) -> (&'static str, i32) {
     let quality = qscale.clamp(1, 31);
     let encoder = video_encoder.to_ascii_lowercase();
@@ -4120,9 +4125,10 @@ mod accelerated_tests {
             assert!(args.contains("-threads 1 "), "{accel:?}: {args}");
         }
 
-        // The four with no ported chain decline, whatever the keyframe gate
+        // The three with no ported chain decline, whatever the keyframe gate
         // says about them -- that predicate is a faithful port, the chain is
-        // the part that does not exist.
+        // the part that does not exist. VideoToolbox has its chain but no
+        // trickplay wiring yet (gl-2174), so it declines too.
         for accel in [
             HardwareAccelerationType::amf,
             HardwareAccelerationType::videotoolbox,

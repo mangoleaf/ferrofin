@@ -1865,9 +1865,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              per video and width (docs/conventions/LOGGING.md), and a run stopped for writing \
              no new frame logs no lines of its own: its reason is in the error the caller \
              logs.",
-            "AMF, VideoToolbox, RKMPP and V4L2M2M have no ported filter chain, so a job \
-             configured for one takes the software path. That is the owner's hardware scope \
-             decision (CLAUDE.md, Current scope).",
+            "AMF, RKMPP and V4L2M2M have no ported filter chain, so a job configured for one \
+             takes the software path. That is the owner's hardware scope decision (CLAUDE.md, \
+             Current scope). VideoToolbox's trickplay wiring (the Apple chain, +low_priority \
+             and the mjpeg_videotoolbox quality) is open work (gl-2174): until then it runs \
+             in software.",
             "A git build (ffmpeg version N-…) is read as the release its libavutil names \
              (encoder_validator.rs get_ffmpeg_version_internal) and gets -fps_mode from 5.1 \
              on, where upstream's GetFFmpegVersionInternal reads every such build as 4.4 and \
@@ -2743,16 +2745,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
                    output and HLS muxer arguments, the -copyts of upstream's HLS command line \
                    among them, gl-1768",
-        date: "2026-12-18",
+        date: "2026-11-17",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
              type, as the hardware device arguments do, so an audio-route request for a video \
              item with an accelerator configured passes it, where upstream's audio routes are \
              never video requests, and a video-route request for an audio item does not; \
              ffmpeg reads the file's own demuxer either way. Fix path: gl-1831.",
-            "AMF and RKMPP decode in software here. VideoToolbox copies decoded frames \
-             back to system memory. All three keep ffmpeg's software scaler enabled \
-             (no -noautoscale), including when the decoder selector names a decoder.",
+            "An AMF or RKMPP job passes no -noautoscale where its accelerator names a \
+             decoder: it decodes in software here, so ffmpeg keeps its scaler. That is the \
+             owner's hardware scope decision (CLAUDE.md, Current scope).",
             "A seeked HLS job copying the video passes -noaccurate_seek (not for a wtv \
              input), which upstream does not: Ferrofin's HLS output carries -output_ts_offset \
              in place of upstream's -copyts, and without it a re-encoded audio track would \

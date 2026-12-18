@@ -378,15 +378,11 @@ All 412 operations in the vendored Jellyfin 10.11.8 contract are implemented. Wo
 end-to-end: authentication, users and QuickConnect; Single Sign-On (OpenID Connect) and LDAP
 sign-in; library scan with live filesystem watching and the Sonarr/Radarr webhooks; browse and
 query; images; sessions, playstate and remote control; WebSocket push; playlists and
-collections; direct play and live HLS transcoding (NVENC, VAAPI and QSV hardware paths); Live
-TV with M3U and HDHomeRun tuners, XMLTV and Schedules Direct guides, and DVR; SyncPlay; 20
-scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media segments; Intro
-Skipper and Merge Versions; photo and book libraries; backup and restore; adopting a Jellyfin
-database and exporting to Jellyfin.
-
-On macOS, select **VideoToolbox** in the transcoding settings and enable the input
-codecs to decode in hardware. FFmpeg copies the decoded frames into system memory
-for software filtering and encoding. Direct stream copies skip decoding.
+collections; direct play and live HLS transcoding (NVENC, VAAPI, QSV and VideoToolbox hardware
+paths); Live TV with M3U and HDHomeRun tuners, XMLTV and Schedules Direct guides, and DVR;
+SyncPlay; 20 scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media
+segments; Intro Skipper and Merge Versions; photo and book libraries; backup and restore;
+adopting a Jellyfin database and exporting to Jellyfin.
 
 Not implemented, by design: .NET-style native plugin loading (see above), DLNA server
 discovery (SSDP), and the AMF, RKMPP and V4L2M2M hardware transcode paths

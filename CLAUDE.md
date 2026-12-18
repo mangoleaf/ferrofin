@@ -552,15 +552,19 @@ The real remaining gaps are **by design**, not un-ported routes:
   `BoxSet.IsSaveLocalMetadataEnabled()` and `Playlist.IsSaveLocalMetadataEnabled()` always
   write `collection.xml` and `playlist.xml`; here a file left in place can be read again at a
   refresh until the library names the saver or turns saving on.
-- **Hardware transcoding is NVENC, VAAPI and QSV only.** AMF (AMD on Windows),
-  VideoToolbox (macOS), RKMPP (Rockchip) and V4L2M2M are **not supported** — an owner
-  decision (2026-08-26), not an un-ported route: their filter chains cannot be verified
-  without the hardware to run them on, and an unverified hardware pipeline is how you
-  ship silent green frames or a wedged GPU. Selecting one of them is safe — the job
-  falls back to a full software transcode — and the server logs a warning naming the
-  supported set, so an idle GPU is never a silent mystery. Supporting one means porting
-  its chain **and** its `GetEncoderParam`/`GetVideoBitrateParam` arms, verifying on real
-  hardware, and adding it to `hardware_path_is_ported`.
+- **Hardware transcoding is NVENC, VAAPI, QSV and VideoToolbox.** AMF (AMD on Windows),
+  RKMPP (Rockchip) and V4L2M2M are **not supported** — an owner decision (2026-08-26),
+  not an un-ported route: their filter chains cannot be verified without the hardware to
+  run them on, and an unverified hardware pipeline is how you ship silent green frames or
+  a wedged GPU. Selecting one of them is safe — the job falls back to a full software
+  transcode — and the server logs a warning naming the supported set, so an idle GPU is
+  never a silent mystery. Supporting one means porting its chain **and** its
+  `GetEncoderParam`/`GetVideoBitrateParam` arms, verifying on real hardware, and adding
+  it to `hardware_path_is_ported`. VideoToolbox (macOS) came back into scope on
+  2026-12-18: the owner verifies it on Macs. It decodes, scales, deinterlaces, rotates,
+  tone-maps and burns subtitles in on the GPU, but encodes in software until its
+  encoders are ported; its AV1 decode, trickplay and Intro Skipper's decode are being
+  ported too. It has not yet been run on a Mac.
 - **Images are shrunk with Lanczos3, not Skia's filters** — owner decisions (2026-11-05, narrowed to
   shrinks 2026-11-23). Upstream's `SkiaEncoder.ResizeImage` shrinks with bilinear sampling over mipmaps
   and then sharpens with a 3×3 kernel (`SharpenInPlace`); Ferrofin shrinks with Lanczos3

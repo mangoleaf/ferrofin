@@ -176,6 +176,14 @@ pub struct ChainInput<'a> {
     /// chain that recomputed it could disagree with the device arguments
     /// already emitted.
     pub vpp_tonemap_available: bool,
+    /// Whether VideoToolbox's own tonemap applies (see
+    /// [`super::tonemap::is_videotoolbox_tonemap_available`]). Read by the
+    /// Apple chain only, which folds it into `scale_vt` and otherwise falls
+    /// back to the Metal tonemap that [`Self::do_hw_tonemap`] gates.
+    pub vt_tonemap_available: bool,
+    /// The source's pixel format, which decides the Apple chain's scaler
+    /// output format (`nv12`, or `p010le` for the Metal tonemap).
+    pub pixel_format: Option<&'a str>,
     /// The **source** video codec, which decides whether VAAPI can decode it
     /// at all — upstream's `IsVaapiSupported` rejects `mpeg4` outright.
     pub source_codec: Option<&'a str>,
@@ -622,6 +630,8 @@ mod tests {
             do_hw_tonemap: false,
             vpp_tonemap_available: false,
             vulkan_tonemap_available: false,
+            vt_tonemap_available: false,
+            pixel_format: Some("yuv420p"),
             source_codec: Some("h264"),
             requires_dovi_reshaping: false,
             is_hevc_rext: false,

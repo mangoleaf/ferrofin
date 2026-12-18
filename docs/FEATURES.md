@@ -110,16 +110,15 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
     size: asked for a bitrate at or above the source's with no size, it shrinks a
     1080x1920 video to 606x1080, and its playlist `RESOLUTION` reads landscape (720x405
     for a 720x1280 encode). Ferrofin keeps the 1080x1920 and reports the size it encodes.
-- **Hardware transcoding** — **NVENC, VAAPI and QSV**. Decode, scale, deinterlace, rotate,
+- **Hardware transcoding** — **NVENC, VAAPI, QSV and VideoToolbox**. Decode, scale, deinterlace, rotate,
   HDR→SDR tonemap and subtitle compositing all run on the GPU where the driver supports
   it, with the pipeline chosen from a runtime probe of the device rather than from
   configuration. NVENC is verified on real hardware; VAAPI and QSV are verified against
   the upstream argument shapes (except QSV's HLS keyframes, forced as IDR frames like
-  NVENC's) but **have not yet been run on an Intel or AMD GPU**.
-  **VideoToolbox** supports decoding on macOS with a compatible FFmpeg build.
-  Frames return to system memory for scaling, tone mapping, subtitle burn-in and
-  software encoding. AV1 stays in software pending a hardware capability probe.
-  Tested on an Apple M4 with H.264 8-bit and HEVC 10-bit input.
+  NVENC's) but **have not yet been run on an Intel or AMD GPU**. VideoToolbox (macOS)
+  follows Jellyfin's Apple chain, verified against the upstream argument shapes but
+  **not yet run on a Mac**; it encodes in software for now, and its hardware encoders,
+  AV1 decode, trickplay and Intro Skipper's decode are open work.
   **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device
