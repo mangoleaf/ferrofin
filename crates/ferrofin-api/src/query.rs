@@ -17,20 +17,39 @@ use axum::http::{Method, StatusCode, Uri, request::Parts};
 use axum::response::{IntoResponse, Response};
 use serde::de::{self, DeserializeOwned, Visitor};
 
+use crate::extract::ProblemDetails;
+
 pub(crate) mod value;
 
 /// Case-insensitive query binding with first-value scalars and merged collections.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Query<T>(pub T);
 
-/// A query binding failure with axum's HTTP 400 status and diagnostic format.
-#[derive(Debug, thiserror::Error)]
-#[error("Failed to deserialize query string: {0}")]
-pub struct QueryRejection(#[source] serde_path_to_error::Error<serde_urlencoded::de::Error>);
+/// A query binding failure: every failing member with ASP.NET's complaint
+/// about it, answered as the `[ApiController]` model-state filter answers,
+/// a `400` `ValidationProblemDetails` ([`ProblemDetails`]) keyed by member.
+#[derive(Debug)]
+pub struct QueryRejection(Vec<(String, String)>);
+
+impl fmt::Display for QueryRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid query")?;
+        for (member, complaint) in &self.0 {
+            write!(f, "; {member}: {complaint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for QueryRejection {}
 
 impl IntoResponse for QueryRejection {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, self.to_string()).into_response()
+        match ProblemDetails::members_validation(self.0) {
+            Some(problem) => problem.traced().into_response(),
+            // Never built empty: a rejection names a member.
+            None => StatusCode::BAD_REQUEST.into_response(),
+        }
     }
 }
 
@@ -78,7 +97,7 @@ impl<T: QueryParameters> Query<T> {
     }
 
     /// Binds `uri`'s query, treating an empty value of a `non_nullable` member
-    /// as invalid and an absent `required` one as missing.
+    /// as invalid and an absent or blank `required` one as missing.
     fn bind(
         uri: &Uri,
         non_nullable: &[String],
@@ -86,24 +105,66 @@ impl<T: QueryParameters> Query<T> {
     ) -> Result<Self, QueryRejection> {
         let fields = fields::<T>();
         let query = uri.query().unwrap_or_default();
-        let normalized = normalize(query, fields, T::COLLECTIONS);
         // Bind directly: adding '=' to bare parameters can grow an otherwise
-        // valid request beyond http::Uri's size limit. Use the same deserializer
-        // and error paths as axum without constructing another URI.
-        let pairs = form_urlencoded::parse(normalized.as_deref().unwrap_or(query).as_bytes());
-        // A struct DTO's values convert like ASP.NET's `SimpleTypeModelBinder`
-        // (`value.rs`); raw pairs (no members) keep `serde_urlencoded`.
+        // valid request beyond http::Uri's size limit.
+        let normalized = normalize(query, fields, T::COLLECTIONS);
+        let normalized = normalized.as_deref().unwrap_or(query);
+        // Raw pairs (no members) keep `serde_urlencoded`.
         if fields.is_empty() {
-            serde_path_to_error::deserialize(serde_urlencoded::Deserializer::new(pairs))
-        } else {
-            serde_path_to_error::deserialize(value::Pairs {
-                input: pairs,
-                non_nullable,
-                required,
-            })
+            return serde_urlencoded::from_str(normalized).map(Self).map_err(
+                |e: serde_urlencoded::de::Error| {
+                    QueryRejection(vec![root_complaint(e.to_string())])
+                },
+            );
         }
-        .map(Self)
-        .map_err(QueryRejection)
+        let pairs = form_urlencoded::parse(normalized.as_bytes());
+        // A struct DTO's values convert like ASP.NET's `SimpleTypeModelBinder`
+        // (`value.rs`), and like its model state the rejection names every
+        // failing member: those `CheckModel` and `[Required]` refuse, then
+        // each value that does not convert, binding again without the members
+        // already named (at most once per member the DTO declares).
+        let mut failures = value::complaints(query, non_nullable, required);
+        loop {
+            let input = pairs.filter(|(key, _)| {
+                !failures
+                    .iter()
+                    .any(|(member, _)| member.eq_ignore_ascii_case(key))
+            });
+            let error = match serde_path_to_error::deserialize(value::Pairs { input }) {
+                Ok(bound) if failures.is_empty() => return Ok(Self(bound)),
+                Ok(_) => break,
+                Err(error) => error,
+            };
+            let member = error.path().to_string();
+            if member == "." || failures.iter().any(|(m, _)| *m == member) {
+                // A struct-level failure (a member the DTO cannot do without)
+                // comes after every value has bound; one for a member already
+                // named adds nothing.
+                if failures.is_empty() {
+                    failures.push(root_complaint(error.into_inner().to_string()));
+                }
+                break;
+            }
+            let complaint = value::invalid(query, &member, error.inner());
+            failures.push((member, complaint));
+        }
+        Err(QueryRejection(failures))
+    }
+}
+
+/// The complaint for a failure serde reports at the query's root: serde's
+/// "missing field" for a member the DTO cannot do without is `[Required]`'s
+/// "The X field is required."; anything else keeps its text under `""`.
+fn root_complaint(message: String) -> (String, String) {
+    match message
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        Some(member) => (
+            member.to_owned(),
+            format!("The {member} field is required."),
+        ),
+        None => (String::new(), message),
     }
 }
 
@@ -148,15 +209,16 @@ struct RouteTable {
     parsed: OnceLock<HashMap<String, Vec<String>>>,
 }
 
-/// Members whose C# type refuses an empty value (a non-nullable value type,
-/// `[Required]`, or a non-nullable `string`).
+/// Members whose C# type is a non-nullable value type, which `CheckModel`
+/// refuses empty: "The value '' is invalid.".
 static NON_NULLABLE: RouteTable = RouteTable {
     json: include_str!("query/non_nullable.json"),
     parsed: OnceLock::new(),
 };
 
-/// Members that must also be present (`[Required]`, or a non-nullable `string`
-/// without a default): absent, `CheckModel` answers "The X field is required.".
+/// Members `[Required]` refuses null for (`[Required]`, or a non-nullable
+/// `string` without a default): absent, or blank and not a value type, "The X
+/// field is required.".
 static REQUIRED: RouteTable = RouteTable {
     json: include_str!("query/required.json"),
     parsed: OnceLock::new(),
@@ -559,18 +621,25 @@ pub(crate) mod tests {
             .contains(&"enableRedirection".to_owned())
         );
         // A ported plugin's members, from its controller and its own enums
-        // (gl-2161): upstream's `{segmentId}` is the router's `{itemId}`.
-        let editor_delete = "/MediaSegmentsApi/{itemId}";
-        for table in [&super::NON_NULLABLE, &super::REQUIRED] {
-            assert_eq!(
-                super::lookup(table, &Method::DELETE, editor_delete),
-                ["itemId", "type"]
-            );
-            assert_eq!(
-                super::lookup(table, &Method::POST, editor_delete),
-                ["providerId"]
-            );
-        }
+        // (gl-2161): upstream's `{segmentId}` is the router's `{itemId}`. A
+        // `string` is required but never "invalid" (gl-2176).
+        let editor = "/MediaSegmentsApi/{itemId}";
+        assert_eq!(
+            super::lookup(&super::NON_NULLABLE, &Method::DELETE, editor),
+            ["itemId"]
+        );
+        assert_eq!(
+            super::required_members(&Method::DELETE, editor),
+            ["itemId", "type"]
+        );
+        assert_eq!(
+            super::lookup(&super::NON_NULLABLE, &Method::POST, editor),
+            &[] as &[String]
+        );
+        assert_eq!(
+            super::required_members(&Method::POST, editor),
+            ["providerId"]
+        );
         assert_eq!(
             super::lookup(
                 &super::NON_NULLABLE,
@@ -893,34 +962,98 @@ pub(crate) mod tests {
         }
     }
 
+    /// The rejection is ASP.NET's `ValidationProblemDetails`, byte for byte
+    /// but for the `traceId`: every failing member, keyed in model-state
+    /// order, each value quoted with every non-empty value of its key and
+    /// escaped as `System.Text.Json` escapes it (measured on Jellyfin 12.4,
+    /// `GET /Items?limit=abc&LIMIT=7`, `?limit=a'b<c&d"eé`).
     #[tokio::test]
-    // axum's own binder is the oracle for the rejection shape here.
-    #[allow(clippy::disallowed_types)]
-    async fn invalid_queries_preserve_axums_rejection_response() {
+    async fn a_rejection_is_aspnets_problem_document_naming_every_member() {
         use axum::response::IntoResponse;
 
-        for (input, first_only) in [
-            ("LIMIT=bad&limit=7", "limit=bad"),
-            ("RECURSIVE=maybe&recursive=true", "recursive=maybe"),
-            ("USERID=invalid&userId=", "userId=invalid"),
+        const PREFIX: &str = r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,"errors":"#;
+        for (input, errors) in [
+            (
+                "LIMIT=bad&limit=7",
+                r#"{"limit":["The value \u0027bad,7\u0027 is not valid."]}"#,
+            ),
+            (
+                "RECURSIVE=maybe&recursive=true",
+                r#"{"recursive":["The value \u0027maybe,true\u0027 is not valid."]}"#,
+            ),
+            (
+                "USERID=invalid&userId=",
+                r#"{"userId":["The value \u0027invalid\u0027 is not valid."]}"#,
+            ),
+            (
+                "limit=a%27b%3Cc%26d%22e%C3%A9",
+                r#"{"limit":["The value \u0027a\u0027b\u003Cc\u0026d\u0022e\u00E9\u0027 is not valid."]}"#,
+            ),
+            // Wire order is not the document's: length, then name.
+            (
+                "recursive=maybe&userId=x&limit=bad&name=ok",
+                concat!(
+                    r#"{"limit":["The value \u0027bad\u0027 is not valid."],"#,
+                    r#""userId":["The value \u0027x\u0027 is not valid."],"#,
+                    r#""recursive":["The value \u0027maybe\u0027 is not valid."]}"#
+                ),
+            ),
         ] {
-            let actual = mixed(input).unwrap_err().into_response();
-            let expected = axum::extract::Query::<Mixed>::try_from_uri(
-                &format!("/?{first_only}").parse().unwrap(),
-            )
-            .unwrap_err()
-            .into_response();
-            assert_eq!(actual.status(), expected.status());
-            assert_eq!(actual.headers(), expected.headers());
+            let response = mixed(input).unwrap_err().into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
             assert_eq!(
-                axum::body::to_bytes(actual.into_body(), usize::MAX)
-                    .await
-                    .unwrap(),
-                axum::body::to_bytes(expected.into_body(), usize::MAX)
-                    .await
-                    .unwrap()
+                response.headers()[axum::http::header::CONTENT_TYPE],
+                "application/json; charset=utf-8"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            let (document, trace_id) = body
+                .rsplit_once(r#","traceId":""#)
+                .unwrap_or_else(|| panic!("{input}: {body}"));
+            assert_eq!(document, format!("{PREFIX}{errors}"), "{input}");
+            // `00-<trace>-<span>-<flags>`, as `Activity.Id` is written.
+            let parts: Vec<&str> = trace_id.trim_end_matches("\"}").split('-').collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                [2, 32, 16, 2],
+                "{trace_id}"
             );
         }
+    }
+
+    /// A member the DTO cannot do without, absent and not in the tables,
+    /// is `[Required]`'s complaint.
+    #[test]
+    fn a_member_the_dto_requires_is_required() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct Strict {
+            item_id: uuid::Uuid,
+            limit: Option<i32>,
+        }
+        impl QueryParameters for Strict {
+            const COLLECTIONS: &'static [(&'static str, char)] = &[];
+        }
+        let rejection = Query::<Strict>::try_from_uri(&"/?limit=x".parse().unwrap()).unwrap_err();
+        assert_eq!(
+            rejection.0,
+            [("limit".to_owned(), "The value 'x' is not valid.".to_owned())]
+        );
+        let rejection = Query::<Strict>::try_from_uri(&"/?limit=1".parse().unwrap()).unwrap_err();
+        assert_eq!(
+            rejection.0,
+            [(
+                "itemId".to_owned(),
+                "The itemId field is required.".to_owned()
+            )]
+        );
+        assert_eq!(
+            rejection.to_string(),
+            "invalid query; itemId: The itemId field is required."
+        );
     }
 
     #[tokio::test]

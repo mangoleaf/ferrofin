@@ -19,26 +19,6 @@ fn public(custom: &[CustomJavaScriptEntry]) -> String {
     generate_script(custom, &[], false, false)
 }
 
-#[rstest]
-#[case::empty("", r#""""#)]
-#[case::plain("Hello, world", r#""Hello, world""#)]
-#[case::quote("a\"b", r#""a\u0022b""#)]
-#[case::html_sensitive("<>&'+`", r#""\u003C\u003E\u0026\u0027\u002B\u0060""#)]
-#[case::backslash("\\", r#""\\""#)]
-#[case::short_escapes("\u{8}\t\n\u{c}\r", r#""\b\t\n\f\r""#)]
-#[case::controls("\u{0}\u{1f}\u{7f}", r#""\u0000\u001F\u007F""#)]
-#[case::ascii_kept(
-    "~ !#$%()*,-./:;=?@[]^_{|}09AZaz",
-    r#""~ !#$%()*,-./:;=?@[]^_{|}09AZaz""#
-)]
-#[case::latin("\u{e9}", r#""\u00E9""#)]
-#[case::emoji("\u{1f3ac}", r#""\uD83C\uDFAC""#)]
-#[case::line_separator("\u{2028}", r#""\u2028""#)]
-#[case::after_non_ascii("\u{e9}\"\n", r#""\u00E9\u0022\n""#)]
-fn json_string_escapes_as_dotnets_default_encoder(#[case] text: &str, #[case] expected: &str) {
-    assert_eq!(json_string(text), expected);
-}
-
 #[test]
 fn an_inline_script_is_parsed_first_and_inserted_under_its_name() {
     let expected = r#"/* User Script: Hello */

@@ -235,12 +235,13 @@ struct HlsQuery {
     /// PlaybackInfo `TranscodingUrl` emits `VideoBitrate`; both reach this field
     /// because keys bind ignoring case. Dropping the contract form once lost the
     /// negotiated cap (no `-maxrate`/`-bufsize`, and a source-bitrate BANDWIDTH
-    /// in the master).
-    #[serde(default)]
+    /// in the master). Named as the contract names it, the key a 400 files its
+    /// complaint under.
+    #[serde(default, rename = "videoBitRate")]
     video_bitrate: Option<i32>,
     /// The negotiated audio bitrate cap in bit/s (`audioBitRate` in the
     /// contract; see [`Self::video_bitrate`] for the spellings).
-    #[serde(default)]
+    #[serde(default, rename = "audioBitRate")]
     audio_bitrate: Option<i32>,
     /// The client's overall bitrate cap; the audio routes encode to it when
     /// no `audioBitRate` is given ([`build_audio_request`]).

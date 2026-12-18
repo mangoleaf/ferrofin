@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Generate crates/ferrofin-api/src/query/{non_nullable,required,body}.json.
 
-For every upstream API action, list the query parameters that refuse an empty
-value: a NON-nullable value type (`bool enableTotalRecordCount = true`, `int
-limit = 20`), anything `[Required]`, and a non-nullable `string` (nullable
-reference types are on upstream, so MVC treats it as implicitly required). ASP.NET's `SimpleTypeModelBinder` binds an empty or
-whitespace value to null and `CheckModel` then rejects it for exactly these
-parameters ("The value '' is invalid.", 400); a nullable parameter (`bool?
-isFavorite`) just binds null. The OpenAPI document cannot tell the two apart
+For every upstream API action, list the query parameters whose C# type is a
+NON-nullable value type (`bool enableTotalRecordCount = true`, `int limit =
+20`, `Guid itemId`, an enum), `[Required]` or not. ASP.NET's
+`SimpleTypeModelBinder` binds an empty or whitespace value to null and
+`CheckModel` then rejects it for exactly these parameters ("The value '' is
+invalid.", 400); a nullable parameter (`bool? isFavorite`) or a reference type
+(`string`) just binds null. The OpenAPI document cannot tell the two apart
 (`bool? enableImages = true` also carries `default: true`), so the C# action
 signatures are the source.
 
-`required.json` lists the subset that must also be PRESENT: `[Required]`, or a
-non-nullable `string` without a default (MVC's implicit `[Required]` under
-nullable reference types). Absent, `CheckModel` answers "The X field is
-required." (400); an absent non-nullable value type binds its default.
+`required.json` lists the parameters `[Required]` refuses when absent or bound
+to null: `[Required]`, or a non-nullable `string` without a default (MVC's
+implicit `[Required]` under nullable reference types). Absent, or a blank
+value of a type not in the first table (`[Required] string searchTerm`),
+validation answers "The X field is required." (400); an absent non-nullable
+value type binds its default.
 
 `body.json` names each action's `[FromBody]` parameter. When its body fails to
 bind, ASP.NET files a second entry beside the complaint, keyed by the C#
@@ -118,7 +120,7 @@ def split_params(params):
 
 
 def non_nullable(params, enums, nullable=True):
-    """(names refusing an empty value, names that must be present).
+    """(non-nullable value-type names, names `[Required]` refuses null for).
     `nullable`: the project has nullable reference types on."""
     names, present = [], []
     for param in split_params(params):
@@ -136,18 +138,18 @@ def non_nullable(params, enums, nullable=True):
         ty, name = parts[-2], parts[-1]
         if ty.endswith("[]") or "<" in ty:
             continue
-        # `[Required]` makes any type refuse an empty value; with nullable
-        # reference types on (`<Nullable>enable</Nullable>`), so does a
-        # non-nullable `string` (MVC's implicit required).
+        # `[Required]` refuses null, and so, with nullable reference types on
+        # (`<Nullable>enable</Nullable>`), does a non-nullable `string`
+        # without a default (MVC's implicit required).
         required = re.search(r"\bRequired\b", lead) is not None
         nonnull_value = not ty.endswith("?") and (ty in VALUE_TYPES or ty in enums)
         nonnull_string = nullable and ty == "string"
-        if not (required or nonnull_value or nonnull_string):
-            continue
         override = re.search(r'FromQuery\s*\(\s*Name\s*=\s*"([^"]+)"', lead)
-        names.append(override.group(1) if override else name)
+        member = override.group(1) if override else name
+        if nonnull_value:
+            names.append(member)
         if required or (nonnull_string and not has_default):
-            present.append(names[-1])
+            present.append(member)
     return names, present
 
 
