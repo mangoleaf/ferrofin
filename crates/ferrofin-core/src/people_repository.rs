@@ -1556,31 +1556,36 @@ fn push_dedup_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQu
 /// `FerrofinIX_Peoples_NameNoCase_Cover` as a plain index-only distinct count —
 /// no `MIN("Id")` aggregation, no row materialization, and (being an
 /// uncorrelated scalar sub-select) evaluated **once** per statement rather
-/// than per row. Under `must_have_item` (every `/Persons` request) it counts
-/// only the names with an item (upstream's
-/// `candidates.Select(Name.ToLower).Distinct().Count()`), which is no longer
-/// index-only: each `Peoples` row costs an `IX_BaseItems_Name` seek plus a
-/// `BaseItems` row read to check `Type`, the same per-row probe upstream's
-/// `MustHaveItem` pays. Under the access filter it counts only the names with
-/// an accessible credit, a lookup in the set [`open_query`] built once.
+/// than per row. Under the access filter it counts only the names with an
+/// accessible credit, a lookup in the set [`open_query`] built once.
+///
+/// Under `must_have_item` (every `/Persons` request) it counts only the names
+/// with an item (upstream's `candidates.Select(Name.ToLower).Distinct().Count()`
+/// over `MustHaveItem`'s candidates). It walks the Person items off a `Type`
+/// index and seeks each one's credits on `IX_Peoples_Name`, rather than probing
+/// `BaseItems` from every `Peoples` row: a name is in both sets exactly when a
+/// credit and a Person item carry it byte for byte, so the distinct names are
+/// the same, and there is one `BaseItems` row read per person instead of one
+/// per credit. On the bench library (15k credits, 5.2k people) the total went
+/// from 3.6 ms to 1.9 ms, and the default page from 3.9 ms to 2.1 ms (gl-2158).
 fn distinct_names_count(filter: &InternalPeopleQuery) -> String {
-    let conditions: Vec<String> = [
-        filter.must_have_item.then(|| has_person_item("c")),
-        filter
-            .access_filter
-            .is_some()
-            .then(|| accessible_person("c")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if conditions.is_empty() {
-        r#"(SELECT COUNT(DISTINCT "Name" COLLATE NOCASE) FROM "Peoples")"#.to_owned()
-    } else {
-        format!(
-            r#"(SELECT COUNT(DISTINCT c."Name" COLLATE NOCASE) FROM "Peoples" c WHERE {})"#,
-            conditions.join(" AND ")
-        )
+    let accessible = filter
+        .access_filter
+        .is_some()
+        .then(|| accessible_person("c"));
+    if filter.must_have_item {
+        let accessible = accessible.map_or_default(|a| format!(" AND {a}"));
+        // The page's `has_person_item` match, written the same way (BINARY,
+        // `b."Name"` on the left), so the total counts what the page lists.
+        return format!(
+            r#"(SELECT COUNT(DISTINCT b."Name" COLLATE NOCASE) FROM "BaseItems" b WHERE b."Type" = '{PERSON_TYPE_NAME}' AND EXISTS (SELECT 1 FROM "Peoples" c WHERE b."Name" = c."Name"{accessible}))"#
+        );
+    }
+    match accessible {
+        Some(accessible) => format!(
+            r#"(SELECT COUNT(DISTINCT c."Name" COLLATE NOCASE) FROM "Peoples" c WHERE {accessible})"#
+        ),
+        None => r#"(SELECT COUNT(DISTINCT "Name" COLLATE NOCASE) FROM "Peoples")"#.to_owned(),
     }
 }
 
@@ -1843,7 +1848,7 @@ impl FerrofinPeopleRepository {
     /// Fallback total when the by-name page is empty (past the last row).
     ///
     /// Uses the same two shapes as the page query, for the same reason: an
-    /// unnarrowed count is a distinct count off the covering index, not an
+    /// unnarrowed count is [`distinct_names_count`]'s distinct count, not an
     /// aggregate over the representative rows.
     async fn count_people_total(&self, filter: &InternalPeopleQuery) -> Result<i64, ServiceError> {
         if !narrows_by_name(filter) {
@@ -1885,9 +1890,9 @@ impl FerrofinPeopleRepository {
     /// Measured on the bench library (7.5k names / 9.4k rows, `limit=100`,
     /// before `must_have_item`): 5.5 ms → 2.7 ms p50 (3.3 ms → 1.6 ms min);
     /// unpaged: 11.2 ms → 6.6 ms. Since Jellyfin 12.2 `/Persons` reports this
-    /// total and sets `must_have_item`, so its unnarrowed count probes
-    /// `BaseItems` once per `Peoples` row ([`distinct_names_count`]) — still one
-    /// scalar pass, not the window's. A narrowed query keeps the window
+    /// total and sets `must_have_item`, so its unnarrowed count walks the
+    /// Person items and seeks their credits ([`distinct_names_count`]) — still
+    /// one scalar pass, not the window's. A narrowed query keeps the window
     /// function, which measures fastest there (e.g. a name substring: 3.2 ms window vs 5.9 ms
     /// for any second-pass shape, since the window only spans the matches).
     ///
@@ -4459,8 +4464,11 @@ mod tests {
             details.contains(&"SCAN p USING COVERING INDEX FerrofinIX_Peoples_NameNoCase_Cover"),
             "the page is read off the NOCASE index in order: {details:?}"
         );
+        // The total's distinct count keeps its own temp B-tree (gl-2158).
         assert!(
-            !details.iter().any(|d| d.contains("TEMP B-TREE")),
+            !details
+                .iter()
+                .any(|d| d.contains("TEMP B-TREE") && !d.contains("count(DISTINCT)")),
             "{details:?}"
         );
     }
@@ -4873,8 +4881,12 @@ mod tests {
 
     /// The default `/Persons` page sets `must_have_item` and nothing else. It
     /// must keep the unnarrowed shape (a scalar distinct count, no window, no
-    /// temp B-tree), and every `MustHaveItem` probe must seek
-    /// `IX_BaseItems_Name` rather than walk the Person rows off a `Type` index.
+    /// sort for its order), and the page's two `MustHaveItem` probes, the row's
+    /// and the dedup's, must seek `IX_BaseItems_Name` rather than walk the
+    /// Person rows off a `Type` index. The total is the other way round
+    /// (gl-2158): it walks the Person items off a `Type` index and seeks
+    /// `IX_Peoples_Name` from each, never scanning `Peoples` with a `BaseItems`
+    /// row read per credit.
     #[tokio::test]
     async fn must_have_item_page_seeks_the_name_index() {
         let db = test_db().await;
@@ -4890,7 +4902,7 @@ mod tests {
             .to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
         assert!(
-            sql.contains(r#"COUNT(DISTINCT c."Name" COLLATE NOCASE)"#),
+            sql.contains(r#"COUNT(DISTINCT b."Name" COLLATE NOCASE)"#),
             "{sql}"
         );
 
@@ -4916,15 +4928,134 @@ mod tests {
                 .filter(|d| d.contains(" b ") || d.ends_with(" b"))
                 .collect();
             assert_eq!(item_probes.len(), 3, "outer, dedup and count: {details:?}");
-            assert!(
-                item_probes.iter().all(|d| d.starts_with("SEARCH b ")
-                    && d.ends_with("USING INDEX IX_BaseItems_Name (Name=?)")),
-                "every item probe seeks the name index: {details:?}"
+            assert_eq!(
+                item_probes
+                    .iter()
+                    .filter(|d| **d == &"SEARCH b EXISTS USING INDEX IX_BaseItems_Name (Name=?)")
+                    .count(),
+                2,
+                "the row's and the dedup's probes seek the name index: {details:?}"
             );
             assert!(
-                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                item_probes
+                    .iter()
+                    .any(|d| d.starts_with("SEARCH b USING ") && d.ends_with("(Type=?)")),
+                "the total walks the Person items: {details:?}"
+            );
+            assert!(
+                details.contains(&"SEARCH c EXISTS USING COVERING INDEX IX_Peoples_Name (Name=?)"),
+                "each Person item seeks its credits by name: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.starts_with("SCAN c")),
+                "the total never scans Peoples: {details:?}"
+            );
+            assert!(
+                !details
+                    .iter()
+                    .any(|d| d.contains("TEMP B-TREE") && !d.contains("count(DISTINCT)")),
                 "the page still comes off the name index in order: {details:?}"
             );
+        }
+    }
+
+    /// The `must_have_item` total counts, case-insensitively, the names that
+    /// have both a credit and a `Person` item of exactly that name (upstream's
+    /// `b.Name == e.Name`, BINARY), among the credits the access filter keeps.
+    /// It is driven from the Person items (gl-2158), so each tie that driving
+    /// order could miscount is here: a name credited twice, a case variant
+    /// with no item beside one with an item, case variants that each have both,
+    /// a credit and an item that differ only in case, `É`/`é` (which `NOCASE`
+    /// does not fold), an item with no credit, a credit with no Person item but a
+    /// movie of its name, and, under the filter, a kept credit whose item belongs
+    /// to a filtered case variant.
+    /// The unpaged page, which probes each credit, lists exactly that many.
+    #[tokio::test]
+    async fn must_have_item_total_counts_names_with_an_exact_item() {
+        use crate::test_support::seed_top_parented_item;
+        let db = test_db().await;
+        let (open, closed) = (Uuid::from_u128(0x7101), Uuid::from_u128(0x7102));
+        let (open_movie, closed_movie) = (Uuid::from_u128(0x7103), Uuid::from_u128(0x7104));
+        // A movie named like Cara's credit: only a Person item counts.
+        seed_top_parented_item(&db, open_movie, BaseItemKind::Movie, "Cara", open).await;
+        seed_top_parented_item(&db, closed_movie, BaseItemKind::Movie, "c", closed).await;
+        let credits = [
+            ("Ann", "Actor", open_movie),
+            ("Ann", "Director", open_movie),
+            ("ann", "Producer", closed_movie),
+            ("Zed Q", "Actor", open_movie),
+            ("Foo Bar", "Actor", open_movie),
+            ("foo bar", "Actor", closed_movie),
+            ("Émile", "Actor", open_movie),
+            ("émile", "Actor", open_movie),
+            ("Bob", "Actor", closed_movie),
+            ("Cara", "Actor", open_movie),
+            ("dan", "Actor", open_movie),
+            ("Dan", "Actor", closed_movie),
+        ];
+        for (n, (name, person_type, item)) in (1u128..).zip(credits) {
+            let row = Uuid::from_u128(0x7200 + n);
+            super::seed_people_row(&db, row, name, person_type).await;
+            sqlx::query(
+                r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role") VALUES (?1, ?2, '')"#,
+            )
+            .bind(guid_to_db(item))
+            .bind(guid_to_db(row))
+            .execute(db.writer())
+            .await
+            .expect("credit");
+        }
+        let items = [
+            "Ann", "ZED Q", "Foo Bar", "foo bar", "Émile", "émile", "Ghost", "Bob", "Dan",
+        ];
+        for (n, name) in (1u128..).zip(items) {
+            seed_named_item(&db, Uuid::from_u128(0x7300 + n), BaseItemKind::Person, name).await;
+        }
+        let repo = FerrofinPeopleRepository::new(db);
+        let unrestricted = InternalPeopleQuery {
+            must_have_item: true,
+            ..Default::default()
+        };
+        let restricted = InternalPeopleQuery {
+            access_filter: Some(ferrofin_traits::options::InternalItemsQuery {
+                top_parent_ids: vec![open],
+                include_owned_items: true,
+                ..Default::default()
+            }),
+            ..unrestricted.clone()
+        };
+        // Ann, Foo Bar, Émile, émile, Bob, Dan; under the filter Bob's and
+        // Dan's credits are in the closed library.
+        for (label, query, total) in [
+            ("unrestricted", unrestricted, 6),
+            ("restricted", restricted, 4),
+        ] {
+            let all = repo.get_people(&query).await.expect("all");
+            assert_eq!(all.total_record_count, total, "{label}");
+            assert_eq!(
+                Ok(all.items.len()),
+                usize::try_from(total),
+                "{label}: {:?}",
+                all.items
+            );
+            let page = repo
+                .get_people(&InternalPeopleQuery {
+                    limit: 2,
+                    ..query.clone()
+                })
+                .await
+                .expect("page");
+            assert_eq!(page.total_record_count, total, "{label} page");
+            let past = repo
+                .get_people(&InternalPeopleQuery {
+                    limit: 2,
+                    start_index: Some(50),
+                    ..query
+                })
+                .await
+                .expect("past the end");
+            assert!(past.items.is_empty(), "{label}");
+            assert_eq!(past.total_record_count, total, "{label} past the end");
         }
     }
 
@@ -5361,6 +5492,14 @@ mod tests {
             !details
                 .iter()
                 .any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+            "{details:?}"
+        );
+        // The total walks the Person items, as without the filter (gl-2158).
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("SEARCH b USING ") && d.ends_with("(Type=?)"))
+                && !details.iter().any(|d| d.starts_with("SCAN c")),
             "{details:?}"
         );
     }
