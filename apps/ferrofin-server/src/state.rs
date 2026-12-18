@@ -4086,6 +4086,149 @@ mod tests {
 
     use ferrofin_core::system_manager::LibraryStorageProvider as _;
 
+    /// Each compiled-in plugin's number members as `(doubles, ints)`, from its
+    /// `PluginConfiguration.cs`: Jellyfin v12.4's
+    /// `MediaBrowser.Providers/Plugins/*/Configuration`, intro-skipper 12.0 at
+    /// `e29a760` and jellyfin-plugin-ldapauth at `d11c86a`.
+    const NUMBER_MEMBERS: &[(&str, &[&str], &[&str])] = &[
+        ("LDAP-Auth", &[], &["LdapPort"]),
+        (
+            "TMDb",
+            &[],
+            &[
+                "MaxCastMembers",
+                "MaxCrewMembers",
+                "MissingEpisodeRefreshIntervalDays",
+                "SimilarItemsCacheDays",
+                "UpcomingEpisodeGracePeriodDays",
+            ],
+        ),
+        ("MusicBrainz", &["RateLimit"], &[]),
+        (
+            "ListenBrainz Similarity Provider",
+            &["RateLimit"],
+            &["SimilarItemsCacheDays"],
+        ),
+        (
+            "Intro Skipper",
+            &[
+                "AdjustWindowInward",
+                "AdjustWindowOutward",
+                "CreditsEndOffset",
+                "CreditsStartOffset",
+                "EndSnapThreshold",
+                "MaximumTimeSkip",
+                "SilenceDetectionMinimumDuration",
+            ],
+            &[
+                "AnalysisLengthLimit",
+                "AnalysisPercent",
+                "BlackFrameMinimumPercentage",
+                "BlackFrameThreshold",
+                "IntroEndOffset",
+                "IntroStartOffset",
+                "InvertedIndexShift",
+                "MaxParallelism",
+                "MaximumCommercialDuration",
+                "MaximumCreditsDuration",
+                "MaximumFingerprintPointDifferences",
+                "MaximumIntroDuration",
+                "MaximumMovieCreditsDuration",
+                "MaximumPreviewDuration",
+                "MaximumRecapDetectionDuration",
+                "MaximumRecapDuration",
+                "MinimumCommercialDuration",
+                "MinimumCreditsDuration",
+                "MinimumIntroDuration",
+                "MinimumPreviewDuration",
+                "MinimumRecapDetectionDuration",
+                "MinimumRecapDuration",
+                "ProcessThreads",
+                "ScanTimeoutSeconds",
+                "SettledSeasonChromaprintConsensusEpisodes",
+                "SettledSeasonDelayHours",
+                "SilenceDetectionMaximumNoise",
+                "SkipButtonVisibleSeconds",
+                "SkipbuttonHideDelay",
+            ],
+        ),
+    ];
+
+    /// Every number in a compiled-in plugin's default configuration is written
+    /// as its C# member is declared: a `double` with a fraction (`1.0`), an
+    /// `int` without. A save refuses a fraction where the default is an integer
+    /// (`plugin_manager::bind_number`, gl-2159), so a `double` written `1` would
+    /// refuse a valid value, and an `int` written `1.0` would store one its
+    /// reader and Jellyfin's plugin cannot read. A number member this list does
+    /// not name fails until it is checked against the plugin's C#.
+    #[test]
+    fn compiled_in_defaults_write_a_double_with_a_fraction() {
+        fn numbers(value: &serde_json::Value, path: &str, out: &mut Vec<(String, bool)>) {
+            match value {
+                serde_json::Value::Number(n) => out.push((path.to_owned(), n.is_f64())),
+                serde_json::Value::Object(members) => {
+                    for (key, value) in members {
+                        let path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        numbers(value, &path, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        numbers(item, &format!("{path}[]"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut plugins = vec![(
+            "OpenSubtitles".to_owned(),
+            super::OPENSUBTITLES_DEFAULT_CONFIG.to_vec(),
+        )];
+        plugins.extend(
+            ferrofin_providers::builtin_plugins::ALL
+                .iter()
+                .map(|p| (p.name.to_owned(), p.default_config.as_bytes().to_vec())),
+        );
+        plugins.extend(
+            ferrofin_extensions::builtin_extensions()
+                .iter()
+                .map(|e| (e.descriptor().name, e.default_config())),
+        );
+        let mut written = Vec::new();
+        for (name, defaults) in plugins {
+            let defaults: serde_json::Value =
+                serde_json::from_slice(&defaults).expect("a JSON default");
+            let mut found = Vec::new();
+            numbers(&defaults, "", &mut found);
+            written.extend(
+                found
+                    .into_iter()
+                    .map(|(path, fraction)| (name.clone(), path, fraction)),
+            );
+        }
+        let mut declared: Vec<(String, String, bool)> = NUMBER_MEMBERS
+            .iter()
+            .flat_map(|(name, doubles, ints)| {
+                let kind =
+                    |fraction| move |m: &&str| ((*name).to_owned(), (*m).to_owned(), fraction);
+                doubles
+                    .iter()
+                    .map(kind(true))
+                    .chain(ints.iter().map(kind(false)))
+            })
+            .collect();
+        written.sort();
+        declared.sort();
+        assert_eq!(
+            written, declared,
+            "(plugin, member, written with a fraction)"
+        );
+    }
+
     /// gl-554: before the configuration manager seeds `network.json` on an
     /// adopted install's first boot, the listeners bound first read
     /// Jellyfin's `network.xml`; one that does not import is the defaults,

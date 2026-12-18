@@ -1808,7 +1808,10 @@ impl PluginManager for FerrofinPluginManager {
                 // number bound into a string field keeps (`bind_json`).
                 let members = serde_json::from_slice::<Members>(&config)
                     .map_err(|e| ServiceError::backend(format!("read plugin config: {e}")))?;
-                let projected = project_config(&defaults, &members)?;
+                // A compiled-in plugin's default writes a `double` with a
+                // fraction; a WASM guest's carries no such rule.
+                let integers = plugin.artifact.is_none();
+                let projected = project_config(&defaults, &members, integers)?;
                 let projected = match plugin.config_save {
                     Some(save) => with_hook(projected, save),
                     None => projected,
@@ -2230,13 +2233,19 @@ fn overlay(
 ///
 /// A number field also reads a string holding a number, as `JsonDefaults`'
 /// `AllowReadingFromString` does, and stores the number ([`bind_json`]).
+/// With `integers`, a number field whose default is an integer is an `int`,
+/// which refuses a fraction ([`bind_number`]).
 ///
 /// The schema is the plugin's `default_config`. When a plugin declares none
 /// (`RegisteredPlugin::new`'s `{}`, and any WASM guest that ships no default
 /// document) there is no type to project onto, so the object is stored as it
 /// arrives — the pre-existing behaviour, kept deliberately rather than silently
 /// emptying a schemaless plugin's configuration.
-fn project_config(defaults: &[u8], body: &Members) -> Result<Vec<u8>, ServiceError> {
+fn project_config(
+    defaults: &[u8],
+    body: &Members,
+    integers: bool,
+) -> Result<Vec<u8>, ServiceError> {
     let Ok(serde_json::Value::Object(schema)) =
         serde_json::from_slice::<serde_json::Value>(defaults)
     else {
@@ -2247,7 +2256,7 @@ fn project_config(defaults: &[u8], body: &Members) -> Result<Vec<u8>, ServiceErr
         return serde_json::to_vec(body)
             .map_err(|e| ServiceError::backend(format!("serialize plugin config: {e}")));
     }
-    let out = bind_object(&schema, body, true).map_err(|key| {
+    let out = bind_object(&schema, body, true, integers).map_err(|key| {
         ServiceError::invalid_input(format!(
             "plugin configuration field {key} has the wrong type"
         ))
@@ -2266,11 +2275,13 @@ type Members<'a> = BTreeMap<String, &'a RawValue>;
 ///
 /// With `defaults`, `schema`'s values are the type's defaults and fill the
 /// members the object omits. Without, they are an example (a list's first
-/// element, which is data), so an omitted member stays out.
+/// element, which is data), so an omitted member stays out. `integers` is
+/// [`project_config`]'s.
 fn bind_object(
     schema: &serde_json::Map<String, serde_json::Value>,
     members: &Members,
     defaults: bool,
+    integers: bool,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let mut out = if defaults {
         schema.clone()
@@ -2281,7 +2292,7 @@ fn bind_object(
         let Some(slot) = schema.get(key) else {
             continue; // unknown key: the deserializer drops it
         };
-        let bound = bind_json(slot, raw, defaults).ok_or_else(|| key.clone())?;
+        let bound = bind_json(slot, raw, defaults, integers).ok_or_else(|| key.clone())?;
         out.insert(key.clone(), bound);
     }
     Ok(out)
@@ -2305,7 +2316,8 @@ fn bind_object(
 ///
 /// A number field stores a whole number as an integer ([`integral`]), so a
 /// `"15.0"` posted for an `int` field is read back by the provider's integer
-/// field rather than failing its whole configuration.
+/// field rather than failing its whole configuration. With `integers`, a
+/// fraction posted for an `int` field is refused ([`bind_number`]).
 ///
 /// The C# binds the whole body into the configuration type, so a nested object
 /// field binds the members its default names as the configuration does
@@ -2329,13 +2341,14 @@ fn bind_json(
     slot: &serde_json::Value,
     raw: &RawValue,
     defaults: bool,
+    integers: bool,
 ) -> Option<serde_json::Value> {
     match slot {
         serde_json::Value::Object(schema) if !schema.is_empty() => {
             let Some(members) = serde_json::from_str::<Option<Members>>(raw.get()).ok()? else {
                 return Some(serde_json::Value::Null);
             };
-            let mut out = bind_object(schema, &members, defaults).ok()?;
+            let mut out = bind_object(schema, &members, defaults, integers).ok()?;
             for (key, raw) in members.iter().filter(|(key, _)| !schema.contains_key(*key)) {
                 out.insert(key.clone(), serde_json::from_str(raw.get()).ok()?);
             }
@@ -2345,7 +2358,7 @@ fn bind_json(
             return match serde_json::from_str::<Option<Vec<&RawValue>>>(raw.get()).ok()? {
                 Some(elements) => elements
                     .into_iter()
-                    .map(|raw| bind_json(&example[0], raw, false))
+                    .map(|raw| bind_json(&example[0], raw, false, integers))
                     .collect::<Option<Vec<_>>>()
                     .map(serde_json::Value::Array),
                 None => Some(serde_json::Value::Null),
@@ -2359,18 +2372,32 @@ fn bind_json(
             serde_json::Value::String(_),
             serde_json::Value::Number(_) | serde_json::Value::Bool(_),
         ) => Some(serde_json::Value::String(raw.get().to_owned())),
-        (serde_json::Value::Number(_), serde_json::Value::String(text)) => {
+        (serde_json::Value::Number(slot), serde_json::Value::String(text)) => {
             // No surrounding whitespace, which .NET's number reader rejects too.
             (text.trim() == text)
                 .then(|| serde_json::from_str::<serde_json::Number>(&text).ok())
                 .flatten()
-                .map(|number| serde_json::Value::Number(integral(number)))
+                .and_then(|number| bind_number(slot, number, integers))
         }
-        (serde_json::Value::Number(_), serde_json::Value::Number(number)) => {
-            Some(serde_json::Value::Number(integral(number)))
+        (serde_json::Value::Number(slot), serde_json::Value::Number(number)) => {
+            bind_number(slot, number, integers)
         }
         (slot, value) => same_json_kind(slot, &value).then_some(value),
     }
+}
+
+/// `number` bound into the number field `slot` types, as an integer when it
+/// is whole ([`integral`]). With `integers`, an integer `slot` is a C# `int`,
+/// since a compiled-in plugin's default writes a `double` with a fraction
+/// (`1.0`), so a fraction there is `None`, as the deserializer refuses it.
+fn bind_number(
+    slot: &serde_json::Number,
+    number: serde_json::Number,
+    integers: bool,
+) -> Option<serde_json::Value> {
+    let number = integral(number);
+    let refused = integers && !slot.is_f64() && number.is_f64();
+    (!refused).then_some(serde_json::Value::Number(number))
 }
 
 /// `number` as an integer when it is a whole number a `double` holds exactly
@@ -2394,8 +2421,8 @@ fn integral(number: serde_json::Number) -> serde_json::Number {
 /// Whether `value` can bind to the field `slot` types.
 ///
 /// One `Number` class, as .NET has: a `double RateLimit` accepts the integer
-/// `1` and an `int MaxCastMembers` accepts `15`, so the JSON distinction between
-/// integer and float is not one the C# deserializer draws. A `null` is accepted
+/// `1` and an `int MaxCastMembers` accepts `15`; only a fraction for an `int`
+/// is refused, which is [`bind_number`]'s to say. A `null` is accepted
 /// for any field, as a C# reference-type or nullable property takes it; the
 /// deserializer refuses it for a non-nullable value type (an `int`, a `bool`, an
 /// enum), which the default document cannot tell apart (gl-1735).
@@ -2494,9 +2521,9 @@ mod tests {
             serde_json::from_str(json).unwrap()
         }
         let defaults =
-            br#"{"Server":"https://musicbrainz.org","RateLimit":1,"ReplaceArtistName":false}"#;
+            br#"{"Server":"https://musicbrainz.org","RateLimit":1.0,"ReplaceArtistName":false}"#;
 
-        let full = project_config(defaults, &body(r#"{"RateLimit":9}"#)).unwrap();
+        let full = project_config(defaults, &body(r#"{"RateLimit":9}"#), true).unwrap();
         let full: serde_json::Value = serde_json::from_slice(&full).unwrap();
         assert_eq!(full["RateLimit"], 9);
         // An absent key falls back to the C# property default, not to whatever
@@ -2504,18 +2531,23 @@ mod tests {
         assert_eq!(full["Server"], "https://musicbrainz.org");
         assert_eq!(full["ReplaceArtistName"], false);
 
-        let dropped = project_config(defaults, &body(r#"{"RateLimit":3,"Bogus":"zzz"}"#)).unwrap();
+        let dropped =
+            project_config(defaults, &body(r#"{"RateLimit":3,"Bogus":"zzz"}"#), true).unwrap();
         let dropped: serde_json::Value = serde_json::from_slice(&dropped).unwrap();
         assert!(dropped.get("Bogus").is_none());
 
         // A `double` field takes an integer literal, as .NET does.
-        assert!(project_config(defaults, &body(r#"{"RateLimit":2.5}"#)).is_ok());
+        assert!(project_config(defaults, &body(r#"{"RateLimit":2.5}"#), true).is_ok());
         // `AllowReadingFromString`: a number field reads a string holding a
         // number, what the settings page's `<input type="number">` posts, and
         // stores the number.
         for (posted, stored) in [("2", serde_json::json!(2)), ("1.5", serde_json::json!(1.5))] {
-            let read =
-                project_config(defaults, &body(&format!(r#"{{"RateLimit":"{posted}"}}"#))).unwrap();
+            let read = project_config(
+                defaults,
+                &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)),
+                true,
+            )
+            .unwrap();
             let read: serde_json::Value = serde_json::from_slice(&read).unwrap();
             assert_eq!(read["RateLimit"], stored, "{posted:?}");
         }
@@ -2523,8 +2555,12 @@ mod tests {
         // the page's `<input type="number">` accepts `15.0` and `1e1` too.
         for (posted, stored) in [("15.0", 15), ("1e1", 10), ("-0", 0)] {
             for value in [format!(r#""{posted}""#), posted.to_owned()] {
-                let read = project_config(defaults, &body(&format!(r#"{{"RateLimit":{value}}}"#)))
-                    .unwrap();
+                let read = project_config(
+                    defaults,
+                    &body(&format!(r#"{{"RateLimit":{value}}}"#)),
+                    true,
+                )
+                .unwrap();
                 let read: serde_json::Value = serde_json::from_slice(&read).unwrap();
                 assert_eq!(read["RateLimit"], serde_json::json!(stored), "{value}");
                 assert!(
@@ -2535,8 +2571,12 @@ mod tests {
         }
         // …but a string that is not a number is refused, as is a padded one.
         for posted in ["abc", "", " 2"] {
-            let err = project_config(defaults, &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)))
-                .unwrap_err();
+            let err = project_config(
+                defaults,
+                &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)),
+                true,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, ServiceError::InvalidInput(_)),
                 "{posted:?}: {err:?}"
@@ -2545,7 +2585,7 @@ mod tests {
 
         // A schemaless plugin has no type to project onto, so its object is
         // stored as it arrives.
-        let raw = project_config(b"{}", &body(r#"{"Anything":[1,2]}"#)).unwrap();
+        let raw = project_config(b"{}", &body(r#"{"Anything":[1,2]}"#), true).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(raw["Anything"], serde_json::json!([1, 2]));
     }
@@ -2561,7 +2601,7 @@ mod tests {
         fn project(json: &str) -> Result<serde_json::Value, ServiceError> {
             let defaults = br#"{"Limits":{"Max":1,"Label":"a"},"Ports":[0],"Tags":["t"],"Rules":[{"Match":"m","Weight":1}],"Free":[]}"#;
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+            project_config(defaults, &body, true).map(|out| serde_json::from_slice(&out).unwrap())
         }
 
         let out =
@@ -2615,7 +2655,7 @@ mod tests {
             let defaults =
                 br#"{"Map":{"a":1},"Rows":[{"Id":"x","Weight":1}],"Deep":{"In":{"n":1}}}"#;
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+            project_config(defaults, &body, true).map(|out| serde_json::from_slice(&out).unwrap())
         }
 
         let out = project(r#"{"Map":{"a":"2","b":"3"}}"#).unwrap();
@@ -2644,7 +2684,7 @@ mod tests {
     fn a_nested_map_default_refills_unless_it_is_empty() {
         fn project(defaults: &str, json: &str) -> serde_json::Value {
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            let out = project_config(defaults.as_bytes(), &body).unwrap();
+            let out = project_config(defaults.as_bytes(), &body, true).unwrap();
             serde_json::from_slice(&out).unwrap()
         }
 
@@ -2891,6 +2931,68 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A compiled-in plugin's default writes a C# `double` with a fraction, so
+    /// an integer default is an `int`: a fraction posted there is refused at
+    /// every depth, as the C# deserializer refuses it (gl-2159), and nothing
+    /// is saved. A WASM plugin's default carries no such rule, so it takes any
+    /// number, as before.
+    #[tokio::test]
+    async fn a_fraction_is_refused_where_a_compiled_in_default_is_an_integer() {
+        let defaults = br#"{"IntroStartOffset":0,"CreditsStartOffset":0.0,"Name":"a","Nested":{"Delay":8},"Rules":[{"Weight":1}]}"#;
+        let (compiled, wasm) = (Uuid::from_u128(0x2159), Uuid::from_u128(0x2160));
+        let (mgr, _dir) = manager(vec![
+            RegisteredPlugin::new(descriptor(compiled, "Compiled", true), None)
+                .with_default_config(defaults.to_vec()),
+            RegisteredPlugin::new(descriptor(wasm, "Wasm", true), None)
+                .with_default_config(defaults.to_vec())
+                .with_artifact(std::path::PathBuf::from("demo.wasm")),
+        ]);
+        let read = |id| {
+            let mgr = &mgr;
+            async move {
+                serde_json::from_slice::<serde_json::Value>(
+                    &mgr.get_plugin_configuration(id).await.expect("read"),
+                )
+                .expect("json")
+            }
+        };
+        for posted in [
+            r#"{"IntroStartOffset":1.5,"Name":"b"}"#,
+            r#"{"IntroStartOffset":"1.5","Name":"b"}"#,
+            r#"{"IntroStartOffset":1e300,"Name":"b"}"#,
+            r#"{"Nested":{"Delay":0.5},"Name":"b"}"#,
+            r#"{"Rules":[{"Weight":2.5}],"Name":"b"}"#,
+        ] {
+            let err = mgr
+                .set_plugin_configuration(compiled, posted.as_bytes().to_vec())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{posted}: {err:?}"
+            );
+            assert_eq!(read(compiled).await["Name"], "a", "{posted} saved nothing");
+        }
+        // A `double` takes a fraction, and a whole number stays an `int`'s.
+        mgr.set_plugin_configuration(
+            compiled,
+            br#"{"CreditsStartOffset":1.5,"IntroStartOffset":"2.0","Nested":{"Delay":1e1}}"#
+                .to_vec(),
+        )
+        .await
+        .expect("save");
+        let saved = read(compiled).await;
+        assert_eq!(saved["CreditsStartOffset"], 1.5);
+        assert!(saved["IntroStartOffset"].is_i64(), "{saved}");
+        assert_eq!(saved["IntroStartOffset"], 2);
+        assert_eq!(saved["Nested"]["Delay"], 10);
+
+        mgr.set_plugin_configuration(wasm, br#"{"IntroStartOffset":1.5}"#.to_vec())
+            .await
+            .expect("a WASM plugin's number takes a fraction");
+        assert_eq!(read(wasm).await["IntroStartOffset"], 1.5);
     }
 
     /// A plugin's private data (the Single Sign-On plugin's client secrets) is
