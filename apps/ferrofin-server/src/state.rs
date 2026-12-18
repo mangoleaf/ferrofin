@@ -3681,6 +3681,21 @@ pub async fn build_app_state(
         .with_backup(backup)
         .with_playback_metrics(playback_metrics);
 
+    // Intro Skipper's projection worker (12.0's hosted `SegmentChange`):
+    // publishes the segment changes journaled before this start, then what
+    // later publishes leave pending. Boot never waits for it, and it never
+    // ends, so it starts with the other endless tasks at the end.
+    let projections = Arc::clone(&state.intro_skipper_analysis);
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move { projections.run_projections().await },
+        tracing::info_span!(
+            parent: None,
+            "intro_skipper_projections",
+            task = "intro_skipper_projections",
+            trigger = "startup"
+        ),
+    )));
+
     // Establishing the watches is a FILESYSTEM WALK, not a registration: an
     // inotify recursive watch adds one kernel watch per directory under every
     // library root, so its cost scales with the library's directory count and

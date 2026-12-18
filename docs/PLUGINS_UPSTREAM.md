@@ -283,7 +283,11 @@ compare with.
     when the item is published, so with `UpdateMediaSegments` off it answers
     `202` `Skipped` and stays published until the next publish; deleting it
     again meanwhile answers `200` and takes no other segment, as 12.0's
-    pending-operation guard answers. An unknown type is `400` with 12.0's
+    pending-operation guard answers, also after a restart (the journal,
+    below). Another provider's segment goes the same way, taking nothing of
+    the plugin's: `202` `Skipped` while publishing is off, `202` `Pending`
+    when the publish fails, and deleted at the item's next publish. An
+    unknown type is `400` with 12.0's
     message (`Unknown segment type '…'.`). Measured on Intro Skipper
     12.0.8.0 (`e29a760`'s editor delete) under Jellyfin 12.4: `404`, `400`,
     `404`, then `202` `Skipped` and `200`. A JSON `null` body to
@@ -291,6 +295,25 @@ compare with.
     `timestamps == null` arm is never reached, since its non-nullable
     `[FromBody]` parameter fails to bind first (measured on 12.0.2.0, the
     last release with the route);
+  - the projection journal (12.0's `AddSegmentProjectionJournal`,
+    `IntroSkipperDatabase.ProjectionJournal.cs`, `SegmentChange` and
+    `MediaSegmentMirror` at `e29a760`, gl-2164): every write that changes
+    what an item serves (an edit, the toggle, an analysis write, an erase,
+    the stale cleanup, a removed item) journals the item's publish in its own
+    transaction (`FerrofinIntroSkipperProjectionQueue`, migration `0061`),
+    and a delete of a published segment journals that delete with its type
+    and bounds (`FerrofinIntroSkipperProjectionOperations`). A publish
+    applies the item's journaled deletes in order, each only while the
+    segment under its id still has that type and those bounds, then replaces
+    the plugin's published segments, then retires the work it read, unless
+    newer work was journaled meanwhile (`202` `Pending`). A failed publish
+    records the failure and is tried again after 5 seconds, doubled per
+    failure up to an hour. The extension's worker publishes every journaled
+    item at startup, whatever its backoff, then the due ones every 10
+    seconds and when the settings are saved, while `UpdateMediaSegments` is
+    on and the plugin enabled. Work journaled while publishing is off carries
+    no backoff, so it is published once publishing is turned on. A re-keyed
+    item's journal moves with its rows;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -634,11 +657,7 @@ compare with.
     occupant answers the occupant's id, as 12.0). Its exact-range matches
     (an add or move onto a segment or tombstone, the image's kept rows)
     compare within 0.001 s, as the tier's other comparisons do (Storage), so
-    a range that close to a row's is that row. There is no projection
-    journal: a change published with `UpdateMediaSegments` off (`202`
-    `Skipped`) or whose publish failed (`202` `Pending`) reaches
-    `MediaSegments` at the item's next refresh, a Media Segment Scan or the
-    next change, not from a retry loop. The analysis bookkeeping (a reopened
+    a range that close to a row's is that row. The analysis bookkeeping (a reopened
     mode, a restore's re-arm) is written just after the change commits, not
     in its transaction, and the image's `ETag` is read after it. A restore
     counts the item analysed again only when its season was analysed under
@@ -650,16 +669,20 @@ compare with.
     inside the transaction that applies the image (12.0 picks one tag against
     a read just before). `POST`'s `Location` is root-relative
     (`/Episode/{itemId}/Segments`), so the server's base URL is kept; 12.0's
-    is absolute. With no journal, the disable toggle publishes the item just
-    after it stores the flag, not in that write. The editor delete's
-    pending-operation guard (a delete of a published segment that is still
-    waiting for its item's publish answers as done) is kept in memory until
-    the item's next publish, so a restart forgets it, and editor deletes run
-    one at a time server-wide rather than per item. Another provider's
-    segment is deleted from `MediaSegments` at once, whatever
-    `UpdateMediaSegments` says, and a failure answers `500`: 12.0 journals
-    that delete and publishes it with the item (`202` `Skipped` while
-    publishing is off, `202` `Pending` on a failure).
+    is absolute. Editor deletes run one at a time server-wide rather than per
+    item.
+  - **Projection journal:** Ferrofin's writers still publish the item at
+    once after a change when `UpdateMediaSegments` is on (12.0's analysis and
+    maintenance writers leave it to the worker), so the worker publishes what
+    those publishes left behind; the work each publish retires is the same.
+    Times are Unix milliseconds, not 12.0's `DateTime` text. A journaled
+    delete or marker that cannot be read (a column not of its type, an id
+    that is not a GUID) is logged and dropped rather than failing the item's
+    publish. The version before `0061`, running beside it in a rolling
+    update, journals nothing and publishes its own changes at once, as it
+    always did. `export-jellyfin` drops the journal with Ferrofin's other
+    tables, so a change still unpublished there stays unpublished in
+    Jellyfin until its Intro Skipper publishes the item.
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode
@@ -776,9 +799,9 @@ compare with.
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
     and a re-include clear it under every season, and the served segments and
-    `GET /Intros/DisabledItems` ask by item. A toggle republishes the item at once, even with
-    `UpdateMediaSegments` off, as 10.11's route did; 12.0 journals it and
-    answers `202` until the setting is turned on (there is no journal here).
+    `GET /Intros/DisabledItems` ask by item. A toggle journals the item's
+    publish with the flag and answers `202` while `UpdateMediaSegments` is
+    off, as 12.0 does; the item is published once it is turned on.
     `GET /Intros/DisabledItems/{SeasonId}` reads the episodes
     `GET /Intros/Show/{SeriesId}/{SeasonId}` lists.
   - **Chromaprint check** (PR 1208): upstream probes ffmpeg for every pass and

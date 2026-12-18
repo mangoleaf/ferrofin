@@ -53,6 +53,7 @@ mod keyframe_analyzer;
 mod keyframe_scan;
 mod platform;
 mod preview_deriver;
+mod projection;
 mod queue;
 mod scheduler;
 mod subtitle_analyzer;
@@ -421,6 +422,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
 
     async fn plugin_configuration_changed(&self, plugin_id: Uuid) {
         DetectSegmentsTask::plugin_configuration_changed(self, plugin_id).await;
+    }
+
+    async fn run_projections(&self) {
+        DetectSegmentsTask::run_projections(self).await;
     }
 
     async fn settings(&self) -> IntroSkipperSettings {
@@ -2729,6 +2734,54 @@ mod tests {
             .get_segments(id, Some(&[MediaSegmentType::Intro]), false)
             .await
             .expect("segments")
+    }
+
+    /// 12.0's `SegmentChange` worker (`StartupRecovery_AppliesPendingWorkIgnoringBackoff`,
+    /// `DisabledProjection_IsSkippedThenAppliedOnEnable`): a start publishes
+    /// every journaled item, whatever its backoff; a poll only the due ones;
+    /// nothing is published, nor a failure recorded, while
+    /// `UpdateMediaSegments` is off or the plugin is disabled.
+    #[rstest::rstest]
+    #[case::publishing_on(true, "{}", true)]
+    #[case::publishing_off(true, r#"{"UpdateMediaSegments":false}"#, false)]
+    #[case::plugin_disabled(false, "{}", false)]
+    #[tokio::test]
+    async fn the_projection_worker_publishes_journaled_work(
+        #[case] plugin_enabled: bool,
+        #[case] config: &str,
+        #[case] publishes: bool,
+    ) {
+        let h = harness(&TWO_EPISODES, plugin_enabled, config, false).await;
+        h.actions
+            .update_timestamp(ferrofin_traits::intro_skipper::StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Introduction,
+                start: 0.0,
+                end: 30.0,
+                is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
+                config_hash: String::new(),
+            })
+            .await
+            .expect("store");
+        let work = h.actions.projection_work(EP_A).await.unwrap().unwrap();
+        h.actions
+            .record_projection_failure(EP_A, work.version, i64::MAX, "down")
+            .await
+            .unwrap();
+        h.task.publish_journaled(Some(intro_store::now_ms())).await;
+        assert!(intros_of(&h.segments, EP_A).await.is_empty(), "not due");
+        h.task.publish_journaled(None).await;
+        assert_eq!(
+            intros_of(&h.segments, EP_A).await.len(),
+            usize::from(publishes)
+        );
+        let left = h.actions.projection_work(EP_A).await.unwrap();
+        if publishes {
+            assert_eq!(left, None);
+        } else {
+            assert_eq!(left.map(|w| w.attempts), Some(1), "no failure recorded");
+        }
     }
 
     #[tokio::test]

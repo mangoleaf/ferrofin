@@ -1115,9 +1115,7 @@ fn with_season() -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
     with_episodes([Uuid::from_u128(0x72), Uuid::from_u128(0x73)])
 }
 
-/// [`with_season`] with the given episodes. The editor delete's record of
-/// deletes waiting for a publish is process-wide, so a test that reads it
-/// takes episodes of its own, should its tests share a process.
+/// [`with_season`] with the given episodes.
 fn with_episodes(episodes: [Uuid; 2]) -> (AppState, Arc<MemSegments>, Uuid, Uuid, [Uuid; 2], Uuid) {
     use ferrofin_model::data::BaseItemKind;
     let seg = Arc::new(MemSegments::default());
@@ -1627,8 +1625,7 @@ async fn editor_and_rebuild_routes_validate_like_upstream() {
 /// analysis stay.
 #[tokio::test]
 async fn deleting_another_providers_segment_keeps_the_plugins() {
-    let (seg, app) = state();
-    let (item, season) = (Uuid::from_u128(0x55), Uuid::from_u128(0x56));
+    let (app, seg, _, season, [item, _], _) = with_season();
     let row = |id: u128| MediaSegmentDto {
         id: Uuid::from_u128(id),
         item_id: item,
@@ -3260,5 +3257,253 @@ async fn a_null_timestamps_body_is_refused_before_the_action() {
             "": ["A non-empty request body is required."],
             "timestamps": ["The timestamps field is required."],
         })
+    );
+}
+
+/// The editor delete of another provider's segment that the immediate publish
+/// did not apply: `UpdateMediaSegments` off, or the publish failing.
+#[derive(Debug, Clone, Copy)]
+enum Unapplied {
+    Skipped,
+    Pending,
+}
+
+/// B17, gl-2164: 12.0 journals the editor delete of another provider's
+/// published segment (`EditorDelete_ForeignRow_…`, `DeleteExternalRowAsync`)
+/// and answers as every change does (`SegmentChangeHttp.Map`): `202 Skipped`
+/// while publishing is off (`DisabledProjection_IsSkippedThenAppliedOnEnable`),
+/// `202 Pending` when the publish fails (`FailedApply_RetainsJournaledOperation`),
+/// the segment published meanwhile. A repeat answers `200` and takes nothing
+/// (`RetriedDelete_IsIgnored_AndClaimsNoFurtherSegment`); the next publish of
+/// the item deletes it (`SkippedExternalOperations_ReplayInOrderOnEnable`,
+/// `ProjectionFailure_…_AndManualRetryConverges`), and a delete after that
+/// is `NotFound()`. Before, the segment went at once (or `500` on a failure).
+#[rstest::rstest]
+#[case::publishing_off(Unapplied::Skipped)]
+#[case::publish_failing(Unapplied::Pending)]
+#[tokio::test]
+async fn an_editor_delete_of_another_providers_segment_waits_for_publishing(
+    #[case] unapplied: Unapplied,
+) {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    seed(&app, a, vec![users(a, Mode::Introduction, 52.0, 61.0)]).await;
+    ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+        .await
+        .unwrap();
+    let other = publish_under(
+        &seg,
+        Some("Other"),
+        a,
+        MediaSegmentType::Intro,
+        (100_000_000, 300_000_000),
+    );
+    let all = all_published(&seg, a);
+    match unapplied {
+        Unapplied::Skipped => analysis
+            .publish_off
+            .store(true, std::sync::atomic::Ordering::SeqCst),
+        Unapplied::Pending => seg.failing.store(true, std::sync::atomic::Ordering::SeqCst),
+    }
+    let uri = format!("/MediaSegmentsApi/{other}?itemId={a}&type=Intro");
+    let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let projection = match unapplied {
+        Unapplied::Skipped => "Skipped",
+        Unapplied::Pending => "Pending",
+    };
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"ChangeStatus": "Accepted", "Projection": projection, "Segments": []})
+    );
+    assert_eq!(all_published(&seg, a), all);
+    for _ in 0..2 {
+        let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        assert_eq!(all_published(&seg, a), all);
+        assert_eq!(
+            tier(&app, a).await,
+            [("Introduction".to_owned(), 52.0, 61.0, "User".to_owned())]
+        );
+    }
+    let work = app.intro_skipper.projection_work(a).await.unwrap().unwrap();
+    assert_eq!(work.deletes.len(), 1, "{work:?}");
+    assert_eq!(work.attempts > 0, matches!(unapplied, Unapplied::Pending));
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    seg.failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // What the projection worker does with the journaled item.
+    assert!(
+        ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        all_published(&seg, a),
+        [(MediaSegmentType::Intro, 520_000_000, 610_000_000)]
+    );
+    assert_eq!(app.intro_skipper.projection_work(a).await.unwrap(), None);
+    let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// 12.0's `EditorDelete_RetryAfterJournaledDeleteEmptiedJellyfin_IsIgnoredNotRejected`:
+/// a publish that applied the journaled delete and then failed leaves the
+/// delete journaled; deleting the segment again, gone from `MediaSegments`,
+/// answers by that delete, not `NotFound()`, and the next publish retires it.
+#[tokio::test]
+async fn a_repeat_after_the_journaled_delete_applied_is_answered_by_it() {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    let other = publish_under(
+        &seg,
+        Some("Other"),
+        a,
+        MediaSegmentType::Outro,
+        (100_000_000, 300_000_000),
+    );
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let uri = format!("/MediaSegmentsApi/{other}?itemId={a}&type=Outro");
+    let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // The publish's delete runs; its replace of the plugin's rows fails.
+    seg.rows.lock().unwrap().retain(|(_, s)| s.id != other);
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/MediaSegmentsApi/{other}?itemId={a}&type=Intro"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another type is no repeat");
+    let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    assert_eq!(app.intro_skipper.projection_work(a).await.unwrap(), None);
+    let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// 12.0's `NoReprojectProbe_DoesNotForceRunPendingWork` and
+/// `DeleteAndRestoreOfUnknownId_JournalNothing`: a change naming nothing
+/// journals nothing and publishes nothing, so a failed item keeps its
+/// backoff; an editor delete of nothing is `NotFound()` the same way.
+#[tokio::test]
+async fn a_change_naming_nothing_journals_nothing() {
+    let (app, seg, _, _, [a, _], _) = with_season();
+    let unknown = Uuid::from_u128(0x99);
+    for (method, uri) in [
+        ("DELETE", format!("/Episode/{a}/Segments/{unknown}")),
+        ("POST", format!("/Episode/{a}/Segments/{unknown}/Restore")),
+        (
+            "DELETE",
+            format!("/MediaSegmentsApi/{unknown}?itemId={a}&type=Intro"),
+        ),
+    ] {
+        let (status, _) = send(app.clone(), method, &uri, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(app.intro_skipper.projection_work(a).await.unwrap(), None);
+    }
+    assert!(seg.rows.lock().unwrap().is_empty());
+}
+
+/// 12.0's `Apply_DropsRewrittenRowOperationWithoutDeleting`: a journaled
+/// delete takes the segment under its id only while it still has the type
+/// and bounds it was decided on; one rewritten since stays, and the delete
+/// counts as done, so the item is published.
+#[rstest::rstest]
+#[case::another_type(MediaSegmentType::Outro, 100_000_000, 300_000_000)]
+#[case::another_start(MediaSegmentType::Intro, 100_000_001, 300_000_000)]
+#[case::another_end(MediaSegmentType::Intro, 100_000_000, 300_000_001)]
+#[tokio::test]
+async fn a_journaled_delete_takes_only_the_segment_it_was_decided_on(
+    #[case] type_: MediaSegmentType,
+    #[case] start: i64,
+    #[case] end: i64,
+) {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    let other = publish_under(
+        &seg,
+        Some("Other"),
+        a,
+        MediaSegmentType::Intro,
+        (100_000_000, 300_000_000),
+    );
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let uri = format!("/MediaSegmentsApi/{other}?itemId={a}&type=Intro");
+    let (status, _) = send(app.clone(), "DELETE", &uri, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    {
+        let mut rows = seg.rows.lock().unwrap();
+        let row = &mut rows.iter_mut().find(|(_, s)| s.id == other).unwrap().1;
+        (row.type_, row.start_ticks, row.end_ticks) = (type_, start, end);
+    }
+    assert!(
+        ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+            .await
+            .unwrap()
+    );
+    assert_eq!(all_published(&seg, a), [(type_, start, end)]);
+    assert_eq!(app.intro_skipper.projection_work(a).await.unwrap(), None);
+}
+
+/// 12.0's `CoalescedWork_AppliesLatestTruthOnce` and
+/// `DisabledMirror_IsSkippedWithoutArmingBackoff`: changes made while
+/// publishing is off wait, journaled without a failure, and one publish
+/// brings the item to what it serves then, retiring them all.
+#[tokio::test]
+async fn changes_made_while_publishing_is_off_are_published_at_once_later() {
+    let (app, seg, series, season, [a, b], movie) = with_season();
+    let analysis = Arc::new(FakeAnalysis::of_season(series, season, [a, b], movie));
+    let app = app.with_intro_skipper_analysis(Arc::clone(&analysis) as _);
+    analysis
+        .publish_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for body in [
+        r#"{"Type":"Recap","StartTicks":0,"EndTicks":50000000}"#,
+        r#"{"Type":"Intro","StartTicks":100000000,"EndTicks":200000000}"#,
+    ] {
+        let (status, _) = post_editor_segment(&app, a, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let work = app.intro_skipper.projection_work(a).await.unwrap().unwrap();
+    assert_eq!(
+        (work.version, work.attempts, work.next_attempt),
+        (2, 0, None)
+    );
+    assert_eq!(all_published(&seg, a), Vec::new());
+    analysis
+        .publish_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(app.intro_skipper.projection_items(None).await.unwrap(), [a]);
+    assert!(
+        ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        all_published(&seg, a),
+        [
+            (MediaSegmentType::Recap, 0, 50_000_000),
+            (MediaSegmentType::Intro, 100_000_000, 200_000_000),
+        ]
+    );
+    assert_eq!(
+        app.intro_skipper.projection_items(None).await.unwrap(),
+        Vec::<Uuid>::new()
     );
 }
