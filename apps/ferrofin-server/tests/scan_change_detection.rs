@@ -1049,6 +1049,13 @@ const PROVIDER_PASS_TABLES: &[&str] = &[
     "PeopleBaseItemMap",
 ];
 
+/// Intro Skipper's projection journal. A changed file's prune forgets the
+/// item's analysis and journals the item's publish, as 12.0's
+/// `EraseItemsAsync` journals every item it addresses: the scan clears the
+/// item's published segments, and the plugin publishes the ones a user
+/// entered back.
+const INTRO_SKIPPER_JOURNAL: &str = "FerrofinIntroSkipperProjectionQueue";
+
 /// The tables a request with no scan in it still writes: the session and
 /// activity bookkeeping of the HTTP calls themselves. Every other table is
 /// item data, which a quiet rescan must leave alone.
@@ -2089,7 +2096,11 @@ async fn rows(h: &Harness) {
     // Only Alpha: its cast member already has a Primary, so `enrich_people`
     // leaves them alone (gl-99).
     assert_only_items(&touched, &[&alpha_key], &[], "3");
-    assert_tables_within(&touched, PROVIDER_PASS_TABLES, "3");
+    assert_tables_within(
+        &touched,
+        &[PROVIDER_PASS_TABLES, &[INTRO_SKIPPER_JOURNAL]].concat(),
+        "3",
+    );
 
     // ---- 4: an NFO newer than the last save re-reads only local metadata ----
     // Upstream's rule is `nfo mtime − DateLastSaved > 1 min`: an NFO edited
@@ -2420,10 +2431,16 @@ async fn rows(h: &Harness) {
         std::slice::from_ref(&beta_key),
         "row 11: {locked:?}"
     );
-    // The new poster's image row, and the probe's streams.
+    // The new poster's image row, the probe's streams, and the changed
+    // file's journaled publish.
     assert_tables(
         &locked,
-        &["BaseItemImageInfos", "BaseItems", "MediaStreamInfos"],
+        &[
+            "BaseItemImageInfos",
+            "BaseItems",
+            INTRO_SKIPPER_JOURNAL,
+            "MediaStreamInfos",
+        ],
         "11",
     );
     let dto = h.item(&beta).await;
@@ -2461,7 +2478,11 @@ async fn rows(h: &Harness) {
         std::slice::from_ref(&beta_key),
         "row 12: {saved:?}"
     );
-    assert_tables(&saved, &["BaseItems", "MediaStreamInfos"], "12");
+    assert_tables(
+        &saved,
+        &["BaseItems", INTRO_SKIPPER_JOURNAL, "MediaStreamInfos"],
+        "12",
+    );
     let dto = h.item(&beta).await;
     assert_eq!(dto["RemoteTrailers"], trailers, "row 12: trailers intact");
     assert_eq!(dto["LockData"], true, "row 12");
@@ -2599,7 +2620,12 @@ async fn rows(h: &Harness) {
         "row 14: {queued:?}"
     );
     assert_provider_counts_agree(&queued, "14");
-    assert_tables_within(&queued, NEW_FILE_TABLES, "14");
+    // The touched episode's changed file journals its publish.
+    assert_tables_within(
+        &queued,
+        &[NEW_FILE_TABLES, &[INTRO_SKIPPER_JOURNAL]].concat(),
+        "14",
+    );
     assert!(
         h.items()
             .await
