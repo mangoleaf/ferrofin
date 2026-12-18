@@ -1628,7 +1628,8 @@ compare with.
   the login shared by both and reused until 5 minutes before its expiry, the login backoff and
   `CredentialsInvalid` (`OpenSubtitlesAuthenticator`), the rate limiter, its backoff and the
   `426 Upgrade Required` latch (`ClientSideRateLimitedHandler`, `ApiBackoff`), the hash-only
-  search and the once-a-minute 429 warning, the login check, the plugin's identity
+  search and the once-a-minute 429 warning, the `Api-Key` on every request, the GET of the
+  download link and each of its redirects included (gl-2132), the login check, the plugin's identity
   (`4b9ed42f-5185-48b5-9803-6ff2989014c4`, "Open Subtitles", 25.0.0.0; settings saved under
   Ferrofin's earlier id move to it), and the settings page, which reads the configuration,
   checks the account with `ValidateLoginInfo` and saves it with `CredentialsInvalid` cleared.
@@ -1642,7 +1643,8 @@ compare with.
   - **Ferrofin's `User-Agent`.** Every request sends `Ferrofin/<release>`; the plugin sends
     the server's name and version and `Jellyfin-Plugin-OpenSubtitles/<version>`.
   - **An `ApiKey` setting.** Ferrofin's configuration has an `ApiKey` member that replaces the
-    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set. The settings
+    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set, everywhere
+    the plugin sends that key, the download link and its redirects included. The settings
     page does not show it, and keeps it on save, since it saves the configuration it read.
   - **The 426 messages name Ferrofin** (gl-2107). After a `426 Upgrade Required`, the failed
     download, the login check and the log line say to update Ferrofin, which carries the
@@ -1670,5 +1672,4 @@ compare with.
   - **An absent `upload_date`** leaves the candidate's `DateCreated` out, where the plugin's
     `DateTime` sends 0001-01-01.
 - Not yet ported, each with its fix path: with an API key and no account, a manual search still
-  searches, where the plugin's finds nothing (gl-808, owner decision); the download link is
-  fetched without the `Api-Key` header the plugin sends on it (gl-2132, owner decision).
+  searches, where the plugin's finds nothing (gl-808, owner decision).
