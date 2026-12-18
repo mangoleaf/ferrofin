@@ -4679,7 +4679,11 @@ pub const VERIFIED: &[Verified] = &[
                music/musicvideos library parent → get_music_genres) → handlers/by_name.rs → \
                ferrofin-core item_repository.rs get_genres / get_music_genres \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4693,7 +4697,11 @@ pub const VERIFIED: &[Verified] = &[
                ValueListQuery::genres: the declared parameters only; items.rs \
                resolve_user_or_api_key) → handlers/by_name.rs → ferrofin-core \
                item_repository.rs get_music_genres (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4707,7 +4715,11 @@ pub const VERIFIED: &[Verified] = &[
                the declared parameters only; items.rs resolve_user_or_api_key) → \
                handlers/by_name.rs → ferrofin-core item_repository.rs get_studios \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering"],

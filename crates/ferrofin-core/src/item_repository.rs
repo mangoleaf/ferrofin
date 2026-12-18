@@ -2082,7 +2082,7 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildItemCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:324-409` at v12.2): one [`ItemCounts`] per
+    /// (`BaseItemRepository.ByName.cs:324-409` at v12.4): one [`ItemCounts`] per
     /// `CleanName` of the page, each field the number of in-scope content
     /// items of that kind carrying the value.
     ///
@@ -2093,6 +2093,8 @@ impl FerrofinItemRepository {
     /// counts, the series each value is written on, and the episodes under
     /// those series. Each drives off an index; the single-statement form
     /// left SQLite free to scan every episode in the library (`:418-419`).
+    /// The second runs only for the values the raw counts found on an
+    /// in-scope series, which are the only ones it can return.
     async fn item_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
@@ -2106,20 +2108,12 @@ impl FerrofinItemRepository {
         let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `rawCounts` (`:360-368`): grouped by `(CleanName, Type, SeriesId)`,
-        // counting distinct items, so an item linked to one clean name through
-        // two value rows (two spellings, or Artist and AlbumArtist) counts once.
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
-        );
-        push_value_links(&mut qb, scope, clean_names);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
-        let raw_counts: Vec<(String, String, Option<String>, i64)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let raw_counts: Vec<(String, String, Option<String>, i64)> =
+            raw_counts_statement(scope, clean_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?;
 
         // Only studios and genres pass down from a series to its episodes; an
         // artist credit does not (`:371`).
@@ -2132,7 +2126,16 @@ impl FerrofinItemRepository {
             .map(|(name, _, series, count)| (name.as_str(), series.as_deref(), *count))
             .collect();
         let episode_counts: HashMap<String, i64> = if inherits_to_episodes {
-            self.episode_counts_by_clean_name(scope, clean_names, &tagged_episodes)
+            // A value has an in-scope series exactly when its raw counts have a
+            // series row: `tagged_series_statement` reads the same join and scope.
+            let mut series_names: Vec<String> = raw_counts
+                .iter()
+                .filter(|(_, ty, _, _)| ty == series_type)
+                .map(|(name, _, _, _)| name.clone())
+                .collect();
+            series_names.sort_unstable();
+            series_names.dedup();
+            self.episode_counts_by_clean_name(scope, &series_names, &tagged_episodes)
                 .await?
         } else {
             let mut direct = HashMap::new();
@@ -2204,31 +2207,30 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildEpisodeCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:415-464`): every in-scope episode under a
+    /// (`BaseItemRepository.ByName.cs:411-460`): every in-scope episode under a
     /// series that carries the value counts, plus the episodes that carry it
-    /// themselves under a series that does not.
+    /// themselves under a series that does not. `series_names` are the values
+    /// some in-scope series carries.
     async fn episode_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
-        clean_names: &[String],
+        series_names: &[String],
         tagged_episodes: &[(&str, Option<&str>, i64)],
     ) -> Result<HashMap<String, i64>, ServiceError> {
-        let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `taggedSeries` (`:424-430`): the in-scope series each value is on.
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new(r#"SELECT iv."CleanValue", ci."Id" FROM "#);
-        push_value_links(&mut qb, scope, clean_names);
-        qb.push(r#" AND ci."Type" = "#).push_bind(series_type);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        let tagged_series: Vec<(String, String)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        // `taggedSeries` (`:420-426`): the in-scope series each value is on.
+        let tagged_series: Vec<(String, String)> = if series_names.is_empty() {
+            Vec::new()
+        } else {
+            tagged_series_statement(scope, series_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?
+        };
 
-        // `episodesPerSeries` (`:432-440`): in-scope episodes per tagged series.
+        // `episodesPerSeries` (`:428-437`): in-scope episodes per tagged series.
         let mut series_ids: Vec<String> = tagged_series.iter().map(|(_, id)| id.clone()).collect();
         series_ids.sort_unstable();
         series_ids.dedup();
@@ -2583,6 +2585,54 @@ fn push_value_links(
     push_in_list(qb, r#"iv."Type""#, scope.type_ints);
     qb.push(" AND ");
     push_in_list(qb, r#"iv."CleanValue""#, clean_names);
+}
+
+/// The statement behind upstream's `rawCounts` (`ByName.cs:361-369`): per
+/// `(CleanValue, Type, SeriesId)`, the in-scope items carrying one of
+/// `clean_names`, counted distinct, so an item linked to one clean name through
+/// two value rows (two spellings, or Artist and AlbumArtist) counts once.
+fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
+    );
+    push_value_links(&mut qb, scope, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
+    qb
+}
+
+/// The statement behind upstream's `taggedSeries` (`ByName.cs:420-426`): the
+/// in-scope series carrying one of `clean_names`, as `(CleanValue, series id)`.
+///
+/// `CROSS JOIN` pins the join order to ci → ivm → iv: every series by
+/// `IX_BaseItems_Type_…` (`Type=?`), the scope on each, its map rows by
+/// `IX_ItemValuesMap_ItemId`, each value by its primary key. Left to itself
+/// the planner pairs every page value with every series and probes the map
+/// once per pair: 590,411 VM steps for the TV studios list of the benchmark
+/// corpus (250 series, 167 studios), 111,373 for its genres (32); pinned, it
+/// reads each series' own map rows, 16,188 and 18,918. That walk does not
+/// shrink with the page: one genre costs 13,634 where the pairs cost 4,851.
+/// Reading the series in the raw counts' walk instead (a series id as a fifth
+/// group key) cost 4 steps on every in-scope value link, 36,005 more on the
+/// movie genres list, which has no series.
+/// `tagged_series_statement_walks_series_then_their_map_rows` pins the plan.
+fn tagged_series_statement(
+    scope: &ByNameScope<'_>,
+    clean_names: &[String],
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Id" FROM "BaseItems" ci
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = ci."Id"
+           CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE ci."Type" = "#,
+    );
+    qb.push_bind(stored_type_name(BaseItemKind::Series).unwrap_or_default())
+        .push(" AND ");
+    push_in_list(&mut qb, r#"iv."Type""#, scope.type_ints);
+    qb.push(" AND ");
+    push_in_list(&mut qb, r#"iv."CleanValue""#, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb
 }
 
 /// Which of v12's two inner filters a content-row predicate set is.
@@ -18473,3 +18523,7 @@ mod folder_sql_order_tests;
 #[cfg(test)]
 #[path = "item_repository/unknown_type_tests.rs"]
 mod unknown_type_tests;
+
+#[cfg(test)]
+#[path = "item_repository/by_name_count_tests.rs"]
+mod by_name_count_tests;
