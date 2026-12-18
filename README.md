@@ -384,8 +384,12 @@ scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media segm
 Skipper and Merge Versions; photo and book libraries; backup and restore; adopting a Jellyfin
 database and exporting to Jellyfin.
 
+On macOS, select **VideoToolbox** in the transcoding settings and enable the input
+codecs to decode in hardware. FFmpeg copies the decoded frames into system memory
+for software filtering and encoding. Direct stream copies skip decoding.
+
 Not implemented, by design: .NET-style native plugin loading (see above), DLNA server
-discovery (SSDP), and the AMF, VideoToolbox, RKMPP and V4L2M2M hardware transcode paths
+discovery (SSDP), and the AMF, RKMPP and V4L2M2M hardware transcode paths
 (unverifiable without the hardware; selecting one falls back to software with a logged
 warning). Remote metadata providers (TMDB, TVDB, MusicBrainz, TheAudioDB, fanart) are on
 by default and gated per library exactly as in Jellyfin, including OMDb. Shared

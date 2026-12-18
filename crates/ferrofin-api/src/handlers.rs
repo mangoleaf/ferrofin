@@ -2743,16 +2743,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
                    output and HLS muxer arguments, the -copyts of upstream's HLS command line \
                    among them, gl-1768",
-        date: "2026-11-17",
+        date: "2026-12-18",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
              type, as the hardware device arguments do, so an audio-route request for a video \
              item with an accelerator configured passes it, where upstream's audio routes are \
              never video requests, and a video-route request for an audio item does not; \
              ffmpeg reads the file's own demuxer either way. Fix path: gl-1831.",
-            "An AMF, VideoToolbox or RKMPP job passes no -noautoscale where its accelerator \
-             names a decoder: it decodes in software here, so ffmpeg keeps its scaler. That \
-             is the owner's hardware scope decision (CLAUDE.md, Current scope).",
+            "AMF and RKMPP decode in software here. VideoToolbox copies decoded frames \
+             back to system memory. All three keep ffmpeg's software scaler enabled \
+             (no -noautoscale), including when the decoder selector names a decoder.",
             "A seeked HLS job copying the video passes -noaccurate_seek (not for a wtv \
              input), which upstream does not: Ferrofin's HLS output carries -output_ts_offset \
              in place of upstream's -copyts, and without it a re-encoded audio track would \
