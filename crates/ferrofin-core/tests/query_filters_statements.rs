@@ -9,6 +9,12 @@
 //! app, with upstream's values and order: distinct positive years ascending,
 //! distinct non-empty ratings in SQLite's BINARY order.
 //!
+//! The genres and the tags were two statements as well, each walking every
+//! map row of its value type on the server and probing its item for the
+//! scope, whatever the scope (gl-2167). They are now one statement driven from
+//! the matching items, split by value type in the app, with upstream's values
+//! and order: one `MIN("Value")` per clean value, ordered by it.
+//!
 //! This binary records the statements one call runs ([`sql_statements`]).
 
 mod sql_statements;
@@ -23,6 +29,29 @@ use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::ItemRepository;
 use sql_statements::{record_statements, statements_of};
 use uuid::Uuid;
+
+/// Maps `item` to a new `ItemValues` row of `value_type` holding `value`,
+/// cleaned as a scan cleans it.
+async fn seed_value(db: &Database, item: Uuid, value_type: i64, value: &str) {
+    let value_id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "ItemValues" ("ItemValueId", "Type", "Value", "CleanValue")
+           VALUES (?, ?, ?, ?)"#,
+    )
+    .bind(guid_to_db(value_id))
+    .bind(value_type)
+    .bind(value)
+    .bind(ferrofin_util::string_extensions::get_clean_value(value))
+    .execute(db.writer())
+    .await
+    .expect("insert value");
+    sqlx::query(r#"INSERT INTO "ItemValuesMap" ("ItemId", "ItemValueId") VALUES (?, ?)"#)
+        .bind(guid_to_db(item))
+        .bind(guid_to_db(value_id))
+        .execute(db.writer())
+        .await
+        .expect("insert map row");
+}
 
 /// Inserts a movie with `year` and `rating`.
 async fn seed_movie(db: &Database, n: u128, year: Option<i32>, rating: Option<&str>) {
@@ -74,4 +103,113 @@ async fn years_and_ratings_come_from_one_statement() {
         .filter(|s| s.contains(r#""ProductionYear""#) || s.contains(r#""OfficialRating""#))
         .count();
     assert_eq!(reads, 1, "{statements:#?}");
+}
+
+#[tokio::test]
+async fn genres_and_tags_come_from_one_statement_driven_by_the_items() {
+    const GENRE: i64 = 2;
+    const TAGS: i64 = 4;
+    record_statements();
+    let db = Database::connect_in_memory().await.expect("connect");
+    db.run_migrations().await.expect("migrations");
+    for n in 1..=3 {
+        seed_movie(&db, n, Some(2000), None).await;
+    }
+    let movie = |n: u128| Uuid::from_u128(0xF1_0000 + n);
+    // Two spellings of one clean value on different movies (the smaller one
+    // names it), a genre and a tag of the same text, and a song's values,
+    // which the movie kind leaves out.
+    for (item, value_type, value) in [
+        (movie(1), GENRE, "Drama"),
+        (movie(2), GENRE, "DRAMA"),
+        (movie(3), GENRE, "Western"),
+        (movie(1), TAGS, "alpha"),
+        (movie(2), TAGS, "Alpha"),
+        (movie(3), TAGS, "Western"),
+    ] {
+        seed_value(&db, item, value_type, value).await;
+    }
+    let song = Uuid::from_u128(0xF2_0001);
+    sqlx::query(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+            "IsRepeat", "IsSeries", "IsVirtualItem", "Name")
+           VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, 0, ?1)"#,
+    )
+    .bind(guid_to_db(song))
+    .bind(BaseItemKind::Audio.stored_type_name())
+    .execute(db.writer())
+    .await
+    .expect("insert song");
+    seed_value(&db, song, GENRE, "Jazz").await;
+    seed_value(&db, song, TAGS, "Excluded").await;
+    let repository = FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()));
+
+    let (filters, statements) =
+        statements_of(repository.get_query_filters_legacy(&InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            ..InternalItemsQuery::default()
+        }))
+        .await;
+    let filters = filters.expect("filters");
+
+    assert_eq!(filters.genres, ["DRAMA", "Western"]);
+    assert_eq!(filters.tags, ["Alpha", "Western"]);
+    let reads: Vec<_> = statements
+        .iter()
+        .filter(|s| s.contains(r#""ItemValues""#))
+        .collect();
+    assert_eq!(reads.len(), 1, "{statements:#?}");
+    // Driven from the items: `BaseItems` is the first table the statement
+    // names, the value map and the values come after it.
+    let at = |table: &str| reads[0].find(table).unwrap_or(usize::MAX);
+    assert!(
+        at(r#""BaseItems""#) < at(r#""ItemValuesMap""#)
+            && at(r#""ItemValuesMap""#) < at(r#""ItemValues" "#),
+        "{}",
+        reads[0]
+    );
+
+    // Under a folder (an ancestor scope, which no item index serves) the
+    // per-type statements stay, each driven from its values; the folder's one
+    // movie names the clean values with its own spellings.
+    let folder = Uuid::from_u128(0xF3_0001);
+    sqlx::query(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+            "IsRepeat", "IsSeries", "IsVirtualItem", "Name")
+           VALUES (?1, ?2, 1, 0, 0, 0, 0, 0, 0, ?1)"#,
+    )
+    .bind(guid_to_db(folder))
+    .bind(BaseItemKind::Folder.stored_type_name())
+    .execute(db.writer())
+    .await
+    .expect("insert folder");
+    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+        .bind(guid_to_db(movie(1)))
+        .bind(guid_to_db(folder))
+        .execute(db.writer())
+        .await
+        .expect("insert ancestor row");
+    let (filters, statements) =
+        statements_of(repository.get_query_filters_legacy(&InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            ancestor_ids: vec![folder],
+            ..InternalItemsQuery::default()
+        }))
+        .await;
+    let filters = filters.expect("filters");
+    assert_eq!(filters.genres, ["Drama"]);
+    assert_eq!(filters.tags, ["alpha"]);
+    let reads: Vec<_> = statements
+        .iter()
+        .filter(|s| s.contains(r#""ItemValues""#))
+        .collect();
+    assert_eq!(reads.len(), 2, "{statements:#?}");
+    assert!(
+        reads.iter().all(|s| s
+            .trim_start()
+            .starts_with(r#"SELECT MIN(iv."Value") FROM "ItemValues""#)),
+        "{reads:#?}"
+    );
 }

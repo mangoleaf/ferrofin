@@ -4948,14 +4948,11 @@ impl ItemRepository for FerrofinItemRepository {
         // giant `IN` per facet. The old "resolve every matching id in the app, then
         // re-send them as a thousand-parameter IN, four times" round-trip dominated the
         // Filters/Filters2/Years CPU under load. Years and ratings come from the
-        // same rows, so one statement reads both.
+        // same rows, so one statement reads both; the genres and the tags come
+        // from those rows' map rows, so a second statement reads both (two
+        // under an ancestor scope, `distinct_genres_and_tags`).
         let (years, official_ratings) = self.distinct_years_and_ratings(filter).await?;
-        let genres = self
-            .distinct_item_values(filter, ItemValueType::Genre)
-            .await?;
-        let tags = self
-            .distinct_item_values(filter, ItemValueType::Tags)
-            .await?;
+        let (genres, tags) = self.distinct_genres_and_tags(filter).await?;
 
         Ok(QueryFiltersLegacy {
             genres,
@@ -4985,7 +4982,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `BaseItemRepository.GetTagNames` (v12.2 `ByName.cs:121-147`) takes the
         // `Tags` values of the items `TranslateQuery` matches, grouped by
         // `CleanValue`, `MIN(Value)` per group, ordered by that value: the
-        // legacy facet's own statement. `LibraryManager.GetTagNames` applies
+        // legacy facets' grouping, for one type. `LibraryManager.GetTagNames` applies
         // `AddUserToQuery` and `SetTopParentOrAncestorIds` first: here
         // `top_parent_or_ancestor_scope`, then the view resolution, which
         // applies the user's libraries as the other facets do.
@@ -5204,6 +5201,43 @@ impl FerrofinItemRepository {
         ))
     }
 
+    /// [`Self::distinct_item_values`] of `Genre` and of `Tags`: upstream's two
+    /// facet queries over one `baseQuery`, read in one walk of the matching
+    /// items ([`genres_and_tags_statement`]) unless `filter` has an ancestor
+    /// scope.
+    async fn distinct_genres_and_tags(
+        &self,
+        filter: &InternalItemsQuery,
+    ) -> Result<(Vec<String>, Vec<String>), ServiceError> {
+        // An ancestor scope (a folder or a series; a library or a view was
+        // rewritten to its top parents) is an `EXISTS` on `AncestorIds` per
+        // item, which no `BaseItems` index serves: a walk of the items reads
+        // every item on the server, where the per-type statements test it on
+        // their links only (bench corpus, a series: 850,703 VM steps against
+        // 347,362).
+        if !filter.ancestor_ids.is_empty() {
+            return Ok((
+                self.distinct_item_values(filter, ItemValueType::Genre)
+                    .await?,
+                self.distinct_item_values(filter, ItemValueType::Tags)
+                    .await?,
+            ));
+        }
+        let rows: Vec<(i64, String)> = genres_and_tags_statement(filter)
+            .build_query_as()
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_err)?;
+        // Each type's rows are already in its own order; the statement reads
+        // no type but these two.
+        let genre = i64::from(i32::from(ItemValueType::Genre));
+        let (genres, tags): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(t, _)| *t == genre);
+        Ok((
+            genres.into_iter().map(|(_, value)| value).collect(),
+            tags.into_iter().map(|(_, value)| value).collect(),
+        ))
+    }
+
     /// Distinct display values of one `ItemValues` type over the filter's matching items.
     async fn distinct_item_values(
         &self,
@@ -5277,6 +5311,39 @@ fn item_values_statement(
     qb.push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
     qb.push(r#" GROUP BY iv."CleanValue" ORDER BY MIN(iv."Value")"#);
+    qb
+}
+
+/// The statement [`FerrofinItemRepository::distinct_genres_and_tags`] runs:
+/// `(Type, MIN("Value"))` per `(Type, CleanValue)` of the genres and the tags
+/// of the items `filter` matches, ordered by type and then by that value, so
+/// each type's rows are [`item_values_statement`]'s for it.
+///
+/// `CROSS JOIN` pins the join order to bi → ivm → iv: the matching items,
+/// reached as [`years_and_ratings_statement`] reaches them, then each item's
+/// map rows by `IX_ItemValuesMap_ItemId` and each value by its primary key.
+/// [`item_values_statement`]'s order walks every map row of its type on the
+/// server and probes each one's item for the scope, so its cost follows the
+/// server's links, not the scope; this one reads the scope's items once, and
+/// their map rows of every type once, for both facets (bench corpus, the
+/// movies library's dialog: 375,909 VM steps against 753,192; the TV shows':
+/// 25,607 against 536,316). `filter` has no ancestor scope (see
+/// [`FerrofinItemRepository::distinct_genres_and_tags`]).
+/// `genres_and_tags_statement_walks_items_then_map_then_values` pins it.
+fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."Type", MIN(iv."Value") FROM "BaseItems" AS bi
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = bi."Id"
+           CROSS JOIN "ItemValues" AS iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE iv."Type" IN ("#,
+    );
+    qb.push_bind(i64::from(i32::from(ItemValueType::Genre)));
+    qb.push(", ");
+    qb.push_bind(i64::from(i32::from(ItemValueType::Tags)));
+    qb.push(r#") AND bi."Id" <> "#);
+    qb.push_bind(PLACEHOLDER_ID);
+    append_predicates(&mut qb, filter);
+    qb.push(r#" GROUP BY iv."Type", iv."CleanValue" ORDER BY iv."Type", MIN(iv."Value")"#);
     qb
 }
 
@@ -11071,8 +11138,8 @@ mod tests {
         }
     }
 
-    /// Plan pin for the tag facet (`/Items/Filters2`; the legacy facet set's
-    /// genres and tags run the same statement): the `CROSS JOIN` order holds,
+    /// Plan pin for the tag facet (`/Items/Filters2`) and the legacy facets'
+    /// genres and tags under an ancestor scope: the `CROSS JOIN` order holds,
     /// the type's values first, then their map rows, then each item by a point
     /// probe on its `Id` (the primary key, or under a user scope
     /// `IX_BaseItems_Type_TopParentId_Id` ending in `Id=?`).
@@ -18539,3 +18606,7 @@ mod unknown_type_tests;
 #[cfg(test)]
 #[path = "item_repository/by_name_count_tests.rs"]
 mod by_name_count_tests;
+
+#[cfg(test)]
+#[path = "item_repository/query_filter_facet_tests.rs"]
+mod query_filter_facet_tests;
