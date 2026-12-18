@@ -253,15 +253,25 @@ pub(super) fn seconds(ticks: i64) -> f64 {
     ticks as f64 / 10_000_000.0
 }
 
-/// `FindMatchingChapter`: the first acceptable chapter, searched from the end
-/// for credits and previews. The last chapter runs to the end of the item.
-fn find_matching_chapter(
+/// `AllowsMultipleMatches` (`1390a29`): commercials come several to an
+/// episode, and a run of matching chapters (Sponsor, then Self Promotion) is
+/// the normal shape of an ad break; for the other modes a second match is
+/// more likely noise.
+fn allows_multiple_matches(mode: Mode) -> bool {
+    mode == Mode::Commercial
+}
+
+/// `FindMatchingChapters`: the acceptable chapters, searched from the end for
+/// credits and previews; the first only, unless the mode
+/// [allows several](allows_multiple_matches). The last chapter runs to the
+/// end of the item.
+fn find_matching_chapters(
     entry: &QueuedEpisode,
     chapters: &[ChapterInfo],
     regex: Option<&Regex>,
     mode: Mode,
     (c, sponsor_block): (&IntroSkipperConfig, bool),
-) -> Option<(f64, f64)> {
+) -> Vec<(f64, f64)> {
     let reversed = matches!(mode, Mode::Credits | Mode::Preview);
     let (min, max) = bounds(c, mode, entry);
     let named = |i: usize| {
@@ -270,6 +280,7 @@ fn find_matching_chapter(
             .and_then(|ch| ch.name.as_deref())
             .filter(|n| !n.trim().is_empty())
     };
+    let mut matches = Vec::new();
     let order: Box<dyn Iterator<Item = usize>> = if reversed {
         Box::new((0..chapters.len()).rev())
     } else {
@@ -297,6 +308,11 @@ fn find_matching_chapter(
         if !chapter_matches(name, regex, mode, sponsor_block) {
             continue;
         }
+        if allows_multiple_matches(mode) {
+            matches.push((start, end));
+            continue;
+        }
+        // A matching neighbour makes a single match's boundary ambiguous.
         let adjacent = if reversed {
             i.checked_sub(1).and_then(named)
         } else {
@@ -310,14 +326,15 @@ fn find_matching_chapter(
             );
             continue;
         }
-        return Some((start, end));
+        matches.push((start, end));
+        break;
     }
-    None
+    matches
 }
 
 /// `FindFirstMatchStart`: where the first chapter matching the mode starts
 /// at or after `from`, by the mode's pattern and duration limits but without
-/// [`find_matching_chapter`]'s single-match rules (`f9762a6`, PR 1116). The
+/// [`find_matching_chapters`]' single-match rules (`f9762a6`, PR 1116). The
 /// credits pass reads it for the preview chapter that ends the story after a
 /// credits chapter.
 fn first_match_start(
@@ -368,15 +385,13 @@ impl<'a> CreditsChapters<'a> {
         chapters: &[ChapterInfo],
     ) -> Vec<(f64, f64)> {
         let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
-        find_matching_chapter(
+        find_matching_chapters(
             entry,
             chapters,
             self.credits.as_ref(),
             Mode::Credits,
             (self.config, sponsor_block),
         )
-        .into_iter()
-        .collect()
     }
 
     /// `FindChapterCandidates(episode, Preview)`: the preview chapter match,
@@ -387,15 +402,13 @@ impl<'a> CreditsChapters<'a> {
         chapters: &[ChapterInfo],
     ) -> Vec<(f64, f64)> {
         let sponsor_block = self.config.enable_sponsor_block_chapter_detection;
-        find_matching_chapter(
+        find_matching_chapters(
             entry,
             chapters,
             self.preview.as_ref(),
             Mode::Preview,
             (self.config, sponsor_block),
         )
-        .into_iter()
-        .collect()
     }
 
     /// `FindFirstMatchStart(episode, Preview, from)`.
@@ -420,8 +433,9 @@ impl<'a> CreditsChapters<'a> {
 impl DetectSegmentsTask {
     /// `ChapterAnalyzer.AnalyzeMediaFiles` with chapter detection only
     /// (`enableRecapBlackFrameFallback: false`, `7a9b3b7` PR 1075): each item
-    /// still needing the mode gets its matching chapter, adjusted (offsets
-    /// and episode start and end snaps only) and stored.
+    /// still needing the mode gets its matching chapters (a commercial's
+    /// several), adjusted (offsets and episode start and end snaps only) and
+    /// stored together.
     pub(super) async fn chapter_analyzer(
         &self,
         items: &mut [Item],
@@ -435,19 +449,22 @@ impl DetectSegmentsTask {
         }
         let regex = compile(expression);
         for item in items.iter_mut().filter(|i| i.needs_analysis(mode)) {
-            let Some(range) = find_matching_chapter(
+            let found: Vec<(f64, f64)> = find_matching_chapters(
                 &item.entry,
                 &item.chapters,
                 regex.as_ref(),
                 mode,
                 (config, sponsor_block),
             )
-            .filter(|(_, end)| *end > 0.0) else {
+            .into_iter()
+            .filter(|(_, end)| *end > 0.0)
+            .collect();
+            if found.is_empty() {
                 continue;
-            };
+            }
             // A chapter range sits on authored marks: no chapter, silence or
             // keyframe snap (8b861eb PR 1118).
-            self.store_found(item, mode, range, config, true, SegmentSource::Chapter)
+            self.store_found(item, mode, &found, config, true, SegmentSource::Chapter)
                 .await?;
         }
         Ok(())
@@ -478,7 +495,7 @@ impl DetectSegmentsTask {
                 }
             };
             let source = SegmentSource::BlackFrame;
-            self.store_found(item, Mode::Recap, range, config, false, source)
+            self.store_found(item, Mode::Recap, &[range], config, false, source)
                 .await?;
         }
         Ok(())
@@ -537,7 +554,10 @@ mod tests {
         };
         let c = IntroSkipperConfig::default();
         let regex = compile(expression.unwrap_or_else(|| pattern(&c, mode)));
-        find_matching_chapter(&entry, &chapters, regex.as_ref(), mode, (&c, sponsor_block))
+        let found =
+            find_matching_chapters(&entry, &chapters, regex.as_ref(), mode, (&c, sponsor_block));
+        assert!(found.len() <= 1, "{found:?}");
+        found.first().copied()
     }
 
     #[rstest::rstest]
@@ -850,6 +870,52 @@ mod tests {
             ),
             Some((60.0, 90.0))
         );
+    }
+
+    /// `TestCommercialKeepsEveryChapterOfConsecutiveMatchingRun`: an ad break
+    /// of adjacent matching chapters keeps every one of them, where a single
+    /// match's ambiguity rule would drop the front of the run.
+    #[test]
+    fn commercials_keep_every_chapter_of_a_run() {
+        let chapter = |name: &str, seconds: i64| ChapterInfo {
+            start_position_ticks: seconds * 10_000_000,
+            name: Some(name.to_owned()),
+            image_path: None,
+            image_date_modified: Utc::now(),
+            image_tag: None,
+        };
+        let chapters = [
+            chapter("[SponsorBlock]: Sponsor", 0),
+            chapter("[SponsorBlock]: Self Promotion", 30),
+            chapter("Main Episode", 60),
+        ];
+        let entry = QueuedEpisode {
+            series_name: String::new(),
+            season_number: 1,
+            series_id: Uuid::nil(),
+            season_id: Uuid::nil(),
+            episode_number: 1,
+            episode_id: Uuid::nil(),
+            name: String::new(),
+            category: Category::Episode,
+            is_excluded: false,
+            path: String::new(),
+            duration: 2000.0,
+            date_added: None,
+            intro_fingerprint_end: 0.0,
+            credits_fingerprint_start: 0.0,
+            credits_fingerprint_end: 0.0,
+        };
+        let c = IntroSkipperConfig::default();
+        let regex = compile(pattern(&c, Mode::Commercial));
+        let found = find_matching_chapters(
+            &entry,
+            &chapters,
+            regex.as_ref(),
+            Mode::Commercial,
+            (&c, true),
+        );
+        assert_eq!(found, [(0.0, 30.0), (30.0, 60.0)]);
     }
 
     /// `GetBounds`: a chapter outside the mode's lengths is ignored, unless

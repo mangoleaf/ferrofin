@@ -26,7 +26,7 @@ use std::process::Command;
 /// The Intro Skipper plugin repository.
 const INTRO_SKIPPER_REPO: &str = "https://github.com/intro-skipper/intro-skipper.git";
 /// The pinned revision the vendored assets are built from.
-const INTRO_SKIPPER_REV: &str = "db09359a520dc91cf51336e508634513d1800fa8";
+const INTRO_SKIPPER_REV: &str = "e29a760a17c313350a1209806e11b2c6363b242e";
 /// The built dashboard assets, relative to `IntroSkipper/Configuration/` in the
 /// plugin repo: the page shell and the vite-built app it loads by name.
 const INTRO_SKIPPER_ASSETS: &[&str] = &["configPage.html", "introskipper.js", "introskipper.css"];

@@ -150,13 +150,17 @@ impl DetectSegmentsTask {
             let hash = credits.and_then(|run| source_hash(&segments, run, credits_hash));
             let derivable = credits
                 .is_some_and(|(start, end)| is_valid(start, end) && preview_end - end >= minimum);
+            let derive = Some(SegmentSource::CreditsDerived);
             let Some((start, end)) = compute(preview_end, credits, &existing, minimum) else {
                 if !derivable {
                     // Nothing derivable leaves an earlier derived preview
                     // stale: it could overlap the credits that replaced it.
                     if !derived.is_empty() {
-                        self.actions.delete_automatic(id, Mode::Preview).await?;
-                        changed = true;
+                        let cleared = self
+                            .actions
+                            .replace_automatic(id, Mode::Preview, &[], derive, credits_hash)
+                            .await?;
+                        changed |= cleared.changed;
                     }
                     continue;
                 }
@@ -169,11 +173,9 @@ impl DetectSegmentsTask {
                     })
                     && matching.config_hash != hash
                 {
+                    let standing = [(*matching).clone()];
                     self.actions
-                        .update_timestamp(StoredSegment {
-                            config_hash: hash,
-                            ..(*matching).clone()
-                        })
+                        .replace_automatic(id, Mode::Preview, &standing, derive, &hash)
                         .await?;
                 }
                 continue;
@@ -183,18 +185,20 @@ impl DetectSegmentsTask {
             };
             // A deleted range refuses it; the episode still counts as
             // analysed, since running again would not change the answer.
+            let preview = StoredSegment {
+                item_id: id,
+                mode: Mode::Preview,
+                start,
+                end,
+                is_user_provided: false,
+                source: SegmentSource::CreditsDerived,
+                config_hash: hash.clone(),
+            };
             changed |= self
                 .actions
-                .update_timestamp(StoredSegment {
-                    item_id: id,
-                    mode: Mode::Preview,
-                    start,
-                    end,
-                    is_user_provided: false,
-                    source: SegmentSource::CreditsDerived,
-                    config_hash: hash,
-                })
-                .await?;
+                .replace_automatic(id, Mode::Preview, &[preview], derive, &hash)
+                .await?
+                .changed;
             if settle && item.get(Mode::Preview) != EpisodeState::AnalysisFailed {
                 item.set(Mode::Preview, EpisodeState::Analyzed);
             }

@@ -5,8 +5,10 @@
 //! (`FerrofinIntroSkipperSegments`, their `Source` from 0057), the deleted
 //! automatic ones (`FerrofinIntroSkipperTombstones`, 0057) and disabled
 //! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037). Port of the
-//! plugin's `Plugin.cs` database methods; the update rules are
-//! [`decide_update`], shared with the in-memory store.
+//! plugin's `Plugin.cs` database methods; analysis writes go through
+//! [`IntroSkipperStore::change_segments`] with
+//! [`ferrofin_traits::intro_skipper::plan_automatic`], shared with the
+//! in-memory store.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +19,7 @@ use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
     IntroSkipperStore, ItemRows, SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState,
-    SegmentChange, StoredSegment, UpdateDecision, decide_update, within_deleted_range,
+    SegmentChange, StoredSegment,
 };
 use uuid::Uuid;
 
@@ -420,78 +422,6 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         tx.commit().await.map_err(db_err)
     }
 
-    async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError> {
-        // One transaction: the rules read the item's rows, then write.
-        // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
-        let existing: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1"#
-        )))
-        .bind(segment.item_id.to_string())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let existing: Vec<StoredSegment> = existing.into_iter().filter_map(to_segment).collect();
-        let tombstones: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT {TOMBSTONE_COLUMNS} FROM "FerrofinIntroSkipperTombstones"
-               WHERE "ItemId" = ?1 AND "Type" = ?2"#
-        )))
-        .bind(segment.item_id.to_string())
-        .bind(segment.mode.value())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let tombstones: Vec<StoredSegment> =
-            tombstones.into_iter().filter_map(to_segment).collect();
-        if within_deleted_range(&tombstones, &segment) {
-            tracing::debug!(mode = ?segment.mode, item_id = %segment.item_id, "intro skipper: not storing an automatic segment within one a user deleted");
-            return Ok(false);
-        }
-        match decide_update(&existing, &segment) {
-            UpdateDecision::Skip => return Ok(false),
-            UpdateDecision::Keep => return Ok(true),
-            UpdateDecision::Replace => {
-                sqlx::query(
-                    r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = ?2"#,
-                )
-                .bind(segment.item_id.to_string())
-                .bind(segment.mode.value())
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            }
-            UpdateDecision::Insert => {}
-        }
-        insert_segment(&mut tx, &segment).await?;
-        // A preview derived from the old credits end would stay: the user's
-        // Credits settle the mode, which never derives again (`1433a8d`).
-        if segment.is_user_provided && segment.mode == AnalysisMode::Credits {
-            reopen_preview(&mut tx, &json_ids(&[segment.item_id])?).await?;
-        }
-        // A user's segment over a deleted range takes the tombstone's place.
-        if segment.is_user_provided {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE {RANGE_MATCH}"#
-            )))
-            .bind(segment.item_id.to_string())
-            .bind(segment.mode.value())
-            .bind(true)
-            .bind(segment.start)
-            .bind(segment.end)
-            .bind(SEGMENT_COMPARISON_EPSILON)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(true)
-    }
-
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError> {
         let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1"#
@@ -629,23 +559,6 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
-    }
-
-    async fn delete_automatic(
-        &self,
-        item_id: Uuid,
-        mode: AnalysisMode,
-    ) -> Result<(), ServiceError> {
-        sqlx::query(
-            r#"DELETE FROM "FerrofinIntroSkipperSegments"
-               WHERE "ItemId" = ?1 AND "Type" = ?2 AND "IsUserProvided" = 0"#,
-        )
-        .bind(item_id.to_string())
-        .bind(mode.value())
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(())
     }
 
     async fn delete_mode(
@@ -1024,11 +937,17 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         config_hash: &str,
     ) -> Result<u64, ServiceError> {
+        // A hashless row (a restored one) makes no staleness claim, and an
+        // automatic row beside a user's of its mode is never analysed again
+        // (an invalid one there included: no read serves it).
         let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"DELETE FROM "FerrofinIntroSkipperSegments"
+            r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
                  AND "IsUserProvided" = 0
-                 AND ("ConfigHash" <> ?3 OR "End" <= 0 OR "End" <= "Start")"#,
+                 AND (("ConfigHash" <> '' AND "ConfigHash" <> ?3) OR "End" <= 0 OR "End" <= "Start")
+                 AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u
+                                 WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type"
+                                   AND u."IsUserProvided" = 1)"#,
             of_pass()
         )))
         .bind(json_ids(item_ids)?)
@@ -1509,8 +1428,12 @@ mod tests {
         }
     }
 
+    /// 12.0's `ReplaceAutoSegmentsAsync` on the database: an analysed find
+    /// is refused only where it overlaps the user's intro (B17) or, as
+    /// credits, an intro; a write keeps several segments of a mode, and an
+    /// equal range (within the epsilon) is kept, not stored twice.
     #[tokio::test]
-    async fn segments_follow_update_timestamp_async() {
+    async fn analysis_writes_follow_replace_auto_segments() {
         use AnalysisMode::{Commercial, Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let item = Uuid::from_u128(1);
@@ -1520,50 +1443,37 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // Analysis cannot replace the user's intro, nor add credits over it.
-        assert!(
-            !store
-                .update_timestamp(seg(1, Introduction, 5.0, 35.0, false))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .update_timestamp(seg(1, Credits, 20.0, 60.0, false))
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .update_timestamp(seg(1, Credits, 1300.0, 1400.0, false))
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .update_timestamp(seg(1, Credits, 1310.0, 1400.0, false))
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .update_timestamp(seg(1, Commercial, 600.0, 630.0, false))
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .update_timestamp(seg(1, Commercial, 900.0, 930.0, false))
-                .await
-                .unwrap()
-        );
-        // An equal Commercial is not stored twice, and counts as stored.
-        assert!(
-            store
-                .update_timestamp(seg(1, Commercial, 600.0, 630.0005, false))
-                .await
-                .unwrap()
-        );
+        for (mode, start, end, stored) in [
+            (Introduction, 5.0, 35.0, false),
+            (Introduction, 300.0, 330.0, true),
+            (Credits, 20.0, 60.0, false),
+            (Credits, 1300.0, 1400.0, true),
+            (Credits, 1310.0, 1400.0, true),
+        ] {
+            let found = seg(1, mode, start, end, false);
+            assert_eq!(
+                store.update_timestamp(found).await.unwrap(),
+                stored,
+                "{mode:?} {start}"
+            );
+        }
+        let ads = |end| {
+            [
+                seg(1, Commercial, 600.0, end, false),
+                seg(1, Commercial, 900.0, 930.0, false),
+            ]
+        };
+        let chapter = Some(SegmentSource::Chapter);
+        let first = store
+            .replace_automatic(item, Commercial, &ads(630.0), chapter, "h1")
+            .await
+            .unwrap();
+        assert_eq!((first.written, first.changed), (2, true));
+        let again = store
+            .replace_automatic(item, Commercial, &ads(630.0005), chapter, "h1")
+            .await
+            .unwrap();
+        assert_eq!((again.written, again.changed), (2, false));
         let mut rows = store.segments(item).await.unwrap();
         rows.sort_by(|a, b| a.start.total_cmp(&b.start));
         let shape: Vec<_> = rows
@@ -1574,12 +1484,14 @@ mod tests {
             shape,
             [
                 (Introduction, 0.0, true),
+                (Introduction, 300.0, false),
                 (Commercial, 600.0, false),
                 (Commercial, 900.0, false),
                 (Credits, 1310.0, false),
             ]
         );
-        assert_eq!(rows[3].config_hash, "h1");
+        assert_eq!(rows[2].source, SegmentSource::Chapter);
+        assert_eq!(rows[4].config_hash, "h1");
 
         // Excluding the episode hides its automatic segments from output,
         // not from the store; what a user entered is still served.
@@ -1594,7 +1506,7 @@ mod tests {
             [seg(1, Introduction, 0.0, 30.0, true)]
         );
         store.retain_seasons(&[]).await.unwrap();
-        assert_eq!(store.segments_unless_excluded(item).await.unwrap().len(), 4);
+        assert_eq!(store.segments_unless_excluded(item).await.unwrap().len(), 5);
 
         // Deletes: one Commercial by range, a whole mode, whole items.
         assert_eq!(
@@ -1997,31 +1909,40 @@ mod tests {
         assert_eq!(by_item[&Uuid::from_u128(1)].len(), 2);
     }
 
-    /// intro-skipper `e1c9d80`: `DeleteAutomaticTimestampAsync` keeps the
-    /// user's segments; a segment that is not valid (its end not after its
-    /// start, from an older release) is out of the queue snapshot and cleaned
-    /// as stale under any hash.
+    /// intro-skipper `e1c9d80`: an analyzer's empty write keeps the user's
+    /// segments; a segment that is not valid (its end not after its start,
+    /// from an older release) is never written, is out of the queue snapshot,
+    /// and is cleaned as stale under any hash.
     #[tokio::test]
     async fn automatic_and_invalid_segments_go_alone() {
         use AnalysisMode::{Commercial, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
         store
-            .update_timestamp(seg(1, Commercial, 0.0, 10.0, false))
-            .await
-            .unwrap();
-        store
             .update_timestamp(seg(1, Commercial, 20.0, 30.0, true))
             .await
             .unwrap();
-        store.delete_automatic(one, Commercial).await.unwrap();
+        store
+            .update_timestamp(seg(1, Commercial, 0.0, 10.0, false))
+            .await
+            .unwrap();
+        let cleared = store
+            .replace_automatic(one, Commercial, &[], Some(SegmentSource::Chapter), "h1")
+            .await
+            .unwrap();
+        assert!(cleared.changed);
         let remaining = store.segments(one).await.unwrap();
         assert_eq!(remaining.len(), 1, "{remaining:?}");
         assert!(remaining[0].is_user_provided);
         assert_eq!((remaining[0].start, remaining[0].end), (20.0, 30.0));
 
+        let invalid = seg(2, Introduction, 30.0, 30.0, false);
+        assert!(!store.update_timestamp(invalid.clone()).await.unwrap());
         store
-            .update_timestamp(seg(2, Introduction, 30.0, 30.0, false))
+            .change_segments(two, &|_: &ItemRows| SegmentChange {
+                insert: vec![invalid.clone()],
+                ..SegmentChange::default()
+            })
             .await
             .unwrap();
         assert!(store.segments_of(&[two]).await.unwrap().is_empty());
@@ -2034,6 +1955,62 @@ mod tests {
         );
         let left = store.segments(two).await.unwrap();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// `CleanStaleAutomaticSegmentsAsync`: a segment a user restored has no
+    /// hash, which makes no staleness claim, so an episode analysed again
+    /// under another hash (a settings change) keeps it; and an analysed
+    /// segment beside a user's of its mode is kept, since analysis never
+    /// takes that mode up again. A hashed one under another hash goes.
+    #[tokio::test]
+    async fn the_stale_cleanup_keeps_a_restored_segment() {
+        use AnalysisMode::Introduction;
+        use ferrofin_traits::intro_skipper::{SegmentEdit, plan_edit, segment_id};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (restored, beside, stale) =
+            (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        for item in [1, 2, 3] {
+            store
+                .update_timestamp(seg(item, Introduction, 0.0, 30.0, false))
+                .await
+                .unwrap();
+        }
+        store
+            .delete_timestamp(restored, Introduction, Some((0.0, 30.0)))
+            .await
+            .unwrap();
+        let restore = SegmentEdit::Restore {
+            id: segment_id(&seg(1, Introduction, 0.0, 30.0, false)),
+        };
+        store
+            .change_segments(restored, &|rows: &ItemRows| {
+                plan_edit(rows, restored, &restore).change
+            })
+            .await
+            .unwrap();
+        // The editor adds a user's beside the analysed one.
+        let add = SegmentEdit::Add {
+            mode: Introduction,
+            start: 300.0,
+            end: 330.0,
+        };
+        store
+            .change_segments(beside, &|rows: &ItemRows| {
+                plan_edit(rows, beside, &add).change
+            })
+            .await
+            .unwrap();
+        let cleaned = store
+            .clean_stale_automatic(&[restored, beside, stale], Introduction, "h2")
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 1);
+        let back = store.segments(restored).await.unwrap();
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert_eq!((back[0].start, back[0].config_hash.as_str()), (0.0, ""));
+        assert_eq!(store.segments(beside).await.unwrap().len(), 2);
+        let gone = store.segments(stale).await.unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
     }
 
     /// Every row of the two segment tables, as `(table, start, user)`.
@@ -2060,11 +2037,18 @@ mod tests {
         let item = Uuid::from_u128(2);
         for segment in [
             seg(2, Introduction, 0.0, 0.0, true),
-            seg(2, Recap, -1.0, 10.0, false),
             seg(2, Credits, 100.0, 130.0, false),
         ] {
             store.update_timestamp(segment).await.unwrap();
         }
+        // As an older release stored it: analysis no longer writes one.
+        store
+            .change_segments(item, &|_: &ItemRows| SegmentChange {
+                insert: vec![seg(2, Recap, -1.0, 10.0, false)],
+                ..SegmentChange::default()
+            })
+            .await
+            .unwrap();
         store.delete_timestamp(item, Credits, None).await.unwrap();
         // Rows no write path stores side by side: two analysed ones and a
         // user's on the deleted range, and a second copy of the tombstone.

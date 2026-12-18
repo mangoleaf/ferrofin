@@ -2368,9 +2368,9 @@ impl DetectSegmentsTask {
             if self.settled_by_another_source(&items[index], mode).await? {
                 continue;
             }
-            let found = (range.start, range.end);
+            let found = [(range.start, range.end)];
             let source = SegmentSource::Chromaprint;
-            self.store_found(&mut items[index], mode, found, config, false, source)
+            self.store_found(&mut items[index], mode, &found, config, false, source)
                 .await?;
         }
         Ok(())
@@ -2645,13 +2645,18 @@ impl DetectSegmentsTask {
         (prints, failures)
     }
 
-    /// An analyzer's find for the item: adjusted (`AdjustIntroTimesAsync`),
-    /// stored under the mode's hash with its `source`, and the item marked
-    /// analysed when the store takes it ([`Self::store_segment`]). A range
-    /// the adjustment leaves empty deletes the item's automatic segment of
-    /// the mode instead (republishing the item, with `UpdateMediaSegments`)
-    /// and marks it as having none. `chapter_sourced`: the range comes from
-    /// chapter marks (8b861eb PR 1118).
+    /// An analyzer's finds for the item (`StoreMatchesAsync`, and the
+    /// Chromaprint analyzer's write): each adjusted (`AdjustIntroTimesAsync`),
+    /// and the ones still valid written together under the mode's hash with
+    /// their `source`
+    /// ([`intro_store::IntroSkipperStore::replace_automatic`]). The item is
+    /// analysed when the store takes one; a write it refuses whole (within a
+    /// range a user deleted, over a user's segment, under a higher-ranked
+    /// segment) leaves the item to the analyzers after this one. Finds the
+    /// adjustment leaves empty write nothing, which clears the analyzer's
+    /// automatic segments of the mode, published ones too (intro-skipper
+    /// `e1c9d80`), and the item has none. `chapter_sourced`: the ranges come
+    /// from chapter marks (8b861eb PR 1118).
     ///
     /// An adjustment that fails (a keyframe scan that timed out) fails only
     /// this item, retried next pass, as the Chromaprint and chapter
@@ -2660,39 +2665,62 @@ impl DetectSegmentsTask {
         &self,
         item: &mut Item,
         mode: Mode,
-        found: (f64, f64),
+        found: &[(f64, f64)],
         config: &IntroSkipperConfig,
         chapter_sourced: bool,
         source: SegmentSource,
     ) -> Result<(), ServiceError> {
-        let (start, end) = match self
-            .adjust_intro_times(item, mode, found, config, chapter_sourced)
-            .await
-        {
-            Ok(adjusted) => adjusted,
-            Err(err) => {
-                item.failed(mode, &err);
-                return Ok(());
-            }
-        };
-        if intro_store::is_valid(start, end) {
-            return self.store_segment(item, mode, (start, end), source).await;
-        }
-        // The offsets consumed the range: no segment, and none left from an
-        // earlier pass (intro-skipper `e1c9d80`), published ones included, as
-        // 12.0's store mirrors the deletion into them.
-        tracing::debug!(
-            item = item.entry.name,
-            ?mode,
-            start,
-            end,
-            "intro skipper: the adjusted start is not before the end; no segment"
-        );
         let item_id = item.entry.episode_id;
-        self.actions.delete_automatic(item_id, mode).await?;
-        item.set(mode, EpisodeState::NoSegments);
-        if config.update_media_segments {
-            self.publish(&[item_id]).await;
+        let mut segments = Vec::new();
+        for &range in found {
+            let (start, end) = match self
+                .adjust_intro_times(item, mode, range, config, chapter_sourced)
+                .await
+            {
+                Ok(adjusted) => adjusted,
+                Err(err) => {
+                    item.failed(mode, &err);
+                    return Ok(());
+                }
+            };
+            if intro_store::is_valid(start, end) {
+                segments.push(StoredSegment {
+                    item_id,
+                    mode,
+                    start,
+                    end,
+                    is_user_provided: false,
+                    source,
+                    config_hash: item.config_hash.clone(),
+                });
+            } else {
+                tracing::debug!(
+                    item = item.entry.name,
+                    ?mode,
+                    start,
+                    end,
+                    "intro skipper: the adjusted start is not before the end; no segment"
+                );
+            }
+        }
+        let written = self
+            .actions
+            .replace_automatic(item_id, mode, &segments, Some(source), &item.config_hash)
+            .await?;
+        if segments.is_empty() {
+            item.set(mode, EpisodeState::NoSegments);
+            if written.changed && config.update_media_segments {
+                self.publish(&[item_id]).await;
+            }
+        } else if written.written > 0 {
+            item.set(mode, EpisodeState::Analyzed);
+        } else {
+            tracing::debug!(
+                item = item.entry.name,
+                ?mode,
+                ?source,
+                "intro skipper: the store refused the find (a deleted range, a user's segment, credits over an intro, or a higher-ranked segment)"
+            );
         }
         Ok(())
     }
@@ -2708,36 +2736,6 @@ impl DetectSegmentsTask {
                 tracing::error!(%err, %item_id, "intro skipper: publishing media segments failed");
             }
         }
-    }
-
-    /// A find stored as it is, under the mode's hash with its `source`, and
-    /// the item marked analysed. A find the store refuses (within a range a
-    /// user deleted, or under a higher-ranked segment) leaves the item to
-    /// the analyzers after this one, as 12.0's analyzers do with a write
-    /// `ReplaceAutoSegmentsAsync` refuses.
-    pub(super) async fn store_segment(
-        &self,
-        item: &mut Item,
-        mode: Mode,
-        (start, end): (f64, f64),
-        source: SegmentSource,
-    ) -> Result<(), ServiceError> {
-        let stored = self
-            .actions
-            .update_timestamp(StoredSegment {
-                item_id: item.entry.episode_id,
-                mode,
-                start,
-                end,
-                is_user_provided: false,
-                source,
-                config_hash: item.config_hash.clone(),
-            })
-            .await?;
-        if stored {
-            item.set(mode, EpisodeState::Analyzed);
-        }
-        Ok(())
     }
 
     /// `AdjustIntroTimesAsync`: the pure adjustment, then an end not snapped
@@ -3988,7 +3986,7 @@ mod tests {
             .store_found(
                 &mut item,
                 Mode::Introduction,
-                (1.0, 30.0),
+                &[(1.0, 30.0)],
                 &config,
                 false,
                 SegmentSource::Chromaprint,
@@ -4010,7 +4008,7 @@ mod tests {
             .store_found(
                 &mut item,
                 Mode::Introduction,
-                (1.0, 2.0),
+                &[(1.0, 2.0)],
                 &config,
                 false,
                 SegmentSource::Chromaprint,
@@ -4080,6 +4078,56 @@ mod tests {
             .filter(|&mode| has_uncached_work(&items, mode))
             .collect();
         assert_eq!(open, reopened);
+    }
+
+    /// A segment a user restored keeps no hash, so an episode analysed again
+    /// for another reason (its season's settings changed) keeps it through
+    /// the stale cleanup, as 12.0's `CleanStaleAutomaticSegmentsAsync` skips
+    /// a hashless row.
+    #[tokio::test]
+    async fn a_restored_segment_survives_a_settings_change() {
+        use crate::intro_skipper::tests::{EP_A, EP_B, SEASON, TWO_EPISODES, harness};
+        use ferrofin_core::ScheduledTask as _;
+        use ferrofin_traits::intro_skipper::{ItemRows, SegmentChange};
+        let config =
+            r#"{"ScanRecap":false,"ScanPreview":false,"ScanCredits":false,"ScanCommercial":false}"#;
+        let h = harness(&TWO_EPISODES, true, config, false).await;
+        let restored = StoredSegment {
+            item_id: EP_A,
+            mode: Mode::Introduction,
+            start: 10.0,
+            end: 40.0,
+            is_user_provided: false,
+            source: SegmentSource::Chromaprint,
+            config_hash: String::new(),
+        };
+        let insert = |_: &ItemRows| SegmentChange {
+            insert: vec![restored.clone()],
+            ..SegmentChange::default()
+        };
+        h.task
+            .actions
+            .change_segments(EP_A, &insert)
+            .await
+            .expect("restored");
+        // Recorded under settings that have changed since.
+        h.task
+            .actions
+            .set_episode_ids(SEASON, Mode::Introduction, &[EP_A, EP_B], "OLD", "K")
+            .await
+            .expect("recorded");
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("analyse");
+        let rows = h.task.actions.segments(EP_A).await.expect("rows");
+        assert_eq!(rows, [restored]);
+        let states = h.task.actions.season_states(SEASON).await.expect("states");
+        assert_ne!(
+            states[&Mode::Introduction].config_hash,
+            "OLD",
+            "analysed again"
+        );
     }
 
     /// PR 948: a season whose action is None records the hash it was

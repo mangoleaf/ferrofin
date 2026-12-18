@@ -140,14 +140,29 @@ const LEGACY_RECAP_PATTERNS: [&str; 2] = [
     r"(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?!\sEnd)(\s|:|$)",
 ];
 
+/// The settings `12.0` removed, which settings saved by Ferrofin's `10.11`
+/// port still hold: `CacheFingerprints` (PR 966, fingerprints are always
+/// cached), `ExcludeSeries` (`f04deaa` PR 967) and
+/// `UseAlternativeBlackFrameAnalyzer` (`300a240` PR 907, not carried over to
+/// `UseLegacyBlackFrameAnalyzer`, owner decision D6).
+pub const REMOVED_SETTINGS: [&str; 3] = [
+    "CacheFingerprints",
+    "ExcludeSeries",
+    "UseAlternativeBlackFrameAnalyzer",
+];
+
 /// `PluginConfiguration.UpgradeLegacyDefaults`, as the read view of the
 /// stored settings: a chapter pattern still at a default an earlier release
 /// saved reads as the current default; one the user edited is kept; and
-/// `FirstEpisodeIntroMode` reads as its getter answers. Like
-/// upstream's call in the plugin's constructor, it changes no file, so the
-/// stored settings keep the old default until the next save from the settings
-/// page.
+/// `FirstEpisodeIntroMode` reads as its getter answers. The
+/// [`REMOVED_SETTINGS`] are left out, as `XmlSerializer` skips an element the
+/// class no longer declares. Like upstream's call in the plugin's
+/// constructor, it changes no file, so the stored settings keep the old
+/// values until the next save from the settings page.
 fn upgrade_legacy_defaults(config: &mut serde_json::Map<String, serde_json::Value>) {
+    for member in REMOVED_SETTINGS {
+        config.remove(member);
+    }
     for (member, legacy, current) in [
         (
             "ChapterAnalyzerIntroductionPattern",
@@ -2847,9 +2862,10 @@ mod tests {
         );
     }
 
-    /// `Plugin.UpdateTimestampAsync`: analysis never replaces a user-provided
-    /// segment, so a corrected intro survives the next detection run (it used
-    /// to be clobbered: both wrote the same provider's `MediaSegments` row).
+    /// 12.0's `ReplaceAutoSegmentsAsync`: analysis never replaces a user's
+    /// segment (it refuses a find overlapping one), so a corrected intro
+    /// survives the next detection run (it used to be clobbered: both wrote
+    /// the same provider's `MediaSegments` row).
     #[tokio::test]
     async fn a_user_provided_intro_survives_detection() {
         let h = harness(&TWO_EPISODES, true, "{}", true).await;
