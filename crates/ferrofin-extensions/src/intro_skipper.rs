@@ -5494,7 +5494,7 @@ mod tests {
         task.execute(&TaskProgress::default())
             .await
             .expect("settled pass");
-        assert!(scans(&ffmpeg).is_empty(), "{:?}", scans(&ffmpeg));
+        assert_eq!(scans(&ffmpeg), Vec::<(&str, String)>::new());
     }
 
     /// A detection pass keeps the settings of seasons outside its queue (a

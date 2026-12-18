@@ -261,8 +261,8 @@ pub(super) async fn file_version(
     for file in &files {
         let name = Path::new(&file.path)
             .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string_lossy();
         let _ = writeln!(signature, "{name}|{}|{}", file.length, file.write_ticks);
     }
     let digest = Sha256::digest(signature.as_bytes());
@@ -1639,7 +1639,8 @@ mod tests {
         let (item, changed, alone) = rerun(&task, Mode::Recap, action, &config).await;
         assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(item.get(Mode::Recap), EpisodeState::Analyzed);
-        assert!(!changed && alone.is_empty());
+        assert!(!changed);
+        assert_eq!(alone, Vec::<usize>::new());
         assert_eq!(
             stored(&task, Mode::Recap).await,
             [(20.0, 40.0, "subtitle".to_owned())]
@@ -1689,7 +1690,7 @@ mod tests {
             rerun(&task, Mode::Preview, AnalyzerAction::Default, &config).await;
         assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(changed, detection);
-        assert!(alone.is_empty());
+        assert_eq!(alone, Vec::<usize>::new());
         assert_eq!(item.get(Mode::Preview), state);
         let rows = task.actions.segments(ID).await.expect("rows");
         let expected: Vec<(SegmentSource, String)> = kept
@@ -1725,7 +1726,8 @@ mod tests {
         let (item, changed, alone) =
             rerun(&task, Mode::Recap, AnalyzerAction::Default, &recap_config()).await;
         assert_eq!(ffmpeg.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(!item.subtitle_only(Mode::Recap) && !changed && alone.is_empty());
+        assert!(!item.subtitle_only(Mode::Recap) && !changed);
+        assert_eq!(alone, Vec::<usize>::new());
         assert_eq!(item.get(Mode::Recap), EpisodeState::NotAnalyzed);
         assert_eq!(
             stored(&task, Mode::Recap).await,

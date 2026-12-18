@@ -1911,7 +1911,7 @@ mod tests {
             .set_episode_ids(season, Preview, &[a], "H", "K")
             .await
             .unwrap();
-        assert!(versions(&store, Recap).await.is_empty());
+        assert_eq!(versions(&store, Recap).await, HashMap::new());
         store
             .set_subtitle_file_versions(season, Recap, &HashMap::from([(a, -7), (b, i64::MAX)]))
             .await
@@ -1925,14 +1925,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(versions(&store, Recap).await, HashMap::from([(a, 5)]));
-        assert!(versions(&store, Preview).await.is_empty());
+        assert_eq!(versions(&store, Preview).await, HashMap::new());
         sqlx::query(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "SubtitleFileVersions" = 'x'"#,
         )
         .execute(db.writer())
         .await
         .unwrap();
-        assert!(versions(&store, Recap).await.is_empty());
+        assert_eq!(versions(&store, Recap).await, HashMap::new());
     }
 
     #[tokio::test]

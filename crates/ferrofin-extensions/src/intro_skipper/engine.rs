@@ -199,8 +199,9 @@ impl Item {
     /// (`conventionalItems`), so no analyzer of it takes this one.
     pub(super) fn needs_analysis(&self, mode: Mode) -> bool {
         let state = self.get(mode);
-        !matches!(state, EpisodeState::Analyzed | EpisodeState::UserProvided)
-            && !(self.subtitle_only(mode) && state != EpisodeState::NotAnalyzed)
+        let settled = matches!(state, EpisodeState::Analyzed | EpisodeState::UserProvided)
+            || (self.subtitle_only(mode) && state != EpisodeState::NotAnalyzed);
+        !settled
     }
 
     /// `GetFingerprintRange`: the intro window for intros and recaps, the
@@ -2046,24 +2047,11 @@ impl DetectSegmentsTask {
                 continue;
             }
             if !active.is_empty() {
-                let metadata_folder = self
-                    .paths
-                    .as_ref()
-                    .and_then(|paths| paths.item_metadata_folder(item.entry.episode_id));
-                let version = subtitle_analyzer::file_version(
-                    &item.entry.path,
-                    metadata_folder.as_deref(),
-                    &languages,
-                    &mut listings,
-                )
-                .await;
-                // Upstream's per-episode catch: the item sits out the pass.
-                match version {
-                    Ok(version) => item.subtitle_file_version = version,
-                    Err(err) => {
-                        tracing::debug!(%err, item = item.entry.name, "intro skipper: skipping, its subtitle files could not be listed");
-                        continue;
-                    }
+                if !self
+                    .read_sidecar_version(&mut item, &languages, &mut listings)
+                    .await
+                {
+                    continue;
                 }
                 sidecars_changed.extend(classify_sidecars(&mut item, &active, states, &checks));
             }
@@ -2077,6 +2065,38 @@ impl DetectSegmentsTask {
             config,
         );
         Ok((verified, checks))
+    }
+
+    /// `SubtitleSidecarFiles.FileVersion` for the item, its folders listed
+    /// through the pass's `listings`; `false` when one cannot be listed, so
+    /// the item sits out the pass (upstream's per-episode catch).
+    async fn read_sidecar_version(
+        &self,
+        item: &mut Item,
+        languages: &Languages,
+        listings: &mut FolderListings,
+    ) -> bool {
+        let metadata_folder = self
+            .paths
+            .as_ref()
+            .and_then(|paths| paths.item_metadata_folder(item.entry.episode_id));
+        match subtitle_analyzer::file_version(
+            &item.entry.path,
+            metadata_folder.as_deref(),
+            languages,
+            listings,
+        )
+        .await
+        {
+            Ok(version) => {
+                item.subtitle_file_version = version;
+                true
+            }
+            Err(err) => {
+                tracing::debug!(%err, item = item.entry.name, "intro skipper: skipping, its subtitle files could not be listed");
+                false
+            }
+        }
     }
 
     /// `ReadChaptersAsync` (fe9e4dc PR 1093): settles the chapter source
