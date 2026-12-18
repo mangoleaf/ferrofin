@@ -1321,7 +1321,7 @@ mod tests {
         season
             .task
             .actions
-            .forget_items(&[EP_B], true)
+            .forget_items(&[EP_B], true, true)
             .await
             .expect("reopen");
         season.run().await;
@@ -1718,7 +1718,7 @@ mod tests {
         season
             .task
             .actions
-            .forget_items(&[EP_B], false)
+            .forget_items(&[EP_B], false, false)
             .await
             .expect("reopen");
         season.run().await;

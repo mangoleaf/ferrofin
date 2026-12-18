@@ -4,7 +4,10 @@
 //! `FerrofinIntroSkipperSeasonOverrides`, migration 0058), segments
 //! (`FerrofinIntroSkipperSegments`, their `Source` from 0057), the deleted
 //! automatic ones (`FerrofinIntroSkipperTombstones`, 0057) and disabled
-//! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037). Port of the
+//! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037), and the
+//! projection journal of their publishing (`FerrofinIntroSkipperProjectionQueue`
+//! and `FerrofinIntroSkipperProjectionOperations`, migration 0061), which every
+//! write that changes what an item serves fills in its own transaction. Port of the
 //! plugin's `Plugin.cs` database methods; analysis writes go through
 //! [`IntroSkipperStore::change_segments`] with
 //! [`ferrofin_traits::intro_skipper::plan_automatic`], shared with the
@@ -16,10 +19,11 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource};
 use ferrofin_model::json::enums::JsonEnum as _;
+use ferrofin_model::media_segments::MediaSegmentType;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    IntroSkipperStore, ItemRows, SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState,
-    SegmentChange, StoredSegment,
+    IntroSkipperStore, ItemRows, ProjectionWork, PublishedDelete, SEGMENT_COMPARISON_EPSILON,
+    SeasonOverrides, SeasonState, SegmentChange, StoredSegment,
 };
 use uuid::Uuid;
 
@@ -175,6 +179,61 @@ async fn reopen_preview(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<
     Ok(())
 }
 
+/// Journals the items' publishing (`ids`, [`json_ids`]) in the caller's
+/// transaction (12.0's `EnqueueProjectionsAsync`): a new marker, or one whose
+/// version is raised and due now (a backoff is superseded; the attempt count
+/// and failure stay until a publish succeeds).
+async fn enqueue(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
+    sqlx::query(
+        r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
+           SELECT DISTINCT lower(value), 1 FROM json_each(?1) WHERE true
+           ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "Version" + 1, "NextAttemptAt" = NULL"#,
+    )
+    .bind(ids)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// A `FerrofinIntroSkipperProjectionOperations` row, each column `None` when
+/// it is not of its type.
+type OperationRow = (i64, Option<String>, Option<i32>, Option<i64>, Option<i64>);
+
+/// An item's journaled deletes, by journal id, in order: `None` for one that
+/// cannot be read (retired with the item's next publish, never applied).
+async fn read_operations(
+    conn: &mut sqlx::SqliteConnection,
+    item_id: Uuid,
+) -> Result<Vec<(i64, Option<PublishedDelete>)>, ServiceError> {
+    let rows: Vec<OperationRow> = sqlx::query_as(
+        r#"SELECT "Id",
+                  CASE WHEN typeof("SegmentId") = 'text' THEN "SegmentId" END,
+                  CASE WHEN typeof("Type") = 'integer' THEN "Type" END,
+                  CASE WHEN typeof("StartTicks") = 'integer' THEN "StartTicks" END,
+                  CASE WHEN typeof("EndTicks") = 'integer' THEN "EndTicks" END
+           FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = ?1 ORDER BY "Id""#,
+    )
+    .bind(item_id.to_string())
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, segment, kind, start, end)| {
+            let delete = (|| {
+                Some(PublishedDelete {
+                    id: Uuid::parse_str(&segment?).ok()?,
+                    kind: MediaSegmentType::from_json_value(kind?),
+                    start: start?,
+                    end: end?,
+                })
+            })();
+            (id, delete)
+        })
+        .collect())
+}
+
 /// The item's segments and tombstones, read on `conn`.
 async fn read_item_rows(
     conn: &mut sqlx::SqliteConnection,
@@ -192,9 +251,15 @@ async fn read_item_rows(
     };
     let segments = read("FerrofinIntroSkipperSegments", SEGMENT_COLUMNS).await?;
     let tombstones = read("FerrofinIntroSkipperTombstones", TOMBSTONE_COLUMNS).await?;
+    let unpublished = read_operations(conn, item_id)
+        .await?
+        .into_iter()
+        .filter_map(|(_, delete)| delete)
+        .collect();
     Ok(ItemRows {
         segments,
         tombstones,
+        unpublished,
     })
 }
 
@@ -478,8 +543,144 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         for segment in &change.insert {
             insert_segment(&mut tx, segment).await?;
         }
+        // 12.0's `JournalExternalDeleteAsync`: one delete per published shape.
+        for delete in &change.unpublish {
+            sqlx::query(
+                r#"INSERT INTO "FerrofinIntroSkipperProjectionOperations"
+                   ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks")
+                   SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                       SELECT 1 FROM "FerrofinIntroSkipperProjectionOperations"
+                       WHERE "ItemId" = ?1 AND "SegmentId" = ?2 AND "Type" = ?3
+                         AND "StartTicks" = ?4 AND "EndTicks" = ?5)"#,
+            )
+            .bind(item_id.to_string())
+            .bind(delete.id.to_string())
+            .bind(delete.kind.json_value())
+            .bind(delete.start)
+            .bind(delete.end)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        if change.republish {
+            enqueue(&mut tx, &json_ids(&[item_id])?).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(rows)
+    }
+
+    async fn projection_work(&self, item_id: Uuid) -> Result<Option<ProjectionWork>, ServiceError> {
+        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let marker: Option<(i64, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+            r#"SELECT "Version", "AttemptCount", "NextAttemptAt", "Failure"
+               FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
+        )
+        .bind(item_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some((version, attempts, next_attempt, failure)) = marker else {
+            return Ok(None);
+        };
+        let operations = read_operations(&mut conn, item_id).await?;
+        // Logged where it is dropped: the publish that read it retires it.
+        for (id, _) in operations.iter().filter(|(_, delete)| delete.is_none()) {
+            tracing::warn!(operation = id, %item_id, "intro skipper: a journaled delete of a published segment cannot be read; it is dropped");
+        }
+        Ok(Some(ProjectionWork {
+            version,
+            attempts,
+            next_attempt,
+            failure,
+            deletes: operations.iter().filter_map(|(_, d)| *d).collect(),
+            operations: operations.into_iter().map(|(id, _)| id).collect(),
+        }))
+    }
+
+    async fn complete_projection(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        operations: &[i64],
+    ) -> Result<bool, ServiceError> {
+        // Two statements, as 12.0's: a crash between them leaves the marker,
+        // which costs one more publish.
+        if !operations.is_empty() {
+            let ids = serde_json::to_string(operations)
+                .map_err(|e| ServiceError::backend(e.to_string()))?;
+            sqlx::query(
+                r#"DELETE FROM "FerrofinIntroSkipperProjectionOperations"
+                   WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))"#,
+            )
+            .bind(item_id.to_string())
+            .bind(ids)
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
+        }
+        let retired = sqlx::query(
+            r#"DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1 AND "Version" = ?2"#,
+        )
+        .bind(item_id.to_string())
+        .bind(version)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(retired.rows_affected() > 0)
+    }
+
+    async fn record_projection_failure(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        next_attempt: i64,
+        failure: &str,
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"UPDATE "FerrofinIntroSkipperProjectionQueue"
+               SET "AttemptCount" = "AttemptCount" + 1, "NextAttemptAt" = ?3, "Failure" = ?4
+               WHERE "ItemId" = ?1 AND "Version" = ?2"#,
+        )
+        .bind(item_id.to_string())
+        .bind(version)
+        .bind(next_attempt)
+        .bind(failure)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn projection_items(&self, due: Option<i64>) -> Result<Vec<Uuid>, ServiceError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT "ItemId" FROM "FerrofinIntroSkipperProjectionQueue"
+               WHERE ?1 IS NULL OR "NextAttemptAt" IS NULL OR "NextAttemptAt" <= ?1
+               ORDER BY "ItemId""#,
+        )
+        .bind(due)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (id,) in rows {
+            if let Ok(item_id) = Uuid::parse_str(&id) {
+                ids.push(item_id);
+            } else {
+                // Nothing can publish it: logged once, and dropped.
+                tracing::warn!(
+                    item_id = id,
+                    "intro skipper: a journaled publish names no item; it is dropped"
+                );
+                sqlx::query(
+                    r#"DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
+                )
+                .bind(&id)
+                .execute(self.db.writer())
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        Ok(ids)
     }
 
     async fn segments_of(
@@ -554,6 +755,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .map_err(db_err)?
                 .rows_affected();
         }
+        if deleted > 0 {
+            enqueue(&mut tx, &json_ids(&[item_id])?).await?;
+        }
         if deleted > 0 && mode == AnalysisMode::Credits {
             reopen_preview(&mut tx, &json_ids(&[item_id])?).await?;
         }
@@ -569,6 +773,18 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction: an erased mode is never left recorded as analysed,
         // which would settle its items as having no segments.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // Every item holding a row of the mode, kept ones too, so a stale
+        // publish of the mode converges.
+        let held: Option<String> = sqlx::query_scalar(
+            r#"SELECT json_group_array(DISTINCT "ItemId") FROM (
+                   SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1
+                   UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1)"#,
+        )
+        .bind(mode.value())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
         sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "IsUserProvided" = 0"#,
         )
@@ -621,6 +837,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map_err(db_err)?
             .rows_affected();
         }
+        enqueue(&mut tx, &ids).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(removed)
     }
@@ -691,6 +908,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        enqueue(&mut tx, &json_ids(&[episode_id])?).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(was != excluded)
     }
@@ -940,23 +1158,32 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // A hashless row (a restored one) makes no staleness claim, and an
         // automatic row beside a user's of its mode is never analysed again
         // (an invalid one there included: no read serves it).
-        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let removed: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
                  AND "IsUserProvided" = 0
                  AND (("ConfigHash" <> '' AND "ConfigHash" <> ?3) OR "End" <= 0 OR "End" <= "Start")
                  AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u
                                  WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type"
-                                   AND u."IsUserProvided" = 1)"#,
+                                   AND u."IsUserProvided" = 1)
+               RETURNING "ItemId""#,
             of_pass()
         )))
         .bind(json_ids(item_ids)?)
         .bind(mode.value())
         .bind(config_hash)
-        .execute(self.db.writer())
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(result.rows_affected())
+        let ids: Vec<&str> = removed.iter().map(|(id,)| id.as_str()).collect();
+        enqueue(
+            &mut tx,
+            &serde_json::to_string(&ids).map_err(|e| ServiceError::backend(e.to_string()))?,
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(removed.len() as u64)
     }
 
     async fn clear_derived_previews(&self, item_ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError> {
@@ -987,6 +1214,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         cleared.dedup();
         if !cleared.is_empty() {
             reopen_preview(&mut tx, &json_ids(&cleared)?).await?;
+            enqueue(&mut tx, &json_ids(&cleared)?).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(cleared)
@@ -1069,16 +1297,23 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, so the episodes are re-analysed rather than left
         // marked analysed without their segments.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        let reset: Vec<(String,)> = sqlx::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0"#,
+                 AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0
+               RETURNING "ItemId""#,
         )
         .bind(json_ids(episode_ids)?)
         .bind(&modes)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        let reset: Vec<&str> = reset.iter().map(|(id,)| id.as_str()).collect();
+        enqueue(
+            &mut tx,
+            &serde_json::to_string(&reset).map_err(|e| ServiceError::backend(e.to_string()))?,
+        )
+        .await?;
         sqlx::query(
             r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]'
                WHERE "SeasonId" = ?1 AND "Type" IN (SELECT value FROM json_each(?2))"#,
@@ -1095,6 +1330,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError> {
         if item_ids.is_empty() {
             return Ok(0);
@@ -1103,6 +1339,23 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, as `reset_season`: never left analysed without
         // its segments, nor with them but out of the lists.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // A user's erase journals every addressed item, rows deleted or not,
+        // as 12.0 does: only a publish heals stale published rows. A changed
+        // file's prune journals the items holding a segment, deleted or kept
+        // (a kept user segment is published back): its scan clears the
+        // item's published rows itself, so an item without one is done.
+        let held: Option<String> = if journal_every_item {
+            Some(ids.clone())
+        } else {
+            sqlx::query_scalar(
+                r#"SELECT json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments"
+                   WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
+            )
+            .bind(&ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
         let mut removed = sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
@@ -1135,6 +1388,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(removed)
     }
@@ -1327,6 +1581,14 @@ async fn carry_rows(
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3
            WHERE "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN (?1, ?2)"#,
+        // Publishing still owed moves with the rows: a marker becomes the
+        // target's (raised, due now), and so do the journaled deletes.
+        r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
+           SELECT ?3, 1 FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN (?1, ?2) LIMIT 1
+           ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "Version" + 1, "NextAttemptAt" = NULL"#,
+        r#"DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN (?1, ?2)"#,
+        r#"UPDATE "FerrofinIntroSkipperProjectionOperations" SET "ItemId" = ?3
+           WHERE "ItemId" IN (?1, ?2)"#,
     ] {
         sqlx::query(sql)
             .bind(&from_lower)
@@ -1864,7 +2126,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.forget_items(&[a], true).await.unwrap(),
+            store.forget_items(&[a], true, true).await.unwrap(),
             1,
             "rows deleted"
         );
@@ -2196,7 +2458,10 @@ mod tests {
             .unwrap();
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(
-            store.forget_items(&[a, b], erase_tombstones).await.unwrap(),
+            store
+                .forget_items(&[a, b], erase_tombstones, true)
+                .await
+                .unwrap(),
             u64::from(erase_tombstones),
             "the item erase counts the tombstone it erases"
         );
@@ -2822,6 +3087,21 @@ mod tests {
         if upper {
             spell_upper(&db).await;
         }
+        // A delete of a published segment the episode still owes.
+        let owed = PublishedDelete {
+            id: Uuid::from_u128(0xD1),
+            kind: ferrofin_model::media_segments::MediaSegmentType::Intro,
+            start: 0,
+            end: 10,
+        };
+        store
+            .change_segments(episode, &|_| SegmentChange {
+                unpublish: vec![owed],
+                republish: true,
+                ..SegmentChange::default()
+            })
+            .await
+            .unwrap();
 
         let done = rekey_rows(
             &db,
@@ -2832,6 +3112,11 @@ mod tests {
         .expect("move");
         assert_eq!(done.len(), 1);
         foreign_keys_whole(&db).await;
+        // The publishing it owed moved with it, onto the pruned item's.
+        assert_eq!(store.projection_work(episode).await.unwrap(), None);
+        let owed_now = store.projection_work(to).await.unwrap().expect("moved");
+        assert_eq!(owed_now.deletes, [owed]);
+        assert_eq!(owed_now.next_attempt, None);
 
         let segments = store.segments(episode).await.unwrap();
         assert!(segments.is_empty(), "{segments:?}");
@@ -3255,5 +3540,341 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(listed, garbled);
+    }
+
+    // ---- the projection journal (12.0's `TestServableWriteJournaling`,
+    // `TestSegmentChange`'s journal cases) ------------------------------------
+
+    /// The journaled items, by id.
+    async fn queued(store: &FerrofinIntroSkipperStore) -> Vec<Uuid> {
+        store.projection_items(None).await.unwrap()
+    }
+
+    /// Retires every journaled item's work, as a publish of each would.
+    async fn clear_queue(store: &FerrofinIntroSkipperStore) {
+        for item in queued(store).await {
+            let work = store.projection_work(item).await.unwrap().unwrap();
+            assert!(
+                store
+                    .complete_projection(item, work.version, &work.operations)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    /// 12.0's `TestServableWriteJournaling`: every write that changes what an
+    /// item serves journals the item with it, and a write that changes
+    /// nothing served journals nothing.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // upstream's cases, one after another
+    async fn servable_writes_journal_their_items() {
+        use AnalysisMode::{Credits, Introduction};
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(0x10);
+        let write = |mode, start, end, hash: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .replace_automatic(
+                        item,
+                        mode,
+                        &[seg(0x10, mode, start, end, false)],
+                        Some(SegmentSource::Chapter),
+                        hash,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // `ReplaceAutoSegments_JournalsOnlyWhenTheImageChanges`.
+        write(Introduction, 10.0, 20.0, "hash").await;
+        assert_eq!(queued(&store).await, [item]);
+        clear_queue(&store).await;
+        write(Introduction, 10.0, 20.0, "hash-2").await;
+        assert!(queued(&store).await.is_empty(), "a new hash is not served");
+        store
+            .update_timestamp(seg(0x10, Credits, 30.0, 40.0, true))
+            .await
+            .unwrap();
+        clear_queue(&store).await;
+        write(Credits, 30.0, 40.0, "hash").await;
+        assert!(queued(&store).await.is_empty(), "a write refused whole");
+
+        // `EraseItems_JournalsEveryAddressedItem`: rows deleted or not.
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (automatic, user, bare) = (
+            Uuid::from_u128(0x11),
+            Uuid::from_u128(0x12),
+            Uuid::from_u128(0x13),
+        );
+        store
+            .update_timestamp(seg(0x11, Introduction, 10.0, 20.0, false))
+            .await
+            .unwrap();
+        store
+            .update_timestamp(seg(0x12, Introduction, 10.0, 20.0, true))
+            .await
+            .unwrap();
+        clear_queue(&store).await;
+        store
+            .forget_items(&[automatic, user, bare], true, true)
+            .await
+            .unwrap();
+        let mut want = vec![automatic, user, bare];
+        want.sort_unstable();
+        assert_eq!(queued(&store).await, want);
+        // A changed file's prune journals the items holding a segment only:
+        // its scan clears their published rows itself.
+        clear_queue(&store).await;
+        store
+            .forget_items(&[automatic, user, bare], false, false)
+            .await
+            .unwrap();
+        assert_eq!(queued(&store).await, [user]);
+
+        // `DeleteSegmentsByMode_JournalsEveryAffectedItem` and
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        // `…_PreservesTombstoneAndJournalsItsItemWhenRequested`: an item
+        // keeping a user's segment or only a tombstone of the mode too, not
+        // one without the mode.
+        let (first, kept, tombstoned, untouched) = (
+            Uuid::from_u128(0x21),
+            Uuid::from_u128(0x22),
+            Uuid::from_u128(0x23),
+            Uuid::from_u128(0x24),
+        );
+        for segment in [
+            seg(0x21, Introduction, 10.0, 20.0, false),
+            seg(0x22, Introduction, 30.0, 40.0, true),
+            seg(0x23, Introduction, 10.0, 20.0, false),
+            seg(0x24, Credits, 50.0, 60.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store
+            .delete_timestamp(tombstoned, Introduction, None)
+            .await
+            .unwrap();
+        clear_queue(&store).await;
+        store.delete_mode(Introduction, false).await.unwrap();
+        let mut want = vec![first, kept, tombstoned];
+        want.sort_unstable();
+        assert_eq!(queued(&store).await, want);
+        assert!(!queued(&store).await.contains(&untouched));
+
+        // `ResetItemsForReanalysis_JournalsOnlyItemsWithDeletedRows`.
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (reset, users) = (Uuid::from_u128(0x31), Uuid::from_u128(0x32));
+        store
+            .update_timestamp(seg(0x31, Introduction, 10.0, 20.0, false))
+            .await
+            .unwrap();
+        store
+            .update_timestamp(seg(0x32, Introduction, 10.0, 20.0, true))
+            .await
+            .unwrap();
+        clear_queue(&store).await;
+        store
+            .reset_season(Uuid::from_u128(0x30), &[reset, users], &[Introduction])
+            .await
+            .unwrap();
+        assert_eq!(queued(&store).await, [reset]);
+
+        // `CleanStaleAutomaticSegments_JournalsOnlyItemsWithRemovedRows`.
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let (stale, fresh) = (Uuid::from_u128(0x41), Uuid::from_u128(0x42));
+        for (id, hash) in [(stale, "old"), (fresh, "current")] {
+            store
+                .replace_automatic(
+                    id,
+                    Introduction,
+                    &[StoredSegment {
+                        item_id: id,
+                        ..seg(0, Introduction, 10.0, 20.0, false)
+                    }],
+                    Some(SegmentSource::Chapter),
+                    hash,
+                )
+                .await
+                .unwrap();
+        }
+        clear_queue(&store).await;
+        let removed = store
+            .clean_stale_automatic(&[stale, fresh], Introduction, "current")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(queued(&store).await, [stale]);
+
+        // The toggle journals its item, changed or not (12.0's
+        // `SegmentVisibilityChangeIntent`); a deleted item's too.
+        clear_queue(&store).await;
+        store
+            .set_excluded(Uuid::from_u128(0x50), fresh, true)
+            .await
+            .unwrap();
+        store.delete_items(&[stale]).await.unwrap();
+        let mut want = vec![stale, fresh];
+        want.sort_unstable();
+        assert_eq!(queued(&store).await, want);
+    }
+
+    /// 12.0's `CompleteWork_AtStaleVersion_KeepsQueueRow`,
+    /// `RecordFailure_AtStaleVersion_DoesNotArmBackoff` and
+    /// `BulkJournaling_SupersedesRecordedBackoff`: a publish retires only the
+    /// work it read, a failure is recorded only on that work, and new work is
+    /// due at once whatever backoff the item earned.
+    #[tokio::test]
+    async fn the_journal_retires_only_the_work_a_publish_read() {
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        let item = Uuid::from_u128(0x60);
+        store
+            .update_timestamp(seg(0x60, AnalysisMode::Introduction, 10.0, 20.0, true))
+            .await
+            .unwrap();
+        let read = store.projection_work(item).await.unwrap().unwrap();
+        assert_eq!(
+            (read.version, read.attempts, read.next_attempt),
+            (1, 0, None)
+        );
+        store.forget_items(&[item], true, true).await.unwrap();
+        assert!(
+            !store
+                .complete_projection(item, read.version, &read.operations)
+                .await
+                .unwrap()
+        );
+        store
+            .record_projection_failure(item, read.version, 1_000, "stale")
+            .await
+            .unwrap();
+        let now = store.projection_work(item).await.unwrap().unwrap();
+        assert_eq!((now.version, now.attempts, now.next_attempt), (2, 0, None));
+
+        store
+            .record_projection_failure(item, now.version, 5_000, "down")
+            .await
+            .unwrap();
+        let failed = store.projection_work(item).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                failed.attempts,
+                failed.next_attempt,
+                failed.failure.as_deref()
+            ),
+            (1, Some(5_000), Some("down"))
+        );
+        assert_eq!(
+            store.projection_items(Some(4_999)).await.unwrap(),
+            Vec::<Uuid>::new()
+        );
+        assert_eq!(store.projection_items(Some(5_000)).await.unwrap(), [item]);
+        assert_eq!(store.projection_items(None).await.unwrap(), [item]);
+
+        store.forget_items(&[item], true, true).await.unwrap();
+        let superseded = store.projection_work(item).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                superseded.version,
+                superseded.attempts,
+                superseded.next_attempt
+            ),
+            (3, 1, None)
+        );
+        assert!(
+            store
+                .complete_projection(item, superseded.version, &superseded.operations)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.projection_work(item).await.unwrap(), None);
+    }
+
+    /// B17: the journal is on disk, so a delete whose publish waited is
+    /// still journaled after a restart, and a repeat of it is answered by
+    /// it, taking no other segment (12.0's pending-operation guard; before,
+    /// an in-memory record the restart forgot). A rebuild keeps it
+    /// (`Rebuild_RetainsPendingWorkAndOperations`); a delete is journaled
+    /// once per shape, and an unreadable one is dropped, not applied.
+    #[tokio::test]
+    async fn the_journal_outlives_a_restart() {
+        use ferrofin_traits::intro_skipper::{EditOutcome, SegmentEdit, plan_edit};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("j.db").display());
+        let item = Uuid::from_u128(0x70);
+        let open = async || {
+            let db = Database::connect(&url).await.unwrap();
+            db.run_migrations().await.unwrap();
+            FerrofinIntroSkipperStore::new(db)
+        };
+        let store = open().await;
+        let (first, other) = (
+            seg(0x70, AnalysisMode::Introduction, 10.0, 20.0, true),
+            seg(0x70, AnalysisMode::Introduction, 50.0, 60.0, true),
+        );
+        for s in [first.clone(), other.clone()] {
+            store
+                .change_segments(item, &|_| SegmentChange {
+                    insert: vec![s.clone()],
+                    ..SegmentChange::default()
+                })
+                .await
+                .unwrap();
+        }
+        let published = PublishedDelete::of(&first).unwrap();
+        let delete = SegmentEdit::DeletePublished {
+            segment: published,
+            own: true,
+        };
+        for _ in 0..2 {
+            store
+                .change_segments(item, &|rows| plan_edit(rows, item, &delete).change)
+                .await
+                .unwrap();
+        }
+        // The first took its counterpart; the second was answered by the guard.
+        assert_eq!(
+            store.segments(item).await.unwrap(),
+            std::slice::from_ref(&other)
+        );
+        drop(store);
+
+        let store = open().await;
+        assert_eq!(store.projection_items(None).await.unwrap(), [item]);
+        assert_eq!(store.rebuild(false).await.unwrap(), Some(0));
+        let rows = store.item_rows(item).await.unwrap();
+        assert_eq!(rows.unpublished, [published]);
+        let again = plan_edit(&rows, item, &delete);
+        assert_eq!(again.outcome, EditOutcome::Unchanged(Vec::new()));
+        store
+            .change_segments(item, &|rows| plan_edit(rows, item, &delete).change)
+            .await
+            .unwrap();
+        assert_eq!(store.segments(item).await.unwrap(), [other]);
+
+        sqlx::query(
+            r#"INSERT INTO "FerrofinIntroSkipperProjectionOperations"
+               ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks")
+               VALUES (?1, 'not a guid', 5, 0, 1)"#,
+        )
+        .bind(item.to_string())
+        .execute(store.db.pool())
+        .await
+        .unwrap();
+        let work = store.projection_work(item).await.unwrap().unwrap();
+        assert_eq!(work.deletes, [published]);
+        assert_eq!(work.operations.len(), 2);
+        assert!(
+            store
+                .complete_projection(item, work.version, &work.operations)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.projection_work(item).await.unwrap(), None);
+        assert_eq!(
+            store.item_rows(item).await.unwrap().unpublished,
+            Vec::<PublishedDelete>::new()
+        );
     }
 }

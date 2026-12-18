@@ -43,6 +43,10 @@ pub struct Runtime {
     /// Whether this process has tried the one-time copy of the plugin-wide
     /// preview choice (`PreviewSettingMigration` runs once per start).
     pub(super) preview_setting_tried: std::sync::atomic::AtomicBool,
+    /// Wakes the projection worker when the settings are saved (12.0's
+    /// `MediaSegmentMirrorPolicy.EnabledChanged` nudge), so work journaled
+    /// while `UpdateMediaSegments` was off is published once it is on.
+    pub(super) projection_nudge: tokio::sync::Notify,
 }
 
 /// `WarningManager.MaxFingerprintFailures`: how many fingerprint failure
@@ -175,6 +179,7 @@ impl DetectSegmentsTask {
         if plugin_id == EXTENSION_ID {
             *self.runtime.config.lock().await = None;
             tracing::debug!("intro skipper: settings saved");
+            self.runtime.projection_nudge.notify_one();
         }
     }
 

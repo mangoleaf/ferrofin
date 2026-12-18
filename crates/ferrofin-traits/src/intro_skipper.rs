@@ -29,8 +29,8 @@ use crate::media_segments::MediaSegmentManager;
 
 pub mod editing;
 pub use editing::{
-    EditOutcome, EditPlan, EditorSegment, ImageSegment, ItemRows, SegmentChange, SegmentEdit,
-    plan_edit, segment_id, ticks,
+    EditOutcome, EditPlan, EditorSegment, ImageSegment, ItemRows, PublishedDelete, SegmentChange,
+    SegmentEdit, plan_edit, segment_id, ticks,
 };
 
 /// The plugin's name (`Plugin.ProviderName`), from which Jellyfin derives its
@@ -120,6 +120,26 @@ pub struct Replaced {
     pub written: usize,
     /// Whether the item's served segments changed, so it is published again.
     pub changed: bool,
+}
+
+/// One item's journaled publishing work (12.0's `DbProjectionQueueItem` with
+/// its `DbProjectionExternalOperation`s): its published segments are behind
+/// what the store serves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectionWork {
+    /// The marker's version, which every change to publish raises.
+    pub version: i64,
+    /// The failed attempts since the item was last published.
+    pub attempts: i64,
+    /// When the next attempt is due, in Unix milliseconds; `None`: now.
+    pub next_attempt: Option<i64>,
+    /// The last failure.
+    pub failure: Option<String>,
+    /// The journaled deletes of published segments, in the order journaled.
+    pub deletes: Vec<PublishedDelete>,
+    /// Every journaled delete read, one that could not be read included,
+    /// by its journal id: what publishing the item retires.
+    pub operations: Vec<i64>,
 }
 
 /// Why an analysed segment is refused (12.0's `AutoSegmentRejection`).
@@ -314,6 +334,9 @@ pub fn plan_automatic(
         changed: removed || !accepted.is_empty(),
     };
     change.insert.extend(accepted);
+    // Journaled only when what is served changed: a kept row's new source or
+    // hash is not published.
+    change.republish = replaced.changed;
     (change, replaced)
 }
 
@@ -390,75 +413,139 @@ pub fn published(item_id: Uuid, segments: &[StoredSegment]) -> Vec<MediaSegmentD
         .collect()
 }
 
-/// `MediaSegmentRefreshService.RefreshAsync`: replaces the plugin's published
-/// segments of `item_id` with what the store serves
+/// `MediaSegmentRefreshService.RefreshAsync` with 12.0's projection
+/// (`SegmentChange.ProjectItemAsync`, `MediaSegmentMirror.ApplyAsync`):
+/// applies the item's journaled deletes of published segments
+/// ([`IntroSkipperStore::projection_work`]), then replaces the plugin's
+/// published segments of `item_id` with what the store serves
 /// ([`IntroSkipperStore::segments_unless_excluded`]: only the user-provided
-/// ones of a disabled item). Upstream's
+/// ones of a disabled item), then retires the work it read
+/// ([`IntroSkipperStore::complete_projection`]). Upstream's
 /// `RunSegmentPluginProviders(overwrite)` deletes every provider's rows of
-/// the item and re-runs the external providers; Ferrofin's
-/// other segment writers (WASM plugins) manage their own rows, so only the
-/// plugin's rows are replaced, with one `replace_producer_segments` call: the
-/// real manager runs it as one transaction (upstream's delete and inserts are
-/// separate), so a failure part-way keeps the previous rows. Two refreshes of
-/// one item run one at a time (12.0's `StripedAsyncLock`, 32 stripes), so a
-/// slower one cannot publish what it read before the other's change. A
-/// success forgets the item's [`note_unpublished_delete`] records.
+/// the item and re-runs the external providers; Ferrofin's other segment
+/// writers (WASM plugins) manage their own rows, so only the plugin's rows
+/// are replaced, with one `replace_producer_segments` call: the real manager
+/// runs it as one transaction (upstream's delete and inserts are separate),
+/// so a failure part-way keeps the previous rows. Two refreshes of one item
+/// run one at a time (12.0's `StripedAsyncLock`, 32 stripes), so a slower one
+/// cannot publish what it read before the other's change.
+///
+/// `true` when the item's work is done; `false` when newer work was
+/// journaled meanwhile, so the item is still behind (12.0's `Pending`).
 ///
 /// # Errors
-/// A store or media-segment failure.
+/// A store or media-segment failure. A failure with work journaled is
+/// recorded on it, to be tried again after a backoff
+/// ([`IntroSkipperStore::record_projection_failure`]).
 pub async fn refresh(
     store: &dyn IntroSkipperStore,
     media_segments: &dyn MediaSegmentManager,
     item_id: Uuid,
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     static STRIPES: [tokio::sync::Mutex<()>; 32] =
         [const { tokio::sync::Mutex::const_new(()) }; 32];
     #[allow(clippy::cast_possible_truncation)]
     let _stripe = STRIPES[item_id.as_u128() as usize % STRIPES.len()]
         .lock()
         .await;
-    let segments = store.segments_unless_excluded(item_id).await?;
-    media_segments
-        .replace_producer_segments(
-            item_id,
-            &provider_id(),
-            None,
-            &published(item_id, &segments),
-        )
-        .await?;
-    unpublished_deletes().retain(|(item, ..)| *item != item_id);
-    Ok(())
-}
-
-/// The published segments of the plugin whose delete committed while their
-/// item's publish was skipped or failed, as `(item, mode, start, end)` in
-/// ticks, until a [`refresh`] of the item succeeds: 12.0's pending-operation
-/// guard (`HasJournaledExternalDeleteAsync`). A segment is still published
-/// until then, so an editor deleting it again finds it, and this is how that
-/// delete answers as done instead of matching another segment.
-/// shortcut: kept in memory, so a restart forgets it; a projection journal
-/// (12.0's `ProjectionExternalOperations`) would keep it.
-fn unpublished_deletes() -> std::sync::MutexGuard<'static, Vec<(Uuid, AnalysisMode, i64, i64)>> {
-    static DELETES: Mutex<Vec<(Uuid, AnalysisMode, i64, i64)>> = Mutex::new(Vec::new());
-    DELETES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Records that the item's published segment of `mode` on `start`–`end`
-/// (ticks) was deleted while its publish was skipped or failed.
-pub fn note_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) {
-    let mut deletes = unpublished_deletes();
-    if !deletes.contains(&(item_id, mode, start, end)) {
-        deletes.push((item_id, mode, start, end));
+    let work = store.projection_work(item_id).await?;
+    let published = async {
+        for delete in work.iter().flat_map(|w| &w.deletes) {
+            unpublish(media_segments, item_id, delete).await?;
+        }
+        let segments = store.segments_unless_excluded(item_id).await?;
+        media_segments
+            .replace_producer_segments(
+                item_id,
+                &provider_id(),
+                None,
+                &published(item_id, &segments),
+            )
+            .await
+    }
+    .await;
+    let Some(work) = work else {
+        return published.map(|()| true);
+    };
+    match published {
+        Ok(()) => {
+            store
+                .complete_projection(item_id, work.version, &work.operations)
+                .await
+        }
+        Err(err) => {
+            let next = now_ms().saturating_add(projection_backoff(work.attempts + 1));
+            let failure = sanitized(&err.to_string());
+            if let Err(record) = store
+                .record_projection_failure(item_id, work.version, next, &failure)
+                .await
+            {
+                tracing::warn!(%record, %item_id, "intro skipper: could not record a failed publish; it is tried again");
+            }
+            Err(err)
+        }
     }
 }
 
-/// Whether [`note_unpublished_delete`] recorded the published segment and no
-/// publish of its item has succeeded since.
+/// `MediaSegmentMirror.ApplyAsync`'s delete of one journaled published
+/// segment (`DeleteValidatedSegmentAsync`): the item's segment under the id,
+/// only while it still has the recorded type and bounds. One rewritten under
+/// the id since is left (deleting it would remove what no one approved), and
+/// that, like one already gone, counts as done, or the item would never be
+/// published again.
+async fn unpublish(
+    media_segments: &dyn MediaSegmentManager,
+    item_id: Uuid,
+    delete: &PublishedDelete,
+) -> Result<(), ServiceError> {
+    let found = media_segments
+        .get_segments(item_id, None, false)
+        .await?
+        .into_iter()
+        .find(|s| s.id == delete.id);
+    match found {
+        Some(s)
+            if s.type_ == delete.kind
+                && s.start_ticks == delete.start
+                && s.end_ticks == delete.end =>
+        {
+            media_segments.delete_segment(delete.id).await
+        }
+        Some(_) => {
+            tracing::warn!(segment_id = %delete.id, %item_id, "intro skipper: a journaled delete of a published segment was dropped: the segment no longer matches");
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// The wait before the next attempt after `attempts` failed ones
+/// (`SegmentChange`'s backoff): 5 seconds doubled per earlier failure, at
+/// most an hour, in milliseconds.
 #[must_use]
-pub fn is_unpublished_delete(item_id: Uuid, mode: AnalysisMode, start: i64, end: i64) -> bool {
-    unpublished_deletes().contains(&(item_id, mode, start, end))
+pub fn projection_backoff(attempts: i64) -> i64 {
+    const BASE_MS: i64 = 5_000;
+    const MAX_MS: i64 = 3_600_000;
+    let doublings = u32::try_from((attempts - 1).clamp(0, 10)).unwrap_or(0);
+    (BASE_MS << doublings).min(MAX_MS)
+}
+
+/// Now, in Unix milliseconds: the clock of the journal's attempt times.
+#[must_use]
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// `SegmentChange.Sanitize`: a failure on one line, at most 1024 characters.
+fn sanitized(failure: &str) -> String {
+    failure
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .chars()
+        .take(1024)
+        .collect()
 }
 
 /// `MediaSegmentRefreshService.RemoveIntroSkipperSegmentsAsync`: drops the
@@ -602,6 +689,40 @@ pub trait IntroSkipperStore: Send + Sync {
         item_id: Uuid,
         plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
     ) -> Result<ItemRows, ServiceError>;
+
+    /// The item's journaled publishing work, `None` when its published
+    /// segments are not behind (12.0's `ReadProjectionWorkAsync`). Every
+    /// write that changes what the item serves journals it in the write's
+    /// transaction (12.0's `EnqueueProjectionsAsync`): a marker that is
+    /// inserted, or whose version is raised and attempt cleared.
+    async fn projection_work(&self, item_id: Uuid) -> Result<Option<ProjectionWork>, ServiceError>;
+
+    /// Retires published work (12.0's `CompleteProjectionWorkAsync`): the
+    /// journaled deletes `operations` go, then the marker, only while its
+    /// version is still `version`. Whether the marker went: `false` when work
+    /// journaled meanwhile keeps the item behind.
+    async fn complete_projection(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        operations: &[i64],
+    ) -> Result<bool, ServiceError>;
+
+    /// Records a failed publish on the marker while its version is still
+    /// `version` (12.0's `RecordProjectionFailureAsync`): one more attempt,
+    /// the next due at `next_attempt` (Unix milliseconds), and the failure.
+    async fn record_projection_failure(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        next_attempt: i64,
+        failure: &str,
+    ) -> Result<(), ServiceError>;
+
+    /// The items with journaled work, by id: all of them, or with `due`
+    /// (Unix milliseconds) those whose next attempt is due by then (12.0's
+    /// `GetProjectionQueueAsync`, `GetDueProjectionItemIdsAsync`).
+    async fn projection_items(&self, due: Option<i64>) -> Result<Vec<Uuid>, ServiceError>;
 
     /// Every valid ([`is_valid`]) stored segment of the items, by item, in one
     /// read (the segment half of `GetSeasonQueueSnapshotAsync`); items without
@@ -786,11 +907,17 @@ pub trait IntroSkipperStore: Send + Sync {
     /// together, so the next pass analyses them again; user-provided segments
     /// stay (12.0's `EraseItemsAsync`: the season, movie and Clear Excluded
     /// erases and a rescan erase tombstones as asked, a changed file keeps
-    /// them). How many segments and tombstones went.
+    /// them). With `journal_every_item` (the erases a user asks for), every
+    /// addressed item's publish is journaled, as 12.0 journals them, so a
+    /// publish brings each to what it serves; without it (a changed file's
+    /// prune, whose scan clears the item's published rows itself), only the
+    /// items that held a segment, whose kept ones are published back. How
+    /// many segments and tombstones went.
     async fn forget_items(
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError>;
 
     /// Rebuilds the segment tier as 12.0's `RebuildDatabaseAsync` restores
@@ -876,6 +1003,13 @@ pub trait IntroSkipperAnalysis: Send + Sync {
 
     /// A plugin's configuration was saved (`ConfigurationChanged`).
     async fn plugin_configuration_changed(&self, plugin_id: Uuid);
+
+    /// Publishes the journaled work for this process's lifetime (12.0's
+    /// `SegmentChange.ExecuteAsync`): every item's once at the start,
+    /// whatever its backoff, then the due ones every 10 seconds and when
+    /// the settings are saved, while `UpdateMediaSegments` is on. Never ends
+    /// on its own; the default ends at once.
+    async fn run_projections(&self) {}
 
     /// Whether `GET /MediaSegments/{itemId}` hides the item's Intro segments
     /// (`MediaSegmentsFirstEpisodeFilter`: a season's first episode, under
@@ -1057,9 +1191,35 @@ struct Memory {
     preview_setting_migrated: bool,
     read_only: bool,
     unreadable: bool,
+    /// The projection journal's markers, by item.
+    queue: HashMap<Uuid, ProjectionWork>,
+    /// Its journaled deletes, by journal id: `(id, item, delete)`.
+    operations: Vec<(i64, Uuid, PublishedDelete)>,
+    next_operation: i64,
 }
 
 impl Memory {
+    /// Journals the items' publishing (12.0's `EnqueueProjectionsAsync`):
+    /// a new marker, or a raised version due now; once per item, however
+    /// often it is named.
+    fn enqueue(&mut self, item_ids: impl IntoIterator<Item = Uuid>) {
+        let mut named = HashSet::new();
+        for item_id in item_ids.into_iter().filter(|id| named.insert(*id)) {
+            let marker = self.queue.entry(item_id).or_default();
+            marker.version += 1;
+            marker.next_attempt = None;
+        }
+    }
+
+    /// The item's journaled deletes, in order.
+    fn unpublished(&self, item_id: Uuid) -> Vec<PublishedDelete> {
+        self.operations
+            .iter()
+            .filter(|(_, item, _)| *item == item_id)
+            .map(|(_, _, delete)| *delete)
+            .collect()
+    }
+
     /// Drops the items from every season's Preview analysed list.
     fn reopen_preview(&mut self, item_ids: &[Uuid]) {
         for ((_, mode), state) in &mut self.states {
@@ -1234,6 +1394,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(ItemRows {
             segments: of_item(&memory.segments),
             tombstones: of_item(&memory.tombstones),
+            unpublished: memory.unpublished(item_id),
         })
     }
 
@@ -1256,15 +1417,93 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         let seen = ItemRows {
             segments,
             tombstones,
+            unpublished: memory.unpublished(item_id),
         };
         let mut rows = seen.clone();
-        editing::apply(&mut rows, &plan(&seen));
+        let change = plan(&seen);
+        editing::apply(&mut rows, &change);
         memory.segments = others.into_iter().chain(rows.segments).collect();
         memory.tombstones = other_tombstones
             .into_iter()
             .chain(rows.tombstones)
             .collect();
+        for delete in change.unpublish {
+            if !memory.unpublished(item_id).contains(&delete) {
+                memory.next_operation += 1;
+                let id = memory.next_operation;
+                memory.operations.push((id, item_id, delete));
+            }
+        }
+        if change.republish {
+            memory.enqueue([item_id]);
+        }
         Ok(seen)
+    }
+
+    async fn projection_work(&self, item_id: Uuid) -> Result<Option<ProjectionWork>, ServiceError> {
+        let memory = self.lock()?;
+        Ok(memory.queue.get(&item_id).map(|marker| {
+            let of_item = memory
+                .operations
+                .iter()
+                .filter(|(_, item, _)| *item == item_id);
+            ProjectionWork {
+                deletes: of_item.clone().map(|(_, _, delete)| *delete).collect(),
+                operations: of_item.map(|(id, ..)| *id).collect(),
+                ..marker.clone()
+            }
+        }))
+    }
+
+    async fn complete_projection(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        operations: &[i64],
+    ) -> Result<bool, ServiceError> {
+        let mut memory = self.lock()?;
+        memory
+            .operations
+            .retain(|(id, item, _)| *item != item_id || !operations.contains(id));
+        let current = memory
+            .queue
+            .get(&item_id)
+            .is_some_and(|marker| marker.version == version);
+        if current {
+            memory.queue.remove(&item_id);
+        }
+        Ok(current)
+    }
+
+    async fn record_projection_failure(
+        &self,
+        item_id: Uuid,
+        version: i64,
+        next_attempt: i64,
+        failure: &str,
+    ) -> Result<(), ServiceError> {
+        if let Some(marker) = self.lock()?.queue.get_mut(&item_id)
+            && marker.version == version
+        {
+            marker.attempts += 1;
+            marker.next_attempt = Some(next_attempt);
+            marker.failure = Some(failure.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn projection_items(&self, due: Option<i64>) -> Result<Vec<Uuid>, ServiceError> {
+        let memory = self.lock()?;
+        let mut ids: Vec<Uuid> = memory
+            .queue
+            .iter()
+            .filter(|(_, marker)| {
+                due.is_none_or(|now| marker.next_attempt.is_none_or(|at| at <= now))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn segments_of(
@@ -1326,6 +1565,9 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory
             .tombstones
             .extend(deleted.into_iter().filter(|s| !s.is_user_provided));
+        if count > 0 {
+            memory.enqueue([item_id]);
+        }
         if count > 0 && mode == AnalysisMode::Credits {
             memory.reopen_preview(&[item_id]);
         }
@@ -1338,6 +1580,16 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         erase_tombstones: bool,
     ) -> Result<Vec<Uuid>, ServiceError> {
         let mut memory = self.lock()?;
+        // Every item holding a row of the mode, kept ones too, so a stale
+        // publish of the mode converges.
+        let held: Vec<Uuid> = memory
+            .segments
+            .iter()
+            .chain(&memory.tombstones)
+            .filter(|s| s.mode == mode)
+            .map(|s| s.item_id)
+            .collect();
+        memory.enqueue(held);
         memory
             .segments
             .retain(|s| s.mode != mode || s.is_user_provided);
@@ -1365,6 +1617,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         let before = memory.segments.len() + memory.tombstones.len();
         memory.segments.retain(|s| !item_ids.contains(&s.item_id));
         memory.tombstones.retain(|t| !item_ids.contains(&t.item_id));
+        memory.enqueue(item_ids.iter().copied());
         Ok((before - memory.segments.len() - memory.tombstones.len()) as u64)
     }
 
@@ -1401,6 +1654,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         } else {
             memory.disabled.retain(|(_, item)| *item != episode_id);
         }
+        memory.enqueue([episode_id]);
         Ok(was != excluded)
     }
 
@@ -1560,14 +1814,20 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .filter(|s| s.is_user_provided)
             .map(|s| (s.item_id, s.mode))
             .collect();
+        let mut removed = Vec::new();
         memory.segments.retain(|s| {
-            !(item_ids.contains(&s.item_id)
+            let stale = item_ids.contains(&s.item_id)
                 && belongs_to_pass(mode, s)
                 && !s.is_user_provided
                 && !users.contains(&(s.item_id, s.mode))
                 && ((!s.config_hash.is_empty() && s.config_hash != config_hash)
-                    || !is_valid(s.start, s.end)))
+                    || !is_valid(s.start, s.end));
+            if stale {
+                removed.push(s.item_id);
+            }
+            !stale
         });
+        memory.enqueue(removed);
         Ok((before - memory.segments.len()) as u64)
     }
 
@@ -1585,6 +1845,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             !derived
         });
         memory.reopen_preview(&cleared);
+        memory.enqueue(cleared.iter().copied());
         Ok(cleared)
     }
 
@@ -1641,9 +1902,16 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             return Ok(());
         }
         let mut memory = self.lock()?;
+        let mut reset = Vec::new();
         memory.segments.retain(|s| {
-            !(episode_ids.contains(&s.item_id) && modes.contains(&s.mode) && !s.is_user_provided)
+            let gone =
+                episode_ids.contains(&s.item_id) && modes.contains(&s.mode) && !s.is_user_provided;
+            if gone {
+                reset.push(s.item_id);
+            }
+            !gone
         });
+        memory.enqueue(reset);
         for ((season, mode), state) in &mut memory.states {
             if *season == season_id && modes.contains(mode) {
                 state.episode_ids.clear();
@@ -1656,8 +1924,20 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         &self,
         item_ids: &[Uuid],
         erase_tombstones: bool,
+        journal_every_item: bool,
     ) -> Result<u64, ServiceError> {
         let mut memory = self.lock()?;
+        // What is journaled, as the SQLite store decides it.
+        let held: Vec<Uuid> = if journal_every_item {
+            item_ids.to_vec()
+        } else {
+            memory
+                .segments
+                .iter()
+                .filter(|s| item_ids.contains(&s.item_id))
+                .map(|s| s.item_id)
+                .collect()
+        };
         let before = memory.segments.len() + memory.tombstones.len();
         memory
             .segments
@@ -1669,6 +1949,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         for state in memory.states.values_mut() {
             state.episode_ids.retain(|id| !item_ids.contains(id));
         }
+        memory.enqueue(held);
         Ok(removed)
     }
 }
@@ -1823,12 +2104,12 @@ mod tests {
         let rows = if active {
             ItemRows {
                 segments: vec![row],
-                tombstones: Vec::new(),
+                ..ItemRows::default()
             }
         } else {
             ItemRows {
-                segments: Vec::new(),
                 tombstones: vec![row],
+                ..ItemRows::default()
             }
         };
         assert_eq!(
