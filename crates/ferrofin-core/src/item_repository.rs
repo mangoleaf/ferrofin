@@ -46,9 +46,9 @@ use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
-    MOVIE_PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
-    build_latest_music_albums_query, build_query, media_type_name, non_blank, pages_movie_keys,
-    push_in_list, to_guid_strings,
+    PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
+    build_latest_music_albums_query, build_query, media_type_name, non_blank, page_carries_total,
+    pages_movie_keys, push_in_list, to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
@@ -1929,25 +1929,28 @@ impl FerrofinItemRepository {
         Ok(rows)
     }
 
-    /// [`Self::fetch_rows_resolved`] for the page `get_items` counts: the
+    /// [`Self::fetch_rows_resolved`] for the page `get_items` returns: the
     /// rows, and their total when the statement carries it. A grouped movie
-    /// page does ([`MOVIE_PAGE_TOTAL`]), in every row, so an empty page has
-    /// none.
+    /// page always does ([`PAGE_TOTAL`]), and any other grouped page or
+    /// box-set collapse does when it is `counted` ([`page_carries_total`]),
+    /// in every row, so an empty page has none.
     async fn fetch_page_resolved(
         &self,
         filter: &InternalItemsQuery,
+        counted: bool,
     ) -> Result<(Vec<BaseItemEntity>, Option<i32>), ServiceError> {
-        if !pages_movie_keys(filter) {
+        // A movie page in its default order is one of `page_carries_total`'s.
+        if !(page_carries_total(filter) && (counted || pages_movie_keys(filter))) {
             let rows = self
                 .fetch_rows_resolved(filter, QueryShape::FullRows)
                 .await?;
             return Ok((rows, None));
         }
-        let mut qb = build_query(filter, QueryShape::FullRows);
+        let mut qb = build_query(filter, QueryShape::CountedRows);
         let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
         let total = rows
             .first()
-            .map(|row| row.try_get::<i64, _>(MOVIE_PAGE_TOTAL))
+            .map(|row| row.try_get::<i64, _>(PAGE_TOTAL))
             .transpose()
             .map_err(db_err)?
             .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
@@ -2082,7 +2085,7 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildItemCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:324-409` at v12.2): one [`ItemCounts`] per
+    /// (`BaseItemRepository.ByName.cs:324-409` at v12.4): one [`ItemCounts`] per
     /// `CleanName` of the page, each field the number of in-scope content
     /// items of that kind carrying the value.
     ///
@@ -2093,6 +2096,8 @@ impl FerrofinItemRepository {
     /// counts, the series each value is written on, and the episodes under
     /// those series. Each drives off an index; the single-statement form
     /// left SQLite free to scan every episode in the library (`:418-419`).
+    /// The second runs only for the values the raw counts found on an
+    /// in-scope series, which are the only ones it can return.
     async fn item_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
@@ -2106,20 +2111,12 @@ impl FerrofinItemRepository {
         let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `rawCounts` (`:360-368`): grouped by `(CleanName, Type, SeriesId)`,
-        // counting distinct items, so an item linked to one clean name through
-        // two value rows (two spellings, or Artist and AlbumArtist) counts once.
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
-        );
-        push_value_links(&mut qb, scope, clean_names);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
-        let raw_counts: Vec<(String, String, Option<String>, i64)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let raw_counts: Vec<(String, String, Option<String>, i64)> =
+            raw_counts_statement(scope, clean_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?;
 
         // Only studios and genres pass down from a series to its episodes; an
         // artist credit does not (`:371`).
@@ -2132,7 +2129,16 @@ impl FerrofinItemRepository {
             .map(|(name, _, series, count)| (name.as_str(), series.as_deref(), *count))
             .collect();
         let episode_counts: HashMap<String, i64> = if inherits_to_episodes {
-            self.episode_counts_by_clean_name(scope, clean_names, &tagged_episodes)
+            // A value has an in-scope series exactly when its raw counts have a
+            // series row: `tagged_series_statement` reads the same join and scope.
+            let mut series_names: Vec<String> = raw_counts
+                .iter()
+                .filter(|(_, ty, _, _)| ty == series_type)
+                .map(|(name, _, _, _)| name.clone())
+                .collect();
+            series_names.sort_unstable();
+            series_names.dedup();
+            self.episode_counts_by_clean_name(scope, &series_names, &tagged_episodes)
                 .await?
         } else {
             let mut direct = HashMap::new();
@@ -2204,31 +2210,30 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildEpisodeCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:415-464`): every in-scope episode under a
+    /// (`BaseItemRepository.ByName.cs:411-460`): every in-scope episode under a
     /// series that carries the value counts, plus the episodes that carry it
-    /// themselves under a series that does not.
+    /// themselves under a series that does not. `series_names` are the values
+    /// some in-scope series carries.
     async fn episode_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
-        clean_names: &[String],
+        series_names: &[String],
         tagged_episodes: &[(&str, Option<&str>, i64)],
     ) -> Result<HashMap<String, i64>, ServiceError> {
-        let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `taggedSeries` (`:424-430`): the in-scope series each value is on.
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new(r#"SELECT iv."CleanValue", ci."Id" FROM "#);
-        push_value_links(&mut qb, scope, clean_names);
-        qb.push(r#" AND ci."Type" = "#).push_bind(series_type);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        let tagged_series: Vec<(String, String)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        // `taggedSeries` (`:420-426`): the in-scope series each value is on.
+        let tagged_series: Vec<(String, String)> = if series_names.is_empty() {
+            Vec::new()
+        } else {
+            tagged_series_statement(scope, series_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?
+        };
 
-        // `episodesPerSeries` (`:432-440`): in-scope episodes per tagged series.
+        // `episodesPerSeries` (`:428-437`): in-scope episodes per tagged series.
         let mut series_ids: Vec<String> = tagged_series.iter().map(|(_, id)| id.clone()).collect();
         series_ids.sort_unstable();
         series_ids.dedup();
@@ -2583,6 +2588,54 @@ fn push_value_links(
     push_in_list(qb, r#"iv."Type""#, scope.type_ints);
     qb.push(" AND ");
     push_in_list(qb, r#"iv."CleanValue""#, clean_names);
+}
+
+/// The statement behind upstream's `rawCounts` (`ByName.cs:361-369`): per
+/// `(CleanValue, Type, SeriesId)`, the in-scope items carrying one of
+/// `clean_names`, counted distinct, so an item linked to one clean name through
+/// two value rows (two spellings, or Artist and AlbumArtist) counts once.
+fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
+    );
+    push_value_links(&mut qb, scope, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
+    qb
+}
+
+/// The statement behind upstream's `taggedSeries` (`ByName.cs:420-426`): the
+/// in-scope series carrying one of `clean_names`, as `(CleanValue, series id)`.
+///
+/// `CROSS JOIN` pins the join order to ci → ivm → iv: every series by
+/// `IX_BaseItems_Type_…` (`Type=?`), the scope on each, its map rows by
+/// `IX_ItemValuesMap_ItemId`, each value by its primary key. Left to itself
+/// the planner pairs every page value with every series and probes the map
+/// once per pair: 590,411 VM steps for the TV studios list of the benchmark
+/// corpus (250 series, 167 studios), 111,373 for its genres (32); pinned, it
+/// reads each series' own map rows, 16,188 and 18,918. That walk does not
+/// shrink with the page: one genre costs 13,634 where the pairs cost 4,851.
+/// Reading the series in the raw counts' walk instead (a series id as a fifth
+/// group key) cost 4 steps on every in-scope value link, 36,005 more on the
+/// movie genres list, which has no series.
+/// `tagged_series_statement_walks_series_then_their_map_rows` pins the plan.
+fn tagged_series_statement(
+    scope: &ByNameScope<'_>,
+    clean_names: &[String],
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Id" FROM "BaseItems" ci
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = ci."Id"
+           CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE ci."Type" = "#,
+    );
+    qb.push_bind(stored_type_name(BaseItemKind::Series).unwrap_or_default())
+        .push(" AND ");
+    push_in_list(&mut qb, r#"iv."Type""#, scope.type_ints);
+    qb.push(" AND ");
+    push_in_list(&mut qb, r#"iv."CleanValue""#, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb
 }
 
 /// Which of v12's two inner filters a content-row predicate set is.
@@ -4218,7 +4271,12 @@ impl ItemRepository for FerrofinItemRepository {
             };
             return Ok(QueryResult::new(Some(start_index), Some(total), items));
         }
-        let (rows, counted) = self.fetch_page_resolved(filter).await?;
+        // Counted when asked for and paged; otherwise (`GetItemList`, or
+        // unpaged) `GetItems` answers the page and its length (v12.4
+        // `BaseItemRepository.Querying.cs:34-40`).
+        let counted =
+            filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0);
+        let (rows, page_total) = self.fetch_page_resolved(filter, counted).await?;
         // What SQL produced, before `mapped_rows` drops a row of an unknown
         // type: that is what tells a short page, as upstream counts in SQL.
         let sql_len = i32::try_from(rows.len()).unwrap_or(i32::MAX);
@@ -4245,21 +4303,16 @@ impl ItemRepository for FerrofinItemRepository {
         // by-name path.)
         let count_is_known =
             filter.limit.is_some_and(|limit| sql_len < limit) && (sql_len > 0 || start_index == 0);
-        let total =
-            if filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0) {
-                if count_is_known {
-                    sql_len + start_index
-                } else if let Some(counted) = counted {
-                    // The page statement counted its own groups.
-                    counted
-                } else {
-                    self.fetch_count_resolved(filter).await?
-                }
-            } else {
-                // Uncounted or unpaged: `GetItems` answers `GetItemList`'s page and
-                // its length (v12.4 `BaseItemRepository.Querying.cs:34-40`).
-                page_len
-            };
+        let total = if !counted {
+            page_len
+        } else if count_is_known {
+            sql_len + start_index
+        } else if let Some(page_total) = page_total {
+            // The page statement counted its own groups.
+            page_total
+        } else {
+            self.fetch_count_resolved(filter).await?
+        };
         Ok(QueryResult::new(Some(start_index), Some(total), items))
     }
 
@@ -4895,14 +4948,11 @@ impl ItemRepository for FerrofinItemRepository {
         // giant `IN` per facet. The old "resolve every matching id in the app, then
         // re-send them as a thousand-parameter IN, four times" round-trip dominated the
         // Filters/Filters2/Years CPU under load. Years and ratings come from the
-        // same rows, so one statement reads both.
+        // same rows, so one statement reads both; the genres and the tags come
+        // from those rows' map rows, so a second statement reads both (two
+        // under an ancestor scope, `distinct_genres_and_tags`).
         let (years, official_ratings) = self.distinct_years_and_ratings(filter).await?;
-        let genres = self
-            .distinct_item_values(filter, ItemValueType::Genre)
-            .await?;
-        let tags = self
-            .distinct_item_values(filter, ItemValueType::Tags)
-            .await?;
+        let (genres, tags) = self.distinct_genres_and_tags(filter).await?;
 
         Ok(QueryFiltersLegacy {
             genres,
@@ -4932,7 +4982,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `BaseItemRepository.GetTagNames` (v12.2 `ByName.cs:121-147`) takes the
         // `Tags` values of the items `TranslateQuery` matches, grouped by
         // `CleanValue`, `MIN(Value)` per group, ordered by that value: the
-        // legacy facet's own statement. `LibraryManager.GetTagNames` applies
+        // legacy facets' grouping, for one type. `LibraryManager.GetTagNames` applies
         // `AddUserToQuery` and `SetTopParentOrAncestorIds` first: here
         // `top_parent_or_ancestor_scope`, then the view resolution, which
         // applies the user's libraries as the other facets do.
@@ -5151,6 +5201,43 @@ impl FerrofinItemRepository {
         ))
     }
 
+    /// [`Self::distinct_item_values`] of `Genre` and of `Tags`: upstream's two
+    /// facet queries over one `baseQuery`, read in one walk of the matching
+    /// items ([`genres_and_tags_statement`]) unless `filter` has an ancestor
+    /// scope.
+    async fn distinct_genres_and_tags(
+        &self,
+        filter: &InternalItemsQuery,
+    ) -> Result<(Vec<String>, Vec<String>), ServiceError> {
+        // An ancestor scope (a folder or a series; a library or a view was
+        // rewritten to its top parents) is an `EXISTS` on `AncestorIds` per
+        // item, which no `BaseItems` index serves: a walk of the items reads
+        // every item on the server, where the per-type statements test it on
+        // their links only (bench corpus, a series: 850,703 VM steps against
+        // 347,362).
+        if !filter.ancestor_ids.is_empty() {
+            return Ok((
+                self.distinct_item_values(filter, ItemValueType::Genre)
+                    .await?,
+                self.distinct_item_values(filter, ItemValueType::Tags)
+                    .await?,
+            ));
+        }
+        let rows: Vec<(i64, String)> = genres_and_tags_statement(filter)
+            .build_query_as()
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_err)?;
+        // Each type's rows are already in its own order; the statement reads
+        // no type but these two.
+        let genre = i64::from(i32::from(ItemValueType::Genre));
+        let (genres, tags): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(t, _)| *t == genre);
+        Ok((
+            genres.into_iter().map(|(_, value)| value).collect(),
+            tags.into_iter().map(|(_, value)| value).collect(),
+        ))
+    }
+
     /// Distinct display values of one `ItemValues` type over the filter's matching items.
     async fn distinct_item_values(
         &self,
@@ -5224,6 +5311,39 @@ fn item_values_statement(
     qb.push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
     qb.push(r#" GROUP BY iv."CleanValue" ORDER BY MIN(iv."Value")"#);
+    qb
+}
+
+/// The statement [`FerrofinItemRepository::distinct_genres_and_tags`] runs:
+/// `(Type, MIN("Value"))` per `(Type, CleanValue)` of the genres and the tags
+/// of the items `filter` matches, ordered by type and then by that value, so
+/// each type's rows are [`item_values_statement`]'s for it.
+///
+/// `CROSS JOIN` pins the join order to bi → ivm → iv: the matching items,
+/// reached as [`years_and_ratings_statement`] reaches them, then each item's
+/// map rows by `IX_ItemValuesMap_ItemId` and each value by its primary key.
+/// [`item_values_statement`]'s order walks every map row of its type on the
+/// server and probes each one's item for the scope, so its cost follows the
+/// server's links, not the scope; this one reads the scope's items once, and
+/// their map rows of every type once, for both facets (bench corpus, the
+/// movies library's dialog: 375,909 VM steps against 753,192; the TV shows':
+/// 25,607 against 536,316). `filter` has no ancestor scope (see
+/// [`FerrofinItemRepository::distinct_genres_and_tags`]).
+/// `genres_and_tags_statement_walks_items_then_map_then_values` pins it.
+fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."Type", MIN(iv."Value") FROM "BaseItems" AS bi
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = bi."Id"
+           CROSS JOIN "ItemValues" AS iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE iv."Type" IN ("#,
+    );
+    qb.push_bind(i64::from(i32::from(ItemValueType::Genre)));
+    qb.push(", ");
+    qb.push_bind(i64::from(i32::from(ItemValueType::Tags)));
+    qb.push(r#") AND bi."Id" <> "#);
+    qb.push_bind(PLACEHOLDER_ID);
+    append_predicates(&mut qb, filter);
+    qb.push(r#" GROUP BY iv."Type", iv."CleanValue" ORDER BY iv."Type", MIN(iv."Value")"#);
     qb
 }
 
@@ -11018,8 +11138,8 @@ mod tests {
         }
     }
 
-    /// Plan pin for the tag facet (`/Items/Filters2`; the legacy facet set's
-    /// genres and tags run the same statement): the `CROSS JOIN` order holds,
+    /// Plan pin for the tag facet (`/Items/Filters2`) and the legacy facets'
+    /// genres and tags under an ancestor scope: the `CROSS JOIN` order holds,
     /// the type's values first, then their map rows, then each item by a point
     /// probe on its `Id` (the primary key, or under a user scope
     /// `IX_BaseItems_Type_TopParentId_Id` ending in `Id=?`).
@@ -11683,12 +11803,13 @@ mod tests {
         assert_eq!(latest, [ids(3), ids(1)]);
     }
 
-    /// A grouped movie page carries its own total, so `get_items` sends no
-    /// count statement for it. A page past the end has no row to carry one,
-    /// and a page of another shape (another kind, a box-set collapse) never
-    /// has one: the caller counts.
+    /// A grouped page carries its own total, so `get_items` sends no count
+    /// statement for it: a movie page in its default order always, any other
+    /// grouped page or box-set collapse when it is counted. A page past the
+    /// end has no row to carry one, and an uncounted page in another order
+    /// never has one: the caller counts.
     #[tokio::test]
-    async fn a_movie_page_carries_its_total() {
+    async fn a_grouped_page_carries_its_total() {
         use ferrofin_model::dto::SortOrder;
         use ferrofin_model::live_tv::ItemSortBy;
         let db = test_db().await;
@@ -11710,27 +11831,35 @@ mod tests {
             start_index: Some(start_index),
             ..InternalItemsQuery::default()
         };
-        for (start_index, kind, expected) in [
-            (0, BaseItemKind::Movie, (2, Some(3))),
-            (2, BaseItemKind::Movie, (1, Some(3))),
-            (3, BaseItemKind::Movie, (0, None)),
-            (0, BaseItemKind::Series, (0, None)),
+        let newest = |start_index: i32| InternalItemsQuery {
+            order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+            ..page(start_index, BaseItemKind::Movie)
+        };
+        for (filter, counted, expected) in [
+            (page(0, BaseItemKind::Movie), false, (2, Some(3))),
+            (page(2, BaseItemKind::Movie), true, (1, Some(3))),
+            (page(3, BaseItemKind::Movie), true, (0, None)),
+            (newest(0), true, (2, Some(3))),
+            (newest(0), false, (2, None)),
+            (newest(3), true, (0, None)),
         ] {
             let (rows, total) = repository
-                .fetch_page_resolved(&page(start_index, kind))
+                .fetch_page_resolved(&filter, counted)
                 .await
                 .expect("page");
-            assert_eq!((rows.len(), total), expected, "{kind:?} from {start_index}");
+            assert_eq!((rows.len(), total), expected, "{filter:?}, {counted}");
         }
         let collapsed = InternalItemsQuery {
             collapse_box_set_items: Some(true),
             ..page(0, BaseItemKind::Movie)
         };
-        let (rows, total) = repository
-            .fetch_page_resolved(&collapsed)
-            .await
-            .expect("collapsed page");
-        assert_eq!((rows.len(), total), (2, None));
+        for (counted, expected) in [(true, (2, Some(3))), (false, (2, None))] {
+            let (rows, total) = repository
+                .fetch_page_resolved(&collapsed, counted)
+                .await
+                .expect("collapsed page");
+            assert_eq!((rows.len(), total), expected, "counted: {counted}");
+        }
     }
 
     /// A resume query that names its media types is read from the user's
@@ -18473,3 +18602,11 @@ mod folder_sql_order_tests;
 #[cfg(test)]
 #[path = "item_repository/unknown_type_tests.rs"]
 mod unknown_type_tests;
+
+#[cfg(test)]
+#[path = "item_repository/by_name_count_tests.rs"]
+mod by_name_count_tests;
+
+#[cfg(test)]
+#[path = "item_repository/query_filter_facet_tests.rs"]
+mod query_filter_facet_tests;

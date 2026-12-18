@@ -529,28 +529,28 @@ reason = "Transcode output names hash the output shape (tracks, codecs, bitrates
 request = "GetQueryFiltersLegacy"
 path = "Genres"
 kind = "length"
-issue = 862
+verified = "GET /Items/Filters"
 reason = "Owner decision 2026-10-24, a Jellyfin bug not ported: with no parent, upstream answers empty lists."
 
 [[entry]]
 request = "GetQueryFiltersLegacy"
 path = "OfficialRatings"
 kind = "length"
-issue = 862
+verified = "GET /Items/Filters"
 reason = "Owner decision 2026-10-24, a Jellyfin bug not ported: with no parent, upstream answers empty lists."
 
 [[entry]]
 request = "GetQueryFiltersLegacy"
 path = "Tags"
 kind = "length"
-issue = 862
+verified = "GET /Items/Filters"
 reason = "Owner decision 2026-10-24, a Jellyfin bug not ported: with no parent, upstream answers empty lists."
 
 [[entry]]
 request = "GetQueryFiltersLegacy"
 path = "Years"
 kind = "length"
-issue = 862
+verified = "GET /Items/Filters"
 reason = "Owner decision 2026-10-24, a Jellyfin bug not ported: with no parent, upstream answers empty lists."
 
 # Jellyfin answers this error with its message as a bare JSON string; Ferrofin with an object.

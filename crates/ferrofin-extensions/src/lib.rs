@@ -121,6 +121,8 @@ pub trait Extension: Send + Sync {
     /// enables or disables the plugin, and the persisted choice after that.
     fn descriptor(&self) -> PluginDescriptor;
     /// The seed configuration written on first run (the plugin config schema).
+    /// A C# `double` is written with a fraction (`1.0`), an `int` without: a
+    /// save refuses a fraction for an integer (`docs/EXTENSIONS.md`).
     fn default_config(&self) -> Vec<u8>;
     /// The dashboard pages/resources this extension ships; the first entry is
     /// the main settings page (jellyfin-web links the first page whose
