@@ -963,9 +963,13 @@ fn normalize_output_profile(
     {
         "main".clone_into(&mut profile);
     }
-    // Neither libx264 nor the h264 hardware encoders support Constrained
-    // Baseline — force plain Baseline. (`h264_vaapi` is the exception and goes
-    // the other way; that arm lands with its phase.)
+    // `h264_vaapi` has no plain Baseline, so it gets the compatible
+    // Constrained Baseline instead.
+    if video_encoder.eq_ignore_ascii_case("h264_vaapi") && profile.contains("baseline") {
+        "constrained_baseline".clone_into(&mut profile);
+    }
+    // Neither libx264 nor the other h264 hardware encoders support Constrained
+    // Baseline — force plain Baseline.
     if eq_any(
         video_encoder,
         &["libx264", "h264_qsv", "h264_nvenc", "h264_rkmpp"],
@@ -3242,6 +3246,30 @@ mod tests {
         let param =
             helper(vec![]).video_quality_param(&state, encoder, &opts, EncoderPreset::veryfast);
         assert!(param.contains(expected), "{encoder}/{requested}: {param}");
+    }
+
+    /// `h264_vaapi` has no plain Baseline profile, so upstream asks it for the
+    /// compatible Constrained Baseline instead, whichever of the two was
+    /// requested.
+    #[rstest]
+    #[case("baseline")]
+    #[case("constrainedbaseline")]
+    fn video_quality_param_gives_h264_vaapi_constrained_baseline(#[case] requested: &str) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        state.base_request.profile = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param = helper(vec![]).video_quality_param(
+            &state,
+            "h264_vaapi",
+            &opts,
+            EncoderPreset::veryfast,
+        );
+        assert_eq!(
+            argument_value(&param, "-profile:v:0"),
+            Some("constrained_baseline"),
+            "{requested}: {param}"
+        );
     }
 
     /// `h264_videotoolbox` takes the constrained profiles under ffmpeg's own
