@@ -3363,6 +3363,36 @@ pub fn elevated_state_with_library_and_providers(
     )
 }
 
+/// The `errors` of the query binder's `400` in `body`, once the rest of the
+/// document is checked to be ASP.NET's `ValidationProblemDetails`: its `type`,
+/// `title` and `status`, and a W3C `traceId` (`00-<trace>-<span>-<flags>`).
+///
+/// # Panics
+///
+/// When `body` is not that document.
+#[must_use]
+pub fn query_problem_errors(body: &str) -> serde_json::Value {
+    let document: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    assert_eq!(
+        document["type"], "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+        "{body}"
+    );
+    assert_eq!(
+        document["title"], "One or more validation errors occurred.",
+        "{body}"
+    );
+    assert_eq!(document["status"], 400, "{body}");
+    let trace_id: Vec<usize> = document["traceId"]
+        .as_str()
+        .unwrap_or_default()
+        .split('-')
+        .map(str::len)
+        .collect();
+    assert_eq!(trace_id, [2, 32, 16, 2], "{body}");
+    document["errors"].clone()
+}
+
 /// `name=value` pairs for every query member upstream requires on `method`
 /// `path` (any template spelling), except `except`. The value suits the
 /// member's OpenAPI `schema` type when `operation` gives one, so a probe
