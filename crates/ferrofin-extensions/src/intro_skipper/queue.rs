@@ -700,6 +700,20 @@ fn movie_credits_start(credits_duration: f64, config: &IntroSkipperConfig) -> f6
     (credits_duration - f64::from(config.maximum_movie_credits_duration)).max(0.0)
 }
 
+/// `SeasonResolver.FileVersion` (`d07e536` PR 977): the media file's version,
+/// its `DateModified` as of its last refresh in .NET ticks; `None` when the
+/// server holds none (`DateTime.MinValue`).
+pub(super) fn media_version(row: &BaseItemEntity) -> Option<i64> {
+    use ferrofin_util::ticks::{TICKS_PER_SECOND, UNIX_EPOCH_TICKS};
+    row.date_modified
+        .map(|at| {
+            UNIX_EPOCH_TICKS
+                + at.timestamp() * TICKS_PER_SECOND
+                + i64::from(at.timestamp_subsec_nanos() / 100)
+        })
+        .filter(|ticks| *ticks > 0)
+}
+
 /// `VerifyQueueAsync`'s refresh (PR 978, PR 1162): `entry`'s path and
 /// runtime from its `row`, read again as its season starts; a changed
 /// runtime moves its windows. `false` when the row has no path, or no
@@ -1132,5 +1146,23 @@ mod tests {
             }),
             Some(4)
         );
+    }
+
+    /// `SeasonResolver.FileVersion`: `DateModified`'s .NET ticks, none for an
+    /// item without one or at `DateTime.MinValue`.
+    #[rstest::rstest]
+    #[case::y2k(Some("2000-01-01T00:00:00Z"), Some(630_822_816_000_000_000))]
+    #[case::sub_second(Some("2000-01-01T00:00:00.1234567Z"), Some(630_822_816_001_234_567))]
+    #[case::unset(None, None)]
+    #[case::min_value(Some("0001-01-01T00:00:00Z"), None)]
+    fn the_media_version_is_date_modifieds_ticks(
+        #[case] date_modified: Option<&str>,
+        #[case] version: Option<i64>,
+    ) {
+        let row = BaseItemEntity {
+            date_modified: date_modified.map(|d| d.parse().expect("date")),
+            ..BaseItemEntity::default()
+        };
+        assert_eq!(media_version(&row), version);
     }
 }
