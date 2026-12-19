@@ -117,8 +117,8 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   the upstream argument shapes (except QSV's HLS keyframes, forced as IDR frames like
   NVENC's) but **have not yet been run on an Intel or AMD GPU**. VideoToolbox (macOS)
   follows Jellyfin's Apple chain, verified against the upstream argument shapes but
-  **not yet run on a Mac**; it encodes in software for now, and its hardware encoders,
-  AV1 decode, trickplay and Intro Skipper's decode are open work.
+  **not yet run on a Mac**, and encodes H.264 and HEVC with `h264_videotoolbox` and
+  `hevc_videotoolbox`; its AV1 decode, trickplay and Intro Skipper's decode are open work.
   **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device
