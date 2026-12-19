@@ -909,13 +909,19 @@ pub trait IntroSkipperStore: Send + Sync {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError>;
 
-    /// Deletes the items' automatic segments of `modes` and empties those
-    /// modes' analysed lists, together (`ResetSeasonForReanalysisAsync`).
+    /// Deletes the items' automatic segments of `modes` and drops the items
+    /// from those modes' analysed lists, together (12.0's
+    /// `ResetItemsForReanalysisAsync`). An automatic segment beside a user's
+    /// of its mode stays, since analysis never takes that mode up again, and
+    /// so do the subtitle segments of `preserve_subtitle_modes`, standing
+    /// until the subtitle analyzer replaces or clears them. Only the items
+    /// that lost a segment are journaled.
     async fn reset_season(
         &self,
         season_id: Uuid,
         episode_ids: &[Uuid],
         modes: &[AnalysisMode],
+        preserve_subtitle_modes: &[AnalysisMode],
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic segments, and their tombstones with
@@ -1925,15 +1931,26 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         season_id: Uuid,
         episode_ids: &[Uuid],
         modes: &[AnalysisMode],
+        preserve_subtitle_modes: &[AnalysisMode],
     ) -> Result<(), ServiceError> {
         if episode_ids.is_empty() || modes.is_empty() {
             return Ok(());
         }
         let mut memory = self.lock()?;
+        let users: HashSet<(Uuid, AnalysisMode)> = memory
+            .segments
+            .iter()
+            .filter(|s| s.is_user_provided)
+            .map(|s| (s.item_id, s.mode))
+            .collect();
         let mut reset = Vec::new();
         memory.segments.retain(|s| {
-            let gone =
-                episode_ids.contains(&s.item_id) && modes.contains(&s.mode) && !s.is_user_provided;
+            let gone = episode_ids.contains(&s.item_id)
+                && modes.contains(&s.mode)
+                && !s.is_user_provided
+                && !users.contains(&(s.item_id, s.mode))
+                && !(s.source == SegmentSource::Subtitle
+                    && preserve_subtitle_modes.contains(&s.mode));
             if gone {
                 reset.push(s.item_id);
             }
@@ -1942,7 +1959,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory.enqueue(reset);
         for ((season, mode), state) in &mut memory.states {
             if *season == season_id && modes.contains(mode) {
-                state.episode_ids.clear();
+                state.episode_ids.retain(|id| !episode_ids.contains(id));
             }
         }
         Ok(())

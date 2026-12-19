@@ -6704,6 +6704,153 @@ mod tests {
         );
     }
 
+    /// Chapters no analyzer reads as a recap; a subtitle recap from 10 s
+    /// ends at the second one, at 40 s.
+    const PLAIN_CHAPTERS: &[(&str, i64)] = &[("Episode", 0), ("Part 2", 40)];
+
+    /// `ClearSubtitleSegmentsAsync` on the sidecar rerun (gl-2147's path):
+    /// an episode whose recap came from subtitles runs the full chain when
+    /// a sidecar changes, and a complete scan that no longer matches deletes
+    /// the recap, which stood under the current hash, instead of leaving it
+    /// served and settled.
+    #[tokio::test]
+    async fn a_changed_sidecar_without_the_cue_clears_the_subtitle_recap() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let config = recap_only(r#","EnableSubtitleRecapDetection":true"#);
+        let first = scan(true, &[(10.0, "Previously on the show")]);
+        let (task, _) = with_subtitles(&h, &config, &[("", first)], PLAIN_CHAPTERS.to_vec());
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let found = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!((found.start, found.end), (10.0, 40.0));
+        std::fs::write(
+            h.cache.path().join("media").join("s01e01.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        )
+        .expect("sidecar");
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(true, &[]))],
+            PLAIN_CHAPTERS.to_vec(),
+        );
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("sidecar pass");
+        assert_eq!(subtitle_reads(&ffmpeg), 1);
+        assert!(stored_of(&h, EP_A, WireMode::Recap).await.is_none());
+        assert!(stored_of(&h, EP_B, WireMode::Recap).await.is_some());
+    }
+
+    /// 12.0's settled-season reset (`GetSubtitleModesToPreserve`,
+    /// `ResetItemsForReanalysisAsync`): a recap found from subtitles stands
+    /// through the reset until the chain settles the episode again. A scan
+    /// that could not read everything keeps it served and retried; a
+    /// complete one replaces it with what it finds, or clears it
+    /// (`ClearSubtitleSegmentsAsync`); a recap chapter, which outranks it,
+    /// replaces it before the subtitles are read. `kept` is the recap
+    /// afterwards, an empty hash the one the first pass stored it under.
+    #[rstest]
+    #[case::unresolved(false, &[], PLAIN_CHAPTERS, Some((10.0, 40.0, subtitle_analyzer::UNRESOLVED_HASH)))]
+    #[case::found_again(true, &[(10.0, "Previously on the show")], PLAIN_CHAPTERS, Some((10.0, 40.0, "")))]
+    #[case::cleared(true, &[], PLAIN_CHAPTERS, None)]
+    #[case::chapter(true, &[], &[("Recap", 5), ("Opening", 30)], Some((5.0, 30.0, "")))]
+    #[tokio::test]
+    async fn a_settled_reset_keeps_a_subtitle_recap_until_its_rerun(
+        #[case] complete: bool,
+        #[case] cues: &[(f64, &str)],
+        #[case] chapters: &[(&'static str, i64)],
+        #[case] kept: Option<(f64, f64, &str)>,
+    ) {
+        let h = harness(&THREE_EPISODES, true, "{}", false).await;
+        let config =
+            recap_only(r#","EnableSubtitleRecapDetection":true,"ReanalyzeSettledSeasons":true"#);
+        let first = scan(true, &[(10.0, "Previously on the show")]);
+        let (task, _) = with_subtitles(&h, &config, &[("", first)], PLAIN_CHAPTERS.to_vec());
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let found = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!(
+            (found.start, found.end, found.source),
+            (
+                10.0,
+                40.0,
+                ferrofin_model::intro_skipper::SegmentSource::Subtitle
+            )
+        );
+        // Not settled over these episodes any more: the next pass resets the
+        // season.
+        h.actions
+            .record_settled(SEASON, &[WireMode::Recap], &[])
+            .await
+            .expect("unsettled");
+        let second = scan(complete, cues);
+        let (task, _) = with_subtitles(&h, &config, &[("", second)], chapters.to_vec());
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled pass");
+        let recap = stored_of(&h, EP_A, WireMode::Recap)
+            .await
+            .map(|s| (s.start, s.end, s.config_hash));
+        let expected = kept.map(|(start, end, hash)| {
+            let hash = if hash.is_empty() {
+                found.config_hash.clone()
+            } else {
+                hash.to_owned()
+            };
+            (start, end, hash)
+        });
+        assert_eq!(recap, expected);
+    }
+
+    /// 12.0's settled-season reset keeps an analysed segment beside a user's
+    /// of its mode (`ResetItemsForReanalysisAsync`'s guard): the episode is
+    /// the user's for the mode, so no analyzer would find it again.
+    #[tokio::test]
+    async fn a_settled_reset_keeps_a_detected_segment_beside_a_users() {
+        let h = harness(&THREE_EPISODES, true, "{}", false).await;
+        let config = recap_only(r#","ReanalyzeSettledSeasons":true"#);
+        let chapters = || vec![("Recap", 5), ("Opening", 30)];
+        let (task, _) = with_subtitles(&h, &config, &[], chapters());
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let users = StoredSegment {
+            item_id: EP_A,
+            mode: WireMode::Recap,
+            start: 100.0,
+            end: 110.0,
+            is_user_provided: true,
+            source: ferrofin_model::intro_skipper::SegmentSource::User,
+            config_hash: String::new(),
+        };
+        let add = |_: &ferrofin_traits::intro_skipper::ItemRows| {
+            ferrofin_traits::intro_skipper::SegmentChange {
+                insert: vec![users.clone()],
+                ..ferrofin_traits::intro_skipper::SegmentChange::default()
+            }
+        };
+        h.actions
+            .change_segments(EP_A, &add)
+            .await
+            .expect("user's recap");
+        h.actions
+            .record_settled(SEASON, &[WireMode::Recap], &[])
+            .await
+            .expect("unsettled");
+        let (task, _) = with_subtitles(&h, &config, &[], chapters());
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled pass");
+        let mut recaps: Vec<(f64, f64, bool)> = h
+            .actions
+            .segments(EP_A)
+            .await
+            .expect("segments")
+            .into_iter()
+            .filter(|s| s.mode == WireMode::Recap)
+            .map(|s| (s.start, s.end, s.is_user_provided))
+            .collect();
+        recaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(recaps, [(5.0, 30.0, false), (100.0, 110.0, true)]);
+    }
+
     /// The anime series of the harness.
     async fn anime(h: &Harness) {
         let series_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
