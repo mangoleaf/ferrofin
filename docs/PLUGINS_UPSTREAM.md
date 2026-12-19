@@ -239,11 +239,13 @@ compare with.
     so `DELETE /MediaSegmentsApi/{segmentId}` reaches the plugin's own segment
     by it first (a contradicting type is `400`, a tombstone `200`). A user's
     segment is added beside the mode's others, an analysed one on exactly its
-    range becoming the user's; a move makes the segment the user's and leaves
-    no tombstone; a re-type keeps an analysed segment's old range as a
-    tombstone; a delete keeps an analysed one as a tombstone and reopens the
-    item's mode; a restore brings a tombstone back analysed with its source,
-    its hash dropped. The editor image carries upstream's revision (SHA-256
+    range becoming the user's, and the analysed ones beside it stay through
+    the stale cleanup and a settled-season reset, since no analyzer takes
+    that mode up again (`ResetItemsForReanalysisAsync`); a move makes the
+    segment the user's and leaves no tombstone; a re-type keeps an analysed
+    segment's old range as a tombstone; a delete keeps an analysed one as a
+    tombstone and reopens the item's mode; a restore brings a tombstone back
+    analysed with its source, its hash dropped. The editor image carries upstream's revision (SHA-256
     over every row, tombstones too) as its `ETag`: `PUT` needs `If-Match`
     (`428` without, `412` stale, `*` any), keeps the rows it names, tombstones
     the analysed ones it leaves out and reopens every mode of the item. A
@@ -601,10 +603,13 @@ compare with.
     episode unresolved: its rows stay served and it is analysed again next
     pass; a match without an end settles it with its standing rows; a
     complete scan without a match deletes the episode's subtitle rows of the
-    mode before the rest of the chain runs (`ClearSubtitleSegmentsAsync`).
-    The patterns, with markup removed from the cue and its whitespace
-    collapsed, go through the chapter patterns' .NET translation, which now
-    also spells out `\b` and `\B` as .NET's boundaries
+    mode before the rest of the chain runs (`ClearSubtitleSegmentsAsync`). A
+    settled-season reset keeps the subtitle rows of the modes detecting from
+    subtitles under an action other than None until then
+    (`GetSubtitleModesToPreserve`). The patterns, with markup removed from
+    the cue and its whitespace collapsed, go through the chapter patterns'
+    .NET translation, which now also spells out `\b` and `\B` as .NET's
+    boundaries
     (`intro_skipper/testdata/subtitle_pattern_oracle.json`, no difference); an
     invalid pattern leaves the mode open. A Chromaprint recap now ends at the
     first black run of at least 2 s after its sting (`67c224a`), an anchored
