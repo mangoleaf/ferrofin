@@ -1166,7 +1166,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    type, Sessions/{sessionId}/Viewing's itemType, Intro Skipper's EraseTimestamps \
                    mode), and the NullableEnumModelBinderProvider AddJellyfinApi registers); \
                    query.rs bind_route_enum, the same conversion and check for a [FromRoute] \
-                   enum (Sessions/{sessionId}/Command|System/{command}); the generated \
+                   enum (Sessions/{sessionId}/Command|System|Playing/{command}); the generated \
                    non_nullable and required tables (contracts/gen_query_nullability.py, from \
                    every action's C# signature, Jellyfin's and the ported plugins'), for \
                    CheckModel's \"The value '' is invalid.\" on a blank non-nullable value type \
@@ -1183,7 +1183,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    AddJellyfinApi and BaseJellyfinApiController at the pinned v12.4 tag, and \
                    live against Jellyfin 12.4 with Intro Skipper 12.0.8.0: /Items, /Search/Hints, \
                    /Library/VirtualFolders, the image index and remote image download routes, \
-                   the session Viewing, Command and System routes, and Intro Skipper's \
+                   the session Viewing, Command, System and Playing routes, and Intro Skipper's \
                    editor delete and erase routes.",
         date: "2026-12-18",
         divergences: &[

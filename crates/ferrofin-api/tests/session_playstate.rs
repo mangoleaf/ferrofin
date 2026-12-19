@@ -27,7 +27,7 @@ use ferrofin_model::dto::{
 };
 use ferrofin_model::session::{
     ClientCapabilities, GeneralCommand, MessageCommand, PlayMethod, PlayRequest,
-    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateRequest,
+    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateCommand, PlaystateRequest,
     SessionMessageType, SessionUserInfo, TranscodingInfo,
 };
 use ferrofin_traits::error::ServiceError;
@@ -2052,6 +2052,53 @@ async fn send_playstate_command_parses_path_enum() {
         .clone()
         .expect("playstate");
     assert_eq!(ps.seek_position_ticks, Some(5));
+}
+
+/// `[FromRoute, Required] PlaystateCommand command` binds as `EnumConverter`
+/// converts it, a name in any case or a defined number, and
+/// `EnumTypeModelBinder` refuses a number no member has (measured on Jellyfin
+/// 12.4: `stop` and `0` bind, `99` is "invalid", `Nope` "not valid").
+#[tokio::test]
+async fn the_playstate_route_command_binds_like_jellyfin() {
+    for (command, bound) in [
+        ("stop", PlaystateCommand::Stop),
+        ("0", PlaystateCommand::Stop),
+        ("%20playpause%20", PlaystateCommand::PlayPause),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().playstate.clone();
+        assert_eq!(sent.map(|p| p.command), Some(bound), "{uri}");
+    }
+    for (command, complaint) in [
+        ("99", r#"The value \u002799\u0027 is invalid."#),
+        ("Nope", r#"The value \u0027Nope\u0027 is not valid."#),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, body) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(&format!(r#""errors":{{"command":["{complaint}"]}}"#)),
+            "{uri}: {body}"
+        );
+        assert!(sessions.calls.lock().unwrap().playstate.is_none(), "{uri}");
+    }
 }
 
 #[tokio::test]

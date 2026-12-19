@@ -246,19 +246,26 @@ async fn send_playstate_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, PlaystateCommand)>,
+    Path((_, command)): Path<(String, String)>,
     Query(query): Query<PlaystateQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, Response> {
     let request = PlaystateRequest {
-        command,
+        command: bind_route_enum(
+            &command,
+            "command",
+            <PlaystateCommand as serde::Deserialize>::deserialize,
+        )?,
         controlling_user_id: query.controlling_user_id,
         seek_position_ticks: query.seek_position_ticks,
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = controlling_session_id(&state, &auth)
+        .await
+        .map_err(IntoResponse::into_response)?;
     state
         .sessions
         .send_playstate_command(&controlling_id, &session_id, &request)
-        .await?;
+        .await
+        .map_err(|error| ApiError::from(error).into_response())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
