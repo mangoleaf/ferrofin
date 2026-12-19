@@ -116,7 +116,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   configuration. NVENC is verified on real hardware; VAAPI and QSV are verified against
   the upstream argument shapes (except QSV's HLS keyframes, forced as IDR frames like
   NVENC's) but **have not yet been run on an Intel or AMD GPU**.
-  **AMF, VideoToolbox, RKMPP and V4L2M2M are not supported** — see the note in
+  **VideoToolbox** supports decoding on macOS with a compatible FFmpeg build.
+  Frames return to system memory for scaling, tone mapping, subtitle burn-in and
+  software encoding. AV1 stays in software pending a hardware capability probe.
+  Tested on an Apple M4 with H.264 8-bit and HEVC 10-bit input.
+  **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device
     path into the `-init_hw_device` string unquoted, so a path with a space or quote breaks
