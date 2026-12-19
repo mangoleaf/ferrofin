@@ -188,7 +188,9 @@ struct EpisodeVisualization {
     name: String,
 }
 
-/// Query for `POST /MediaSegmentsApi/{itemId}` (`[Required] string providerId`).
+/// Query for `POST /MediaSegmentsApi/{itemId}` (`[Required] string providerId`),
+/// which the binder requires (`query/required.json`).
+#[allow(dead_code)] // Only the binder reads it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateSegmentQuery {
@@ -517,17 +519,15 @@ async fn segment_editor_metadata(
 /// or failed, a segment already there answering as added. `NotFound()` for an
 /// item that is not an episode or movie; `400` for bounds that are not ticks
 /// from 0 with the end after the start, then for a type without a mode. The
-/// `providerId` query is `[Required]` (400 when absent) but not used.
+/// `providerId` query is `[Required]` (the binder's 400 when absent) but not
+/// used.
 async fn create_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-    Query(query): Query<CreateSegmentQuery>,
+    Query(_query): Query<CreateSegmentQuery>,
     JsonBody(segment): JsonBody<ImageSegmentInput>,
 ) -> Result<Response, ApiError> {
-    if query.provider_id.is_none() {
-        return Err(ApiError::BadRequest("providerId is required".to_owned()));
-    }
     let item = supported_item(&state, item_id).await?;
     if !valid_ticks(segment.start_ticks, segment.end_ticks) {
         return Ok(message(
@@ -561,17 +561,14 @@ async fn create_segment(
     Ok(answer(changed, ok, ok))
 }
 
-/// Query for `DELETE /MediaSegmentsApi/{segmentId}` (both `[Required]`).
+/// Query for `DELETE /MediaSegmentsApi/{segmentId}`: both `[Required]`, so the
+/// binder refuses an absent or blank one (`query/required.json`).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeleteSegmentQuery {
-    #[serde(
-        default,
-        deserialize_with = "crate::handlers::query_parse::empty_as_none_uuid"
-    )]
-    item_id: Option<Uuid>,
-    #[serde(default, rename = "type")]
-    type_: Option<String>,
+    item_id: DotnetGuid,
+    #[serde(rename = "type")]
+    type_: String,
 }
 
 /// A delete's `400` for a segment of another type than the requested one
@@ -635,13 +632,11 @@ async fn delete_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(segment_id)): Path<DotnetGuid>,
-    Query(query): Query<DeleteSegmentQuery>,
+    Query(DeleteSegmentQuery {
+        item_id: DotnetGuid(item_id),
+        type_,
+    }): Query<DeleteSegmentQuery>,
 ) -> Result<Response, ApiError> {
-    let (Some(item_id), Some(type_)) = (query.item_id, query.type_) else {
-        return Err(ApiError::BadRequest(
-            "itemId and type are required".to_owned(),
-        ));
-    };
     let expected = match type_.to_ascii_lowercase().as_str() {
         "intro" => MediaSegmentType::Intro,
         "recap" => MediaSegmentType::Recap,
