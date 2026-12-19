@@ -496,7 +496,10 @@ pub(crate) fn bind_route_enum<T>(
             Err(_) => "is not valid",
         }
     };
-    Err(ProblemDetails::member_validation(name, format!("The value '{raw}' {complaint}.")).traced())
+    Err(ProblemDetails::member_validation(
+        name,
+        format!("The value '{raw}' {complaint}."),
+    ))
 }
 
 #[cfg(test)]
@@ -528,10 +531,15 @@ pub(crate) mod tests {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .expect("body");
+            // Byte for byte but for the `traceId`'s value, which both carry.
             let expected = super::ProblemDetails::member_validation("command", complaint).to_json();
+            let document = |json: &str| {
+                json.rsplit_once(r#","traceId":"#)
+                    .map(|(document, _)| document.to_owned())
+            };
             let body = std::str::from_utf8(&body).expect("utf-8");
-            let (document, _) = body.rsplit_once(r#","traceId":"#).expect(body);
-            assert_eq!(format!("{document}}}"), expected, "{raw}");
+            assert!(document(body).is_some(), "{raw}: {body}");
+            assert_eq!(document(body), document(&expected), "{raw}");
         }
     }
 
