@@ -275,8 +275,8 @@ pub struct EditPlan {
     pub outcome: EditOutcome,
     /// What it does to the rows.
     pub change: SegmentChange,
-    /// The modes whose analysis it reopens: the item leaves their analysed
-    /// lists (`ClearItemAnalysisCoreAsync`).
+    /// The modes whose analysis it reopens: the item's records of them go
+    /// (`ClearItemAnalysisCoreAsync`).
     pub reopen: Vec<AnalysisMode>,
     /// A restored tombstone's mode and the hash it was analysed under, so the
     /// item can be counted analysed again (`RestoreSegmentCoreAsync`).
