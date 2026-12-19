@@ -558,6 +558,31 @@ pub(crate) mod tests {
             )
             .contains(&"enableRedirection".to_owned())
         );
+        // A ported plugin's members, from its controller and its own enums
+        // (gl-2161): upstream's `{segmentId}` is the router's `{itemId}`.
+        let editor_delete = "/MediaSegmentsApi/{itemId}";
+        for table in [&super::NON_NULLABLE, &super::REQUIRED] {
+            assert_eq!(
+                super::lookup(table, &Method::DELETE, editor_delete),
+                ["itemId", "type"]
+            );
+            assert_eq!(
+                super::lookup(table, &Method::POST, editor_delete),
+                ["providerId"]
+            );
+        }
+        assert_eq!(
+            super::lookup(
+                &super::NON_NULLABLE,
+                &Method::POST,
+                "/Intros/EraseTimestamps"
+            ),
+            ["eraseCache", "eraseTombstones", "mode"]
+        );
+        assert_eq!(
+            super::required_members(&Method::POST, "/Intros/EraseTimestamps"),
+            &[] as &[String]
+        );
         // A nullable member is never listed; an unknown route has none.
         assert!(
             !super::lookup(&super::NON_NULLABLE, &Method::GET, "/Items")

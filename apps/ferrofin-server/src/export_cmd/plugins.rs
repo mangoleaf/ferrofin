@@ -26,6 +26,7 @@ use ferrofin_core::config_export::{
     ConfigExport, PLUGIN_CONFIGURATIONS, PluginDocument, export_plugin,
 };
 use ferrofin_core::plugin_config_adoption::AdoptedDocument;
+use ferrofin_core::plugin_manager::round_stored_fractions;
 use ferrofin_db::export::{IdentityLink, PathRewrite};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -461,6 +462,9 @@ pub(super) struct PluginsExport {
     /// LDAP-Auth's settings that name a file outside every directory the
     /// export moves, written as they are.
     pub(super) host_paths: Vec<&'static str>,
+    /// The whole-number settings holding a fraction, written rounded, as
+    /// `(plugin name, setting)` (`round_stored_fractions`).
+    pub(super) rounded: Vec<(String, String)>,
 }
 
 /// Exports the settings of `config`'s plugins with a counterpart, with
@@ -490,9 +494,14 @@ pub(super) async fn export(
         let mut settings = defaults.clone();
         let mut holds = match tokio::fs::read(&stored).await {
             // The server's own reading of a saved document
-            // (`FerrofinPluginManager::get_plugin_configuration`).
+            // (`FerrofinPluginManager::get_plugin_configuration`), a fraction
+            // in an `int` setting rounded: `XmlSerializer` cannot read one,
+            // and the plugin would reset all of its settings (gl-2163).
             Ok(bytes) => {
-                if let Ok(Value::Object(saved)) = serde_json::from_slice(&bytes) {
+                if let Ok(Value::Object(mut saved)) = serde_json::from_slice(&bytes) {
+                    for setting in round_stored_fractions(&defaults, &mut saved) {
+                        export.rounded.push((name.clone(), setting));
+                    }
                     settings.extend(saved);
                 }
                 true
@@ -976,6 +985,56 @@ mod tests {
             export.files.not_exported.is_empty(),
             "{:?}",
             export.files.not_exported
+        );
+    }
+
+    /// A fraction v1.6.0 or v1.6.1 saved for an Intro Skipper offset, an `int`
+    /// that `XmlSerializer` cannot read a fraction into, is written rounded to
+    /// the nearest whole number, halves away from zero, and reported by name
+    /// (gl-2163); the other settings are written as saved.
+    #[tokio::test]
+    async fn intro_skipper_fractional_offsets_are_written_rounded() {
+        use ferrofin_extensions::intro_skipper::EXTENSION_ID;
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "IntroStartOffset": 1.5,
+            "IntroEndOffset": 0.5,
+            "MaximumIntroDuration": 90,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/IntroSkipper.xml"))
+            .expect("written");
+        let written = members(&file.contents);
+        assert_eq!(written["IntroStartOffset"], "2");
+        assert_eq!(written["IntroEndOffset"], "1");
+        assert_eq!(written["MaximumIntroDuration"], "90");
+        let rounded: Vec<(&str, &str)> = export
+            .rounded
+            .iter()
+            .map(|(plugin, setting)| (plugin.as_str(), setting.as_str()))
+            .collect();
+        assert_eq!(
+            rounded,
+            [
+                ("Intro Skipper", "IntroEndOffset"),
+                ("Intro Skipper", "IntroStartOffset")
+            ]
         );
     }
 

@@ -485,7 +485,9 @@ Jellyfin's shared keys. The settings below are optional overrides or additions.
 TMDB's `TmdbApiKey` plugin setting overrides its shared key. OpenSubtitles uses
 Jellyfin's shared application key with the username/password configured in its
 plugin settings; its `ApiKey` field is an optional override, which the plugin's settings
-page does not show (set it with `POST /Plugins/{id}/Configuration`). The shared key does
+page does not show (set it with `POST /Plugins/{id}/Configuration`). The key goes with
+every request to OpenSubtitles, as the plugin sends it: the one-time download link and
+every redirect from it included, whatever host the API names there. The shared key does
 not replace the account needed for subtitle downloads and for the subtitle
 searches a scan or the scheduled task makes.
 
