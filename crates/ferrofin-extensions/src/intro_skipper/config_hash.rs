@@ -122,7 +122,7 @@ pub(super) fn analysis(
     ffmpeg_valid: bool,
     season: &SeasonInputs,
 ) -> String {
-    let conventional = mode_hash(c, (mode, action), ffmpeg_valid, season, false);
+    let conventional = conventional(c, mode, action, ffmpeg_valid, season);
     if c.active_subtitle_pattern(mode, season.subtitle_detection(mode))
         .is_none()
     {
@@ -132,6 +132,33 @@ pub(super) fn analysis(
         "{SUBTITLE_HASH_PREFIX}{conventional}:{}",
         mode_hash(c, (mode, action), ffmpeg_valid, season, true)
     )
+}
+
+/// `ConfigHasher.Analysis(…, includeSubtitleSettings: false)`: the hash
+/// without the subtitle settings, which a compound hash carries first.
+#[must_use]
+pub(super) fn conventional(
+    c: &IntroSkipperConfig,
+    mode: AnalysisMode,
+    action: AnalyzerAction,
+    ffmpeg_valid: bool,
+    season: &SeasonInputs,
+) -> String {
+    mode_hash(c, (mode, action), ffmpeg_valid, season, false)
+}
+
+/// `ConfigHasher.IsSubtitleOnlyHashChange`: whether a `stored` Recap or
+/// Preview hash has the `conventional` analyzer inputs of the current
+/// configuration, so only the subtitle settings changed: it is that hash
+/// itself (subtitle detection was off), or a compound hash whose first part
+/// it is.
+#[must_use]
+pub(super) fn is_subtitle_only_hash_change(stored: &str, conventional: &str) -> bool {
+    stored == conventional
+        || stored
+            .strip_prefix(SUBTITLE_HASH_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(first, _)| !first.is_empty() && first == conventional)
 }
 
 /// One `ConfigHasher.Analysis` input string's hash, with the subtitle
@@ -1519,5 +1546,89 @@ mod tests {
         let with = analysis(&c, mode, AnalyzerAction::Default, true, &season);
         let without = analysis(&c, mode, AnalyzerAction::Default, false, &season);
         assert_eq!(with != without, changes);
+    }
+
+    /// `TestAnalysisConfigHash`'s `IsSubtitleOnlyHashChange` asserts (`7a9b3b7`):
+    /// a season's detection override turned on changes only the subtitle
+    /// part, so its compound hash still names the default conventional one
+    /// (pinned above); and the hash itself, stored while detection was off.
+    #[test]
+    fn a_subtitle_settings_change_is_told_from_any_other() {
+        let c = IntroSkipperConfig::default();
+        let on = SeasonInputs {
+            subtitle_recap_detection: Some(true),
+            subtitle_preview_detection: Some(true),
+            ..SeasonInputs::default()
+        };
+        for (mode, conventional_pin) in [
+            (AnalysisMode::Recap, "08433AEBD32EA7D7"),
+            (AnalysisMode::Preview, "67A1CC243071C31B"),
+        ] {
+            let current = conventional(&c, mode, AnalyzerAction::Default, true, &on);
+            assert_eq!(current, conventional_pin);
+            let enabled = analysis(&c, mode, AnalyzerAction::Default, true, &on);
+            assert!(
+                is_subtitle_only_hash_change(&enabled, &current),
+                "{enabled}"
+            );
+            assert!(is_subtitle_only_hash_change(&current, &current));
+            // Another conventional setting.
+            let other = IntroSkipperConfig {
+                full_length_chapters: true,
+                ..IntroSkipperConfig::default()
+            };
+            let other = conventional(&other, mode, AnalyzerAction::Default, true, &on);
+            assert!(!is_subtitle_only_hash_change(&enabled, &other));
+            assert!(!is_subtitle_only_hash_change(&current, &other));
+        }
+        // Not a compound hash, or one without its first part.
+        assert!(!is_subtitle_only_hash_change(
+            "08433AEBD32EA7D7X",
+            "08433AEBD32EA7D7"
+        ));
+        assert!(!is_subtitle_only_hash_change(
+            "subtitle-v1::5CC5D34653F82097",
+            ""
+        ));
+        assert!(!is_subtitle_only_hash_change(
+            "subtitle-v1:08433AEBD32EA7D7",
+            "08433AEBD32EA7D7"
+        ));
+    }
+
+    /// `ChapterSourceSwitch_IsNotASubtitleOnlyChange`: the chapter source
+    /// sits in the conventional part of a compound hash, and a switch reruns
+    /// the chapter analyzer first, which a subtitle-only rerun would skip.
+    #[rstest::rstest]
+    #[case(AnalysisMode::Recap, false)]
+    #[case(AnalysisMode::Recap, true)]
+    #[case(AnalysisMode::Preview, false)]
+    #[case(AnalysisMode::Preview, true)]
+    fn a_chapter_source_switch_is_not_a_subtitle_only_change(
+        #[case] mode: AnalysisMode,
+        #[case] embedded_before: bool,
+    ) {
+        let config = |embedded| IntroSkipperConfig {
+            enable_subtitle_recap_detection: true,
+            enable_subtitle_preview_detection: true,
+            use_embedded_chapters_for_analysis: embedded,
+            ..IntroSkipperConfig::default()
+        };
+        let season = SeasonInputs::default();
+        let stored = analysis(
+            &config(embedded_before),
+            mode,
+            AnalyzerAction::Default,
+            true,
+            &season,
+        );
+        let current = conventional(
+            &config(!embedded_before),
+            mode,
+            AnalyzerAction::Default,
+            true,
+            &season,
+        );
+        assert!(!is_subtitle_only_hash_change(&stored, &current));
     }
 }

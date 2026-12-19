@@ -243,7 +243,8 @@ impl GuardedHttp {
 
     /// [`send`](Self::send), each request (the first and every redirect's)
     /// sent by `send` instead of through the origin's limiter: an
-    /// OpenSubtitles download link goes through that provider's own policy.
+    /// OpenSubtitles download link goes through that provider's own policy,
+    /// with its `Api-Key` (gl-2132).
     pub(crate) async fn send_with<Fut>(
         &self,
         url: &str,

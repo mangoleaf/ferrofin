@@ -21,6 +21,18 @@ pub const TICKS_PER_SECOND_F64: f64 = 10_000_000.0;
 /// `DateTime.UnixEpoch.Ticks`: ticks from `0001-01-01` to `1970-01-01`.
 pub const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 
+/// `DateTime.UtcTicks` at `time`: 100 ns units since 0001-01-01. A time
+/// before the Unix epoch reads as the epoch.
+#[must_use]
+pub fn from_system_time(time: std::time::SystemTime) -> i64 {
+    let since_epoch = time
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    // A tick is 100 ns.
+    let since_epoch = i64::try_from(since_epoch.as_nanos() / 100).unwrap_or(i64::MAX);
+    UNIX_EPOCH_TICKS.saturating_add(since_epoch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,5 +48,22 @@ mod tests {
         assert!((TICKS_PER_SECOND_F64 - f64::from(per_second)).abs() < f64::EPSILON);
         // 719_162 days from 0001-01-01 to 1970-01-01.
         assert_eq!(UNIX_EPOCH_TICKS, 719_162 * TICKS_PER_DAY);
+    }
+
+    #[test]
+    fn system_times_are_dotnets_utc_ticks() {
+        use std::time::{Duration, SystemTime};
+        assert_eq!(
+            from_system_time(SystemTime::UNIX_EPOCH),
+            621_355_968_000_000_000
+        );
+        // `new DateTime(2000, 1, 1).Ticks`: 10,957 days after the Unix epoch.
+        let y2k = SystemTime::UNIX_EPOCH + Duration::from_hours(10_957 * 24);
+        assert_eq!(from_system_time(y2k), 630_822_816_000_000_000);
+        // A tick is 100 ns; the rest is dropped.
+        assert_eq!(
+            from_system_time(y2k + Duration::from_nanos(199)),
+            630_822_816_000_000_001
+        );
     }
 }

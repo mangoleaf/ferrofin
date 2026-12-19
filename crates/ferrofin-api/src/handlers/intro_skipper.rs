@@ -40,8 +40,8 @@ use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource,
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    self as intro_store, DisplayedSeason, EditOutcome, EditorSegment, ItemRows, SeasonOverrides,
-    SegmentEdit, SupportBundleHost,
+    self as intro_store, DisplayedSeason, EditOutcome, EditorSegment, ItemRows, PublishedDelete,
+    SeasonOverrides, SegmentEdit, SupportBundleHost,
 };
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 use serde::{Deserialize, Serialize};
@@ -188,7 +188,9 @@ struct EpisodeVisualization {
     name: String,
 }
 
-/// Query for `POST /MediaSegmentsApi/{itemId}` (`[Required] string providerId`).
+/// Query for `POST /MediaSegmentsApi/{itemId}` (`[Required] string providerId`),
+/// which the binder requires (`query/required.json`).
+#[allow(dead_code)] // Only the binder reads it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateSegmentQuery {
@@ -517,17 +519,15 @@ async fn segment_editor_metadata(
 /// or failed, a segment already there answering as added. `NotFound()` for an
 /// item that is not an episode or movie; `400` for bounds that are not ticks
 /// from 0 with the end after the start, then for a type without a mode. The
-/// `providerId` query is `[Required]` (400 when absent) but not used.
+/// `providerId` query is `[Required]` (the binder's 400 when absent) but not
+/// used.
 async fn create_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-    Query(query): Query<CreateSegmentQuery>,
+    Query(_query): Query<CreateSegmentQuery>,
     JsonBody(segment): JsonBody<ImageSegmentInput>,
 ) -> Result<Response, ApiError> {
-    if query.provider_id.is_none() {
-        return Err(ApiError::BadRequest("providerId is required".to_owned()));
-    }
     let item = supported_item(&state, item_id).await?;
     if !valid_ticks(segment.start_ticks, segment.end_ticks) {
         return Ok(message(
@@ -561,17 +561,14 @@ async fn create_segment(
     Ok(answer(changed, ok, ok))
 }
 
-/// Query for `DELETE /MediaSegmentsApi/{segmentId}` (both `[Required]`).
+/// Query for `DELETE /MediaSegmentsApi/{segmentId}`: both `[Required]`, so the
+/// binder refuses an absent or blank one (`query/required.json`).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeleteSegmentQuery {
-    #[serde(
-        default,
-        deserialize_with = "crate::handlers::query_parse::empty_as_none_uuid"
-    )]
-    item_id: Option<Uuid>,
-    #[serde(default, rename = "type")]
-    type_: Option<String>,
+    item_id: DotnetGuid,
+    #[serde(rename = "type")]
+    type_: String,
 }
 
 /// A delete's `400` for a segment of another type than the requested one
@@ -623,30 +620,29 @@ static EDITOR_DELETES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// segment shares, is deleted as the plural delete deletes it, a tombstone
 /// answering as deleted; `400` when it is of another type. Otherwise the
 /// target is the item's published segment under the id: `404` when there is
-/// none (nothing changes), `400` when it is of another type. Another
-/// provider's is deleted on its own: it says nothing about the plugin's
-/// segments or analysis (12.0, `8d2b7a5`). The plugin's own, published under
-/// an older id, takes its segment with it ([`SegmentEdit::DeletePublished`])
-/// and leaves `MediaSegments` when the item is published; one whose delete is
-/// already waiting for that publish answers as deleted. `200`, or `202` while
+/// none (nothing changes) and no delete of it is journaled, `400` when it is
+/// of another type. Its delete is journaled ([`SegmentEdit::DeletePublished`])
+/// and applied when the item is published: another provider's takes nothing
+/// else, as it says nothing about the plugin's segments or analysis (12.0,
+/// `8d2b7a5`); the plugin's own, published under an older id, takes its
+/// segment with it. One whose delete is already journaled answers as deleted
+/// and takes nothing more, also after a restart. `200`, or `202` while
 /// publishing is skipped or failed.
 async fn delete_segment(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Path(DotnetGuid(segment_id)): Path<DotnetGuid>,
-    Query(query): Query<DeleteSegmentQuery>,
+    Query(DeleteSegmentQuery {
+        item_id: DotnetGuid(item_id),
+        type_,
+    }): Query<DeleteSegmentQuery>,
 ) -> Result<Response, ApiError> {
-    let (Some(item_id), Some(type_)) = (query.item_id, query.type_) else {
-        return Err(ApiError::BadRequest(
-            "itemId and type are required".to_owned(),
-        ));
-    };
-    let (mode, expected) = match type_.to_ascii_lowercase().as_str() {
-        "intro" => (AnalysisMode::Introduction, MediaSegmentType::Intro),
-        "recap" => (AnalysisMode::Recap, MediaSegmentType::Recap),
-        "preview" => (AnalysisMode::Preview, MediaSegmentType::Preview),
-        "outro" | "credits" => (AnalysisMode::Credits, MediaSegmentType::Outro),
-        "commercial" => (AnalysisMode::Commercial, MediaSegmentType::Commercial),
+    let expected = match type_.to_ascii_lowercase().as_str() {
+        "intro" => MediaSegmentType::Intro,
+        "recap" => MediaSegmentType::Recap,
+        "preview" => MediaSegmentType::Preview,
+        "outro" | "credits" => MediaSegmentType::Outro,
+        "commercial" => MediaSegmentType::Commercial,
         _ => {
             return Ok(message(
                 StatusCode::BAD_REQUEST,
@@ -659,12 +655,8 @@ async fn delete_segment(
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let _one_at_a_time = EDITOR_DELETES.lock().await;
-    if let Some(row) = state
-        .intro_skipper
-        .item_rows(item_id)
-        .await?
-        .find(segment_id)
-    {
+    let rows = state.intro_skipper.item_rows(item_id).await?;
+    if let Some(row) = rows.find(segment_id) {
         let Some(actual) = intro_store::segment_type(row.segment.mode) else {
             return Err(ApiError::Problem(ProblemStatus::NotFound));
         };
@@ -673,8 +665,6 @@ async fn delete_segment(
         }
         return delete_by(&state, item_id, &SegmentEdit::Delete { id: segment_id }).await;
     }
-    // `ExternalSegmentNotFound`, and `ExternalItemMismatch` for another
-    // item's segment: `404`.
     let Some(target) = state
         .media_segments
         .get_segments(item_id, None, false)
@@ -682,32 +672,44 @@ async fn delete_segment(
         .into_iter()
         .find(|s| s.id == segment_id)
     else {
-        return Err(ApiError::Problem(ProblemStatus::NotFound));
+        // Gone already, by its journaled delete while the item's publish
+        // waits: answered by that delete (`Ignored`). Else
+        // `ExternalSegmentNotFound`, and `ExternalItemMismatch` for another
+        // item's segment: `404`.
+        return match rows
+            .unpublished
+            .iter()
+            .find(|d| d.id == segment_id && d.kind == expected)
+        {
+            Some(&segment) => {
+                let edit = SegmentEdit::DeletePublished {
+                    segment,
+                    own: false,
+                };
+                delete_by(&state, item_id, &edit).await
+            }
+            None => Err(ApiError::Problem(ProblemStatus::NotFound)),
+        };
     };
     if target.type_ != expected {
         return Ok(type_mismatch(segment_id, target.type_, expected));
     }
-    if !state
+    let own = state
         .media_segments
         .get_producer_segments(item_id, &intro_store::provider_id())
         .await?
         .iter()
-        .any(|s| s.id == segment_id)
-    {
-        state.media_segments.delete_segment(segment_id).await?;
-        return Ok(StatusCode::OK.into_response());
-    }
-    let (start, end) = (target.start_ticks, target.end_ticks);
-    if intro_store::is_unpublished_delete(item_id, mode, start, end) {
-        // `Ignored`: published again, and answered as applied whatever that
-        // publish does.
-        project(&state, item_id).await;
-        return Ok(StatusCode::OK.into_response());
-    }
+        .any(|s| s.id == segment_id);
+    let segment = PublishedDelete {
+        id: segment_id,
+        kind: target.type_,
+        start: target.start_ticks,
+        end: target.end_ticks,
+    };
     delete_by(
         &state,
         item_id,
-        &SegmentEdit::DeletePublished { mode, start, end },
+        &SegmentEdit::DeletePublished { segment, own },
     )
     .await
 }
@@ -719,10 +721,11 @@ async fn delete_segment(
 //
 // Every change goes through `IntroSkipperStore::change_segments`, which works
 // it out (`intro_store::plan_edit`) from the item's rows in the transaction
-// that applies it, as 12.0's `SegmentChange.ApplyAsync` does. Then the item is
-// published at once (12.0's immediate projection); there is no journal here,
-// so a publish skipped while `UpdateMediaSegments` is off, or failed, waits for
-// the next refresh of the item (a Media Segment Scan publishes every item).
+// that applies it and journals the item's publish, as 12.0's
+// `SegmentChange.ApplyAsync` does. Then the item is published at once (12.0's
+// immediate projection); a publish skipped while `UpdateMediaSegments` is off,
+// or failed, stays journaled for the extension's projection worker
+// (`IntroSkipperAnalysis::run_projections`).
 
 /// A segment as the plural segments API shows it (12.0's `SegmentDto`):
 /// seconds, and the mode and source by name.
@@ -913,8 +916,8 @@ enum Projection {
 }
 
 /// Publishes the item after a change (12.0's immediate projection): skipped
-/// while `UpdateMediaSegments` is off; a failure is logged and leaves it
-/// pending.
+/// while `UpdateMediaSegments` is off; pending when it fails (logged, and
+/// tried again after a backoff) or newer work keeps the item behind.
 async fn project(state: &AppState, item_id: Uuid) -> Projection {
     if !state
         .intro_skipper_analysis
@@ -931,9 +934,10 @@ async fn project(state: &AppState, item_id: Uuid) -> Projection {
     )
     .await
     {
-        Ok(()) => Projection::Applied,
+        Ok(true) => Projection::Applied,
+        Ok(false) => Projection::Pending,
         Err(err) => {
-            tracing::warn!(%err, %item_id, "intro skipper: publishing an edited item failed; its next refresh publishes it");
+            tracing::warn!(%err, %item_id, "intro skipper: publishing an edited item failed; it is tried again");
             Projection::Pending
         }
     }
@@ -1010,29 +1014,6 @@ async fn apply_edit(
     } else {
         project(state, item_id).await
     };
-    // A deleted segment stays published until the item is: remember it, as
-    // 12.0 journals the published row's delete.
-    if projection != Projection::Applied
-        && let EditOutcome::Changed(rows) = &plan.outcome
-    {
-        match edit {
-            SegmentEdit::Delete { .. } => {
-                for row in rows {
-                    let s = &row.segment;
-                    intro_store::note_unpublished_delete(
-                        item_id,
-                        s.mode,
-                        intro_store::ticks(s.start),
-                        intro_store::ticks(s.end),
-                    );
-                }
-            }
-            SegmentEdit::DeletePublished { mode, start, end } => {
-                intro_store::note_unpublished_delete(item_id, *mode, *start, *end);
-            }
-            _ => {}
-        }
-    }
     Ok(Some(ChangeResult {
         outcome: plan.outcome,
         projection,
@@ -1812,7 +1793,7 @@ async fn erase_items(
 ) -> Result<(), ApiError> {
     state
         .intro_skipper
-        .forget_items(ids, query.erase_tombstones != Some(false))
+        .forget_items(ids, query.erase_tombstones != Some(false), true)
         .await?;
     if query.erase_cache == Some(true) {
         state

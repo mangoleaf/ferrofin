@@ -53,6 +53,7 @@ mod keyframe_analyzer;
 mod keyframe_scan;
 mod platform;
 mod preview_deriver;
+mod projection;
 mod queue;
 mod scheduler;
 mod subtitle_analyzer;
@@ -432,6 +433,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         DetectSegmentsTask::plugin_configuration_changed(self, plugin_id).await;
     }
 
+    async fn run_projections(&self) {
+        DetectSegmentsTask::run_projections(self).await;
+    }
+
     async fn settings(&self) -> IntroSkipperSettings {
         let config = self.load_config().await;
         IntroSkipperSettings {
@@ -495,7 +500,10 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         }
         // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
         // out of every season's analysed lists, together.
-        let removed_segments = self.actions.forget_items(&ids, erase_tombstones).await?;
+        let removed_segments = self
+            .actions
+            .forget_items(&ids, erase_tombstones, true)
+            .await?;
         let removed_cache_entries = self.erase_cache_files(Some(&ids), None).await?;
         if config.update_media_segments {
             for &item_id in &ids {
@@ -1605,7 +1613,7 @@ impl DetectSegmentsTask {
         };
         // 12.0's `EraseItemsAsync`: user segments stay (PR 1091); what a
         // user deleted may be found again (`eraseTombstones: true`).
-        self.actions.forget_items(&ids, true).await?;
+        self.actions.forget_items(&ids, true, true).await?;
         if let Err(err) = self.erase_cache_files(Some(&ids), None).await {
             tracing::warn!(%err, %season_id, "intro skipper: could not erase the season's cache");
         }
@@ -1649,7 +1657,8 @@ impl DetectSegmentsTask {
             let removed = self.erase_cache_files(Some(&[item_id]), None).await?;
             // The item still exists: what a user deleted stays deleted
             // (`CleanupExtractedData`, `eraseTombstones: false`).
-            self.actions.forget_items(&[item_id], false).await?;
+            // Its scan clears the item's published rows (`delete_segments`).
+            self.actions.forget_items(&[item_id], false, false).await?;
             Ok::<_, ServiceError>(removed)
         };
         let removed = self.runtime.analyses.change(&item_id, forget).await?;
@@ -2749,6 +2758,54 @@ mod tests {
             .get_segments(id, Some(&[MediaSegmentType::Intro]), false)
             .await
             .expect("segments")
+    }
+
+    /// 12.0's `SegmentChange` worker (`StartupRecovery_AppliesPendingWorkIgnoringBackoff`,
+    /// `DisabledProjection_IsSkippedThenAppliedOnEnable`): a start publishes
+    /// every journaled item, whatever its backoff; a poll only the due ones;
+    /// nothing is published, nor a failure recorded, while
+    /// `UpdateMediaSegments` is off or the plugin is disabled.
+    #[rstest::rstest]
+    #[case::publishing_on(true, "{}", true)]
+    #[case::publishing_off(true, r#"{"UpdateMediaSegments":false}"#, false)]
+    #[case::plugin_disabled(false, "{}", false)]
+    #[tokio::test]
+    async fn the_projection_worker_publishes_journaled_work(
+        #[case] plugin_enabled: bool,
+        #[case] config: &str,
+        #[case] publishes: bool,
+    ) {
+        let h = harness(&TWO_EPISODES, plugin_enabled, config, false).await;
+        h.actions
+            .update_timestamp(ferrofin_traits::intro_skipper::StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Introduction,
+                start: 0.0,
+                end: 30.0,
+                is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
+                config_hash: String::new(),
+            })
+            .await
+            .expect("store");
+        let work = h.actions.projection_work(EP_A).await.unwrap().unwrap();
+        h.actions
+            .record_projection_failure(EP_A, work.version, i64::MAX, "down")
+            .await
+            .unwrap();
+        h.task.publish_journaled(Some(intro_store::now_ms())).await;
+        assert!(intros_of(&h.segments, EP_A).await.is_empty(), "not due");
+        h.task.publish_journaled(None).await;
+        assert_eq!(
+            intros_of(&h.segments, EP_A).await.len(),
+            usize::from(publishes)
+        );
+        let left = h.actions.projection_work(EP_A).await.unwrap();
+        if publishes {
+            assert_eq!(left, None);
+        } else {
+            assert_eq!(left.map(|w| w.attempts), Some(1), "no failure recorded");
+        }
     }
 
     #[tokio::test]
@@ -5330,6 +5387,116 @@ mod tests {
         assert!(!settings.update_media_segments);
     }
 
+    /// gl-2147 (12.0's `SubtitleOnly` and `SubtitleFileVersion`): with
+    /// subtitle recap detection on, a change of the subtitle pattern reruns
+    /// subtitle detection alone for every recorded episode, and a sidecar
+    /// added later reruns it for its episode only: no fingerprint is taken
+    /// again though the print cache is gone, and nothing but the subtitle
+    /// scans runs. The season records the new hash, and the sidecar's
+    /// version for its episode.
+    #[tokio::test]
+    async fn a_subtitle_change_reruns_subtitle_detection_alone() {
+        use ferrofin_model::intro_skipper::AnalyzerAction;
+        let settings = |pattern: &str| {
+            format!(
+                r#"{{"EnableSubtitleRecapDetection":true,"SubtitleRecapPattern":"{pattern}","ScanIntroduction":false,"ScanCredits":false,"ScanPreview":false,"ScanCommercial":false}}"#
+            )
+        };
+        let h = harness(&TWO_EPISODES, true, &settings("previously"), true).await;
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("first pass");
+        let prints = h.calls.load(Ordering::SeqCst);
+        assert!(prints > 0, "the recap chain fingerprinted");
+        let pass = |pattern: &str| {
+            let cache = tempfile::tempdir().expect("cache");
+            let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+                chromaprint: true,
+                ..crate::ffmpeg::FakeFfmpeg::default()
+            });
+            let task = DetectSegmentsTask {
+                plugins: Arc::new(FakePlugins {
+                    enabled: true,
+                    config: settings(pattern).into_bytes(),
+                }),
+                ffmpeg: Arc::clone(&ffmpeg) as _,
+                cache_dir: cache.path().join("introskipper").into(),
+                ..h.task.clone()
+            };
+            (task, ffmpeg, cache)
+        };
+        let scans = |ffmpeg: &crate::ffmpeg::FakeFfmpeg| -> Vec<(&'static str, String)> {
+            let log = ffmpeg.log.lock().expect("log");
+            log.iter().map(|call| (call.0, call.1.clone())).collect()
+        };
+        let path = |name: &str| h.cache.path().join("media").join(name);
+        let file = |name: &str| path(name).to_string_lossy().into_owned();
+        // A new pattern.
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.plugin_configuration_changed(EXTENSION_ID).await;
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("pattern pass");
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            prints,
+            "no fingerprint taken again"
+        );
+        let both: Vec<(&str, String)> = [file("s01e01.mkv"), file("s01e02.mkv")]
+            .into_iter()
+            .flat_map(|p| [("subtitle-streams", p.clone()), ("subtitles", p)])
+            .collect();
+        assert_eq!(scans(&ffmpeg), both);
+        let config = task.load_config().await;
+        let recap = config_hash::analysis(
+            &config,
+            WireMode::Recap,
+            AnalyzerAction::Default,
+            true,
+            &config_hash::SeasonInputs::default(),
+        );
+        let state = &h.actions.season_states(SEASON).await.expect("states")[&WireMode::Recap];
+        assert_eq!((state.episode_ids.len(), &state.config_hash), (2, &recap));
+        // A sidecar downloaded for the first episode.
+        std::fs::write(
+            path("s01e01.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        )
+        .expect("sidecar");
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("sidecar pass");
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            prints,
+            "no fingerprint taken again"
+        );
+        assert_eq!(
+            scans(&ffmpeg),
+            [
+                ("subtitle-streams", file("s01e01.mkv")),
+                ("subtitles", file("s01e01.mkv"))
+            ]
+        );
+        let state = &h.actions.season_states(SEASON).await.expect("states")[&WireMode::Recap];
+        assert_eq!(
+            state
+                .subtitle_file_versions
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [EP_A]
+        );
+        // Nothing changed since: the mode stays settled.
+        let (task, ffmpeg, _cache) = pass("recap");
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("settled pass");
+        assert_eq!(scans(&ffmpeg), Vec::<(&str, String)>::new());
+    }
+
     /// A detection pass keeps the settings of seasons outside its queue (a
     /// library taken out of analysis, say): only the clean task drops them.
     #[tokio::test]
@@ -7628,6 +7795,74 @@ mod tests {
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
         scan.execute(&TaskProgress::default()).await.expect("third");
         assert_eq!(h.calls.load(Ordering::SeqCst), again, "and only once");
+    }
+
+    /// gl-2164, owner decision of 2026-12-18: a changed file's prune
+    /// journals only an item that held a segment, as the scan itself clears
+    /// the item's published rows (`delete_segments`), every provider's, the
+    /// plugin's stale ones too. 12.0 journals every item its erase addresses,
+    /// so a publish brings each to what it serves; here a prune reaches the
+    /// same rows without one. An item keeping a user's segment is journaled,
+    /// and the worker publishes that segment back.
+    #[tokio::test]
+    async fn a_changed_files_prune_clears_its_published_rows_itself() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        register_provider(&h);
+        // EP_B: no stored segment, but a stale published row of the plugin's.
+        h.segments
+            .replace_producer_segments(
+                EP_B,
+                &intro_store::provider_id(),
+                None,
+                &[MediaSegmentDto {
+                    id: Uuid::from_u128(0x5a1e),
+                    item_id: EP_B,
+                    type_: MediaSegmentType::Intro,
+                    start_ticks: 0,
+                    end_ticks: 300_000_000,
+                }],
+            )
+            .await
+            .expect("stale row");
+        assert_eq!(intros_of(&h.segments, EP_B).await.len(), 1);
+        // EP_A: a user's intro, published.
+        h.actions
+            .update_timestamp(StoredSegment {
+                item_id: EP_A,
+                mode: WireMode::Introduction,
+                start: 10.0,
+                end: 40.0,
+                is_user_provided: true,
+                source: ferrofin_model::intro_skipper::SegmentSource::User,
+                config_hash: String::new(),
+            })
+            .await
+            .expect("user edit");
+        intro_store::refresh(h.actions.as_ref(), h.segments.as_ref(), EP_A)
+            .await
+            .expect("publish");
+
+        for id in [EP_A, EP_B] {
+            h.segments.delete_segments(id).await.expect("prune");
+            let left = h
+                .segments
+                .get_segments(id, None, false)
+                .await
+                .expect("rows");
+            assert_eq!(left, Vec::new(), "the scan clears {id}'s published rows");
+        }
+        assert_eq!(h.actions.projection_work(EP_B).await.unwrap(), None);
+        assert!(h.actions.projection_work(EP_A).await.unwrap().is_some());
+        h.task.publish_journaled(None).await;
+        let back = intros_of(&h.segments, EP_A).await;
+        assert_eq!(
+            back.iter()
+                .map(|s| (s.start_ticks, s.end_ticks))
+                .collect::<Vec<_>>(),
+            [(100_000_000, 400_000_000)],
+            "the user's intro is published back"
+        );
+        assert_eq!(intros_of(&h.segments, EP_B).await, Vec::new());
     }
 
     /// A fingerprinter whose first call notifies the first `Notify` and waits

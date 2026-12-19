@@ -12,9 +12,10 @@
 //! 12.0 keeps the row's.
 
 use ferrofin_model::intro_skipper::{AnalysisMode, SegmentSource};
+use ferrofin_model::media_segments::MediaSegmentType;
 use uuid::Uuid;
 
-use super::{SEGMENT_COMPARISON_EPSILON, StoredSegment};
+use super::{SEGMENT_COMPARISON_EPSILON, StoredSegment, segment_mode, segment_type};
 
 /// `TickConversions.TryFromSeconds`: seconds as 100 ns ticks, rounded to the
 /// nearest (ties to even, as `Math.Round`).
@@ -44,6 +45,39 @@ pub struct ItemRows {
     pub segments: Vec<StoredSegment>,
     /// The item's tombstones: analysed segments a user deleted.
     pub tombstones: Vec<StoredSegment>,
+    /// The deletes of its published segments journaled and not yet
+    /// published (12.0's `ProjectionExternalOperations` of the item).
+    pub unpublished: Vec<PublishedDelete>,
+}
+
+/// The journaled delete of one published media segment (12.0's
+/// `DbProjectionExternalOperation`): the item's next publish deletes the
+/// segment under `id` only while it still has this type and these bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedDelete {
+    /// The media segment's id.
+    pub id: Uuid,
+    /// Its type when the delete was decided.
+    pub kind: MediaSegmentType,
+    /// Its start, in ticks.
+    pub start: i64,
+    /// Its end, in ticks.
+    pub end: i64,
+}
+
+impl PublishedDelete {
+    /// The delete of a segment's published twin, which shares its id
+    /// ([`segment_id`]) and bounds; `None` for a mode without a media
+    /// segment type.
+    #[must_use]
+    pub fn of(segment: &StoredSegment) -> Option<Self> {
+        Some(Self {
+            id: segment_id(segment),
+            kind: segment_type(segment.mode)?,
+            start: ticks(segment.start),
+            end: ticks(segment.end),
+        })
+    }
 }
 
 /// A row as the editor routes show it (12.0's `SegmentValue`).
@@ -138,6 +172,13 @@ pub struct SegmentChange {
     pub drop_tombstones: Vec<StoredSegment>,
     /// Segments added.
     pub insert: Vec<StoredSegment>,
+    /// Published segments to delete at the item's next publish, journaled
+    /// with the change (12.0's `JournalExternalDeleteAsync`); one already
+    /// journaled is journaled once.
+    pub unpublish: Vec<PublishedDelete>,
+    /// Whether the item's publish is journaled with the change (12.0's
+    /// `EnqueueProjectionAsync`): its published segments are behind.
+    pub republish: bool,
 }
 
 /// One segment of a complete editor image (12.0's `UserSegmentInput`).
@@ -183,17 +224,17 @@ pub enum SegmentEdit {
         /// The segment.
         id: Uuid,
     },
-    /// Delete the segment behind one of the plugin's published segments that
-    /// no row's id names, as [`Self::Delete`] deletes it: its
-    /// [`counterpart`] (`EditorDeleteSegmentIntent`'s uncorrelated arm,
-    /// `DeleteExternalRowAsync`). None deletes nothing.
+    /// Delete a published segment that no row's id names, at the item's
+    /// next publish (`EditorDeleteSegmentIntent`'s uncorrelated arm,
+    /// `DeleteExternalRowAsync`). The plugin's own takes the segment behind
+    /// it, its [`counterpart`], as [`Self::Delete`] deletes it; another
+    /// provider's takes none. A delete of it already journaled changes
+    /// nothing (12.0's pending-operation guard).
     DeletePublished {
-        /// The published segment's mode.
-        mode: AnalysisMode,
-        /// Its start, in ticks.
-        start: i64,
-        /// Its end, in ticks.
-        end: i64,
+        /// The published segment.
+        segment: PublishedDelete,
+        /// Whether the plugin published it.
+        own: bool,
     },
     /// Bring a tombstone back (`RestoreSegmentIntent`).
     Restore {
@@ -389,7 +430,11 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
         } => update(rows, item_id, *id, *mode, (*start, *end)),
         SegmentEdit::Delete { id } => {
             if let Some(row) = rows.segments.iter().find(|s| segment_id(s) == *id) {
-                delete(row)
+                // Its published twin's delete is journaled with it, so a
+                // repeat while the publish waits answers by the guard.
+                let mut plan = delete(row);
+                plan.change.unpublish.extend(PublishedDelete::of(row));
+                plan
             } else if let Some(tombstone) = rows.tombstones.iter().find(|s| segment_id(s) == *id) {
                 EditPlan::new(
                     EditOutcome::Unchanged(vec![EditorSegment::tombstone(tombstone.clone())]),
@@ -399,11 +444,20 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
                 EditPlan::new(EditOutcome::Missing, change)
             }
         }
-        SegmentEdit::DeletePublished { mode, start, end } => {
-            counterpart(&rows.segments, *mode, *start, *end).map_or_else(
-                || EditPlan::new(EditOutcome::Changed(Vec::new()), change),
-                delete,
-            )
+        SegmentEdit::DeletePublished { segment, own } => {
+            if rows.unpublished.contains(segment) {
+                EditPlan::new(EditOutcome::Unchanged(Vec::new()), change)
+            } else {
+                let mine = segment_mode(segment.kind)
+                    .filter(|_| *own)
+                    .and_then(|mode| counterpart(&rows.segments, mode, segment.start, segment.end));
+                let mut plan = mine.map_or_else(
+                    || EditPlan::new(EditOutcome::Changed(Vec::new()), change),
+                    delete,
+                );
+                plan.change.unpublish.push(*segment);
+                plan
+            }
         }
         SegmentEdit::Restore { id } => {
             if let Some(tombstone) = rows.tombstones.iter().find(|s| segment_id(s) == *id) {
@@ -442,6 +496,9 @@ pub fn plan_edit(rows: &ItemRows, item_id: Uuid, edit: &SegmentEdit) -> EditPlan
     {
         plan.reopen.push(AnalysisMode::Preview);
     }
+    // Every edit but one naming nothing is published again, an already held
+    // one too, which heals a diverged publish.
+    plan.change.republish = plan.outcome != EditOutcome::Missing;
     plan
 }
 
@@ -681,7 +738,36 @@ mod tests {
         ItemRows {
             segments,
             tombstones,
+            unpublished: Vec::new(),
         }
+    }
+
+    /// The published `mode` segment on `start`–`end` (ticks) under an id no
+    /// row's id names.
+    fn published_at(mode: AnalysisMode, start: i64, end: i64) -> PublishedDelete {
+        PublishedDelete {
+            id: Uuid::from_u128(0xabc),
+            kind: segment_type(mode).unwrap(),
+            start,
+            end,
+        }
+    }
+
+    /// An edit the rows already hold: nothing changes, and the item is
+    /// published again (12.0's `Ignored` intent, journaled).
+    fn republished() -> SegmentChange {
+        SegmentChange {
+            republish: true,
+            ..SegmentChange::default()
+        }
+    }
+
+    /// `plan` as a published segment's delete journals it: `segment`'s
+    /// delete with the change, and the item's publish.
+    fn journaled(mut plan: EditPlan, segment: PublishedDelete) -> EditPlan {
+        plan.change.unpublish.push(segment);
+        plan.change.republish = true;
+        plan
     }
 
     fn affected(plan: &EditPlan) -> Vec<(AnalysisMode, f64, f64, SegmentSource, bool)> {
@@ -853,7 +939,7 @@ mod tests {
             },
         );
         assert!(matches!(plan.outcome, EditOutcome::Unchanged(_)));
-        assert_eq!(plan.change, SegmentChange::default());
+        assert_eq!(plan.change, republished());
     }
 
     /// `b8908d5`: re-typing an analysed segment keeps its old mode's range as
@@ -1103,7 +1189,7 @@ mod tests {
             matches!(plan.outcome, EditOutcome::Unchanged(_)),
             "{plan:?}"
         );
-        assert_eq!(plan.change, SegmentChange::default());
+        assert_eq!(plan.change, republished());
 
         let kept = rows(
             vec![
@@ -1218,16 +1304,17 @@ mod tests {
         #[case] taken: Option<usize>,
     ) {
         let before = rows(segments, tombstones);
+        let segment = published_at(mode, start, end);
         let plan = plan_edit(
             &before,
             ITEM,
-            &SegmentEdit::DeletePublished { mode, start, end },
+            &SegmentEdit::DeletePublished { segment, own: true },
         );
         let want = taken.map_or_else(
             || EditPlan::new(EditOutcome::Changed(Vec::new()), SegmentChange::default()),
             |i| delete(&before.segments[i]),
         );
-        assert_eq!(plan, want);
+        assert_eq!(plan, journaled(want, segment));
     }
 
     /// Two segments one tick off either way: the lower id is taken, as 12.0
@@ -1239,12 +1326,73 @@ mod tests {
             users(Introduction, 0.123_839_9, 50.0),
         ];
         let lower = pair.iter().min_by_key(|s| segment_id(s)).unwrap().clone();
-        let edit = SegmentEdit::DeletePublished {
-            mode: Introduction,
-            start: 1_238_398,
-            end: 500_000_000,
+        let segment = published_at(Introduction, 1_238_398, 500_000_000);
+        let edit = SegmentEdit::DeletePublished { segment, own: true };
+        assert_eq!(
+            plan_edit(&rows(pair, vec![]), ITEM, &edit),
+            journaled(delete(&lower), segment)
+        );
+    }
+
+    /// 12.0's journal through the editor delete (`TestSegmentChange`): a
+    /// segment's delete journals its published twin's
+    /// (`EditorDelete_CorrelatedActiveRow_JournalsItsTwinRowsTargetedDelete`);
+    /// another provider's segment is journaled and takes none of the plugin's
+    /// (`EditorDelete_ForeignRow_LeavesPluginSegmentAndAnalysisAlone`); a
+    /// delete already journaled changes nothing and takes no other segment
+    /// (`RetriedDelete_IsIgnored_AndClaimsNoFurtherSegment`), while one of
+    /// the same id rewritten since journals afresh
+    /// (`EditorDelete_RewrittenExternalRow_JournalsAFreshOperation`); an id
+    /// naming nothing journals nothing (`DeleteAndRestoreOfUnknownId_JournalNothing`).
+    #[test]
+    fn a_delete_of_a_published_segment_is_journaled() {
+        let intro = users(Introduction, 10.0, 20.0);
+        let other = users(Introduction, 50.0, 60.0);
+        let item = rows(vec![intro.clone()], vec![]);
+        let twin = PublishedDelete::of(&intro).unwrap();
+        let plan = plan_edit(&item, ITEM, &SegmentEdit::Delete { id: twin.id });
+        assert_eq!(plan, journaled(delete(&intro), twin));
+
+        let foreign = published_at(Introduction, 100_000_000, 200_000_000);
+        let plan = plan_edit(
+            &item,
+            ITEM,
+            &SegmentEdit::DeletePublished {
+                segment: foreign,
+                own: false,
+            },
+        );
+        let none = EditPlan::new(EditOutcome::Changed(Vec::new()), SegmentChange::default());
+        assert_eq!(plan, journaled(none, foreign));
+
+        // The first delete took `intro`; its published row still stands, and
+        // `other` is now the mode's only segment, which the fallback would take.
+        let mut after = rows(vec![other], vec![]);
+        after.unpublished.push(twin);
+        let again = SegmentEdit::DeletePublished {
+            segment: twin,
+            own: true,
         };
-        assert_eq!(plan_edit(&rows(pair, vec![]), ITEM, &edit), delete(&lower));
+        let plan = plan_edit(&after, ITEM, &again);
+        assert_eq!(plan.outcome, EditOutcome::Unchanged(Vec::new()));
+        assert_eq!(plan.change, republished());
+        let moved = PublishedDelete {
+            start: twin.start + 1,
+            ..twin
+        };
+        let plan = plan_edit(
+            &after,
+            ITEM,
+            &SegmentEdit::DeletePublished {
+                segment: moved,
+                own: true,
+            },
+        );
+        assert_eq!(plan.change.unpublish, [moved]);
+
+        let nothing = plan_edit(&item, ITEM, &SegmentEdit::Delete { id: foreign.id });
+        assert_eq!(nothing.outcome, EditOutcome::Missing);
+        assert_eq!(nothing.change, SegmentChange::default());
     }
 
     fn users(mode: AnalysisMode, start: f64, end: f64) -> StoredSegment {

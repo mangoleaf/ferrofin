@@ -283,7 +283,11 @@ compare with.
     when the item is published, so with `UpdateMediaSegments` off it answers
     `202` `Skipped` and stays published until the next publish; deleting it
     again meanwhile answers `200` and takes no other segment, as 12.0's
-    pending-operation guard answers. An unknown type is `400` with 12.0's
+    pending-operation guard answers, also after a restart (the journal,
+    below). Another provider's segment goes the same way, taking nothing of
+    the plugin's: `202` `Skipped` while publishing is off, `202` `Pending`
+    when the publish fails, and deleted at the item's next publish. An
+    unknown type is `400` with 12.0's
     message (`Unknown segment type '…'.`). Measured on Intro Skipper
     12.0.8.0 (`e29a760`'s editor delete) under Jellyfin 12.4: `404`, `400`,
     `404`, then `202` `Skipped` and `200`. A JSON `null` body to
@@ -291,6 +295,31 @@ compare with.
     `timestamps == null` arm is never reached, since its non-nullable
     `[FromBody]` parameter fails to bind first (measured on 12.0.2.0, the
     last release with the route);
+  - the projection journal (12.0's `AddSegmentProjectionJournal`,
+    `IntroSkipperDatabase.ProjectionJournal.cs`, `SegmentChange` and
+    `MediaSegmentMirror` at `e29a760`, gl-2164): every write that changes
+    what an item serves (an edit, the toggle, an analysis write, an erase,
+    the stale cleanup, a removed item) journals the item's publish in its own
+    transaction (`FerrofinIntroSkipperProjectionQueue`, migration `0061`),
+    and a delete of a published segment journals that delete with its type
+    and bounds (`FerrofinIntroSkipperProjectionOperations`). A publish
+    applies the item's journaled deletes in order, each only while the
+    segment under its id still has that type and those bounds, then replaces
+    the plugin's published segments, then retires the work it read, unless
+    newer work was journaled meanwhile (`202` `Pending`). A failed publish
+    records the failure and is tried again after 5 seconds, doubled per
+    failure up to an hour. The extension's worker publishes every journaled
+    item at startup, whatever its backoff, then the due ones every 10
+    seconds and when the settings are saved, while `UpdateMediaSegments` is
+    on and the plugin enabled. Work journaled while publishing is off carries
+    no backoff, so it is published once publishing is turned on. A user's
+    erase (a season, a movie, Clear Excluded, a manual season scan) journals
+    every item it addresses, as 12.0 does. A changed file's prune journals
+    only the items that held a segment and reaches the same result: its scan
+    clears the item's published rows itself, every provider's
+    (`delete_segments`), so an item without a segment already serves what a
+    publish would give it, and a kept user segment is published back. A
+    re-keyed item's journal moves with its rows;
   - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
     `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
     the recap black-frame scan and the black interval probe decode H.264 and
@@ -587,13 +616,26 @@ compare with.
     `|subtitleRecapEnd=black2`) in 12.0's compound
     `subtitle-v1:{conventional}:{full}` form. `a5a327f` only relabels the
     settings page's fields.
-- Not yet ported, from `7a9b3b7`, `67c224a` and `a83b385` (gl-2147): rerunning
-  subtitle detection alone after a change of the subtitle settings
-  (`IsSubtitleOnlyHashChange`, `RunSubtitleOnlyAnalysisAsync`; today the whole
-  Recap or Preview chain runs again, from cached prints) or of a sidecar
-  (`SubtitleFileVersion`; today a sidecar added later is read only when the
-  mode runs again). Both need a per-episode analysis record, which the
-  per-season store lacks (Storage, Hashes).
+  - subtitle detection rerun alone (`7a9b3b7` PR 1075, `a83b385` PR 1078,
+    gl-2147). A change of the subtitle settings alone (the pattern, the
+    languages, detection turned on or off: `IsSubtitleOnlyHashChange`, the
+    stored hash being the conventional one or carrying it first) marks each
+    episode the season recorded (`RecordVerdict.SubtitleOnly`), and the mode
+    reruns subtitle detection alone for it before the chain
+    (`RunSubtitleOnlyAnalysisAsync`): a chapter result, or a Chromaprint one
+    the season prefers, is kept and the episode's subtitle rows go without a
+    scan, as they do with detection off now; an episode whose result came
+    from subtitles runs the full chain; the rest get the subtitle analyzer
+    alone. The chain then runs over the other episodes only, and only while
+    one of them is open; a marked one is a Chromaprint comparison reference,
+    never written. While a mode detects from subtitles, each episode it
+    records carries the version of the sidecars it read
+    (`SubtitleSidecarFiles.FileVersion`: their names, lengths and write
+    times; migration `0062`), each folder listed once per pass
+    (`FolderListings`), so a sidecar added, rewritten or removed reruns that
+    mode's subtitle detection for that episode, or its full chain when the
+    mode's conventional settings changed too, and the pass logs "subtitle
+    files changed since analysis".
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -634,11 +676,7 @@ compare with.
     occupant answers the occupant's id, as 12.0). Its exact-range matches
     (an add or move onto a segment or tombstone, the image's kept rows)
     compare within 0.001 s, as the tier's other comparisons do (Storage), so
-    a range that close to a row's is that row. There is no projection
-    journal: a change published with `UpdateMediaSegments` off (`202`
-    `Skipped`) or whose publish failed (`202` `Pending`) reaches
-    `MediaSegments` at the item's next refresh, a Media Segment Scan or the
-    next change, not from a retry loop. The analysis bookkeeping (a reopened
+    a range that close to a row's is that row. The analysis bookkeeping (a reopened
     mode, a restore's re-arm) is written just after the change commits, not
     in its transaction, and the image's `ETag` is read after it. A restore
     counts the item analysed again only when its season was analysed under
@@ -650,16 +688,20 @@ compare with.
     inside the transaction that applies the image (12.0 picks one tag against
     a read just before). `POST`'s `Location` is root-relative
     (`/Episode/{itemId}/Segments`), so the server's base URL is kept; 12.0's
-    is absolute. With no journal, the disable toggle publishes the item just
-    after it stores the flag, not in that write. The editor delete's
-    pending-operation guard (a delete of a published segment that is still
-    waiting for its item's publish answers as done) is kept in memory until
-    the item's next publish, so a restart forgets it, and editor deletes run
-    one at a time server-wide rather than per item. Another provider's
-    segment is deleted from `MediaSegments` at once, whatever
-    `UpdateMediaSegments` says, and a failure answers `500`: 12.0 journals
-    that delete and publishes it with the item (`202` `Skipped` while
-    publishing is off, `202` `Pending` on a failure).
+    is absolute. Editor deletes run one at a time server-wide rather than per
+    item.
+  - **Projection journal:** Ferrofin's writers still publish the item at
+    once after a change when `UpdateMediaSegments` is on (12.0's analysis and
+    maintenance writers leave it to the worker), so the worker publishes what
+    those publishes left behind; the work each publish retires is the same.
+    Times are Unix milliseconds, not 12.0's `DateTime` text. A journaled
+    delete or marker that cannot be read (a column not of its type, an id
+    that is not a GUID) is logged and dropped rather than failing the item's
+    publish. The version before `0061`, running beside it in a rolling
+    update, journals nothing and publishes its own changes at once, as it
+    always did. `export-jellyfin` drops the journal with Ferrofin's other
+    tables, so a change still unpublished there stays unpublished in
+    Jellyfin until its Intro Skipper publishes the item.
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it. The hash is per season and mode
@@ -733,8 +775,9 @@ compare with.
     season's analysed lists, so the next pass analyses the new file; segments
     a user entered stay (owner decision 2026-11-14, gl-1696). 12.0 also
     records the file's write time with each analysis (`d07e536` PR 977), which
-    reopens a replaced file a refresh missed; here no file version is stored,
-    and only the scan's prune resets a file. An analysis of the episode's
+    reopens a replaced file a refresh missed; here no media file version is
+    stored (only the sidecar version of Subtitles), and only the scan's prune
+    resets a file. An analysis of the episode's
     season running at the time forgets it again once it has stored its
     results, or the old file's analysis would stand (gl-1694).
   - **Failures:** a store write failure fails the season, retried next pass,
@@ -777,9 +820,9 @@ compare with.
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
     and a re-include clear it under every season, and the served segments and
-    `GET /Intros/DisabledItems` ask by item. A toggle republishes the item at once, even with
-    `UpdateMediaSegments` off, as 10.11's route did; 12.0 journals it and
-    answers `202` until the setting is turned on (there is no journal here).
+    `GET /Intros/DisabledItems` ask by item. A toggle journals the item's
+    publish with the flag and answers `202` while `UpdateMediaSegments` is
+    off, as 12.0 does; the item is published once it is turned on.
     `GET /Intros/DisabledItems/{SeasonId}` reads the episodes
     `GET /Intros/Show/{SeriesId}/{SeasonId}` lists.
   - **Chromaprint check** (PR 1208): upstream probes ffmpeg for every pass and
@@ -799,9 +842,23 @@ compare with.
     `subtitle-unresolved`, which no configuration gives: still served, the
     episode analysed again next pass (upstream leaves its per-episode record
     unwritten); a rejected episode's standing rows are re-stamped with the
-    current hash, its record. `ClearSubtitleSegmentsAsync` has no
-    counterpart: a subtitle row an episode still holds when the analyzer runs
-    is stale, and the cleanup after the chain removes it. The language table
+    current hash, its record, and so are the rows a subtitle-only rerun keeps
+    (upstream keeps them under their old hash and moves the record on). An
+    episode the subtitle-only rerun leaves unresolved drops out of the
+    season's record, so it runs the full chain next pass (upstream reruns
+    subtitle detection alone again). In the chain, `ClearSubtitleSegmentsAsync`
+    has no counterpart: a subtitle row an episode still holds when the
+    analyzer runs is stale, and the cleanup after the chain removes it. The
+    sidecar versions sit on the season's state of the mode
+    (`SubtitleFileVersions`, a JSON object of episode ids), as the hashes do;
+    Ferrofin records no media version (Changed files), so the version is
+    12.0's for an episode without one (an empty first line, none without a
+    sidecar), and a recorded episode's media file counts as confirmed: a
+    sidecar change reruns subtitle detection alone where 12.0 without a media
+    version runs the full chain. A folder that cannot be listed leaves the
+    episode out of the pass, as upstream's per-episode catch does, and out of
+    the season's record as a missing file is, so it runs the full chain next
+    pass (upstream keeps its record). The language table
     is .NET 10's neutral cultures on ICU, copied
     (`ffmpeg/neutral_cultures.tsv`); a non-UTF-8 sidecar's charset is guessed
     with `chardetng`, as the server's subtitle encoder guesses it, where
@@ -1629,7 +1686,8 @@ compare with.
   the login shared by both and reused until 5 minutes before its expiry, the login backoff and
   `CredentialsInvalid` (`OpenSubtitlesAuthenticator`), the rate limiter, its backoff and the
   `426 Upgrade Required` latch (`ClientSideRateLimitedHandler`, `ApiBackoff`), the hash-only
-  search and the once-a-minute 429 warning, the login check, the plugin's identity
+  search and the once-a-minute 429 warning, the `Api-Key` on every request, the GET of the
+  download link and each of its redirects included (gl-2132), the login check, the plugin's identity
   (`4b9ed42f-5185-48b5-9803-6ff2989014c4`, "Open Subtitles", 25.0.0.0; settings saved under
   Ferrofin's earlier id move to it), and the settings page, which reads the configuration,
   checks the account with `ValidateLoginInfo` and saves it with `CredentialsInvalid` cleared.
@@ -1643,7 +1701,8 @@ compare with.
   - **Ferrofin's `User-Agent`.** Every request sends `Ferrofin/<release>`; the plugin sends
     the server's name and version and `Jellyfin-Plugin-OpenSubtitles/<version>`.
   - **An `ApiKey` setting.** Ferrofin's configuration has an `ApiKey` member that replaces the
-    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set. The settings
+    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set, everywhere
+    the plugin sends that key, the download link and its redirects included. The settings
     page does not show it, and keeps it on save, since it saves the configuration it read.
   - **The 426 messages name Ferrofin** (gl-2107). After a `426 Upgrade Required`, the failed
     download, the login check and the log line say to update Ferrofin, which carries the
@@ -1671,5 +1730,4 @@ compare with.
   - **An absent `upload_date`** leaves the candidate's `DateCreated` out, where the plugin's
     `DateTime` sends 0001-01-01.
 - Not yet ported, each with its fix path: with an API key and no account, a manual search still
-  searches, where the plugin's finds nothing (gl-808, owner decision); the download link is
-  fetched without the `Api-Key` header the plugin sends on it (gl-2132, owner decision).
+  searches, where the plugin's finds nothing (gl-808, owner decision).
