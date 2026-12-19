@@ -1842,16 +1842,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ExtractVideoImagesOnIntervalInternal and, in \
                    MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs, \
                    GetVideoProcessingFilterParam, GetSwVidFilterChain, IsSwTonemapAvailable, \
-                   the software fallbacks of GetNvidiaVidFilterChain, GetVaapiVidFilterChain and \
-                   GetIntelVidFilterChain, and GetInputArgument, GetInputVideoHwaccelArgs and \
-                   GetMjpegEncoder as the trickplay job calls them. The VAAPI device's driver and \
+                   the software fallbacks of GetNvidiaVidFilterChain, GetVaapiVidFilterChain, \
+                   GetIntelVidFilterChain and GetAppleVidFilterChain, and GetInputArgument, \
+                   GetInputVideoHwaccelArgs and GetMjpegEncoder as the trickplay job calls them. \
+                   The VAAPI device's driver and \
                    Vulkan interop those read come from the device probe the transcode planner \
                    shares (apps/ferrofin-server vaapi_probe.rs VaapiProber, through \
                    DeviceCapabilities and device_caps), compared with the VAAPI vendor block of \
                    MediaEncoder.SetFFmpegPath. The vendor filter chains \
                    themselves are the transcode ports in encoding_helper/hw and are not part of \
                    this row",
-        date: "2026-12-12",
+        date: "2026-12-19",
         divergences: &[
             "The fps= sampler is emitted for every stream, where upstream's GetFramerateParam \
              emits none for a stream ffprobe read no frame rate for, or one whose rate is not \
@@ -1883,17 +1884,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "With trickplay hardware acceleration on, a job with nothing on the GPU, a source \
              it cannot decode and a software MJPEG encoder, takes the software path with its \
              divergences, where upstream runs the same GetSwVidFilterChain through the vendor \
-             chain. Neither initialises a device, except upstream with VAAPI or QSV when the \
-             server's hardware encoding is on, its MJPEG encoder is available (iHD for VAAPI) \
-             and trickplay's switch is off: GetInputVideoHwaccelArgs re-derives the encoder \
-             from the server's switch and starts a device nothing uses.",
+             chain. Neither initialises a device, except upstream with VAAPI, QSV or \
+             VideoToolbox when the server's hardware encoding is on, its MJPEG encoder is \
+             available (iHD for VAAPI) and trickplay's switch is off: GetInputVideoHwaccelArgs \
+             re-derives the encoder from the server's switch and starts a device nothing uses. \
+             With VideoToolbox, when ffmpeg accepted the flag, MediaEncoder also gives every \
+             such job -hwaccel_flags +low_priority, which nothing uses without a hardware \
+             decoder.",
             "On ffmpeg 5.1 or later, frames a hardware decoder hands the software MJPEG encoder \
              are converted to BT.601 at the end of the graph, from the matrix they hold (BT.709 \
              when tone-mapped, else the probed colour space; a BT.601 or untagged source is not \
              converted), where upstream converts none (gl-1157): a Jellyfin bug, deliberately \
              not ported. Measured on NVENC; the VAAPI and QSV downloads were measured with CPU \
-             scalers in their formats, not on Intel or AMD hardware. Frames for a hardware \
-             MJPEG encoder are not converted yet, as upstream's are not: open work (gl-1169).",
+             scalers in their formats, not on Intel or AMD hardware, and VideoToolbox's nv12 \
+             download was not measured on Apple hardware. Frames for a hardware MJPEG encoder \
+             are not converted yet, as upstream's are not: open work (gl-1169).",
             "A stream whose aspect ratio is 0:1 or does not parse keeps its stored height, \
              where upstream's height correction, which runs for every job, throws and the item \
              gets no trickplay. For 1:0, which upstream turns into a height of 0 that only a \
@@ -1910,16 +1915,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              its standard-way retry when it was keyframe-only, falls back to one run per width, \
              and one width is always its own run. VAAPI and QSV keep one run per width, as their \
              split would share hardware frames ahead of the GPU scaler, which is not verified on \
-             Intel or AMD hardware: open work (gl-1237).",
+             Intel or AMD hardware: open work (gl-1237). VideoToolbox keeps one run per \
+             width too, until the split is checked on a Mac (gl-2195).",
             "The argument line is logged at debug, not information, because it is logged once \
              per video and width (docs/conventions/LOGGING.md), and a run stopped for writing \
              no new frame logs no lines of its own: its reason is in the error the caller \
              logs.",
             "AMF, RKMPP and V4L2M2M have no ported filter chain, so a job configured for one \
              takes the software path. That is the owner's hardware scope decision (CLAUDE.md, \
-             Current scope). VideoToolbox's trickplay wiring (the Apple chain, +low_priority \
-             and the mjpeg_videotoolbox quality) is open work (gl-2174): until then it runs \
-             in software.",
+             Current scope).",
             "A git build (ffmpeg version N-…) is read as the release its libavutil names \
              (encoder_validator.rs get_ffmpeg_version_internal) and gets -fps_mode from 5.1 \
              on, where upstream's GetFFmpegVersionInternal reads every such build as 4.4 and \
