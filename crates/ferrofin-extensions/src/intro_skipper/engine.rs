@@ -2439,7 +2439,8 @@ impl DetectSegmentsTask {
                         Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
                         Analyzer::Subtitle => {
                             if let Some(expression) = subtitle_pattern {
-                                self.subtitle_analyzer((items, &chained), mode, expression, config)
+                                *republish |= self
+                                    .subtitle_analyzer((items, &chained), mode, expression, config)
                                     .await?;
                             }
                         }

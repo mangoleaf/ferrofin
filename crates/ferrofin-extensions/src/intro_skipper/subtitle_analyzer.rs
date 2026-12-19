@@ -348,23 +348,25 @@ impl DetectSegmentsTask {
     /// `SubtitleAnalyzer.AnalyzeMediaFiles`: each item of `selected` still
     /// needing `mode` gets its cues read around the mode's window, and a
     /// recap or preview from the first match, stored as found under the
-    /// mode's hash; the outcome the rest of the chain settles is set on the
-    /// item. A black scan that timed out ends the season's pass, as
-    /// upstream's escaping `TimeoutException`.
+    /// mode's hash; a complete scan without one deletes the item's subtitle
+    /// rows of the mode (`ClearSubtitleSegmentsAsync`); the outcome the rest
+    /// of the chain settles is set on the item. Whether a row was deleted, so
+    /// the season is published. A black scan that timed out ends the
+    /// season's pass, as upstream's escaping `TimeoutException`.
     pub(super) async fn subtitle_analyzer(
         &self,
         (items, selected): (&mut [Item], &[usize]),
         mode: Mode,
         expression: &str,
         config: &IntroSkipperConfig,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         let pending: Vec<usize> = selected
             .iter()
             .copied()
             .filter(|&i| items[i].needs_analysis(mode))
             .collect();
         if pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let regex = match chapter_analyzer::dotnet_regex(expression) {
             Ok(regex) => regex,
@@ -377,9 +379,10 @@ impl DetectSegmentsTask {
                 for i in pending {
                     items[i].set_subtitle_outcome(mode, SubtitleOutcome::Unresolved);
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
+        let mut cleared = false;
         let languages = Languages::parse(&config.subtitle_languages);
         for i in pending {
             let item = &mut items[i];
@@ -412,10 +415,13 @@ impl DetectSegmentsTask {
                 } else if without_end {
                     // Every retry would find the same cue without an end.
                     item.set_subtitle_outcome(mode, SubtitleOutcome::Rejected);
+                } else {
+                    // Before the rest of the chain: a subtitle row standing
+                    // under the current hash (one a settled reset kept)
+                    // would outrank what it finds.
+                    let id = item.entry.episode_id;
+                    cleared |= self.clear_subtitle_segments(id, mode).await?;
                 }
-                // `ClearSubtitleSegmentsAsync` has nothing to do here: a
-                // subtitle row this item still holds is stale (an unresolved
-                // one's included), and the cleanup after the chain removes it.
                 continue;
             };
             let written = self
@@ -448,7 +454,7 @@ impl DetectSegmentsTask {
                 item.set_subtitle_outcome(mode, SubtitleOutcome::Rejected);
             }
         }
-        Ok(())
+        Ok(cleared)
     }
 
     /// `ExtractSubtitleCuesAsync` for an item: its embedded streams, listed
@@ -740,7 +746,8 @@ impl DetectSegmentsTask {
         let Some(expression) = expression.filter(|_| !candidates.is_empty()) else {
             return Ok((changed, candidates));
         };
-        self.subtitle_analyzer((items, &candidates), mode, expression, config)
+        changed |= self
+            .subtitle_analyzer((items, &candidates), mode, expression, config)
             .await?;
         for &i in &candidates {
             if items[i].subtitle_outcome(mode) == SubtitleOutcome::Unresolved {
@@ -818,14 +825,14 @@ mod tests {
         items: &mut [Item],
         mode: Mode,
         config: &IntroSkipperConfig,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         match config.active_subtitle_pattern(mode, None) {
             Some(expression) => {
                 let all: Vec<usize> = (0..items.len()).collect();
                 task.subtitle_analyzer((items, &all), mode, expression, config)
                     .await
             }
-            None => Ok(()),
+            None => Ok(false),
         }
     }
 
@@ -1202,6 +1209,53 @@ mod tests {
             SubtitleOutcome::Unresolved
         );
         assert_ne!(items[0].get(Mode::Preview), EpisodeState::Analyzed);
+    }
+
+    /// `ClearSubtitleSegmentsAsync`: a complete scan without a match deletes
+    /// the item's subtitle rows of the mode, whatever their hash, before the
+    /// rest of the chain runs; another analyzer's row stays, and the item is
+    /// left to the rest of the chain.
+    #[tokio::test]
+    async fn a_complete_scan_without_a_match_clears_the_subtitle_rows() {
+        let (task, _, _h) =
+            analyzer(complete(vec![cue(100.0, 103.0, "Ordinary dialogue")]), None).await;
+        stand(
+            &task,
+            vec![
+                row(
+                    Mode::Preview,
+                    (100.0, 180.0),
+                    SegmentSource::Subtitle,
+                    "subtitle",
+                ),
+                row(
+                    Mode::Preview,
+                    (150.0, 180.0),
+                    SegmentSource::Chromaprint,
+                    "subtitle",
+                ),
+            ],
+        )
+        .await;
+        let config = IntroSkipperConfig {
+            enable_subtitle_preview_detection: true,
+            ..IntroSkipperConfig::default()
+        };
+        let mut items = [item(180.0, 45.0, &[])];
+        let cleared = analyze(&task, &mut items, Mode::Preview, &config)
+            .await
+            .expect("analyse");
+        assert!(cleared);
+        let rows = task.actions.segments(ID).await.expect("rows");
+        assert_eq!(
+            sources(&rows, Mode::Preview),
+            [(SegmentSource::Chromaprint, "subtitle".to_owned())]
+        );
+        assert_eq!(
+            items[0].subtitle_outcome(Mode::Preview),
+            SubtitleOutcome::None
+        );
+        assert_eq!(items[0].get(Mode::Preview), EpisodeState::NotAnalyzed);
     }
 
     /// `PreviewSubtitle_RejectsCandidateLongerThanMaximum`.

@@ -6704,6 +6704,43 @@ mod tests {
         );
     }
 
+    /// Chapters no analyzer reads as a recap; a subtitle recap from 10 s
+    /// ends at the second one, at 40 s.
+    const PLAIN_CHAPTERS: &[(&str, i64)] = &[("Episode", 0), ("Part 2", 40)];
+
+    /// `ClearSubtitleSegmentsAsync` on the sidecar rerun (gl-2147's path):
+    /// an episode whose recap came from subtitles runs the full chain when
+    /// a sidecar changes, and a complete scan that no longer matches deletes
+    /// the recap, which stood under the current hash, instead of leaving it
+    /// served and settled.
+    #[tokio::test]
+    async fn a_changed_sidecar_without_the_cue_clears_the_subtitle_recap() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let config = recap_only(r#","EnableSubtitleRecapDetection":true"#);
+        let first = scan(true, &[(10.0, "Previously on the show")]);
+        let (task, _) = with_subtitles(&h, &config, &[("", first)], PLAIN_CHAPTERS.to_vec());
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let found = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!((found.start, found.end), (10.0, 40.0));
+        std::fs::write(
+            h.cache.path().join("media").join("s01e01.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        )
+        .expect("sidecar");
+        let (task, ffmpeg) = with_subtitles(
+            &h,
+            &config,
+            &[("", scan(true, &[]))],
+            PLAIN_CHAPTERS.to_vec(),
+        );
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("sidecar pass");
+        assert_eq!(subtitle_reads(&ffmpeg), 1);
+        assert!(stored_of(&h, EP_A, WireMode::Recap).await.is_none());
+        assert!(stored_of(&h, EP_B, WireMode::Recap).await.is_some());
+    }
+
     /// The anime series of the harness.
     async fn anime(h: &Harness) {
         let series_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)

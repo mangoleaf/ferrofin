@@ -599,10 +599,12 @@ compare with.
     source, which outranks Chromaprint's, the black-frame fallback's and a
     credits-derived preview. A scan that could not read everything leaves the
     episode unresolved: its rows stay served and it is analysed again next
-    pass; a match without an end settles it with its standing rows. The
-    patterns, with markup removed from the cue and its whitespace collapsed,
-    go through the chapter patterns' .NET translation, which now also spells
-    out `\b` and `\B` as .NET's boundaries
+    pass; a match without an end settles it with its standing rows; a
+    complete scan without a match deletes the episode's subtitle rows of the
+    mode before the rest of the chain runs (`ClearSubtitleSegmentsAsync`).
+    The patterns, with markup removed from the cue and its whitespace
+    collapsed, go through the chapter patterns' .NET translation, which now
+    also spells out `\b` and `\B` as .NET's boundaries
     (`intro_skipper/testdata/subtitle_pattern_oracle.json`, no difference); an
     invalid pattern leaves the mode open. A Chromaprint recap now ends at the
     first black run of at least 2 s after its sting (`67c224a`), an anchored
