@@ -547,3 +547,38 @@ async fn a_declared_entry_types_its_list_and_a_skipped_member_is_not_imported() 
         })
     );
 }
+
+/// A document Ferrofin v1.6.0 or v1.6.1 exported with a fraction it had
+/// saved for an `int` (Intro Skipper's offsets) is imported rounded to the
+/// nearest whole number, as the plugin manager reads the saved fraction,
+/// rather than refused on every boot (gl-2163).
+#[tokio::test]
+async fn a_fraction_for_an_int_is_imported_rounded() {
+    let id = uuid::Uuid::from_u128(0x2163);
+    let xml = "<PluginConfiguration><IntroStartOffset>1.5</IntroStartOffset>\
+               <IntroEndOffset>0.5</IntroEndOffset><Ratio>0.5</Ratio>\
+               <MaximumIntroDuration>90</MaximumIntroDuration></PluginConfiguration>";
+    let adopted = Adopted::new(&[("Example.xml", xml)]);
+    let plugins = manager_of(
+        &adopted.state(),
+        id,
+        r#"{"IntroStartOffset":0,"IntroEndOffset":0,"Ratio":0.0,"MaximumIntroDuration":120}"#,
+    );
+
+    import_adopted_plugin_configs(
+        &adopted.configurations(),
+        &adopted.state(),
+        &plugins,
+        &[AdoptedDocument::new(id, "Example.xml")],
+    )
+    .await;
+
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(adopted.state().join(id.to_string()).join("config.json")).expect("imported"),
+    )
+    .unwrap();
+    assert_eq!(
+        stored,
+        json!({"IntroStartOffset": 2, "IntroEndOffset": 1, "Ratio": 0.5, "MaximumIntroDuration": 90})
+    );
+}

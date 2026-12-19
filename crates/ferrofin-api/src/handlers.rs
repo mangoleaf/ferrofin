@@ -9674,12 +9674,20 @@ pub const VERIFIED: &[Verified] = &[
              it was uninstalled since the boot; the stored {config}/plugins/{id}/config.json \
              overlaid on the plugin's default document by merge_config at every depth outside \
              a list, a nested default of {} taken as stored, as LoadConfiguration's typed read \
-             keeps a member the file lacks at its default, else the default document) → \
-             without_nulls (JsonDefaults' WhenWritingNull leaves out a null \
-             property at every depth and keeps array elements) as application/json"
+             keeps a member the file lacks at its default, else the default document; for a \
+             compiled-in plugin, a fraction stored in an int setting read rounded by \
+             round_stored_fractions) → without_nulls (JsonDefaults' WhenWritingNull leaves out \
+             a null property at every depth and keeps array elements) as application/json"
         ),
-        date: "2026-11-27",
+        date: "2026-12-18",
         divergences: &[
+            "A fraction stored in a compiled-in plugin's int setting (an integer default), \
+             which v1.6.0 and v1.6.1 saved (Intro Skipper's page steps its offsets by 0.5) and a \
+             save refuses since (gl-2159), is answered rounded to the nearest whole number, \
+             halves away from zero, with a warning naming the setting once per boot; the file is \
+             not rewritten, and the next save stores the whole number (owner decision, gl-2163). \
+             Upstream never stores one: its save refuses it, and LoadConfiguration replaces a \
+             document XmlSerializer cannot read with the defaults.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             PLUGINS_CONFIGURATION_FERROFIN_SETTINGS,
             PLUGINS_CONFIGURATION_STORAGE,
