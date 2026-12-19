@@ -309,6 +309,23 @@ async fn a_core_routes_query_400_is_jellyfins_problem_document() {
             "/Items/{ITEM}/RemoteImages/Download?type=Nope",
             r#"{"type":["The value \u0027Nope\u0027 is not valid."]}"#,
         ),
+        // `EnumTypeModelBinder`: a number no member has, or members that OR
+        // to none (`Disc` 6 | `Menu` 9 = 15), is "invalid" (gl-2177).
+        (
+            "POST",
+            "/Items/{ITEM}/RemoteImages/Download?type=99&TYPE=1",
+            r#"{"type":["The value \u002799,1\u0027 is invalid."]}"#,
+        ),
+        (
+            "POST",
+            "/Items/{ITEM}/RemoteImages/Download?type=Disc,Menu",
+            r#"{"type":["The value \u0027Disc,Menu\u0027 is invalid."]}"#,
+        ),
+        (
+            "POST",
+            "/Sessions/abc/Viewing?itemType=999",
+            r#"{"itemId":["The itemId field is required."],"itemName":["The itemName field is required."],"itemType":["The value \u0027999\u0027 is invalid."]}"#,
+        ),
     ] {
         let uri = uri.replace("{ITEM}", "00000000000000000000000000000001");
         let request = Request::builder()

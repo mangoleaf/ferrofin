@@ -475,9 +475,73 @@ pub(crate) fn bind_route_number<T: serde::de::DeserializeOwned>(
     T::deserialize(crate::query::value::Value::nullable(raw)).map_err(|_| invalid())
 }
 
+/// Binds a required enum route segment (`[FromRoute, Required]
+/// GeneralCommandType command`) as ASP.NET binds a route value: `bind` converts
+/// it as a query enum is converted ([`value`]; a wire enum through
+/// [`defined_enum`](crate::handlers::query_parse::defined_enum)), and a blank
+/// value or a number no member has is `EnumTypeModelBinder`'s "The value '99'
+/// is invalid.", one that does not convert "The value 'x' is not valid.", in
+/// the model-state `400` keyed by `name` (measured on Jellyfin 12.4).
+pub(crate) fn bind_route_enum<T>(
+    raw: &str,
+    name: &str,
+    bind: impl FnOnce(value::Value<'static>) -> Result<T, serde_urlencoded::de::Error>,
+) -> Result<T, ProblemDetails> {
+    let complaint = if raw.trim().is_empty() {
+        "is invalid"
+    } else {
+        match bind(value::Value::nullable(raw.to_owned())) {
+            Ok(bound) => return Ok(bound),
+            Err(error) if error.to_string() == value::UNDEFINED_ENUM => "is invalid",
+            Err(_) => "is not valid",
+        }
+    };
+    Err(ProblemDetails::member_validation(
+        name,
+        format!("The value '{raw}' {complaint}."),
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Query, QueryParameters, bind_route_number};
+    use super::{Query, QueryParameters, bind_route_enum, bind_route_number};
+
+    /// `[FromRoute, Required] GeneralCommandType command` (measured on
+    /// Jellyfin 12.4 with `POST /Sessions/{id}/Command/{command}`).
+    #[tokio::test]
+    async fn route_enums_refuse_undefined_numbers() {
+        use ferrofin_model::session::GeneralCommandType;
+        let bind = |raw: &str| {
+            bind_route_enum::<GeneralCommandType>(
+                raw,
+                "command",
+                crate::handlers::query_parse::defined_enum,
+            )
+        };
+        assert_eq!(bind("mute").ok(), Some(GeneralCommandType::Mute));
+        assert_eq!(bind(" 0 ").ok(), Some(GeneralCommandType::MoveUp));
+        for (raw, complaint) in [
+            ("99", "The value '99' is invalid."),
+            ("-1", "The value '-1' is invalid."),
+            (" ", "The value ' ' is invalid."),
+            ("Nope", "The value 'Nope' is not valid."),
+        ] {
+            let response = axum::response::IntoResponse::into_response(bind(raw).expect_err(raw));
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            // Byte for byte but for the `traceId`'s value, which both carry.
+            let expected = super::ProblemDetails::member_validation("command", complaint).to_json();
+            let document = |json: &str| {
+                json.rsplit_once(r#","traceId":"#)
+                    .map(|(document, _)| document.to_owned())
+            };
+            let body = std::str::from_utf8(&body).expect("utf-8");
+            assert!(document(body).is_some(), "{raw}: {body}");
+            assert_eq!(document(body), document(&expected), "{raw}");
+        }
+    }
 
     #[test]
     fn route_numbers_reject_garbage() {
