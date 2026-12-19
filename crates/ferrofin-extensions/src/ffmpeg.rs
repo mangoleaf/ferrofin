@@ -21,6 +21,8 @@ pub mod hardware;
 mod pages;
 pub mod subtitles;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -538,6 +540,22 @@ pub struct BlackFrame {
     pub frame: i64,
 }
 
+tokio::task_local! {
+    /// The video streams found in the current [`probing_once`] scope, by
+    /// path (`FFmpegService._videoStreams`).
+    static VIDEO_STREAMS: RefCell<HashMap<String, hardware::VideoStream>>;
+}
+
+/// Runs `pass` so that its scans of one file probe its video stream once
+/// (`EpisodeProbeMemo`). A season's analysis pass runs in one, so the next
+/// pass probes again and a file replaced between passes is never scanned
+/// under an old probe. Only a found stream is kept: a probe that fails or
+/// finds none leaves the next scan to probe again. A task spawned inside does
+/// not inherit the scope and probes for each scan.
+pub(crate) async fn probing_once<F: Future>(pass: F) -> F::Output {
+    VIDEO_STREAMS.scope(RefCell::default(), pass).await
+}
+
 /// The real [`FfmpegService`] over the server's ffmpeg and ffprobe.
 #[derive(Clone)]
 #[allow(clippy::struct_field_names)] // the two binaries, named for what they are
@@ -578,10 +596,8 @@ impl Ffmpeg {
         options: ProcessOptions,
     ) -> Option<hardware::HardwareInput> {
         let (encoding, method) = self.hardware_method(options).await?;
-        // shortcut: probed for each scan, where upstream keeps one probe per
-        // pass; worth a memo if the extra opens of a file ever show.
         let stream = self
-            .probe_video_stream(path, options)
+            .video_stream(path, options)
             .await
             .inspect_err(|err| {
                 let path = ferrofin_util::source_url::redact_url(path);
@@ -675,6 +691,29 @@ impl Ffmpeg {
             })?,
             None => run.await,
         }
+    }
+
+    /// `GetVideoStreamAsync`: [`Self::probe_video_stream`], run once per file
+    /// in a [`probing_once`] scope. Two scans that probe at the same time
+    /// both run, and the first stream found stays.
+    async fn video_stream(
+        &self,
+        path: &str,
+        options: ProcessOptions,
+    ) -> Result<Option<hardware::VideoStream>, ProcessError> {
+        if let Ok(Some(kept)) = VIDEO_STREAMS.try_with(|memo| memo.borrow().get(path).cloned()) {
+            return Ok(Some(kept));
+        }
+        let Some(stream) = self.probe_video_stream(path, options).await? else {
+            return Ok(None);
+        };
+        let kept = VIDEO_STREAMS.try_with(|memo| {
+            memo.borrow_mut()
+                .entry(path.to_owned())
+                .or_insert_with(|| stream.clone())
+                .clone()
+        });
+        Ok(Some(kept.unwrap_or(stream)))
     }
 
     /// `ProbeVideoStreamAsync`: the video stream a scan decodes, read from
@@ -899,7 +938,7 @@ impl FfmpegService for Ffmpeg {
         // A failed probe fails the scan (`b9347eb`), which never decodes on
         // hardware.
         let codec = self
-            .probe_video_stream(path, options)
+            .video_stream(path, options)
             .await?
             .map(|stream| stream.codec);
         let filters = keyframe_filters(codec.as_deref(), None, showinfo.name());
@@ -1079,7 +1118,7 @@ impl FfmpegService for Ffmpeg {
         // Probed first, in software too: the codec decides the Dolby Vision
         // rerun. A probe that fails fails the scan, as upstream's, so nothing
         // scanned under an unknown codec is cached.
-        let stream = self.probe_video_stream(path, options).await?;
+        let stream = self.video_stream(path, options).await?;
         let hardware = match self.hardware_method(options).await {
             Some((encoding, method)) => {
                 hardware::HardwareInput::of(&encoding, method, stream.as_ref())
@@ -1612,6 +1651,8 @@ pub(crate) struct FakeFfmpeg {
     pub subtitles: std::collections::HashMap<String, subtitles::SubtitleScan>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub log: std::sync::Mutex<Vec<FakeCall>>,
+    /// The kinds of the detections run outside a [`probing_once`] scope.
+    pub outside_pass: std::sync::Mutex<Vec<&'static str>>,
 }
 
 /// A [`FakeFfmpeg`] detection: `(kind, path, start, end, noise, options)`.
@@ -1624,6 +1665,11 @@ impl FakeFfmpeg {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut log) = self.log.lock() {
             log.push((call.0, call.1.to_owned(), call.2, call.3, call.4, call.5));
+        }
+        if VIDEO_STREAMS.try_with(|_| ()).is_err()
+            && let Ok(mut outside) = self.outside_pass.lock()
+        {
+            outside.push(call.0);
         }
     }
 
@@ -3092,6 +3138,22 @@ mod tests {
                 .filter(|run| !run.contains("-frames:v 0"))
                 .collect()
         }
+
+        /// The probes run, without the scans.
+        fn probes(&self) -> Vec<String> {
+            self.runs()
+                .into_iter()
+                .filter(|run| run.contains("-frames:v 0"))
+                .collect()
+        }
+
+        /// Whether each scan run decoded on NVENC's hardware.
+        fn on_hardware(&self) -> Vec<bool> {
+            self.scans()
+                .iter()
+                .map(|run| run.contains("-hwaccel cuda -xerror "))
+                .collect()
+        }
     }
 
     /// The scans `Scans_DecodeOnHardwareOnlyWhereItApplies` names.
@@ -3227,6 +3289,103 @@ mod tests {
         );
         assert!(hardware || !scans[0].contains("-hwaccel"), "{scans:?}");
         assert_eq!(fake.runs().len() - scans.len(), probes, "{:?}", fake.runs());
+    }
+
+    /// Every scan `Scans_DecodeOnHardwareOnlyWhereItApplies` names that reads
+    /// the video stream, of `path`: two interval probes, a recap black-frame
+    /// scan, the keyframe page scan and the keyframe time scan.
+    async fn scan_all(ffmpeg: &Ffmpeg, path: &str, options: ProcessOptions) {
+        for _ in 0..2 {
+            let _ = ffmpeg
+                .detect_black_intervals(path, (5.0, 35.0), (32, 85), options)
+                .await;
+        }
+        let _ = ffmpeg
+            .detect_black_frames(path, 0.0, 30.0, 0, 32, options)
+            .await;
+        let _ = ffmpeg.scan_keyframes(path, 5.0, 32, options).await;
+        let _ = ffmpeg.detect_keyframes(path, 5.0, 35.0, options).await;
+    }
+
+    /// `EpisodeProbeMemo_ProbesOncePerEpisodeAndInputs` (`GetVideoStreamAsync`):
+    /// in one pass, every scan of a file reads one probe of its video stream,
+    /// the hardware scans and the keyframe scans alike, and another file gets
+    /// one probe of its own. The scans still decode where they did.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pass_probes_each_file_once() {
+        let fake = FakeScript::new(nvenc(), &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+            .with_hardware_decoding(true);
+        probing_once(async {
+            scan_all(&fake.ffmpeg, "e.mkv", options).await;
+            scan_all(&fake.ffmpeg, "f.mkv", options).await;
+        })
+        .await;
+        let probes = fake.probes();
+        assert_eq!(probes.len(), 2, "{probes:?}");
+        assert!(probes[0].contains(" -i e.mkv "), "{probes:?}");
+        assert!(probes[1].contains(" -i f.mkv "), "{probes:?}");
+        let file = [true, true, true, true, false];
+        assert_eq!(fake.on_hardware(), [file, file].concat());
+    }
+
+    /// The memo lasts one pass: the next pass probes the file again, so a
+    /// file replaced between passes (here an H.264 file by a VP9 one, which
+    /// NVENC's options leave in software) is never scanned under the old
+    /// probe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_pass_probes_again() {
+        let fake = FakeScript::new(nvenc(), &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+            .with_hardware_decoding(true);
+        probing_once(scan(&fake.ffmpeg, "intervals", options)).await;
+        std::fs::write(fake.dir.path().join("probe"), probe_log("vp9", "yuv420p")).expect("write");
+        probing_once(async {
+            scan(&fake.ffmpeg, "intervals", options).await;
+            scan(&fake.ffmpeg, "intervals", options).await;
+        })
+        .await;
+        assert_eq!(fake.probes().len(), 2, "{:?}", fake.runs());
+        assert_eq!(fake.on_hardware(), [true, false, false]);
+    }
+
+    /// With hardware decoding off, a pass's black scans never probe, and its
+    /// keyframe scans, which read the codec in software too, share one probe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_hardware_decoding_only_the_keyframe_scans_probe() {
+        let fake = FakeScript::new(nvenc(), &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS);
+        probing_once(async {
+            for which in ["intervals", "black frames", "intervals", "black frames"] {
+                scan(&fake.ffmpeg, which, options).await;
+            }
+            assert!(fake.probes().is_empty(), "{:?}", fake.runs());
+            scan(&fake.ffmpeg, "keyframe pages", options).await;
+            scan(&fake.ffmpeg, "keyframe times", options).await;
+        })
+        .await;
+        assert_eq!(fake.probes().len(), 1, "{:?}", fake.runs());
+        assert_eq!(fake.on_hardware(), [false; 6]);
+    }
+
+    /// `EpisodeProbeMemo_KeepsNothingFromAFailedProbe`: a probe that finds no
+    /// video stream keeps nothing, so the pass's next scan probes again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_without_a_stream_keeps_nothing() {
+        let fake = FakeScript::new(nvenc(), "", ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+            .with_hardware_decoding(true);
+        probing_once(async {
+            scan(&fake.ffmpeg, "intervals", options).await;
+            scan(&fake.ffmpeg, "intervals", options).await;
+        })
+        .await;
+        assert_eq!(fake.probes().len(), 2, "{:?}", fake.runs());
+        assert_eq!(fake.on_hardware(), [false, false]);
     }
 
     /// `RecapBlackFrameScan_DecodesInSoftwareAfterAFailedHardwareRun` and

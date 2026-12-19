@@ -275,6 +275,42 @@ impl ItemVisibility {
             .collect()
     }
 
+    /// Whether [`Self::parentally_allowed`] with the same `skip_allowed_tags`
+    /// can reject any row for `user`. Only these of [`Context::parental`]'s
+    /// rules can: a blocked tag, a rating above the user's limit (the sub-score
+    /// is read only under one), a blocked unrated category
+    /// ([`Context::block_unrated`]), and, unless skipped, the allowed tags.
+    /// When none is set every row passes, so a caller may keep its ids without
+    /// reading a row. Any stored entry in those preferences counts, even one
+    /// the rule would ignore (blank or unparsable).
+    ///
+    /// # Errors
+    /// Propagates a failed policy read.
+    pub(crate) async fn parental_can_reject(
+        &self,
+        user: &UserEntity,
+        skip_allowed_tags: bool,
+    ) -> Result<bool, ServiceError> {
+        if user.max_parental_rating_score.is_some() {
+            return Ok(true);
+        }
+        let mut kinds = vec![
+            PreferenceKind::BlockedTags,
+            PreferenceKind::BlockUnratedItems,
+        ];
+        if !skip_allowed_tags {
+            kinds.push(PreferenceKind::AllowedTags);
+        }
+        // Split as `load_known` splits each preference for `Context::preference`.
+        Ok(repository::preferences(&self.db, &user.id)
+            .await?
+            .iter()
+            .any(|(kind, value)| {
+                kinds.iter().any(|k| i32::from(*k) == *kind)
+                    && value.split(',').any(|v| !v.is_empty())
+            }))
+    }
+
     /// Drops the libraries whose options disable them (`LibraryOptions.Enabled`),
     /// for a read with no user. Any other row has no options and stays. Reads
     /// the cached library set, as the evaluator's own `Enabled` check does.
@@ -1891,6 +1927,21 @@ mod tests {
                 .unwrap(),
             [false, false]
         );
+    }
+
+    /// Allowed tags alone can reject a row only when they are not skipped, so
+    /// they keep the full check for the full check's callers alone.
+    #[tokio::test]
+    async fn allowed_tags_can_reject_only_when_not_skipped() {
+        let f = Fixture::new().await;
+        let can_reject = async |skip| f.service.parental_can_reject(&f.user, skip).await.unwrap();
+        assert!(
+            !can_reject(false).await && !can_reject(true).await,
+            "no rule"
+        );
+        f.pref(PreferenceKind::AllowedTags, &["Kids"]).await;
+        assert!(can_reject(false).await, "allowed tags, applied");
+        assert!(!can_reject(true).await, "allowed tags, skipped");
     }
 
     #[tokio::test]

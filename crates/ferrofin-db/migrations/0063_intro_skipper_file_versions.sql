@@ -1,0 +1,15 @@
+-- 0063: add FileVersions to FerrofinIntroSkipperSeasonStates, the media file version each episode's analysis of a mode was recorded with.
+--
+-- Port of intro-skipper 12.0's `AnalysisRecord.FileVersion` (`d07e536` PR 977): each episode a mode
+-- records carries its media file's version (Jellyfin's `DateModified`, in ticks), so a later pass that
+-- finds another version resets the episode, a replaced file a refresh missed included. While the mode
+-- detects from subtitles the record carries the version of its sidecars instead, which carries the
+-- media version (`SubtitleFileVersions`, 0062): an episode is in one of the two. Ferrofin records a
+-- season's analysis per mode, so the versions sit on the season state, a JSON object from lowercase
+-- hyphenated episode ids to versions; an episode recorded without one is absent, and the next pass
+-- stamps it.
+--
+-- Additive, for the previous version running beside this one: it never reads or writes the column,
+-- and its writes leave it as they find it. An episode it records keeps the version recorded before or
+-- none, which the next pass here stamps, or judges as a change when the file changed in between.
+ALTER TABLE "FerrofinIntroSkipperSeasonStates" ADD COLUMN "FileVersions" TEXT NOT NULL DEFAULT '{}';

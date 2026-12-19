@@ -46,7 +46,7 @@ impl std::error::Error for QueryRejection {}
 impl IntoResponse for QueryRejection {
     fn into_response(self) -> Response {
         match ProblemDetails::members_validation(self.0) {
-            Some(problem) => problem.traced().into_response(),
+            Some(problem) => problem.into_response(),
             // Never built empty: a rejection names a member.
             None => StatusCode::BAD_REQUEST.into_response(),
         }

@@ -2816,10 +2816,20 @@ impl LibraryManager for FerrofinLibraryManager {
             .visibility
             .as_ref()
             .ok_or_else(|| ServiceError::backend("item visibility is not configured"))?;
+        // `Person.IsVisible` skips the allowed tags.
+        let skip_allowed_tags = true;
+        // No rule of the check is on for this user, so every row would pass: read none.
+        if !service.parental_can_reject(user, skip_allowed_tags).await? {
+            return Ok(ids.to_vec());
+        }
         let rows = self.items.retrieve_items(ids).await?;
         let allowed: std::collections::HashSet<Uuid> = rows
             .iter()
-            .zip(service.parentally_allowed(&rows, user, true).await?)
+            .zip(
+                service
+                    .parentally_allowed(&rows, user, skip_allowed_tags)
+                    .await?,
+            )
             .filter(|(_, allowed)| *allowed)
             .filter_map(|(row, _)| Uuid::parse_str(&row.id).ok())
             .collect();
@@ -6845,29 +6855,41 @@ mod tests {
         assert!(mgr.get_visible_item_ids(&[id], &user).await.is_err());
     }
 
-    /// The parental check over ids keeps the input order and drops what it
-    /// rejects or cannot find: a person carrying a blocked tag, an unknown id.
-    /// Without a visibility service it refuses rather than allow every id.
+    /// The parental check over ids keeps the input order and drops what each
+    /// rule rejects: a person carrying a blocked tag, a person rated above the
+    /// user's limit, and an unrated movie of a blocked unrated category (a
+    /// person is never blocked unrated); with a rule on, an unknown id too.
+    /// With none on, allowed tags included (a person skips them), it reads no
+    /// row, so even the unknown id comes back. Without a visibility service it
+    /// refuses rather than allow every id.
     #[tokio::test]
-    async fn parentally_allowed_ids_keep_the_order_and_drop_a_blocked_person() {
+    async fn parentally_allowed_ids_keep_the_order_and_drop_what_a_limit_rejects() {
+        use ferrofin_db::enums::PreferenceKind;
+
         let db = test_db().await;
         let data = tempfile::tempdir().unwrap();
         let base = manager(&db);
-        let user = crate::test_support::seed_user_with_defaults(&db, Uuid::from_u128(0x7301)).await;
-        let [shown, hidden, missing] = [0x7302, 0x7303, 0x7304].map(Uuid::from_u128);
+        let mut user =
+            crate::test_support::seed_user_with_defaults(&db, Uuid::from_u128(0x7301)).await;
+        let [shown, tagged, rated, movie, missing] =
+            [0x7302, 0x7303, 0x7304, 0x7305, 0x7306].map(Uuid::from_u128);
         seed_named_item(&db, shown, BaseItemKind::Person, "Shown").await;
-        seed_named_item(&db, hidden, BaseItemKind::Person, "Hidden").await;
-        let mut row = crate::test_support::fetch_item(&db, hidden).await;
+        seed_named_item(&db, tagged, BaseItemKind::Person, "Tagged").await;
+        seed_named_item(&db, rated, BaseItemKind::Person, "Rated").await;
+        seed_named_item(&db, movie, BaseItemKind::Movie, "Unrated").await;
+        let mut row = crate::test_support::fetch_item(&db, tagged).await;
         row.tags = Some("Private".into());
         crate::test_support::save_item(&db, &row).await;
-        crate::user_entity_ext::set_preference(
-            &db,
-            &user.id,
-            ferrofin_db::enums::PreferenceKind::BlockedTags,
-            &["private".to_owned()],
-        )
-        .await
-        .unwrap();
+        let mut row = crate::test_support::fetch_item(&db, rated).await;
+        row.official_rating = Some("R".into());
+        crate::test_support::save_item(&db, &row).await;
+        let user_id = user.id.clone();
+        let prefer = async |kind, values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|&v| v.to_owned()).collect();
+            crate::user_entity_ext::set_preference(&db, &user_id, kind, &values)
+                .await
+                .unwrap();
+        };
         assert!(
             base.get_parentally_allowed_item_ids(&[shown], &user)
                 .await
@@ -6882,13 +6904,37 @@ mod tests {
             data.path().to_string_lossy().into_owned(),
         ));
         let library = base.with_visibility(visibility);
-        assert_eq!(
+        let ids = [tagged, missing, rated, movie, shown];
+        let allowed = async |user: &ferrofin_db::entities::users::UserEntity| {
             library
-                .get_parentally_allowed_item_ids(&[hidden, missing, shown], &user)
+                .get_parentally_allowed_item_ids(&ids, user)
                 .await
-                .unwrap(),
-            [shown]
+                .unwrap()
+        };
+        assert_eq!(allowed(&user).await, ids, "no limit");
+        prefer(PreferenceKind::AllowedTags, &["kids"]).await;
+        assert_eq!(allowed(&user).await, ids, "allowed tags only");
+
+        prefer(PreferenceKind::BlockedTags, &["private"]).await;
+        assert_eq!(allowed(&user).await, [rated, movie, shown], "a blocked tag");
+        prefer(PreferenceKind::BlockedTags, &[]).await;
+
+        // R scores 17, above PG-13's 13.
+        user.max_parental_rating_score = Some(13);
+        assert_eq!(
+            allowed(&user).await,
+            [tagged, movie, shown],
+            "a rating limit"
         );
+        user.max_parental_rating_score = None;
+
+        prefer(PreferenceKind::BlockUnratedItems, &["Movie"]).await;
+        assert_eq!(
+            allowed(&user).await,
+            [tagged, rated, shown],
+            "unrated movies"
+        );
+
         let parentally_allowed_item_ids = library
             .get_parentally_allowed_item_ids(&[], &user)
             .await

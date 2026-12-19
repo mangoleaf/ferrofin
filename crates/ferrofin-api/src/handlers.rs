@@ -2796,16 +2796,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
                    output and HLS muxer arguments, the -copyts of upstream's HLS command line \
                    among them, gl-1768",
-        date: "2026-11-17",
+        date: "2026-12-18",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
              type, as the hardware device arguments do, so an audio-route request for a video \
              item with an accelerator configured passes it, where upstream's audio routes are \
              never video requests, and a video-route request for an audio item does not; \
              ffmpeg reads the file's own demuxer either way. Fix path: gl-1831.",
-            "An AMF, VideoToolbox or RKMPP job passes no -noautoscale where its accelerator \
-             names a decoder: it decodes in software here, so ffmpeg keeps its scaler. That \
-             is the owner's hardware scope decision (CLAUDE.md, Current scope).",
+            "AMF and RKMPP decode in software here. VideoToolbox copies decoded frames \
+             back to system memory. All three keep ffmpeg's software scaler enabled \
+             (no -noautoscale), including when the decoder selector names a decoder.",
             "A seeked HLS job copying the video passes -noaccurate_seek (not for a wtv \
              input), which upstream does not: Ferrofin's HLS output carries -output_ts_offset \
              in place of upstream's -copyts, and without it a re-encoded audio track would \
@@ -8507,7 +8507,9 @@ pub const VERIFIED: &[Verified] = &[
                attachments/extractor.rs get_attachment, run_to_completion (the extraction \
                on a task of its own: upstream passes CancellationToken.None), \
                extract_attachment (AttachmentExtractor.GetAttachment, GetAttachmentStream, \
-               ExtractAttachment, ExtractAttachmentInternal) → apps/ferrofin-server \
+               ExtractAttachment, ExtractAttachmentInternal; extract_individually, \
+               ExtractAllAttachmentsIndividuallyInternal's run, while another attachment \
+               is missing) → apps/ferrofin-server \
                media_encoding.rs MediaSourceManagerResolver (GetPlaybackMediaSources(item, \
                null, true, false): ferrofin-core media_source_manager.rs \
                get_playback_media_sources, playback_sources over static_sources \
@@ -8519,9 +8521,17 @@ pub const VERIFIED: &[Verified] = &[
                ResolveSymlinkPaths: a file source's link to an existing file is read from \
                its final target), FfmpegAttachmentIo open_file, \
                run_ffmpeg → handlers/streaming.rs opened_file_response (FileStreamResult)",
-        date: "2026-11-26",
+        date: "2026-12-18",
         divergences: &[
             "A nil videoId is a 404, not GetItemById's 400. Fix path: gl-1695.",
+            "A miss while another attachment of the source is missing too dumps every \
+         missing one in one ffmpeg run (ExtractAllAttachmentsIndividuallyInternal's \
+         arguments, mjpeg skipped) instead of ExtractAttachmentInternal's run for the one \
+         requested: a client rendering ASS asks for every font at once, and each run opens \
+         the whole file. The paths are the same, and so are the bytes served, except \
+         where two attachments share a file name and so a cache path: the first one in \
+         the run fills it, not the first one requested. When that run fails, the \
+         requested attachment is then dumped alone. gl-2178.",
             "A mediaSourceId selects its source in any GUID spelling; upstream compares the N \
          form, ignoring case. Clients echo the id they were given, and an adopted database \
          may hold the hyphenated form.",

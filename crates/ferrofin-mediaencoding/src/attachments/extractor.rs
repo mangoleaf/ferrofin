@@ -410,7 +410,8 @@ where
         self.media_encoder.get_media_info(&request).await
     }
 
-    /// Extracts one attachment to its cache path if absent, returning the path.
+    /// Extracts one attachment to its cache path if absent, with every other
+    /// missing attachment of the source, returning the path.
     ///
     /// Port of `ExtractAttachment` + `ExtractAttachmentInternal`.
     async fn extract_attachment(
@@ -433,6 +434,38 @@ where
         let _guard = lock.lock().await;
 
         let attachment_path = self.cache_path(source_id, attachment)?;
+
+        // Divergence in the command line only (gl-2178): a client rendering
+        // styled subtitles asks for every font of the file at once, and each
+        // ffmpeg run opens and probes the whole input. So while another
+        // attachment of the source is missing too, one run dumps them all to
+        // the paths the single dump uses, and the requests queued on this
+        // lock find their files cached. When that run fails (an ffmpeg error
+        // exit deletes what it may have half-written), the requested
+        // attachment is dumped alone, so one that ffmpeg cannot dump does not
+        // fail the others.
+        if !self.io.file_exists(&attachment_path)
+            && media_source.media_attachments.iter().any(|other| {
+                !other
+                    .codec
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("mjpeg"))
+                    && self
+                        .cache_path(source_id, other)
+                        .is_ok_and(|path| path != attachment_path && !self.io.file_exists(&path))
+            })
+            && let Err(error) = self
+                .extract_individually(
+                    input_file,
+                    media_source,
+                    &media_source.media_attachments,
+                    Self::has_video_or_audio(media_source),
+                    &folder,
+                )
+                .await
+        {
+            tracing::warn!(%error, "extracting every attachment failed; extracting the requested one alone");
+        }
 
         if !self.io.file_exists(&attachment_path) {
             let input_path = self
@@ -782,6 +815,10 @@ mod tests {
         folder: Option<String>,
         exit_code: i32,
         writes: bool,
+        /// An output no run can write, and the exit code of a run naming it:
+        /// 1 for an attachment ffmpeg fails on, 0 for a path it refuses to
+        /// overwrite (`AVERROR_EXIT`, which ffmpeg exits 0 on).
+        unwritable: Option<(String, i32)>,
         open_error: Option<std::io::ErrorKind>,
         files: Mutex<HashSet<String>>,
         removed: Mutex<Vec<String>>,
@@ -803,6 +840,7 @@ mod tests {
                 folder: folder.map(str::to_owned),
                 exit_code,
                 writes: true,
+                unwritable: None,
                 open_error: None,
                 files: Mutex::new(HashSet::new()),
                 removed: Mutex::new(Vec::new()),
@@ -880,15 +918,20 @@ mod tests {
             *self.last_args.lock().unwrap() = Some(args.to_owned());
             outputs.clone_into(&mut self.outputs.lock().unwrap());
             *self.working_dir.lock().unwrap() = working_dir.map(str::to_owned);
-            if self.writes {
-                let tokens = crate::encoder::split_args(args)?;
-                for pair in tokens.windows(2) {
-                    if pair[0].starts_with("-dump_attachment:") && !pair[1].is_empty() {
+            let mut exit_code = self.exit_code;
+            let tokens = crate::encoder::split_args(args)?;
+            for pair in tokens.windows(2) {
+                if pair[0].starts_with("-dump_attachment:") && !pair[1].is_empty() {
+                    if let Some((path, code)) = &self.unwritable
+                        && *path == pair[1]
+                    {
+                        exit_code = *code;
+                    } else if self.writes {
                         self.files.lock().unwrap().insert(pair[1].clone());
                     }
                 }
             }
-            Ok(self.exit_code)
+            Ok(exit_code)
         }
     }
 
@@ -1408,6 +1451,182 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ServiceError::Backend(_)), "{error:?}");
         assert_eq!(*ex.io.removed.lock().unwrap(), ["/cache/font.ttf"]);
+    }
+
+    /// A client rendering styled subtitles asks for every font of the file at
+    /// once, so the first miss dumps every missing attachment in one ffmpeg
+    /// run, to the paths the single dump uses, and the next font is served
+    /// from the cache (gl-2178).
+    #[tokio::test]
+    async fn a_miss_dumps_every_missing_attachment_in_one_run() {
+        let source = source_with(vec![
+            attachment(3, Some("a.ttf")),
+            attachment(4, Some("b.otf")),
+            attachment(5, None),
+            MediaAttachment {
+                codec: Some("mjpeg".to_owned()),
+                ..attachment(6, Some("cover.jpg"))
+            },
+        ]);
+        let io = FakeIo::new(Some("/cache"), 0).with_files(&["/cache/b.otf"]);
+        let ex = extractor(Some(source), io);
+        for index in [3, 5] {
+            let out = ex
+                .get_attachment(Uuid::nil(), "0f2c8d1e-1111-2222-3333-444455556666", index)
+                .await
+                .unwrap();
+            assert_eq!(out.attachment.index, index);
+        }
+        assert_eq!(ex.io.runs.load(Ordering::SeqCst), 1);
+        let tokens = crate::encoder::split_args(&ex.io.args().unwrap()).unwrap();
+        assert_eq!(
+            tokens,
+            [
+                "-dump_attachment:3",
+                "/cache/a.ttf",
+                "-dump_attachment:5",
+                "/cache/5",
+                "-i",
+                "file:/media/movie.mkv",
+            ]
+        );
+        assert_eq!(ex.io.outputs(), ["/cache/a.ttf", "/cache/5"]);
+    }
+
+    /// A cached attachment is served as it is while a sibling is still
+    /// missing: a cache hit runs no ffmpeg.
+    #[tokio::test]
+    async fn a_cache_hit_runs_no_ffmpeg_while_a_sibling_is_missing() {
+        let source = source_with(vec![
+            attachment(3, Some("a.ttf")),
+            attachment(4, Some("b.ttf")),
+        ]);
+        let io = FakeIo::new(Some("/cache"), 0).with_files(&["/cache/a.ttf"]);
+        let ex = extractor(Some(source), io);
+        ex.get_attachment(Uuid::nil(), "0f2c8d1e-1111-2222-3333-444455556666", 3)
+            .await
+            .unwrap();
+        assert_eq!(ex.io.runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A sibling already cached, or an mjpeg one (never extracted), leaves
+    /// nothing else to dump: the requested attachment takes upstream's single
+    /// dump, once, even when it fails.
+    #[rstest::rstest]
+    #[case::cached_sibling(Some("b.ttf"), true)]
+    #[case::mjpeg_sibling(Some("cover.jpg"), false)]
+    #[tokio::test]
+    async fn only_the_requested_attachment_missing_takes_one_single_dump(
+        #[case] sibling: Option<&str>,
+        #[case] cached: bool,
+    ) {
+        let mut other = attachment(4, sibling);
+        if !cached {
+            other.codec = Some("mjpeg".to_owned());
+        }
+        let mut source = source_with(vec![attachment(3, Some("a.ttf")), other]);
+        source
+            .media_streams
+            .push(ferrofin_model::entities_media::MediaStream {
+                stream_type: ferrofin_model::entities::MediaStreamType::Video,
+                ..ferrofin_model::entities_media::MediaStream::default()
+            });
+        let mut io = FakeIo::new(Some("/cache"), 1);
+        if cached {
+            io = io.with_files(&["/cache/b.ttf"]);
+        }
+        let ex = extractor(Some(source), io);
+        assert!(
+            ex.get_attachment(Uuid::nil(), "0f2c8d1e-1111-2222-3333-444455556666", 3)
+                .await
+                .is_err()
+        );
+        assert_eq!(ex.io.runs.load(Ordering::SeqCst), 1);
+        let args = ex.io.args().unwrap();
+        assert!(
+            args.starts_with("-dump_attachment:3 \"/cache/a.ttf\" -i "),
+            "{args}"
+        );
+    }
+
+    /// A request for another font of the same source, queued on the folder's
+    /// lock behind the run, finds its file cached: no second ffmpeg.
+    #[tokio::test]
+    async fn a_request_queued_behind_the_run_is_served_from_the_cache() {
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut io = FakeIo::new(Some("/cache"), 0);
+        io.gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let source = source_with(vec![
+            attachment(3, Some("a.ttf")),
+            attachment(4, Some("b.ttf")),
+        ]);
+        let ex = extractor(Some(source), io);
+        let get = |index| {
+            let ex = ex.clone();
+            tokio::spawn(async move {
+                ex.get_attachment(Uuid::nil(), "0f2c8d1e-1111-2222-3333-444455556666", index)
+                    .await
+                    .map(|out| out.attachment.index)
+            })
+        };
+        let first = get(3);
+        started.notified().await;
+        let second = get(4);
+        tokio::task::yield_now().await;
+        release.notify_one();
+        assert_eq!(first.await.unwrap().unwrap(), 3);
+        assert_eq!(second.await.unwrap().unwrap(), 4);
+        assert_eq!(ex.io.runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// One attachment ffmpeg cannot dump fails the run. On an error exit the
+    /// run deletes what it wrote and the requested attachment is dumped
+    /// alone; on an exit 0 that left it out, the files written are kept and
+    /// the requested one is served with no second run.
+    #[rstest::rstest]
+    #[case::error_exit(1)]
+    #[case::exit_zero(0)]
+    #[tokio::test]
+    async fn a_failed_run_of_every_attachment_still_serves_the_requested_one(
+        #[case] exit_code: i32,
+    ) {
+        let mut source = source_with(vec![
+            attachment(3, Some("a.ttf")),
+            attachment(4, Some("b.ttf")),
+            attachment(5, Some("broken.ttf")),
+        ]);
+        source
+            .media_streams
+            .push(ferrofin_model::entities_media::MediaStream {
+                stream_type: ferrofin_model::entities::MediaStreamType::Video,
+                ..ferrofin_model::entities_media::MediaStream::default()
+            });
+        let mut io = FakeIo::new(Some("/cache"), 0);
+        io.unwritable = Some(("/cache/broken.ttf".to_owned(), exit_code));
+        let ex = extractor(Some(source), io);
+        let out = ex
+            .get_attachment(Uuid::nil(), "0f2c8d1e-1111-2222-3333-444455556666", 3)
+            .await
+            .unwrap();
+        assert_eq!(out.file.path, "/cache/a.ttf");
+        let args = ex.io.args().unwrap();
+        if exit_code == 0 {
+            assert_eq!(ex.io.runs.load(Ordering::SeqCst), 1);
+            assert!(ex.io.removed.lock().unwrap().is_empty());
+            assert!(args.contains("-dump_attachment:5 "), "{args}");
+            assert!(ex.io.file_exists("/cache/b.ttf"));
+        } else {
+            assert_eq!(ex.io.runs.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *ex.io.removed.lock().unwrap(),
+                ["/cache/a.ttf", "/cache/b.ttf"]
+            );
+            assert!(
+                args.starts_with("-dump_attachment:3 \"/cache/a.ttf\" -i "),
+                "{args}"
+            );
+            assert!(!ex.io.file_exists("/cache/b.ttf"));
+        }
     }
 
     /// A single attachment whose name has no leaf is cached under its index,
