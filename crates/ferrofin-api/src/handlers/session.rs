@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::data::{BaseItemKind, MediaType};
@@ -37,8 +38,9 @@ use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
 use crate::extract::{DotnetGuid, JsonBody, Query, RequiredRouteString, RouteParameter};
 use crate::handlers::items::effective_user_id;
-use crate::handlers::query_parse::{parse_csv_enums_lenient, parse_csv_uuids};
+use crate::handlers::query_parse::{defined_enum, parse_csv_enums_lenient, parse_csv_uuids};
 use crate::handlers::session_ctx::current_session_id;
+use crate::query::bind_route_enum;
 use crate::state::AppState;
 
 /// Query parameters for `GET /Sessions`.
@@ -101,7 +103,9 @@ async fn get_sessions(
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::struct_field_names)]
 struct DisplayContentQuery {
-    /// The type of item to browse to.
+    /// The type of item to browse to: `[FromQuery, Required] BaseItemKind`,
+    /// which the binder refuses undefined.
+    #[serde(deserialize_with = "crate::handlers::query_parse::defined_enum")]
     item_type: BaseItemKind,
     /// The id of the item.
     item_id: String,
@@ -276,9 +280,12 @@ async fn send_system_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, GeneralCommandType)>,
-) -> Result<StatusCode, ApiError> {
-    send_named_command(&state, &auth, &session_id, command).await
+    Path((_, command)): Path<(String, String)>,
+) -> Result<StatusCode, Response> {
+    let command = bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>)?;
+    send_named_command(&state, &auth, &session_id, command)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 /// `POST /Sessions/{sessionId}/Command/{command}` — issue a general command.
@@ -298,9 +305,12 @@ async fn send_general_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, GeneralCommandType)>,
-) -> Result<StatusCode, ApiError> {
-    send_named_command(&state, &auth, &session_id, command).await
+    Path((_, command)): Path<(String, String)>,
+) -> Result<StatusCode, Response> {
+    let command = bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>)?;
+    send_named_command(&state, &auth, &session_id, command)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 /// `POST /Sessions/{sessionId}/Command` — issue a full general command.

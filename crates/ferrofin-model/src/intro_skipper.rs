@@ -60,10 +60,12 @@ macro_rules! analyzer_enum {
 }
 
 /// The segment kind an analysis looks for. Port of `AnalysisMode`. `Ord` is
-/// the C# declaration order (`Enum.GetValues`), named modes first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// the C# declaration order (`Enum.GetValues`), named modes first; `Default`
+/// is C#'s `default(AnalysisMode)`, the member with value 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum AnalysisMode {
     /// The opening titles.
+    #[default]
     Introduction,
     /// The end credits.
     Credits,

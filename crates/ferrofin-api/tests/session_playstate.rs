@@ -2075,6 +2075,52 @@ async fn send_general_command_stamps_controlling_user() {
     assert_eq!(cmd.controlling_user_id, USER_ID);
 }
 
+/// `[FromRoute, Required] GeneralCommandType command`: `EnumTypeModelBinder`
+/// refuses a number no member has before the action runs, in the model-state
+/// `400` (measured on Jellyfin 12.4, gl-2177); a defined number binds.
+#[tokio::test]
+async fn an_undefined_route_command_is_the_binders_400() {
+    for route in ["Command", "System"] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/99");
+        let (status, body) = send(
+            state(sessions.clone(), user_data.clone()),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        let (document, _) = body.rsplit_once(r#","traceId":"#).expect(&body);
+        assert_eq!(
+            document,
+            concat!(
+                r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","#,
+                r#""title":"One or more validation errors occurred.","status":400,"#,
+                r#""errors":{"command":["The value \u002799\u0027 is invalid."]}"#
+            ),
+            "{uri}"
+        );
+        assert!(sessions.calls.lock().unwrap().general_command.is_none());
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/19");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().general_command.clone();
+        assert_eq!(
+            sent.map(|c| c.name),
+            Some(ferrofin_model::session::GeneralCommandType::Mute),
+            "{uri}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn send_full_general_command_is_204() {
     let (sessions, user_data) = recording();

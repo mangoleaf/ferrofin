@@ -202,8 +202,13 @@ struct CreateSegmentQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EraseQuery {
-    #[serde(default)]
-    mode: Option<AnalysisMode>,
+    /// `[FromQuery] AnalysisMode mode`: absent is `default(AnalysisMode)`, and
+    /// the binder refuses a blank or undefined one.
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::query_parse::defined_enum"
+    )]
+    mode: AnalysisMode,
     /// Also erase the cached fingerprints (`bool eraseCache = false`).
     #[serde(default)]
     erase_cache: Option<bool>,
@@ -422,10 +427,11 @@ async fn erase_timestamps(
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Query(query): Query<EraseQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let mode = query.mode.unwrap_or(AnalysisMode::Introduction);
+    let mode = query.mode;
+    // The binder refused an undefined mode, the only one without a type.
     let Some(kind) = intro_store::segment_type(mode) else {
         return Err(ApiError::BadRequest(format!(
-            "mode: The value '{}' is invalid.",
+            "undefined mode {}",
             mode.value()
         )));
     };

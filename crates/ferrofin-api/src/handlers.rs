@@ -1160,8 +1160,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    scalar's first value bound, each value converted as SimpleTypeModelBinder's \
                    TypeConverter converts it (ConvertEmptyStringToNull, bool.TryParse, \
                    BaseNumberConverter's hex, DoubleModelBinder, Enum.Parse with \
-                   EnumTypeModelBinder's undefined-value check, and the \
-                   NullableEnumModelBinderProvider AddJellyfinApi registers); the generated \
+                   EnumTypeModelBinder's undefined-value check, which a wire enum, keeping any \
+                   number as System.Text.Json does, takes through query_parse::defined_enum on \
+                   each non-nullable enum member upstream declares (RemoteImages/Download's \
+                   type, Sessions/{sessionId}/Viewing's itemType, Intro Skipper's EraseTimestamps \
+                   mode), and the NullableEnumModelBinderProvider AddJellyfinApi registers); \
+                   query.rs bind_route_enum, the same conversion and check for a [FromRoute] \
+                   enum (Sessions/{sessionId}/Command|System/{command}); the generated \
                    non_nullable and required tables (contracts/gen_query_nullability.py, from \
                    every action's C# signature, Jellyfin's and the ported plugins'), for \
                    CheckModel's \"The value '' is invalid.\" on a blank non-nullable value type \
@@ -1178,19 +1183,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    AddJellyfinApi and BaseJellyfinApiController at the pinned v12.4 tag, and \
                    live against Jellyfin 12.4 with Intro Skipper 12.0.8.0: /Items, /Search/Hints, \
                    /Library/VirtualFolders, the image index and remote image download routes, \
-                   and Intro Skipper's editor delete and erase routes.",
+                   the session Viewing, Command and System routes, and Intro Skipper's \
+                   editor delete and erase routes.",
         date: "2026-12-18",
         divergences: &[
             "Failures in different extractors (route values, the body, the query) are not \
              merged into one body: the first extractor to fail answers alone. Fix path: \
              gl-1672.",
             "A query value a handler checks itself after binding (the activity log's \
-             sortBy and sortOrder, Intro Skipper's undefined erase mode, the bitrate test's \
-             [Range] size) answers Ferrofin's error shape, where upstream's model state files \
-             it in the same ValidationProblemDetails. Fix path: gl-666.",
-            "A non-nullable wire enum (ImageType type, BaseItemKind itemType, AnalysisMode \
-             mode) binds an undefined number, which EnumTypeModelBinder refuses as \"The value \
-             '99' is invalid.\". Fix path: gl-2177.",
+             sortBy and sortOrder, the bitrate test's [Range] size) answers Ferrofin's error \
+             shape, where upstream's model state files it in the same ValidationProblemDetails. \
+             Fix path: gl-666.",
             "The traceId is the request span's OpenTelemetry context while export is on \
              (sampled or not, as its flags say), or a new random id while it is off; an \
              incoming traceparent header does not parent it, as it parents upstream's request \
