@@ -1372,6 +1372,45 @@ impl FerrofinItemPersistenceService {
             .collect()
     }
 
+    /// [`ItemPersistenceService::items_in_scope`] with the separators
+    /// `is_separator` names ([`path_prefix_range`]), so that the Windows
+    /// reads are tested on every host.
+    async fn items_in_scope_with(
+        &self,
+        top_parent_ids: &[Uuid],
+        roots: &[String],
+        is_separator: fn(char) -> bool,
+    ) -> Result<Option<Vec<ItemPathRow>>, ServiceError> {
+        if top_parent_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let libraries: Vec<String> = top_parent_ids.iter().copied().map(guid_to_db).collect();
+        let mut out = Vec::new();
+        // Three binds per root, after the libraries'.
+        let per_chunk = (ferrofin_db::BATCH_BIND_CHUNK.saturating_sub(libraries.len()) / 3).max(1);
+        for chunk in self.path_keys(roots).chunks(per_chunk) {
+            for sql in [
+                items_under_roots_sql(libraries.len(), chunk.len()),
+                pathless_children_sql(libraries.len(), chunk.len()),
+                owned_extra_items_sql(libraries.len(), chunk.len()),
+            ] {
+                let mut query = sqlx::query_as::<_, PathRow>(sqlx::AssertSqlSafe(sql.as_str()));
+                for library in &libraries {
+                    query = query.bind(library);
+                }
+                for root in chunk {
+                    let (exact, from, to) = path_prefix_range(root, is_separator);
+                    query = query.bind(exact).bind(from).bind(to);
+                }
+                out.extend(self.path_rows(query.fetch_all(self.db.pool()).await.map_err(db_err)?));
+            }
+        }
+        // Overlapping roots match a row more than once.
+        let mut seen = std::collections::HashSet::with_capacity(out.len());
+        out.retain(|row| seen.insert(row.id));
+        Ok(Some(out))
+    }
+
     /// [`PathRow`]s as [`ItemPathRow`]s, each `Path` expanded (`RestorePath`):
     /// the scan matches them against the paths it lists. A row whose id does
     /// not parse is no item the scan can act on.
@@ -4203,34 +4242,8 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         top_parent_ids: &[Uuid],
         roots: &[String],
     ) -> Result<Option<Vec<ItemPathRow>>, ServiceError> {
-        if top_parent_ids.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let libraries: Vec<String> = top_parent_ids.iter().copied().map(guid_to_db).collect();
-        let mut out = Vec::new();
-        // Three binds per root, after the libraries'.
-        let per_chunk = (ferrofin_db::BATCH_BIND_CHUNK.saturating_sub(libraries.len()) / 3).max(1);
-        for chunk in self.path_keys(roots).chunks(per_chunk) {
-            for sql in [
-                items_under_roots_sql(libraries.len(), chunk.len()),
-                pathless_children_sql(libraries.len(), chunk.len()),
-                owned_extra_items_sql(libraries.len(), chunk.len()),
-            ] {
-                let mut query = sqlx::query_as::<_, PathRow>(sqlx::AssertSqlSafe(sql.as_str()));
-                for library in &libraries {
-                    query = query.bind(library);
-                }
-                for root in chunk {
-                    let (exact, from, to) = path_prefix_range(root);
-                    query = query.bind(exact).bind(from).bind(to);
-                }
-                out.extend(self.path_rows(query.fetch_all(self.db.pool()).await.map_err(db_err)?));
-            }
-        }
-        // Overlapping roots match a row more than once.
-        let mut seen = std::collections::HashSet::with_capacity(out.len());
-        out.retain(|row| seen.insert(row.id));
-        Ok(Some(out))
+        self.items_in_scope_with(top_parent_ids, roots, std::path::is_separator)
+            .await
     }
 
     async fn child_links(
@@ -7215,10 +7228,22 @@ type PathRow = (String, String, Option<String>, Option<String>, Option<i32>);
 /// range of every path that starts with `root/` (`'0'` is the byte after
 /// `'/'`, and a `BINARY` comparison orders paths bytewise), so `/tv/Show`
 /// matches `/tv/Show/e.mkv` but neither `/tv/Show (2019)` nor `/tv/Show2`.
-/// A trailing slash is not part of the root.
-pub(crate) fn path_prefix_range(root: &str) -> (String, String, String) {
-    let root = root.trim_end_matches('/');
-    (root.to_owned(), format!("{root}/"), format!("{root}0"))
+/// A trailing separator is not part of the root.
+///
+/// On Windows, where `\` separates too (as upstream's `ContainsSubPath`
+/// takes it), the range ends at `root + "]"` (`']'` is the byte after
+/// `'\'`), and [`root_terms`] keeps only a path whose next character after
+/// the root is a separator: `D:\TV\Show2` and `D:\TV\ShowAgain` sort inside
+/// that range.
+///
+/// `is_separator` is the platform's ([`std::path::is_separator`]), or a test's.
+pub(crate) fn path_prefix_range(
+    root: &str,
+    is_separator: fn(char) -> bool,
+) -> (String, String, String) {
+    let root = root.trim_end_matches(is_separator);
+    let end = if is_separator('\\') { ']' } else { '0' };
+    (root.to_owned(), format!("{root}/"), format!("{root}{end}"))
 }
 
 /// [`ItemPersistenceService::pathless_seasons`] over `n` series ids (binds
@@ -7357,12 +7382,14 @@ fn owned_extra_items_sql(libraries: usize, roots: usize) -> String {
 
 /// The `Path` terms of `n` roots bound after the `libraries` top parents,
 /// three binds each ([`path_prefix_range`]): the root itself, or the range
-/// under it.
+/// under it where a separator follows the root. Outside Windows every path
+/// in the range has `/` there; the check sorts out the look-alike siblings
+/// of Windows' wider range, on the rows the range seek found.
 fn root_terms(libraries: usize, n: usize) -> String {
     Vec::from_fn(n, |i| {
         let at = libraries + 1 + 3 * i;
         format!(
-            r#""Path" = ?{at} OR ("Path" >= ?{} AND "Path" < ?{})"#,
+            r#""Path" = ?{at} OR ("Path" >= ?{} AND "Path" < ?{} AND substr("Path", length(?{at}) + 1, 1) IN ('/', '\'))"#,
             at + 1,
             at + 2
         )
@@ -16174,11 +16201,73 @@ mod tests {
             .expect("answers");
         assert_eq!(ids(at), vec![0x2]);
         assert_eq!(
-            super::path_prefix_range("/tv/Show/"),
+            super::path_prefix_range("/tv/Show/", |c| c == '/'),
             (
                 "/tv/Show".to_owned(),
                 "/tv/Show/".to_owned(),
                 "/tv/Show0".to_owned()
+            )
+        );
+    }
+
+    /// With Windows' separators, `items_in_scope` reads the rows under a root
+    /// joined by `\` (or `/`), and the path-less children of those rows, but
+    /// no sibling that sorts inside the wider range (`Show2`, `ShowAgain`,
+    /// `Show[x]`) and no path-less child of one. A scoped scan that missed
+    /// the rows under a root kept a deleted file's row until a full scan;
+    /// one that took a sibling's would prune another series' rows.
+    #[tokio::test]
+    async fn items_in_scope_reads_the_rows_under_windows_roots() {
+        let db = test_db().await;
+        let svc = FerrofinItemPersistenceService::new(db.clone());
+        let library = Uuid::from_u128(0x10);
+        let rows = [
+            (0x1, r"D:\tv\Show", None),
+            (0x2, r"D:\tv\Show\Season 1", Some(0x1)),
+            (0x3, r"D:\tv\Show\Season 1\e1.mkv", Some(0x2)),
+            (0x4, r"D:\tv\Show2\e.mkv", None),
+            (0x5, r"D:\tv\ShowAgain", None),
+            (0x6, r"D:\tv\ShowAgain\e.mkv", Some(0x5)),
+            (0x7, r"D:\tv\Show/e2.mkv", Some(0x1)),
+            (0x8, "", Some(0x1)),
+            (0x9, "", Some(0x5)),
+            (0xA, r"D:\tv\Show[x]\e.mkv", None),
+            (0xB, r"D:\tv\Show (2019)\e.mkv", None),
+        ];
+        let id = |n: u128| Uuid::from_u128(0x5D0_0000 + n);
+        for (n, path, parent) in rows {
+            let id = id(n);
+            let kind = if path.is_empty() {
+                BaseItemKind::Season
+            } else {
+                BaseItemKind::Episode
+            };
+            seed_item(&db, id, kind).await;
+            let mut row = crate::test_support::fetch_item(&db, id).await;
+            row.path = (!path.is_empty()).then(|| path.to_owned());
+            row.top_parent_id = Some(guid_to_db(library));
+            row.parent_id = parent.map(|p| guid_to_db(Uuid::from_u128(0x5D0_0000 + p)));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let windows: fn(char) -> bool = |c| matches!(c, '/' | '\\');
+        let roots = [r"D:\tv\Show\".to_owned(), r"D:\tv\Show\Season 1".to_owned()];
+        let found = svc
+            .items_in_scope_with(&[library], &roots, windows)
+            .await
+            .unwrap()
+            .expect("answers");
+        let mut ids: Vec<u128> = found
+            .into_iter()
+            .map(|r| r.id.as_u128() - 0x5D0_0000)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0x1, 0x2, 0x3, 0x7, 0x8]);
+        assert_eq!(
+            super::path_prefix_range(r"D:\tv\Show\", windows),
+            (
+                r"D:\tv\Show".to_owned(),
+                r"D:\tv\Show/".to_owned(),
+                r"D:\tv\Show]".to_owned()
             )
         );
     }
