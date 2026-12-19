@@ -110,6 +110,13 @@ async fn send(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
         .expect("body");
     let body = serde_json::from_slice(&body)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+    // A problem document carries a W3C traceId, checked here and left out of
+    // the comparisons.
+    let body = if body.get("type").is_some() {
+        ferrofin_api::test_support::without_trace_id(body)
+    } else {
+        body
+    };
     (status, body)
 }
 

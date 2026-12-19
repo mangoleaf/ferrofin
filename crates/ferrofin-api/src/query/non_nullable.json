@@ -4,21 +4,13 @@
   "eraseTombstones"
  ],
  "DELETE /Library/VirtualFolders": [
-  "name",
   "refreshLibrary"
  ],
  "DELETE /Library/VirtualFolders/Paths": [
-  "name",
-  "path",
   "refreshLibrary"
  ],
  "DELETE /MediaSegmentsApi/{segmentId}": [
-  "itemId",
-  "type"
- ],
- "DELETE /Videos/ActiveEncodings": [
-  "deviceId",
-  "playSessionId"
+  "itemId"
  ],
  "GET /Artists": [
   "enableTotalRecordCount"
@@ -39,8 +31,7 @@
  ],
  "GET /Audio/{itemId}/master.m3u8": [
   "enableAdaptiveBitrateStreaming",
-  "enableAudioVbrEncoding",
-  "mediaSourceId"
+  "enableAudioVbrEncoding"
  ],
  "GET /Audio/{itemId}/stream": [
   "enableAudioVbrEncoding"
@@ -52,22 +43,9 @@
   "enableAudioVbrEncoding",
   "enableRedirection"
  ],
- "GET /Devices/Info": [
-  "id"
- ],
- "GET /Devices/Options": [
-  "id"
- ],
- "GET /DisplayPreferences/{displayPreferencesId}": [
-  "client"
- ],
  "GET /Environment/DirectoryContents": [
   "includeDirectories",
-  "includeFiles",
-  "path"
- ],
- "GET /Environment/ParentPath": [
-  "path"
+  "includeFiles"
  ],
  "GET /Episode/{itemId}/Segments": [
   "includeSuppressed"
@@ -135,16 +113,12 @@
  "GET /Playback/BitrateTest": [
   "size"
  ],
- "GET /QuickConnect/Connect": [
-  "secret"
- ],
  "GET /Search/Hints": [
   "includeArtists",
   "includeGenres",
   "includeMedia",
   "includePeople",
-  "includeStudios",
-  "searchTerm"
+  "includeStudios"
  ],
  "GET /Shows/NextUp": [
   "enableResumable",
@@ -153,9 +127,6 @@
  ],
  "GET /Studios": [
   "enableTotalRecordCount"
- ],
- "GET /System/Logs/Log": [
-  "name"
  ],
  "GET /Trailers": [
   "enableTotalRecordCount"
@@ -202,8 +173,7 @@
   "alwaysBurnInSubtitleWhenTranscoding",
   "enableAdaptiveBitrateStreaming",
   "enableAudioVbrEncoding",
-  "enableTrickplay",
-  "mediaSourceId"
+  "enableTrickplay"
  ],
  "GET /Videos/{itemId}/stream": [
   "enableAudioVbrEncoding"
@@ -228,8 +198,7 @@
  ],
  "HEAD /Audio/{itemId}/master.m3u8": [
   "enableAdaptiveBitrateStreaming",
-  "enableAudioVbrEncoding",
-  "mediaSourceId"
+  "enableAudioVbrEncoding"
  ],
  "HEAD /Audio/{itemId}/stream": [
   "enableAudioVbrEncoding"
@@ -245,8 +214,7 @@
   "alwaysBurnInSubtitleWhenTranscoding",
   "enableAdaptiveBitrateStreaming",
   "enableAudioVbrEncoding",
-  "enableTrickplay",
-  "mediaSourceId"
+  "enableTrickplay"
  ],
  "HEAD /Videos/{itemId}/stream": [
   "enableAudioVbrEncoding"
@@ -254,20 +222,8 @@
  "HEAD /Videos/{itemId}/stream.{container}": [
   "enableAudioVbrEncoding"
  ],
- "POST /Audio/{itemId}/Lyrics": [
-  "fileName"
- ],
- "POST /Auth/Keys": [
-  "app"
- ],
  "POST /Collections": [
   "isLocked"
- ],
- "POST /Devices/Options": [
-  "id"
- ],
- "POST /DisplayPreferences/{displayPreferencesId}": [
-  "client"
  ],
  "POST /Intros/EraseTimestamps": [
   "eraseCache",
@@ -297,7 +253,6 @@
   "type"
  ],
  "POST /Library/VirtualFolders": [
-  "name",
   "refreshLibrary"
  ],
  "POST /Library/VirtualFolders/Name": [
@@ -306,15 +261,9 @@
  "POST /Library/VirtualFolders/Paths": [
   "refreshLibrary"
  ],
- "POST /LiveStreams/Close": [
-  "liveStreamId"
- ],
  "POST /LiveTv/ListingProviders": [
   "validateListings",
   "validateLogin"
- ],
- "POST /MediaSegmentsApi/{itemId}": [
-  "providerId"
  ],
  "POST /PlayingItems/{itemId}": [
   "canSeek"
@@ -323,29 +272,15 @@
   "isMuted",
   "isPaused"
  ],
- "POST /QuickConnect/Authorize": [
-  "code"
- ],
  "POST /Sessions/Capabilities": [
   "supportsMediaControl",
   "supportsPersistentIdentifier"
- ],
- "POST /Sessions/Playing/Ping": [
-  "playSessionId"
- ],
- "POST /Sessions/Viewing": [
-  "itemId"
  ],
  "POST /Sessions/{sessionId}/Playing": [
   "playCommand"
  ],
  "POST /Sessions/{sessionId}/Viewing": [
-  "itemId",
-  "itemName",
   "itemType"
- ],
- "POST /Users/{userId}/Authenticate": [
-  "pw"
  ],
  "POST /Users/{userId}/PlayingItems/{itemId}": [
   "canSeek"

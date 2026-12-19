@@ -239,11 +239,13 @@ compare with.
     so `DELETE /MediaSegmentsApi/{segmentId}` reaches the plugin's own segment
     by it first (a contradicting type is `400`, a tombstone `200`). A user's
     segment is added beside the mode's others, an analysed one on exactly its
-    range becoming the user's; a move makes the segment the user's and leaves
-    no tombstone; a re-type keeps an analysed segment's old range as a
-    tombstone; a delete keeps an analysed one as a tombstone and reopens the
-    item's mode; a restore brings a tombstone back analysed with its source,
-    its hash dropped. The editor image carries upstream's revision (SHA-256
+    range becoming the user's, and the analysed ones beside it stay through
+    the stale cleanup and a settled-season reset, since no analyzer takes
+    that mode up again (`ResetItemsForReanalysisAsync`); a move makes the
+    segment the user's and leaves no tombstone; a re-type keeps an analysed
+    segment's old range as a tombstone; a delete keeps an analysed one as a
+    tombstone and reopens the item's mode; a restore brings a tombstone back
+    analysed with its source, its hash dropped. The editor image carries upstream's revision (SHA-256
     over every row, tombstones too) as its `ETag`: `PUT` needs `If-Match`
     (`428` without, `412` stale, `*` any), keeps the rows it names, tombstones
     the analysed ones it leaves out and reopens every mode of the item. A
@@ -599,10 +601,15 @@ compare with.
     source, which outranks Chromaprint's, the black-frame fallback's and a
     credits-derived preview. A scan that could not read everything leaves the
     episode unresolved: its rows stay served and it is analysed again next
-    pass; a match without an end settles it with its standing rows. The
-    patterns, with markup removed from the cue and its whitespace collapsed,
-    go through the chapter patterns' .NET translation, which now also spells
-    out `\b` and `\B` as .NET's boundaries
+    pass; a match without an end settles it with its standing rows; a
+    complete scan without a match deletes the episode's subtitle rows of the
+    mode before the rest of the chain runs (`ClearSubtitleSegmentsAsync`). A
+    settled-season reset keeps the subtitle rows of the modes detecting from
+    subtitles under an action other than None until then
+    (`GetSubtitleModesToPreserve`). The patterns, with markup removed from
+    the cue and its whitespace collapsed, go through the chapter patterns'
+    .NET translation, which now also spells out `\b` and `\B` as .NET's
+    boundaries
     (`intro_skipper/testdata/subtitle_pattern_oracle.json`, no difference); an
     invalid pattern leaves the mode open. A Chromaprint recap now ends at the
     first black run of at least 2 s after its sting (`67c224a`), an anchored
@@ -628,14 +635,27 @@ compare with.
     from subtitles runs the full chain; the rest get the subtitle analyzer
     alone. The chain then runs over the other episodes only, and only while
     one of them is open; a marked one is a Chromaprint comparison reference,
-    never written. While a mode detects from subtitles, each episode it
-    records carries the version of the sidecars it read
-    (`SubtitleSidecarFiles.FileVersion`: their names, lengths and write
-    times; migration `0062`), each folder listed once per pass
-    (`FolderListings`), so a sidecar added, rewritten or removed reruns that
-    mode's subtitle detection for that episode, or its full chain when the
-    mode's conventional settings changed too, and the pass logs "subtitle
-    files changed since analysis".
+    never written.
+  - file versions (`d07e536` PR 977, `a83b385` PR 1078, gl-2147, migrations
+    `0062` and `0063`): each episode a mode records carries its file version
+    (`RecordedFileVersion`): the media file's (`FileVersion`, its
+    `DateModified` in ticks), or while the mode detects from subtitles its
+    sidecars' (`SubtitleSidecarFiles.FileVersion`: the media version with
+    their names, lengths and write times), each folder listed once per pass
+    (`FolderListings`). The verification compares them with every record of
+    the episode, of a mode the pass runs or not (`ClassifyFileVersion`): a
+    record of another media version resets the episode (its caches,
+    automatic segments and records go; a user's segments and tombstones
+    stay), so a replaced file a refresh missed is analysed again in every
+    mode; a changed sidecar reruns that mode's subtitle detection alone while
+    another record confirms the media version and the mode's conventional
+    settings are unchanged, and its full chain otherwise; neither one can tell
+    a sidecar change from a replaced file, so without a record that confirms
+    the media version it resets the episode. A record without a version
+    (written before `0063`, by the version before it beside it in a rolling
+    update, or by an editor route's re-arm) is stamped with the media version
+    (`BackfillFileVersionsAsync`). The pass logs "media file changed since
+    analysis" and "subtitle files changed since analysis" at information.
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -749,14 +769,13 @@ compare with.
     page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
     through `yuv420p10le` first; a hardware run that exits nonzero, times out
     or breaks the pipe is thrown away and run again in software. The video
-    stream is probed for each scan, the keyframe scans' in software too
-    (upstream: once per pass), and the probe reads ffmpeg's whole log, as
-    every scan here does (upstream caps it at 1 MiB and fails a keyframe scan
-    whose cap cuts the log before the stream mapping, PR 1090 and `b9347eb`;
-    the scan right after prints the same tags uncapped). A failed hardware
-    run warns once per run of the server and is logged at debug after that
-    (upstream: information, per file); the HEVC slice-thread retry is logged
-    at debug (upstream: information).
+    stream probe reads ffmpeg's whole log, as every scan here does (upstream
+    caps it at 1 MiB and fails a keyframe scan whose cap cuts the log before
+    the stream mapping, PR 1090 and `b9347eb`; the scan right after prints the
+    same tags uncapped). A failed hardware run warns once per run of the
+    server and is logged at debug after that (upstream: information, per
+    file); the HEVC slice-thread retry is logged at debug (upstream:
+    information).
   - **Credits pass, logging and refusals:** an
     episode whose credits analysis failed (a scan, an adjustment or a write)
     is logged at debug, the pass warns once with the first write or
@@ -773,11 +792,10 @@ compare with.
     As 12.0's (`3ea3f95` PR 1103), the provider's cleanup deletes the item's
     detection caches and its detected segments, and drops it from every
     season's analysed lists, so the next pass analyses the new file; segments
-    a user entered stay (owner decision 2026-11-14, gl-1696). 12.0 also
-    records the file's write time with each analysis (`d07e536` PR 977), which
-    reopens a replaced file a refresh missed; here no media file version is
-    stored (only the sidecar version of Subtitles), and only the scan's prune
-    resets a file. An analysis of the episode's
+    a user entered stay (owner decision 2026-11-14, gl-1696). As 12.0's
+    (`d07e536` PR 977), each analysis also records the file's version, so a
+    replaced file a refresh missed is reset by the next pass (file versions,
+    above). An analysis of the episode's
     season running at the time forgets it again once it has stored its
     results, or the old file's analysis would stand (gl-1694).
   - **Failures:** a store write failure fails the season, retried next pass,
@@ -849,16 +867,17 @@ compare with.
     subtitle detection alone again). In the chain, `ClearSubtitleSegmentsAsync`
     has no counterpart: a subtitle row an episode still holds when the
     analyzer runs is stale, and the cleanup after the chain removes it. The
-    sidecar versions sit on the season's state of the mode
-    (`SubtitleFileVersions`, a JSON object of episode ids), as the hashes do;
-    Ferrofin records no media version (Changed files), so the version is
-    12.0's for an episode without one (an empty first line, none without a
-    sidecar), and a recorded episode's media file counts as confirmed: a
-    sidecar change reruns subtitle detection alone where 12.0 without a media
-    version runs the full chain. A folder that cannot be listed leaves the
-    episode out of the pass, as upstream's per-episode catch does, and out of
-    the season's record as a missing file is, so it runs the full chain next
-    pass (upstream keeps its record). The language table
+    file versions sit on the season's state of the mode, as the hashes do: a
+    record's media version in `FileVersions`, its sidecars' in
+    `SubtitleFileVersions` (JSON objects of episode ids), an episode in one of
+    the two. A folder that cannot be
+    listed leaves the episode out of the pass, as upstream's per-episode catch
+    does, and out of the season's record as a missing file is, so it runs the
+    full chain next pass (upstream keeps its record). Porting 12.0's
+    per-episode record, which would keep a kept row's own hash and retry a
+    failed subtitle-only rerun alone, is gl-2189 and gl-2190, each to be
+    investigated first for whether it is worth doing (owner decision
+    2026-12-18). The language table
     is .NET 10's neutral cultures on ICU, copied
     (`ffmpeg/neutral_cultures.tsv`); a non-UTF-8 sidecar's charset is guessed
     with `chardetng`, as the server's subtitle encoder guesses it, where

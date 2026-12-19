@@ -293,39 +293,7 @@ pub(super) fn is_external_src(src: &str) -> bool {
     !src.trim().starts_with('/')
 }
 
-/// A string literal as `JsonSerializer.Serialize(string)` writes it, with
-/// `JavaScriptEncoder.Default`: `\b \t \n \f \r \\` as such, the printable
-/// ASCII characters but `" & ' + < >` and the grave accent, and every other
-/// UTF-16 unit as an upper-case `\uXXXX` (`JsonWriterHelper.Escaping`, .NET 10).
-pub(super) fn json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '\\' => out.push_str("\\\\"),
-            '"' | '&' | '\'' | '+' | '<' | '>' | '`' => push_hex(&mut out, c),
-            ' '..='~' => out.push(c),
-            _ => push_hex(&mut out, c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `c` as `\uXXXX`, one per UTF-16 unit.
-fn push_hex(out: &mut String, c: char) {
-    use std::fmt::Write as _;
-    let mut units = [0u16; 2];
-    for unit in c.encode_utf16(&mut units) {
-        // Writing into a String cannot fail.
-        let _ = write!(out, "\\u{unit:04X}");
-    }
-}
+pub(super) use ferrofin_util::dotnet_json::string as json_string;
 
 #[cfg(test)]
 mod tests;

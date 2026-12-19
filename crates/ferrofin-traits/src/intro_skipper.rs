@@ -87,9 +87,14 @@ pub struct SeasonState {
     pub keep_hash: Option<String>,
     /// The episodes the last settled-season reanalysis covered.
     pub settled_episode_ids: HashSet<Uuid>,
-    /// The version of the subtitle sidecars each analysed episode's subtitle
-    /// detection read (`AnalysisRecord.FileVersion` while the mode detects
-    /// from subtitles); an episode that had none is absent.
+    /// The media file version each analysed episode was recorded with while
+    /// the mode did not detect from subtitles (`AnalysisRecord.FileVersion`,
+    /// `RecordedFileVersion`).
+    pub file_versions: HashMap<Uuid, i64>,
+    /// The sidecar version (which carries the media file's) each analysed
+    /// episode was recorded with while the mode detected from subtitles. An
+    /// episode is in one of the two maps, or in neither when it was recorded
+    /// without a version.
     pub subtitle_file_versions: HashMap<Uuid, i64>,
 }
 
@@ -816,16 +821,17 @@ pub trait IntroSkipperStore: Send + Sync {
         keep_hash: &str,
     ) -> Result<(), ServiceError>;
 
-    /// Replaces the season's `mode` state's sidecar versions
-    /// ([`SeasonState::subtitle_file_versions`]) with `versions`, recorded
-    /// with the episodes a pass analysed while the mode detects from
-    /// subtitles (`MarkItemsAnalyzedAsync`'s `RecordedFileVersion`). Written
-    /// after [`Self::set_episode_ids`], which creates the state.
-    async fn set_subtitle_file_versions(
+    /// Replaces the season's `mode` state's file versions with `media` and
+    /// `sidecars` ([`SeasonState::file_versions`],
+    /// [`SeasonState::subtitle_file_versions`]): those of the episodes a pass
+    /// recorded (`MarkItemsAnalyzedAsync`'s `RecordedFileVersion`), written
+    /// after [`Self::set_episode_ids`], which creates the state, or the
+    /// stamps of `BackfillFileVersionsAsync`.
+    async fn set_file_versions(
         &self,
         season_id: Uuid,
         mode: AnalysisMode,
-        versions: &HashMap<Uuid, i64>,
+        (media, sidecars): (&HashMap<Uuid, i64>, &HashMap<Uuid, i64>),
     ) -> Result<(), ServiceError>;
 
     /// Stores `keep_hash` on the season's `mode` state while it still holds
@@ -909,13 +915,19 @@ pub trait IntroSkipperStore: Send + Sync {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError>;
 
-    /// Deletes the items' automatic segments of `modes` and empties those
-    /// modes' analysed lists, together (`ResetSeasonForReanalysisAsync`).
+    /// Deletes the items' automatic segments of `modes` and drops the items
+    /// from those modes' analysed lists, together (12.0's
+    /// `ResetItemsForReanalysisAsync`). An automatic segment beside a user's
+    /// of its mode stays, since analysis never takes that mode up again, and
+    /// so do the subtitle segments of `preserve_subtitle_modes`, standing
+    /// until the subtitle analyzer replaces or clears them. Only the items
+    /// that lost a segment are journaled.
     async fn reset_season(
         &self,
         season_id: Uuid,
         episode_ids: &[Uuid],
         modes: &[AnalysisMode],
+        preserve_subtitle_modes: &[AnalysisMode],
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic segments, and their tombstones with
@@ -1761,14 +1773,15 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(())
     }
 
-    async fn set_subtitle_file_versions(
+    async fn set_file_versions(
         &self,
         season_id: Uuid,
         mode: AnalysisMode,
-        versions: &HashMap<Uuid, i64>,
+        (media, sidecars): (&HashMap<Uuid, i64>, &HashMap<Uuid, i64>),
     ) -> Result<(), ServiceError> {
         if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode)) {
-            state.subtitle_file_versions.clone_from(versions);
+            state.file_versions.clone_from(media);
+            state.subtitle_file_versions.clone_from(sidecars);
         }
         Ok(())
     }
@@ -1925,15 +1938,26 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         season_id: Uuid,
         episode_ids: &[Uuid],
         modes: &[AnalysisMode],
+        preserve_subtitle_modes: &[AnalysisMode],
     ) -> Result<(), ServiceError> {
         if episode_ids.is_empty() || modes.is_empty() {
             return Ok(());
         }
         let mut memory = self.lock()?;
+        let users: HashSet<(Uuid, AnalysisMode)> = memory
+            .segments
+            .iter()
+            .filter(|s| s.is_user_provided)
+            .map(|s| (s.item_id, s.mode))
+            .collect();
         let mut reset = Vec::new();
         memory.segments.retain(|s| {
-            let gone =
-                episode_ids.contains(&s.item_id) && modes.contains(&s.mode) && !s.is_user_provided;
+            let gone = episode_ids.contains(&s.item_id)
+                && modes.contains(&s.mode)
+                && !s.is_user_provided
+                && !users.contains(&(s.item_id, s.mode))
+                && !(s.source == SegmentSource::Subtitle
+                    && preserve_subtitle_modes.contains(&s.mode));
             if gone {
                 reset.push(s.item_id);
             }
@@ -1942,7 +1966,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         memory.enqueue(reset);
         for ((season, mode), state) in &mut memory.states {
             if *season == season_id && modes.contains(mode) {
-                state.episode_ids.clear();
+                state.episode_ids.retain(|id| !episode_ids.contains(id));
             }
         }
         Ok(())
