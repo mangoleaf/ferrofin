@@ -173,16 +173,20 @@ fn process_start_time_seconds(clk_tck: f64) -> Option<f64> {
 }
 
 // ── pure parsers (unit-tested) ───────────────────────────────────────────────
+//
+// Only Linux-gated code calls them; the tests run them on every platform.
 
 /// Returns the whitespace-split fields of `/proc/self/stat` AFTER the process
 /// name — i.e. starting at field 3 (`state`). Splitting after the LAST `)`
 /// survives a `comm` containing spaces or parentheses.
+#[cfg(any(target_os = "linux", test))]
 fn stat_fields_after_comm(stat: &str) -> Option<Vec<&str>> {
     let rest = &stat[stat.rfind(')')? + 1..];
     Some(rest.split_whitespace().collect())
 }
 
 /// `utime + stime` in clock ticks (`/proc/self/stat` fields 14 + 15).
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
     let f = stat_fields_after_comm(stat)?; // f[0] == field 3 (state)
     let utime: u64 = f.get(11)?.parse().ok()?; // field 14
@@ -191,21 +195,25 @@ fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
 }
 
 /// Thread count (`/proc/self/stat` field 20).
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat_num_threads(stat: &str) -> Option<u64> {
     stat_fields_after_comm(stat)?.get(17)?.parse().ok() // field 20
 }
 
 /// Process start time in clock ticks since boot (`/proc/self/stat` field 22).
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat_starttime(stat: &str) -> Option<u64> {
     stat_fields_after_comm(stat)?.get(19)?.parse().ok() // field 22
 }
 
 /// The `n`-th (0-based) space-separated field of `/proc/self/statm`, in pages.
+#[cfg(any(target_os = "linux", test))]
 fn parse_statm_field(statm: &str, n: usize) -> Option<u64> {
     statm.split_whitespace().nth(n)?.parse().ok()
 }
 
 /// `RssAnon:` from `/proc/self/status`, in kibibytes.
+#[cfg(any(target_os = "linux", test))]
 fn parse_status_rss_anon_kib(status: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("RssAnon:") {
@@ -216,6 +224,7 @@ fn parse_status_rss_anon_kib(status: &str) -> Option<u64> {
 }
 
 /// The boot time (`btime` line) from `/proc/stat`, in seconds since the epoch.
+#[cfg(any(target_os = "linux", test))]
 fn parse_btime(stat: &str) -> Option<u64> {
     for line in stat.lines() {
         if let Some(rest) = line.strip_prefix("btime ") {
