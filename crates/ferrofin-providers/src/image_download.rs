@@ -401,6 +401,8 @@ mod body_tests {
         let agent = format!("user-agent: {}\r\n", ferrofin_health::USER_AGENT);
         assert!(head.contains(&agent.to_ascii_lowercase()), "{head}");
         assert!(head.contains("accept-encoding: "), "{head}");
+        // Only the OpenSubtitles link fetch adds a key (gl-2132).
+        assert!(!head.contains("api-key"), "{head}");
     }
 
     /// A body past the limit stops there whether or not it says so up front.
