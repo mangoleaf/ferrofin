@@ -202,8 +202,10 @@ pub trait SubtitleIo: Send + Sync {
     /// `File.Exists` skip in `ExtractAllExtractableSubtitles` — without it every
     /// subtitle request re-runs the full-file ffmpeg extraction (seconds per
     /// request) instead of hitting the cache.
-    fn file_exists(&self, path: &str) -> bool {
-        std::path::Path::new(path).is_file()
+    async fn file_exists(&self, path: &str) -> bool {
+        tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
     }
 
     /// Opens the local file at `path` and reads at most one byte: the
@@ -229,8 +231,8 @@ pub trait SubtitleIo: Send + Sync {
     /// does not exist or its metadata cannot be read.
     ///
     /// Used after extraction to verify that ffmpeg produced a non-empty output.
-    fn file_size(&self, path: &str) -> Option<u64> {
-        std::fs::metadata(path).ok().map(|m| m.len())
+    async fn file_size(&self, path: &str) -> Option<u64> {
+        tokio::fs::metadata(path).await.ok().map(|m| m.len())
     }
 
     /// Removes the file at `path`. Returns `Ok` on success or if the file does
@@ -243,8 +245,8 @@ pub trait SubtitleIo: Send + Sync {
     /// # Errors
     ///
     /// Returns an error message when the file exists but cannot be deleted.
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        match std::fs::remove_file(path) {
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("delete {path}: {e}")),
@@ -253,14 +255,17 @@ pub trait SubtitleIo: Send + Sync {
 
     /// Writes `content` to the file at `path`, creating or truncating it.
     ///
-    /// Used by the ASS font fix-up to rewrite a successfully extracted subtitle
-    /// with `Arial Unicode MS` in place of `Arial`.
+    /// Used for a cache's `.meta` sidecar, and by the ASS font fix-up to
+    /// rewrite a successfully extracted subtitle with `Arial Unicode MS` in
+    /// place of `Arial`.
     ///
     /// # Errors
     ///
     /// Returns an error message if the write fails.
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        tokio::fs::write(path, content)
+            .await
+            .map_err(|e| format!("write {path}: {e}"))
     }
 
     /// The size in bytes and the last-write time, in .NET ticks (100 ns
@@ -268,8 +273,9 @@ pub trait SubtitleIo: Send + Sync {
     /// it does not exist: the `FileInfo.Length`/`LastWriteTimeUtc.Ticks` pair a
     /// subtitle cache's `.meta` sidecar records, so a sidecar Jellyfin 12 wrote
     /// still matches.
-    fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
-        let metadata = std::fs::metadata(path)
+    async fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
+        let metadata = tokio::fs::metadata(path)
+            .await
             .ok()
             .filter(std::fs::Metadata::is_file)?;
         let since_epoch = metadata
@@ -312,6 +318,25 @@ fn cache_meta_path(cache_path: &str) -> String {
 /// `SubtitleEncoder.FormatCacheMeta`: `{size}:{ticks}`, as Jellyfin 12 writes it.
 fn format_cache_meta((size, ticks): (u64, i64)) -> String {
     format!("{size}:{ticks}")
+}
+
+/// The file a subtitle cache is built from, with its stamp read at most once:
+/// a request checks the cache of every track of the file, and statting it
+/// once per track gives the same answer each time (gl-2183). The stamp is the
+/// one the first freshness check read, so it serves the checks only: what an
+/// extraction records, or a check after it, reads the file again.
+struct CacheSource<'a> {
+    path: &'a str,
+    stamp: tokio::sync::OnceCell<Option<(u64, i64)>>,
+}
+
+impl<'a> CacheSource<'a> {
+    fn new(path: &'a str) -> Self {
+        Self {
+            path,
+            stamp: tokio::sync::OnceCell::new(),
+        }
+    }
 }
 
 /// Resolved information about a readable subtitle file.
@@ -557,17 +582,19 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
     }
 
     /// `SubtitleEncoder.IsCachedSubtitleFresh`: whether the cache file at
-    /// `cache_path` can be served for `source_path`. A missing or empty cache
-    /// is stale and a missing source keeps the cache. Otherwise the cache's
+    /// `cache_path` can be served for `source`. A missing or empty cache is
+    /// stale and a missing source keeps the cache. Otherwise the cache's
     /// `.meta` sidecar must record the source's current size and last-write
     /// time, so a cache from before the sidecar existed is rebuilt once.
-    async fn is_cached_subtitle_fresh(&self, cache_path: &str, source_path: &str) -> bool {
-        if !self.io.file_exists(cache_path) || self.io.file_size(cache_path) == Some(0) {
+    async fn is_cached_subtitle_fresh(&self, cache_path: &str, source: &CacheSource<'_>) -> bool {
+        if !self.io.file_exists(cache_path).await || self.io.file_size(cache_path).await == Some(0)
+        {
             return false;
         }
-        let Some(stamp) = Some(source_path)
-            .filter(|path| !path.is_empty())
-            .and_then(|path| self.io.file_stamp(path))
+        let Some(stamp) = *source
+            .stamp
+            .get_or_init(|| self.source_stamp(source.path))
+            .await
         else {
             return true;
         };
@@ -577,20 +604,31 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             .is_ok_and(|recorded| recorded == format_cache_meta(stamp).as_bytes())
     }
 
-    /// `SubtitleEncoder.WriteCacheMeta`: records `source_path`'s current size
-    /// and last-write time beside the cache file built from it.
-    fn write_cache_meta(&self, cache_path: &str, source_path: &str) {
-        let Some(stamp) = Some(source_path)
-            .filter(|path| !path.is_empty())
-            .and_then(|path| self.io.file_stamp(path))
-        else {
+    /// The size and last-write time of `source_path`, or `None` when it is
+    /// empty or not a file.
+    async fn source_stamp(&self, source_path: &str) -> Option<(u64, i64)> {
+        if source_path.is_empty() {
+            return None;
+        }
+        self.io.file_stamp(source_path).await
+    }
+
+    /// `SubtitleEncoder.WriteCacheMeta` for each of `cache_paths`: records
+    /// `source_path`'s size and last-write time, read once the extraction is
+    /// done (once for all of them), beside each cache file built from it.
+    async fn write_cache_meta(&self, cache_paths: &[String], source_path: &str) {
+        let Some(stamp) = self.source_stamp(source_path).await else {
             return;
         };
-        if let Err(err) = self.io.write_file(
-            &cache_meta_path(cache_path),
-            format_cache_meta(stamp).as_bytes(),
-        ) {
-            tracing::warn!(cache_path, %err, "failed to record subtitle cache metadata");
+        let meta = format_cache_meta(stamp);
+        for cache_path in cache_paths {
+            if let Err(err) = self
+                .io
+                .write_file(&cache_meta_path(cache_path), meta.as_bytes())
+                .await
+            {
+                tracing::warn!(path = %cache_path, error = %err, "failed to record subtitle cache metadata");
+            }
         }
     }
 
@@ -772,6 +810,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         // concurrent extractions of the same cache never race (the C# per-path
         // `AsyncKeyedLock`).
         let mut held = Vec::new();
+        let media_file = CacheSource::new(&source_path);
 
         for stream in &media_source.media_streams {
             if !stream.is_extractable_subtitle_stream() {
@@ -809,10 +848,12 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             // the lock first also means a concurrent extraction of the same
             // path completes before the check.
             let guard = self.locks.get(&output_path).lock_owned().await;
+            let own_file;
             let cache_source = if stream_path.is_empty() {
-                source_path.as_str()
+                &media_file
             } else {
-                stream_path.as_str()
+                own_file = CacheSource::new(&stream_path);
+                &own_file
             };
             if self
                 .is_cached_subtitle_fresh(&output_path, cache_source)
@@ -866,9 +907,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             self.validate_extraction(&source_path, &output_paths, result)
                 .await;
             if extracted {
-                for output_path in &output_paths {
-                    self.write_cache_meta(output_path, &source_path);
-                }
+                self.write_cache_meta(&output_paths, &source_path).await;
             }
         }
         drop(held);
@@ -903,6 +942,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             let mut args = format!("-y -i {input_path}");
             let mut output_paths: Vec<String> = Vec::new();
             let mut held = Vec::new();
+            let mks_file = CacheSource::new(file);
             for &stream in streams.iter().filter(|stream| {
                 mks_path(stream).is_some_and(|path| path.eq_ignore_ascii_case(file))
             }) {
@@ -921,7 +961,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                     continue;
                 }
                 let guard = self.locks.get(&output_path).lock_owned().await;
-                if self.is_cached_subtitle_fresh(&output_path, file).await {
+                if self.is_cached_subtitle_fresh(&output_path, &mks_file).await {
                     continue;
                 }
                 held.push(guard);
@@ -950,9 +990,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             let extracted = result.is_ok();
             self.validate_extraction(file, &output_paths, result).await;
             if extracted {
-                for output_path in &output_paths {
-                    self.write_cache_meta(output_path, file);
-                }
+                self.write_cache_meta(&output_paths, file).await;
             }
             drop(held);
         }
@@ -980,7 +1018,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                 // upstream's `exitCode == -1` branch.
                 for path in output_paths {
                     tracing::warn!(path = %path, "deleting extracted subtitle due to failure");
-                    if let Err(e) = self.io.delete_file(path) {
+                    if let Err(e) = self.io.delete_file(path).await {
                         tracing::error!(error = %e, path = %path, "error deleting extracted subtitle");
                     }
                 }
@@ -991,7 +1029,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                 // still fail to produce some outputs.
                 let mut failed = false;
                 for path in output_paths {
-                    match self.io.file_size(path) {
+                    match self.io.file_size(path).await {
                         Some(size) if size > 0 => {
                             if ends_with_ignore_ascii_case(path, ".ass") {
                                 self.set_ass_font(path).await;
@@ -1008,7 +1046,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                                 "ffmpeg subtitle extraction failed"
                             );
                             tracing::warn!(path = %path, "deleting extracted subtitle due to failure");
-                            if let Err(e) = self.io.delete_file(path) {
+                            if let Err(e) = self.io.delete_file(path).await {
                                 tracing::error!(error = %e, path = %path, "error deleting extracted subtitle");
                             }
                         }
@@ -1038,7 +1076,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         // `ConvertTextSubtitleToSrt`: a conversion of this revision of the
         // sidecar is reused instead of running ffmpeg on every request.
         if self
-            .is_cached_subtitle_fresh(output_path, &input_path)
+            .is_cached_subtitle_fresh(output_path, &CacheSource::new(&input_path))
             .await
         {
             return Ok(());
@@ -1079,13 +1117,14 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         // Verify the output was written and is non-empty (port of upstream's
         // per-output check in `ExtractSubtitlesForFile`, also reached via
         // `ExtractTextSubtitleInternal`).
-        match self.io.file_size(output_path) {
+        match self.io.file_size(output_path).await {
             Some(size) if size > 0 => {
-                self.write_cache_meta(output_path, &input_path);
+                self.write_cache_meta(&[output_path.to_owned()], &input_path)
+                    .await;
                 Ok(())
             }
             _ => {
-                let _ = self.io.delete_file(output_path);
+                let _ = self.io.delete_file(output_path).await;
                 let mut message =
                     format!("ffmpeg subtitle conversion produced no output for {output_path}");
                 if !stderr.is_empty() {
@@ -1113,7 +1152,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         };
         if let Some(replaced) = set_ass_font_text(text) {
             tracing::info!(path = %path, "setting ASS font within extracted subtitle");
-            if let Err(e) = self.io.write_file(path, replaced.as_bytes()) {
+            if let Err(e) = self.io.write_file(path, replaced.as_bytes()).await {
                 tracing::warn!(error = %e, path = %path, "could not write ASS font fix-up");
             }
         }
