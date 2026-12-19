@@ -3890,11 +3890,11 @@ mod tests {
     #[case::padded(Some(" 9c4e63f1-031b-4f25-988b-4f7d78a8b53e "), Ok(Some(PROGRAM)))]
     #[case::urn(
         Some("urn:uuid:9c4e63f1-031b-4f25-988b-4f7d78a8b53e"),
-        Err("Failed to deserialize query string: programId: ")
+        Err(r#""errors":{"programId":["The value \u0027urn:uuid:9c4e63f1-031b-4f25-988b-4f7d78a8b53e\u0027 is not valid."]}"#)
     )]
     #[case::garbage(
         Some("not-a-guid"),
-        Err("Failed to deserialize query string: programId: ")
+        Err(r#""errors":{"programId":["The value \u0027not-a-guid\u0027 is not valid."]}"#)
     )]
     #[case::nil(
         Some("00000000-0000-0000-0000-000000000000"),

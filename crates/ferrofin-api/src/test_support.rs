@@ -3363,6 +3363,53 @@ pub fn elevated_state_with_library_and_providers(
     )
 }
 
+/// `document` without its `traceId`, once that is checked to be the W3C trace
+/// id every problem document carries (`00-<trace>-<span>-<flags>`), so a test
+/// can compare the rest exactly.
+///
+/// # Panics
+///
+/// When `document` has no such `traceId`.
+#[must_use]
+pub fn without_trace_id(mut document: serde_json::Value) -> serde_json::Value {
+    let trace_id = document
+        .as_object_mut()
+        .and_then(|members| members.remove("traceId"));
+    let parts: Vec<usize> = trace_id
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .split('-')
+        .map(str::len)
+        .collect();
+    assert_eq!(parts, [2, 32, 16, 2], "traceId {trace_id:?} in {document}");
+    document
+}
+
+/// The `errors` of the query binder's `400` in `body`, once the rest of the
+/// document is checked to be ASP.NET's `ValidationProblemDetails`: its `type`,
+/// `title` and `status`, and a W3C `traceId` ([`without_trace_id`]).
+///
+/// # Panics
+///
+/// When `body` is not that document.
+#[must_use]
+pub fn query_problem_errors(body: &str) -> serde_json::Value {
+    let document = without_trace_id(
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}")),
+    );
+    assert_eq!(
+        document["type"], "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+        "{body}"
+    );
+    assert_eq!(
+        document["title"], "One or more validation errors occurred.",
+        "{body}"
+    );
+    assert_eq!(document["status"], 400, "{body}");
+    document["errors"].clone()
+}
+
 /// `name=value` pairs for every query member upstream requires on `method`
 /// `path` (any template spelling), except `except`. The value suits the
 /// member's OpenAPI `schema` type when `operation` gives one, so a probe

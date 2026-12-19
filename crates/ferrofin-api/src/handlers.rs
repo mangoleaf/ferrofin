@@ -1086,7 +1086,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// no HTTP response shows.
 /// `task-queue` is when a scheduled-task request queued behind a busy task
 /// starts, which the operations that queue a library scan, a guide refresh or
-/// a task run share.
+/// a task run share. `query-binding` is how a query string binds and the 400
+/// one that does not bind answers, which every operation with a query
+/// parameter shares.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1121,6 +1123,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "route-matching",
     "sync-play-groups",
     "task-queue",
+    "query-binding",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1148,6 +1151,53 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "query-binding",
+        upstream_file: "Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs",
+        upstream_method: "AddJellyfinApi",
+        ferrofin: "How every route binds its query string, and the 400 a query that does not \
+                   bind answers. query.rs Query and value.rs: keys matched ignoring case, a \
+                   scalar's first value bound, each value converted as SimpleTypeModelBinder's \
+                   TypeConverter converts it (ConvertEmptyStringToNull, bool.TryParse, \
+                   BaseNumberConverter's hex, DoubleModelBinder, Enum.Parse with \
+                   EnumTypeModelBinder's undefined-value check, and the \
+                   NullableEnumModelBinderProvider AddJellyfinApi registers); the generated \
+                   non_nullable and required tables (contracts/gen_query_nullability.py, from \
+                   every action's C# signature, Jellyfin's and the ported plugins'), for \
+                   CheckModel's \"The value '' is invalid.\" on a blank non-nullable value type \
+                   and [Required]'s \"The X field is required.\" on an absent member or a blank \
+                   reference type; and QueryRejection, the answer of the ModelStateInvalidFilter \
+                   that BaseJellyfinApiController's [ApiController] installs (AddJellyfinApi sets \
+                   no ApiBehaviorOptions): one 400 ValidationProblemDetails, application/json \
+                   as [Produces] makes it, naming every failing member under the C# parameter's \
+                   name, \"The value 'x' is not valid.\" for a value that does not convert \
+                   (TryAddModelError on a FormatException or OverflowException) quoting every \
+                   non-empty value of the key, its keys in ModelStateDictionary order and its \
+                   strings escaped as System.Text.Json's default encoder escapes them \
+                   (extract.rs ProblemDetails::to_json), with a traceId. Compared with \
+                   AddJellyfinApi and BaseJellyfinApiController at the pinned v12.4 tag, and \
+                   live against Jellyfin 12.4 with Intro Skipper 12.0.8.0: /Items, /Search/Hints, \
+                   /Library/VirtualFolders, the image index and remote image download routes, \
+                   and Intro Skipper's editor delete and erase routes.",
+        date: "2026-12-18",
+        divergences: &[
+            "Failures in different extractors (route values, the body, the query) are not \
+             merged into one body: the first extractor to fail answers alone. Fix path: \
+             gl-1672.",
+            "A query value a handler checks itself after binding (the activity log's \
+             sortBy and sortOrder, Intro Skipper's undefined erase mode, the bitrate test's \
+             [Range] size) answers Ferrofin's error shape, where upstream's model state files \
+             it in the same ValidationProblemDetails. Fix path: gl-666.",
+            "A non-nullable wire enum (ImageType type, BaseItemKind itemType, AnalysisMode \
+             mode) binds an undefined number, which EnumTypeModelBinder refuses as \"The value \
+             '99' is invalid.\". Fix path: gl-2177.",
+            "The traceId is the request span's OpenTelemetry context while export is on \
+             (sampled or not, as its flags say), or a new random id while it is off; an \
+             incoming traceparent header does not parent it, as it parents upstream's request \
+             Activity: inbound trace-context extraction is out of scope \
+             (docs/conventions/TRACING.md, section 8).",
+        ],
+    },
     VerifiedSubsystem {
         key: "task-queue",
         upstream_file: "Emby.Server.Implementations/ScheduledTasks/TaskManager.cs",
@@ -3991,8 +4041,8 @@ const ITEM_IMAGE_DELETE_DIVERGENCES: &[&str] = &[
      album's cover that the album and every one of its tracks named, and rows a library scan \
      has not yet replaced may still name it (docs/MUSIC_ARTWORK.md); DeleteImageAsync deletes \
      any local file. No build writes there any more (gl-692, gl-1633).",
-    "The 400 and 404 bodies of the binder and of a missing item are Ferrofin's error shape, \
-     not upstream's. Fix path: gl-666.",
+    "The 400 bodies of the route's binder ({imageType}, and the index segment) and the 404 of a \
+     missing item are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
 ];
 
 /// The code path the item image rows share after their handler.
@@ -4059,7 +4109,9 @@ const ITEM_IMAGE_DIVERGENCES: &[&str] = &[
     "An anonymous request serves an image of an item whose stored Type names no item \
      kind (a removed plugin's item); upstream's GetItemById is null for it, a 404. A \
      signed-in request is a 404 here too. Fix path: gl-1967.",
-    "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+    "The 400 bodies of the route's binder ({imageType}, and the index segment) and of a format \
+     number no ImageFormat member has (upstream's exception middleware text), and the 404 of \
+     a missing item, are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
 ];
 
 /// The code path the six `/{kind}/{itemId}/Similar` rows share: one handler
@@ -4181,9 +4233,8 @@ const SIMILAR_ITEMS_DIVERGENCES: &[&str] = &[
      provider answers nothing; the oversample saturates here. Jellyfin bug not ported.",
     "A malformed id in excludeArtistIds is a 400; upstream's \
      CommaDelimitedCollectionModelBinder drops it. Fix path: gl-884.",
-    "The 400 (a value the query binder cannot convert), 403 (another user's id without the \
-     administrator role) and 404 (an item the user cannot see) bodies are Ferrofin's error \
-     shape, not upstream's. Fix path: gl-666.",
+    "The 403 (another user's id without the administrator role) and 404 (an item the user cannot \
+     see) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
 ];
 
 /// How a movie or trailer seed's score pass differs from upstream's, for the
@@ -4438,10 +4489,9 @@ pub const VERIFIED: &[Verified] = &[
          those of a series or season it links) within those libraries, as upstream's \
          comment intends. Owner decision 2026-11-02 (gl-36): Jellyfin bug not ported. One \
          with no linked children is empty in both.",
-            "The 400 (an API key with no userId, a nil parentId, or a value the query binder \
-         cannot convert), 403 (another user's id without the administrator role) and 404 (a \
-         userId naming no account) bodies are Ferrofin's error shape, not upstream's. Fix \
-         path: gl-666.",
+            "The 400 (an API key with no userId, or a nil parentId), 403 (another user's id \
+             without the administrator role) and 404 (a userId naming no account) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "access-filtering"],
     },
@@ -4632,9 +4682,8 @@ pub const VERIFIED: &[Verified] = &[
          userId with no account) answers an empty list; upstream's recently-played query \
          throws on IsPlayed without a user (BuildIsPlayedFilter dereferences it), a 500. \
          Jellyfin bug not ported.",
-            "The 400 (a value the query binder cannot convert) and 403 (another user's id \
-         without the administrator role) bodies are Ferrofin's error shape, not upstream's. \
-         Fix path: gl-666.",
+            "The 403 (another user's id without the administrator role) body is Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "access-filtering"],
     },
@@ -4912,8 +4961,8 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             "An itemId that is not a GUID answers 400; upstream's new Guid(itemId) throws a \
          FormatException, a 500. Jellyfin bug not ported.",
-            "The 400 (a missing, malformed or unknown itemId), 403 and 404 bodies are Ferrofin's \
-         error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a malformed or unknown itemId), 403 and 404 bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -4941,8 +4990,9 @@ pub const VERIFIED: &[Verified] = &[
                imageIndex is a query member only on the form with no index in its route",
         date: "2026-11-26",
         divergences: &[
-            "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
-         gl-666.",
+            "The 400 (a nil effective user, or a malformed userId or imageIndex in a legacy \
+             route) and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
         ],
         refs: &["images"],
     },
@@ -5101,11 +5151,11 @@ pub const VERIFIED: &[Verified] = &[
          cap) is a 413; upstream's ExceptionMiddleware maps no BadHttpRequestException, so \
          Kestrel's \"request body too large\" reaches the client as a plain-text 500. \
          Jellyfin bug not ported.",
-            "The 400 (a nil effective user, a Content-Type that is not an image type, a body \
-         that is not base64, a username outside the users directory, or a value the query \
-         binder cannot convert), 403 (another user's id without the administrator role, or \
-         a user without EnableUserPreferenceAccess) and 404 (no such user) bodies are \
-         Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a nil effective user, a Content-Type that is not an image type, a body that \
+             is not base64, or a username outside the users directory), 403 (another user's id \
+             without the administrator role, or a user without EnableUserPreferenceAccess) and \
+             404 (no such user) bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
         ],
         refs: &[],
     },
@@ -5124,10 +5174,9 @@ pub const VERIFIED: &[Verified] = &[
                it, so ?index=x is a 400 there, and the second binds none, measured on 12.4",
         date: "2026-11-26",
         divergences: &[
-            "The 400 (a nil effective user, or a value the query binder cannot convert), 403 \
-         (another user's id without the administrator role, or a user without \
-         EnableUserPreferenceAccess) and 404 (no such user) bodies are Ferrofin's error \
-         shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a nil effective user), 403 (another user's id without the administrator \
+             role, or a user without EnableUserPreferenceAccess) and 404 (no such user) bodies \
+             are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -5174,10 +5223,9 @@ pub const VERIFIED: &[Verified] = &[
          upstream reads it too; upstream's ExceptionMiddleware maps no \
          BadHttpRequestException, so Kestrel's \"request body too large\" reaches the \
          client as a plain-text 500. Jellyfin bug not ported.",
-            "The 400 (a nil item id, an empty body, a file name without an extension, a format \
-         no parser reads, a missing or blank fileName) and 404 (no such item, or one the \
-         caller may not see) bodies are Ferrofin's error shape, not upstream's. Fix path: \
-         gl-666.",
+            "The 400 (a nil item id, an empty body, a file name without an extension, or a format \
+             no parser reads) and 404 (no such item, or one the caller may not see) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -5582,10 +5630,9 @@ pub const VERIFIED: &[Verified] = &[
          channel-mapping save always does (a NullReferenceException). Jellyfin bug not \
          ported.",
             "The 400 (an XMLTV provider with no Path, a Schedules Direct save missing its \
-         Username, Password or ListingsId, or a query value the binder cannot convert), 401 \
-         (Schedules Direct refuses the login) and 404 (an unknown or missing Type, or an \
-         XMLTV file that is not there) bodies are Ferrofin's error shape, not upstream's. \
-         Fix path: gl-666.",
+             Username, Password or ListingsId), 401 (Schedules Direct refuses the login) and 404 \
+             (an unknown or missing Type, or an XMLTV file that is not there) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["outbound-http", "task-queue"],
     },
@@ -5714,9 +5761,8 @@ pub const VERIFIED: &[Verified] = &[
             "CurrentProgram is the airing whose guide row is on now, so a programme's EndDate \
          changed on its item (POST /Items/{itemId}) does not change which airing is picked; \
          upstream's AddChannelInfo queries the stored items. Fix path: gl-1997.",
-            "The 400 (a value the query binder cannot convert) and 403 (another user's id \
-         without the administrator role) bodies are Ferrofin's error shape, not upstream's. \
-         Fix path: gl-666.",
+            "The 403 (another user's id without the administrator role) body is Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["access-filtering", "user-data", "guide-programme-items"],
     },
@@ -5757,9 +5803,8 @@ pub const VERIFIED: &[Verified] = &[
          padded window it is, from 0 to 100; upstream divides the elapsed ticks by the end \
          date's ticks since the year 1 (pct /= end), a figure that stays near 0. Jellyfin \
          bug not ported.",
-            "The 400 (a value the query binder cannot convert) and 403 (another user's id \
-         without the administrator role) bodies are Ferrofin's error shape, not upstream's. \
-         Fix path: gl-666.",
+            "The 403 (another user's id without the administrator role) body is Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["access-filtering"],
     },
@@ -5849,9 +5894,8 @@ pub const VERIFIED: &[Verified] = &[
          TranslateQuery filters the stored items. Fix path: gl-1997.",
             "A malformed id in channelIds or genreIds is a 400; upstream's \
          CommaDelimitedCollectionModelBinder drops it. Fix path: gl-884.",
-            "The 400 (a value the query binder cannot convert) and 403 (another user's id \
-         without the administrator role) bodies are Ferrofin's error shape, not upstream's. \
-         Fix path: gl-666.",
+            "The 403 (another user's id without the administrator role) body is Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[
             "access-filtering",
@@ -6531,8 +6575,6 @@ pub const VERIFIED: &[Verified] = &[
          series id no Primary from a guide programme; upstream's FillImages then filters on \
          nothing and takes the library's first series with a Thumb and the guide's first \
          programme with a Primary. Fix path: gl-1790, an owner decision.",
-            "The 400 body (a value the query binder cannot convert) is Ferrofin's error shape, \
-         not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "guide-programme-items"],
     },
@@ -6660,12 +6702,7 @@ pub const VERIFIED: &[Verified] = &[
                ferrofin-core user_manager.rs get_user_dto (UserManager.GetUserDto: \
                build_user_policy, resolve_cast_receiver_id); strip_other_accounts",
         date: "2026-11-01",
-        divergences: &[
-            USER_FIELDS_STRIPPED,
-            USER_LYRIC_MANAGEMENT,
-            "The 400 (a value the query binder cannot convert) body is Ferrofin's error shape, \
-         not upstream's. Fix path: gl-666.",
-        ],
+        divergences: &[USER_FIELDS_STRIPPED, USER_LYRIC_MANAGEMENT],
         refs: &[],
     },
     Verified {
@@ -6809,8 +6846,8 @@ pub const VERIFIED: &[Verified] = &[
                repeated app values, and an undeclared parameter ignored",
         date: "2026-11-26",
         divergences: &[
-            "The 400 (an absent, empty or blank app), 401 (no or bad token) and 403 (not an \
-         administrator) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -7120,7 +7157,7 @@ pub const VERIFIED: &[Verified] = &[
          returned Jellyfin that reads the list's paths in its own layout (the export's \
          rewrite, gl-1924) and lists the library folders in the same order (gl-1933) \
          computes the same list, finds it equal and saves nothing.",
-            "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 404 body is Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["task-queue"],
     },
@@ -7157,9 +7194,9 @@ pub const VERIFIED: &[Verified] = &[
              facets to the root folder's descendants (AncestorIds = [RootFolder]); Ferrofin \
              runs them over every item, so a value on a row in no library can be listed. Fix \
              path: gl-972.",
-            "The 400 (a nil parentId, one naming no item, or a value the query binder cannot \
-             convert) and 403 (another user's id without the administrator role) bodies are \
-             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a nil parentId, or one naming no item) and 403 (another user's id without \
+             the administrator role) bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
         ],
         refs: &["access-filtering"],
     },
@@ -7186,9 +7223,8 @@ pub const VERIFIED: &[Verified] = &[
                queries set, which no query-translation row covers yet (gl-1769)",
         date: "2026-11-14",
         divergences: &[
-            "The 400 (a nil parentId, or a value the query binder cannot convert) and 403 \
-             (another user's id without the administrator role) bodies are Ferrofin's error \
-             shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a nil parentId) and 403 (another user's id without the administrator role) \
+             bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["access-filtering"],
     },
@@ -7331,7 +7367,7 @@ pub const VERIFIED: &[Verified] = &[
          not restart the monitor.",
             "A change the monitor was still settling when the restart came is refreshed after it; \
          upstream's Stop disposes its FileRefreshers. Jellyfin bug not ported.",
-            "The 400 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 404 body is Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["task-queue"],
     },
@@ -7392,9 +7428,8 @@ pub const VERIFIED: &[Verified] = &[
             "CustomPrefs members are written in hash order, not upstream's insertion order \
          (the home sections, the scalar keys, then the stored preferences); the members and \
          values are the same.",
-            "The 400 for a missing, empty or whitespace-only client or an unparsable userId \
-         and the 403 for another user's id without the administrator role are Ferrofin's error shape, not \
-         upstream's. Fix path: gl-666.",
+            "The 403 for another user's id without the administrator role is Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -7430,10 +7465,9 @@ pub const VERIFIED: &[Verified] = &[
          Jellyfin bug not ported.",
             "An invalid landing-* ViewType is logged at warn, as bad client input \
          (docs/conventions/LOGGING.md), where upstream logs it at error.",
-            "The 400 for a missing, empty or whitespace-only client, an unparsable userId or \
-         a chromecastVersion Enum.Parse refuses, the 403 for another user's id without the \
-         administrator role, and the error text of a body that does not bind are \
-         Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 for a chromecastVersion Enum.Parse refuses, the 403 for another user's id \
+             without the administrator role, and the error text of a body that does not bind are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -7718,9 +7752,8 @@ pub const VERIFIED: &[Verified] = &[
                try_get_file_system_entries",
         date: "2026-10-30",
         divergences: &[
-            "The 400 (no path, or a flag that is no boolean), 404 (the path is no directory) and \
-         500 (the listing failed) bodies are Ferrofin's error shape, not upstream's. Fix path: \
-         gl-666.",
+            "The 404 (the path is no directory) and 500 (the listing failed) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -8548,8 +8581,6 @@ pub const VERIFIED: &[Verified] = &[
          left, a warning while it will be retried and an error at the last; upstream logs \
          each file and each attempt at Error (LOGGING.md: nothing above debug that grows \
          with the segments, an error logged once).",
-            "The 400 for a missing, empty or whitespace-only deviceId or playSessionId is \
-         Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -8572,9 +8603,9 @@ pub const VERIFIED: &[Verified] = &[
             "A missing row is created already named Media Folders; upstream's is named after \
          its directory (default) until its first refresh renames it \
          (UserRootFolder.BeforeMetadataRefresh), so only a new database's root differs.",
-            "The 400 (an API key with no userId, or a value the query binder cannot convert), \
-         403 (another user's id without the administrator role) and 404 (a userId naming no \
-         account) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (an API key with no userId), 403 (another user's id without the \
+             administrator role) and 404 (a userId naming no account) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "user-data"],
     },
@@ -8598,9 +8629,9 @@ pub const VERIFIED: &[Verified] = &[
          gl-303.",
             "A Channel parent answers empty: upstream's channel manager reads plugin channels, \
          and Ferrofin has none (native .NET plugin loading is out of scope).",
-            "The 400 (an API key with no userId, or a value the query binder cannot convert), \
-         403 (another user's id without the administrator role) and 404 (a userId naming no \
-         account) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (an API key with no userId), 403 (another user's id without the \
+             administrator role) and 404 (a userId naming no account) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "access-filtering"],
     },
@@ -8613,9 +8644,9 @@ pub const VERIFIED: &[Verified] = &[
                user_view_manager.rs get_user_root_children",
         date: "2026-10-31",
         divergences: &[
-            "The 400 (an API key with no userId, or a value the query binder cannot convert), \
-         403 (another user's id without the administrator role) and 404 (a userId naming no \
-         account) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (an API key with no userId), 403 (another user's id without the \
+             administrator role) and 404 (a userId naming no account) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -8627,7 +8658,7 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/devices.rs get_devices (RequireAdmin, Policies.RequiresElevation, \
                which an API key passes as its Administrator role claim does upstream; userId as \
                Guid? through empty_as_none_uuid: trimmed, an empty value null, a malformed one \
-               400; undeclared parameters ignored) → items.rs effective_user_id \
+               the query binder's 400; undeclared parameters ignored) → items.rs effective_user_id \
                (RequestHelpers.GetUserId: an absent or nil userId is the caller, the nil id for \
                an API key; another account's id is admitted for the elevated caller) → \
                ferrofin-core device_manager.rs get_devices_for_user (DeviceManager.\
@@ -8649,9 +8680,9 @@ pub const VERIFIED: &[Verified] = &[
          (empty lists, SupportsPersistentIdentifier true) beside the reported top-level \
          IconUrl. Kept: a parity fix does not remove data Ferrofin answers (owner, gl-1662, \
          2026-11-11).",
-            "The 400 (a malformed userId, an empty device id), 401 (no or bad token), 403 (not \
-         an administrator) and 404 (a userId naming no account, a device whose user is gone) \
-         bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 400 (an empty device id), 401 (no or bad token), 403 (not an administrator) and \
+             404 (a userId naming no account, a device whose user is gone) bodies are Ferrofin's \
+             error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -8670,8 +8701,8 @@ pub const VERIFIED: &[Verified] = &[
                blank one only clears HasCustomDeviceName)",
         date: "2026-11-10",
         divergences: &[
-            "The 400 for a missing or blank id, the 401 (no or bad token) and the 403 (not an \
-         administrator) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 401 (no or bad token) and the 403 (not an administrator) bodies are Ferrofin's \
+             error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -8691,9 +8722,8 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             ADOPTED_TRIGGER_FILE_DIVERGENCE,
             ADOPTED_FILE_LENIENCY_DIVERGENCE,
-            "The 400 (an isHidden or isEnabled value the query binder cannot convert), 401 (no \
-         or bad token) and 403 (not an administrator) bodies are Ferrofin's error shape, not \
-         upstream's. Fix path: gl-666.",
+            "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["guide-refresh-progress"],
     },
@@ -8914,10 +8944,10 @@ pub const VERIFIED: &[Verified] = &[
          content type after, under which a music folder's albums become plain folders, \
          its books are dropped and home or music videos change kind. Fix path: gl-2031, \
          an owner decision.",
-            "The 400 (an itemId, replaceAllImages or body the binder cannot read, or the nil \
-         id), 401 (no or bad token), 403 (not an administrator, or a remote caller the \
-         user's remote-access restriction refuses) and 404 bodies are Ferrofin's error \
-         shape, not upstream's. Fix path: gl-666.",
+            "The 400 (an itemId or body the binder cannot read, or the nil id), 401 (no or bad \
+             token), 403 (not an administrator, or a remote caller the user's remote-access \
+             restriction refuses) and 404 bodies are Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
         ],
         refs: &[
             "metadata-refresh",
@@ -8995,9 +9025,9 @@ pub const VERIFIED: &[Verified] = &[
          set, playlist, view, virtual season, person, genre, studio or channel) on the \
          provider manager's queue, so refreshes on different lanes can run at once or in \
          another order. Fix path: gl-1814.",
-            "The 400 (a value the binder cannot read, or the nil id), 401 (no or bad \
-         token), 403 (not an administrator) and 404 bodies are Ferrofin's error shape, not \
-         upstream's. Fix path: gl-666.",
+            "The 400 (an itemId the route binder cannot read, or the nil id), 401 (no or bad \
+             token), 403 (not an administrator) and 404 bodies are Ferrofin's error shape, not \
+             upstream's. Fix path: gl-666.",
         ],
         refs: &[
             "metadata-refresh",
@@ -9027,8 +9057,7 @@ pub const VERIFIED: &[Verified] = &[
                DtoOptions(), no UserData) → QueryResult::from_items",
         date: "2026-11-13",
         divergences: &[
-            "The 400 (an isHidden value the query binder cannot convert), 401 and 403 bodies \
-         are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "The 401 and 403 bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images"],
     },
@@ -9435,9 +9464,8 @@ pub const VERIFIED: &[Verified] = &[
             "Upstream returns that buffer to the pool in a finally before the File result is \
          written, so a concurrent request can rent and overwrite it mid-response. Ferrofin's \
          buffer belongs to its response. Jellyfin bug not ported.",
-            "The 400 for a size out of range or that does not bind (upstream's \
-         ValidationProblemDetails), and the 401 body, are Ferrofin's error shape, not \
-         upstream's. Fix path: gl-666.",
+            "The 400 for a size out of range (upstream's [Range] ValidationProblemDetails), and \
+         the 401 body, are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -10421,9 +10449,9 @@ const BY_NAME_DIVERGENCES_ARTISTS: &[&str] = &[
     "`person`, `personIds`, `personTypes` and a valid `minCommunityRating` are accepted \
      and ignored, exactly as v12 — GetItemValues copies none of them onto either filter; a \
      `minCommunityRating` that is not a double is the binder's 400 in both.",
-    "The 400 (a value the query binder cannot convert, a parentId naming no item, or a \
-     conflicting `filters` pair) and 403 (another user's id without the administrator \
-     role) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+    "The 400 (a parentId naming no item, or a conflicting `filters` pair) and 403 (another user's \
+     id without the administrator role) bodies are Ferrofin's error shape, not upstream's. Fix \
+     path: gl-666.",
     SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
 ];
 
@@ -10431,9 +10459,8 @@ const BY_NAME_DIVERGENCES_ARTISTS: &[&str] = &[
 /// controllers + `GetItemValues`. They bind only the parameters those
 /// controllers declare (`by_name.rs` `ValueListQuery`).
 const BY_NAME_DIVERGENCES_GENRES_STUDIOS: &[&str] = &[
-    "The 400 (a value the query binder cannot convert, or a parentId naming no item) and \
-     403 (another user's id without the administrator role) bodies are Ferrofin's error \
-     shape, not upstream's. Fix path: gl-666.",
+    "The 400 (a parentId naming no item) and 403 (another user's id without the administrator \
+     role) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
     "A `userId` naming no user: v12's GetUserById returns null and the query runs with no \
      user — unscoped, every library on the server; Ferrofin answers 404. Jellyfin bug not \
      ported.",
@@ -10476,8 +10503,8 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
      advance between reports. Fix path: gl-803.",
-    "The 400 bodies (a body or query member that does not bind) are Ferrofin's error shape. \
-     Fix path: gl-666.",
+    "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
+     gl-666.",
 ];
 
 /// The divergences of the two playback-progress reports.
@@ -10485,8 +10512,8 @@ const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     "SessionInfo.StartAutomaticProgress is not re-armed by a report, so no automated progress \
      follows it. Fix path: gl-803.",
-    "The 400 bodies (a body or query member that does not bind) are Ferrofin's error shape. \
-     Fix path: gl-666.",
+    "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
+     gl-666.",
 ];
 
 /// The divergences of the two playback-stop reports.
@@ -10496,8 +10523,8 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
      and the item is always read again rather than taken from the session, so an item deleted \
      mid-play saves nothing; upstream skips the release when the save throws and throws on the \
      deleted item. Jellyfin bug not ported.",
-    "The 400 bodies (a negative position, a body or query member that does not bind) are \
-     Ferrofin's error shape. Fix path: gl-666.",
+    "The 400 bodies (a negative position, or a body member that does not bind) are Ferrofin's \
+     error shape. Fix path: gl-666.",
     "A job started on a stopped job's output path while that job's partial-file deletion \
      waits keeps its files, as on DELETE /Videos/ActiveEncodings; upstream deletes them. \
      Jellyfin bug not ported (gl-1876).",
@@ -10560,9 +10587,8 @@ const SESSIONS_DIVERGENCES: &[&str] = &[
      reader, an administrator included, sees it blanked until the next transcoding report \
      replaces it (the websocket-streams row records the Sessions stream's side). Jellyfin \
      bug not ported.",
-    "The 403 (controllableByUserId naming another user without the administrator role) and \
-     400 (a value the query binder cannot convert) bodies are Ferrofin's error shape, not \
-     upstream's. Fix path: gl-666.",
+    "The 403 (controllableByUserId naming another user without the administrator role) body is \
+     Ferrofin's error shape, not upstream's. Fix path: gl-666.",
     "A session with no WebSocket that plays nothing is ended once it has made no request for \
      longer than the session_idle_hours setting (24 by default, 1 to 168), through the path a \
      closed socket takes (SessionEnded and its activity-log entry); upstream keeps such a \
@@ -10595,9 +10621,9 @@ const RESUME_DIVERGENCES: &[&str] = &[
      the resumable rule applies to are Series and Season (_resumableFolderKinds), which \
      never have linked children, so the arm can never match.",
     SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
-    "The 400 (an API key with no userId, or a value the query binder cannot convert), \
-     403 (another user's id without the administrator role) and 404 (a userId naming no \
-     account) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+    "The 400 (an API key with no userId), 403 (another user's id without the administrator role) \
+     and 404 (a userId naming no account) bodies are Ferrofin's error shape, not upstream's. Fix \
+     path: gl-666.",
 ];
 
 /// Compile-time `str` equality (`==` on `&str` isn't const).

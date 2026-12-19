@@ -22,7 +22,7 @@
 //! live Jellyfin 10.11.8:
 //!
 //! * **A wrong (or missing) content type is 415**, also as a problem document —
-//!   `{"type":"…#section-15.5.16","title":"Unsupported Media Type","status":415}`
+//!   `{"type":"…#section-15.5.16","title":"Unsupported Media Type","status":415,"traceId":"00-…"}`
 //!   — except on an OPTIONAL body with nothing in it, where ASP.NET never
 //!   selects a formatter at all and simply binds null.
 //! * **The top-level JSON kind is checked.** `System.Text.Json` refuses to bind
@@ -54,11 +54,11 @@
 //!   generated per-route table `query/body.json`, looked up by the matched
 //!   route.
 //!
-//! What is deliberately NOT reproduced is the complaint's text, which carries
-//! .NET type names (`Jellyfin.Data.Enums.ItemSortBy`), and the document's
-//! `traceId`, a per-request ASP.NET activity id. The status, the content type,
-//! the document's shape and the parameter's entry are the contract; the
-//! complaint is Ferrofin's own diagnostic.
+//! What is deliberately NOT reproduced is a body complaint's text, which
+//! carries .NET type names (`Jellyfin.Data.Enums.ItemSortBy`). The status, the
+//! content type, the document's shape (`traceId` included, from `trace_id`) and
+//! the parameter's entry are the contract; the complaint is Ferrofin's own
+//! diagnostic.
 
 pub use crate::query::{Query, QueryParameters, QueryRejection};
 
@@ -74,7 +74,6 @@ use axum::extract::{
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use self::doc::Doc;
@@ -113,15 +112,11 @@ const VALIDATION_TITLE: &str = "One or more validation errors occurred.";
 const NON_EMPTY_REQUIRED: &str = "A non-empty request body is required.";
 
 /// A `ProblemDetails` document — the body ASP.NET's model binder returns when it
-/// cannot bind a request.
-///
-/// `traceId` is deliberately absent: it is a per-request ASP.NET activity id,
-/// Ferrofin has no equivalent, and inventing one would be a value no client can
-/// use and no probe may compare.
-#[derive(Debug, Serialize)]
+/// cannot bind a request — written as `System.Text.Json` writes it
+/// ([`Self::to_json`]).
+#[derive(Debug)]
 pub struct ProblemDetails {
     /// The problem-type URI.
-    #[serde(rename = "type")]
     pub type_: &'static str,
     /// The human-readable summary.
     pub title: &'static str,
@@ -129,7 +124,6 @@ pub struct ProblemDetails {
     pub status: u16,
     /// The per-member complaints, keyed the way `ValidationProblemDetails` keys
     /// them. Omitted entirely on a 413 or a 415, which carry none.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<BTreeMap<String, Vec<String>>>,
 }
 
@@ -220,6 +214,40 @@ impl ProblemDetails {
         Self::validation("", NON_EMPTY_REQUIRED)
     }
 
+    /// The document as ASP.NET writes it: members in `ProblemDetails`' order,
+    /// `errors` keys in [`model_state_order`], every string escaped by
+    /// `System.Text.Json`'s default encoder (`'` is `\u0027`), and the
+    /// request's `trace_id` last, so the bytes match Jellyfin's but for that
+    /// id's value (measured on Jellyfin 12.4).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        use ferrofin_util::dotnet_json::string;
+        let mut out = format!(
+            r#"{{"type":{},"title":{},"status":{}"#,
+            string(self.type_),
+            string(self.title),
+            self.status
+        );
+        if let Some(errors) = &self.errors {
+            let mut members: Vec<_> = errors.iter().collect();
+            members.sort_by(|a, b| model_state_order(a.0, b.0));
+            let members: Vec<String> = members
+                .into_iter()
+                .map(|(key, messages)| {
+                    let messages: Vec<String> = messages.iter().map(|m| string(m)).collect();
+                    format!("{}:[{}]", string(key), messages.join(","))
+                })
+                .collect();
+            out.push_str(r#","errors":{"#);
+            out.push_str(&members.join(","));
+            out.push('}');
+        }
+        out.push_str(r#","traceId":"#);
+        out.push_str(&string(&trace_id()));
+        out.push('}');
+        out
+    }
+
     /// Adds the entry ASP.NET files under the body parameter that did not
     /// bind ([`body_parameter`]): nothing on a 413 or a 415, which carry no
     /// `errors`, or when the route names no parameter.
@@ -305,6 +333,64 @@ impl RequiredString {
     }
 }
 
+/// ASP.NET's `traceId`, which `ProblemDetailsFactory` adds to every problem
+/// document: `Activity.Current.Id`, the request's W3C trace context. That is
+/// the request span's OpenTelemetry context while one is exported, and a new
+/// random id (as an `Activity` without a parent takes) while not.
+fn trace_id() -> String {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span = span.span_context();
+    if span.is_valid() {
+        format!(
+            "00-{}-{}-{:02x}",
+            span.trace_id(),
+            span.span_id(),
+            span.trace_flags().to_u8()
+        )
+    } else {
+        format!(
+            "00-{:032x}-{:016x}-00",
+            rand::random::<u128>(),
+            rand::random::<u64>()
+        )
+    }
+}
+
+/// The order ASP.NET's `ModelStateDictionary` enumerates its keys in, which
+/// `ValidationProblemDetails` keeps: a tree of the keys' segments (split
+/// before each `.` and `[`), each node's children ordered by length, then
+/// ordinally ignoring case, a parent ahead of its children (measured on
+/// Jellyfin 12.4: `limit`, `userId`, `searchTerm`, `startIndex`).
+fn model_state_order(a: &str, b: &str) -> std::cmp::Ordering {
+    /// The key's segments as `ModelStateDictionary.FindNext` cuts them: a
+    /// `.` dropped, a `[` kept (`$[0].Name` is `$`, `[0]`, `Name`).
+    fn segments(key: &str) -> impl Iterator<Item = &str> {
+        let mut rest = key;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let end = rest
+                .char_indices()
+                .skip(1)
+                .find(|&(_, c)| c == '.' || c == '[')
+                .map_or(rest.len(), |(at, _)| at);
+            let (segment, tail) = rest.split_at(end);
+            rest = tail;
+            Some(segment.strip_prefix('.').unwrap_or(segment))
+        })
+        // An empty segment adds no node.
+        .filter(|segment| !segment.is_empty())
+    }
+    // Lengths in UTF-16 units, as .NET counts them; case folded as ASCII
+    // (member names are).
+    let key = |s: &str| (s.encode_utf16().count(), s.to_ascii_uppercase());
+    segments(a).map(key).cmp(segments(b).map(key))
+}
+
 impl IntoResponse for ProblemDetails {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -312,16 +398,10 @@ impl IntoResponse for ProblemDetails {
         // measured against 10.11.8, whose `[Produces(MediaTypeNames.Application.Json, …)]`
         // on `BaseJellyfinApiController` decides the content type for the
         // filter's response too.
-        let body = serde_json::to_string(&self).unwrap_or_else(|_| {
-            format!(
-                r#"{{"title":"{VALIDATION_TITLE}","status":{}}}"#,
-                self.status
-            )
-        });
         (
             status,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            body,
+            self.to_json(),
         )
             .into_response()
     }
@@ -1033,15 +1113,52 @@ mod tests {
 
     #[test]
     fn the_problem_document_carries_the_shape_aspnet_sends() {
-        let body = serde_json::to_value(ProblemDetails::validation("$", "nope")).expect("json");
+        let json = |problem: ProblemDetails| -> serde_json::Value {
+            serde_json::from_str(&problem.to_json()).expect("json")
+        };
+        let body = json(ProblemDetails::validation("$", "nope"));
         assert_eq!(body["type"], VALIDATION_TYPE);
         assert_eq!(body["title"], VALIDATION_TITLE);
         assert_eq!(body["status"], 400);
         assert_eq!(body["errors"]["$"][0], "nope");
         // A 415 carries no `errors` member at all.
-        let media = serde_json::to_value(ProblemDetails::unsupported_media_type()).expect("json");
+        let media = json(ProblemDetails::unsupported_media_type());
         assert_eq!(media["status"], 415);
         assert!(media.get("errors").is_none());
+    }
+
+    /// `ModelStateDictionary`'s order: a tree of segments, children by
+    /// length then name ignoring case, a parent before its children.
+    #[test]
+    fn errors_are_written_in_model_state_order() {
+        let mut keys = vec![
+            "startIndex",
+            "searchTerm",
+            "request",
+            "$[0].Name",
+            "userId",
+            "$.LongMemberName",
+            "",
+            "limit",
+            "$",
+            "Limit",
+        ];
+        keys.sort_by(|a, b| model_state_order(a, b));
+        assert_eq!(
+            keys,
+            [
+                "",
+                "$",
+                "$[0].Name",
+                "$.LongMemberName",
+                "limit",
+                "Limit",
+                "userId",
+                "request",
+                "searchTerm",
+                "startIndex",
+            ]
+        );
     }
 
     /// `{name}` for the [`RequiredRouteString`] tests.
@@ -1106,7 +1223,7 @@ mod tests {
         let (status, body) = bind_route_string(uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).expect("json"),
+            crate::test_support::without_trace_id(serde_json::from_str(&body).expect("json")),
             serde_json::json!({
                 "type": VALIDATION_TYPE,
                 "title": VALIDATION_TITLE,
