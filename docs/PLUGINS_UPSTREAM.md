@@ -748,14 +748,13 @@ compare with.
     page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
     through `yuv420p10le` first; a hardware run that exits nonzero, times out
     or breaks the pipe is thrown away and run again in software. The video
-    stream is probed for each scan, the keyframe scans' in software too
-    (upstream: once per pass), and the probe reads ffmpeg's whole log, as
-    every scan here does (upstream caps it at 1 MiB and fails a keyframe scan
-    whose cap cuts the log before the stream mapping, PR 1090 and `b9347eb`;
-    the scan right after prints the same tags uncapped). A failed hardware
-    run warns once per run of the server and is logged at debug after that
-    (upstream: information, per file); the HEVC slice-thread retry is logged
-    at debug (upstream: information).
+    stream probe reads ffmpeg's whole log, as every scan here does (upstream
+    caps it at 1 MiB and fails a keyframe scan whose cap cuts the log before
+    the stream mapping, PR 1090 and `b9347eb`; the scan right after prints the
+    same tags uncapped). A failed hardware run warns once per run of the
+    server and is logged at debug after that (upstream: information, per
+    file); the HEVC slice-thread retry is logged at debug (upstream:
+    information).
   - **Credits pass, logging and refusals:** an
     episode whose credits analysis failed (a scan, an adjustment or a write)
     is logged at debug, the pass warns once with the first write or

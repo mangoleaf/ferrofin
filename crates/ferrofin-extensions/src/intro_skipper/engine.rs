@@ -1611,9 +1611,15 @@ impl DetectSegmentsTask {
         for entry in &entries {
             watches.push(self.runtime.analyses.watch(entry.episode_id).await);
         }
-        let analyzed = self
-            .analyze_season_items(season_id, entries, (config, recheck), modes)
-            .await;
+        // The season's pass probes each file's video stream once; what it
+        // stores for a file that changes meanwhile is forgotten below.
+        let analyzed = crate::ffmpeg::probing_once(self.analyze_season_items(
+            season_id,
+            entries,
+            (config, recheck),
+            modes,
+        ))
+        .await;
         // shortcut: a pass dropped here (a stop it did not answer, shutdown)
         // keeps what it stored after a prune; run this from a drop guard if
         // that shows up.

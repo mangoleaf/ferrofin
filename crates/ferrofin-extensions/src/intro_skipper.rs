@@ -5152,6 +5152,32 @@ mod tests {
         );
     }
 
+    /// `EpisodeProbeMemo`'s pass: a season's analysis runs every scan that
+    /// reads the video stream in one probe scope
+    /// ([`crate::ffmpeg::probing_once`]), so its scans of a file probe it once.
+    #[tokio::test]
+    async fn a_season_pass_scans_in_one_probe_scope() {
+        let config = r#"{"ScanIntroduction":false,"DetectRecapUsingBlackFrames":true}"#;
+        let h = harness(&TWO_EPISODES, true, config, false).await;
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            black_from: Some(60.0),
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        let task = DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..h.task.clone()
+        };
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let video = ["blackframe", "pages", "intervals", "keyframes"];
+        let log = ffmpeg.log.lock().expect("log").clone();
+        assert!(log.iter().any(|call| video.contains(&call.0)), "{log:?}");
+        let outside = ffmpeg.outside_pass.lock().expect("outside").clone();
+        assert!(
+            !outside.iter().any(|kind| video.contains(kind)),
+            "{outside:?}"
+        );
+    }
+
     /// `TestDetectKeyFrames_ClipsScanToSearchRange` (`0eebbd8`): ffmpeg lists
     /// the keyframe past the window before `-to` trims it, and a snap must
     /// never land there; a cached listing is clipped too.
