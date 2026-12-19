@@ -1435,19 +1435,28 @@ impl OpenSubtitlesProvider {
     }
 
     /// The subtitle file at `link`, a destination OpenSubtitles chose: vetted
-    /// on every hop (gl-1160), and read as the plugin reads it
+    /// on every hop (gl-1160), sent with `api_key` on every hop, as the
+    /// plugin's `RequestHandler` sends it and `HttpClient` keeps it on
+    /// redirects (gl-2132), and read as the plugin reads it
     /// ([`read_as_string`]). Any status but `200`, or an empty file, fails
     /// the download (`GetSubtitlesInternal`). An empty `200` is most likely
     /// broken at OpenSubtitles, so automated searches skip `file_id` from
     /// then on. The messages never name the link, a one-time capability URL
     /// (LOGGING.md §5).
-    async fn download_link(&self, link: &str, file_id: i64) -> Result<Vec<u8>, ServiceError> {
+    async fn download_link(
+        &self,
+        link: &str,
+        file_id: i64,
+        api_key: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
         // Each hop goes through the handler, as the guard follows redirects
         // itself; upstream's handler sees only the last, so a redirect here
         // also takes a place in the window.
         let response = self
             .link_http
-            .send_with(link, |request| request.send_handled(&self.api))
+            .send_with(link, |request| {
+                request.header("Api-Key", api_key).send_handled(&self.api)
+            })
             .await
             .map_err(link_err)?
             .response;
@@ -1963,7 +1972,9 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 })?;
         };
 
-        let content = self.download_link(&link, file_id).await?;
+        let content = self
+            .download_link(&link, file_id, cfg.effective_api_key())
+            .await?;
 
         Ok(SubtitleResponse {
             language: parsed.language,
@@ -2545,6 +2556,56 @@ mod tests {
             request.contains(&format!("user-agent: {}", USER_AGENT.to_ascii_lowercase())),
             "{request}"
         );
+    }
+
+    /// `DownloadSubtitleAsync` sends the link through `RequestHandler`, which
+    /// adds the `Api-Key` that `POST /download` sent (the operator's override,
+    /// else the shared key), and `HttpClient` keeps it on every redirect hop
+    /// (gl-2132).
+    #[rstest::rstest]
+    #[case::shared_key("", DEFAULT_API_KEY)]
+    #[case::override_key("operator-key", "operator-key")]
+    #[tokio::test]
+    async fn the_link_and_each_redirect_hop_carry_the_api_key(
+        #[case] api_key: &str,
+        #[case] sent: &str,
+    ) {
+        use crate::mock_http::MockServer;
+        let file = MockServer::start_raw(vec![MockServer::raw_ok("", SRT.as_bytes())]).await;
+        let hop = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}/file/1.srt\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            file.base_url
+        );
+        let source = MockServer::start_raw(vec![hop.into_bytes()]).await;
+        let link = format!("{}/link/1.srt", source.base_url);
+        let mock = ApiMock::start(move |_| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![(200, format!(r#"{{"link":"{link}","remaining":19}}"#))],
+                ),
+            ]
+        })
+        .await;
+        let config = format!(r#"{{"ApiKey":"{api_key}","Username":"user","Password":"secret"}}"#);
+        let plugins =
+            crate::plugin_config::tests_support::manager_with(PLUGIN_ID, config.into_bytes());
+        let provider = OpenSubtitlesProvider::new(plugins)
+            .with_base_url(&mock.base_url)
+            .with_link_destinations(PrivateAllowList::parse("127.0.0.1").0);
+
+        let response = provider.get_subtitles("srt-en-1").await.expect("download");
+
+        assert_eq!(response.content, SRT.as_bytes());
+        let header = format!("api-key: {}\r\n", sent.to_ascii_lowercase());
+        for (server, what) in [(&source, "the link"), (&file, "the redirect hop")] {
+            let heads = server.heads();
+            assert_eq!(heads.len(), 1, "{what} was fetched once");
+            assert!(heads[0].contains(&header), "{what}: {}", heads[0]);
+        }
     }
 
     /// A link on a listed host that redirects to a private address the list

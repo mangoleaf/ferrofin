@@ -8286,7 +8286,9 @@ pub const VERIFIED: &[Verified] = &[
                \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
                stored on the login's account, an absent one as 0, and logged at info; a blank \
                link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
-               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
                downloaded: {code}\", a blank 200 also skipped by later automated searches \
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
@@ -8298,7 +8300,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-17",
+        date: "2026-12-18",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
@@ -8323,9 +8325,6 @@ pub const VERIFIED: &[Verified] = &[
          working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
          ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
          0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
-            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
-         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
-         (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             OPENSUBTITLES_UPDATE_FERROFIN,
@@ -8380,7 +8379,9 @@ pub const VERIFIED: &[Verified] = &[
                \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
                stored on the login's account, an absent one as 0, and logged at info; a blank \
                link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
-               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
                downloaded: {code}\", a blank 200 also skipped by later automated searches \
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
@@ -8395,7 +8396,7 @@ pub const VERIFIED: &[Verified] = &[
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-12-17",
+        date: "2026-12-18",
         divergences: &[
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
          reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
@@ -8419,9 +8420,6 @@ pub const VERIFIED: &[Verified] = &[
          working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
          ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
          0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
-            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
-         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
-         (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             OPENSUBTITLES_UPDATE_FERROFIN,
@@ -9704,12 +9702,20 @@ pub const VERIFIED: &[Verified] = &[
              it was uninstalled since the boot; the stored {config}/plugins/{id}/config.json \
              overlaid on the plugin's default document by merge_config at every depth outside \
              a list, a nested default of {} taken as stored, as LoadConfiguration's typed read \
-             keeps a member the file lacks at its default, else the default document) → \
-             without_nulls (JsonDefaults' WhenWritingNull leaves out a null \
-             property at every depth and keeps array elements) as application/json"
+             keeps a member the file lacks at its default, else the default document; for a \
+             compiled-in plugin, a fraction stored in an int setting read rounded by \
+             round_stored_fractions) → without_nulls (JsonDefaults' WhenWritingNull leaves out \
+             a null property at every depth and keeps array elements) as application/json"
         ),
-        date: "2026-11-27",
+        date: "2026-12-18",
         divergences: &[
+            "A fraction stored in a compiled-in plugin's int setting (an integer default), \
+             which v1.6.0 and v1.6.1 saved (Intro Skipper's page steps its offsets by 0.5) and a \
+             save refuses since (gl-2159), is answered rounded to the nearest whole number, \
+             halves away from zero, with a warning naming the setting once per boot; the file is \
+             not rewritten, and the next save stores the whole number (owner decision, gl-2163). \
+             Upstream never stores one: its save refuses it, and LoadConfiguration replaces a \
+             document XmlSerializer cannot read with the defaults.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             PLUGINS_CONFIGURATION_FERROFIN_SETTINGS,
             PLUGINS_CONFIGURATION_STORAGE,

@@ -616,13 +616,26 @@ compare with.
     `|subtitleRecapEnd=black2`) in 12.0's compound
     `subtitle-v1:{conventional}:{full}` form. `a5a327f` only relabels the
     settings page's fields.
-- Not yet ported, from `7a9b3b7`, `67c224a` and `a83b385` (gl-2147): rerunning
-  subtitle detection alone after a change of the subtitle settings
-  (`IsSubtitleOnlyHashChange`, `RunSubtitleOnlyAnalysisAsync`; today the whole
-  Recap or Preview chain runs again, from cached prints) or of a sidecar
-  (`SubtitleFileVersion`; today a sidecar added later is read only when the
-  mode runs again). Both need a per-episode analysis record, which the
-  per-season store lacks (Storage, Hashes).
+  - subtitle detection rerun alone (`7a9b3b7` PR 1075, `a83b385` PR 1078,
+    gl-2147). A change of the subtitle settings alone (the pattern, the
+    languages, detection turned on or off: `IsSubtitleOnlyHashChange`, the
+    stored hash being the conventional one or carrying it first) marks each
+    episode the season recorded (`RecordVerdict.SubtitleOnly`), and the mode
+    reruns subtitle detection alone for it before the chain
+    (`RunSubtitleOnlyAnalysisAsync`): a chapter result, or a Chromaprint one
+    the season prefers, is kept and the episode's subtitle rows go without a
+    scan, as they do with detection off now; an episode whose result came
+    from subtitles runs the full chain; the rest get the subtitle analyzer
+    alone. The chain then runs over the other episodes only, and only while
+    one of them is open; a marked one is a Chromaprint comparison reference,
+    never written. While a mode detects from subtitles, each episode it
+    records carries the version of the sidecars it read
+    (`SubtitleSidecarFiles.FileVersion`: their names, lengths and write
+    times; migration `0062`), each folder listed once per pass
+    (`FolderListings`), so a sidecar added, rewritten or removed reruns that
+    mode's subtitle detection for that episode, or its full chain when the
+    mode's conventional settings changed too, and the pass logs "subtitle
+    files changed since analysis".
 - Accepted divergences (do NOT "fix" during sync):
   - **Storage:** the plugin's own database is not imported (owner decision D3);
     Ferrofin keeps its segments in `FerrofinIntroSkipperSegments` and publishes
@@ -761,8 +774,9 @@ compare with.
     season's analysed lists, so the next pass analyses the new file; segments
     a user entered stay (owner decision 2026-11-14, gl-1696). 12.0 also
     records the file's write time with each analysis (`d07e536` PR 977), which
-    reopens a replaced file a refresh missed; here no file version is stored,
-    and only the scan's prune resets a file. An analysis of the episode's
+    reopens a replaced file a refresh missed; here no media file version is
+    stored (only the sidecar version of Subtitles), and only the scan's prune
+    resets a file. An analysis of the episode's
     season running at the time forgets it again once it has stored its
     results, or the old file's analysis would stand (gl-1694).
   - **Failures:** a store write failure fails the season, retried next pass,
@@ -827,9 +841,23 @@ compare with.
     `subtitle-unresolved`, which no configuration gives: still served, the
     episode analysed again next pass (upstream leaves its per-episode record
     unwritten); a rejected episode's standing rows are re-stamped with the
-    current hash, its record. `ClearSubtitleSegmentsAsync` has no
-    counterpart: a subtitle row an episode still holds when the analyzer runs
-    is stale, and the cleanup after the chain removes it. The language table
+    current hash, its record, and so are the rows a subtitle-only rerun keeps
+    (upstream keeps them under their old hash and moves the record on). An
+    episode the subtitle-only rerun leaves unresolved drops out of the
+    season's record, so it runs the full chain next pass (upstream reruns
+    subtitle detection alone again). In the chain, `ClearSubtitleSegmentsAsync`
+    has no counterpart: a subtitle row an episode still holds when the
+    analyzer runs is stale, and the cleanup after the chain removes it. The
+    sidecar versions sit on the season's state of the mode
+    (`SubtitleFileVersions`, a JSON object of episode ids), as the hashes do;
+    Ferrofin records no media version (Changed files), so the version is
+    12.0's for an episode without one (an empty first line, none without a
+    sidecar), and a recorded episode's media file counts as confirmed: a
+    sidecar change reruns subtitle detection alone where 12.0 without a media
+    version runs the full chain. A folder that cannot be listed leaves the
+    episode out of the pass, as upstream's per-episode catch does, and out of
+    the season's record as a missing file is, so it runs the full chain next
+    pass (upstream keeps its record). The language table
     is .NET 10's neutral cultures on ICU, copied
     (`ffmpeg/neutral_cultures.tsv`); a non-UTF-8 sidecar's charset is guessed
     with `chardetng`, as the server's subtitle encoder guesses it, where
@@ -1657,7 +1685,8 @@ compare with.
   the login shared by both and reused until 5 minutes before its expiry, the login backoff and
   `CredentialsInvalid` (`OpenSubtitlesAuthenticator`), the rate limiter, its backoff and the
   `426 Upgrade Required` latch (`ClientSideRateLimitedHandler`, `ApiBackoff`), the hash-only
-  search and the once-a-minute 429 warning, the login check, the plugin's identity
+  search and the once-a-minute 429 warning, the `Api-Key` on every request, the GET of the
+  download link and each of its redirects included (gl-2132), the login check, the plugin's identity
   (`4b9ed42f-5185-48b5-9803-6ff2989014c4`, "Open Subtitles", 25.0.0.0; settings saved under
   Ferrofin's earlier id move to it), and the settings page, which reads the configuration,
   checks the account with `ValidateLoginInfo` and saves it with `CredentialsInvalid` cleared.
@@ -1671,7 +1700,8 @@ compare with.
   - **Ferrofin's `User-Agent`.** Every request sends `Ferrofin/<release>`; the plugin sends
     the server's name and version and `Jellyfin-Plugin-OpenSubtitles/<version>`.
   - **An `ApiKey` setting.** Ferrofin's configuration has an `ApiKey` member that replaces the
-    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set. The settings
+    shared key (the plugin's `OpenSubtitlesPlugin.ApiKey` constant) when set, everywhere
+    the plugin sends that key, the download link and its redirects included. The settings
     page does not show it, and keeps it on save, since it saves the configuration it read.
   - **The 426 messages name Ferrofin** (gl-2107). After a `426 Upgrade Required`, the failed
     download, the login check and the log line say to update Ferrofin, which carries the
@@ -1699,5 +1729,4 @@ compare with.
   - **An absent `upload_date`** leaves the candidate's `DateCreated` out, where the plugin's
     `DateTime` sends 0001-01-01.
 - Not yet ported, each with its fix path: with an API key and no account, a manual search still
-  searches, where the plugin's finds nothing (gl-808, owner decision); the download link is
-  fetched without the `Api-Key` header the plugin sends on it (gl-2132, owner decision).
+  searches, where the plugin's finds nothing (gl-808, owner decision).
