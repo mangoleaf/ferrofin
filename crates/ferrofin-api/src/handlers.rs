@@ -8253,7 +8253,9 @@ pub const VERIFIED: &[Verified] = &[
                \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
                stored on the login's account, an absent one as 0, and logged at info; a blank \
                link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
-               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
                downloaded: {code}\", a blank 200 also skipped by later automated searches \
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
@@ -8265,7 +8267,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-17",
+        date: "2026-12-18",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
@@ -8290,9 +8292,6 @@ pub const VERIFIED: &[Verified] = &[
          working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
          ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
          0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
-            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
-         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
-         (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             OPENSUBTITLES_UPDATE_FERROFIN,
@@ -8347,7 +8346,9 @@ pub const VERIFIED: &[Verified] = &[
                \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
                stored on the login's account, an absent one as 0, and logged at info; a blank \
                link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
-               link, any status but 200 or a blank file \"Subtitle with Id {id} could not be \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
                downloaded: {code}\", a blank 200 also skipped by later automated searches \
                (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
                else its byte-order mark, else UTF-8, and handed on as UTF-8 \
@@ -8362,7 +8363,7 @@ pub const VERIFIED: &[Verified] = &[
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-12-17",
+        date: "2026-12-18",
         divergences: &[
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
          reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
@@ -8386,9 +8387,6 @@ pub const VERIFIED: &[Verified] = &[
          working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
          ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
          0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
-            "OpenSubtitles: the download link is fetched without the Api-Key header the plugin's \
-         RequestHandler adds to every request, the link's included. Fix path: gl-2132 \
-         (owner decision).",
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             OPENSUBTITLES_UPDATE_FERROFIN,
