@@ -1895,8 +1895,22 @@ impl DetectSegmentsTask {
                 // derive after the credits retires a derived preview they no
                 // longer give.
                 let reset = settled.clone();
+                // `GetSubtitleModesToPreserve`: a reset mode detecting from
+                // subtitles in the season, under an action other than None,
+                // keeps its subtitle rows until the subtitle analyzer settles
+                // each episode.
+                let subtitle_modes: Vec<Mode> = (reset.iter().copied())
+                    .filter(|&mode| {
+                        config
+                            .active_subtitle_pattern(mode, season.subtitle_detection(mode))
+                            .is_some()
+                            && states
+                                .get(&mode)
+                                .is_none_or(|s| s.action != AnalyzerAction::None)
+                    })
+                    .collect();
                 tracing::info!(%season_id, episodes = items.len(), "intro skipper: reanalysing a settled season");
-                self.reset_settled(season_id, &ids, &reset)
+                self.reset_settled(season_id, &ids, (&reset, &subtitle_modes))
                     .await
                     .map_err(|err| failed("could not reset the settled season", err))?;
                 for item in &mut items {
@@ -2068,12 +2082,14 @@ impl DetectSegmentsTask {
     /// fallbacks until the credits pass settles each episode, so a failed
     /// scan does not blank them, and only the mode's analysed list is
     /// emptied (`c0ce71d`, PR 1096); every other mode loses its automatic
-    /// rows with its list.
+    /// rows with its list, except the subtitle rows of `subtitle_modes`
+    /// (`GetSubtitleModesToPreserve`) and the rows beside a user's of their
+    /// mode (12.0's `ResetItemsForReanalysisAsync`).
     pub(super) async fn reset_settled(
         &self,
         season_id: Uuid,
         ids: &[Uuid],
-        modes: &[Mode],
+        (modes, subtitle_modes): (&[Mode], &[Mode]),
     ) -> Result<(), ServiceError> {
         let others: Vec<Mode> = modes
             .iter()
@@ -2081,7 +2097,9 @@ impl DetectSegmentsTask {
             .filter(|m| *m != Mode::Credits)
             .collect();
         if !others.is_empty() {
-            self.actions.reset_season(season_id, ids, &others).await?;
+            self.actions
+                .reset_season(season_id, ids, &others, subtitle_modes)
+                .await?;
         }
         if modes.contains(&Mode::Credits) {
             self.actions
@@ -2649,7 +2667,8 @@ impl DetectSegmentsTask {
                         Analyzer::Chapter => self.chapter_analyzer(items, mode, config).await?,
                         Analyzer::Subtitle => {
                             if let Some(expression) = subtitle_pattern {
-                                self.subtitle_analyzer((items, &chained), mode, expression, config)
+                                *republish |= self
+                                    .subtitle_analyzer((items, &chained), mode, expression, config)
                                     .await?;
                             }
                         }

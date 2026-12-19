@@ -1454,7 +1454,7 @@ mod tests {
                 .expect("recorded");
         }
         h.task
-            .reset_settled(SEASON, &[EP_A], &[MODE, Mode::Recap])
+            .reset_settled(SEASON, &[EP_A], (&[MODE, Mode::Recap], &[]))
             .await
             .expect("reset");
         let rows = h.task.actions.segments(EP_A).await.expect("rows");
