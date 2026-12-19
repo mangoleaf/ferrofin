@@ -141,6 +141,22 @@ async fn import(
     let mut imported = config_import::import_over(&shape, &xml, ROOT_ELEMENT, document.skipped)
         .map_err(unreadable)?;
     empty_untouched_lists(&default, &mut imported);
+    // Only a Ferrofin export of a fraction v1.6.0 or v1.6.1 saved holds one
+    // for an `int` (Jellyfin resets such a file): it is read as the plugin
+    // manager reads the saved fraction, rounded, rather than refused (gl-2163).
+    if let (serde_json::Value::Object(defaults), serde_json::Value::Object(members)) =
+        (&default, &mut imported)
+    {
+        for setting in crate::plugin_manager::round_stored_fractions(defaults, members) {
+            tracing::warn!(
+                path = %xml_path.display(),
+                plugin_id = %id,
+                setting,
+                "the adopted plugin configuration holds a fraction for a whole-number setting; \
+                 it is imported rounded to the nearest whole number"
+            );
+        }
+    }
     let bytes = serde_json::to_vec(&imported)
         .map_err(|e| ServiceError::backend(format!("serialize: {e}")))?;
     plugins.set_plugin_configuration(id, bytes).await?;

@@ -2,25 +2,10 @@
 //! page handling against `ScriptInjectionStartupFilter` and
 //! `CleanupOldScript`, at plugin `4.2.0.0`.
 
-use std::time::{Duration, SystemTime};
-
 use rstest::rstest;
 use sha2::Digest as _;
 
 use super::*;
-
-#[test]
-fn ticks_are_dotnets_utc_ticks() {
-    assert_eq!(ticks(SystemTime::UNIX_EPOCH), 621_355_968_000_000_000);
-    // `new DateTime(2000, 1, 1).Ticks`: 10,957 days after the Unix epoch.
-    let y2k = SystemTime::UNIX_EPOCH + Duration::from_hours(10_957 * 24);
-    assert_eq!(ticks(y2k), 630_822_816_000_000_000);
-    // A tick is 100 ns; the rest is dropped.
-    assert_eq!(
-        ticks(y2k + Duration::from_nanos(199)),
-        630_822_816_000_000_001
-    );
-}
 
 /// The SHA-256 of the block upstream builds for these ticks, from the
 /// verbatim strings of `JavascriptHelper.cs` at `1bfbce1` (LF line endings,

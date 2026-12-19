@@ -42,6 +42,7 @@ Plugins:
   Not part of Jellyfin, so read only once installed from its plugin catalogue: LDAP-Auth, Intro Skipper.
   LDAP-Auth: 2 links from directory uids to users in its settings; until the plugin is installed, the users who sign in through it cannot sign in.
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path.
+  Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
   No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
 
