@@ -17,14 +17,10 @@
 //! seconds to its end. Neither is adjusted. When no cue matches, the rest of
 //! the chain stays eligible. A pattern that is not a valid .NET regular
 //! expression leaves every pending episode unresolved, so the mode stays open
-//! until it is fixed.
-//!
-//! Ferrofin keeps no analysis record per episode (12.0's analysed items):
-//! the hash an episode's automatic rows carry is the record. So an
-//! unresolved episode's rows are kept under a hash no
-//! configuration gives ([`UNRESOLVED_HASH`]), served but not taken for an
-//! analysis, and a rejected one's standing rows are re-stamped with the
-//! current hash, recorded as upstream records the episode.
+//! until it is fixed. An unresolved episode is left unrecorded, its rows
+//! served, so the next pass analyses it again; the rows a rejected or kept
+//! result leaves keep the hash they were found with, as the episode's record
+//! moves on.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -43,11 +39,6 @@ use super::engine::{EpisodeState, Item};
 use super::{DetectSegmentsTask, IntroSkipperConfig, chapter_analyzer};
 use crate::ffmpeg::ProcessError;
 use crate::ffmpeg::subtitles::{ExtractRequest, Languages, SubtitleCue, SubtitleScan};
-
-/// The hash an unresolved episode's rows are kept under: never a
-/// configuration's, so the next pass analyses the episode again while the
-/// rows stay served, as upstream's unwritten per-episode record does.
-pub(super) const UNRESOLVED_HASH: &str = "subtitle-unresolved";
 
 /// `SubtitleSidecarFiles.Extensions`.
 const SIDECAR_EXTENSIONS: [&str; 8] = ["ass", "idx", "sami", "smi", "ssa", "srt", "sub", "vtt"];
@@ -597,7 +588,7 @@ impl DetectSegmentsTask {
     /// items subtitle detection took (`subtitle_items`): those it left
     /// nothing to settle lose their stale rows; an unresolved one fails, so
     /// it is retried; a rejected one nothing else analysed settles with its
-    /// standing rows, re-stamped with `hash` (Ferrofin's record of it).
+    /// standing rows, under the hashes they carry.
     /// Whether the cleanup deleted any row, so the season republishes (12.0's
     /// store mirrors it into the published segments).
     pub(super) async fn settle_subtitle_outcomes(
@@ -627,38 +618,11 @@ impl DetectSegmentsTask {
                 SubtitleOutcome::Unresolved => item.set(mode, EpisodeState::AnalysisFailed),
                 SubtitleOutcome::Rejected if item.get(mode) == EpisodeState::NotAnalyzed => {
                     item.set(mode, EpisodeState::Analyzed);
-                    self.restamp_standing(item.entry.episode_id, mode, hash)
-                        .await?;
                 }
                 _ => {}
             }
         }
         Ok(cleaned)
-    }
-
-    /// Re-stamps the item's standing automatic rows of `mode` with `hash`,
-    /// Ferrofin's record of a settled item (the module docs). A restored row
-    /// keeps no hash, so the stale cleanup keeps it.
-    async fn restamp_standing(&self, id: Uuid, mode: Mode, hash: &str) -> Result<(), ServiceError> {
-        let stale: HashSet<String> = self
-            .actions
-            .segments(id)
-            .await?
-            .into_iter()
-            .filter(|s| {
-                s.mode == mode
-                    && !s.is_user_provided
-                    && !s.config_hash.is_empty()
-                    && s.config_hash != hash
-            })
-            .map(|s| s.config_hash)
-            .collect();
-        for previous in stale {
-            self.actions
-                .restamp_analysis(None, mode, &[id], &previous, hash)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Deletes the item's subtitle rows of `mode`, every other analyzer's
@@ -695,13 +659,12 @@ impl DetectSegmentsTask {
     /// came from subtitles never ran the analyzers ranked below them, so it
     /// is unmarked and runs the full chain. The rest get the subtitle
     /// analyzer, settled as the chain settles it. The rows a settled item
-    /// keeps are re-stamped with `hash` (upstream keeps them under their old
-    /// hash, its per-episode record moving on). Whether a row went, and the
-    /// items the analyzer took.
+    /// keeps keep the hash they were found with; the item's record moves on.
+    /// Whether a row went, and the items the analyzer took.
     pub(super) async fn subtitle_only(
         &self,
         (items, marked): (&mut [Item], &[usize]),
-        (mode, action, hash): (Mode, AnalyzerAction, &str),
+        (mode, action): (Mode, AnalyzerAction),
         expression: Option<&str>,
         config: &IntroSkipperConfig,
     ) -> Result<(bool, Vec<usize>), ServiceError> {
@@ -730,7 +693,6 @@ impl DetectSegmentsTask {
                 if from_subtitles {
                     changed |= self.clear_subtitle_segments(id, mode).await?;
                 }
-                self.restamp_standing(id, mode, hash).await?;
                 let kept = rows.iter().any(|s| s.source != SegmentSource::Subtitle);
                 items[i].set(
                     mode,
@@ -755,7 +717,6 @@ impl DetectSegmentsTask {
                 items[i].set(mode, EpisodeState::AnalysisFailed);
             } else if items[i].get(mode) == EpisodeState::NotAnalyzed {
                 let id = items[i].entry.episode_id;
-                self.restamp_standing(id, mode, hash).await?;
                 let standing = self
                     .actions
                     .segments(id)
@@ -773,34 +734,6 @@ impl DetectSegmentsTask {
             }
         }
         Ok((changed, candidates))
-    }
-
-    /// The rows an unresolved item still holds under `hash` (a match from an
-    /// incomplete scan, or what a later analyzer or the preview derive wrote)
-    /// are kept served but unrecorded ([`UNRESOLVED_HASH`]), so the next pass
-    /// analyses the item again.
-    pub(super) async fn unrecord_unresolved(
-        &self,
-        items: &[Item],
-        subtitle_items: &[usize],
-        mode: Mode,
-        hash: &str,
-    ) -> Result<(), ServiceError> {
-        let unresolved: Vec<Uuid> = subtitle_items
-            .iter()
-            .map(|&i| &items[i])
-            .filter(|i| {
-                i.subtitle_outcome(mode) == SubtitleOutcome::Unresolved
-                    && i.get(mode) == EpisodeState::AnalysisFailed
-            })
-            .map(|i| i.entry.episode_id)
-            .collect();
-        if unresolved.is_empty() {
-            return Ok(());
-        }
-        self.actions
-            .restamp_analysis(None, mode, &unresolved, hash, UNRESOLVED_HASH)
-            .await
     }
 }
 
@@ -1642,8 +1575,8 @@ mod tests {
         task.actions.change_segments(ID, &plan).await.expect("rows");
     }
 
-    /// The subtitle-only rerun of `mode` for one marked item, under the
-    /// helper item's hash (`subtitle`).
+    /// The subtitle-only rerun of `mode` for one marked item, whose finds
+    /// carry the helper item's hash (`subtitle`).
     async fn rerun(
         task: &DetectSegmentsTask,
         mode: Mode,
@@ -1655,7 +1588,7 @@ mod tests {
         let (changed, alone) = task
             .subtitle_only(
                 (&mut items, &[0]),
-                (mode, action, "subtitle"),
+                (mode, action),
                 config.active_subtitle_pattern(mode, None),
                 config,
             )
@@ -1675,8 +1608,8 @@ mod tests {
     /// `SubtitleOnlyRecapRefresh_PreservesPreferredChromaprintResult`: a
     /// Chromaprint recap the season prefers (its action, or
     /// `PreferChromaprint` under the default) outranks any subtitle match, so
-    /// the rerun keeps it without reading a subtitle; here under the new
-    /// hash, Ferrofin's record of it.
+    /// the rerun keeps it without reading a subtitle, under the hash it was
+    /// found with: only the episode's record moves on.
     #[rstest]
     #[case(AnalyzerAction::Chromaprint, false)]
     #[case(AnalyzerAction::Default, true)]
@@ -1707,7 +1640,7 @@ mod tests {
         assert_eq!(alone, Vec::<usize>::new());
         assert_eq!(
             stored(&task, Mode::Recap).await,
-            [(20.0, 40.0, "subtitle".to_owned())]
+            [(20.0, 40.0, "old".to_owned())]
         );
     }
 
@@ -1715,8 +1648,7 @@ mod tests {
     /// its subtitle rows go without a scan (`ClearSubtitleSegmentsAsync`).
     /// An item whose subtitle detection is off now settles by what stands,
     /// without one (`SubtitleOnlyPassSettledEarlier_KeepsItsRowsWhenTheSeasonReopens`'s
-    /// first pass). A derived preview is the Credits pass's and keeps its
-    /// hash.
+    /// first pass). What stays keeps the hash it was found with.
     #[rstest]
     #[case::chapter(true, Some(SegmentSource::Chapter), EpisodeState::Analyzed)]
     #[case::detection_off(false, Some(SegmentSource::Chromaprint), EpisodeState::Analyzed)]
@@ -1759,14 +1691,7 @@ mod tests {
         let rows = task.actions.segments(ID).await.expect("rows");
         let expected: Vec<(SegmentSource, String)> = kept
             .iter()
-            .map(|&source| {
-                let hash = if source == SegmentSource::CreditsDerived {
-                    "old"
-                } else {
-                    "subtitle"
-                };
-                (source, hash.to_owned())
-            })
+            .map(|&source| (source, "old".to_owned()))
             .collect();
         assert_eq!(sources(&rows, Mode::Preview), expected);
     }
@@ -1800,12 +1725,13 @@ mod tests {
     }
 
     /// The rest get the subtitle analyzer alone: a match replaces what
-    /// stands; without one the item settles with its rows (re-stamped) or
-    /// without; an unreadable pattern leaves it failed, its row under the old
-    /// hash (`SubtitleOnlyRecapRefresh_InvalidPatternDoesNotSettleNewHash`).
+    /// stands; without one the item settles with its rows, under the hash
+    /// they were found with, or without; an unreadable pattern leaves it
+    /// failed, its row untouched
+    /// (`SubtitleOnlyRecapRefresh_InvalidPatternDoesNotSettleNewHash`).
     #[rstest]
     #[case::found("Here's the preview", "", Some((150.0, 180.0, SegmentSource::Subtitle, "subtitle")), EpisodeState::Analyzed)]
-    #[case::kept("Dialogue", "", Some((120.0, 180.0, SegmentSource::Chromaprint, "subtitle")), EpisodeState::Analyzed)]
+    #[case::kept("Dialogue", "", Some((120.0, 180.0, SegmentSource::Chromaprint, "old")), EpisodeState::Analyzed)]
     #[case::invalid("Here's the preview", "[", Some((120.0, 180.0, SegmentSource::Chromaprint, "old")), EpisodeState::AnalysisFailed)]
     #[tokio::test]
     async fn the_rest_rerun_the_subtitle_analyzer_alone(

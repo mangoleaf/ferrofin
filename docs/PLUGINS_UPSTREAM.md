@@ -63,7 +63,7 @@ compare with.
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
     (shared with Merge Versions);
   - storage: `crates/ferrofin-core/src/intro_skipper_repository.rs`, migrations
-    `0036`–`0038`, `0057`, `0058` and `0059` (`Ferrofin*` tables), the seam
+    `0036`–`0038`, `0057`, `0058`, `0059` and `0064` (`Ferrofin*` tables), the seam
     `crates/ferrofin-traits/src/intro_skipper.rs` and its segment editor's
     changes `intro_skipper/editing.rs`;
   - routes: `crates/ferrofin-api/src/handlers/intro_skipper.rs`, the
@@ -95,7 +95,9 @@ compare with.
     `IntroSkipper.xml`, as on Jellyfin;
   - the analysis hash model (`2c676a2` PR 948's hash and queue parts, `6dd8c2e`
     PR 965, `9080fbc` PR 1163, `36faf99` PR 1208): `AnalyzeAgain` is gone and
-    each season's per-mode hash alone decides, with 12.0's Credits (`v3`,
+    each episode's per-mode record alone decides (`AnalyzedItems`, migration
+    `0064`, which moves the season states' analysed lists, hashes and file
+    versions into it), with 12.0's Credits (`v3`,
     `minRegion`) and Preview (`v2`, `animePreview`) inputs, action `None`
     recorded, an empty hash read as never analysed, Chromaprint availability
     invalidating upward only, the queue reasons logged, and the Silence and
@@ -202,7 +204,7 @@ compare with.
     token;
   - every erase (a mode, a season or movie, Clear Excluded, a season rescan)
     deletes automatic segments only and keeps what a user entered (PR 1091); a
-    mode erase empties the mode's analysed lists with its segments, so the next
+    mode erase deletes the mode's records with its segments, so the next
     pass detects it again; a disabled item still serves its user-provided
     segments (`1390a29`, `GetServableSegmentsAsync`); the editor's delete of
     another provider's segment leaves the plugin's own (`8d2b7a5`); and
@@ -376,7 +378,7 @@ compare with.
   - the failure handling (`2c676a2` PR 948's failure parts, `6e0cb17` PR 973,
     `4ed6fe7` PR 1159): an episode whose fingerprint, black-frame,
     credit-scene or recap black-frame analysis failed or timed out is left
-    out of the mode's analysed list (`AnalysisFailed`) and analysed again on
+    unrecorded (`AnalysisFailed`) and analysed again on
     the next pass. Every ffmpeg run is bounded and killed past its limit: a
     scan, a fingerprint or the hardware probe by `ScanTimeoutSeconds` (300 s;
     0 sets no limit), the audio duration probe by 10 s (it then falls back to
@@ -416,10 +418,10 @@ compare with.
     chapter snap read those. An episode ffprobe cannot read sits out the pass
     and keeps its rows; a failed read of the chapter table fails the season.
     Every mode's hash carries `|chapterSource=embedded` while the setting is
-    on, and a switch is settled by the chapter source check: a season whose
-    record is the other source's hash stays settled until the pass reads both
-    sources of each analysed episode, re-stamps the ones whose chapters agree
-    and analyses the rest again;
+    on, and a switch is settled by the chapter source check: an episode whose
+    record is the other source's hash stays settled until a pass reads both
+    of its sources, which re-stamps its record and rows when its chapters
+    agree and analyses it again otherwise;
   - chapter-sourced ends (`8b861eb` PR 1118): a chapter range takes the
     offsets and the snaps to the episode start and end, but no chapter,
     silence or keyframe snap; the black-frame recap fallback is snapped like
@@ -497,9 +499,9 @@ compare with.
     every mode ran it derives again from the settled credits and from those a
     failed episode kept. A season that creates no derived previews (its
     choice off, or `ScanPreview` off) deletes them at the start of every pass,
-    and drops those episodes from Preview's analysed list in the same
-    transaction. A user's change to an episode's Credits (a save, or a
-    delete) drops it from Preview's analysed list in the same transaction, so
+    and those episodes' Preview records in the same transaction. A user's
+    change to an episode's Credits (a save, or a delete) drops its Preview
+    record in the same transaction, so
     the next Preview pass derives from the changed credits. In a season that
     derives previews the credits pass extends credits to the window end only
     from within 5 s, a Chromaprint candidate leaving less than the derived
@@ -515,12 +517,12 @@ compare with.
   - `KeepExistingAnalysis` (`c92605a` PR 1197, which replaced `0a64133` PR
     1195's `DisableAutomaticHashValidation`, `UpdateHashesOnce` and
     `UpdateHashesRequestId` before any release, so none of the three exists
-    here): with it on, a season's state also settles when its keep hash
+    here): with it on, a record also settles when its keep hash
     (`ConfigHasher.Keep`: the action, the season's overrides and preview
     choice, Chromaprint availability for Introduction, Credits and Recap, the
     re-check request) is current, and keeps the hash its results were made
-    under; a state with no keep hash yet is kept and confirmed under the keep
-    hash with Chromaprint available. A kept state gets no chapter source
+    under; a record with no keep hash yet is kept and confirmed under the keep
+    hash with Chromaprint available. A kept record gets no chapter source
     check (`Judge` keeps it before it compares the other source's hash).
     Passes write and confirm keep hashes with the option off too.
     `POST /Intros/RecheckAnalysis` (elevated, `[Authorize]` too, 204, queues
@@ -698,12 +700,7 @@ compare with.
     compare within 0.001 s, as the tier's other comparisons do (Storage), so
     a range that close to a row's is that row. The analysis bookkeeping (a reopened
     mode, a restore's re-arm) is written just after the change commits, not
-    in its transaction, and the image's `ETag` is read after it. A restore
-    counts the item analysed again only when its season was analysed under
-    the restored segment's hash (the hashes are per season, below). That
-    season, where every segment route reopens or re-arms an item, is the one
-    the analysis takes it in, so an in-season special's is its host season
-    (the season resolver), not the Specials season it is stored under.
+    in its transaction, and the image's `ETag` is read after it.
     `If-Match` passes when any strong tag in it is the image's revision
     inside the transaction that applies the image (12.0 picks one tag against
     a read just before). `POST`'s `Location` is root-relative
@@ -724,23 +721,12 @@ compare with.
     Jellyfin until its Intro Skipper publishes the item.
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
-    results are analysed again with it. The hash is per season and mode
-    (`10.11`'s model, which PR 947 changed as PR 948 changed 12.0's
-    per-episode records); the plugin's records are not imported (Storage),
-    so a hash only has to agree with Ferrofin's own.
-  - **Kept analysis per season:** the keep hash sits on the season's state of
-    a mode (`KeepHash`, migration `0059`), as the configuration hash does
-    (Hashes). A pass that analyses episodes into a season whose results are
-    kept records the season under the hash and the keep hash it was kept
-    under, so a re-check, turning the option off or Chromaprint returning to
-    a result kept while its probe failed reruns those episodes with the rest
-    of the season; upstream records each episode under the hashes it was
-    analysed under. With no kept
-    result left in the mode (a rescan, a settled-season reset) it records the
-    current hash. A pass (the library pass, a manual scan, changed items)
-    reads the re-check request once, before its configuration (upstream reads
-    it per season, before the live configuration), so a request made during a
-    pass applies from the next. The request is a `FerrofinMeta` row
+    results are analysed again with it. The plugin's records are not
+    imported (Storage), so a hash only has to agree with Ferrofin's own.
+  - **Re-check request:** a pass (the library pass, a manual scan, changed
+    items) reads the re-check request once, before its configuration
+    (upstream reads it per season, before the live configuration), so a
+    request made during a pass applies from the next. The request is a `FerrofinMeta` row
     (upstream's `PluginMetadata`).
   - **Fingerprinting:** ffmpeg's `chromaprint` muxer, falling back to `fpcalc`
     (upstream has only the muxer); `IncompatibleFFmpegBuild` is raised only
@@ -789,8 +775,8 @@ compare with.
     prunes what was extracted from the old one, and the server's
     `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
     As 12.0's (`3ea3f95` PR 1103), the provider's cleanup deletes the item's
-    detection caches and its detected segments, and drops it from every
-    season's analysed lists, so the next pass analyses the new file; segments
+    detection caches, its detected segments and its records, so the next
+    pass analyses the new file; segments
     a user entered stay (owner decision 2026-11-14, gl-1696). As 12.0's
     (`d07e536` PR 977), each analysis also records the file's version, so a
     replaced file a refresh missed is reset by the next pass (file versions,
@@ -826,13 +812,6 @@ compare with.
     (`intro_skipper/testdata/chapter_pattern_oracle.json`), the one difference
     is the long s (U+017F) in a title: Rust's Unicode case folding makes it an
     `s`, .NET's case equivalence leaves it alone.
-  - **Chapter source check:** the record is per season and mode (Hashes), so a
-    check moves the season's record to the current hash only when no checked
-    episode was analysed again; otherwise that mode's run records it. An
-    episode that sits out a pass loses a "no segments" record and is analysed
-    again once readable (upstream keeps the record). Its segments keep the
-    hash they were made under, and an automatic segment counts as analysed
-    only under the hash its season records.
   - **Disabled items:** the flag is kept with the item's season, as 10.11's
     `DisabledEpisodes` stored it (a movie under its own id), where 12.0 keys
     it by the item alone: `PUT` stores it under the item's season, `DELETE`
@@ -853,30 +832,9 @@ compare with.
     Segment Scan still runs its providers; a skipped changed-items pass keeps
     its items for the next change's pass (upstream retries them after a fresh
     quiet period, since it probes again).
-  - **Subtitles:** Ferrofin records analysis per season, and an item whose
-    automatic rows of a mode all carry the season's current hash reads as
-    analysed (Hashes). So an unresolved episode's rows are kept under the hash
-    `subtitle-unresolved`, which no configuration gives: still served, the
-    episode analysed again next pass (upstream leaves its per-episode record
-    unwritten); a rejected episode's standing rows are re-stamped with the
-    current hash, its record, and so are the rows a subtitle-only rerun keeps
-    (upstream keeps them under their old hash and moves the record on). An
-    episode the subtitle-only rerun leaves unresolved drops out of the
-    season's record, so it runs the full chain next pass (upstream reruns
-    subtitle detection alone again). In the chain, `ClearSubtitleSegmentsAsync`
-    has no counterpart: a subtitle row an episode still holds when the
-    analyzer runs is stale, and the cleanup after the chain removes it. The
-    file versions sit on the season's state of the mode, as the hashes do: a
-    record's media version in `FileVersions`, its sidecars' in
-    `SubtitleFileVersions` (JSON objects of episode ids), an episode in one of
-    the two. A folder that cannot be
-    listed leaves the episode out of the pass, as upstream's per-episode catch
-    does, and out of the season's record as a missing file is, so it runs the
-    full chain next pass (upstream keeps its record). Porting 12.0's
-    per-episode record, which would keep a kept row's own hash and retry a
-    failed subtitle-only rerun alone, is gl-2189 and gl-2190, each to be
-    investigated first for whether it is worth doing (owner decision
-    2026-12-18). The language table
+  - **Subtitles:** in the chain, `ClearSubtitleSegmentsAsync` has no
+    counterpart: a subtitle row an episode still holds when the analyzer runs
+    is stale, and the cleanup after the chain removes it. The language table
     is .NET 10's neutral cultures on ICU, copied
     (`ffmpeg/neutral_cultures.tsv`); a non-UTF-8 sidecar's charset is guessed
     with `chardetng`, as the server's subtitle encoder guesses it, where
