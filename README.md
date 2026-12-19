@@ -6,6 +6,8 @@
 
 **The Jellyfin media server, rebuilt in Rust: faster, lighter, and drop-in.**
 
+**[ferrofin.org](https://ferrofin.org)**
+
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](rust-toolchain.toml)
 [![API surface: 412/412](https://img.shields.io/badge/API%20surface-412%2F412-brightgreen.svg)](docs/FEATURES.md)
