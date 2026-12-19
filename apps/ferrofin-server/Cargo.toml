@@ -120,8 +120,9 @@ image.workspace = true
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
 
-# `bootstrap::disable_transparent_huge_pages`: the `prctl` opt-out.
-[target.'cfg(target_os = "linux")'.dependencies]
+# `bootstrap::disable_transparent_huge_pages`: the `prctl` opt-out on Linux;
+# `bootstrap::read_cpu_brand`: the `sysctlbyname` CPU brand read on macOS.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true
 
 # ── Debian package (cargo-nfpm, also used by the release workflow) ──

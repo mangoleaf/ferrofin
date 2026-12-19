@@ -644,24 +644,22 @@ fn spawn_pool_sampler(db: &Database) {
 /// [`FfmpegCapabilities`]. Port of the *enumeration* half of
 /// `MediaEncoder.SetFFmpegPath`.
 ///
-/// Three probes `SetFFmpegPath` also runs are **not** here, each for a stated
-/// reason rather than for want of doing:
+/// Two probes `SetFFmpegPath` also runs are **not** here, for a stated reason
+/// rather than for want of doing: the VAAPI driver-name and Vulkan
+/// DRM-extension probes need the configured render node,
+/// `EncodingOptions.vaapi_device`. That lives in the encoding
+/// configuration store (`{config_dir}/encoding.json`), which no one has read
+/// at this point in boot — `discover_ffmpeg` sees only [`Config`], and the
+/// configuration manager is not built until `build_app_state` — and it is
+/// mutable at runtime from the dashboard, so a value captured here could go
+/// stale. [`crate::vaapi_probe`] therefore probes them lazily, once per device
+/// path, at the point of first VAAPI use, and the playback planner and the
+/// trickplay extractor share one prober and read its result for each VAAPI job
+/// (`VaapiProber::capabilities`), so `is_vaapi_device_*` and `vaapi_vulkan_*`
+/// describe the configured device there.
 ///
-/// - The VAAPI driver-name and Vulkan DRM-extension probes need the configured
-///   render node, `EncodingOptions.vaapi_device`. That lives in the encoding
-///   configuration store (`{config_dir}/encoding.json`), which no one has
-///   read at this point in boot — `discover_ffmpeg` sees only [`Config`], and
-///   the configuration manager is not built until `build_app_state` — and it is
-///   mutable at runtime from the dashboard, so a value captured here could go
-///   stale. [`crate::vaapi_probe`] therefore probes them lazily, once per
-///   device path, at the point of first VAAPI use, and the playback planner and
-///   the trickplay extractor share one prober and read its result for each
-///   VAAPI job (`VaapiProber::capabilities`), so `is_vaapi_device_*` and
-///   `vaapi_vulkan_*` describe the configured device there.
-/// - The VideoToolbox AV1-decode probe is not an ffmpeg spawn at all: upstream
-///   reads the CPU brand string with `sysctlbyname`
-///   (`ApplePlatformHelper.HasAv1HardwareAccel`). It is not ported yet
-///   (gl-2173), so until it is, every Mac decodes AV1 in software.
+/// The VideoToolbox AV1-decode probe is here but spawns nothing: it reads the
+/// CPU brand string (`has_av1_hardware_accel`).
 ///
 /// `SetFFmpegPath`'s `CheckSupportedRuntimeKey` (the transcode-throttle pause
 /// key) is [`probe_pause_keys`], run in the background after boot because the
@@ -717,6 +715,13 @@ pub async fn discover_ffmpeg(
             path: ffmpeg.clone(),
         })?;
 
+    // `MediaEncoder.SetFFmpegPath` asks only on macOS, of an ffmpeg with the
+    // VideoToolbox hwaccel.
+    let videotoolbox_av1_decode = Platform::current().is_macos()
+        && hwaccels
+            .iter()
+            .any(|hwaccel| hwaccel.eq_ignore_ascii_case("videotoolbox"))
+        && has_av1_hardware_accel();
     let mut builder = FfmpegCapabilities::builder()
         .filters(filters)
         .encoders(encoders)
@@ -728,6 +733,7 @@ pub async fn discover_ffmpeg(
         .arm64(std::env::consts::ARCH == "aarch64")
         .low_priority_hwaccel_flag(low_priority_hwaccel_flag)
         .prober_first_video_frame(prober_first_video_frame)
+        .videotoolbox_av1_decode(videotoolbox_av1_decode)
         .validated(true);
     if let Some(version) = ffmpeg_version {
         builder = builder.ffmpeg_version(version);
@@ -751,6 +757,7 @@ pub async fn discover_ffmpeg(
         platform = ?capabilities.platform(),
         tonemapx = capabilities.supports_filter("tonemapx"),
         libfdk_aac = capabilities.supports_encoder("libfdk_aac"),
+        videotoolbox_av1_decode = capabilities.is_videotoolbox_av1_decode(),
         chromaprint_muxer,
         "media encoder ready"
     );
@@ -1070,6 +1077,94 @@ async fn read_os_version() -> Option<FfmpegVersion> {
     Some(parse_os_release(release.trim()))
 }
 
+/// The CPU classes whose VideoToolbox cannot decode AV1. Port of
+/// `ApplePlatformHelper._av1DecodeBlacklistedCpuClass`.
+const AV1_DECODE_BLOCKED_CPU_CLASSES: [&str; 2] = ["M1", "M2"];
+
+/// Whether this Mac decodes AV1 on VideoToolbox. Port of
+/// `ApplePlatformHelper.HasAv1HardwareAccel`: Apple Silicon only, and not an
+/// M1 or M2 by the CPU brand string. A brand that cannot be read is logged and
+/// reads as no, so AV1 decodes in software.
+fn has_av1_hardware_accel() -> bool {
+    if std::env::consts::ARCH != "aarch64" {
+        return false;
+    }
+    match read_cpu_brand() {
+        Ok(brand) => brand_decodes_av1(&brand),
+        Err(error) => {
+            tracing::error!(%error, "could not read the CPU brand string; AV1 decodes in software");
+            false
+        }
+    }
+}
+
+/// Whether a CPU brand string names neither M1 nor M2, ignoring case.
+fn brand_decodes_av1(brand: &str) -> bool {
+    let brand = brand.to_ascii_uppercase();
+    !AV1_DECODE_BLOCKED_CPU_CLASSES
+        .iter()
+        .any(|class| brand.contains(class))
+}
+
+/// The CPU brand string, `machdep.cpu.brand_string`. Port of
+/// `ApplePlatformHelper.GetSysctlValue`: the value's length first, then the
+/// value, without its trailing NUL.
+#[cfg(target_os = "macos")]
+fn read_cpu_brand() -> std::io::Result<String> {
+    const NAME: &std::ffi::CStr = c"machdep.cpu.brand_string";
+    let failed = |status: libc::c_int| {
+        std::io::Error::other(format!(
+            "failed to get sysctl value for {} with error {status}",
+            NAME.to_string_lossy()
+        ))
+    };
+    let mut length: libc::size_t = 0;
+    // SAFETY: NAME is NUL-terminated, and a null buffer asks only for the
+    // value's length, which is written to `length`.
+    let status = unsafe {
+        libc::sysctlbyname(
+            NAME.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || length == 0 {
+        return Err(failed(status));
+    }
+    let mut buffer = vec![0_u8; length];
+    // SAFETY: `buffer` holds `length` writable bytes; sysctlbyname writes at
+    // most that many and sets `length` to the number written.
+    let status = unsafe {
+        libc::sysctlbyname(
+            NAME.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(failed(status));
+    }
+    Ok(sysctl_string(buffer, length))
+}
+
+/// A sysctl string value as `GetSysctlValue` returns it: the `length` bytes the
+/// call wrote, without the trailing NUL, invalid UTF-8 replaced.
+#[cfg(any(target_os = "macos", test))]
+fn sysctl_string(mut value: Vec<u8>, length: usize) -> String {
+    value.truncate(length.saturating_sub(1));
+    String::from_utf8_lossy(&value).into_owned()
+}
+
+/// No CPU brand string to read off macOS.
+#[cfg(not(target_os = "macos"))]
+fn read_cpu_brand() -> std::io::Result<String> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Whether `ffmpeg <flag>` output contains `needle`.
 ///
 /// The capability probes that need a whole parsed list go through
@@ -1273,6 +1368,61 @@ async fn validate_binary(
 mod tests {
     use super::*;
     use crate::test_logs::CapturedLogs;
+
+    /// `ApplePlatformHelper.HasAv1HardwareAccel`'s brand decision: a brand
+    /// naming M1 or M2, in any case, keeps AV1 in software. An Intel brand
+    /// passes it, but an Intel Mac never reaches it: the probe is Apple Silicon
+    /// only. An empty brand passes too, as upstream's does.
+    #[rstest::rstest]
+    #[case::m1("Apple M1", false)]
+    #[case::m1_pro("Apple M1 Pro", false)]
+    #[case::m2_max("Apple M2 Max", false)]
+    #[case::lowercase_m2("apple m2", false)]
+    #[case::m3("Apple M3", true)]
+    #[case::m4("Apple M4", true)]
+    #[case::intel("Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz", true)]
+    #[case::empty("", true)]
+    fn the_cpu_brand_decides_videotoolbox_av1_decode(#[case] brand: &str, #[case] decodes: bool) {
+        assert_eq!(brand_decodes_av1(brand), decodes);
+    }
+
+    /// `GetSysctlValue`'s decoding: the bytes written, less the NUL. A value
+    /// that is only its NUL is empty, and a value that shrank between the
+    /// length read and the value read keeps only what was written.
+    #[rstest::rstest]
+    #[case::brand(b"Apple M3\0".to_vec(), 9, "Apple M3")]
+    #[case::nul_only(b"\0".to_vec(), 1, "")]
+    #[case::shrunk(b"Apple M3\0\0\0\0".to_vec(), 9, "Apple M3")]
+    #[case::nothing_written(b"Apple M3\0".to_vec(), 0, "")]
+    #[case::invalid_utf8(b"Apple \xffM4\0".to_vec(), 10, "Apple \u{fffd}M4")]
+    fn a_sysctl_string_drops_its_nul(
+        #[case] value: Vec<u8>,
+        #[case] length: usize,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(sysctl_string(value, length), expected);
+    }
+
+    /// Port of `ApplePlatformHelperTests.GetSysctlValue_CpuBrand_NotEmpty`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cpu_brand_reads_without_its_nul() {
+        let brand = read_cpu_brand().expect("the CPU brand string reads on macOS");
+        assert_ne!(brand, "");
+        assert!(!brand.contains('\0'));
+    }
+
+    /// Off macOS there is no brand to read, so the probe says no whatever the
+    /// architecture.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn there_is_no_videotoolbox_av1_decode_off_macos() {
+        assert_eq!(
+            read_cpu_brand().unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert!(!has_av1_hardware_accel());
+    }
 
     /// After the opt-out the kernel reports huge pages off for the process.
     #[cfg(target_os = "linux")]
