@@ -940,7 +940,7 @@ async fn delete_subtitle_answers_upstreams_exception(
 }
 
 /// `DeleteSubtitle` writes a parameterless `NotFound()` for no item: ASP.NET's
-/// `ProblemDetails` (measured on Jellyfin 12.4; `traceId` is never emitted).
+/// `ProblemDetails` (measured on Jellyfin 12.4), with its per-request `traceId`.
 #[tokio::test]
 async fn delete_subtitle_for_no_item_is_a_not_found_problem() {
     let (status, body, _) = call_method(
@@ -951,7 +951,7 @@ async fn delete_subtitle_for_no_item_is_a_not_found_problem() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        ferrofin_api::test_support::without_trace_id(serde_json::from_slice(&body).unwrap()),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
             "title": "Not Found",

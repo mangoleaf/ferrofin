@@ -1409,7 +1409,9 @@ async fn hls_routes_refuse_a_value_failing_its_pattern(
         })
         .collect();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap(),
+        ferrofin_api::test_support::without_trace_id(
+            serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap()
+        ),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
             "title": "One or more validation errors occurred.",
@@ -2227,7 +2229,9 @@ async fn stream_routes_refuse_a_value_failing_its_pattern(
             })
             .collect();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap(),
+            ferrofin_api::test_support::without_trace_id(
+                serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap()
+            ),
             serde_json::json!({
                 "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
                 "title": "One or more validation errors occurred.",

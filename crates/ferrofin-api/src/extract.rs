@@ -22,7 +22,7 @@
 //! live Jellyfin 10.11.8:
 //!
 //! * **A wrong (or missing) content type is 415**, also as a problem document —
-//!   `{"type":"…#section-15.5.16","title":"Unsupported Media Type","status":415}`
+//!   `{"type":"…#section-15.5.16","title":"Unsupported Media Type","status":415,"traceId":"00-…"}`
 //!   — except on an OPTIONAL body with nothing in it, where ASP.NET never
 //!   selects a formatter at all and simply binds null.
 //! * **The top-level JSON kind is checked.** `System.Text.Json` refuses to bind
@@ -55,11 +55,10 @@
 //!   route.
 //!
 //! What is deliberately NOT reproduced is a body complaint's text, which
-//! carries .NET type names (`Jellyfin.Data.Enums.ItemSortBy`), and the body
-//! document's `traceId`, a per-request ASP.NET activity id (the query binder's
-//! carries one, [`ProblemDetails::traced`]). The status, the content type,
-//! the document's shape and the parameter's entry are the contract; the
-//! complaint is Ferrofin's own diagnostic.
+//! carries .NET type names (`Jellyfin.Data.Enums.ItemSortBy`). The status, the
+//! content type, the document's shape (`traceId` included, from `trace_id`) and
+//! the parameter's entry are the contract; the complaint is Ferrofin's own
+//! diagnostic.
 
 pub use crate::query::{Query, QueryParameters, QueryRejection};
 
@@ -126,10 +125,6 @@ pub struct ProblemDetails {
     /// The per-member complaints, keyed the way `ValidationProblemDetails` keys
     /// them. Omitted entirely on a 413 or a 415, which carry none.
     pub errors: Option<BTreeMap<String, Vec<String>>>,
-    /// The request's W3C trace id, ASP.NET's `traceId` ([`Self::traced`]).
-    /// Only the query binder's document carries one so far: the body
-    /// binder's and the route values' still leave it out (gl-666).
-    pub trace_id: Option<String>,
 }
 
 impl ProblemDetails {
@@ -141,7 +136,6 @@ impl ProblemDetails {
             title: "Unsupported Media Type",
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
             errors: None,
-            trace_id: None,
         }
     }
 
@@ -153,7 +147,6 @@ impl ProblemDetails {
             title: "Payload Too Large",
             status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             errors: None,
-            trace_id: None,
         }
     }
 
@@ -178,7 +171,6 @@ impl ProblemDetails {
             title: VALIDATION_TITLE,
             status: StatusCode::BAD_REQUEST.as_u16(),
             errors: Some(errors),
-            trace_id: None,
         }
     }
 
@@ -198,7 +190,6 @@ impl ProblemDetails {
             title: VALIDATION_TITLE,
             status: StatusCode::BAD_REQUEST.as_u16(),
             errors: Some(errors),
-            trace_id: None,
         })
     }
 
@@ -223,38 +214,11 @@ impl ProblemDetails {
         Self::validation("", NON_EMPTY_REQUIRED)
     }
 
-    /// Adds ASP.NET's `traceId`: `Activity.Current.Id`, the request's W3C
-    /// trace context. That is the request span's OpenTelemetry context when
-    /// one is exported, and a new random id (as an `Activity` without a parent
-    /// takes) when not.
-    #[must_use]
-    pub(crate) fn traced(mut self) -> Self {
-        use opentelemetry::trace::TraceContextExt as _;
-        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        let context = tracing::Span::current().context();
-        let span = context.span();
-        let span = span.span_context();
-        self.trace_id = Some(if span.is_valid() {
-            format!(
-                "00-{}-{}-{:02x}",
-                span.trace_id(),
-                span.span_id(),
-                span.trace_flags().to_u8()
-            )
-        } else {
-            format!(
-                "00-{:032x}-{:016x}-00",
-                rand::random::<u128>(),
-                rand::random::<u64>()
-            )
-        });
-        self
-    }
-
     /// The document as ASP.NET writes it: members in `ProblemDetails`' order,
-    /// `errors` keys in [`model_state_order`], and every string escaped by
-    /// `System.Text.Json`'s default encoder (`'` is `\u0027`), so the bytes
-    /// match Jellyfin's but for the `traceId` (measured on Jellyfin 12.4).
+    /// `errors` keys in [`model_state_order`], every string escaped by
+    /// `System.Text.Json`'s default encoder (`'` is `\u0027`), and the
+    /// request's `trace_id` last, so the bytes match Jellyfin's but for that
+    /// id's value (measured on Jellyfin 12.4).
     #[must_use]
     pub fn to_json(&self) -> String {
         use ferrofin_util::dotnet_json::string;
@@ -278,10 +242,8 @@ impl ProblemDetails {
             out.push_str(&members.join(","));
             out.push('}');
         }
-        if let Some(trace_id) = &self.trace_id {
-            out.push_str(r#","traceId":"#);
-            out.push_str(&string(trace_id));
-        }
+        out.push_str(r#","traceId":"#);
+        out.push_str(&string(&trace_id()));
         out.push('}');
         out
     }
@@ -368,6 +330,32 @@ impl RequiredString {
                     )
                 }),
         }
+    }
+}
+
+/// ASP.NET's `traceId`, which `ProblemDetailsFactory` adds to every problem
+/// document: `Activity.Current.Id`, the request's W3C trace context. That is
+/// the request span's OpenTelemetry context while one is exported, and a new
+/// random id (as an `Activity` without a parent takes) while not.
+fn trace_id() -> String {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span = span.span_context();
+    if span.is_valid() {
+        format!(
+            "00-{}-{}-{:02x}",
+            span.trace_id(),
+            span.span_id(),
+            span.trace_flags().to_u8()
+        )
+    } else {
+        format!(
+            "00-{:032x}-{:016x}-00",
+            rand::random::<u128>(),
+            rand::random::<u64>()
+        )
     }
 }
 
@@ -1235,7 +1223,7 @@ mod tests {
         let (status, body) = bind_route_string(uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).expect("json"),
+            crate::test_support::without_trace_id(serde_json::from_str(&body).expect("json")),
             serde_json::json!({
                 "type": VALIDATION_TYPE,
                 "title": VALIDATION_TITLE,

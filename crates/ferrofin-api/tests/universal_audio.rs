@@ -805,7 +805,7 @@ async fn an_invalid_codec_identifier_is_a_bad_request() {
         )
     };
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        ferrofin_api::test_support::without_trace_id(serde_json::from_slice(&body).unwrap()),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
             "title": "One or more validation errors occurred.",
