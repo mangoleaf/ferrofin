@@ -374,22 +374,22 @@ mod tests {
         async fn extract(&self, _args: &str, _output_paths: &[String]) -> Result<String, String> {
             Ok(String::new())
         }
-        fn file_exists(&self, _path: &str) -> bool {
+        async fn file_exists(&self, _path: &str) -> bool {
             false
         }
         async fn open_file(&self, _path: &str) -> std::io::Result<()> {
             Err(self.0.into())
         }
-        fn file_size(&self, _path: &str) -> Option<u64> {
+        async fn file_size(&self, _path: &str) -> Option<u64> {
             None
         }
-        fn delete_file(&self, _path: &str) -> Result<(), String> {
+        async fn delete_file(&self, _path: &str) -> Result<(), String> {
             Ok(())
         }
-        fn write_file(&self, _path: &str, _content: &[u8]) -> Result<(), String> {
+        async fn write_file(&self, _path: &str, _content: &[u8]) -> Result<(), String> {
             Ok(())
         }
-        fn file_stamp(&self, _path: &str) -> Option<(u64, i64)> {
+        async fn file_stamp(&self, _path: &str) -> Option<(u64, i64)> {
             None
         }
     }

@@ -659,8 +659,8 @@ fn spawn_pool_sampler(db: &Database) {
 ///   VAAPI job (`VaapiProber::capabilities`), so `is_vaapi_device_*` and
 ///   `vaapi_vulkan_*` describe the configured device there.
 /// - The VideoToolbox AV1-decode probe is not an ffmpeg spawn at all: upstream
-///   asks macOS directly through Objective-C. VideoToolbox is not a supported
-///   accelerator (owner decision 2026-08-26), so no job reads it.
+///   asks macOS directly through Objective-C. Leave AV1 on the software
+///   decoder until hardware support can be confirmed on the current Mac.
 ///
 /// `SetFFmpegPath`'s `CheckSupportedRuntimeKey` (the transcode-throttle pause
 /// key) is [`probe_pause_keys`], run in the background after boot because the
@@ -1044,16 +1044,20 @@ async fn probe_hwaccel_flag(ffmpeg: &Path, flag: &str) -> bool {
 
 /// Reads the operating system's version. Port of `Environment.OSVersion.Version`.
 ///
-/// Linux only for now: the kernel release from `/proc/sys/kernel/osrelease`,
-/// which is what the i915 hang workaround and the AMD VAAPI/Vulkan interop gate
-/// consult. `None` when the file cannot be read, which fails both gates — the
-/// same outcome .NET reaches from its unparseable-release `0.0.0.0`.
-///
-/// **Open work item (PLAN_HWACCEL phase 6):** on macOS this must return the
-/// macOS release, because `GetHardwareVideoDecoder` gates H.264 Hi10P
-/// VideoToolbox decoding on `>= 14.6`. Until that lands a Mac reports `None`
-/// and so declines Hi10P hardware decoding — correct, but conservative.
+/// Linux driver workarounds read the kernel version. Apple Silicon's
+/// H.264 Hi10P decode gate needs the macOS product version, not Darwin.
 async fn read_os_version() -> Option<FfmpegVersion> {
+    if Platform::current().is_macos() {
+        let output = tokio::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .await
+            .ok()?;
+        return output
+            .status
+            .success()
+            .then(|| parse_os_release(String::from_utf8_lossy(&output.stdout).trim()));
+    }
     if !Platform::current().is_linux() {
         return None;
     }
@@ -2075,12 +2079,12 @@ mod tests {
         // the fake accepts it, so an unwired or inverted probe reads false.
         assert!(caps.prober_supports_first_video_frame());
         // Populated from the host rather than left at the "nothing probed"
-        // default; on Linux the OS version is read too.
+        // default. Both Linux and macOS supply an OS version.
         assert_eq!(caps.platform(), Platform::current());
         assert_eq!(
             caps.os_version().is_some(),
-            cfg!(target_os = "linux"),
-            "the OS version is read on Linux and, until phase 6, nowhere else"
+            cfg!(any(target_os = "linux", target_os = "macos")),
+            "the OS version is read on Linux and macOS"
         );
     }
 

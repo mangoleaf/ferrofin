@@ -12,7 +12,7 @@
 //!   '' is invalid." — modelled by the DTO or not. Ferrofin models those as
 //!   `Option` + a default, so the generated per-action table
 //!   (`non_nullable.json`, see `contracts/gen_query_nullability.py`) names them
-//!   and [`Pairs`] refuses an empty one before binding;
+//!   and [`complaints`] refuses an empty one before binding;
 //! * `bool` is `bool.TryParse`: either case, surrounding whitespace ignored
 //!   (`True` — the spelling `StreamInfo::to_url` emits — was a 400 here);
 //! * integers are trimmed before parsing (`NumberStyles.Integer` allows
@@ -33,8 +33,11 @@
 //! A NULLABLE enum member goes through Jellyfin's `NullableEnumModelBinder`,
 //! which binds an unconvertible value to null instead of failing; that needs
 //! the member's type, so those members opt in with
-//! `handlers::query_parse::nullable_enum`. Errors keep `serde_urlencoded`'s
-//! type, so a rejection is the same 400 as before.
+//! `handlers::query_parse::nullable_enum`.
+//!
+//! A value that does not convert fails with `serde_urlencoded`'s error type;
+//! the binder (`query.rs`) words each failure as ASP.NET's model state does,
+//! from [`complaints`], [`invalid`] and [`attempted`].
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -47,59 +50,21 @@ use serde::forward_to_deserialize_any;
 use serde_urlencoded::de::Error;
 
 /// A decoded query string bound as a struct: keys verbatim (already folded to
-/// the member names), values through [`Value`]. `non_nullable` names the
-/// members whose C# type refuses an empty value, `required` those that must be
-/// present too (either is then a 400).
-pub(super) struct Pairs<'a> {
+/// the member names), values through [`Value`].
+pub(super) struct Pairs<I> {
     /// The decoded pairs.
-    pub(super) input: form_urlencoded::Parse<'a>,
-    /// The operation's non-nullable members.
-    pub(super) non_nullable: &'a [String],
-    /// The operation's required members.
-    pub(super) required: &'a [String],
+    pub(super) input: I,
 }
 
-impl<'de> de::Deserializer<'de> for Pairs<'_> {
+impl<'de, 'a, I> de::Deserializer<'de> for Pairs<I>
+where
+    I: Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+{
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         // Keys and values stay as `form_urlencoded` decoded them: borrowed
         // unless decoding changed something.
-        // `CheckModel` runs for every non-nullable parameter of the action,
-        // modelled by the DTO or not, on its (first) value.
-        // Only a key's FIRST occurrence binds (`ValueProviderResult.FirstValue`),
-        // so only that one is checked; a member the DTO does not model reaches
-        // here unreduced, every occurrence still present.
-        if !self.non_nullable.is_empty() || !self.required.is_empty() {
-            let mut seen: Vec<Cow<'_, str>> = Vec::new();
-            for (key, text) in self.input {
-                if seen.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-                    continue;
-                }
-                if text.trim().is_empty()
-                    && self
-                        .non_nullable
-                        .iter()
-                        .any(|r| r.eq_ignore_ascii_case(&key))
-                {
-                    return Err(de::Error::custom(format!(
-                        "{key}: The value '{text}' is invalid."
-                    )));
-                }
-                seen.push(key);
-            }
-            // `[Required]` (explicit, or a non-nullable `string`): absent is
-            // "The X field is required." — measured on Jellyfin 12.2.
-            if let Some(missing) = self
-                .required
-                .iter()
-                .find(|r| !seen.iter().any(|k| k.eq_ignore_ascii_case(r)))
-            {
-                return Err(de::Error::custom(format!(
-                    "{missing}: The {missing} field is required."
-                )));
-            }
-        }
         let mut map = MapDeserializer::new(self.input.map(|(key, text)| (key, Value { text })));
         let value = visitor.visit_map(&mut map)?;
         map.end()?;
@@ -111,6 +76,77 @@ impl<'de> de::Deserializer<'de> for Pairs<'_> {
         bytes byte_buf option unit unit_struct newtype_struct seq tuple
         tuple_struct map struct enum identifier ignored_any
     }
+}
+
+/// The model state's "attempted value" for `member` in the raw `query`:
+/// every non-empty value of the key, matched ignoring case, joined with `,`
+/// in wire order (`ValueProviderResult.ToString()`, whose `StringValues`
+/// skips empty values). `?limit=abc&LIMIT=7` attempted `abc,7` (measured on
+/// Jellyfin 12.4).
+pub(super) fn attempted(query: &str, member: &str) -> String {
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, text)| key.eq_ignore_ascii_case(member) && !text.is_empty())
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The failure [`Value`] reports for an enum number no member has, which
+/// `EnumTypeModelBinder` words as "is invalid" rather than "is not valid".
+pub(super) const UNDEFINED_ENUM: &str = "undefined enum value";
+
+/// ASP.NET's message for `member`'s value in `query` that did not convert:
+/// `EnumTypeModelBinder`'s "The value '…' is invalid." for an undefined enum
+/// number ([`UNDEFINED_ENUM`]), otherwise the `FormatException` or
+/// `OverflowException` a converter threw, which `TryAddModelError` words "The
+/// value '…' is not valid." for a parameter (measured on Jellyfin 12.4).
+pub(super) fn invalid(query: &str, member: &str, error: &Error) -> String {
+    let attempted = attempted(query, member);
+    if error.to_string() == UNDEFINED_ENUM {
+        format!("The value '{attempted}' is invalid.")
+    } else {
+        format!("The value '{attempted}' is not valid.")
+    }
+}
+
+/// The complaints ASP.NET files before any value converts, keyed by the
+/// table's spelling of the member (the C# parameter name), whatever case the
+/// query used. Only a key's FIRST value binds (`ValueProviderResult.FirstValue`):
+/// - empty or white space, a `non_nullable` member (a non-nullable value type,
+///   modelled by the DTO or not) is "The value '…' is invalid."
+///   (`CheckModel`);
+/// - empty or white space, a `required` reference type (`[Required] string`)
+///   binds null, and absent any `required` member: "The X field is required."
+///   (`[Required]`).
+///
+/// Measured on Jellyfin 12.4 (`?enableTotalRecordCount=`,
+/// `/Search/Hints?searchTerm=%20`, `newIndex` absent and blank).
+pub(super) fn complaints(
+    query: &str,
+    non_nullable: &[String],
+    required: &[String],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for member in non_nullable.iter().chain(required) {
+        if out.iter().any(|(m, _)| m.eq_ignore_ascii_case(member)) {
+            continue;
+        }
+        let first = form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key.eq_ignore_ascii_case(member))
+            .map(|(_, text)| text);
+        let complaint = match first {
+            Some(text) if !text.trim().is_empty() => continue,
+            Some(_) if non_nullable.iter().any(|m| m.eq_ignore_ascii_case(member)) => {
+                format!("The value '{}' is invalid.", attempted(query, member))
+            }
+            _ if required.iter().any(|m| m.eq_ignore_ascii_case(member)) => {
+                format!("The {member} field is required.")
+            }
+            _ => continue,
+        };
+        out.push((member.clone(), complaint));
+    }
+    out
 }
 
 /// One decoded query value.
@@ -239,7 +275,7 @@ impl<'de> de::Deserializer<'de> for Value<'_> {
     }
 
     /// `ConvertEmptyStringToNull`: nothing but whitespace is `null` (a
-    /// non-nullable member was already refused by [`Pairs`]).
+    /// non-nullable member was already refused by [`complaints`]).
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         if self.text.trim().is_empty() {
             visitor.visit_none()
@@ -304,8 +340,10 @@ impl<'de> de::Deserializer<'de> for Value<'_> {
         if let Ok(number) = text.parse::<i64>() {
             let Some(members) = csharp_enums().get(name) else {
                 return match u32::try_from(number) {
-                    Ok(index) => visitor.visit_enum(U32Deserializer::<Error>::new(index)),
-                    Err(_) => Err(de::Error::custom(format!("The value '{text}' is invalid."))),
+                    Ok(index) if variants.get(index as usize).is_some() => {
+                        visitor.visit_enum(U32Deserializer::<Error>::new(index))
+                    }
+                    _ => Err(de::Error::custom(UNDEFINED_ENUM)),
                 };
             };
             let member = members
@@ -314,7 +352,7 @@ impl<'de> de::Deserializer<'de> for Value<'_> {
                 .and_then(|(member, _)| variants.iter().find(|v| v.eq_ignore_ascii_case(member)));
             return match member {
                 Some(variant) => visitor.visit_enum(StrDeserializer::<Error>::new(variant)),
-                None => Err(de::Error::custom(format!("The value '{text}' is invalid."))),
+                None => Err(de::Error::custom(UNDEFINED_ENUM)),
             };
         }
         let name = variants
@@ -362,17 +400,19 @@ mod tests {
         plain: String,
     }
 
-    fn bind_with(query: &str, required: &[String]) -> Result<Q, String> {
+    fn bind(query: &str) -> Result<Q, String> {
         serde_path_to_error::deserialize(Pairs {
             input: form_urlencoded::parse(query.as_bytes()),
-            non_nullable: required,
-            required: &[],
         })
         .map_err(|e| e.to_string())
     }
 
-    fn bind(query: &str) -> Result<Q, String> {
-        bind_with(query, &[])
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&n| n.to_owned()).collect()
+    }
+
+    fn complaints(query: &str, non_nullable: &[&str], required: &[&str]) -> Vec<(String, String)> {
+        super::complaints(query, &names(non_nullable), &names(required))
     }
 
     #[test]
@@ -381,55 +421,95 @@ mod tests {
         assert_eq!(q.search_term.as_deref(), Some(" a "));
     }
 
+    /// `bool enableTotalRecordCount = true` upstream: an empty or white-space
+    /// first value is "The value '…' is invalid.", quoting every non-empty
+    /// value of the key (measured on Jellyfin 12.4), keyed by the table's
+    /// spelling, modelled by the DTO or not.
     #[test]
-    fn an_empty_non_nullable_member_is_rejected() {
-        // `bool enableTotalRecordCount = true` upstream: `?enableTotalRecordCount=`
-        // is a 400 ("The value '' is invalid."), measured on Jellyfin 12.2.
-        let required = ["isFavorite".to_owned(), "LIMIT".to_owned()];
-        for query in ["isFavorite=", "limit=%20"] {
-            let error = bind_with(query, &required).expect_err(query);
-            assert!(error.contains("The value"), "{query}: {error}");
+    fn an_empty_non_nullable_member_is_invalid() {
+        let table = ["enableTotalRecordCount"];
+        for (query, attempted) in [
+            ("enableTotalRecordCount=", ""),
+            ("ENABLETOTALRECORDCOUNT=%20", " "),
+            (
+                "enabletotalrecordcount=&enableTotalRecordCount=true",
+                "true",
+            ),
+            ("enableTotalRecordCount=%20&enableTotalRecordCount=x", " ,x"),
+        ] {
+            assert_eq!(
+                complaints(query, &table, &[]),
+                [(
+                    "enableTotalRecordCount".to_owned(),
+                    format!("The value '{attempted}' is invalid.")
+                )],
+                "{query}"
+            );
         }
-        // Absent is still the default; present is parsed as usual.
-        let q = bind_with("limit=4", &required).expect("binds");
-        assert_eq!((q.is_favorite, q.limit), (None, Some(4)));
-        // A non-nullable member the DTO does not model is refused too.
-        let required = ["enableRedirection".to_owned()];
-        let error = bind_with("enableredirection=&limit=4", &required).expect_err("unmodelled");
-        assert!(error.contains("The value"), "{error}");
-        assert!(bind_with("enableRedirection=true&enableRedirection=", &required).is_ok());
-        assert!(bind_with("ENABLEREDIRECTION=&enableRedirection=true", &required).is_err());
+        // Absent binds the default; only the first value is checked.
+        for query in [
+            "",
+            "limit=4",
+            "enableTotalRecordCount=true&enableTotalRecordCount=",
+        ] {
+            assert_eq!(complaints(query, &table, &[]), [], "{query}");
+        }
+    }
+
+    /// `[FromQuery, Required] string searchTerm`: absent, empty or white space
+    /// is "The searchTerm field is required."; a required value type absent is
+    /// too, but blank it is "invalid" (`newIndex`, measured on Jellyfin 12.4).
+    #[test]
+    fn a_required_member_absent_or_blank_is_required() {
+        let required = |name: &str| (name.to_owned(), format!("The {name} field is required."));
+        for query in ["", "limit=4", "searchTerm=", "SEARCHTERM=%20&searchTerm=x"] {
+            assert_eq!(
+                complaints(query, &[], &["searchTerm"]),
+                [required("searchTerm")],
+                "{query}"
+            );
+        }
+        assert_eq!(complaints("searchterm=x", &[], &["searchTerm"]), []);
+        assert_eq!(
+            complaints("", &["newIndex"], &["newIndex"]),
+            [required("newIndex")]
+        );
+        assert_eq!(
+            complaints("newIndex=%20", &["newIndex"], &["newIndex"]),
+            [(
+                "newIndex".to_owned(),
+                "The value ' ' is invalid.".to_owned()
+            )]
+        );
+        // Every failing member is named, each once.
+        assert_eq!(
+            complaints("type=&itemId=", &["itemId"], &["itemId", "type"]),
+            [
+                ("itemId".to_owned(), "The value '' is invalid.".to_owned()),
+                required("type"),
+            ]
+        );
     }
 
     #[test]
-    fn an_absent_required_member_is_rejected() {
-        // `[FromQuery, Required] string searchTerm`: absent is "The searchTerm
-        // field is required." (400), measured on Jellyfin 12.2.
-        let required = ["searchTerm".to_owned()];
-        let bind = |query: &str| -> Result<Q, String> {
-            serde_path_to_error::deserialize(Pairs {
+    fn a_value_that_does_not_convert_is_not_valid() {
+        let failure = |query: &str| {
+            let error = serde_path_to_error::deserialize::<_, Q>(Pairs {
                 input: form_urlencoded::parse(query.as_bytes()),
-                non_nullable: &required,
-                required: &required,
             })
-            .map_err(|e| e.to_string())
+            .expect_err(query);
+            let member = error.path().to_string();
+            super::invalid(query, &member, error.inner())
         };
-        let error = bind("limit=4").expect_err("absent");
-        assert!(
-            error.contains("The searchTerm field is required."),
-            "{error}"
-        );
-        assert!(bind("").is_err());
-        // Presence is checked in any case (member names arrive folded).
-        assert!(bind("SEARCHTERM=x").is_ok());
+        assert_eq!(failure("limit=abc"), "The value 'abc' is not valid.");
+        // Every non-empty value of the key is quoted, whatever its case.
         assert_eq!(
-            bind("searchTerm=x")
-                .expect("present")
-                .search_term
-                .as_deref(),
-            Some("x")
+            failure("limit=a%27b&LIMIT=&LIMIT=7"),
+            "The value 'a'b,7' is not valid."
         );
-        assert!(bind("searchTerm=").is_err(), "empty is refused too");
+        assert_eq!(failure("sort=Nope"), "The value 'Nope' is not valid.");
+        // `EnumTypeModelBinder` on a number no member has.
+        assert_eq!(failure("sort=99"), "The value '99' is invalid.");
     }
 
     #[test]
@@ -470,8 +550,6 @@ mod tests {
     fn numbers(query: &str) -> Result<Numbers, String> {
         serde_path_to_error::deserialize(Pairs {
             input: form_urlencoded::parse(query.as_bytes()),
-            non_nullable: &[],
-            required: &[],
         })
         .map_err(|e| e.to_string())
     }
@@ -605,29 +683,29 @@ mod tests {
 
     #[test]
     fn enum_numbers_bind_by_csharp_value() {
-        let bind = |query: &str| -> Result<F, String> {
+        let filter = |query: &str| -> Result<F, String> {
             serde_path_to_error::deserialize(Pairs {
                 input: form_urlencoded::parse(query.as_bytes()),
-                non_nullable: &[],
-                required: &[],
             })
             .map_err(|e| e.to_string())
         };
-        assert_eq!(bind("filter=1").unwrap().filter, Some(Filter::IsFolder));
+        assert_eq!(filter("filter=1").unwrap().filter, Some(Filter::IsFolder));
         assert_eq!(
-            bind("filter=%2B2").unwrap().filter,
+            filter("filter=%2B2").unwrap().filter,
             Some(Filter::IsNotFolder)
         );
-        assert_eq!(bind("filter=7").unwrap().filter, Some(Filter::IsResumable));
+        assert_eq!(
+            filter("filter=7").unwrap().filter,
+            Some(Filter::IsResumable)
+        );
         // `EnumTypeModelBinder`: a value no member has, or a negative one.
         for query in ["filter=0", "filter=6", "filter=-1", "filter=0x1"] {
-            assert!(bind(query).is_err(), "{query}");
+            assert!(filter(query).is_err(), "{query}");
         }
-        // An enum outside the inventory keeps declaration order.
-        assert_eq!(
-            bind_with("sort=1", &[]).unwrap().sort,
-            Some(Sort::DateCreated)
-        );
+        // An enum outside the inventory keeps declaration order, and an
+        // index past its last member is undefined too.
+        assert_eq!(bind("sort=1").unwrap().sort, Some(Sort::DateCreated));
+        assert!(bind("sort=2").is_err());
     }
 
     /// Every serde-derived enum a contract query member reaches binds each C#

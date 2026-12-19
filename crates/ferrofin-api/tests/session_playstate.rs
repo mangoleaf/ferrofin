@@ -1184,7 +1184,7 @@ async fn sync_play_get_group_answers_a_missing_group_with_problem_details() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        ferrofin_api::test_support::without_trace_id(serde_json::from_slice(&body).unwrap()),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
             "title": "Not Found",
@@ -1432,7 +1432,7 @@ async fn sync_play_new_caps_the_group_name_at_200_utf16_units() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{units} units");
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            v,
+            ferrofin_api::test_support::without_trace_id(v),
             serde_json::json!({
                 "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
                 "title": "One or more validation errors occurred.",

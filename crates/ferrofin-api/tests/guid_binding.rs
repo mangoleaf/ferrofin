@@ -80,16 +80,11 @@ async fn route_and_query_ids_bind_like_dotnet_guid_parse(
             "query {spelling:?}"
         );
     } else {
-        // Today's binder rejections, unchanged.
+        // A route id keeps axum's rejection (gl-1672).
         assert_eq!(route_status, StatusCode::BAD_REQUEST, "route {spelling:?}");
         assert!(
             route_body.starts_with("Invalid URL: Cannot parse `userId` with value"),
             "route {spelling:?}: {route_body}"
-        );
-        assert_eq!(query_status, StatusCode::BAD_REQUEST, "query {spelling:?}");
-        assert!(
-            query_body.starts_with("Failed to deserialize query string: userId: "),
-            "query {spelling:?}: {query_body}"
         );
         // A spelling `Uuid::parse_str` refuses too keeps, word for word, the
         // body it had when ids were parsed that way.
@@ -101,11 +96,15 @@ async fn route_and_query_ids_bind_like_dotnet_guid_parse(
                      UUID parsing failed: {error}"
                 )
             );
-            assert_eq!(
-                query_body,
-                format!("Failed to deserialize query string: userId: {error}")
-            );
         }
+        // A query id is the model state's complaint (`/Items?userId=garbage`
+        // on 12.4).
+        assert_eq!(query_status, StatusCode::BAD_REQUEST, "query {spelling:?}");
+        assert_eq!(
+            ferrofin_api::test_support::query_problem_errors(&query_body),
+            serde_json::json!({ "userId": [format!("The value '{spelling}' is not valid.")] }),
+            "query {spelling:?}"
+        );
     }
 }
 
@@ -202,15 +201,18 @@ async fn send(router: &Router, method: &str, uri: &str) -> (StatusCode, String) 
 
 /// Whether the answer is the binder refusing parameter `name` sent as `value`:
 /// axum's path rejection (keyed by the router's own name for the segment,
-/// which can differ from the contract's), the query binder's, or
-/// `parse_csv_uuids`' for an id list.
+/// which can differ from the contract's), the query binder's problem document
+/// (keyed by the contract's name), or `parse_csv_uuids`' for an id list.
 fn refuses(name: &str, value: &str, (status, body): &(StatusCode, String)) -> bool {
+    let query = serde_json::from_str::<Value>(body).is_ok_and(|document| {
+        document["errors"][name]
+            == serde_json::json!([format!("The value '{value}' is not valid.")])
+    });
     let body = body.to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
     *status == StatusCode::BAD_REQUEST
         && ((body.starts_with("invalid url: cannot parse `")
             && body.contains(&format!("` with value `{}`", value.to_ascii_lowercase())))
-            || body.starts_with(&format!("failed to deserialize query string: {name}: "))
+            || query
             || body.contains("invalid id"))
 }
 

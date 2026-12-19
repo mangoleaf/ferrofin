@@ -90,9 +90,9 @@ pub enum ApiError {
     /// [`ApiError::NotFound`]. Adopting it for a route is a parity claim about
     /// that route and has to be checked against the C# for it.
     ///
-    /// `traceId` is deliberately not emitted: it is ASP.NET's per-request W3C
-    /// trace-context id, which cannot match across two instances and is on the
-    /// parity harness's VOLATILE list for that reason.
+    /// It is written as every problem document is
+    /// ([`ProblemDetails`](crate::extract::ProblemDetails)), with ASP.NET's
+    /// per-request `traceId`.
     #[error("{0}")]
     Problem(ProblemStatus),
 }
@@ -140,18 +140,6 @@ impl std::fmt::Display for ProblemStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.title())
     }
-}
-
-/// An RFC 9110 `ProblemDetails` body, in ASP.NET's field order.
-#[derive(Debug, Serialize)]
-struct ProblemBody {
-    /// The RFC 9110 section link for the status.
-    #[serde(rename = "type")]
-    type_uri: &'static str,
-    /// The status's reason phrase.
-    title: &'static str,
-    /// The numeric status, repeated in the body as ASP.NET does.
-    status: u16,
 }
 
 impl ApiError {
@@ -243,15 +231,13 @@ impl ApiError {
                 .into_response();
         }
         if let Self::Problem(problem) = self {
-            return (
-                status,
-                Json(ProblemBody {
-                    type_uri: problem.type_uri(),
-                    title: problem.title(),
-                    status: status.as_u16(),
-                }),
-            )
-                .into_response();
+            return crate::extract::ProblemDetails {
+                type_: problem.type_uri(),
+                title: problem.title(),
+                status: status.as_u16(),
+                errors: None,
+            }
+            .into_response();
         }
         let error = if status.is_server_error() {
             "internal server error".to_owned()
@@ -365,7 +351,7 @@ mod tests {
     }
 
     /// The exact document a live Jellyfin 10.11.8 returned for
-    /// `GET /MusicGenres/R-B`, minus `traceId` (per-request, VOLATILE).
+    /// `GET /MusicGenres/R-B`, its per-request `traceId` checked for shape.
     #[tokio::test]
     async fn problem_renders_aspnet_problem_details() {
         use axum::body::to_bytes;
@@ -376,7 +362,7 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.expect("body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(
-            body,
+            crate::test_support::without_trace_id(body),
             serde_json::json!({
                 "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
                 "title": "Not Found",
