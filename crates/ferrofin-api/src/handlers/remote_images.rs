@@ -144,10 +144,13 @@ async fn get_remote_image_providers(
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DownloadQuery {
-    /// The image type to store the download as (required by the contract).
-    #[serde(default)]
-    #[serde(rename = "type")]
-    image_type: Option<ImageType>,
+    /// The image type to store the download as: `[FromQuery, Required]
+    /// ImageType type`, which the binder refuses absent, blank or undefined.
+    #[serde(
+        rename = "type",
+        deserialize_with = "crate::handlers::query_parse::defined_enum"
+    )]
+    image_type: ImageType,
     /// The source image URL to download.
     #[serde(default)]
     image_url: Option<String>,
@@ -177,16 +180,13 @@ async fn download_remote_image(
     Query(query): Query<DownloadQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_item(&state, item_id, &auth).await?;
-    let image_type = query
-        .image_type
-        .ok_or_else(|| ApiError::BadRequest("type is required".to_owned()))?;
     let url = query
         .image_url
         .ok_or_else(|| ApiError::BadRequest("imageUrl is required".to_owned()))?;
 
     state
         .providers
-        .save_image_from_url(item_id, &url, image_type, None)
+        .save_image_from_url(item_id, &url, query.image_type, None)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

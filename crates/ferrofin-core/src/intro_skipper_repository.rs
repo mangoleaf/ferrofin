@@ -1,7 +1,8 @@
 //! The SQLite [`IntroSkipperStore`]: the Intro Skipper's own tier in
 //! Ferrofin-owned tables — per-season state
 //! (`FerrofinIntroSkipperSeasonStates`, migration 0038, and
-//! `FerrofinIntroSkipperSeasonOverrides`, migration 0058), segments
+//! `FerrofinIntroSkipperSeasonOverrides`, migration 0058), each item's
+//! analysis records (`FerrofinIntroSkipperAnalyzedItems`, 0064), segments
 //! (`FerrofinIntroSkipperSegments`, their `Source` from 0057), the deleted
 //! automatic ones (`FerrofinIntroSkipperTombstones`, 0057) and disabled
 //! episodes (`FerrofinIntroSkipperDisabledEpisodes`, migration 0037), and the
@@ -22,8 +23,8 @@ use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_model::media_segments::MediaSegmentType;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::intro_skipper::{
-    IntroSkipperStore, ItemRows, ProjectionWork, PublishedDelete, SEGMENT_COMPARISON_EPSILON,
-    SeasonOverrides, SeasonState, SegmentChange, StoredSegment,
+    AnalysisRecord, IntroSkipperStore, ItemRows, KeepConfirmation, ProjectionWork, PublishedDelete,
+    SEGMENT_COMPARISON_EPSILON, SeasonOverrides, SeasonState, SegmentChange, StoredSegment,
 };
 use uuid::Uuid;
 
@@ -121,16 +122,6 @@ fn id_set(json: &str) -> HashSet<Uuid> {
         .collect()
 }
 
-/// A stored JSON object of episode ids to file versions (an unreadable one
-/// reads as empty: records without a version, which the next pass stamps).
-fn version_map(json: &str) -> HashMap<Uuid, i64> {
-    serde_json::from_str::<HashMap<String, i64>>(json)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(id, version)| Some((Uuid::parse_str(&id).ok()?, version)))
-        .collect()
-}
-
 /// Inserts `segment` as a new row; a user's is stored with `Source` User.
 async fn insert_segment(
     conn: &mut sqlx::SqliteConnection,
@@ -169,20 +160,20 @@ fn of_pass() -> String {
     )
 }
 
-/// Drops the items (`ids`, [`json_ids`]) from every season's Preview analysed
-/// list, in the caller's transaction (12.0's `ClearItemAnalysisCoreAsync` of
-/// Preview): the next pass analyses their Preview again.
-async fn reopen_preview(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
+/// Deletes the items' (`ids`, [`json_ids`]) records of `mode`, or of every
+/// mode, in the caller's transaction (12.0's `ClearItemAnalysisCoreAsync`):
+/// the next pass analyses them again.
+async fn clear_records(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &str,
+    mode: Option<AnalysisMode>,
+) -> Result<(), ServiceError> {
     sqlx::query(
-        r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-           SET "EpisodeIds" = (
-               SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-               WHERE e.value NOT IN (SELECT value FROM json_each(?1)))
-           WHERE "Type" = ?2 AND EXISTS (SELECT 1 FROM json_each("EpisodeIds") e
-                                         WHERE e.value IN (SELECT value FROM json_each(?1)))"#,
+        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
+           WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR "Type" = ?2)"#,
     )
     .bind(ids)
-    .bind(AnalysisMode::Preview.value())
+    .bind(mode.map(AnalysisMode::value))
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -769,7 +760,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             enqueue(&mut tx, &json_ids(&[item_id])?).await?;
         }
         if deleted > 0 && mode == AnalysisMode::Credits {
-            reopen_preview(&mut tx, &json_ids(&[item_id])?).await?;
+            clear_records(&mut tx, &json_ids(&[item_id])?, Some(AnalysisMode::Preview)).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
@@ -809,13 +800,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .await
                 .map_err(db_err)?;
         }
-        sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]' WHERE "Type" = ?1"#,
-        )
-        .bind(mode.value())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "Type" = ?1"#)
+            .bind(mode.value())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         let kept: Vec<(String,)> = sqlx::query_as(
             r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#,
         )
@@ -847,6 +836,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map_err(db_err)?
             .rows_affected();
         }
+        clear_records(&mut tx, &ids, None).await?;
         enqueue(&mut tx, &ids).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(removed)
@@ -926,7 +916,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         let rows: Vec<(String,)> = sqlx::query_as(
             r#"SELECT "ItemId" FROM "FerrofinIntroSkipperSegments"
-               UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones""#,
+               UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones"
+               UNION SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems""#,
         )
         .fetch_all(self.db.pool())
         .await
@@ -1007,19 +998,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        type Row = (
-            i32,
-            i32,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-        );
-        let rows: Vec<Row> = sqlx::query_as(
-            r#"SELECT "Type", "Action", "EpisodeIds", "ConfigHash", "KeepHash",
-                      "SettledReanalysisEpisodeIds", "FileVersions", "SubtitleFileVersions"
+        let rows: Vec<(i32, i32, String)> = sqlx::query_as(
+            r#"SELECT "Type", "Action", "SettledReanalysisEpisodeIds"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
         )
         .bind(season_id.to_string())
@@ -1028,44 +1008,77 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .map(
-                |(mode, action, episodes, config_hash, keep_hash, settled, media, sidecars)| {
-                    (
-                        AnalysisMode::from_discriminant(mode),
-                        SeasonState {
-                            action: AnalyzerAction::from_discriminant(action),
-                            episode_ids: id_set(&episodes),
-                            config_hash,
-                            keep_hash,
-                            settled_episode_ids: id_set(&settled),
-                            file_versions: version_map(&media),
-                            subtitle_file_versions: version_map(&sidecars),
-                        },
-                    )
-                },
-            )
+            .map(|(mode, action, settled)| {
+                (
+                    AnalysisMode::from_discriminant(mode),
+                    SeasonState {
+                        action: AnalyzerAction::from_discriminant(action),
+                        settled_episode_ids: id_set(&settled),
+                    },
+                )
+            })
             .collect())
     }
 
-    async fn set_episode_ids(
+    async fn analysis_records(
         &self,
-        season_id: Uuid,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, AnalysisMode), AnalysisRecord>, ServiceError> {
+        type Row = (String, i32, String, Option<i64>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"SELECT "ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash"
+               FROM "FerrofinIntroSkipperAnalyzedItems"
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
+        )
+        .bind(json_ids(item_ids)?)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, mode, config_hash, file_version, keep_hash)| {
+                let record = AnalysisRecord {
+                    config_hash,
+                    file_version,
+                    keep_hash,
+                };
+                Some((
+                    (
+                        Uuid::parse_str(&id).ok()?,
+                        AnalysisMode::from_discriminant(mode),
+                    ),
+                    record,
+                ))
+            })
+            .collect())
+    }
+
+    async fn mark_analyzed(
+        &self,
         mode: AnalysisMode,
-        episode_ids: &[Uuid],
+        items: &[(Uuid, Option<i64>)],
         config_hash: &str,
         keep_hash: &str,
     ) -> Result<(), ServiceError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<(String, Option<i64>)> = items
+            .iter()
+            .map(|(id, version)| (id.to_string(), *version))
+            .collect();
+        // One statement, one transaction: `[[id, version], …]`.
         sqlx::query(
-            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
-                   ("SeasonId", "Type", "EpisodeIds", "ConfigHash", "KeepHash")
-               VALUES (?1, ?2, ?3, ?4, ?5)
-               ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
-                   "EpisodeIds" = excluded."EpisodeIds", "ConfigHash" = excluded."ConfigHash",
+            r#"INSERT INTO "FerrofinIntroSkipperAnalyzedItems"
+                   ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash")
+               SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4
+               FROM json_each(?1) WHERE true
+               ON CONFLICT ("ItemId", "Type") DO UPDATE SET
+                   "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion",
                    "KeepHash" = excluded."KeepHash""#,
         )
-        .bind(season_id.to_string())
+        .bind(serde_json::to_string(&items).map_err(|e| ServiceError::backend(e.to_string()))?)
         .bind(mode.value())
-        .bind(json_ids(episode_ids)?)
         .bind(config_hash)
         .bind(keep_hash)
         .execute(self.db.writer())
@@ -1074,53 +1087,52 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         Ok(())
     }
 
-    async fn set_file_versions(
+    async fn backfill_file_versions(
         &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        (media, sidecars): (&HashMap<Uuid, i64>, &HashMap<Uuid, i64>),
+        versions: &HashMap<Uuid, i64>,
     ) -> Result<(), ServiceError> {
-        let json = |versions: &HashMap<Uuid, i64>| {
-            let versions: HashMap<String, i64> = versions
-                .iter()
-                .map(|(id, v)| (id.to_string(), *v))
-                .collect();
-            serde_json::to_string(&versions).map_err(|e| ServiceError::backend(e.to_string()))
-        };
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let versions: HashMap<String, i64> = versions
+            .iter()
+            .map(|(id, v)| (id.to_string(), *v))
+            .collect();
         sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "FileVersions" = ?3, "SubtitleFileVersions" = ?4
-               WHERE "SeasonId" = ?1 AND "Type" = ?2"#,
+            r#"UPDATE "FerrofinIntroSkipperAnalyzedItems"
+               SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"')
+               WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))"#,
         )
-        .bind(season_id.to_string())
-        .bind(mode.value())
-        .bind(json(media)?)
-        .bind(json(sidecars)?)
+        .bind(serde_json::to_string(&versions).map_err(|e| ServiceError::backend(e.to_string()))?)
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
         Ok(())
     }
 
-    async fn confirm_keep_hash(
+    async fn confirm_keep_hashes(
         &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        config_hash: &str,
-        keep_hash: &str,
+        confirmations: &[KeepConfirmation],
     ) -> Result<(), ServiceError> {
-        sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ?4
-               WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
-        )
-        .bind(season_id.to_string())
-        .bind(mode.value())
-        .bind(config_hash)
-        .bind(keep_hash)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(())
+        if confirmations.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        for confirmation in confirmations {
+            sqlx::query(
+                r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ?4
+                   WHERE "Type" = ?1 AND "ConfigHash" = ?2
+                     AND "ItemId" IN (SELECT value FROM json_each(?3))"#,
+            )
+            .bind(confirmation.mode.value())
+            .bind(&confirmation.config_hash)
+            .bind(json_ids(&confirmation.item_ids)?)
+            .bind(&confirmation.keep_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
     }
 
     async fn analysis_recheck_request(&self) -> Result<String, ServiceError> {
@@ -1142,10 +1154,10 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        // An empty keep hash matches none, so a state no pass has confirmed
+        // An empty keep hash matches none, so a record no pass has confirmed
         // yet is not kept as it stands under the new request either.
         sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "KeepHash" = ''
+            r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ''
                WHERE "KeepHash" IS NULL"#,
         )
         .execute(&mut *tx)
@@ -1154,45 +1166,28 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         tx.commit().await.map_err(db_err)
     }
 
-    async fn remove_episode_ids(
+    async fn clear_analysis(
         &self,
-        season_id: Option<Uuid>,
         mode: Option<AnalysisMode>,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
-        sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "EpisodeIds" = (
-                   SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-                   WHERE e.value NOT IN (SELECT value FROM json_each(?3)))
-               WHERE (?1 IS NULL OR "SeasonId" = ?1) AND (?2 IS NULL OR "Type" = ?2)"#,
-        )
-        .bind(season_id.map(|s| s.to_string()))
-        .bind(mode.map(AnalysisMode::value))
-        .bind(json_ids(episode_ids)?)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
-        Ok(())
+        let mut conn = self.db.writer().acquire().await.map_err(db_err)?;
+        clear_records(&mut conn, &json_ids(item_ids)?, mode).await
     }
 
-    async fn clear_episode_ids(
+    async fn rearm_analysis(
         &self,
-        season_id: Uuid,
-        modes: Option<&[AnalysisMode]>,
+        item_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
     ) -> Result<(), ServiceError> {
-        let modes: Option<Vec<i32>> = modes.map(|m| m.iter().map(|mode| mode.value()).collect());
         sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = '[]'
-               WHERE "SeasonId" = ?1 AND (?2 IS NULL OR "Type" IN (SELECT value FROM json_each(?2)))"#,
+            r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash")
+               VALUES (?1, ?2, ?3)"#,
         )
-        .bind(season_id.to_string())
-        .bind(
-            modes
-                .map(|m| serde_json::to_string(&m))
-                .transpose()
-                .map_err(|e| ServiceError::backend(e.to_string()))?,
-        )
+        .bind(item_id.to_string())
+        .bind(mode.value())
+        .bind(config_hash)
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
@@ -1263,47 +1258,50 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         cleared.sort_unstable();
         cleared.dedup();
         if !cleared.is_empty() {
-            reopen_preview(&mut tx, &json_ids(&cleared)?).await?;
+            clear_records(&mut tx, &json_ids(&cleared)?, Some(AnalysisMode::Preview)).await?;
             enqueue(&mut tx, &json_ids(&cleared)?).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(cleared)
     }
 
-    async fn restamp_analysis(
+    async fn upgrade_analysis_hash(
         &self,
-        season_id: Option<Uuid>,
         mode: AnalysisMode,
         item_ids: &[Uuid],
         previous_hash: &str,
         current_hash: &str,
     ) -> Result<(), ServiceError> {
+        if item_ids.is_empty() || previous_hash.is_empty() || previous_hash == current_hash {
+            return Ok(());
+        }
+        let ids = json_ids(item_ids)?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "FerrofinIntroSkipperSegments" SET "ConfigHash" = ?4
-               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
-                 AND "IsUserProvided" = 0 AND "ConfigHash" = ?3"#,
-            of_pass()
-        )))
-        .bind(json_ids(item_ids)?)
-        .bind(mode.value())
-        .bind(previous_hash)
-        .bind(current_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if let Some(season_id) = season_id {
-            sqlx::query(
-                r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "ConfigHash" = ?4
-                   WHERE "SeasonId" = ?1 AND "Type" = ?2 AND "ConfigHash" = ?3"#,
-            )
-            .bind(season_id.to_string())
-            .bind(mode.value())
-            .bind(previous_hash)
-            .bind(current_hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        // The segments first: only an item whose record still carries the
+        // previous hash has its rows re-stamped.
+        for sql in [
+            format!(
+                r#"UPDATE "FerrofinIntroSkipperSegments" SET "ConfigHash" = ?4
+                   WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
+                     AND "IsUserProvided" = 0 AND "ConfigHash" = ?3
+                     AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS a
+                                 WHERE a."ItemId" = "FerrofinIntroSkipperSegments"."ItemId"
+                                   AND a."Type" = ?2 AND a."ConfigHash" = ?3)"#,
+                of_pass()
+            ),
+            r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ConfigHash" = ?4
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
+                 AND "ConfigHash" = ?3"#
+                .to_owned(),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&ids)
+                .bind(mode.value())
+                .bind(previous_hash)
+                .bind(current_hash)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)
     }
@@ -1333,14 +1331,13 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         tx.commit().await.map_err(db_err)
     }
 
-    async fn reset_season(
+    async fn reset_items(
         &self,
-        season_id: Uuid,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
         modes: &[AnalysisMode],
-        preserve_subtitle_modes: &[AnalysisMode],
+        (preserve_subtitle_modes, preserve_automatic_modes): (&[AnalysisMode], &[AnalysisMode]),
     ) -> Result<(), ServiceError> {
-        if episode_ids.is_empty() || modes.is_empty() {
+        if item_ids.is_empty() || modes.is_empty() {
             return Ok(());
         }
         let values = |modes: &[AnalysisMode]| {
@@ -1348,7 +1345,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .map_err(|e| ServiceError::backend(e.to_string()))
         };
         let modes = values(modes)?;
-        let ids = json_ids(episode_ids)?;
+        let ids = json_ids(item_ids)?;
         // One transaction, so the episodes are re-analysed rather than left
         // marked analysed without their segments. An automatic row beside a
         // user's of its mode is never analysed again, so it stays.
@@ -1358,6 +1355,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
                  AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0
                  AND NOT ("Source" = ?4 AND "Type" IN (SELECT value FROM json_each(?3)))
+                 AND "Type" NOT IN (SELECT value FROM json_each(?5))
                  AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u
                                  WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type"
                                    AND u."IsUserProvided" = 1)
@@ -1367,6 +1365,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .bind(&modes)
         .bind(values(preserve_subtitle_modes)?)
         .bind(SegmentSource::Subtitle.value())
+        .bind(values(preserve_automatic_modes)?)
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -1376,17 +1375,15 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             &serde_json::to_string(&reset).map_err(|e| ServiceError::backend(e.to_string()))?,
         )
         .await?;
+        // Without their records the items are analysed again, rather than
+        // left as having no segments.
         sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "EpisodeIds" = CASE WHEN json_valid("EpisodeIds") THEN (
-                   SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-                   WHERE lower(e.value) NOT IN (SELECT value FROM json_each(?3)))
-                   ELSE '[]' END
-               WHERE "SeasonId" = ?1 AND "Type" IN (SELECT value FROM json_each(?2))"#,
+            r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
+               WHERE "ItemId" IN (SELECT value FROM json_each(?1))
+                 AND "Type" IN (SELECT value FROM json_each(?2))"#,
         )
-        .bind(season_id.to_string())
-        .bind(&modes)
         .bind(&ids)
+        .bind(&modes)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -1403,8 +1400,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             return Ok(0);
         }
         let ids = json_ids(item_ids)?;
-        // One transaction, as `reset_season`: never left analysed without
-        // its segments, nor with them but out of the lists.
+        // One transaction, as `reset_items`: never left analysed without
+        // its segments.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         // A user's erase journals every addressed item, rows deleted or not,
         // as 12.0 does: only a publish heals stale published rows. A changed
@@ -1443,18 +1440,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map_err(db_err)?
             .rows_affected();
         }
-        sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "EpisodeIds" = (
-                   SELECT coalesce(json_group_array(e.value), '[]') FROM json_each("EpisodeIds") e
-                   WHERE e.value NOT IN (SELECT value FROM json_each(?1)))
-               WHERE EXISTS (SELECT 1 FROM json_each("EpisodeIds") e
-                             WHERE e.value IN (SELECT value FROM json_each(?1)))"#,
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        clear_records(&mut tx, &ids, None).await?;
         enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(removed)
@@ -1472,11 +1458,11 @@ fn spellings(id: Uuid) -> (String, String) {
 /// The Intro Skipper's half of a re-key
 /// ([`crate::item_persistence_service::rekey_rows`]'s move of `from` to the
 /// unstored id `to`), inside the caller's transaction: every row naming
-/// `from` — its segments and tombstones (`ItemId`), its exclusion and, as a season (or a
-/// movie, its own season), its excluded episodes (`EpisodeId`/`SeasonId`),
+/// `from` — its segments, tombstones and analysis records (`ItemId`), its exclusion and, as
+/// a season (or a movie, its own season), its excluded episodes (`EpisodeId`/`SeasonId`),
 /// its season state and overrides (`SeasonId`) and its membership in every season's
-/// analysed lists (`EpisodeIds`, `SettledReanalysisEpisodeIds`, element-wise)
-/// — names `to` instead, in the store's lowercase form. Rows already keyed
+/// settled list (`SettledReanalysisEpisodeIds`, element-wise) — names `to` instead, in the
+/// store's lowercase form. Rows already keyed
 /// by `to` belong to an item an older scan pruned (the plugin keeps a removed
 /// item's rows), and give way to the moving item's, as the media segments
 /// and trickplay rows of an unstored id do.
@@ -1493,6 +1479,7 @@ pub(crate) async fn move_item_rows(
     for sql in [
         r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" IN (?1, ?2)"#,
+        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes"
            WHERE "EpisodeId" IN (?1, ?2) OR "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
@@ -1508,7 +1495,7 @@ pub(crate) async fn move_item_rows(
 }
 
 /// Whether an item stored as `type_name` can be named in a season's
-/// analysed lists: the plugin queues Episodes and Movies (a `Video` a scan
+/// settled list: the plugin queues Episodes and Movies (a `Video` a scan
 /// moves to either kind was one of them). A season — the boot repair's
 /// moves, [`crate::adoption_repairs::rekey_virtual_seasons`] — never is, so
 /// its move reads no list.
@@ -1527,12 +1514,12 @@ pub(crate) fn listable_type(type_name: &str) -> bool {
 /// (`IsUserProvided`, the rule the plugin's `UpdateTimestampAsync` applies to
 /// one item): `kept`'s analysed segments of a mode give way to `loser`'s
 /// user-set ones when `kept` has none set by the user, and `loser`'s segments
-/// of a mode `kept` still holds go. An exclusion is kept from either row (the
+/// and analysis record of a mode `kept` still holds go. An exclusion is kept from either row (the
 /// user excluded that file). As a season, `kept`'s state per mode wins, but
 /// an analyzer action the user chose on `loser` replaces `kept`'s `Default`;
 /// `kept`'s overrides, when it has a row, win whole.
 /// Whatever is left of `loser`'s then names `kept`, as a move would, and
-/// every analysed list naming `loser` names `kept`.
+/// every settled list naming `loser` names `kept`.
 ///
 /// # Errors
 /// A database failure (the caller's savepoint undoes the fold).
@@ -1558,6 +1545,11 @@ pub(crate) async fn fold_item_rows(
         r#"DELETE FROM "FerrofinIntroSkipperSegments" AS l
            WHERE l."ItemId" IN (?1, ?2)
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS k
+                         WHERE k."ItemId" IN (?3, ?4) AND k."Type" = l."Type")"#,
+        // So do its analysis records, by mode.
+        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" AS l
+           WHERE l."ItemId" IN (?1, ?2)
+             AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS k
                          WHERE k."ItemId" IN (?3, ?4) AND k."Type" = l."Type")"#,
         // A season's chosen analyzer action fills the kept season's default.
         r#"UPDATE "FerrofinIntroSkipperSeasonStates" AS k
@@ -1591,12 +1583,12 @@ pub(crate) async fn fold_item_rows(
 }
 
 /// Renames `from` to `to` (lowercase) in every Intro Skipper id column and,
-/// when `from` can be listed ([`listable_type`]), in every id list. `to`'s
-/// own rows are first put in the lowercase form too, the lowercase row
-/// winning where both spellings hold one (a mode's segments, an exclusion,
-/// a mode's state). A rename that would meet a primary key (an exclusion or
-/// a mode's state the target already holds) leaves the target's row, and
-/// the source's is dropped.
+/// when `from` can be listed ([`listable_type`]), in every settled list.
+/// `to`'s own rows are first put in the lowercase form too, the lowercase row
+/// winning where both spellings hold one (a mode's segments or record, an
+/// exclusion, a mode's state). A rename that would meet a primary key (a
+/// record, an exclusion or a mode's state the target already holds) leaves
+/// the target's row, and the source's is dropped.
 async fn carry_rows(
     conn: &mut sqlx::SqliteConnection,
     from: Uuid,
@@ -1613,6 +1605,9 @@ async fn carry_rows(
                          WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
         r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
         r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+        r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1
+           WHERE "ItemId" = ?2"#,
+        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ?2"#,
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
            WHERE "EpisodeId" = ?2"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
@@ -1636,6 +1631,9 @@ async fn carry_rows(
     for sql in [
         r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
         r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
+        r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3
+           WHERE "ItemId" IN (?1, ?2)"#,
+        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (?1, ?2)"#,
         r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3
            WHERE "EpisodeId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN (?1, ?2)"#,
@@ -1667,10 +1665,10 @@ async fn carry_rows(
     if !listed {
         return Ok(());
     }
-    // The id lists, element-wise (either spelling), in their order, without
-    // a duplicate where the list already named `to`. `instr` finds the rows
-    // to touch without parsing every list; one that is not JSON is left as
-    // it is (it reads as empty, `id_set`).
+    // The settled lists, element-wise (either spelling), in their order,
+    // without a duplicate where the list already named `to`. `instr` finds
+    // the rows to touch without parsing every list; one that is not JSON is
+    // left as it is (it reads as empty, `id_set`).
     let renamed = |column: &str| {
         format!(
             r#""{column}" = CASE WHEN json_valid("{column}") THEN (
@@ -1683,10 +1681,8 @@ async fn carry_rows(
         )
     };
     let sql = format!(
-        r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET {}, {}
-           WHERE instr(lower("EpisodeIds"), ?1) > 0
-              OR instr(lower("SettledReanalysisEpisodeIds"), ?1) > 0"#,
-        renamed("EpisodeIds"),
+        r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET {}
+           WHERE instr(lower("SettledReanalysisEpisodeIds"), ?1) > 0"#,
         renamed("SettledReanalysisEpisodeIds"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1863,119 +1859,122 @@ mod tests {
         assert!(segments.is_empty(), "{segments:?}");
     }
 
-    /// PR 1197's facade: a state's keep hash is written with it, confirmed
-    /// only while it holds the hash verification judged, and a re-check
-    /// request replaces the token and gives every state without one an
-    /// empty keep hash, which matches none.
+    /// The records of `items`, by item and mode: (hash, file version, keep
+    /// hash).
+    async fn records_of(
+        store: &dyn IntroSkipperStore,
+        items: &[Uuid],
+    ) -> HashMap<(Uuid, AnalysisMode), (String, Option<i64>, Option<String>)> {
+        store
+            .analysis_records(items)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, r)| (key, (r.config_hash, r.file_version, r.keep_hash)))
+            .collect()
+    }
+
+    /// PR 1197's facade (`ConfirmKeepHashesAsync`,
+    /// `RequestAnalysisRecheckAsync`): a record's keep hash is written with
+    /// it, confirmed only while it holds the hash verification judged, and a
+    /// re-check request replaces the token and gives every record without one
+    /// (a restore's re-arm) an empty keep hash, which matches none.
     #[tokio::test]
     async fn keep_hashes_and_the_recheck_request() {
         use AnalysisMode::{Credits, Introduction, Recap};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
-        let season = Uuid::from_u128(9);
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         assert_eq!(store.analysis_recheck_request().await.unwrap(), "");
         store
-            .set_episode_ids(season, Introduction, &[Uuid::from_u128(1)], "H1", "K1")
+            .mark_analyzed(Introduction, &[(a, None)], "H1", "K1")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Credits, &[], "H2", "K2")
+            .mark_analyzed(Credits, &[(b, None)], "H2", "K2")
             .await
             .unwrap();
-        // An action alone makes a state without a keep hash.
-        store
-            .set_analyzer_actions(season, &[(Recap, AnalyzerAction::Chapter)])
-            .await
-            .unwrap();
-        let keep =
-            |states: &HashMap<AnalysisMode, SeasonState>, mode| states[&mode].keep_hash.clone();
-        let states = store.season_states(season).await.unwrap();
-        assert_eq!(keep(&states, Introduction).as_deref(), Some("K1"));
-        assert_eq!(keep(&states, Recap), None);
+        store.rearm_analysis(c, Recap, "H3").await.unwrap();
+        // A record a pass wrote since wins over a re-arm.
+        store.rearm_analysis(a, Introduction, "H9").await.unwrap();
+        let keep = |records: &HashMap<_, (String, Option<i64>, Option<String>)>, id, mode| {
+            records[&(id, mode)].2.clone()
+        };
+        let records = records_of(&store, &[a, b, c]).await;
+        assert_eq!(records[&(a, Introduction)].0, "H1");
+        assert_eq!(keep(&records, a, Introduction).as_deref(), Some("K1"));
+        assert_eq!(records[&(c, Recap)], ("H3".to_owned(), None, None));
 
+        let confirm = |mode, hash: &str, item| KeepConfirmation {
+            mode,
+            config_hash: hash.to_owned(),
+            keep_hash: "K3".to_owned(),
+            item_ids: vec![item],
+        };
         store
-            .confirm_keep_hash(season, Introduction, "H1", "K3")
+            .confirm_keep_hashes(&[
+                confirm(Introduction, "H1", a),
+                // Rewritten since it was judged: left as it is.
+                confirm(Credits, "OLD", b),
+            ])
             .await
             .unwrap();
-        // Rewritten since it was judged: left as it is.
-        store
-            .confirm_keep_hash(season, Credits, "OLD", "K3")
-            .await
-            .unwrap();
-        let states = store.season_states(season).await.unwrap();
-        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
-        assert_eq!(keep(&states, Credits).as_deref(), Some("K2"));
+        let records = records_of(&store, &[a, b, c]).await;
+        assert_eq!(keep(&records, a, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&records, b, Credits).as_deref(), Some("K2"));
 
         store.request_analysis_recheck().await.unwrap();
         let first = store.analysis_recheck_request().await.unwrap();
         assert_eq!(first.len(), 32, "{first}");
-        let states = store.season_states(season).await.unwrap();
-        assert_eq!(keep(&states, Introduction).as_deref(), Some("K3"));
-        assert_eq!(keep(&states, Recap).as_deref(), Some(""));
+        let records = records_of(&store, &[a, b, c]).await;
+        assert_eq!(keep(&records, a, Introduction).as_deref(), Some("K3"));
+        assert_eq!(keep(&records, c, Recap).as_deref(), Some(""));
         store.request_analysis_recheck().await.unwrap();
         assert_ne!(store.analysis_recheck_request().await.unwrap(), first);
     }
 
-    /// The file versions a pass records with a mode (12.0's
-    /// `RecordedFileVersion`, migrations 0062 and 0063) replace the mode's
-    /// earlier ones and outlast a later write of its analysed list, which
-    /// the version before 0063 also makes; an unreadable column reads as
-    /// none.
+    /// The file version each record is written with (12.0's
+    /// `RecordedFileVersion`, `MarkItemsAnalyzedAsync`) replaces the earlier
+    /// one, unknown ones included; `BackfillFileVersionsAsync` stamps only a
+    /// record without one, of every mode of the item.
     #[tokio::test]
-    async fn file_versions_are_recorded_per_mode() {
+    async fn file_versions_are_recorded_per_record() {
         use AnalysisMode::{Preview, Recap};
-        let db = test_db().await;
-        let store = FerrofinIntroSkipperStore::new(db.clone());
-        let season = Uuid::from_u128(9);
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let versions = |store: &FerrofinIntroSkipperStore, mode| {
-            let store = store.clone();
-            async move {
-                let state = &store.season_states(season).await.unwrap()[&mode];
-                (
-                    state.file_versions.clone(),
-                    state.subtitle_file_versions.clone(),
-                )
-            }
+        let version = |records: &HashMap<_, (String, Option<i64>, Option<String>)>, id, mode| {
+            records[&(id, mode)].1
         };
-        let none = (HashMap::new(), HashMap::new());
         store
-            .set_episode_ids(season, Recap, &[a, b], "H", "K")
+            .mark_analyzed(Recap, &[(a, Some(-7)), (b, Some(i64::MAX))], "H", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Preview, &[a], "H", "K")
-            .await
-            .unwrap();
-        assert_eq!(versions(&store, Recap).await, none);
-        let (media, sidecars) = (HashMap::from([(a, -7)]), HashMap::from([(b, i64::MAX)]));
-        store
-            .set_file_versions(season, Recap, (&media, &sidecars))
-            .await
-            .unwrap();
-        assert_eq!(versions(&store, Recap).await, (media, sidecars));
-        let media = HashMap::from([(a, 5)]);
-        store
-            .set_file_versions(season, Recap, (&media, &HashMap::new()))
+            .mark_analyzed(Preview, &[(a, None)], "H", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Recap, &[a, b], "H2", "K")
+            .backfill_file_versions(&HashMap::from([(a, 5), (b, 6)]))
             .await
             .unwrap();
-        assert_eq!(versions(&store, Recap).await, (media, HashMap::new()));
-        assert_eq!(versions(&store, Preview).await, none);
-        sqlx::query(
-            r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "FileVersions" = 'x', "SubtitleFileVersions" = '[1]'"#,
-        )
-        .execute(db.writer())
-        .await
-        .unwrap();
-        assert_eq!(versions(&store, Recap).await, none);
+        let records = records_of(&store, &[a, b]).await;
+        assert_eq!(version(&records, a, Recap), Some(-7));
+        assert_eq!(version(&records, b, Recap), Some(i64::MAX));
+        assert_eq!(version(&records, a, Preview), Some(5));
+        store
+            .mark_analyzed(Recap, &[(a, None), (b, Some(8))], "H2", "K")
+            .await
+            .unwrap();
+        let records = records_of(&store, &[a, b]).await;
+        assert_eq!(
+            records[&(a, Recap)],
+            ("H2".to_owned(), None, Some("K".to_owned()))
+        );
+        assert_eq!(version(&records, b, Recap), Some(8));
     }
 
     #[tokio::test]
-    async fn season_state_tracks_analysed_episodes() {
+    #[allow(clippy::too_many_lines)] // one item's records through every write
+    async fn records_follow_each_analysed_item() {
         use AnalysisMode::{Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let season = Uuid::from_u128(9);
@@ -1984,43 +1983,52 @@ mod tests {
             .set_analyzer_actions(season, &[(Credits, AnalyzerAction::BlackFrame)])
             .await
             .unwrap();
+        let unversioned = |ids: &[Uuid]| -> Vec<(Uuid, Option<i64>)> {
+            ids.iter().map(|id| (*id, None)).collect()
+        };
         store
-            .set_episode_ids(season, Introduction, &[a, b, c], "H1", "K")
+            .mark_analyzed(Introduction, &unversioned(&[a, b, c]), "H1", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Credits, &[a, b], "H2", "K")
+            .mark_analyzed(Credits, &unversioned(&[a, b]), "H2", "K")
             .await
             .unwrap();
+        let recorded = |mode| {
+            let store = store.clone();
+            async move {
+                let mut ids: Vec<Uuid> = records_of(&store, &[a, b, c])
+                    .await
+                    .into_keys()
+                    .filter(|(_, of)| *of == mode)
+                    .map(|(id, _)| id)
+                    .collect();
+                ids.sort_unstable();
+                ids
+            }
+        };
+        assert_eq!(recorded(Introduction).await, [a, b, c]);
+        assert_eq!(records_of(&store, &[a]).await[&(a, Introduction)].0, "H1");
         let states = store.season_states(season).await.unwrap();
-        assert_eq!(states[&Introduction].episode_ids, HashSet::from([a, b, c]));
-        assert_eq!(states[&Introduction].config_hash, "H1");
         assert_eq!(
             states[&Credits].action,
             AnalyzerAction::BlackFrame,
             "the action is kept"
         );
-        // One id from one mode, then from every mode.
+        // One item's record of one mode, then of every mode.
         store
-            .remove_episode_ids(Some(season), Some(Introduction), &[c])
+            .clear_analysis(Some(Introduction), &[c])
             .await
             .unwrap();
-        store.remove_episode_ids(None, None, &[a]).await.unwrap();
-        let states = store.season_states(season).await.unwrap();
-        assert_eq!(states[&Introduction].episode_ids, HashSet::from([b]));
-        assert_eq!(states[&Credits].episode_ids, HashSet::from([b]));
+        store.clear_analysis(None, &[a]).await.unwrap();
+        assert_eq!(recorded(Introduction).await, [b]);
+        assert_eq!(recorded(Credits).await, [b]);
         store
             .record_settled(season, &[Introduction], &[a, b])
             .await
             .unwrap();
-        store
-            .clear_episode_ids(season, Some(&[Credits]))
-            .await
-            .unwrap();
-        let states = store.season_states(season).await.unwrap();
-        assert!(states[&Credits].episode_ids.is_empty());
         assert_eq!(
-            states[&Introduction].settled_episode_ids,
+            store.season_states(season).await.unwrap()[&Introduction].settled_episode_ids,
             HashSet::from([a, b])
         );
 
@@ -2051,14 +2059,20 @@ mod tests {
                 .unwrap(),
             0
         );
-        // A reset deletes the automatic segments of its modes and empties
-        // their lists, together.
+        // A reset deletes the automatic segments of its modes and their
+        // records, together; a kept mode's segments stay.
         store
-            .set_episode_ids(season, Credits, &[c], "h1", "K")
+            .mark_analyzed(Credits, &unversioned(&[c]), "h1", "K")
             .await
             .unwrap();
         store
-            .reset_season(season, &[b, c], &[Credits], &[])
+            .reset_items(&[c], &[Credits], (&[], &[Credits]))
+            .await
+            .unwrap();
+        assert_eq!(store.segments(c).await.unwrap().len(), 1, "kept");
+        assert_eq!(recorded(Credits).await, [b]);
+        store
+            .reset_items(&[b, c], &[Credits], (&[], &[]))
             .await
             .unwrap();
         let segments = store.segments(c).await.unwrap();
@@ -2068,11 +2082,7 @@ mod tests {
             1,
             "user-provided stays"
         );
-        assert!(
-            store.season_states(season).await.unwrap()[&Credits]
-                .episode_ids
-                .is_empty()
-        );
+        assert_eq!(recorded(Credits).await, Vec::<Uuid>::new());
     }
 
     /// `TestSeasonReanalysis.ResetItemsForReanalysisAsync_DeletesAutomaticSegmentsOfResetModes_PreservesUserRowsAndOtherModes`
@@ -2160,18 +2170,15 @@ mod tests {
             (Credits, &[auto, user_preview][..], "credits-hash"),
             (Preview, &[auto, user_preview][..], "preview-hash"),
         ] {
-            store
-                .set_episode_ids(season, mode, ids, hash, "K")
-                .await
-                .unwrap();
+            let items: Vec<(Uuid, Option<i64>)> = ids.iter().map(|id| (*id, None)).collect();
+            store.mark_analyzed(mode, &items, hash, "K").await.unwrap();
         }
 
         store
-            .reset_season(
-                season,
+            .reset_items(
                 &[auto, user, mixed, user_preview],
                 &[Introduction, Credits, Preview],
-                &[Preview],
+                (&[Preview], &[]),
             )
             .await
             .unwrap();
@@ -2215,12 +2222,15 @@ mod tests {
 
         // The reset modes' records are gone; the season's action and the
         // other mode's record stay.
+        let records = records_of(store, &[auto, user, mixed, user_preview]).await;
+        assert_eq!(
+            records.into_iter().collect::<Vec<_>>(),
+            [(
+                (auto, Recap),
+                ("recap-hash".to_owned(), None, Some("K".to_owned()))
+            )]
+        );
         let states = store.season_states(season).await.unwrap();
-        for mode in [Introduction, Credits, Preview] {
-            assert!(states[&mode].episode_ids.is_empty(), "{mode:?}");
-        }
-        assert_eq!(states[&Recap].episode_ids, HashSet::from([auto]));
-        assert_eq!(states[&Recap].config_hash, "recap-hash");
         assert_eq!(states[&Introduction].action, AnalyzerAction::Chromaprint);
     }
 
@@ -2248,7 +2258,7 @@ mod tests {
             Uuid::from_u128(0x69),
         ];
         store
-            .set_episode_ids(season, Introduction, &[a, b], "hash-a", "K")
+            .mark_analyzed(Introduction, &[(a, None), (b, None)], "hash-a", "K")
             .await
             .unwrap();
         store
@@ -2264,7 +2274,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .reset_season(season, &[a, Uuid::from_u128(0x6f)], &[Introduction], &[])
+            .reset_items(&[a, Uuid::from_u128(0x6f)], &[Introduction], (&[], &[]))
             .await
             .unwrap();
 
@@ -2273,57 +2283,14 @@ mod tests {
         let state = &states[&Introduction];
         assert_eq!(state.action, AnalyzerAction::Chromaprint);
         assert_eq!(state.settled_episode_ids, HashSet::from(lower));
-        assert_eq!(state.episode_ids, HashSet::from([b]));
-        assert_eq!(state.config_hash, "hash-a");
-    }
-
-    /// The reset drops its items from a list that spells them in upper case
-    /// too, and empties one that is not JSON (it reads as empty).
-    #[tokio::test]
-    async fn a_reset_reads_any_stored_list() {
-        use AnalysisMode::Introduction;
-        let db = test_db().await;
-        let store = FerrofinIntroSkipperStore::new(db.clone());
-        let season = Uuid::from_u128(0x70);
-        let (a, b) = (Uuid::from_u128(0x71), Uuid::from_u128(0x72));
-        store
-            .set_episode_ids(season, Introduction, &[a, b], "h", "K")
-            .await
-            .unwrap();
-        let spell = |list: String| {
-            let db = db.clone();
-            async move {
-                sqlx::query(r#"UPDATE "FerrofinIntroSkipperSeasonStates" SET "EpisodeIds" = ?1"#)
-                    .bind(list)
-                    .execute(db.pool())
-                    .await
-                    .unwrap();
-            }
-        };
-        let upper = |id: Uuid| id.to_string().to_uppercase();
-        spell(format!(r#"["{}","{}"]"#, upper(a), upper(b))).await;
-        store
-            .reset_season(season, &[a], &[Introduction], &[])
-            .await
-            .unwrap();
-        let listed = || async {
-            store.season_states(season).await.unwrap()[&Introduction]
-                .episode_ids
-                .clone()
-        };
-        assert_eq!(listed().await, HashSet::from([b]));
-        spell("not json".to_owned()).await;
-        store
-            .reset_season(season, &[a], &[Introduction], &[])
-            .await
-            .unwrap();
-        assert!(listed().await.is_empty());
-        let stored: String =
-            sqlx::query_scalar(r#"SELECT "EpisodeIds" FROM "FerrofinIntroSkipperSeasonStates""#)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
-        assert_eq!(stored, "[]");
+        let records = records_of(store, &[a, b]).await;
+        assert_eq!(
+            records
+                .into_iter()
+                .map(|((id, _), r)| (id, r.0))
+                .collect::<Vec<_>>(),
+            [(b, "hash-a".to_owned())]
+        );
     }
 
     #[tokio::test]
@@ -2337,28 +2304,28 @@ mod tests {
     }
 
     /// `UpgradeAnalysisHashAsync`, for the chapter source check: only the
-    /// listed items' automatic segments of the mode under the previous hash
-    /// move, and the season's record only while it holds that hash.
+    /// named items' records of the mode still under the previous hash move,
+    /// with their automatic segments of the mode under it; an item whose
+    /// record is missing or under another hash keeps its segments as they are.
     #[tokio::test]
     async fn a_restamp_moves_only_the_previous_hash() {
         use AnalysisMode::{Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
-        let season = Uuid::from_u128(9);
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         for segment in [
             seg(1, Introduction, 0.0, 30.0, false),
             seg(1, Credits, 900.0, 960.0, false),
             seg(2, Introduction, 0.0, 30.0, false),
+            seg(3, Introduction, 0.0, 30.0, false),
         ] {
             store.update_timestamp(segment).await.unwrap();
         }
         store
-            .set_episode_ids(season, Introduction, &[a, b], "h1", "K")
+            .mark_analyzed(Introduction, &[(a, None), (b, Some(4))], "h1", "K")
             .await
             .unwrap();
-        // Segments only: the season's record waits for the mode's run.
         store
-            .restamp_analysis(None, Introduction, &[a], "h1", "h2")
+            .upgrade_analysis_hash(Introduction, &[a, c], "h1", "h2")
             .await
             .unwrap();
         let hash = |segments: Vec<StoredSegment>, mode| {
@@ -2375,36 +2342,26 @@ mod tests {
             hash(store.segments(a).await.unwrap(), Credits).as_deref(),
             Some("h1")
         );
+        // Not named, or without a record.
+        for id in [b, c] {
+            assert_eq!(
+                hash(store.segments(id).await.unwrap(), Introduction).as_deref(),
+                Some("h1")
+            );
+        }
+        let records = records_of(&store, &[a, b, c]).await;
+        assert_eq!(records[&(a, Introduction)].0, "h2");
         assert_eq!(
-            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
-            Some("h1")
+            records[&(b, Introduction)],
+            ("h1".to_owned(), Some(4), Some("K".to_owned()))
         );
-        assert_eq!(
-            store.season_states(season).await.unwrap()[&Introduction].config_hash,
-            "h1"
-        );
-        // With the season; a record under another hash stays as it is.
+        assert_eq!(records.len(), 2);
+        // A record under another hash stays as it is.
         store
-            .restamp_analysis(Some(season), Introduction, &[b], "h1", "h2")
+            .upgrade_analysis_hash(Introduction, &[a], "h1", "h3")
             .await
             .unwrap();
-        assert_eq!(
-            hash(store.segments(b).await.unwrap(), Introduction).as_deref(),
-            Some("h2")
-        );
-        let state = &store.season_states(season).await.unwrap()[&Introduction];
-        assert_eq!(
-            (state.config_hash.as_str(), state.episode_ids.len()),
-            ("h2", 2)
-        );
-        store
-            .restamp_analysis(Some(season), Introduction, &[], "h1", "h3")
-            .await
-            .unwrap();
-        assert_eq!(
-            store.season_states(season).await.unwrap()[&Introduction].config_hash,
-            "h2"
-        );
+        assert_eq!(records_of(&store, &[a]).await[&(a, Introduction)].0, "h2");
     }
 
     /// 12.0's disabled items: asked by item whatever season holds the flag
@@ -2440,14 +2397,12 @@ mod tests {
     }
 
     /// A mode erase (12.0's `DeleteSegmentsByModeAsync`, PR 1091): the
-    /// mode's automatic segments go and its analysed lists empty in every
-    /// season, so the next pass detects it again; a user's segment, the other
-    /// modes and their lists stay.
+    /// mode's automatic segments and records go, so the next pass detects it
+    /// again; a user's segment, the other modes and their records stay.
     #[tokio::test]
     async fn erasing_a_mode_reopens_it_and_keeps_user_input() {
         use AnalysisMode::{Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
-        let (s1, s2) = (Uuid::from_u128(9), Uuid::from_u128(10));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
         for segment in [
             seg(1, Introduction, 0.0, 30.0, false),
@@ -2456,9 +2411,9 @@ mod tests {
         ] {
             store.update_timestamp(segment).await.unwrap();
         }
-        for (season, mode) in [(s1, Introduction), (s2, Introduction), (s1, Credits)] {
+        for mode in [Introduction, Credits] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1", "K")
+                .mark_analyzed(mode, &[(a, None), (b, None)], "h1", "K")
                 .await
                 .unwrap();
         }
@@ -2473,26 +2428,18 @@ mod tests {
             store.segments(b).await.unwrap(),
             [seg(2, Introduction, 5.0, 35.0, true)]
         );
-        for season in [s1, s2] {
-            let states = store.season_states(season).await.unwrap();
-            let listed = &states[&Introduction].episode_ids;
-            assert!(listed.is_empty(), "{listed:?}");
-            assert_eq!(states[&Introduction].config_hash, "h1");
-        }
-        assert_eq!(
-            store.season_states(s1).await.unwrap()[&Credits].episode_ids,
-            HashSet::from([a, b])
-        );
+        let mut left: Vec<(Uuid, AnalysisMode)> =
+            records_of(&store, &[a, b]).await.into_keys().collect();
+        left.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(left, [(a, Credits), (b, Credits)]);
     }
 
-    /// A changed file: the item's automatic segments go and it leaves every
-    /// season's and mode's analysed list; its user-provided segment and the
-    /// other items stay.
+    /// A changed file: the item's automatic segments and every record of it
+    /// go; its user-provided segment and the other items stay.
     #[tokio::test]
     async fn forgetting_an_item_keeps_user_input_and_the_others() {
         use AnalysisMode::{Credits, Introduction};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
-        let (season, other) = (Uuid::from_u128(9), Uuid::from_u128(10));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
         for segment in [
             seg(1, Introduction, 0.0, 30.0, false),
@@ -2503,14 +2450,10 @@ mod tests {
         }
         for mode in [Introduction, Credits] {
             store
-                .set_episode_ids(season, mode, &[a, b], "h1", "K")
+                .mark_analyzed(mode, &[(a, None), (b, None)], "h1", "K")
                 .await
                 .unwrap();
         }
-        store
-            .set_episode_ids(other, Introduction, &[b], "h1", "K")
-            .await
-            .unwrap();
 
         assert_eq!(
             store.forget_items(&[a], true, true).await.unwrap(),
@@ -2523,15 +2466,10 @@ mod tests {
             vec![seg(1, Credits, 900.0, 960.0, true)]
         );
         assert_eq!(store.segments(b).await.unwrap().len(), 1);
-        let states = store.season_states(season).await.unwrap();
-        for mode in [Introduction, Credits] {
-            assert_eq!(states[&mode].episode_ids, HashSet::from([b]));
-            assert_eq!(states[&mode].config_hash, "h1");
-        }
-        assert_eq!(
-            store.season_states(other).await.unwrap()[&Introduction].episode_ids,
-            HashSet::from([b])
-        );
+        let mut left: Vec<(Uuid, AnalysisMode)> =
+            records_of(&store, &[a, b]).await.into_keys().collect();
+        left.sort_unstable_by_key(|(_, mode)| mode.value());
+        assert_eq!(left, [(b, Introduction), (b, Credits)]);
     }
 
     #[tokio::test]
@@ -2968,10 +2906,11 @@ mod tests {
         }
         let all = [one, two, three];
         let listed = |mode| async move {
-            let mut ids: Vec<Uuid> = store.season_states(season).await.unwrap()[&mode]
-                .episode_ids
-                .iter()
-                .copied()
+            let mut ids: Vec<Uuid> = records_of(store, &all)
+                .await
+                .into_keys()
+                .filter(|(_, of)| *of == mode)
+                .map(|(id, _)| id)
                 .collect();
             ids.sort_unstable();
             ids
@@ -2991,9 +2930,10 @@ mod tests {
             }
             rows
         };
-        for mode in [Credits, Preview] {
+        let recorded: Vec<(Uuid, Option<i64>)> = all.iter().map(|id| (*id, None)).collect();
+        for (mode, hash) in [(Credits, "credits"), (Preview, "h")] {
             store
-                .set_episode_ids(season, mode, &all, "h", "K")
+                .mark_analyzed(mode, &recorded, hash, "K")
                 .await
                 .unwrap();
         }
@@ -3012,7 +2952,7 @@ mod tests {
         );
         // The Credits pass re-stamps it with its credits, and judges it.
         store
-            .restamp_analysis(None, Credits, &[one], "credits", "credits2")
+            .upgrade_analysis_hash(Credits, &[one], "credits", "credits2")
             .await
             .unwrap();
         assert_eq!(
@@ -3371,8 +3311,7 @@ mod tests {
                UNION ALL SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperSeasonStates"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperSeasonOverrides"
-               UNION ALL SELECT e.value FROM "FerrofinIntroSkipperSeasonStates",
-                   json_each("EpisodeIds") AS e
+               UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems"
                UNION ALL SELECT e.value FROM "FerrofinIntroSkipperSeasonStates",
                    json_each("SettledReanalysisEpisodeIds") AS e"#,
         )
@@ -3394,8 +3333,9 @@ mod tests {
             r#"UPDATE "FerrofinIntroSkipperDisabledEpisodes"
                SET "SeasonId" = upper("SeasonId"), "EpisodeId" = upper("EpisodeId")"#,
             r#"UPDATE "FerrofinIntroSkipperSeasonStates"
-               SET "SeasonId" = upper("SeasonId"), "EpisodeIds" = upper("EpisodeIds"),
+               SET "SeasonId" = upper("SeasonId"),
                    "SettledReanalysisEpisodeIds" = upper("SettledReanalysisEpisodeIds")"#,
+            r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = upper("ItemId")"#,
             r#"UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = upper("SeasonId")"#,
         ] {
             sqlx::query(sql).execute(db.writer()).await.expect("upper");
@@ -3403,8 +3343,8 @@ mod tests {
     }
 
     /// An episode that changes id (its kind changed) keeps its segments —
-    /// the user's intro and the analysed credits —, its exclusion and its
-    /// place in the season's analysed lists, whichever spelling they were
+    /// the user's intro and the analysed credits —, its exclusion, its
+    /// analysis record and its place in the season's settled list, whichever spelling they were
     /// stored in; what an older item left under the new id gives way; the
     /// season moving (a 10.11 local version re-keyed at boot,
     /// `RekeyKind::Represented`) takes its state and exclusions along.
@@ -3456,7 +3396,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(season, Introduction, &[episode, other], "H", "K")
+            .mark_analyzed(Introduction, &[(episode, None), (other, None)], "H", "K")
             .await
             .unwrap();
         store
@@ -3553,9 +3493,19 @@ mod tests {
         assert!(store.excluded_episodes(season).await.unwrap().is_empty());
         let states = store.season_states(new_season).await.unwrap();
         assert_eq!(states[&Credits].action, AnalyzerAction::BlackFrame);
+        // The moved record names `to`; the other episode's is untouched.
+        let mut recorded: Vec<(String, i32)> =
+            sqlx::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperAnalyzedItems""#)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        recorded.sort_unstable_by_key(|(id, _)| id.to_lowercase());
         assert_eq!(
-            states[&Introduction].episode_ids,
-            HashSet::from([to, other])
+            recorded,
+            [
+                (other_spelled.clone(), Introduction.value()),
+                (to.to_string(), Introduction.value())
+            ]
         );
         assert_eq!(
             states[&Introduction].settled_episode_ids,
@@ -3625,8 +3575,8 @@ mod tests {
     /// loser's was set by the user — and takes the loser's for a mode the
     /// kept row has none of; the loser's exclusion carries; a folded season
     /// keeps the kept season's state but takes the analyzer action the user
-    /// chose on the loser over a default; the analysed lists name the kept
-    /// rows once.
+    /// chose on the loser over a default; per mode the kept item's record
+    /// wins.
     #[tokio::test]
     async fn a_fold_keeps_the_right_intro_skipper_rows() {
         use AnalysisMode::{Credits, Introduction, Recap};
@@ -3657,11 +3607,11 @@ mod tests {
         }
         store.set_excluded(lost_season, loser, true).await.unwrap();
         store
-            .set_episode_ids(kept_season, Introduction, &[loser, kept], "H", "K")
+            .mark_analyzed(Introduction, &[(kept, None)], "H", "K")
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Introduction, &[loser], "old", "K")
+            .mark_analyzed(Introduction, &[(loser, None)], "old", "K")
             .await
             .unwrap();
         store
@@ -3669,7 +3619,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_episode_ids(lost_season, Credits, &[loser], "C", "K")
+            .mark_analyzed(Credits, &[(loser, None)], "C", "K")
             .await
             .unwrap();
 
@@ -3713,17 +3663,20 @@ mod tests {
         assert!(store.season_states(lost_season).await.unwrap().is_empty());
         let states = store.season_states(kept_season).await.unwrap();
         assert_eq!(states[&Introduction].action, AnalyzerAction::None);
-        assert_eq!(states[&Introduction].config_hash, "H");
-        assert_eq!(states[&Introduction].episode_ids, HashSet::from([kept]));
-        assert_eq!(states[&Credits].config_hash, "C");
-        assert_eq!(states[&Credits].episode_ids, HashSet::from([kept]));
-        let listed: String = sqlx::query_scalar(
-            r#"SELECT "EpisodeIds" FROM "FerrofinIntroSkipperSeasonStates" WHERE "Type" = 0"#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(listed, format!(r#"["{kept}"]"#), "named once");
+        // Per mode the kept item's record wins; the loser's other one joins.
+        let mut recorded: Vec<((Uuid, AnalysisMode), String)> = records_of(&store, &[kept, loser])
+            .await
+            .into_iter()
+            .map(|(key, r)| (key, r.0))
+            .collect();
+        recorded.sort_unstable_by_key(|((_, mode), _)| mode.value());
+        assert_eq!(
+            recorded,
+            [
+                ((kept, Introduction), "H".to_owned()),
+                ((kept, Credits), "C".to_owned())
+            ]
+        );
     }
 
     /// Inserts a segment row as written, `item_id` in the spelling given.
@@ -3851,7 +3804,7 @@ mod tests {
     }
 
     /// Only an episode or a movie (or a video that becomes one) is named in
-    /// the analysed lists: a season's move rewrites none of them.
+    /// the settled lists: a season's move rewrites none of them.
     #[rstest::rstest]
     #[case("MediaBrowser.Controller.Entities.TV.Episode", true)]
     #[case("MediaBrowser.Controller.Entities.Movies.Movie", true)]
@@ -3875,7 +3828,7 @@ mod tests {
         seed_item(&db, season, BaseItemKind::Season).await;
         // A list naming the season's id (no list does): not rewritten.
         store
-            .set_episode_ids(holder, Introduction, &[season], "H", "K")
+            .record_settled(holder, &[Introduction], &[season])
             .await
             .unwrap();
         let done = rekey_rows(
@@ -3887,7 +3840,7 @@ mod tests {
         .expect("move");
         assert_eq!(done.len(), 1);
         assert_eq!(
-            store.season_states(holder).await.unwrap()[&Introduction].episode_ids,
+            store.season_states(holder).await.unwrap()[&Introduction].settled_episode_ids,
             HashSet::from([season])
         );
     }
@@ -3905,7 +3858,8 @@ mod tests {
         seed_item(&db, episode, BaseItemKind::Episode).await;
         let garbled = format!("[{episode}");
         sqlx::query(
-            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "EpisodeIds")
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
+                   ("SeasonId", "Type", "SettledReanalysisEpisodeIds")
                VALUES (?1, 0, ?2)"#,
         )
         .bind(season.to_string())
@@ -3921,11 +3875,12 @@ mod tests {
         .await
         .expect("move");
         assert_eq!(done.len(), 1);
-        let listed: String =
-            sqlx::query_scalar(r#"SELECT "EpisodeIds" FROM "FerrofinIntroSkipperSeasonStates""#)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        let listed: String = sqlx::query_scalar(
+            r#"SELECT "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates""#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert_eq!(listed, garbled);
     }
 
@@ -4087,11 +4042,10 @@ mod tests {
         }
         clear_queue(&store).await;
         store
-            .reset_season(
-                Uuid::from_u128(0x30),
+            .reset_items(
                 &[reset, users, beside, subtitle],
                 &[Introduction, Recap],
-                &[Recap],
+                (&[Recap], &[]),
             )
             .await
             .unwrap();
