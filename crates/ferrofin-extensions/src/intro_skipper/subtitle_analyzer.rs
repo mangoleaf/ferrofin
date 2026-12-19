@@ -257,7 +257,7 @@ pub(super) async fn file_version(
     if files.is_empty() {
         return Ok(media);
     }
-    let mut signature = media.map(|v| v.to_string()).unwrap_or_default();
+    let mut signature = media.map_or_else(String::new, |v| v.to_string());
     signature.push('\n');
     for file in &files {
         let name = Path::new(&file.path)

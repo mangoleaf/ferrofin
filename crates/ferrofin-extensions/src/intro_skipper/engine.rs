@@ -2163,23 +2163,9 @@ impl DetectSegmentsTask {
                 item
             })
             .collect();
-        // Each item is read again (PR 978, PR 1162): its season may have
-        // waited behind others since the queue was built, and one removed,
-        // replaced or not yet probed meanwhile must not be analysed under a
-        // stale path or runtime. Read before the `stat` skip below: the media
-        // version (`FileVersion`) comes with the row.
-        let mut rows = HashMap::new();
-        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let query = ferrofin_traits::options::InternalItemsQuery {
-                item_ids: chunk.to_vec(),
-                ..ferrofin_traits::options::InternalItemsQuery::default()
-            };
-            for row in self.library.get_item_list(&query).await? {
-                if let Ok(id) = Uuid::parse_str(&row.id) {
-                    rows.insert(id, row);
-                }
-            }
-        }
+        // Each item is read again (PR 978, PR 1162), before the `stat` skip
+        // below: the media version (`FileVersion`) comes with the row.
+        let rows = self.item_rows(&ids).await?;
         // Every mode recorded for the season, run or not: a record of a mode
         // the pass does not run still shows a replaced file.
         let records: HashMap<Mode, ModeCheck> = states
@@ -2265,6 +2251,30 @@ impl DetectSegmentsTask {
         }
         log_reasons(&verified, modes, (&checks, &reopened), ffmpeg_valid, config);
         Ok((verified, checks))
+    }
+
+    /// The items' rows, read again as their season starts (PR 978, PR
+    /// 1162): the season may have waited behind others since the queue was
+    /// built, and an item removed, replaced or not yet probed meanwhile must
+    /// not be analysed under a stale path, runtime or version.
+    async fn item_rows(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, ferrofin_db::entities::base_items::BaseItemEntity>, ServiceError>
+    {
+        let mut rows = HashMap::new();
+        for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
+            let query = ferrofin_traits::options::InternalItemsQuery {
+                item_ids: chunk.to_vec(),
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            };
+            for row in self.library.get_item_list(&query).await? {
+                if let Ok(id) = Uuid::parse_str(&row.id) {
+                    rows.insert(id, row);
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// `SubtitleSidecarFiles.FileVersion` for the item, its folders listed
