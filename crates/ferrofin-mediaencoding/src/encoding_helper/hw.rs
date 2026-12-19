@@ -7,10 +7,10 @@
 //! That logic is ~5,900 lines of C# spread across `EncodingHelper`,
 //! `EncoderValidator`, and `MediaEncoder`.
 //!
-//! **All of it is ported and wired**, for the three accelerators Ferrofin
-//! supports. The per-vendor arms of `GetEncoderParam` and
-//! `GetVideoBitrateParam` live with the quality and bitrate code in `helper`;
-//! the rest is here:
+//! **All of it is ported and wired**, for the four accelerators Ferrofin
+//! supports, except VideoToolbox's encoders (gl-2172). The per-vendor arms of
+//! `GetEncoderParam` and `GetVideoBitrateParam` live with the quality and
+//! bitrate code in `helper`; the rest is here:
 //!
 //! - [`capabilities`] — the resolved environment: what the running ffmpeg can
 //!   do, which OS it is on, and which kernel is underneath.
@@ -29,15 +29,16 @@
 //! - [`vaapi`] — the three VAAPI chains (Intel iHD, limited/AMD, and the AMD
 //!   Vulkan one).
 //! - [`qsv`] — the QSV chains, Linux (VAAPI-derived) and Windows (D3D11).
+//! - [`apple`] — the VideoToolbox chain (macOS).
 //! - [`quality`] — the encoder quality preamble: low-power encoding, the i915
 //!   hang workaround, and the per-encoder quality/bitrate arms.
 //!
 //! `apps/ferrofin-server`'s planner dispatches to these per accelerator, and
 //! [`super::bitstream`] handles the Dolby Vision / HDR10+ metadata the copy
-//! path has to strip. **AMF, VideoToolbox, RKMPP and V4L2M2M have no chain
-//! here** — see CLAUDE.md's "Current scope": there is no hardware to verify
-//! them on, so selecting one falls back to a full software transcode and logs
-//! a warning rather than emitting a pipeline nobody has run.
+//! path has to strip. **AMF, RKMPP and V4L2M2M have no chain here** — see
+//! CLAUDE.md's "Current scope": there is no hardware to verify them on, so
+//! selecting one falls back to a full software transcode and logs a warning
+//! rather than emitting a pipeline nobody has run.
 //!
 //! Two rules shape everything in this module:
 //!
@@ -51,6 +52,7 @@
 //!   every golden is hand-derived from it rather than transliterated from an
 //!   upstream case.
 
+pub mod apple;
 pub mod capabilities;
 pub mod decoder;
 pub mod device_init;

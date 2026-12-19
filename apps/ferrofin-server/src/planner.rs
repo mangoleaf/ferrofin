@@ -25,12 +25,13 @@
 //! [`EncodingHelper::can_stream_copy_audio`] decide per stream, and a copyable
 //! stream becomes a `-c:v copy` / `-c:a copy` remux. When it must re-encode, it
 //! uses the hardware decoder, filter chain and encoder of the accelerator the
-//! persisted encoding options select, **NVENC, VAAPI or QSV**
-//! (`hardware_path_is_ported`), else the software encoder. On macOS,
-//! VideoToolbox can decode into the software filter graph. AMF, RKMPP
-//! and V4L2M2M are not supported (owner decision 2026-08-26): selecting
-//! one runs the software path with a warning. A subtitle delivered as `Encode`
-//! is burned in, on the GPU by the vendor chain on the hardware path.
+//! persisted encoding options select, **NVENC, VAAPI, QSV or VideoToolbox**
+//! (`hardware_path_is_ported`; VideoToolbox with the software encoder until its
+//! encoders are ported, `hardware_encoder_is_ported`), else the software
+//! encoder. AMF, RKMPP and V4L2M2M are not supported (owner decision
+//! 2026-08-26): selecting one runs the software path with a warning. A
+//! subtitle delivered as `Encode` is burned in, on the GPU by the vendor chain
+//! on the hardware path.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -362,15 +363,22 @@ fn split_codecs(param: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Whether the accelerator has a full filter and encoding pipeline.
+/// Whether the configured accelerator is one Ferrofin supports.
 ///
 /// Naming a vendor encoder is not enough on its own — the filter chain and the
 /// encoder-parameter arms have to exist too, or the job gets an encoder with no
 /// preset, no rate control and no scaler, which is worse than the software
-/// transcode it would otherwise have had.
+/// transcode it would otherwise have had. This gates the decoder and the filter
+/// chain; [`hardware_encoder_is_ported`] gates the encoder.
 ///
-/// VideoToolbox is decode-only. Keep it outside this gate so that enabling
-/// hardware encoding cannot select a vendor encoder or a GPU filter graph.
+/// **NVENC, VAAPI, QSV and VideoToolbox are supported. AMF, RKMPP and V4L2M2M
+/// are not**, and that is a project decision rather than a gap waiting to be
+/// filled: their chains cannot be verified without the hardware to run them on,
+/// and shipping an unverified hardware pipeline is how you get silent green
+/// frames. Owner's call, 2026-08-26 (VideoToolbox brought back 2026-12-18, the
+/// owner verifying it on Macs). Un-supporting path: port the vendor's chain and
+/// its `GetEncoderParam`/`GetVideoBitrateParam` arms, verify on real hardware,
+/// then add it here.
 ///
 /// Selecting an unsupported accelerator is safe — the job takes the software
 /// path — but it is not silent; see [`warn_unsupported_accelerator`].
@@ -380,7 +388,19 @@ fn hardware_path_is_ported(options: &EncodingOptions) -> bool {
         HardwareAccelerationType::nvenc
             | HardwareAccelerationType::vaapi
             | HardwareAccelerationType::qsv
+            | HardwareAccelerationType::videotoolbox
     )
+}
+
+/// Whether the configured accelerator's encoders may be chosen.
+///
+/// TODO(gl-2172): VideoToolbox decodes and filters on the GPU but encodes in
+/// software until `h264_videotoolbox`/`hevc_videotoolbox` and their
+/// `GetEncoderParam`/`GetVideoBitrateParam` arms are ported; that phase drops
+/// this exception.
+fn hardware_encoder_is_ported(options: &EncodingOptions) -> bool {
+    hardware_path_is_ported(options)
+        && options.hardware_acceleration_type != HardwareAccelerationType::videotoolbox
 }
 
 /// `GetVideoProcessingFilterParam`'s placement of the frame-rate cap in the
@@ -407,20 +427,39 @@ fn with_frame_rate_cap(
 /// Without this the operator picks AMF in the dashboard, gets a working but
 /// software transcode, and has nothing to tell them why their GPU is idle —
 /// which is indistinguishable from hardware acceleration being broken.
-fn warn_unsupported_accelerator(options: &EncodingOptions) {
+/// VideoToolbox is supported but only runs on macOS with an ffmpeg built with
+/// it; selected anywhere else, it says so too.
+fn warn_unsupported_accelerator(options: &EncodingOptions, caps: &FfmpegCapabilities) {
     use std::sync::OnceLock;
     static WARNED: OnceLock<()> = OnceLock::new();
-    if options.hardware_acceleration_type == HardwareAccelerationType::none
-        || hardware_path_is_ported(options)
-    {
+    let Some(reason) = unusable_accelerator(options, caps) else {
         return;
-    }
+    };
     if WARNED.set(()).is_ok() {
         tracing::warn!(
             accelerator = ?options.hardware_acceleration_type,
-            "this hardware accelerator is not supported by Ferrofin; transcoding \
-             in software instead. Supported: nvenc, vaapi, qsv, videotoolbox (macOS decode only)."
+            reason,
+            "the configured hardware accelerator will not be used; transcoding in software"
         );
+    }
+}
+
+/// Why the configured accelerator will not be used, or `None` when it will (or
+/// none is configured).
+fn unusable_accelerator(
+    options: &EncodingOptions,
+    caps: &FfmpegCapabilities,
+) -> Option<&'static str> {
+    match options.hardware_acceleration_type {
+        HardwareAccelerationType::none => None,
+        HardwareAccelerationType::videotoolbox if !caps.platform().is_macos() => {
+            Some("VideoToolbox runs on macOS only")
+        }
+        HardwareAccelerationType::videotoolbox if !caps.supports_hwaccel("videotoolbox") => {
+            Some("this ffmpeg was built without the videotoolbox hwaccel")
+        }
+        _ if hardware_path_is_ported(options) => None,
+        _ => Some("not supported by Ferrofin (supported: nvenc, vaapi, qsv, videotoolbox)"),
     }
 }
 
@@ -1662,7 +1701,7 @@ impl FerrofinStreamStatePlanner {
     ///
     /// One dispatch decides software and hardware alike — it returns the
     /// vendor encoder when hardware encoding is enabled, the configured
-    /// accelerator is a supported one ([`hardware_path_is_ported`]) with an
+    /// accelerator's encoders are ported ([`hardware_encoder_is_ported`]) with an
     /// encoder for the target codec, and the running ffmpeg was built with it,
     /// and the software encoder otherwise. A copy request short-circuits ahead
     /// of it, since `copy` is not an encoder at all.
@@ -1676,7 +1715,7 @@ impl FerrofinStreamStatePlanner {
             self.encoding_helper.capabilities(),
             options.hardware_acceleration_type,
             state.media_source.video_type,
-            options.enable_hardware_encoding && hardware_path_is_ported(options),
+            options.enable_hardware_encoding && hardware_encoder_is_ported(options),
         )
     }
 
@@ -1708,11 +1747,11 @@ impl FerrofinStreamStatePlanner {
         let is_event_playlist = kind == PlaylistKind::Event;
         let progressive = kind == PlaylistKind::Progressive;
 
-        // Resolve the video encoder up front (it decides input hwaccel too). A
-        // supported accelerator (NVENC, VAAPI, QSV) with hardware encoding on
-        // maps the target codec to its hardware encoder when the build has
-        // it; otherwise a software encoder (e.g. libx264, libx265, libsvtav1)
-        // or `copy` is used.
+        // Resolve the video encoder up front (it decides input hwaccel too). An
+        // accelerator with ported encoders (NVENC, VAAPI, QSV) maps the target
+        // codec to its hardware encoder when hardware encoding is on and the
+        // build has it; otherwise a software encoder (e.g. libx264, libx265,
+        // libsvtav1) or `copy` is used.
         let video_encoder = self.resolve_video_encoder(state, options);
         let copying_video = EncodingJobInfo::is_copy_codec(Some(&video_encoder));
         // HLS segments of a copied video start at keyframes, but ffmpeg seeks
@@ -1740,27 +1779,21 @@ impl FerrofinStreamStatePlanner {
             output_video_codec: state.output_video_codec.as_deref(),
             requested,
         };
-        // Only an accelerator with a ported chain (NVENC, VAAPI, QSV) may take
-        // the full hardware path. This is a **scope gate, not a capability
-        // gate**: `input_video_hwaccel_args` happily produces a device graph
-        // for AMF, VideoToolbox and RKMPP too, and `hw::encoder::video_encoder`
+        // Only an accelerator with a ported chain (NVENC, VAAPI, QSV,
+        // VideoToolbox) may take the hardware path at all. This is a **scope
+        // gate, not a capability gate**: `input_video_hwaccel_args` happily
+        // produces a device graph for AMF and RKMPP too, and `hw::encoder::video_encoder`
         // happily names their encoders, but a server let through would get a
         // vendor encoder with no encoder parameters and no filter graph at all
         // — so the client's `MaxWidth` is silently ignored and it receives a
         // full-resolution encode — and a silently dropped subtitle burn-in.
         // That is worse than the software transcode it gets instead (with a
-        // one-time warning). `resolve_video_encoder` applies the same gate, so
-        // the encoder, the device graph and the filters fall back together;
-        // see `hardware_path_is_ported`.
+        // one-time warning). `resolve_video_encoder` applies the same gate
+        // (stricter for VideoToolbox until its encoders are ported), so the
+        // encoder, the device graph and the filters fall back together; see
+        // `hardware_path_is_ported` and `hardware_encoder_is_ported`.
         let hw_ported = hardware_path_is_ported(options);
-        let videotoolbox = options.hardware_acceleration_type
-            == HardwareAccelerationType::videotoolbox
-            && caps.platform().is_macos()
-            && caps.supports_hwaccel("videotoolbox");
-        if !videotoolbox {
-            warn_unsupported_accelerator(options);
-        }
-        let video_decoder = hw::decoder::hardware_video_decoder(&decode_ctx).unwrap_or_default();
+        warn_unsupported_accelerator(options, caps);
         // The configured render node, resolved against the filesystem. An
         // absent or unusable path falls through to vendor/kernel pinning
         // rather than emitting a device argument ffmpeg cannot open.
@@ -1774,21 +1807,10 @@ impl FerrofinStreamStatePlanner {
                 qsv_node,
                 state.is_input_video,
             )
-        } else if videotoolbox
-            && state.is_input_video
-            && !copying_video
-            && !video_decoder.is_empty()
-        {
-            // Use the decoder matrix for eligibility only. Its full device args
-            // request GPU surfaces and disable autorotation. FFmpeg's default
-            // copy-back keeps scaling, rotation and libass on host frames.
-            hw::input_args::InputHwaccelArgs {
-                args: "-hwaccel videotoolbox".to_owned(),
-                ..Default::default()
-            }
         } else {
             hw::input_args::InputHwaccelArgs::default()
         };
+        let video_decoder = hw::decoder::hardware_video_decoder(&decode_ctx).unwrap_or_default();
         // Whether the ported vendor chain owns this job's filter graph.
         //
         // Keyed on the configured **accelerator**, which is what upstream
@@ -1864,6 +1886,11 @@ impl FerrofinStreamStatePlanner {
                 options,
                 video_stream,
             ),
+            vt_tonemap_available: hw::tonemap::is_videotoolbox_tonemap_available(
+                options,
+                video_stream,
+            ),
+            pixel_format: video_stream.and_then(|v| v.pixel_format.as_deref()),
             source_codec: video_stream.and_then(|v| v.codec.as_deref()),
             requires_dovi_reshaping: hw::tonemap::requires_dovi_reshaping(video_stream),
             is_hevc_rext: hw::decoder::is_video_stream_hevc_rext(video_stream),
@@ -1872,8 +1899,8 @@ impl FerrofinStreamStatePlanner {
 
         // The software re-encode's video filters: `GetSwVidFilterChain`'s main
         // list, which `GetVideoProcessingFilterParam` builds for every
-        // accelerator without a vendor chain here (none, and the AMF,
-        // VideoToolbox, RKMPP and V4L2M2M jobs that transcode in software).
+        // accelerator without a vendor chain here (none, and the AMF, RKMPP and
+        // V4L2M2M jobs that transcode in software).
         // The burn-in branches below add the subtitle; a job the hardware
         // matrix claimed builds its whole graph there instead.
         let sw_deinterlace = !copying_video && !hw_filters && state.is_deinterlace_available();
@@ -1895,8 +1922,8 @@ impl FerrofinStreamStatePlanner {
                     video_stream,
                 );
             let mut chain = hw::sw_chain::sw_vid_filter_chain(&hw::sw_chain::ChainInput {
-                // Both software decoding and VideoToolbox copy-back feed
-                // host frames into the software chain.
+                // No device arguments on this path: the frames are decoded in
+                // software, whatever decoder the accelerator would choose.
                 video_decoder: "",
                 do_sw_tonemap: chain_input.do_sw_tonemap || zscale_tonemap,
                 ..chain_input
@@ -2065,8 +2092,9 @@ impl FerrofinStreamStatePlanner {
             ),
         );
         // `GetInputArgument`'s last rule: behind a hardware decoder, no software
-        // scaler auto-inserted when the source's resolution changes. Keep
-        // autoscaling for host frames, including VideoToolbox copy-back.
+        // scaler auto-inserted when the source's resolution changes. A job the
+        // scope gate keeps in software decodes in software, whatever decoder
+        // the accelerator would pick.
         if hw_ported && !video_decoder.is_empty() {
             args.push("-noautoscale".to_owned());
         }
@@ -2132,7 +2160,13 @@ impl FerrofinStreamStatePlanner {
             let vendor_chain = match options.hardware_acceleration_type {
                 HardwareAccelerationType::vaapi => hw::vaapi::vaapi_vid_filter_chain(&chain_input),
                 HardwareAccelerationType::qsv => hw::qsv::intel_vid_filter_chain(&chain_input),
-                _ => hw::nvidia::nvidia_vid_filter_chain(&chain_input),
+                HardwareAccelerationType::nvenc => {
+                    hw::nvidia::nvidia_vid_filter_chain(&chain_input)
+                }
+                HardwareAccelerationType::videotoolbox => {
+                    hw::apple::apple_vid_filter_chain(&chain_input)
+                }
+                _ => hw::sw_chain::sw_vid_filter_chain(&chain_input),
             };
             hw_graph = hw::sw_chain::video_processing_filter_args(
                 vendor_chain,
@@ -8284,6 +8318,289 @@ mod tests {
         assert!(!args.contains("-g:v:0"), "{args}");
     }
 
+    /// A Mac's jellyfin-ffmpeg 7.0.1, with the VideoToolbox filters except
+    /// `missing`, on Apple Silicon running macOS `os`.
+    fn videotoolbox_caps(missing: &[&str], os: (i32, i32)) -> FfmpegCapabilities {
+        use ferrofin_mediaencoding::encoder::{FfmpegVersion, REQUIRED_FILTERS};
+        FfmpegCapabilities::builder()
+            .platform(ferrofin_mediaencoding::encoding_helper::hw::Platform::MacOs)
+            .arm64(true)
+            .os_version(FfmpegVersion::new(os.0, os.1))
+            .encoders(["libx264", "h264_videotoolbox", "hevc_videotoolbox"])
+            .hwaccels(["videotoolbox"])
+            .filters(
+                REQUIRED_FILTERS
+                    .into_iter()
+                    .filter(|f| !missing.contains(f)),
+            )
+            .all_filter_options(true)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build()
+    }
+
+    /// VideoToolbox selected, hardware encoding on, H.264 decoded on it.
+    fn videotoolbox_options() -> EncodingOptions {
+        EncodingOptions {
+            enable_hardware_encoding: true,
+            hardware_acceleration_type: HardwareAccelerationType::videotoolbox,
+            ..EncodingOptions::default()
+        }
+    }
+
+    /// A 1280-wide H.264 transcode of the source `abc`.
+    fn videotoolbox_request() -> HlsStreamRequest {
+        let mut req = request("abc");
+        req.video_codec = Some("h264".to_owned());
+        req.allow_video_stream_copy = false;
+        req.max_width = Some(1280);
+        req
+    }
+
+    /// The arguments of `req` on the source `abc` holding `streams`.
+    async fn videotoolbox_plan(
+        caps: FfmpegCapabilities,
+        options: EncodingOptions,
+        streams: Vec<MediaStream>,
+        req: &HlsStreamRequest,
+    ) -> TranscodePlan {
+        planner_over_caps(
+            Arc::new(FakeMediaSources {
+                sources: vec![source("abc", streams)],
+                live_streams: HashMap::new(),
+            }),
+            caps,
+            options,
+        )
+        .plan(req, false, None, PlaylistKind::Vod)
+        .await
+        .unwrap()
+    }
+
+    /// The arguments of [`videotoolbox_request`] on `stream` with
+    /// [`videotoolbox_options`].
+    async fn videotoolbox_arguments(caps: FfmpegCapabilities, stream: MediaStream) -> Vec<String> {
+        videotoolbox_plan(
+            caps,
+            videotoolbox_options(),
+            vec![stream, audio_stream("aac")],
+            &videotoolbox_request(),
+        )
+        .await
+        .arguments
+    }
+
+    /// The value after `flag`, which must be present.
+    fn argument_after<'a>(arguments: &'a [String], flag: &str) -> &'a str {
+        let at = arguments.iter().position(|a| a == flag).unwrap();
+        &arguments[at + 1]
+    }
+
+    #[tokio::test]
+    async fn videotoolbox_decodes_scales_and_downloads_for_the_software_encoder() {
+        let arguments = videotoolbox_arguments(
+            videotoolbox_caps(&[], (15, 0)),
+            nvdec_decodable_video_stream(),
+        )
+        .await;
+        let args = arguments.join(" ");
+        assert!(
+            args.contains(
+                "-init_hw_device videotoolbox=vt -hwaccel videotoolbox \
+                 -hwaccel_output_format videotoolbox_vld -noautorotate"
+            ),
+            "{args}"
+        );
+        assert!(noautoscale_position(&arguments).is_some(), "{args}");
+        // The Apple chain has no `setparams`: scaled on the GPU, then downloaded.
+        assert_eq!(
+            argument_after(&arguments, "-vf"),
+            "scale_vt=w=1280:h=720,hwdownload,format=nv12",
+            "{args}"
+        );
+        // TODO(gl-2172): the VideoToolbox encoders are not ported yet.
+        assert!(args.contains("-c:v libx264"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn videotoolbox_without_its_filters_takes_the_legacy_pipeline() {
+        let arguments = videotoolbox_arguments(
+            videotoolbox_caps(&["scale_vt"], (15, 0)),
+            nvdec_decodable_video_stream(),
+        )
+        .await;
+        let args = arguments.join(" ");
+        // No hardware surfaces: the frames come back to memory for the
+        // software chain.
+        assert!(
+            args.contains("-init_hw_device videotoolbox=vt -hwaccel videotoolbox -noautorotate"),
+            "{args}"
+        );
+        // `GetSwVidFilterChain` behind a hardware decoder outputs nv12.
+        assert_eq!(
+            argument_after(&arguments, "-vf"),
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+             scale=trunc(min(max(iw\\,ih*a)\\,1280)/2)*2:trunc(ow/a/2)*2,format=nv12",
+            "{args}"
+        );
+    }
+
+    #[tokio::test]
+    async fn videotoolbox_burns_a_text_subtitle_in_on_the_gpu() {
+        let mut req = videotoolbox_request();
+        req.subtitle_stream_index = Some(2);
+        req.subtitle_method = Some("Encode".to_owned());
+        let arguments = videotoolbox_plan(
+            videotoolbox_caps(&[], (15, 0)),
+            videotoolbox_options(),
+            vec![
+                nvdec_decodable_video_stream(),
+                audio_stream("aac"),
+                subtitle_stream("ass", 2),
+            ],
+            &req,
+        )
+        .await
+        .arguments;
+        // Upstream's shape, `hwdownload` included ahead of the overlay with a
+        // software encoder; whether jellyfin-ffmpeg's `overlay_videotoolbox`
+        // takes that downloaded main input is part of the phase's Mac check.
+        assert_eq!(
+            without_temp_dir(argument_after(&arguments, "-filter_complex")),
+            "alphasrc=s=1280x720:r=25:start='0',format=bgra,\
+             subtitles=f='/media/movie.mkv':si=0:alpha=1:sub2video=1,hwupload[sub];\
+             [0:0]scale_vt=w=1280:h=720,hwdownload,format=nv12[main];\
+             [main][sub]overlay_videotoolbox=eof_action=pass:repeatlast=0",
+            "{arguments:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::videotoolbox(
+        true,
+        "scale_vt=w=1280:h=720:format=nv12:\
+         color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=nv12"
+    )]
+    #[case::metal(
+        false,
+        "scale_vt=w=1280:h=720,tonemap_videotoolbox=format=nv12:p=bt709:t=bt709:m=bt709:\
+         tonemap=bt2390:peak=100:desat=0,hwdownload,format=nv12"
+    )]
+    #[tokio::test]
+    async fn videotoolbox_tonemaps_hdr10_on_the_gpu(#[case] vt_tonemap: bool, #[case] vf: &str) {
+        let options = EncodingOptions {
+            hardware_decoding_codecs: vec!["hevc".to_owned()],
+            enable_tonemapping: true,
+            enable_video_toolbox_tonemapping: vt_tonemap,
+            ..videotoolbox_options()
+        };
+        let stream = MediaStream {
+            pixel_format: Some("yuv420p10le".to_owned()),
+            ..hdr_4k_video_stream("hevc")
+        };
+        let arguments = videotoolbox_plan(
+            videotoolbox_caps(&[], (15, 0)),
+            options,
+            vec![stream, audio_stream("aac")],
+            &videotoolbox_request(),
+        )
+        .await
+        .arguments;
+        assert_eq!(argument_after(&arguments, "-vf"), vf, "{arguments:?}");
+    }
+
+    #[tokio::test]
+    async fn videotoolbox_leaves_an_opted_out_codec_and_a_copy_in_software() {
+        // H.264 is not among the codecs to decode on the GPU: neither the
+        // decoder nor the encoder is VideoToolbox, so upstream's legacy
+        // pipeline (the software chain) runs, with no device.
+        let options = EncodingOptions {
+            hardware_decoding_codecs: Vec::new(),
+            ..videotoolbox_options()
+        };
+        let arguments = videotoolbox_plan(
+            videotoolbox_caps(&[], (15, 0)),
+            options,
+            vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+            &videotoolbox_request(),
+        )
+        .await
+        .arguments;
+        let args = without_temp_dir(&arguments.join(" "));
+        assert!(
+            !args.contains("-hwaccel") && !args.contains("-init_hw_device"),
+            "{args}"
+        );
+        assert_eq!(noautoscale_position(&arguments), None, "{args}");
+        assert_eq!(
+            argument_after(&arguments, "-vf"),
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+             scale=trunc(min(max(iw\\,ih*a)\\,1280)/2)*2:trunc(ow/a/2)*2,format=yuv420p",
+            "{args}"
+        );
+
+        // A copy decodes nothing.
+        let mut copy = request("abc");
+        copy.video_codec = Some("copy".to_owned());
+        copy.audio_codec = Some("copy".to_owned());
+        let plan = videotoolbox_plan(
+            videotoolbox_caps(&[], (15, 0)),
+            videotoolbox_options(),
+            vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+            &copy,
+        )
+        .await;
+        assert!(plan.is_remuxing_video);
+        assert!(!plan.arguments.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[rstest]
+    #[case::before_14_6((14, 5), false)]
+    #[case::from_14_6((14, 6), true)]
+    #[tokio::test]
+    async fn videotoolbox_decodes_h264_hi10p_from_macos_14_6(
+        #[case] os: (i32, i32),
+        #[case] on_the_gpu: bool,
+    ) {
+        let stream = MediaStream {
+            pixel_format: Some("yuv420p10le".to_owned()),
+            bit_depth: Some(10),
+            profile: Some("High 10".to_owned()),
+            ..nvdec_decodable_video_stream()
+        };
+        let args = videotoolbox_arguments(videotoolbox_caps(&[], os), stream)
+            .await
+            .join(" ");
+        assert_eq!(
+            without_temp_dir(&args).contains("-hwaccel videotoolbox"),
+            on_the_gpu,
+            "{args}"
+        );
+    }
+
+    #[rstest]
+    #[case::none(HardwareAccelerationType::none, ferrofin_mediaencoding::encoding_helper::hw::Platform::Linux, &[], false)]
+    #[case::nvenc(HardwareAccelerationType::nvenc, ferrofin_mediaencoding::encoding_helper::hw::Platform::Linux, &[], false)]
+    #[case::amf(HardwareAccelerationType::amf, ferrofin_mediaencoding::encoding_helper::hw::Platform::Windows, &[], true)]
+    #[case::vt_on_a_mac(HardwareAccelerationType::videotoolbox, ferrofin_mediaencoding::encoding_helper::hw::Platform::MacOs, &["videotoolbox"], false)]
+    #[case::vt_on_linux(HardwareAccelerationType::videotoolbox, ferrofin_mediaencoding::encoding_helper::hw::Platform::Linux, &["videotoolbox"], true)]
+    #[case::vt_without_the_hwaccel(HardwareAccelerationType::videotoolbox, ferrofin_mediaencoding::encoding_helper::hw::Platform::MacOs, &[], true)]
+    fn an_accelerator_that_will_not_run_is_named(
+        #[case] accel: HardwareAccelerationType,
+        #[case] platform: ferrofin_mediaencoding::encoding_helper::hw::Platform,
+        #[case] hwaccels: &[&str],
+        #[case] warned: bool,
+    ) {
+        let caps = FfmpegCapabilities::builder()
+            .platform(platform)
+            .hwaccels(hwaccels.iter().copied())
+            .build();
+        let options = EncodingOptions {
+            hardware_acceleration_type: accel,
+            ..EncodingOptions::default()
+        };
+        assert_eq!(unusable_accelerator(&options, &caps).is_some(), warned);
+    }
+
     /// Where `-noautoscale` sits in `arguments`: once, after the last input
     /// (`GetInputArgument` ends with it) and ahead of the first map. `None`
     /// when it is absent.
@@ -8583,73 +8900,6 @@ mod tests {
         assert!(!args.contains("-map -0:2"), "{args}");
     }
 
-    #[rstest]
-    #[case::h264("h264", "yuv420p", true, true)]
-    #[case::hevc_main10("hevc", "yuv420p10le", true, true)]
-    #[case::disabled("h264", "yuv420p", false, false)]
-    #[case::unknown_format("hevc", "unknown", true, false)]
-    #[case::unprobed_av1("av1", "yuv420p", true, false)]
-    #[tokio::test]
-    async fn videotoolbox_uses_the_software_filter_graph(
-        #[case] codec: &str,
-        #[case] format: &str,
-        #[case] enabled: bool,
-        #[case] decode: bool,
-    ) {
-        let video = MediaStream {
-            pixel_format: Some(format.to_owned()),
-            width: Some(1920),
-            height: Some(1080),
-            ..video_stream(codec)
-        };
-        let p = planner_over_caps(
-            Arc::new(FakeMediaSources {
-                sources: vec![source(
-                    "abc",
-                    vec![video, audio_stream("aac"), subtitle_stream("ass", 2)],
-                )],
-                live_streams: HashMap::new(),
-            }),
-            FfmpegCapabilities::builder()
-                .platform(hw::Platform::MacOs)
-                .arm64(true)
-                .encoders(["libx264", "h264_videotoolbox"])
-                .hwaccels(["videotoolbox"])
-                .filters(ferrofin_mediaencoding::encoder::REQUIRED_FILTERS)
-                .ffmpeg_version(FfmpegVersion::new(8, 1))
-                .build(),
-            EncodingOptions {
-                hardware_acceleration_type: HardwareAccelerationType::videotoolbox,
-                hardware_decoding_codecs: enabled.then(|| codec.to_owned()).into_iter().collect(),
-                enable_hardware_encoding: true,
-                ..EncodingOptions::default()
-            },
-        );
-        let mut req = request("abc");
-        req.video_codec = Some("h264".to_owned());
-        req.max_width = Some(960);
-        req.subtitle_stream_index = Some(2);
-        req.subtitle_method = Some("Encode".to_owned());
-        let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
-        let args = plan.arguments.join(" ");
-        assert_eq!(args.contains("-hwaccel videotoolbox"), decode, "{args}");
-        assert!(
-            !args.contains("-hwaccel_output_format") && !args.contains("-noautorotate"),
-            "{args}"
-        );
-        assert!(
-            args.contains("-c:v libx264") && args.contains("scale=") && args.contains("subtitles="),
-            "{args}"
-        );
-
-        let mut copy = request("abc");
-        copy.video_codec = Some("copy".to_owned());
-        copy.audio_codec = Some("copy".to_owned());
-        let plan = p.plan(&copy, false, None, PlaylistKind::Vod).await.unwrap();
-        assert!(plan.is_remuxing_video);
-        assert!(!plan.arguments.iter().any(|arg| arg == "-hwaccel"));
-    }
-
     #[tokio::test]
     async fn an_unsupported_accelerator_keeps_the_software_transcode() {
         use ferrofin_mediaencoding::encoding_helper::hw::Platform;
@@ -8658,7 +8908,8 @@ mod tests {
         // silently dropped subtitle — strictly worse than the software
         // transcode these servers get instead. Unsupported by decision, not by
         // omission: without the hardware to verify them on, an unverified
-        // hardware pipeline is how you ship silent green frames.
+        // hardware pipeline is how you ship silent green frames. VideoToolbox
+        // is supported, but only on macOS: on Linux it runs in software too.
         //
         // AMF on Windows would also pick a d3d11va decoder for the source; with
         // no device arguments the frames still decode in software, so the

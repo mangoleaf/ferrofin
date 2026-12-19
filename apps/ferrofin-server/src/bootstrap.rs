@@ -659,8 +659,9 @@ fn spawn_pool_sampler(db: &Database) {
 ///   VAAPI job (`VaapiProber::capabilities`), so `is_vaapi_device_*` and
 ///   `vaapi_vulkan_*` describe the configured device there.
 /// - The VideoToolbox AV1-decode probe is not an ffmpeg spawn at all: upstream
-///   asks macOS directly through Objective-C. Leave AV1 on the software
-///   decoder until hardware support can be confirmed on the current Mac.
+///   reads the CPU brand string with `sysctlbyname`
+///   (`ApplePlatformHelper.HasAv1HardwareAccel`). It is not ported yet
+///   (gl-2173), so until it is, every Mac decodes AV1 in software.
 ///
 /// `SetFFmpegPath`'s `CheckSupportedRuntimeKey` (the transcode-throttle pause
 /// key) is [`probe_pause_keys`], run in the background after boot because the
@@ -1046,6 +1047,8 @@ async fn probe_hwaccel_flag(ffmpeg: &Path, flag: &str) -> bool {
 ///
 /// Linux driver workarounds read the kernel version. Apple Silicon's
 /// H.264 Hi10P decode gate needs the macOS product version, not Darwin.
+/// `None` when it cannot be read, or on any other platform, which fails every
+/// gate — the same outcome .NET reaches from its unparseable-release `0.0.0.0`.
 async fn read_os_version() -> Option<FfmpegVersion> {
     if Platform::current().is_macos() {
         let output = tokio::process::Command::new("/usr/bin/sw_vers")
