@@ -93,7 +93,7 @@ pub(super) fn attempted(query: &str, member: &str) -> String {
 
 /// The failure [`Value`] reports for an enum number no member has, which
 /// `EnumTypeModelBinder` words as "is invalid" rather than "is not valid".
-pub(super) const UNDEFINED_ENUM: &str = "undefined enum value";
+pub(crate) const UNDEFINED_ENUM: &str = "undefined enum value";
 
 /// ASP.NET's message for `member`'s value in `query` that did not convert:
 /// `EnumTypeModelBinder`'s "The value '…' is invalid." for an undefined enum

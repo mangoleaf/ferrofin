@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::data::{BaseItemKind, MediaType};
@@ -37,8 +38,9 @@ use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
 use crate::extract::{DotnetGuid, JsonBody, Query, RequiredRouteString, RouteParameter};
 use crate::handlers::items::effective_user_id;
-use crate::handlers::query_parse::{parse_csv_enums_lenient, parse_csv_uuids};
+use crate::handlers::query_parse::{defined_enum, parse_csv_enums_lenient, parse_csv_uuids};
 use crate::handlers::session_ctx::current_session_id;
+use crate::query::bind_route_enum;
 use crate::state::AppState;
 
 /// Query parameters for `GET /Sessions`.
@@ -101,7 +103,9 @@ async fn get_sessions(
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::struct_field_names)]
 struct DisplayContentQuery {
-    /// The type of item to browse to.
+    /// The type of item to browse to: `[FromQuery, Required] BaseItemKind`,
+    /// which the binder refuses undefined.
+    #[serde(deserialize_with = "crate::handlers::query_parse::defined_enum")]
     item_type: BaseItemKind,
     /// The id of the item.
     item_id: String,
@@ -242,9 +246,17 @@ async fn send_playstate_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, PlaystateCommand)>,
+    Path((_, command)): Path<(String, String)>,
     Query(query): Query<PlaystateQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
+    let command = match bind_route_enum(
+        &command,
+        "command",
+        <PlaystateCommand as serde::Deserialize>::deserialize,
+    ) {
+        Ok(command) => command,
+        Err(problem) => return Ok(problem.into_response()),
+    };
     let request = PlaystateRequest {
         command,
         controlling_user_id: query.controlling_user_id,
@@ -255,7 +267,7 @@ async fn send_playstate_command(
         .sessions
         .send_playstate_command(&controlling_id, &session_id, &request)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Sessions/{sessionId}/System/{command}` — issue a system command.
@@ -276,9 +288,14 @@ async fn send_system_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, GeneralCommandType)>,
-) -> Result<StatusCode, ApiError> {
-    send_named_command(&state, &auth, &session_id, command).await
+    Path((_, command)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    match bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>) {
+        Ok(command) => send_named_command(&state, &auth, &session_id, command)
+            .await
+            .map(IntoResponse::into_response),
+        Err(problem) => Ok(problem.into_response()),
+    }
 }
 
 /// `POST /Sessions/{sessionId}/Command/{command}` — issue a general command.
@@ -298,9 +315,14 @@ async fn send_general_command(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
-    Path((_, command)): Path<(String, GeneralCommandType)>,
-) -> Result<StatusCode, ApiError> {
-    send_named_command(&state, &auth, &session_id, command).await
+    Path((_, command)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    match bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>) {
+        Ok(command) => send_named_command(&state, &auth, &session_id, command)
+            .await
+            .map(IntoResponse::into_response),
+        Err(problem) => Ok(problem.into_response()),
+    }
 }
 
 /// `POST /Sessions/{sessionId}/Command` — issue a full general command.
