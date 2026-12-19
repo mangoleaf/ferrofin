@@ -953,14 +953,8 @@ mod tests {
                 .count()
         }
 
-        async fn recorded(&self) -> HashSet<Uuid> {
-            self.task
-                .actions
-                .season_states(SEASON)
-                .await
-                .expect("states")
-                .remove(&MODE)
-                .map_or_else(HashSet::new, |s| s.episode_ids)
+        fn recorded(&self) -> HashSet<Uuid> {
+            crate::intro_skipper::tests::recorded(&self.h, MODE)
         }
     }
 
@@ -1000,7 +994,7 @@ mod tests {
         }
         assert_eq!(season.page_scans(), 0);
         assert_eq!(season.h.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(season.recorded().await, HashSet::from([EP_A, EP_B]));
+        assert_eq!(season.recorded(), HashSet::from([EP_A, EP_B]));
     }
 
     /// `EnhancedChapter`/`ChapteredPreviewAfterTheCredits`: a credits chapter
@@ -1141,7 +1135,7 @@ mod tests {
         season.run().await;
         assert_eq!(season.credits(EP_A).await, [(1500.0, 1800.0, false)]);
         assert_eq!(season.credits(EP_B).await, []);
-        assert_eq!(season.recorded().await, HashSet::new());
+        assert_eq!(season.recorded(), HashSet::new());
     }
 
     /// `KeyframeScanFailure_SettlesTheEpisodeOnItsOtherCandidates`: with no
@@ -1164,7 +1158,7 @@ mod tests {
             assert_eq!(credits.len(), 1, "{credits:?}");
             assert_eq!(credits[0].0, 1350.0, "{credits:?}");
         }
-        assert_eq!(season.recorded().await, HashSet::from([EP_A, EP_B]));
+        assert_eq!(season.recorded(), HashSet::from([EP_A, EP_B]));
     }
 
     /// A fingerprinter whose every print fails.
@@ -1279,7 +1273,7 @@ mod tests {
         } else {
             HashSet::new()
         };
-        assert_eq!(season.recorded().await, recorded);
+        assert_eq!(season.recorded(), recorded);
     }
 
     /// `SettledSibling_WhoseCandidateIsAlreadyStored_IsNotRescanned` and
@@ -1394,7 +1388,7 @@ mod tests {
             &[]
         };
         assert_eq!(season.credits(EP_A).await, expected);
-        assert_eq!(season.recorded().await, HashSet::from([EP_A, EP_B]));
+        assert_eq!(season.recorded(), HashSet::from([EP_A, EP_B]));
     }
 
     /// Each part is admitted or refused on its own: a part over the stored
@@ -1423,12 +1417,13 @@ mod tests {
         for id in [EP_A, EP_B] {
             assert_eq!(season.credits(id).await, [(1750.0, 1800.0, false)]);
         }
-        assert_eq!(season.recorded().await, HashSet::from([EP_A, EP_B]));
+        assert_eq!(season.recorded(), HashSet::from([EP_A, EP_B]));
     }
 
-    /// `c0ce71d` (PR 1096): a settled-season reset empties the Credits list
-    /// but keeps the automatic credits rows as fallbacks until the pass
-    /// settles each episode, while the other modes it resets lose theirs.
+    /// `c0ce71d` (PR 1096): a settled-season reset drops the episodes'
+    /// Credits records but keeps the automatic credits rows as fallbacks
+    /// until the pass settles each episode, while the other modes it resets
+    /// lose their rows and records too.
     #[tokio::test]
     async fn a_settled_reset_keeps_the_credits_rows() {
         let h = harness(&TWO_EPISODES, true, CREDITS_ONLY, false).await;
@@ -1449,19 +1444,17 @@ mod tests {
                 .expect("row");
             h.task
                 .actions
-                .set_episode_ids(SEASON, mode, &[EP_A], "HASH", "K")
+                .mark_analyzed(mode, &[(EP_A, None)], "HASH", "K")
                 .await
                 .expect("recorded");
         }
         h.task
-            .reset_settled(SEASON, &[EP_A], (&[MODE, Mode::Recap], &[]))
+            .reset_settled(&[EP_A], (&[MODE, Mode::Recap], &[]))
             .await
             .expect("reset");
         let rows = h.task.actions.segments(EP_A).await.expect("rows");
         assert_eq!(rows, [row(MODE)]);
-        let states = h.task.actions.season_states(SEASON).await.expect("states");
-        assert!(states[&MODE].episode_ids.is_empty());
-        assert!(states[&Mode::Recap].episode_ids.is_empty());
+        assert!(h.actions.records().is_empty());
     }
 
     /// `TestCreditsPass`'s shared audio: from this point of the credits

@@ -91,24 +91,6 @@ fn season_key(item: &BaseItemEntity, item_id: Uuid) -> Uuid {
         .unwrap_or(item_id)
 }
 
-/// The season the plugin keeps `item_id`'s analysis state under: the one the
-/// analysis takes it in (an in-season special's host season,
-/// `IntroSkipperAnalysis::analysis_season`), else its stored [`season_key`].
-async fn state_season(
-    state: &AppState,
-    item: Option<&BaseItemEntity>,
-    item_id: Uuid,
-) -> Result<Uuid, ApiError> {
-    if let Some(season) = state
-        .intro_skipper_analysis
-        .analysis_season(item_id)
-        .await?
-    {
-        return Ok(season);
-    }
-    Ok(item.map_or(item_id, |item| season_key(item, item_id)))
-}
-
 #[allow(clippy::cast_precision_loss)]
 fn ticks_to_secs(ticks: i64) -> f64 {
     ticks as f64 / TICKS_PER_SECOND_F64
@@ -202,8 +184,13 @@ struct CreateSegmentQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EraseQuery {
-    #[serde(default)]
-    mode: Option<AnalysisMode>,
+    /// `[FromQuery] AnalysisMode mode`: absent is `default(AnalysisMode)`, and
+    /// the binder refuses a blank or undefined one.
+    #[serde(
+        default,
+        deserialize_with = "crate::handlers::query_parse::defined_enum"
+    )]
+    mode: AnalysisMode,
     /// Also erase the cached fingerprints (`bool eraseCache = false`).
     #[serde(default)]
     erase_cache: Option<bool>,
@@ -339,7 +326,7 @@ async fn update_timestamps(
     Path(DotnetGuid(id)): Path<DotnetGuid>,
     JsonBody(timestamps): JsonBody<TimeStamps>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, id).await?;
+    supported_item(&state, id).await?;
     let slots: Vec<(AnalysisMode, f64, f64)> = [
         (AnalysisMode::Introduction, timestamps.introduction),
         (AnalysisMode::Credits, timestamps.credits),
@@ -357,15 +344,7 @@ async fn update_timestamps(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let edit = SegmentEdit::Timestamps { slots };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), id).await?,
-        id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let no_content = |_: &[EditorSegment]| StatusCode::NO_CONTENT.into_response();
@@ -409,7 +388,7 @@ async fn get_skippable_segments(
 /// Port of `SkipIntroController.ResetIntroTimestamps` (12.0,
 /// `SegmentEraser.EraseModeAsync`): `[FromQuery] AnalysisMode mode` is
 /// non-nullable, so an absent one is `Introduction` and an undefined one a
-/// 400. The mode's analysed lists empty with its segments, so the next pass
+/// 400. The mode's records go with its segments, so the next pass
 /// detects it again; user-provided segments stay (PR 1091). The published
 /// rows follow at once, as 12.0's projection does (when
 /// `UpdateMediaSegments` is on): the mode's go, then the items that kept a
@@ -422,10 +401,11 @@ async fn erase_timestamps(
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Query(query): Query<EraseQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let mode = query.mode.unwrap_or(AnalysisMode::Introduction);
+    let mode = query.mode;
+    // The binder refused an undefined mode, the only one without a type.
     let Some(kind) = intro_store::segment_type(mode) else {
         return Err(ApiError::BadRequest(format!(
-            "mode: The value '{}' is invalid.",
+            "undefined mode {}",
             mode.value()
         )));
     };
@@ -528,7 +508,7 @@ async fn create_segment(
     Query(_query): Query<CreateSegmentQuery>,
     JsonBody(segment): JsonBody<ImageSegmentInput>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     if !valid_ticks(segment.start_ticks, segment.end_ticks) {
         return Ok(message(
             StatusCode::BAD_REQUEST,
@@ -546,15 +526,7 @@ async fn create_segment(
         start: ticks_to_secs(segment.start_ticks),
         end: ticks_to_secs(segment.end_ticks),
     };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
@@ -589,17 +561,14 @@ fn type_mismatch(
     )
 }
 
-/// Applies an editor delete through the change path, under the season the
-/// item's state is kept under: `200`, or `202` while publishing is skipped or
-/// failed.
+/// Applies an editor delete through the change path: `200`, or `202` while
+/// publishing is skipped or failed.
 async fn delete_by(
     state: &AppState,
     item_id: Uuid,
     edit: &SegmentEdit,
 ) -> Result<Response, ApiError> {
-    let item = state.library.get_item_by_id(item_id).await?;
-    let season = state_season(state, item.as_ref(), item_id).await?;
-    let Some(changed) = apply_edit(state, season, item_id, edit, &|_| true).await? else {
+    let Some(changed) = apply_edit(state, item_id, edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let ok = |_: &[EditorSegment]| StatusCode::OK.into_response();
@@ -951,14 +920,12 @@ struct ChangeResult {
 
 /// Applies `edit` to the item (12.0's `SegmentChange.ApplyAsync`) unless
 /// `allow` refuses the rows it meets (`None`), then does the analysis
-/// bookkeeping under `season`, the season the item's state is kept under
-/// (the item leaves the reopened modes' analysed lists; a restored segment's
-/// mode counts it analysed again when its season was analysed under the
-/// segment's hash, `RestoreSegmentCoreAsync`) and publishes the item. An id
-/// that names nothing publishes nothing.
+/// bookkeeping (the item's records of the reopened modes go, and a restored
+/// segment re-arms its mode's record under the segment's hash unless the item
+/// has one, `RestoreSegmentCoreAsync`) and publishes the item. An id that
+/// names nothing publishes nothing.
 async fn apply_edit(
     state: &AppState,
-    season: Uuid,
     item_id: Uuid,
     edit: &SegmentEdit,
     allow: &(dyn Fn(&ItemRows) -> bool + Send + Sync),
@@ -979,33 +946,19 @@ async fn apply_edit(
     let plan = intro_store::plan_edit(&seen, item_id, edit);
     if matches!(plan.outcome, EditOutcome::Changed(_)) {
         if plan.reopen.len() == AnalysisMode::ALL.len() {
-            state
-                .intro_skipper
-                .remove_episode_ids(Some(season), None, &[item_id])
-                .await?;
+            state.intro_skipper.clear_analysis(None, &[item_id]).await?;
         } else {
             for &mode in &plan.reopen {
                 state
                     .intro_skipper
-                    .remove_episode_ids(Some(season), Some(mode), &[item_id])
+                    .clear_analysis(Some(mode), &[item_id])
                     .await?;
             }
         }
-        if let Some((mode, hash)) = &plan.rearm
-            && let Some(analysed) = state.intro_skipper.season_states(season).await?.get(mode)
-            && analysed.config_hash == *hash
-            && !analysed.episode_ids.contains(&item_id)
-        {
-            let mut ids: Vec<Uuid> = analysed.episode_ids.iter().copied().collect();
-            ids.push(item_id);
-            // The state keeps its keep hash. shortcut: one the season never
-            // had is written empty, as a re-check request would leave it, so
-            // the next pass judges the mode by the current settings; an
-            // `Option` keep hash on `set_episode_ids` would keep it unset.
-            let keep = analysed.keep_hash.as_deref().unwrap_or_default();
+        if let Some((mode, hash)) = &plan.rearm {
             state
                 .intro_skipper
-                .set_episode_ids(season, *mode, &ids, hash, keep)
+                .rearm_analysis(item_id, *mode, hash)
                 .await?;
         }
     }
@@ -1098,7 +1051,7 @@ async fn create_episode_segment(
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     JsonBody(request): JsonBody<CreateSegmentRequest>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     if intro_store::segment_type(request.type_).is_none() {
         return Ok(message(
             StatusCode::BAD_REQUEST,
@@ -1116,15 +1069,7 @@ async fn create_episode_segment(
         start,
         end,
     };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     // `CreatedAtAction(nameof(GetSegments), new { itemId })`, root-relative so
@@ -1158,7 +1103,7 @@ async fn update_episode_segment(
     Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
     JsonBody(request): JsonBody<UpdateSegmentRequest>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     if let Some(mode) = request.type_
         && intro_store::segment_type(mode).is_none()
     {
@@ -1182,15 +1127,7 @@ async fn update_episode_segment(
         start,
         end,
     };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     Ok(answer(
@@ -1211,20 +1148,12 @@ async fn delete_episode_segment(
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     if segment_id.is_nil() {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let edit = SegmentEdit::Delete { id: segment_id };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     Ok(answer(
@@ -1246,20 +1175,12 @@ async fn restore_episode_segment(
     RequireAdminWithDefault(_auth): RequireAdminWithDefault,
     Path((DotnetGuid(item_id), DotnetGuid(segment_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     if segment_id.is_nil() {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let edit = SegmentEdit::Restore { id: segment_id };
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &|_| true,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &|_| true).await? else {
         return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     Ok(answer(changed, single(StatusCode::OK), not_found))
@@ -1367,7 +1288,7 @@ async fn replace_editor_image(
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     JsonSeqBody(segments): JsonSeqBody<Vec<Option<ImageSegmentInput>>>,
 ) -> Result<Response, ApiError> {
-    let item = supported_item(&state, item_id).await?;
+    supported_item(&state, item_id).await?;
     let if_match = headers
         .get_all(axum::http::header::IF_MATCH)
         .iter()
@@ -1429,15 +1350,7 @@ async fn replace_editor_image(
     }
     let edit = SegmentEdit::Replace { segments: image };
     let current = |rows: &ItemRows| wildcard || tags.contains(&revision(rows));
-    let Some(changed) = apply_edit(
-        &state,
-        state_season(&state, Some(&item), item_id).await?,
-        item_id,
-        &edit,
-        &current,
-    )
-    .await?
-    else {
+    let Some(changed) = apply_edit(&state, item_id, &edit, &current).await? else {
         return Ok(message(
             StatusCode::PRECONDITION_FAILED,
             "The segment image has changed since it was read.",
@@ -1782,7 +1695,7 @@ async fn erase_season(
 }
 
 /// `EraseSeasonAsync`'s body (12.0's `SegmentEraser.EraseItemsAsync`): the
-/// automatic segments of `ids` go and they leave every analysed list, in one
+/// automatic segments and records of `ids` go, in one
 /// transaction, so they are analysed afresh; user-provided segments stay
 /// (PR 1091). The cache goes with them when asked, and the segments a user
 /// deleted unless `eraseTombstones` is off; then they are republished.

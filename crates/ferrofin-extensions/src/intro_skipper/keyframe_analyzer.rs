@@ -1351,9 +1351,9 @@ mod tests {
     /// The analyzer through the task's credits pass: the keyframe analyzer by
     /// default (PR 907), the legacy one under `UseLegacyBlackFrameAnalyzer`.
     /// The pass stores each item's credits (adjusted), skips one whose
-    /// credits are the user's, and goes on past a failed scan, whose episode
-    /// is left unrecorded when nothing else found its credits (PR 948,
-    /// `c0ce71d`).
+    /// credits are the user's (and records it not: a user's mode is never
+    /// analysed), and goes on past a failed scan, whose episode is left
+    /// unrecorded when nothing else found its credits (PR 948, `c0ce71d`).
     #[rstest::rstest]
     #[case::keyframe(r#"{"CacheFingerprints":false}"#, false, 1)]
     #[case::keyframe_scan_failed(r#"{"CacheFingerprints":false}"#, true, 1)]
@@ -1423,25 +1423,18 @@ mod tests {
         let parsed: IntroSkipperConfig = serde_json::from_str(config).expect("config");
         let window_start =
             task.queue(&parsed, None).await.expect("queue")[0].1[1].credits_fingerprint_start;
-        let recorded = task
-            .actions
-            .season_states(crate::intro_skipper::tests::SEASON)
-            .await
-            .expect("states")
-            .remove(&Mode::Credits)
-            .expect("credits state")
-            .episode_ids;
+        let recorded = crate::intro_skipper::tests::recorded(&h, Mode::Credits);
         if page_scans == 0 {
             // The legacy analyzer's bisection finds no black here.
             assert_eq!(credits, None);
         } else if fail {
             assert_eq!(credits, None);
-            assert_eq!(recorded, std::collections::HashSet::from([ep_a]));
+            assert!(recorded.is_empty(), "{recorded:?}");
         } else {
             // The roll ends within the minimum of the window end, so it runs
             // to it, the episode's end.
             assert_eq!(credits, Some((window_start + 350.0, 1800.0)));
-            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded, std::collections::HashSet::from([ep_b]));
         }
     }
 

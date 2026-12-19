@@ -384,8 +384,9 @@ mod tests {
     use super::*;
     use crate::intro_skipper::scheduler::Status;
     use crate::intro_skipper::tests::{
-        EP_A, SEASON, SERIES, TWO_EPISODES, cache_files, harness, intros_of, wait_idle,
+        EP_A, EP_B, SEASON, SERIES, TWO_EPISODES, cache_files, harness, intros_of, wait_idle,
     };
+    use ferrofin_model::intro_skipper::AnalysisMode as Mode;
 
     /// `h.task` over a queue whose quiet period is `quiet`.
     fn with_quiet_period(task: &DetectSegmentsTask, quiet: Duration) -> DetectSegmentsTask {
@@ -541,8 +542,8 @@ mod tests {
         };
         let outcome = task.changed_items_pass(&HashSet::from([EP_A])).await;
         assert_eq!(outcome, Outcome::Held);
-        let states = task.actions.season_states(SEASON).await.expect("states");
-        assert!(states.is_empty(), "{states:?}");
+        let records = h.actions.records();
+        assert!(records.is_empty(), "{records:?}");
     }
 
     /// An episode with no season yet waits when no numbered sibling's season
@@ -626,8 +627,11 @@ mod tests {
             h.calls.load(Ordering::SeqCst) >= TWO_EPISODES.len(),
             "the host season was fingerprinted"
         );
-        let states = h.task.actions.season_states(SEASON).await.expect("states");
-        assert!(!states.is_empty(), "the host season ran");
+        let records = h.actions.records();
+        assert!(
+            records.contains_key(&(EP_A, Mode::Introduction)),
+            "the host season ran: {records:?}"
+        );
         assert!(
             h.task
                 .actions
@@ -771,9 +775,9 @@ mod tests {
             .filter(|line| line.contains(&SEASON.to_string()))
             .count();
         assert_eq!(failures, 2, "{}", logs.text());
-        let failed = task.actions.season_states(SEASON).await.expect("states");
-        assert!(failed.is_empty(), "nothing recorded: {failed:?}");
-        let analysed = task.actions.season_states(other).await.expect("states");
-        assert!(!analysed.is_empty(), "the other season went on");
+        let records = h.actions.records();
+        let of = |ids: [Uuid; 2]| records.keys().any(|(id, _)| ids.contains(id));
+        assert!(!of([EP_A, EP_B]), "nothing recorded: {records:?}");
+        assert!(of([b1, b2]), "the other season went on");
     }
 }

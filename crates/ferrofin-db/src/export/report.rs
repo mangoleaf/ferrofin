@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 25] = [
+const TABLE_NOTES: [(&str, &str); 26] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -15,6 +15,10 @@ const TABLE_NOTES: [(&str, &str); 25] = [
     (
         "FerrofinExternalIdentities",
         "the links from LDAP-Auth and Single Sign-On identities to users. LDAP-Auth's are written into its settings for Jellyfin's LDAP-Auth plugin (LdapUsers in plugins/configurations/LDAP-Auth.xml). Jellyfin does not know Single Sign-On's provider, so an account Single Sign-On created cannot sign in there until it has the default provider, which saving its profile page in Jellyfin's dashboard gives it; from then on it signs in with a password an administrator sets after saving (one set before is ignored), and with no other, an empty one included",
+    ),
+    (
+        "FerrofinIntroSkipperAnalyzedItems",
+        "which episodes Intro Skipper analysed, and under which settings; Jellyfin's Intro Skipper plugin analyses again",
     ),
     (
         "FerrofinIntroSkipperDisabledEpisodes",
@@ -34,7 +38,7 @@ const TABLE_NOTES: [(&str, &str); 25] = [
     ),
     (
         "FerrofinIntroSkipperSeasonStates",
-        "Intro Skipper's analysis state per season; Jellyfin's Intro Skipper plugin analyses again",
+        "Intro Skipper's analyzer actions and settled-season reanalysis per season; Jellyfin's Intro Skipper plugin analyses again",
     ),
     (
         "FerrofinIntroSkipperSegments",

@@ -72,30 +72,47 @@ pub struct StoredSegment {
     pub config_hash: String,
 }
 
-/// One mode's state for a season (`DbSeasonState`).
+/// One mode's state for a season (`DbSeasonState`): which episodes were
+/// analysed, and under what, is each episode's [`AnalysisRecord`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeasonState {
     /// The season's analyzer action for the mode.
     pub action: AnalyzerAction,
-    /// The episodes the mode has analysed (with or without a result).
-    pub episode_ids: HashSet<Uuid>,
-    /// The configuration hash they were analysed under.
-    pub config_hash: String,
-    /// The keep hash they were written or last confirmed under
-    /// (`ConfigHasher.Keep`): `None` until a pass writes or confirms one,
-    /// empty once a re-check request found it `None`.
-    pub keep_hash: Option<String>,
     /// The episodes the last settled-season reanalysis covered.
     pub settled_episode_ids: HashSet<Uuid>,
-    /// The media file version each analysed episode was recorded with while
-    /// the mode did not detect from subtitles (`AnalysisRecord.FileVersion`,
-    /// `RecordedFileVersion`).
-    pub file_versions: HashMap<Uuid, i64>,
-    /// The sidecar version (which carries the media file's) each analysed
-    /// episode was recorded with while the mode detected from subtitles. An
-    /// episode is in one of the two maps, or in neither when it was recorded
-    /// without a version.
-    pub subtitle_file_versions: HashMap<Uuid, i64>,
+}
+
+/// One item's analysis record of a mode (12.0's `AnalysisRecord`, a
+/// `DbAnalyzedItem` row): the item was analysed for the mode, with or without
+/// a result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnalysisRecord {
+    /// The configuration hash it was analysed under.
+    pub config_hash: String,
+    /// The file version it was analysed at (`RecordedFileVersion`): its media
+    /// file's, or while the mode detected from subtitles its sidecars' (which
+    /// carries the media file's); `None` makes no claim about the file.
+    pub file_version: Option<i64>,
+    /// The keep hash it was written or last confirmed under
+    /// (`ConfigHasher.Keep`): `None` until a pass writes or confirms one, or
+    /// after a restore re-armed it; empty once a re-check request found it
+    /// `None`.
+    pub keep_hash: Option<String>,
+}
+
+/// Records a pass found settled under another keep hash, or none, and that
+/// take `keep_hash` (12.0's `KeepConfirmation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepConfirmation {
+    /// Their mode.
+    pub mode: AnalysisMode,
+    /// The configuration hash they were judged under: a record rewritten
+    /// since keeps its own keep hash.
+    pub config_hash: String,
+    /// The keep hash they take.
+    pub keep_hash: String,
+    /// Their items.
+    pub item_ids: Vec<Uuid>,
 }
 
 /// A season's analysis overrides (`DbSeasonAnalysisOverride`, PR 994, PR 995,
@@ -653,9 +670,8 @@ pub trait IntroSkipperStore: Send + Sync {
     /// source and hash). A user's, which only tests store this way (the
     /// routes go through [`Self::change_segments`]), is written as the
     /// Timestamps route writes it ([`SegmentEdit::Timestamps`]: the mode's
-    /// other segments go), and a user's Credits drop the item from every
-    /// season's Preview analysed list, so the next pass derives its preview
-    /// from them (`1433a8d`).
+    /// other segments go), and a user's Credits drop the item's Preview
+    /// record, so the next pass derives its preview from them (`1433a8d`).
     async fn update_timestamp(&self, segment: StoredSegment) -> Result<bool, ServiceError> {
         let item_id = segment.item_id;
         if !segment.is_user_provided {
@@ -676,7 +692,7 @@ pub trait IntroSkipperStore: Send + Sync {
         let plan = |rows: &ItemRows| -> SegmentChange { plan_edit(rows, item_id, &edit).change };
         self.change_segments(item_id, &plan).await?;
         if segment.mode == AnalysisMode::Credits {
-            self.remove_episode_ids(None, Some(AnalysisMode::Preview), &[item_id])
+            self.clear_analysis(Some(AnalysisMode::Preview), &[item_id])
                 .await?;
         }
         Ok(true)
@@ -754,8 +770,8 @@ pub trait IntroSkipperStore: Send + Sync {
     /// user's segment goes for good; an analysed one is kept as a tombstone,
     /// which stops analysis from storing that range again
     /// ([`within_deleted_range`]) until an erase removes it (12.0's
-    /// `StageDelete`). Deleting Credits also drops the item from every
-    /// season's Preview analysed list, together (`1433a8d`).
+    /// `StageDelete`). Deleting Credits also drops the item's Preview
+    /// record, together (`1433a8d`).
     async fn delete_timestamp(
         &self,
         item_id: Uuid,
@@ -763,9 +779,9 @@ pub trait IntroSkipperStore: Send + Sync {
         range: Option<(f64, f64)>,
     ) -> Result<u64, ServiceError>;
 
-    /// Deletes every automatic segment of `mode`, on every item, and empties
-    /// the mode's analysed lists in every season, together, so the next pass
-    /// detects them again (12.0's `DeleteSegmentsByModeAsync`). The mode's
+    /// Deletes every automatic segment of `mode`, on every item, and every
+    /// record of the mode, together, so the next pass detects them again
+    /// (12.0's `DeleteSegmentsByModeAsync`). The mode's
     /// tombstones go too with `erase_tombstones`; kept, they go on refusing
     /// what a user deleted. User-provided segments stay; the items that keep
     /// one of `mode`, which settles the mode for them.
@@ -775,9 +791,10 @@ pub trait IntroSkipperStore: Send + Sync {
         erase_tombstones: bool,
     ) -> Result<Vec<Uuid>, ServiceError>;
 
-    /// Deletes every segment and tombstone of the items, user-provided
-    /// segments too: only for items the server no longer knows (12.0's
-    /// `ForgetItemsAsync`, the clean task); how many went.
+    /// Deletes every segment, tombstone and record of the items,
+    /// user-provided segments too: only for items the server no longer knows
+    /// (12.0's `ForgetItemsAsync`, the clean task); how many segments and
+    /// tombstones went.
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError>;
 
     /// The season's episodes excluded from media-segment output
@@ -800,7 +817,7 @@ pub trait IntroSkipperStore: Send + Sync {
         excluded: bool,
     ) -> Result<bool, ServiceError>;
 
-    /// Every item with a stored segment or tombstone.
+    /// Every item with a stored segment, tombstone or record.
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError>;
 
     /// The season's state per mode (modes never touched are absent).
@@ -809,67 +826,66 @@ pub trait IntroSkipperStore: Send + Sync {
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError>;
 
-    /// Records the episodes `mode` analysed and the configuration and keep
-    /// hashes they were analysed under, keeping the action
-    /// (`SetEpisodeIdsAsync`, `MarkItemsAnalyzedAsync`).
-    async fn set_episode_ids(
+    /// The items' analysis records, by item and mode; an item never analysed
+    /// for a mode has none (the records half of `GetSeasonQueueSnapshotAsync`).
+    async fn analysis_records(
         &self,
-        season_id: Uuid,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, AnalysisMode), AnalysisRecord>, ServiceError>;
+
+    /// Records `items` as analysed for `mode` under the configuration and
+    /// keep hashes, each with the file version it was analysed at, replacing
+    /// any record of the item and mode, in one transaction
+    /// (`MarkItemsAnalyzedAsync`).
+    async fn mark_analyzed(
+        &self,
         mode: AnalysisMode,
-        episode_ids: &[Uuid],
+        items: &[(Uuid, Option<i64>)],
         config_hash: &str,
         keep_hash: &str,
     ) -> Result<(), ServiceError>;
 
-    /// Replaces the season's `mode` state's file versions with `media` and
-    /// `sidecars` ([`SeasonState::file_versions`],
-    /// [`SeasonState::subtitle_file_versions`]): those of the episodes a pass
-    /// recorded (`MarkItemsAnalyzedAsync`'s `RecordedFileVersion`), written
-    /// after [`Self::set_episode_ids`], which creates the state, or the
-    /// stamps of `BackfillFileVersionsAsync`.
-    async fn set_file_versions(
+    /// Stamps each item's version on every record of it without one
+    /// (`BackfillFileVersionsAsync`): a record written before versions makes
+    /// no claim, and the stamp lets a later replacement of the file show.
+    async fn backfill_file_versions(
         &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        (media, sidecars): (&HashMap<Uuid, i64>, &HashMap<Uuid, i64>),
+        versions: &HashMap<Uuid, i64>,
     ) -> Result<(), ServiceError>;
 
-    /// Stores `keep_hash` on the season's `mode` state while it still holds
-    /// `config_hash`, the hash verification judged it under, so a state
-    /// rewritten in between keeps its own (`ConfirmKeepHashesAsync`).
-    async fn confirm_keep_hash(
+    /// Stores each confirmation's keep hash on its records that still carry
+    /// the configuration hash they were judged under, in one transaction
+    /// (`ConfirmKeepHashesAsync`); creates no record.
+    async fn confirm_keep_hashes(
         &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        config_hash: &str,
-        keep_hash: &str,
+        confirmations: &[KeepConfirmation],
     ) -> Result<(), ServiceError>;
 
     /// The current re-check request, empty when none was ever made
     /// (`GetAnalysisRecheckRequestAsync`).
     async fn analysis_recheck_request(&self) -> Result<String, ServiceError>;
 
-    /// Stores a new re-check request and gives every season state without a
-    /// keep hash an empty one, together (`RequestAnalysisRecheckAsync`): the
-    /// next pass over each season judges it by its configuration hash.
+    /// Stores a new re-check request and gives every record without a keep
+    /// hash an empty one, together (`RequestAnalysisRecheckAsync`): the next
+    /// pass over each season judges it by its configuration hash.
     async fn request_analysis_recheck(&self) -> Result<(), ServiceError>;
 
-    /// Drops `episode_ids` from the season's analysed lists — of `mode`, or of
-    /// every mode (`RemoveEpisodeIdAsync`, `ClearExcludedTimestampsAsync`);
-    /// every season when `season_id` is `None`.
-    async fn remove_episode_ids(
+    /// Deletes the items' records of `mode`, or of every mode, so the next
+    /// pass analyses them again (`ClearItemAnalysisCoreAsync`).
+    async fn clear_analysis(
         &self,
-        season_id: Option<Uuid>,
         mode: Option<AnalysisMode>,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
     ) -> Result<(), ServiceError>;
 
-    /// Empties the season's analysed lists, of `modes` or of every mode
-    /// (`EraseSeasonAsync`).
-    async fn clear_episode_ids(
+    /// Records the item as analysed for `mode` under `config_hash` (no file
+    /// version, no keep hash) unless it has a record of the mode
+    /// (`RestoreSegmentCoreAsync`'s re-arm: a record written since is newer).
+    async fn rearm_analysis(
         &self,
-        season_id: Uuid,
-        modes: Option<&[AnalysisMode]>,
+        item_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic segments of `mode`'s pass
@@ -885,15 +901,14 @@ pub trait IntroSkipperStore: Send + Sync {
         config_hash: &str,
     ) -> Result<u64, ServiceError>;
 
-    /// Re-stamps the items' automatic segments of `mode`'s pass
-    /// ([`belongs_to_pass`]) analysed under `previous_hash` with
-    /// `current_hash`, and with a season, that season's
-    /// `mode` state while it still holds `previous_hash`, together
-    /// (`UpgradeAnalysisHashAsync`): what the chapter source check keeps.
-    /// Nothing else changes.
-    async fn restamp_analysis(
+    /// Re-stamps the items' `mode` records still carrying `previous_hash`
+    /// with `current_hash`, and their automatic segments of `mode`'s pass
+    /// ([`belongs_to_pass`]) analysed under it, together
+    /// (`UpgradeAnalysisHashAsync`): what the chapter source check keeps. A
+    /// missing or rewritten record is left as it is, and so are its item's
+    /// segments.
+    async fn upgrade_analysis_hash(
         &self,
-        season_id: Option<Uuid>,
         mode: AnalysisMode,
         item_ids: &[Uuid],
         previous_hash: &str,
@@ -901,9 +916,9 @@ pub trait IntroSkipperStore: Send + Sync {
     ) -> Result<(), ServiceError>;
 
     /// Deletes the items' automatic Preview segments derived from the credits
-    /// and drops the items that had one from every season's Preview analysed
-    /// list, together (12.0's `ClearCreditsDerivedPreviewsAsync`): a season
-    /// that no longer derives previews. The items cleared.
+    /// and the Preview records of the items that had one, together (12.0's
+    /// `ClearCreditsDerivedPreviewsAsync`): a season that no longer derives
+    /// previews. The items cleared.
     async fn clear_derived_previews(&self, item_ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError>;
 
     /// Records that a settled-season reanalysis of `modes` covered
@@ -915,24 +930,24 @@ pub trait IntroSkipperStore: Send + Sync {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError>;
 
-    /// Deletes the items' automatic segments of `modes` and drops the items
-    /// from those modes' analysed lists, together (12.0's
-    /// `ResetItemsForReanalysisAsync`). An automatic segment beside a user's
-    /// of its mode stays, since analysis never takes that mode up again, and
-    /// so do the subtitle segments of `preserve_subtitle_modes`, standing
-    /// until the subtitle analyzer replaces or clears them. Only the items
-    /// that lost a segment are journaled.
-    async fn reset_season(
+    /// Deletes the items' automatic segments of `modes` and their records of
+    /// those modes, together (12.0's `ResetItemsForReanalysisAsync`). An
+    /// automatic segment beside a user's of its mode stays, since analysis
+    /// never takes that mode up again, and so do the subtitle segments of
+    /// `preserve_subtitle_modes`, standing until the subtitle analyzer
+    /// replaces or clears them, and every automatic segment of
+    /// `preserve_automatic_modes`, a fallback until its analyzer settles the
+    /// item. Only the items that lost a segment are journaled.
+    async fn reset_items(
         &self,
-        season_id: Uuid,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
         modes: &[AnalysisMode],
-        preserve_subtitle_modes: &[AnalysisMode],
+        (preserve_subtitle_modes, preserve_automatic_modes): (&[AnalysisMode], &[AnalysisMode]),
     ) -> Result<(), ServiceError>;
 
-    /// Deletes the items' automatic segments, and their tombstones with
-    /// `erase_tombstones`, and drops them from every season's analysed lists,
-    /// together, so the next pass analyses them again; user-provided segments
+    /// Deletes the items' automatic segments and records, and their
+    /// tombstones with `erase_tombstones`, together, so the next pass
+    /// analyses them again; user-provided segments
     /// stay (12.0's `EraseItemsAsync`: the season, movie and Clear Excluded
     /// erases and a rescan erase tombstones as asked, a changed file keeps
     /// them). With `journal_every_item` (the erases a user asks for), every
@@ -1098,16 +1113,6 @@ pub trait IntroSkipperAnalysis: Send + Sync {
     async fn is_known_season(&self, key: Uuid) -> Result<bool, ServiceError> {
         Ok(self.displayed_season(key).await?.is_some())
     }
-
-    /// The season (a movie's own id) the analysis takes `item_id` in
-    /// (`SeasonResolver.Place`): its own season, or for an in-season special
-    /// or an episode not attached to a season yet the season of its number.
-    /// `None` when no season the analysis takes holds it, and by default.
-    /// Upstream keeps an item's analysis records per item; here they are the
-    /// season's, so the segment routes reopen and re-arm the item there.
-    async fn analysis_season(&self, _item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
-        Ok(None)
-    }
 }
 
 fn _assert_object_safe_intro_skipper_analysis(_: &dyn IntroSkipperAnalysis) {}
@@ -1211,6 +1216,7 @@ impl IntroSkipperAnalysis for DetachedIntroSkipperAnalysis {
 #[derive(Debug, Default)]
 struct Memory {
     states: HashMap<(Uuid, AnalysisMode), SeasonState>,
+    records: HashMap<(Uuid, AnalysisMode), AnalysisRecord>,
     segments: Vec<StoredSegment>,
     tombstones: Vec<StoredSegment>,
     disabled: HashSet<(Uuid, Uuid)>,
@@ -1248,13 +1254,10 @@ impl Memory {
             .collect()
     }
 
-    /// Drops the items from every season's Preview analysed list.
+    /// Drops the items' Preview records.
     fn reopen_preview(&mut self, item_ids: &[Uuid]) {
-        for ((_, mode), state) in &mut self.states {
-            if *mode == AnalysisMode::Preview {
-                state.episode_ids.retain(|id| !item_ids.contains(id));
-            }
-        }
+        self.records
+            .retain(|(id, mode), _| *mode != AnalysisMode::Preview || !item_ids.contains(id));
     }
 }
 
@@ -1285,6 +1288,15 @@ impl InMemoryIntroSkipperStore {
         if let Ok(mut memory) = self.0.lock() {
             memory.read_only = read_only;
         }
+    }
+
+    /// Every analysis record, by item and mode — for tests reading what a
+    /// pass recorded.
+    #[must_use]
+    pub fn records(&self) -> HashMap<(Uuid, AnalysisMode), AnalysisRecord> {
+        self.0
+            .lock()
+            .map_or_else(|_| HashMap::new(), |memory| memory.records.clone())
     }
 
     /// Makes a rebuild meet a row it cannot read (or not), as a damaged table
@@ -1624,11 +1636,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         if erase_tombstones {
             memory.tombstones.retain(|t| t.mode != mode);
         }
-        for ((_, state_mode), state) in &mut memory.states {
-            if *state_mode == mode {
-                state.episode_ids.clear();
-            }
-        }
+        memory.records.retain(|(_, of), _| *of != mode);
         let mut kept: Vec<Uuid> = memory
             .segments
             .iter()
@@ -1645,6 +1653,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         let before = memory.segments.len() + memory.tombstones.len();
         memory.segments.retain(|s| !item_ids.contains(&s.item_id));
         memory.tombstones.retain(|t| !item_ids.contains(&t.item_id));
+        memory.records.retain(|(id, _), _| !item_ids.contains(id));
         memory.enqueue(item_ids.iter().copied());
         Ok((before - memory.segments.len() - memory.tombstones.len()) as u64)
     }
@@ -1693,6 +1702,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .iter()
             .chain(&memory.tombstones)
             .map(|s| s.item_id)
+            .chain(memory.records.keys().map(|(id, _)| *id))
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1757,46 +1767,63 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .collect())
     }
 
-    async fn set_episode_ids(
+    async fn analysis_records(
         &self,
-        season_id: Uuid,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, AnalysisMode), AnalysisRecord>, ServiceError> {
+        Ok(self
+            .lock()?
+            .records
+            .iter()
+            .filter(|((id, _), _)| item_ids.contains(id))
+            .map(|(key, record)| (*key, record.clone()))
+            .collect())
+    }
+
+    async fn mark_analyzed(
+        &self,
         mode: AnalysisMode,
-        episode_ids: &[Uuid],
+        items: &[(Uuid, Option<i64>)],
         config_hash: &str,
         keep_hash: &str,
     ) -> Result<(), ServiceError> {
         let mut memory = self.lock()?;
-        let state = memory.states.entry((season_id, mode)).or_default();
-        state.episode_ids = episode_ids.iter().copied().collect();
-        config_hash.clone_into(&mut state.config_hash);
-        state.keep_hash = Some(keep_hash.to_owned());
-        Ok(())
-    }
-
-    async fn set_file_versions(
-        &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        (media, sidecars): (&HashMap<Uuid, i64>, &HashMap<Uuid, i64>),
-    ) -> Result<(), ServiceError> {
-        if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode)) {
-            state.file_versions.clone_from(media);
-            state.subtitle_file_versions.clone_from(sidecars);
+        for &(id, file_version) in items {
+            let record = AnalysisRecord {
+                config_hash: config_hash.to_owned(),
+                file_version,
+                keep_hash: Some(keep_hash.to_owned()),
+            };
+            memory.records.insert((id, mode), record);
         }
         Ok(())
     }
 
-    async fn confirm_keep_hash(
+    async fn backfill_file_versions(
         &self,
-        season_id: Uuid,
-        mode: AnalysisMode,
-        config_hash: &str,
-        keep_hash: &str,
+        versions: &HashMap<Uuid, i64>,
     ) -> Result<(), ServiceError> {
-        if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode))
-            && state.config_hash == config_hash
-        {
-            state.keep_hash = Some(keep_hash.to_owned());
+        for ((id, _), record) in &mut self.lock()?.records {
+            if record.file_version.is_none() {
+                record.file_version = versions.get(id).copied();
+            }
+        }
+        Ok(())
+    }
+
+    async fn confirm_keep_hashes(
+        &self,
+        confirmations: &[KeepConfirmation],
+    ) -> Result<(), ServiceError> {
+        let mut memory = self.lock()?;
+        for confirmation in confirmations {
+            for id in &confirmation.item_ids {
+                if let Some(record) = memory.records.get_mut(&(*id, confirmation.mode))
+                    && record.config_hash == confirmation.config_hash
+                {
+                    record.keep_hash = Some(confirmation.keep_hash.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -1808,36 +1835,36 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
     async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
         let mut memory = self.lock()?;
         memory.recheck_request = Uuid::new_v4().simple().to_string();
-        for state in memory.states.values_mut() {
-            state.keep_hash.get_or_insert_default();
+        for record in memory.records.values_mut() {
+            record.keep_hash.get_or_insert_default();
         }
         Ok(())
     }
 
-    async fn remove_episode_ids(
+    async fn clear_analysis(
         &self,
-        season_id: Option<Uuid>,
         mode: Option<AnalysisMode>,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
-        for ((season, state_mode), state) in &mut self.lock()?.states {
-            if season_id.is_none_or(|s| s == *season) && mode.is_none_or(|m| m == *state_mode) {
-                state.episode_ids.retain(|id| !episode_ids.contains(id));
-            }
-        }
+        self.lock()?
+            .records
+            .retain(|(id, of), _| !item_ids.contains(id) || mode.is_some_and(|m| m != *of));
         Ok(())
     }
 
-    async fn clear_episode_ids(
+    async fn rearm_analysis(
         &self,
-        season_id: Uuid,
-        modes: Option<&[AnalysisMode]>,
+        item_id: Uuid,
+        mode: AnalysisMode,
+        config_hash: &str,
     ) -> Result<(), ServiceError> {
-        for ((season, mode), state) in &mut self.lock()?.states {
-            if *season == season_id && modes.is_none_or(|m| m.contains(mode)) {
-                state.episode_ids.clear();
-            }
-        }
+        self.lock()?
+            .records
+            .entry((item_id, mode))
+            .or_insert_with(|| AnalysisRecord {
+                config_hash: config_hash.to_owned(),
+                ..AnalysisRecord::default()
+            });
         Ok(())
     }
 
@@ -1890,17 +1917,27 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(cleared)
     }
 
-    async fn restamp_analysis(
+    async fn upgrade_analysis_hash(
         &self,
-        season_id: Option<Uuid>,
         mode: AnalysisMode,
         item_ids: &[Uuid],
         previous_hash: &str,
         current_hash: &str,
     ) -> Result<(), ServiceError> {
-        let mut memory = self.lock()?;
+        if previous_hash.is_empty() || previous_hash == current_hash {
+            return Ok(());
+        }
+        let memory = &mut *self.lock()?;
+        let completed: Vec<Uuid> = (item_ids.iter().copied())
+            .filter(|id| {
+                memory
+                    .records
+                    .get(&(*id, mode))
+                    .is_some_and(|r| r.config_hash == previous_hash)
+            })
+            .collect();
         for segment in &mut memory.segments {
-            if item_ids.contains(&segment.item_id)
+            if completed.contains(&segment.item_id)
                 && belongs_to_pass(mode, segment)
                 && !segment.is_user_provided
                 && segment.config_hash == previous_hash
@@ -1908,10 +1945,10 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
                 current_hash.clone_into(&mut segment.config_hash);
             }
         }
-        if let Some(state) = season_id.and_then(|id| memory.states.get_mut(&(id, mode)))
-            && state.config_hash == previous_hash
-        {
-            current_hash.clone_into(&mut state.config_hash);
+        for id in completed {
+            if let Some(record) = memory.records.get_mut(&(id, mode)) {
+                current_hash.clone_into(&mut record.config_hash);
+            }
         }
         Ok(())
     }
@@ -1933,14 +1970,13 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         Ok(())
     }
 
-    async fn reset_season(
+    async fn reset_items(
         &self,
-        season_id: Uuid,
-        episode_ids: &[Uuid],
+        item_ids: &[Uuid],
         modes: &[AnalysisMode],
-        preserve_subtitle_modes: &[AnalysisMode],
+        (preserve_subtitle_modes, preserve_automatic_modes): (&[AnalysisMode], &[AnalysisMode]),
     ) -> Result<(), ServiceError> {
-        if episode_ids.is_empty() || modes.is_empty() {
+        if item_ids.is_empty() || modes.is_empty() {
             return Ok(());
         }
         let mut memory = self.lock()?;
@@ -1952,23 +1988,21 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .collect();
         let mut reset = Vec::new();
         memory.segments.retain(|s| {
-            let gone = episode_ids.contains(&s.item_id)
-                && modes.contains(&s.mode)
-                && !s.is_user_provided
-                && !users.contains(&(s.item_id, s.mode))
-                && !(s.source == SegmentSource::Subtitle
+            let kept = s.is_user_provided
+                || users.contains(&(s.item_id, s.mode))
+                || preserve_automatic_modes.contains(&s.mode)
+                || (s.source == SegmentSource::Subtitle
                     && preserve_subtitle_modes.contains(&s.mode));
+            let gone = item_ids.contains(&s.item_id) && modes.contains(&s.mode) && !kept;
             if gone {
                 reset.push(s.item_id);
             }
             !gone
         });
         memory.enqueue(reset);
-        for ((season, mode), state) in &mut memory.states {
-            if *season == season_id && modes.contains(mode) {
-                state.episode_ids.retain(|id| !episode_ids.contains(id));
-            }
-        }
+        memory
+            .records
+            .retain(|(id, mode), _| !item_ids.contains(id) || !modes.contains(mode));
         Ok(())
     }
 
@@ -1998,9 +2032,7 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             memory.tombstones.retain(|t| !item_ids.contains(&t.item_id));
         }
         let removed = (before - memory.segments.len() - memory.tombstones.len()) as u64;
-        for state in memory.states.values_mut() {
-            state.episode_ids.retain(|id| !item_ids.contains(id));
-        }
+        memory.records.retain(|(id, _), _| !item_ids.contains(id));
         memory.enqueue(held);
         Ok(removed)
     }
@@ -2635,9 +2667,9 @@ mod tests {
                 .unwrap(),
             0
         );
-        // A mode erase keeps user input and reopens the mode's lists.
+        // A mode erase keeps user input and deletes the mode's records.
         store
-            .set_episode_ids(season, AnalysisMode::Credits, &[item], "h", "K")
+            .mark_analyzed(AnalysisMode::Credits, &[(item, None)], "h", "K")
             .await
             .unwrap();
         let kept = store
@@ -2653,8 +2685,7 @@ mod tests {
             [item]
         );
         assert_eq!(store.segments(item).await.unwrap().len(), 1);
-        let states = store.season_states(season).await.unwrap();
-        let listed = &states[&AnalysisMode::Credits].episode_ids;
-        assert!(listed.is_empty(), "{listed:?}");
+        let records = store.analysis_records(&[item]).await.unwrap();
+        assert!(records.is_empty(), "{records:?}");
     }
 }

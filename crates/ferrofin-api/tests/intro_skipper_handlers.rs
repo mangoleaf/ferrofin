@@ -515,17 +515,6 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn displayed_season(&self, key: Uuid) -> Result<Option<DisplayedSeason>, ServiceError> {
         Ok(self.displayed.lock().unwrap().get(&key).cloned())
     }
-
-    /// The season whose analysed episodes hold the item.
-    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
-        Ok(self
-            .displayed
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, season)| season.episodes.contains(&item_id))
-            .map(|(key, _)| *key))
-    }
 }
 
 /// `ExcludedTimestamps/Clear` answers the dashboard's PascalCase counts.
@@ -1160,11 +1149,11 @@ fn with_episodes(episodes: [Uuid; 2]) -> (AppState, Arc<MemSegments>, Uuid, Uuid
     (app, seg, series, season, episodes, movie)
 }
 
-/// The segment routes keep an item's analysis state in the season the
-/// analysis takes it in: a change to an in-season special, stored under its
-/// Specials season, reopens and re-arms it in its host season's list.
+/// The segment routes reopen and re-arm the item's own record, wherever its
+/// season: a change to an in-season special, stored under its Specials
+/// season, touches only its record, as 12.0 keys records by item.
 #[tokio::test]
-async fn a_hosted_specials_change_reopens_its_host_season() {
+async fn a_hosted_specials_change_reopens_its_own_record() {
     use ferrofin_model::data::BaseItemKind;
     let (series, host, specials, special, sibling) = (
         Uuid::from_u128(0x80),
@@ -1209,14 +1198,16 @@ async fn a_hosted_specials_change_reopens_its_host_season() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(host, Mode::Introduction, &[special, sibling], "h", "K")
+        .mark_analyzed(
+            Mode::Introduction,
+            &unversioned(&[special, sibling]),
+            "h",
+            "K",
+        )
         .await
         .unwrap();
-    let listed = || async {
-        app.intro_skipper.season_states(host).await.unwrap()[&Mode::Introduction]
-            .episode_ids
-            .clone()
-    };
+    let both = [special, sibling];
+    let listed = || recorded(app.intro_skipper.as_ref(), Mode::Introduction, &both);
     let (status, body) = send(
         app.clone(),
         "GET",
@@ -1236,14 +1227,23 @@ async fn a_hosted_specials_change_reopens_its_host_season() {
         listed().await,
         std::collections::HashSet::from([special, sibling])
     );
-    assert!(
-        app.intro_skipper
-            .season_states(specials)
-            .await
-            .unwrap()
-            .is_empty(),
-        "nothing kept under the special's Specials season"
-    );
+}
+
+/// Which of `ids` have a record of `mode` (`AnalyzedItems`).
+async fn recorded(
+    store: &dyn ferrofin_traits::intro_skipper::IntroSkipperStore,
+    mode: Mode,
+    ids: &[Uuid],
+) -> std::collections::HashSet<Uuid> {
+    (store.analysis_records(ids).await.unwrap().into_keys())
+        .filter(|(_, of)| *of == mode)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// `ids` recorded without a file version.
+fn unversioned(ids: &[Uuid]) -> Vec<(Uuid, Option<i64>)> {
+    ids.iter().map(|id| (*id, None)).collect()
 }
 
 /// The plugin's published rows of `item`, as `(type, start ticks)`.
@@ -1279,7 +1279,7 @@ async fn user_segments_survive_disabling_and_erases() {
         app.intro_skipper.update_timestamp(segment).await.unwrap();
     }
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .mark_analyzed(Mode::Introduction, &unversioned(&[a, b]), "h", "K")
         .await
         .unwrap();
 
@@ -1314,9 +1314,10 @@ async fn user_segments_survive_disabling_and_erases() {
         [(MediaSegmentType::Intro, 0)],
         "the kept segment is published again"
     );
-    let analysed = app.intro_skipper.season_states(season).await.unwrap();
     assert!(
-        analysed[&Mode::Introduction].episode_ids.is_empty(),
+        recorded(app.intro_skipper.as_ref(), Mode::Introduction, &[a, b])
+            .await
+            .is_empty(),
         "the erased mode is analysed again"
     );
 
@@ -1352,7 +1353,7 @@ async fn user_segments_survive_disabling_and_erases() {
 
 /// B17 (12.0's tombstones, `1390a29`): the editor's delete of an analysed
 /// segment keeps a tombstone, so analysis does not store that range again,
-/// and takes the episode out of the mode's analysed list; an erase with
+/// and drops the episode's record of the mode; an erase with
 /// `eraseTombstones=false` keeps it refusing, the default erase lets the
 /// range be found again.
 #[tokio::test]
@@ -1363,7 +1364,7 @@ async fn a_deleted_analysed_segment_stays_deleted_until_an_erase() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .mark_analyzed(Mode::Introduction, &unversioned(&[a, b]), "h", "K")
         .await
         .unwrap();
     ferrofin_traits::intro_skipper::refresh(app.intro_skipper.as_ref(), seg.as_ref(), a)
@@ -1383,7 +1384,7 @@ async fn a_deleted_analysed_segment_stays_deleted_until_an_erase() {
     let left = app.intro_skipper.segments(a).await.unwrap();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(
-        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        recorded(app.intro_skipper.as_ref(), Mode::Introduction, &[a, b]).await,
         std::collections::HashSet::from([b])
     );
 
@@ -1705,6 +1706,20 @@ async fn required_and_non_nullable_query_members_reach_the_binder() {
             "",
             serde_json::json!({ "mode": [not_valid("Nope")], "eraseCache": [invalid(" ")] }),
         ),
+        // `EnumTypeModelBinder` refuses a number no `AnalysisMode` has (gl-2177),
+        // beside the other members' complaints, quoting every value of the key.
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=99&MODE=1&eraseCache=x".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("99,1")], "eraseCache": [not_valid("x")] }),
+        ),
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=5".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("5")] }),
+        ),
         (
             "POST",
             "/Intros/RebuildDatabase?forceCleanOnBackupFailure=%20".to_owned(),
@@ -1773,7 +1788,7 @@ async fn required_and_non_nullable_query_members_reach_the_binder() {
 /// analysis stay.
 #[tokio::test]
 async fn deleting_another_providers_segment_keeps_the_plugins() {
-    let (app, seg, _, season, [item, _], _) = with_season();
+    let (app, seg, _, _, [item, _], _) = with_season();
     let row = |id: u128| MediaSegmentDto {
         id: Uuid::from_u128(id),
         item_id: item,
@@ -1790,7 +1805,7 @@ async fn deleting_another_providers_segment_keeps_the_plugins() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[item], "h", "K")
+        .mark_analyzed(Mode::Introduction, &unversioned(&[item]), "h", "K")
         .await
         .unwrap();
     let (status, _) = send(
@@ -1808,7 +1823,7 @@ async fn deleting_another_providers_segment_keeps_the_plugins() {
     assert_eq!(seg.rows.lock().unwrap().len(), 1, "the other row went");
     assert_eq!(app.intro_skipper.segments(item).await.unwrap().len(), 1);
     assert_eq!(
-        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        recorded(app.intro_skipper.as_ref(), Mode::Introduction, &[item]).await,
         std::collections::HashSet::from([item])
     );
 }
@@ -2215,7 +2230,7 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .mark_analyzed(Mode::Introduction, &unversioned(&[a, b]), "h", "K")
         .await
         .unwrap();
     let get = |uri: String| {
@@ -2372,13 +2387,10 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
     // Restore brings the analysed Introduction back with its source, and
     // counts the item analysed again under the hash it carried; a second
     // restore, or one of a live segment, finds nothing.
-    let listed = || async {
-        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction]
-            .episode_ids
-            .clone()
-    };
+    let both = [a, b];
+    let listed = || recorded(app.intro_skipper.as_ref(), Mode::Introduction, &both);
     app.intro_skipper
-        .remove_episode_ids(Some(season), Some(Mode::Introduction), &[a])
+        .clear_analysis(Some(Mode::Introduction), &[a])
         .await
         .unwrap();
     let restore = format!("/Episode/{a}/Segments/{intro}/Restore");
@@ -2389,11 +2401,12 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
     assert_eq!(restored["Suppressed"], false);
     assert_eq!(restored["Id"], intro.as_str());
     assert_eq!(listed().await, std::collections::HashSet::from([a, b]));
-    let rearmed = &app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction];
+    let rearmed =
+        &app.intro_skipper.analysis_records(&[a]).await.unwrap()[&(a, Mode::Introduction)];
     assert_eq!(
         (rearmed.config_hash.as_str(), rearmed.keep_hash.as_deref()),
-        ("h", Some("K")),
-        "the re-arm keeps the season's hashes"
+        ("h", None),
+        "re-armed under the segment's hash, without a keep hash"
     );
     for uri in [
         restore.clone(),
@@ -2486,7 +2499,7 @@ async fn the_editor_image_is_replaced_under_its_revision() {
         .await
         .unwrap();
     app.intro_skipper
-        .set_episode_ids(season, Mode::Credits, &[a, b], "h", "K")
+        .mark_analyzed(Mode::Credits, &unversioned(&[a, b]), "h", "K")
         .await
         .unwrap();
     app.intro_skipper
@@ -2619,7 +2632,7 @@ async fn the_editor_image_is_replaced_under_its_revision() {
         .collect();
     assert_eq!(tombstones, [("Credits".into(), 50.0.into())]);
     assert_eq!(
-        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Credits].episode_ids,
+        recorded(app.intro_skipper.as_ref(), Mode::Credits, &[a, b]).await,
         std::collections::HashSet::from([b]),
         "the image reopens the item"
     );
@@ -3113,7 +3126,7 @@ fn all_published(seg: &MemSegments, item: Uuid) -> Vec<(MediaSegmentType, i64, i
 /// `NotFound()` too (`ExternalItemMismatch`), and stays.
 #[tokio::test]
 async fn an_editor_delete_of_nothing_answers_not_found_and_changes_nothing() {
-    let (app, seg, _, season, [a, b], _) = with_season();
+    let (app, seg, _, _, [a, b], _) = with_season();
     seed(
         &app,
         a,
@@ -3126,7 +3139,7 @@ async fn an_editor_delete_of_nothing_answers_not_found_and_changes_nothing() {
     .await;
     seed(&app, b, vec![analysed(b, Mode::Introduction, 10.0, 60.0)]).await;
     app.intro_skipper
-        .set_episode_ids(season, Mode::Introduction, &[a, b], "h", "K")
+        .mark_analyzed(Mode::Introduction, &unversioned(&[a, b]), "h", "K")
         .await
         .unwrap();
     for item in [a, b] {
@@ -3167,7 +3180,7 @@ async fn an_editor_delete_of_nothing_answers_not_found_and_changes_nothing() {
         );
     }
     assert_eq!(
-        app.intro_skipper.season_states(season).await.unwrap()[&Mode::Introduction].episode_ids,
+        recorded(app.intro_skipper.as_ref(), Mode::Introduction, &[a, b]).await,
         std::collections::HashSet::from([a, b])
     );
 }
@@ -3186,7 +3199,7 @@ async fn an_editor_delete_of_another_type_is_refused(
     #[case] existing: MediaSegmentType,
     #[case] named: &str,
 ) {
-    let (app, seg, _, season, [a, _], _) = with_season();
+    let (app, seg, _, _, [a, _], _) = with_season();
     for segment in [
         analysed(a, Mode::Introduction, 100.0, 160.0),
         analysed(a, Mode::Credits, 1200.0, 1260.0),
@@ -3195,7 +3208,7 @@ async fn an_editor_delete_of_another_type_is_refused(
     }
     for mode in [Mode::Introduction, Mode::Credits] {
         app.intro_skipper
-            .set_episode_ids(season, mode, &[a], "h", "K")
+            .mark_analyzed(mode, &unversioned(&[a]), "h", "K")
             .await
             .unwrap();
     }
@@ -3234,10 +3247,9 @@ async fn an_editor_delete_of_another_type_is_refused(
         ),
         before
     );
-    let states = app.intro_skipper.season_states(season).await.unwrap();
     for mode in [Mode::Introduction, Mode::Credits] {
         assert_eq!(
-            states[&mode].episode_ids,
+            recorded(app.intro_skipper.as_ref(), mode, &[a]).await,
             std::collections::HashSet::from([a]),
             "{mode:?}"
         );
