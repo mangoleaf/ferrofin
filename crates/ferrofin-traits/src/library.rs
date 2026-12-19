@@ -438,7 +438,10 @@ pub trait LibraryManager: Send + Sync {
     /// the rating, unrated and blocked-tag rules with no allowed-tags, folder
     /// or library access check. The DTO service filters a page's cast through
     /// it, as `AttachPeople` does with `Person.IsVisible(user)`, which always
-    /// skips the allowed-tags check. The default applies the stricter
+    /// skips the allowed-tags check. For a user none of those rules applies to
+    /// (no blocked tag, rating limit or blocked unrated category) an
+    /// implementation may return `ids` unread, so an id naming no item is
+    /// dropped only when a rule applies. The default applies the stricter
     /// standalone check ([`Self::get_visible_item_ids`]), so an
     /// implementation that does not override it never shows a person the user
     /// may not see.

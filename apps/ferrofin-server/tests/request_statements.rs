@@ -71,6 +71,11 @@
 //!   over the member rows the listing read, as upstream's `IsVisible` runs
 //!   over the `GetManageableItems()` it holds, so no member row is read again
 //!   by id; the playlist's `ItemIds` come from its links, with no member row.
+//! - A movie page with `People`, as users with and without parental limits
+//!   (gl-2182). Only a blocked tag or a rating limit can hide a person
+//!   (`Person.IsVisible`), so for a user with neither, asking for `People`
+//!   reads no person's row; with either, the rows are read and the person
+//!   carrying the tag or the rating leaves the credits.
 
 use std::sync::Mutex;
 
@@ -127,6 +132,9 @@ const UNSCOPED_SPAN: &str = "gl1283_unscoped_listing_request";
 /// The span the recorded playlist reads run in.
 const PLAYLIST_SPAN: &str = "gl1492_playlist_read";
 
+/// The span the recorded pages with and without credits run in.
+const PEOPLE_SPAN: &str = "gl2182_people_request";
+
 /// The statements recorded inside each test's span, in order, tagged with the
 /// span: `cargo test` runs a binary's tests on threads of one process.
 static STATEMENTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -158,6 +166,7 @@ where
                     SERIES_PROVIDERS_SPAN,
                     UNSCOPED_SPAN,
                     PLAYLIST_SPAN,
+                    PEOPLE_SPAN,
                 ]
                 .into_iter()
                 .find(|name| span.name() == *name)
@@ -1760,4 +1769,169 @@ async fn a_playlist_read_reads_its_member_rows_once() {
     );
     assert_eq!(member_rows(&statements), 0, "{statements:#?}");
     assert_eq!(rows_by_id(&statements), 0, "{statements:#?}");
+}
+
+/// A movie page's credits for users with and without parental limits
+/// (gl-2182). Upstream's `AttachPeople` keeps the persons `IsVisible(user)`
+/// passes, and for a person that is `IsParentalAllowed` with the allowed tags
+/// skipped: an unrated person is never blocked (`IItemByName`), so only a
+/// blocked tag or a rating above the user's limit hides one. For a user with
+/// neither, asking for `People` reads no whole `BaseItems` row the page did
+/// not read already; a user with a blocked tag one person carries, or a limit
+/// below another's rating, still has the rows read and loses that person.
+#[tokio::test]
+async fn a_page_s_credits_read_no_person_row_without_a_parental_limit() {
+    record_statements();
+    let harness = boot(&["Heat (1995)/Heat (1995).mkv"]).await;
+    std::fs::write(
+        std::path::Path::new(&harness.movies_dir).join("Heat (1995)/movie.nfo"),
+        "<movie><title>Heat</title>\
+         <actor><name>Ada</name><type>Actor</type></actor>\
+         <actor><name>Ben</name><type>Actor</type></actor>\
+         <actor><name>Cy</name><type>Actor</type></actor></movie>",
+    )
+    .expect("nfo");
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let page = |user_id: &str, people: bool| {
+        format!(
+            "/Items?userId={user_id}&recursive=true&includeItemTypes=Movie{}",
+            if people { "&fields=People" } else { "" }
+        )
+    };
+    let (status, films) = send(&router, &admin, "GET", &page(&admin_id, true), None).await;
+    assert_eq!(status, StatusCode::OK, "films: {films}");
+    let person = |name: &str| {
+        films["Items"][0]["People"]
+            .as_array()
+            .expect("People")
+            .iter()
+            .find(|p| p["Name"] == name)
+            .and_then(|p| p["Id"].as_str())
+            .unwrap_or_else(|| panic!("{name} credited: {films}"))
+            .to_owned()
+    };
+
+    // Ben carries a tag, Cy a rating above PG-13's.
+    for (name, field, value) in [
+        ("Ben", "Tags", serde_json::json!(["Private"])),
+        ("Cy", "OfficialRating", serde_json::json!("R")),
+    ] {
+        edit_item(&router, &admin, &admin_id, &person(name), (field, value)).await;
+    }
+
+    let users = [
+        (admin.clone(), admin_id.clone(), &["Ada", "Ben", "Cy"][..]),
+        {
+            let blocked = ("BlockedTags", serde_json::json!(["private"]));
+            let (header, id) = limited_user(&router, &admin, "tagged", blocked).await;
+            (header, id, &["Ada", "Cy"][..])
+        },
+        {
+            let limit = ("MaxParentalRating", serde_json::json!(13));
+            let (header, id) = limited_user(&router, &admin, "rated", limit).await;
+            (header, id, &["Ada", "Ben"][..])
+        },
+    ];
+
+    // Whole `BaseItems` rows: `retrieve_items`' and the hierarchy walk's.
+    let row_reads = |statements: &[String]| {
+        statements
+            .iter()
+            .filter(|s| s.contains(r#"SELECT * FROM "BaseItems""#))
+            .count()
+    };
+    for (header, user_id, expected) in users {
+        let mut reads = Vec::new();
+        for people in [false, true] {
+            let uri = page(&user_id, people);
+            // Warm: the policy and library caches the recorded read finds.
+            let (status, body) = send(&router, &header, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            clear_statements(PEOPLE_SPAN);
+            let (status, body) = send(&router, &header, "GET", &uri, None)
+                .instrument(tracing::info_span!(PEOPLE_SPAN))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let statements = statements_in(PEOPLE_SPAN);
+            reads.push((row_reads(&statements), statements));
+            if people {
+                let names: Vec<_> = body["Items"][0]["People"]
+                    .as_array()
+                    .expect("People")
+                    .iter()
+                    .map(|p| p["Name"].as_str().expect("Name"))
+                    .collect();
+                assert_eq!(names, expected, "{uri}: {body}");
+            }
+        }
+        let [(without, _), (with, statements)] = <[_; 2]>::try_from(reads).expect("two reads");
+        if expected.len() == 3 {
+            assert_eq!(
+                with, without,
+                "no limit: the credits read no person row: {statements:#?}"
+            );
+        } else {
+            assert!(
+                with > without,
+                "a limit: the credits' rows are read: {statements:#?}"
+            );
+        }
+    }
+}
+
+/// Sets the member `edit.0` of item `id`'s DTO to `edit.1` through
+/// `POST /Items/{id}`, as the administrator `admin`.
+async fn edit_item(
+    router: &axum::Router,
+    admin: &str,
+    admin_id: &str,
+    id: &str,
+    edit: (&str, serde_json::Value),
+) {
+    let (status, mut dto) = send(
+        router,
+        admin,
+        "GET",
+        &format!("/Users/{admin_id}/Items/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{id}: {dto}");
+    dto[edit.0] = edit.1;
+    let (status, body) = send(router, admin, "POST", &format!("/Items/{id}"), Some(dto)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{id} updated: {body}");
+}
+
+/// Creates `name` with the policy member `limit.0` set to `limit.1`, through
+/// the admin's `admin` header, and signs it in; returns its authorization
+/// header and id.
+async fn limited_user(
+    router: &axum::Router,
+    admin: &str,
+    name: &str,
+    limit: (&str, serde_json::Value),
+) -> (String, String) {
+    let (status, created) = send(
+        router,
+        admin,
+        "POST",
+        "/Users/New",
+        Some(serde_json::json!({ "Name": name, "Password": "limited-pw" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{name} created: {created}");
+    let user_id = created["Id"].as_str().expect("user id");
+    let mut policy = created["Policy"].clone();
+    policy[limit.0] = limit.1;
+    let (status, body) = send(
+        router,
+        admin,
+        "POST",
+        &format!("/Users/{user_id}/Policy"),
+        Some(policy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{name}'s policy: {body}");
+    sign_in(router, name, "limited-pw", &format!("rig-{name}")).await
 }
