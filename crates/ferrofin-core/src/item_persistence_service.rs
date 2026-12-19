@@ -5999,7 +5999,7 @@ async fn move_one(
         return Ok(false);
     }
     // Only an episode or a movie (or what becomes one) is named in a
-    // season's analysed lists.
+    // season's settled list.
     let listed = crate::intro_skipper_repository::listable_type(old_type)
         || crate::intro_skipper_repository::listable_type(&m.type_name);
     // Rows without a foreign key can outlive an item an older scan pruned:

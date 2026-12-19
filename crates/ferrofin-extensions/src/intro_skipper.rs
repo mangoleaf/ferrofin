@@ -463,10 +463,6 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
         queue::is_known_key(self.library.as_ref(), &folders, key).await
     }
 
-    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
-        DetectSegmentsTask::analysis_season(self, item_id).await
-    }
-
     async fn legacy_preview_from_credits_end(&self, season_id: Uuid) -> bool {
         self.legacy_preview_from_credits_end(season_id).await
     }
@@ -499,7 +495,7 @@ impl IntroSkipperAnalysis for DetectSegmentsTask {
             return Ok(intro_store::ExcludedClear::default());
         }
         // 12.0's `EraseItemsAsync`: automatic segments only (PR 1091), and
-        // out of every season's analysed lists, together.
+        // every record of the items, together.
         let removed_segments = self
             .actions
             .forget_items(&ids, erase_tombstones, true)
@@ -1212,18 +1208,6 @@ impl DetectSegmentsTask {
         queue::build(self.library.as_ref(), &folders, config, true, scope).await
     }
 
-    /// The season `item_id` is analysed in: the key of the season holding it
-    /// in a queue scoped by it (`SeasonsInScope`), so a hosted special's host
-    /// season; `None` when no season the analysis takes holds it.
-    async fn analysis_season(&self, item_id: Uuid) -> Result<Option<Uuid>, ServiceError> {
-        let config = self.load_config().await;
-        let queue = self.queue(&config, Some(&HashSet::from([item_id]))).await?;
-        Ok(queue
-            .into_iter()
-            .find(|(_, entries)| entries.iter().any(|e| e.episode_id == item_id))
-            .map(|(key, _)| key))
-    }
-
     /// `SeasonResolver.ResolveDisplayed` ([`queue::displayed`]), with the
     /// server's `DisplaySpecialsWithinSeasons` (Jellyfin's default, on, when
     /// the server configuration cannot be read).
@@ -1647,7 +1631,7 @@ impl DetectSegmentsTask {
 
     /// Forgets what was detected in an item's old file, so the next pass
     /// analyses the new one: its detection caches, then its detected segments
-    /// and its place in the analysed lists; segments a user entered stay.
+    /// and records; segments a user entered stay.
     /// Only a changed file's prune runs it (the provider's cleanup), and a
     /// season's analysis that was working on the item when it ran, once more
     /// after storing its results ([`Self::forget_changed`]).
@@ -2294,7 +2278,9 @@ mod tests {
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
     use ferrofin_traits::intro_skipper::IntroSkipperStore as _;
-    use ferrofin_traits::intro_skipper::{SeasonOverrides, SeasonState, StoredSegment};
+    use ferrofin_traits::intro_skipper::{
+        AnalysisRecord, SeasonOverrides, SeasonState, StoredSegment,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -2439,7 +2425,7 @@ mod tests {
     pub(super) struct Harness {
         pub(super) task: DetectSegmentsTask,
         pub(super) segments: Arc<dyn MediaSegmentManager>,
-        actions: Arc<ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore>,
+        pub(super) actions: Arc<ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore>,
         pub(super) calls: Arc<AtomicUsize>,
         pub(super) persistence: Arc<ferrofin_core::FerrofinItemPersistenceService>,
         pub(super) cache: tempfile::TempDir,
@@ -3684,37 +3670,6 @@ mod tests {
         );
     }
 
-    /// The season an item is analysed in, where the segment routes keep its
-    /// analysis state (`analysis_season`): an in-season special's host
-    /// season, an episode's own, and none for an item the analysis does not
-    /// take.
-    #[tokio::test]
-    async fn an_item_is_analysed_in_its_resolved_season() {
-        let id = Uuid::from_u128;
-        let (season, specials) = (id(0xA1), id(0xA3));
-        let (episode, special) = (id(0xB1), id(0xB3));
-        let (_p, library) = seed_show(&[
-            season_row(season, 1),
-            season_row(specials, 0),
-            episode_row(episode, Some(season), Some(1), 1),
-            special_row(special, specials, 1, Some(1)),
-        ])
-        .await;
-        let h = harness(&TWO_EPISODES, true, "{}", false).await;
-        let task = DetectSegmentsTask {
-            library: Arc::new(library),
-            virtual_folders: Arc::new(MediaLibrary("/media".to_owned())),
-            ..h.task.clone()
-        };
-        let analysed_in = |item| {
-            let task = task.clone();
-            async move { task.analysis_season(item).await.expect("resolved") }
-        };
-        assert_eq!(analysed_in(special).await, Some(season));
-        assert_eq!(analysed_in(episode).await, Some(season));
-        assert_eq!(analysed_in(id(0xFF)).await, None);
-    }
-
     /// Only an episode the analysis keeps seeds the season its number
     /// resolves to: not an unprobed one, nor an excluded one, so a special
     /// airing in a season of those stays in Specials, numbered 0
@@ -4312,9 +4267,9 @@ mod tests {
             .await
             .expect("delete");
         h.actions
-            .remove_episode_ids(Some(SEASON), Some(WireMode::Preview), &[EP_A])
+            .clear_analysis(Some(WireMode::Preview), &[EP_A])
             .await
-            .expect("unlist");
+            .expect("unrecord");
         task.execute(&TaskProgress::default()).await.expect("rerun");
         assert_eq!(preview_of(&h, EP_A).await, None, "stays deleted");
 
@@ -4561,9 +4516,8 @@ mod tests {
         files.remove(&media_path(&h, TWO_EPISODES[1].1));
         let config = r#"{"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false,"UseEmbeddedChaptersForAnalysis":true}"#;
         pass_with_chapters(&h, config, Vec::new(), &files).await;
-        let states = h.actions.season_states(SEASON).await.expect("states");
         for mode in [WireMode::Introduction, WireMode::Credits] {
-            assert_eq!(states[&mode].episode_ids, [EP_A].into(), "{mode:?}");
+            assert_eq!(recorded(&h, mode), [EP_A].into(), "{mode:?}");
         }
         assert_eq!(
             segment_of(&h, EP_A, WireMode::Credits).await,
@@ -4595,7 +4549,7 @@ mod tests {
         .execute(&TaskProgress::default())
         .await
         .expect("pass");
-        assert!(intro_state(&h).await.episode_ids.is_empty());
+        assert!(recorded(&h, WireMode::Introduction).is_empty());
     }
 
     /// `ChapterSourceSwitch_ReanalyzesFromTheSourceInEffect`: each switch
@@ -4639,7 +4593,10 @@ mod tests {
             pass_with_chapters(&h, &table, chapters.clone(), &files).await,
             0
         );
-        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&table));
+        assert_eq!(
+            hashes_of(&h, WireMode::Introduction),
+            [intro_hash(&table)].into()
+        );
         let stored = |hash: &str| StoredSegment {
             item_id: EP_A,
             mode: WireMode::Introduction,
@@ -4662,7 +4619,10 @@ mod tests {
             h.actions.segments(EP_A).await.expect("tier"),
             [stored(&intro_hash(&embedded))]
         );
-        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&embedded));
+        assert_eq!(
+            hashes_of(&h, WireMode::Introduction),
+            [intro_hash(&embedded)].into()
+        );
         assert_eq!(
             pass_with_chapters(&h, &embedded, chapters.clone(), &files).await,
             0
@@ -4676,7 +4636,10 @@ mod tests {
             h.actions.segments(EP_A).await.expect("tier"),
             [stored(&intro_hash(&table))]
         );
-        assert_eq!(intro_state(&h).await.config_hash, intro_hash(&table));
+        assert_eq!(
+            hashes_of(&h, WireMode::Introduction),
+            [intro_hash(&table)].into()
+        );
     }
 
     /// A switch where one episode's two sources agree and the other's differ:
@@ -4720,17 +4683,19 @@ mod tests {
             segment_of(&h, EP_B, WireMode::Introduction).await,
             Some((100.0, 140.0))
         );
-        let state = intro_state(&h).await;
-        assert_eq!(state.config_hash, intro_hash(&embedded));
-        assert_eq!(state.episode_ids, [EP_A, EP_B].into());
+        assert_eq!(
+            hashes_of(&h, WireMode::Introduction),
+            [intro_hash(&embedded)].into()
+        );
+        assert_eq!(recorded(&h, WireMode::Introduction), [EP_A, EP_B].into());
     }
 
     /// An episode ffprobe cannot read during the check sits it out: its
-    /// sibling's analysis is re-stamped and the season's record moves without
-    /// it, and its own segment keeps the hash it had, so the next pass
-    /// analyses it once it can be read.
+    /// sibling's record and segment are re-stamped, and it keeps its own
+    /// record and segment under the hash they had, so the next pass checks it
+    /// once it can be read, and keeps its analysis then.
     #[tokio::test]
-    async fn an_episode_that_cannot_be_read_during_the_check_is_analysed_once_readable() {
+    async fn an_episode_that_cannot_be_read_during_the_check_is_checked_once_readable() {
         let h = harness(&TWO_EPISODES, true, "{}", false).await;
         let readable = embedded_in_both(&h, &intro_chapters(20, 60));
         let mut only_a = readable.clone();
@@ -4742,9 +4707,9 @@ mod tests {
             pass_with_chapters(&h, &embedded, intro_chapters(20, 60), &only_a).await,
             2
         );
-        let state = intro_state(&h).await;
-        assert_eq!(state.config_hash, intro_hash(&embedded));
-        assert_eq!(state.episode_ids, [EP_A].into());
+        let hash = |id| record_of(&h, id, WireMode::Introduction).map(|r| r.config_hash);
+        assert_eq!(hash(EP_A), Some(intro_hash(&embedded)));
+        assert_eq!(hash(EP_B), Some(intro_hash(&table)));
         let hash_of = |segments: Vec<StoredSegment>| {
             segments
                 .into_iter()
@@ -4760,15 +4725,16 @@ mod tests {
             [intro_hash(&table)]
         );
 
+        // The check alone: one read, and no analyzer.
         assert_eq!(
             pass_with_chapters(&h, &embedded, intro_chapters(20, 60), &readable).await,
-            2
+            1
         );
         assert_eq!(
             hash_of(h.actions.segments(EP_B).await.expect("tier")),
             [intro_hash(&embedded)]
         );
-        assert_eq!(intro_state(&h).await.episode_ids, [EP_A, EP_B].into());
+        assert_eq!(hash(EP_B), Some(intro_hash(&embedded)));
     }
 
     /// `ChapterSourceSwitch_WhenTheFileCannotBeProbedForTheComparison_Reanalyzes`:
@@ -5331,7 +5297,7 @@ mod tests {
             .execute(&TaskProgress::default())
             .await
             .expect("analyse without Chromaprint");
-        let before = h.actions.season_states(SEASON).await.expect("states");
+        let before = h.actions.records();
         assert!(!before.is_empty(), "{before:?}");
         let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
             chromaprint: true,
@@ -5346,10 +5312,7 @@ mod tests {
             .await
             .expect("skipped");
         assert_eq!(ffmpeg.calls.load(Ordering::SeqCst), 0, "nothing detected");
-        assert_eq!(
-            h.actions.season_states(SEASON).await.expect("states"),
-            before
-        );
+        assert_eq!(h.actions.records(), before);
     }
 
     /// A recap from a shared Chromaprint card runs from the start to the
@@ -5504,26 +5467,17 @@ mod tests {
             true,
             &config_hash::SeasonInputs::default(),
         );
-        let states = h.actions.season_states(SEASON).await.expect("states");
-        let recorded = &states[&WireMode::Recap];
-        assert_eq!(
-            (recorded.episode_ids.len(), &recorded.config_hash),
-            (2, &recap)
-        );
+        assert_eq!(recorded(&h, WireMode::Recap), [EP_A, EP_B].into());
+        assert_eq!(hashes_of(&h, WireMode::Recap), [recap].into());
         // Introduction's records carry the media version; Recap's, detecting
         // from subtitles, the sidecars', which with none is the media one.
         let media = 1_700_000_000 * 10_000_000 + ferrofin_util::ticks::UNIX_EPOCH_TICKS;
-        let both = HashMap::from([(EP_A, media), (EP_B, media)]);
-        let intro = &states[&WireMode::Introduction];
-        assert_eq!(
-            (&intro.file_versions, intro.subtitle_file_versions.len()),
-            (&both, 0)
-        );
-        let recap = &states[&WireMode::Recap];
-        assert_eq!(
-            (recap.file_versions.len(), &recap.subtitle_file_versions),
-            (0, &both)
-        );
+        let version = |id, mode| record_of(&h, id, mode).and_then(|r| r.file_version);
+        for mode in [WireMode::Introduction, WireMode::Recap] {
+            for id in [EP_A, EP_B] {
+                assert_eq!(version(id, mode), Some(media), "{mode:?}");
+            }
+        }
         // A sidecar downloaded for the first episode.
         std::fs::write(
             path("s01e01.en.srt"),
@@ -5540,9 +5494,8 @@ mod tests {
             "no fingerprint taken again"
         );
         assert_eq!(scans(&ffmpeg), subtitle_scans(&["s01e01.mkv"]));
-        let states = h.actions.season_states(SEASON).await.expect("states");
-        let recap_versions = &states[&WireMode::Recap].subtitle_file_versions;
-        assert!(recap_versions[&EP_A] != media && recap_versions[&EP_B] == media);
+        assert_ne!(version(EP_A, WireMode::Recap), Some(media));
+        assert_eq!(version(EP_B, WireMode::Recap), Some(media));
         // Nothing changed since: every mode stays settled.
         let (task, ffmpeg, _cache) = pass("recap");
         task.execute(&TaskProgress::default())
@@ -5562,16 +5515,9 @@ mod tests {
             "fingerprinted again"
         );
         assert!(scans(&ffmpeg).contains(&("subtitles", file("s01e02.mkv"))));
-        let states = h.actions.season_states(SEASON).await.expect("states");
         let replaced = media + 600 * 10_000_000;
-        assert_eq!(
-            states[&WireMode::Introduction].file_versions[&EP_B],
-            replaced
-        );
-        assert_eq!(
-            states[&WireMode::Recap].subtitle_file_versions[&EP_B],
-            replaced
-        );
+        assert_eq!(version(EP_B, WireMode::Introduction), Some(replaced));
+        assert_eq!(version(EP_B, WireMode::Recap), Some(replaced));
     }
 
     /// A detection pass keeps the settings of seasons outside its queue (a
@@ -5745,7 +5691,7 @@ mod tests {
                 .execute(&TaskProgress::default())
                 .await
                 .expect("pass");
-            h.actions.season_states(SEASON).await.expect("states")
+            h.actions.records()
         };
         let before = pass().await;
         let forty = SeasonOverrides {
@@ -5767,11 +5713,14 @@ mod tests {
             analysis_percent: Some(40),
             ..config_hash::SeasonInputs::default()
         };
-        let intro = &after[&WireMode::Introduction].config_hash;
-        assert_ne!(intro, &before[&WireMode::Introduction].config_hash);
+        let hash = |records: &HashMap<(Uuid, WireMode), AnalysisRecord>, mode| {
+            records[&(EP_A, mode)].config_hash.clone()
+        };
+        let intro = hash(&after, WireMode::Introduction);
+        assert_ne!(intro, hash(&before, WireMode::Introduction));
         assert_eq!(
             intro,
-            &config_hash::analysis(
+            config_hash::analysis(
                 &config,
                 WireMode::Introduction,
                 AnalyzerAction::Default,
@@ -5780,8 +5729,8 @@ mod tests {
             )
         );
         assert_eq!(
-            after[&WireMode::Credits].config_hash,
-            before[&WireMode::Credits].config_hash
+            hash(&after, WireMode::Credits),
+            hash(&before, WireMode::Credits)
         );
     }
 
@@ -5916,6 +5865,27 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The items with a record of `mode` (`AnalyzedItems`).
+    pub(super) fn recorded(h: &Harness, mode: WireMode) -> HashSet<Uuid> {
+        (h.actions.records().into_keys())
+            .filter(|(_, of)| *of == mode)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The item's record of `mode`.
+    pub(super) fn record_of(h: &Harness, id: Uuid, mode: WireMode) -> Option<AnalysisRecord> {
+        h.actions.records().remove(&(id, mode))
+    }
+
+    /// The configuration hashes `mode`'s records carry.
+    fn hashes_of(h: &Harness, mode: WireMode) -> HashSet<String> {
+        (h.actions.records().into_iter())
+            .filter(|((_, of), _)| *of == mode)
+            .map(|(_, record)| record.config_hash)
+            .collect()
+    }
+
     /// A failed segment write ends the season's pass without recording the
     /// episodes as analysed (upstream's exception), so the next pass retries
     /// them instead of taking them for "analysed, nothing found".
@@ -5929,7 +5899,7 @@ mod tests {
             .expect("failing pass");
         let segments = h.actions.segments(EP_A).await.expect("tier");
         assert!(segments.is_empty(), "{segments:?}");
-        assert!(intro_state(&h).await.episode_ids.is_empty());
+        assert!(recorded(&h, WireMode::Introduction).is_empty());
 
         h.actions.set_read_only(false);
         h.task
@@ -5937,7 +5907,7 @@ mod tests {
             .await
             .expect("retry");
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
-        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Introduction).len(), 2);
     }
 
     /// A match longer than the mode's maximum is rejected; the episodes are
@@ -5951,7 +5921,7 @@ mod tests {
         task.execute(&TaskProgress::default()).await.expect("run");
         let found = intros_of(&h.segments, EP_A).await;
         assert!(found.is_empty(), "{found:?}");
-        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Introduction).len(), 2);
         let calls = h.calls.load(Ordering::SeqCst);
         task.execute(&TaskProgress::default()).await.expect("rerun");
         assert_eq!(
@@ -6669,18 +6639,21 @@ mod tests {
             chapters(),
         );
         task.execute(&TaskProgress::default()).await.expect("run");
+        let parsed: IntroSkipperConfig = serde_json::from_str(&config).expect("config");
+        let hash = config_hash::analysis(
+            &parsed,
+            WireMode::Recap,
+            ferrofin_model::intro_skipper::AnalyzerAction::Default,
+            false,
+            &config_hash::SeasonInputs::default(),
+        );
         let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
         assert_eq!(
-            (recap.start, recap.end, recap.config_hash.as_str()),
-            (10.0, 40.0, subtitle_analyzer::UNRESOLVED_HASH)
+            (recap.start, recap.end, &recap.config_hash),
+            (10.0, 40.0, &hash)
         );
-        let state = h.actions.season_states(SEASON).await.expect("states");
-        assert!(
-            state
-                .get(&WireMode::Recap)
-                .is_none_or(|s| s.episode_ids.is_empty()),
-            "{state:?}"
-        );
+        let recorded = recorded(&h, WireMode::Recap);
+        assert!(recorded.is_empty(), "{recorded:?}");
         let (task, ffmpeg) = with_subtitles(
             &h,
             &config,
@@ -6691,7 +6664,10 @@ mod tests {
         assert_eq!(subtitle_reads(&ffmpeg), 2);
         let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
         assert_eq!((recap.start, recap.end), (10.0, 40.0));
-        assert_ne!(recap.config_hash, subtitle_analyzer::UNRESOLVED_HASH);
+        assert_eq!(
+            super::tests::recorded(&h, WireMode::Recap),
+            [EP_A, EP_B].into()
+        );
         let (task, ffmpeg) = with_subtitles(&h, &config, &[], chapters());
         task.execute(&TaskProgress::default())
             .await
@@ -6701,8 +6677,8 @@ mod tests {
 
     /// `RecapMode_SubtitleRecapWithoutAnEnd_KeepsTheStaleRecapAndSettles`:
     /// with no chapter or black run after the cue, the match has no end;
-    /// every retry would find the same, so the standing recap stays, now
-    /// recorded, and the mode settles.
+    /// every retry would find the same, so the standing recap stays, under
+    /// the hash it was found with, and the episode's record settles the mode.
     #[tokio::test]
     async fn a_subtitle_recap_without_an_end_keeps_the_standing_recap_and_settles() {
         let h = harness(&TWO_EPISODES, true, "{}", false).await;
@@ -6736,18 +6712,11 @@ mod tests {
         };
         task.execute(&TaskProgress::default()).await.expect("run");
         let recap = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
-        let parsed: IntroSkipperConfig = serde_json::from_str(&config).expect("config");
-        let hash = config_hash::analysis(
-            &parsed,
-            WireMode::Recap,
-            ferrofin_model::intro_skipper::AnalyzerAction::Default,
-            false,
-            &config_hash::SeasonInputs::default(),
-        );
         assert_eq!(
-            (recap.start, recap.end, recap.config_hash),
-            (5.0, 15.0, hash)
+            (recap.start, recap.end, recap.config_hash.as_str()),
+            (5.0, 15.0, "old-config")
         );
+        assert_eq!(recorded(&h, WireMode::Recap), [EP_A, EP_B].into());
         assert!(stored_of(&h, EP_B, WireMode::Recap).await.is_none());
         let (task, ffmpeg) = with_subtitles(&h, &config, &[], Vec::new());
         task.execute(&TaskProgress::default()).await.expect("rerun");
@@ -6827,7 +6796,7 @@ mod tests {
     /// replaces it before the subtitles are read. `kept` is the recap
     /// afterwards, an empty hash the one the first pass stored it under.
     #[rstest]
-    #[case::unresolved(false, &[], PLAIN_CHAPTERS, Some((10.0, 40.0, subtitle_analyzer::UNRESOLVED_HASH)))]
+    #[case::unresolved(false, &[], PLAIN_CHAPTERS, Some((10.0, 40.0, "")))]
     #[case::found_again(true, &[(10.0, "Previously on the show")], PLAIN_CHAPTERS, Some((10.0, 40.0, "")))]
     #[case::cleared(true, &[], PLAIN_CHAPTERS, None)]
     #[case::chapter(true, &[], &[("Recap", 5), ("Opening", 30)], Some((5.0, 30.0, "")))]
@@ -6928,6 +6897,284 @@ mod tests {
         assert_eq!(recaps, [(5.0, 30.0, false), (100.0, 110.0, true)]);
     }
 
+    // ---- 12.0's per-episode analysis record (`AnalyzedItems`, gl-2189,
+    // gl-2190) ----
+
+    /// gl-2189 (`SubtitleOnlyRecapRefresh_PreservesPreferredChromaprintResult`
+    /// over a season pass): turning subtitle recap detection on reruns it
+    /// alone, and the Chromaprint recap the season prefers outranks it, so the
+    /// recap stays under the hash it was found with while the episode's record
+    /// moves to the new one: neither pass reads a subtitle.
+    #[tokio::test]
+    async fn a_kept_recap_keeps_the_hash_it_was_found_with() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let cue = || vec![("", scan(true, &[(10.0, "Previously on the show")]))];
+        let (task, _) = with_subtitles(
+            &h,
+            &recap_only(r#","PreferChromaprint":true"#),
+            &[],
+            PLAIN_CHAPTERS.to_vec(),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        let found = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!(
+            found.source,
+            ferrofin_model::intro_skipper::SegmentSource::Chromaprint
+        );
+        let config = recap_only(r#","PreferChromaprint":true,"EnableSubtitleRecapDetection":true"#);
+        for pass in ["subtitle-only rerun", "settled"] {
+            let (task, ffmpeg) = with_subtitles(&h, &config, &cue(), PLAIN_CHAPTERS.to_vec());
+            task.execute(&TaskProgress::default()).await.expect(pass);
+            assert_eq!(subtitle_reads(&ffmpeg), 0, "{pass}");
+            assert_eq!(
+                stored_of(&h, EP_A, WireMode::Recap).await,
+                Some(found.clone()),
+                "{pass}"
+            );
+        }
+    }
+
+    /// gl-2190 (`SubtitleOnlyRecapRefresh_InvalidPatternDoesNotSettleNewHash`
+    /// over season passes): a subtitle-only rerun an invalid pattern leaves
+    /// unresolved records nothing, so its episodes keep the record of the
+    /// settings before, and once the pattern is fixed the next pass reruns
+    /// subtitle detection alone for them: no fingerprint, though their cached
+    /// prints are gone.
+    #[tokio::test]
+    async fn a_failed_subtitle_only_rerun_retries_subtitle_detection_alone() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let config = |pattern: &str| {
+            recap_only(&format!(r#","EnableSubtitleRecapDetection":true{pattern}"#))
+        };
+        let pass = async |config: &str| {
+            let (task, ffmpeg) = with_subtitles(
+                &h,
+                config,
+                &[("", scan(true, &[]))],
+                PLAIN_CHAPTERS.to_vec(),
+            );
+            task.execute(&TaskProgress::default()).await.expect("pass");
+            subtitle_reads(&ffmpeg)
+        };
+        assert_eq!(pass(&config("")).await, 2);
+        let found = stored_of(&h, EP_A, WireMode::Recap).await.expect("recap");
+        assert_eq!(
+            found.source,
+            ferrofin_model::intro_skipper::SegmentSource::Chromaprint
+        );
+        // The invalid pattern reads nothing and leaves both unresolved.
+        assert_eq!(pass(&config(r#","SubtitleRecapPattern":"[""#)).await, 0);
+        std::fs::remove_dir_all(h.cache.path().join("introskipper")).expect("prints gone");
+        let prints = h.calls.load(Ordering::SeqCst);
+        let fixed = config(r#","SubtitleRecapPattern":"(?i)previously""#);
+        let reads = pass(&fixed).await;
+        assert_eq!(h.calls.load(Ordering::SeqCst), prints, "subtitles alone");
+        assert_eq!(reads, 2);
+        assert_eq!(stored_of(&h, EP_A, WireMode::Recap).await, Some(found));
+        assert_eq!(pass(&fixed).await, 0, "settled");
+    }
+
+    /// `SubtitleOnlyPassSettledEarlier_KeepsItsRowsWhenTheSeasonReopens`: a
+    /// chapter preview found while subtitle Preview detection was on stays,
+    /// under its old hash, once detection is turned off (no rescan); when a
+    /// sibling reopens the season, the settled episode is not analysed again,
+    /// so the cleanup before the chain leaves its preview alone.
+    #[tokio::test]
+    async fn a_subtitle_only_pass_settled_earlier_keeps_its_rows_when_the_season_reopens() {
+        let h = harness(&TWO_EPISODES, true, "{}", false).await;
+        let preview_only = |extra: &str| {
+            format!(
+                r#"{{"ScanIntroduction":false,"ScanCredits":false,"ScanRecap":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false{extra}}}"#
+            )
+        };
+        let chapters = || vec![("Episode", 0), ("Preview", 1700)];
+        let (task, _) = with_subtitles(
+            &h,
+            &preview_only(r#","EnableSubtitlePreviewDetection":true"#),
+            &[],
+            chapters(),
+        );
+        task.execute(&TaskProgress::default()).await.expect("found");
+        let found = stored_of(&h, EP_A, WireMode::Preview)
+            .await
+            .expect("preview");
+        assert_eq!(
+            found.source,
+            ferrofin_model::intro_skipper::SegmentSource::Chapter
+        );
+        let off = preview_only("");
+        let (task, ffmpeg) = with_subtitles(&h, &off, &[], chapters());
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("detection off");
+        assert_eq!(subtitle_reads(&ffmpeg), 0);
+        assert_eq!(
+            stored_of(&h, EP_A, WireMode::Preview).await,
+            Some(found.clone())
+        );
+        // The sibling reopens the season.
+        h.actions
+            .clear_analysis(Some(WireMode::Preview), &[EP_B])
+            .await
+            .expect("reopen");
+        let (task, _) = with_subtitles(&h, &off, &[], chapters());
+        task.execute(&TaskProgress::default())
+            .await
+            .expect("reopened");
+        assert_eq!(stored_of(&h, EP_A, WireMode::Preview).await, Some(found));
+        assert_eq!(recorded(&h, WireMode::Preview), [EP_A, EP_B].into());
+    }
+
+    /// The four episodes of
+    /// [`a_credits_reset_keeps_the_records_of_episodes_it_did_not_reset`].
+    const FOUR_EPISODES: [(Uuid, &str, f64); 4] = [
+        THREE_EPISODES[0],
+        THREE_EPISODES[1],
+        THREE_EPISODES[2],
+        (Uuid::from_u128(0xA4), "/media/s01e04.mkv", 1800.0),
+    ];
+
+    /// Credits only, from embedded chapters, settled seasons reanalysed.
+    const CREDITS_SETTLED: &str = r#"{"ScanIntroduction":false,"ScanRecap":false,"ScanPreview":false,"ScanCommercial":false,"EnableSponsorBlockChapterDetection":false,"UseEmbeddedChaptersForAnalysis":true,"ReanalyzeSettledSeasons":true}"#;
+
+    /// One pass under `config` over the files' embedded `chapters` (a file
+    /// absent there cannot be read) and these subtitles; how many embedded
+    /// chapter reads and subtitle reads it made.
+    async fn embedded_pass(
+        h: &Harness,
+        config: &str,
+        chapters: &HashMap<String, Vec<(&'static str, i64)>>,
+        subtitles: &[(&str, crate::ffmpeg::subtitles::SubtitleScan)],
+    ) -> (usize, usize) {
+        let embedded = chapters
+            .iter()
+            .map(|(path, chapters)| {
+                let infos = chapters
+                    .iter()
+                    .map(
+                        |(name, seconds)| ferrofin_model::entities_media::ChapterInfo {
+                            start_position_ticks: seconds * 10_000_000,
+                            name: Some((*name).to_owned()),
+                            ..ferrofin_model::entities_media::ChapterInfo::default()
+                        },
+                    )
+                    .collect();
+                (path.clone(), infos)
+            })
+            .collect();
+        let (task, ffmpeg) = with_subtitles(h, config, subtitles, Vec::new());
+        let ffmpeg = Arc::new(crate::ffmpeg::FakeFfmpeg {
+            embedded,
+            subtitles: ffmpeg.subtitles.clone(),
+            black_from: ffmpeg.black_from,
+            ..crate::ffmpeg::FakeFfmpeg::default()
+        });
+        DetectSegmentsTask {
+            ffmpeg: Arc::clone(&ffmpeg) as Arc<dyn FfmpegService>,
+            ..task
+        }
+        .execute(&TaskProgress::default())
+        .await
+        .expect("pass");
+        let log = ffmpeg.log.lock().expect("log");
+        let count = |kind: &str| log.iter().filter(|call| call.0 == kind).count();
+        (count("chapters"), count("subtitles"))
+    }
+
+    /// (c), the gap #1628 left (12.0's `ResetItemsForReanalysisAsync`): the
+    /// settled-season reset deletes the reset episodes' records, so one the
+    /// pass leaves unrecorded (here its chapters cannot be read) is analysed
+    /// again on the next pass, though it still holds the Credits row or the
+    /// subtitle recap the reset kept under the current hash.
+    #[rstest]
+    #[case::credits(
+        CREDITS_SETTLED.to_owned(),
+        WireMode::Credits,
+        &[("Episode", 0), ("Ending", 1700)],
+        false
+    )]
+    #[case::subtitle_recap(
+        recap_only(r#","EnableSubtitleRecapDetection":true,"UseEmbeddedChaptersForAnalysis":true,"ReanalyzeSettledSeasons":true"#),
+        WireMode::Recap,
+        PLAIN_CHAPTERS,
+        true
+    )]
+    #[tokio::test]
+    async fn a_settled_reset_analyses_an_episode_it_left_unrecorded_again(
+        #[case] config: String,
+        #[case] mode: WireMode,
+        #[case] chapters: &'static [(&'static str, i64)],
+        #[case] subtitles: bool,
+    ) {
+        let h = harness(&THREE_EPISODES, true, "{}", false).await;
+        let mut files: HashMap<String, Vec<(&'static str, i64)>> = THREE_EPISODES
+            .iter()
+            .map(|(_, path, _)| (media_path(&h, path), chapters.to_vec()))
+            .collect();
+        let cue = scan(true, &[(10.0, "Previously on the show")]);
+        let cues = if subtitles {
+            vec![("", cue)]
+        } else {
+            Vec::new()
+        };
+        embedded_pass(&h, &config, &files, &cues).await;
+        let found = stored_of(&h, EP_A, mode).await.expect("found");
+        h.actions
+            .record_settled(SEASON, &[mode], &[])
+            .await
+            .expect("unsettled");
+        let readable = files
+            .remove(&media_path(&h, THREE_EPISODES[0].1))
+            .expect("EP_A");
+        embedded_pass(&h, &config, &files, &cues).await;
+        // Sat out: the reset kept its row, under the current hash.
+        assert_eq!(stored_of(&h, EP_A, mode).await, Some(found.clone()));
+        files.insert(media_path(&h, THREE_EPISODES[0].1), readable);
+        let (chapter_reads, subtitle_reads) = embedded_pass(&h, &config, &files, &cues).await;
+        assert_eq!(chapter_reads, 3, "the season has work: EP_A");
+        assert_eq!(subtitle_reads, usize::from(subtitles));
+        assert_eq!(stored_of(&h, EP_A, mode).await, Some(found));
+        let (chapter_reads, _) = embedded_pass(&h, &config, &files, &cues).await;
+        assert_eq!(chapter_reads, 0, "settled");
+    }
+
+    /// (d), 12.0's `ResetItemsForReanalysisAsync` with Credits kept as
+    /// fallbacks: the settled Credits reset drops the records of the episodes
+    /// it resets, not the season's whole list, so an episode it did not reset
+    /// (its file was missing for the pass) keeps its "no credits" record and
+    /// is not analysed again once its file is back.
+    #[tokio::test]
+    async fn a_credits_reset_keeps_the_records_of_episodes_it_did_not_reset() {
+        let h = harness(&FOUR_EPISODES, true, "{}", false).await;
+        let ending: &[(&str, i64)] = &[("Episode", 0), ("Ending", 1700)];
+        let files: HashMap<String, Vec<(&'static str, i64)>> = FOUR_EPISODES
+            .iter()
+            .enumerate()
+            .map(|(i, (_, path, _))| {
+                let chapters = if i < 3 { ending } else { &[("Episode", 0)][..] };
+                (media_path(&h, path), chapters.to_vec())
+            })
+            .collect();
+        embedded_pass(&h, CREDITS_SETTLED, &files, &[]).await;
+        let last = FOUR_EPISODES[3].0;
+        assert!(stored_of(&h, EP_A, WireMode::Credits).await.is_some());
+        assert!(stored_of(&h, last, WireMode::Credits).await.is_none());
+        h.actions
+            .record_settled(SEASON, &[WireMode::Credits], &[])
+            .await
+            .expect("unsettled");
+        let file = media_path(&h, FOUR_EPISODES[3].1);
+        std::fs::remove_file(&file).expect("missing for the pass");
+        embedded_pass(&h, CREDITS_SETTLED, &files, &[]).await;
+        std::fs::write(&file, b"").expect("back");
+        let settled = CREDITS_SETTLED.replace(
+            r#""ReanalyzeSettledSeasons":true"#,
+            r#""ReanalyzeSettledSeasons":false"#,
+        );
+        let (chapter_reads, _) = embedded_pass(&h, &settled, &files, &[]).await;
+        assert_eq!(chapter_reads, 0, "every episode keeps its record");
+    }
+
     /// The anime series of the harness.
     async fn anime(h: &Harness) {
         let series_type = ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Series)
@@ -6976,12 +7223,10 @@ mod tests {
             (preview.start, preview.end),
             (subtitle_start.unwrap_or(credits.end), 1800.0)
         );
-        // An unresolved episode stays out of Preview's analysed list, so it
-        // is retried; the derived preview it keeps carries the credits' hash,
-        // so only that list records it.
-        let listed = state_of(&h, WireMode::Preview)
-            .await
-            .is_some_and(|s| s.episode_ids.contains(&EP_A));
+        // An unresolved episode has no Preview record, so it is retried; the
+        // derived preview it keeps carries the credits' hash, so only the
+        // record settles it.
+        let listed = recorded(&h, WireMode::Preview).contains(&EP_A);
         assert_eq!(listed, !retried);
         let (task, ffmpeg) = with_subtitles(&h, config, &[("", scan(complete, cues))], Vec::new());
         task.execute(&TaskProgress::default()).await.expect("rerun");
@@ -7165,17 +7410,8 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// The season's recorded state for `mode`.
-    async fn state_of(h: &Harness, mode: WireMode) -> Option<SeasonState> {
-        h.actions
-            .season_states(SEASON)
-            .await
-            .expect("states")
-            .remove(&mode)
-    }
-
     /// PR 948: a fingerprint that fails (here: past its time limit) leaves
-    /// its episode out of the mode's analysed list, instead of "analysed,
+    /// its episode without a record of the mode, instead of "analysed,
     /// nothing found", and the bundle says it timed out; the next pass
     /// fingerprints it again and finds the shared intro.
     #[tokio::test]
@@ -7201,7 +7437,7 @@ mod tests {
             .await
             .expect("first pass");
         assert_eq!(
-            intro_state(&h).await.episode_ids,
+            recorded(&h, WireMode::Introduction),
             HashSet::from([EP_A]),
             "the failed episode is not recorded"
         );
@@ -7221,7 +7457,7 @@ mod tests {
         for id in [EP_A, EP_B] {
             assert_eq!(intros_of(&h.segments, id).await.len(), 1, "{id}");
         }
-        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Introduction).len(), 2);
     }
 
     /// `FailedKeyframeSnap_FailsOnlyItsEpisode` (`b9347eb`): a keyframe scan
@@ -7247,12 +7483,12 @@ mod tests {
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
         assert_eq!(intros_of(&h.segments, EP_B).await, Vec::new());
         assert_eq!(
-            intro_state(&h).await.episode_ids,
+            recorded(&h, WireMode::Introduction),
             HashSet::from([EP_A]),
             "the failed episode is not recorded"
         );
         assert!(
-            state_of(&h, WireMode::Credits).await.is_some(),
+            !recorded(&h, WireMode::Credits).is_empty(),
             "the season's later modes run"
         );
 
@@ -7261,7 +7497,7 @@ mod tests {
             .await
             .expect("retry");
         assert_eq!(intros_of(&h.segments, EP_B).await.len(), 1);
-        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Introduction).len(), 2);
     }
 
     /// `TestChapterAnalyzer.FailedKeyframeSnap_FailsOnlyItsEpisode`
@@ -7318,8 +7554,7 @@ mod tests {
                 Vec::new()
             ]
         );
-        let recap = state_of(&h, WireMode::Recap).await.expect("recorded");
-        assert_eq!(recap.episode_ids, HashSet::from([EP_A]));
+        assert_eq!(recorded(&h, WireMode::Recap), HashSet::from([EP_A]));
     }
 
     /// PR 948: a keyframe scan that fails otherwise keeps the end, as before
@@ -7336,14 +7571,15 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
-        assert_eq!(intro_state(&h).await.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Introduction).len(), 2);
     }
 
     /// PR 948: a recap's black-frame scan that fails leaves the episodes
     /// failed (the chapter analyzer's fallback; Chromaprint's recap step then
-    /// finds no frames), so the Recap list stays empty; one that times out
-    /// under a shared recap card ends the season's pass, as upstream's
-    /// escaping `TimeoutException`, so nothing is recorded.
+    /// finds no frames), so no Recap record is written and the pass goes on;
+    /// one that times out under a shared recap card ends the season's pass,
+    /// as upstream's escaping `TimeoutException`, so the modes after it record
+    /// nothing either.
     #[rstest]
     #[case::failed(ProcessError::Failed("spawn ffmpeg".to_owned()), true)]
     #[case::timed_out(ProcessError::TimedOut("ffmpeg was killed".to_owned()), false)]
@@ -7361,13 +7597,10 @@ mod tests {
             .await
             .expect("run");
         // The pass reached the recaps: the credits before them are recorded.
-        assert!(state_of(&h, WireMode::Credits).await.is_some());
-        let recap = state_of(&h, WireMode::Recap).await;
-        if recorded {
-            assert_eq!(recap.expect("recorded").episode_ids, HashSet::new());
-        } else {
-            assert!(recap.is_none(), "{recap:?}");
-        }
+        assert_eq!(super::tests::recorded(&h, WireMode::Credits).len(), 2);
+        assert!(super::tests::recorded(&h, WireMode::Recap).is_empty());
+        let after = super::tests::recorded(&h, WireMode::Commercial);
+        assert_eq!(after.len(), if recorded { 2 } else { 0 }, "{after:?}");
     }
 
     /// PR 948 (`BlackFrameAnalyzer`, the legacy analyzer): a black-frame
@@ -7384,8 +7617,8 @@ mod tests {
             .execute(&TaskProgress::default())
             .await
             .expect("first pass");
-        let credits = state_of(&h, WireMode::Credits).await.expect("recorded");
-        assert!(credits.episode_ids.is_empty(), "{credits:?}");
+        let credits = recorded(&h, WireMode::Credits);
+        assert!(credits.is_empty(), "{credits:?}");
 
         let black = crate::ffmpeg::FakeFfmpeg {
             black_from: Some(1700.0),
@@ -7401,8 +7634,7 @@ mod tests {
                 "{id}"
             );
         }
-        let credits = state_of(&h, WireMode::Credits).await.expect("recorded");
-        assert_eq!(credits.episode_ids.len(), 2);
+        assert_eq!(recorded(&h, WireMode::Credits).len(), 2);
     }
 
     /// The bundle's facts from the server.
@@ -7709,9 +7941,19 @@ mod tests {
             .expect("stale segment");
         let vanished = Uuid::from_u128(0x5ea5_0099);
         h.actions
-            .set_episode_ids(vanished, WireMode::Introduction, &[gone], "H", "K")
+            .set_analyzer_actions(
+                vanished,
+                &[(
+                    WireMode::Introduction,
+                    ferrofin_model::intro_skipper::AnalyzerAction::Chapter,
+                )],
+            )
             .await
             .expect("stale state");
+        h.actions
+            .mark_analyzed(WireMode::Introduction, &[(gone, None)], "H", "K")
+            .await
+            .expect("stale record");
         let dir = &h.task.cache_dir.resolve();
         let stale_files = [
             format!("{gone}.intro2.0-450.fp"),
@@ -7774,13 +8016,7 @@ mod tests {
                 .expect("states")
                 .is_empty()
         );
-        assert!(
-            !h.actions
-                .season_states(SEASON)
-                .await
-                .expect("states")
-                .is_empty()
-        );
+        assert_eq!(recorded(&h, WireMode::Introduction), [EP_A, EP_B].into());
     }
 
     /// PR 948: an episode or movie without a path makes the queue
@@ -7967,7 +8203,7 @@ mod tests {
 
     /// A changed file (the scan's prune, `MediaSegmentManager::delete_segments`
     /// calling the provider's cleanup): the episode's detected segments, its
-    /// place in the analysed lists and its detection caches go, so the next
+    /// records and its detection caches go, so the next
     /// Media Segment Scan analyses the new file rather than republishing the
     /// old intro. A user-provided segment and the other episode stay.
     #[tokio::test]
@@ -7989,7 +8225,7 @@ mod tests {
             .update_timestamp(user.clone())
             .await
             .expect("user edit");
-        assert!(intro_state(&h).await.episode_ids.contains(&EP_A));
+        assert!(recorded(&h, WireMode::Introduction).contains(&EP_A));
         assert_ne!(cache_files(&h, EP_A), Vec::<String>::new());
         let files_b = || {
             let mut files = cache_files(&h, EP_B);
@@ -8002,9 +8238,9 @@ mod tests {
         h.segments.delete_segments(EP_A).await.expect("prune");
 
         assert_eq!(h.actions.segments(EP_A).await.expect("A"), vec![user]);
-        let state = intro_state(&h).await;
-        assert!(!state.episode_ids.contains(&EP_A), "{state:?}");
-        assert!(state.episode_ids.contains(&EP_B), "{state:?}");
+        let recorded = recorded(&h, WireMode::Introduction);
+        assert!(!recorded.contains(&EP_A), "{recorded:?}");
+        assert!(recorded.contains(&EP_B), "{recorded:?}");
         assert_eq!(cache_files(&h, EP_A), Vec::<String>::new());
         assert_eq!(
             (h.actions.segments(EP_B).await.expect("B"), files_b()),
@@ -8119,7 +8355,7 @@ mod tests {
 
     /// gl-1694: a changed file's prune while a pass analyses its season (from
     /// the old file) is applied again once the pass has stored its results:
-    /// the episode leaves the analysed lists with its detected segments,
+    /// the episode loses its records with its detected segments,
     /// published ones and caches, so the next pass analyses the new file.
     #[tokio::test]
     async fn a_prune_during_the_analysis_is_applied_again_after_it() {
@@ -8140,9 +8376,9 @@ mod tests {
         release.notify_one();
         pass.await.unwrap().expect("pass");
 
-        let state = intro_state(&h).await;
-        assert!(!state.episode_ids.contains(&EP_A), "{state:?}");
-        assert!(state.episode_ids.contains(&EP_B), "{state:?}");
+        let recorded = recorded(&h, WireMode::Introduction);
+        assert!(!recorded.contains(&EP_A), "{recorded:?}");
+        assert!(recorded.contains(&EP_B), "{recorded:?}");
         assert_eq!(h.actions.segments(EP_A).await.expect("A"), vec![]);
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 0);
         assert_eq!(cache_files(&h, EP_A), Vec::<String>::new());
