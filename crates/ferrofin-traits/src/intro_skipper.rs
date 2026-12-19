@@ -87,6 +87,10 @@ pub struct SeasonState {
     pub keep_hash: Option<String>,
     /// The episodes the last settled-season reanalysis covered.
     pub settled_episode_ids: HashSet<Uuid>,
+    /// The version of the subtitle sidecars each analysed episode's subtitle
+    /// detection read (`AnalysisRecord.FileVersion` while the mode detects
+    /// from subtitles); an episode that had none is absent.
+    pub subtitle_file_versions: HashMap<Uuid, i64>,
 }
 
 /// A season's analysis overrides (`DbSeasonAnalysisOverride`, PR 994, PR 995,
@@ -810,6 +814,18 @@ pub trait IntroSkipperStore: Send + Sync {
         episode_ids: &[Uuid],
         config_hash: &str,
         keep_hash: &str,
+    ) -> Result<(), ServiceError>;
+
+    /// Replaces the season's `mode` state's sidecar versions
+    /// ([`SeasonState::subtitle_file_versions`]) with `versions`, recorded
+    /// with the episodes a pass analysed while the mode detects from
+    /// subtitles (`MarkItemsAnalyzedAsync`'s `RecordedFileVersion`). Written
+    /// after [`Self::set_episode_ids`], which creates the state.
+    async fn set_subtitle_file_versions(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        versions: &HashMap<Uuid, i64>,
     ) -> Result<(), ServiceError>;
 
     /// Stores `keep_hash` on the season's `mode` state while it still holds
@@ -1742,6 +1758,18 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         state.episode_ids = episode_ids.iter().copied().collect();
         config_hash.clone_into(&mut state.config_hash);
         state.keep_hash = Some(keep_hash.to_owned());
+        Ok(())
+    }
+
+    async fn set_subtitle_file_versions(
+        &self,
+        season_id: Uuid,
+        mode: AnalysisMode,
+        versions: &HashMap<Uuid, i64>,
+    ) -> Result<(), ServiceError> {
+        if let Some(state) = self.lock()?.states.get_mut(&(season_id, mode)) {
+            state.subtitle_file_versions.clone_from(versions);
+        }
         Ok(())
     }
 

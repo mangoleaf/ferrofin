@@ -3,8 +3,6 @@
 //! `ScriptInjectionStartupFilter` and `StartupService.CleanupOldScript` treat
 //! the page, at plugin `4.2.0.0`.
 
-use std::time::SystemTime;
-
 /// The comment that opens the block (`JavascriptHelper.StartComment`).
 const START_COMMENT: &str = "<!-- BEGIN JavaScript Injector Plugin -->";
 
@@ -48,15 +46,8 @@ const PRIVATE_SCRIPT_LOADER: &str = r"        <script>
             })();
         </script>";
 
-/// `DateTime.UtcNow.Ticks` at `now`: 100 ns units since 0001-01-01.
-pub(super) fn ticks(now: SystemTime) -> i64 {
-    let since_epoch = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    // A tick is 100 ns.
-    let since_epoch = i64::try_from(since_epoch.as_nanos() / 100).unwrap_or(i64::MAX);
-    ferrofin_util::ticks::UNIX_EPOCH_TICKS.saturating_add(since_epoch)
-}
+/// `DateTime.UtcNow.Ticks` at a time: 100 ns units since 0001-01-01.
+pub(super) use ferrofin_util::ticks::from_system_time as ticks;
 
 /// `BuildInjectionBlock`, with `ticks` as the cache-buster of both bundles.
 pub(super) fn injection_block(ticks: i64) -> String {
