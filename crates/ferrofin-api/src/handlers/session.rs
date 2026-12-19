@@ -248,25 +248,26 @@ async fn send_playstate_command(
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     Path((_, command)): Path<(String, String)>,
     Query(query): Query<PlaystateQuery>,
-) -> Result<StatusCode, Response> {
+) -> Result<Response, ApiError> {
+    let command = match bind_route_enum(
+        &command,
+        "command",
+        <PlaystateCommand as serde::Deserialize>::deserialize,
+    ) {
+        Ok(command) => command,
+        Err(problem) => return Ok(problem.into_response()),
+    };
     let request = PlaystateRequest {
-        command: bind_route_enum(
-            &command,
-            "command",
-            <PlaystateCommand as serde::Deserialize>::deserialize,
-        )?,
+        command,
         controlling_user_id: query.controlling_user_id,
         seek_position_ticks: query.seek_position_ticks,
     };
-    let controlling_id = controlling_session_id(&state, &auth)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let controlling_id = controlling_session_id(&state, &auth).await?;
     state
         .sessions
         .send_playstate_command(&controlling_id, &session_id, &request)
-        .await
-        .map_err(|error| ApiError::from(error).into_response())?;
-    Ok(StatusCode::NO_CONTENT)
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Sessions/{sessionId}/System/{command}` — issue a system command.
@@ -288,11 +289,13 @@ async fn send_system_command(
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     Path((_, command)): Path<(String, String)>,
-) -> Result<StatusCode, Response> {
-    let command = bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>)?;
-    send_named_command(&state, &auth, &session_id, command)
-        .await
-        .map_err(IntoResponse::into_response)
+) -> Result<Response, ApiError> {
+    match bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>) {
+        Ok(command) => send_named_command(&state, &auth, &session_id, command)
+            .await
+            .map(IntoResponse::into_response),
+        Err(problem) => Ok(problem.into_response()),
+    }
 }
 
 /// `POST /Sessions/{sessionId}/Command/{command}` — issue a general command.
@@ -313,11 +316,13 @@ async fn send_general_command(
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     Path((_, command)): Path<(String, String)>,
-) -> Result<StatusCode, Response> {
-    let command = bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>)?;
-    send_named_command(&state, &auth, &session_id, command)
-        .await
-        .map_err(IntoResponse::into_response)
+) -> Result<Response, ApiError> {
+    match bind_route_enum(&command, "command", defined_enum::<_, GeneralCommandType>) {
+        Ok(command) => send_named_command(&state, &auth, &session_id, command)
+            .await
+            .map(IntoResponse::into_response),
+        Err(problem) => Ok(problem.into_response()),
+    }
 }
 
 /// `POST /Sessions/{sessionId}/Command` — issue a full general command.

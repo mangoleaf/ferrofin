@@ -486,7 +486,7 @@ pub(crate) fn bind_route_enum<T>(
     raw: &str,
     name: &str,
     bind: impl FnOnce(value::Value<'static>) -> Result<T, serde_urlencoded::de::Error>,
-) -> Result<T, Response> {
+) -> Result<T, ProblemDetails> {
     let complaint = if raw.trim().is_empty() {
         "is invalid"
     } else {
@@ -496,11 +496,7 @@ pub(crate) fn bind_route_enum<T>(
             Err(_) => "is not valid",
         }
     };
-    Err(
-        ProblemDetails::member_validation(name, format!("The value '{raw}' {complaint}."))
-            .traced()
-            .into_response(),
-    )
+    Err(ProblemDetails::member_validation(name, format!("The value '{raw}' {complaint}.")).traced())
 }
 
 #[cfg(test)]
@@ -527,7 +523,7 @@ pub(crate) mod tests {
             (" ", "The value ' ' is invalid."),
             ("Nope", "The value 'Nope' is not valid."),
         ] {
-            let response = bind(raw).expect_err(raw);
+            let response = axum::response::IntoResponse::into_response(bind(raw).expect_err(raw));
             assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

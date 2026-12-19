@@ -2079,8 +2079,8 @@ async fn the_playstate_route_command_binds_like_jellyfin() {
         assert_eq!(sent.map(|p| p.command), Some(bound), "{uri}");
     }
     for (command, complaint) in [
-        ("99", r#"The value \u002799\u0027 is invalid."#),
-        ("Nope", r#"The value \u0027Nope\u0027 is not valid."#),
+        ("99", r"The value \u002799\u0027 is invalid."),
+        ("Nope", r"The value \u0027Nope\u0027 is not valid."),
     ] {
         let (sessions, user_data) = recording();
         let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
