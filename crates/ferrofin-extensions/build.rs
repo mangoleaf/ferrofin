@@ -26,7 +26,7 @@ use std::process::Command;
 /// The Intro Skipper plugin repository.
 const INTRO_SKIPPER_REPO: &str = "https://github.com/intro-skipper/intro-skipper.git";
 /// The pinned revision the vendored assets are built from.
-const INTRO_SKIPPER_REV: &str = "db09359a520dc91cf51336e508634513d1800fa8";
+const INTRO_SKIPPER_REV: &str = "e29a760a17c313350a1209806e11b2c6363b242e";
 /// The built dashboard assets, relative to `IntroSkipper/Configuration/` in the
 /// plugin repo: the page shell and the vite-built app it loads by name.
 const INTRO_SKIPPER_ASSETS: &[&str] = &["configPage.html", "introskipper.js", "introskipper.css"];
@@ -35,14 +35,14 @@ const INTRO_SKIPPER_ASSETS: &[&str] = &["configPage.html", "introskipper.js", "i
 const FILE_TRANSFORMATION_REPO: &str =
     "https://github.com/IAmParadox27/jellyfin-plugin-file-transformation.git";
 /// The pinned revision its vendored settings page is copied from.
-const FILE_TRANSFORMATION_REV: &str = "f4f01c361343c63b51fe7a69c6ea0625c4ad1852";
+const FILE_TRANSFORMATION_REV: &str = "2dd4279bc7aedd082de0639278f9142ead229a52";
 /// Its dashboard assets — one static page, no web build step.
 const FILE_TRANSFORMATION_ASSETS: &[&str] = &["config.html"];
 
 /// The Merge Versions plugin repository.
 const MERGE_VERSIONS_REPO: &str = "https://github.com/danieladov/jellyfin-plugin-mergeversions.git";
-/// The pinned revision its vendored settings page is copied from (tag 12.0.0).
-const MERGE_VERSIONS_REV: &str = "e6f58d63eb600ba57a4b578e2a29cd745d7c6834";
+/// The pinned revision its vendored settings page is copied from (12.0.1 + 3).
+const MERGE_VERSIONS_REV: &str = "49ae79e668e62ef1906180f8c518aa217a297f5b";
 /// Its dashboard assets — one static page, no web build step.
 const MERGE_VERSIONS_ASSETS: &[&str] = &["configurationpage.html"];
 
@@ -52,6 +52,40 @@ const LDAP_AUTH_REPO: &str = "https://github.com/jellyfin/jellyfin-plugin-ldapau
 const LDAP_AUTH_REV: &str = "d11c86a47d51a0e3372bbff20e508302ad78f7bd";
 /// Its dashboard assets — one static page, no web build step.
 const LDAP_AUTH_ASSETS: &[&str] = &["configPage.html"];
+
+/// The JavaScript Injector plugin repository.
+const JAVASCRIPT_INJECTOR_REPO: &str =
+    "https://github.com/n00bcodr/Jellyfin-JavaScript-Injector.git";
+/// The pinned revision its vendored settings page is copied from (tag 4.2.0.0).
+const JAVASCRIPT_INJECTOR_REV: &str = "1bfbce1cd4aa8f9297705b6bb0f210da20c9e4f9";
+/// Its dashboard assets, no web build step: the page, its stylesheet, and the
+/// CodeMirror 5 editor files the plugin serves from `/JavaScriptInjector/vendor/`.
+/// The page and stylesheet sit in `Configuration/`, the editor files in
+/// `Configuration/vendor/codemirror/`; all are vendored side by side.
+const JAVASCRIPT_INJECTOR_ASSETS: &[&str] = &[
+    "configPage.html",
+    "configPage.css",
+    "codemirror.min.js",
+    "codemirror.min.css",
+    "javascript.min.js",
+    "matchbrackets.min.js",
+    "closebrackets.min.js",
+    "active-line.min.js",
+    "material-darker.min.css",
+    "lint.min.js",
+    "lint.min.css",
+    "javascript-lint.min.js",
+    "jshint.min.js",
+];
+
+/// Ferrofin's "Use Ferrofin branding" checkbox for that page: a fragment of
+/// its own beside the vendored files, which a refresh does not overwrite.
+const JAVASCRIPT_INJECTOR_LOGO_SETTING: &str = "ferrofin-logo-setting.html";
+
+/// What names the vendored page's block the checkbox goes after: the
+/// "Allow external script URLs" checkbox (`Configuration/configPage.html:45`
+/// at the pinned rev).
+const JAVASCRIPT_INJECTOR_LOGO_ANCHOR: &str = "id=\"allowExternalUrlsCheckbox\"";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FERROFIN_REFRESH_PLUGIN_ASSETS");
@@ -91,6 +125,64 @@ fn main() {
         LDAP_AUTH_ASSETS,
         build_ldap_auth_assets,
     );
+    vendor_plugin_assets(
+        &manifest,
+        &out_dir,
+        refresh,
+        "javascriptinjector",
+        JAVASCRIPT_INJECTOR_ASSETS,
+        build_javascript_injector_assets,
+    );
+    insert_javascript_injector_logo_setting(&manifest, &out_dir);
+}
+
+/// Inserts Ferrofin's branding checkbox into the staged JavaScript Injector page,
+/// after the `<div>` that holds [`JAVASCRIPT_INJECTOR_LOGO_ANCHOR`]. The
+/// vendored file is left as upstream ships it. Fails the build when a page
+/// lacks the anchor, so a refresh to a page without it is noticed.
+fn insert_javascript_injector_logo_setting(manifest: &Path, out_dir: &Path) {
+    let fragment = manifest
+        .join("assets/javascriptinjector")
+        .join(JAVASCRIPT_INJECTOR_LOGO_SETTING);
+    println!("cargo:rerun-if-changed={}", fragment.display());
+    let fragment = fs::read_to_string(&fragment)
+        .unwrap_or_else(|e| panic!("read {}: {e}", fragment.display()));
+    let page_path = out_dir.join("javascriptinjector/configPage.html");
+    let page = fs::read_to_string(&page_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", page_path.display()));
+    let missing = || {
+        panic!(
+            "the JavaScript Injector settings page has no `{JAVASCRIPT_INJECTOR_LOGO_ANCHOR}` \
+             inside a <div>: Ferrofin's \"Use Ferrofin branding\" checkbox goes after that block; \
+             find its new place and change JAVASCRIPT_INJECTOR_LOGO_ANCHOR in build.rs"
+        )
+    };
+    let anchor = page
+        .find(JAVASCRIPT_INJECTOR_LOGO_ANCHOR)
+        .unwrap_or_else(missing);
+    let block = page[..anchor].rfind("<div").unwrap_or_else(missing);
+    // Past the block's own `</div>`: the tags after its start balance there.
+    let mut depth = 0usize;
+    let mut at = block;
+    let end = loop {
+        let open = page[at..].find("<div").map(|i| at + i);
+        let close = page[at..].find("</div>").map_or_else(
+            || panic!("the JavaScript Injector settings page does not close the <div> that holds `{JAVASCRIPT_INJECTOR_LOGO_ANCHOR}`"),
+            |i| at + i,
+        );
+        if let Some(open) = open.filter(|&open| open < close) {
+            depth += 1;
+            at = open + "<div".len();
+        } else {
+            depth -= 1;
+            at = close + "</div>".len();
+            if depth == 0 {
+                break at;
+            }
+        }
+    };
+    let page = format!("{}\n{}{}", &page[..end], fragment.trim_end(), &page[end..]);
+    fs::write(&page_path, page).unwrap_or_else(|e| panic!("write {}: {e}", page_path.display()));
 }
 
 /// Stages one plugin's assets into `OUT_DIR/{name}` for `include_bytes!`: from
@@ -271,6 +363,50 @@ fn build_ldap_auth_assets(out_dir: &Path, staged: &Path, vendored: &Path) {
     fs::create_dir_all(vendored).expect("create vendored asset dir");
     for asset in LDAP_AUTH_ASSETS {
         let src = built.join(asset);
+        assert!(src.is_file(), "plugin repo is missing {}", src.display());
+        fs::copy(&src, staged.join(asset))
+            .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));
+        fs::copy(&src, vendored.join(asset))
+            .unwrap_or_else(|e| panic!("vendor plugin asset {asset}: {e}"));
+    }
+}
+
+/// Clones the JavaScript Injector repo at the pinned rev and installs its
+/// static settings page, stylesheet and editor files into the staged
+/// (`OUT_DIR`) and vendored (`assets/`) dirs — a fetch + copy, since the page
+/// has no web build step.
+fn build_javascript_injector_assets(out_dir: &Path, staged: &Path, vendored: &Path) {
+    let clone = out_dir.join("javascript-injector-src");
+    if clone.exists() {
+        fs::remove_dir_all(&clone).expect("clear stale plugin clone");
+    }
+    fs::create_dir_all(&clone).expect("create plugin clone dir");
+
+    run("git", &["init", "-q"], &clone);
+    run(
+        "git",
+        &[
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            JAVASCRIPT_INJECTOR_REPO,
+            JAVASCRIPT_INJECTOR_REV,
+        ],
+        &clone,
+    );
+    run("git", &["checkout", "-q", "FETCH_HEAD"], &clone);
+
+    let page_dir = clone
+        .join("Jellyfin.Plugin.JavaScriptInjector")
+        .join("Configuration");
+    fs::create_dir_all(vendored).expect("create vendored asset dir");
+    for asset in JAVASCRIPT_INJECTOR_ASSETS {
+        let src = if asset.starts_with("configPage.") {
+            page_dir.join(asset)
+        } else {
+            page_dir.join("vendor").join("codemirror").join(asset)
+        };
         assert!(src.is_file(), "plugin repo is missing {}", src.display());
         fs::copy(&src, staged.join(asset))
             .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));

@@ -4,18 +4,32 @@
 //! Faithful to Jellyfin's OpenSubtitles **plugin**: the provider is a
 //! compiled-in Ferrofin plugin ([`PLUGIN_ID`] / [`PLUGIN_NAME`]) whose credentials
 //! ([`OpenSubtitlesConfig`] — account + optional API key override) are set through
-//! the dashboard plugin-configuration page (`POST /Plugins/{id}/Configuration`)
-//! and read back via the [`PluginManager`]. Jellyfin's shared application key is
-//! used by default. Downloads and automated searches still require an
+//! the plugin's own settings page ([`config_pages`]), which saves them with
+//! `POST /Plugins/{id}/Configuration`, and read back via the [`PluginManager`].
+//! Jellyfin's shared application key is used by default. Downloads and
+//! automated searches still require an
 //! OpenSubtitles account; with no account or explicit key configured, the
 //! provider remains inactive.
 //!
-//! Searches and downloads share one session, as the plugin's downloader does:
-//! an account logs in before its first search or download, the login's token
-//! is reused until it expires or the configured account changes, and the
-//! account's daily quota is tracked, so a spent quota stops downloads until its
-//! reset time, and automated searches until the session is renewed, instead
-//! of logging in again for every file.
+//! Searches and downloads share one login, as the plugin's
+//! `OpenSubtitlesAuthenticator` does: an account logs in before its first
+//! search or download, and the token is reused until 5 minutes before it
+//! expires (23 hours when its expiry cannot be read), or until the plugin's
+//! settings are saved. A failed login is not retried for a minute, doubling
+//! up to an hour, and an account the API refuses is saved as
+//! `CredentialsInvalid` until its settings are saved again. The account's
+//! daily quota is tracked, so a spent quota stops downloads until its reset
+//! time, and automated searches until the login is renewed, instead of
+//! logging in again for every file.
+//!
+//! Every request, the download link's included, goes through the plugin's
+//! own rate limiter rather than the shared one (`client_side_rate_limiter`,
+//! owner decision D2): 5 a second, a 429's backoff waited out up to 10
+//! seconds, and a request tried at most 3 times on a 429 or a 502. Once
+//! OpenSubtitles answers `426 Upgrade Required`, nothing more is sent until
+//! the server restarts: searches find nothing, and downloads and the login
+//! check fail with a message to update Ferrofin. A search answered 429 finds
+//! nothing either, and says so at most once a minute.
 //!
 //! API shape (<https://opensubtitles.stoplight.io>): every call carries the
 //! `Api-Key` header and a descriptive `User-Agent`; `POST /login` exchanges the
@@ -31,8 +45,10 @@
 //! divergence (owner decision 2026-11-03, gl-1160).
 
 use crate::rate_limit::CountedBody as _;
-use crate::rate_limit::{BodyError, LimitedRequest as _, RateLimiter, RequestError};
+use crate::rate_limit::{BodyError, RequestError};
+use client_side_rate_limiter::{HandledRequest as _, RateLimitedHandler};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use crate::destination::PrivateAllowList;
@@ -50,8 +66,20 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The stable id of the compiled-in OpenSubtitles plugin (dashboard config key).
-pub const PLUGIN_ID: Uuid = Uuid::from_u128(0x4a3f_8e21_6c94_4d17_a2b8_0f5e_9c3d_7a10);
+mod api_backoff;
+mod client_side_rate_limiter;
+
+/// The id of the compiled-in OpenSubtitles plugin (dashboard config key): the
+/// plugin's own `OpenSubtitlesPlugin.Id`, which its settings page addresses.
+pub const PLUGIN_ID: Uuid = Uuid::from_u128(0x4b9e_d42f_5185_48b5_9803_6ff2_9890_14c4);
+
+/// The id Ferrofin gave the plugin before it took upstream's
+/// ([`PLUGIN_ID`]): settings stored under it move to the new id at boot.
+pub const LEGACY_PLUGIN_ID: Uuid = Uuid::from_u128(0x4a3f_8e21_6c94_4d17_a2b8_0f5e_9c3d_7a10);
+
+/// The plugin version `/Plugins` reports: the assembly version of the
+/// release the port is pinned to (v25, `Directory.Build.props`).
+pub const PLUGIN_VERSION: &str = "25.0.0.0";
 
 /// The OpenSubtitles plugin's settings file in Jellyfin's `plugins/configurations`, named after
 /// its assembly (`BasePlugin<T>.ConfigurationFileName`), which `/Plugins`
@@ -64,6 +92,40 @@ pub const CONFIGURATION_FILE_NAME: &str = "Jellyfin.Plugin.OpenSubtitles.xml";
 /// MD5) the id namespace prefix in [`RemoteSubtitleInfo`].
 pub const PLUGIN_NAME: &str = "Open Subtitles";
 
+/// The plugin's dashboard pages, `OpenSubtitlesPlugin.GetPages`: the
+/// settings page `opensubtitles` (`Web/opensubtitles.html`) and the script it
+/// loads as `__plugin/opensubtitlesjs` (`Web/opensubtitles.js`), byte for byte
+/// from jellyfin-plugin-opensubtitles at the plugin's pin in
+/// `docs/PLUGINS_UPSTREAM.md` (`3e1ea64`; GPL-3.0). The script is served with
+/// the type its resource's name gives, as upstream's
+/// `MimeTypes.GetMimeType(EmbeddedResourcePath)` does.
+#[must_use]
+pub fn config_pages() -> [ferrofin_traits::plugins::PluginConfigPage; 2] {
+    let page =
+        |name: &str, bytes: &[u8], content_type| ferrofin_traits::plugins::PluginConfigPage {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+            enable_in_main_menu: false,
+            content_type,
+            display_name: None,
+            menu_icon: None,
+        };
+    [
+        page(
+            "opensubtitles",
+            include_bytes!("../assets/plugins/opensubtitles.html"),
+            None,
+        ),
+        page(
+            "opensubtitlesjs",
+            include_bytes!("../assets/plugins/opensubtitles.js"),
+            Some(ferrofin_model::net::mime_types::get_mime_type(
+                "opensubtitles.js",
+            )),
+        ),
+    ]
+}
+
 /// The API base URL.
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
 
@@ -73,11 +135,42 @@ const DEFAULT_API_KEY: &str = "gUCLWGoAg2PmyseoTM0INFFVPcDCeDlT";
 /// The `User-Agent` OpenSubtitles requires (they reject generic agents).
 const USER_AGENT: &str = ferrofin_health::USER_AGENT;
 
-/// How often an automated search says the daily quota is spent: the
-/// plugin's `_lastRatelimitLog` interval.
+/// The `Accept` of every API request: the plugin's `HttpClient` sends `*/*`
+/// (`PluginServiceRegistrator`).
+const ACCEPT_ANY: &str = "*/*";
+
+/// How often an automated search says the daily quota is spent, and a
+/// search that it is rate limited: the plugin's `_lastRatelimitLog` and
+/// `_lastSearchRatelimitLog` interval.
 const LIMIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The download link's fetch, for its limiter and log lines.
+/// How long before its expiry a token is renewed (`_renewalMargin`).
+const RENEWAL_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+/// How long a token is used when its expiry cannot be trusted
+/// (`_fallbackLifetime`).
+const FALLBACK_LIFETIME: chrono::TimeDelta = chrono::TimeDelta::hours(23);
+
+/// The wait after a first failed login (`_minLoginBackoff`).
+const MIN_LOGIN_BACKOFF: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+/// The longest wait between failed logins (`_maxLoginBackoff`).
+const MAX_LOGIN_BACKOFF: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
+/// What a download refused twice fails with (`SendAuthenticatedAsync`).
+const REJECTED_LOGIN: &str =
+    "OpenSubtitles rejected the login, please check the credentials in the plugin settings";
+
+/// What a download without a login fails with (`SendAuthenticatedAsync`).
+const NO_LOGIN: &str = "Unable to login to OpenSubtitles";
+
+/// What the login check and a download fail with once OpenSubtitles
+/// answered `426 Upgrade Required` (`09fc500`), naming Ferrofin, which
+/// carries the provider, where the plugin names itself.
+const UPGRADE_REQUIRED: &str =
+    "This version of Ferrofin is no longer supported by OpenSubtitles, please update Ferrofin";
+
+/// The download link's fetch, for its log lines; it is sent through [`RateLimitedHandler`].
 static LINK_FETCH: FetchKind = FetchKind::new(
     "opensubtitles",
     "subtitle",
@@ -99,6 +192,10 @@ pub struct OpenSubtitlesConfig {
     pub username: String,
     /// The account password.
     pub password: SecretString,
+    /// Whether the API refused the account (the plugin's
+    /// `CredentialsInvalid`): no login is tried with it until the settings are
+    /// saved again.
+    pub credentials_invalid: bool,
 }
 
 impl OpenSubtitlesConfig {
@@ -144,6 +241,8 @@ struct LoginRequest<'a> {
 
 #[derive(Deserialize)]
 struct LoginResponse {
+    /// Blank when absent, which counts as a failed login.
+    #[serde(default)]
     token: String,
     /// The account the token belongs to (upstream's `LoginInfo.User`).
     #[serde(default)]
@@ -173,31 +272,6 @@ enum LoginFailure {
     },
     /// The request itself failed.
     Request(ServiceError),
-}
-
-impl LoginFailure {
-    /// Whether the API refused the account itself, which `Login` marks as
-    /// `CredentialsInvalid`: a 401, or a 400 for an e-mail address given as
-    /// the username.
-    fn refuses_account(&self, cfg: &OpenSubtitlesConfig) -> bool {
-        match self {
-            Self::Rejected { status, .. } => {
-                *status == reqwest::StatusCode::UNAUTHORIZED
-                    || (*status == reqwest::StatusCode::BAD_REQUEST && cfg.username.contains('@'))
-            }
-            Self::Request(_) => false,
-        }
-    }
-
-    /// The failure as the download path reports it.
-    fn into_service_error(self) -> ServiceError {
-        match self {
-            Self::Rejected { status, .. } => {
-                ServiceError::unauthorized(format!("OpenSubtitles login failed: HTTP {status}"))
-            }
-            Self::Request(error) => error,
-        }
-    }
 }
 
 /// One page of `GET /subtitles` (`SearchResult`).
@@ -311,7 +385,7 @@ struct UserInfoResponse {
 
 /// The plugin's `UserInfo`: how many downloads are left, and when the quota
 /// resets.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct UserQuota {
     #[serde(default)]
     remaining_downloads: Option<i32>,
@@ -344,7 +418,7 @@ where
         .map(|time| time.with_timezone(&chrono::Utc)))
 }
 
-/// A logged-in OpenSubtitles session: the plugin downloader's `_login`.
+/// A logged-in OpenSubtitles session: the authenticator's `_login`.
 struct Session {
     /// The account and key the token was issued for. A configuration naming
     /// another one needs a new login, as `ConfigurationChanged` forces.
@@ -352,9 +426,9 @@ struct Session {
     password: SecretString,
     api_key: SecretString,
     token: SecretString,
-    /// The token's `exp` (`LoginInfo.ExpirationDate`).
-    expires_at: chrono::DateTime<chrono::Utc>,
-    /// The account's quota (`_login.User`), once read.
+    /// When the token is renewed (`_renewAt`, [`renew_at`]).
+    renew_at: chrono::DateTime<chrono::Utc>,
+    /// The account's quota and its reset time (`LoginInfo.User`), once read.
     quota: Option<UserQuota>,
 }
 
@@ -366,9 +440,10 @@ impl Session {
             && self.api_key.expose_secret() == cfg.effective_api_key()
     }
 
-    /// Whether the token is still good (`DateTime.UtcNow < ExpirationDate`).
+    /// Whether the token is still used (`TryGetValidLogin`:
+    /// `DateTime.UtcNow < _renewAt`).
     fn is_live(&self) -> bool {
-        chrono::Utc::now() < self.expires_at
+        chrono::Utc::now() < self.renew_at
     }
 
     /// Whether this session holds `token`.
@@ -385,17 +460,20 @@ impl Session {
     }
 }
 
-/// What searches and downloads share: the session, the quota's reset time,
-/// when an automated search last said the quota is spent, and the account
-/// the API refused (the plugin's `_login`, `_limitReset`, `_lastRatelimitLog`
-/// and `CredentialsInvalid`, which the plugin saves and this keeps for the
-/// process).
+/// What searches and downloads share: the session, the login backoff
+/// (the authenticator's `_login`, `_failures` and `_nextAttempt`), when an
+/// automated search last said the quota is spent (the downloader's
+/// `_lastRatelimitLog`), and how many settings saves it has applied.
 #[derive(Default)]
 struct DownloadState {
     session: Option<Session>,
-    limit_reset: Option<chrono::DateTime<chrono::Utc>>,
     limit_logged: Option<std::time::Instant>,
-    rejected: Option<OpenSubtitlesConfig>,
+    /// Failed logins in a row.
+    failures: u32,
+    /// No login is tried before this.
+    next_attempt: Option<chrono::DateTime<chrono::Utc>>,
+    /// The provider's `config_saves` when the state was last reset.
+    config_saves: u64,
 }
 
 impl DownloadState {
@@ -424,8 +502,9 @@ impl DownloadState {
 }
 
 /// The expiry a JWT carries in its payload's `exp` (`LoginInfo.ExpirationDate`).
-/// A token with no readable `exp` counts as already expired, as upstream's
-/// `?.Exp ?? 0`.
+/// A token with no readable `exp` counts as already expired: the epoch, as
+/// upstream's `?.Exp ?? 0`, where upstream gives a token that is no JWT
+/// `DateTime.MinValue`; [`renew_at`] treats both alike.
 fn token_expiry(token: &str) -> chrono::DateTime<chrono::Utc> {
     #[derive(Deserialize)]
     struct Payload {
@@ -439,6 +518,28 @@ fn token_expiry(token: &str) -> chrono::DateTime<chrono::Utc> {
         .and_then(|payload| serde_json::from_slice::<Payload>(&payload).ok())
         .and_then(|payload| chrono::DateTime::from_timestamp(payload.exp, 0))
         .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
+/// When a token expiring at `expiry` and issued `now` is renewed
+/// (`GetLoginAsync`'s `_renewAt`): 5 minutes before it expires, or 23 hours
+/// on when that is not more than 5 minutes away (an unreadable expiry, a past
+/// one, or a clock skew).
+fn renew_at(
+    expiry: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    match expiry.checked_sub_signed(RENEWAL_MARGIN) {
+        Some(renew) if renew > now + RENEWAL_MARGIN => renew,
+        _ => now + FALLBACK_LIFETIME,
+    }
+}
+
+/// `OnLoginFailed`'s wait before the next login after `failures` failed in a
+/// row: a minute, doubled for each failure after the first
+/// (`1 min << min(failures - 1, 10)`), at most an hour.
+fn login_backoff(failures: u32) -> chrono::TimeDelta {
+    let doublings = failures.saturating_sub(1).min(10);
+    (MIN_LOGIN_BACKOFF * (1 << doublings)).min(MAX_LOGIN_BACKOFF)
 }
 
 /// Decodes unpadded or padded base64url (a JWT segment).
@@ -496,18 +597,41 @@ struct ParsedId {
 }
 
 /// Parses `srt-{language}-{file_id}[-sdh][-forced]` like the plugin's
-/// `GetSubtitlesInternal`: fewer than three `-` parts or a non-numeric file id
-/// is an invalid id.
-fn parse_subtitle_id(id: &str) -> Option<ParsedId> {
+/// `GetSubtitlesInternal`: fewer than three `-` parts is its `FormatException`,
+/// and the file id is `int.Parse`'s (surrounding white space allowed, an
+/// `Int32`), failing with .NET's message. Each is a 500 upstream.
+fn parse_subtitle_id(id: &str) -> Result<ParsedId, ServiceError> {
     let parts: Vec<&str> = id.split('-').collect();
     if parts.len() < 3 {
-        return None;
+        return Err(ServiceError::backend(format!(
+            "Invalid subtitle id format: {id}"
+        )));
     }
+    let digits = parts[2].trim_matches(|c| matches!(c, '\t'..='\r' | ' '));
+    let file_id = digits.parse::<i32>().map_err(|error| {
+        // .NET checks the format before the range; Rust stops at the overflow.
+        let well_formed = digits
+            .strip_prefix('+')
+            .unwrap_or(digits)
+            .bytes()
+            .all(|byte| byte.is_ascii_digit());
+        ServiceError::backend(match error.kind() {
+            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                if well_formed =>
+            {
+                "Value was either too large or too small for an Int32.".to_owned()
+            }
+            _ => format!(
+                "The input string '{}' was not in a correct format.",
+                parts[2]
+            ),
+        })
+    })?;
     let lower = id.to_ascii_lowercase();
-    Some(ParsedId {
+    Ok(ParsedId {
         format: parts[0].to_owned(),
         language: parts[1].to_owned(),
-        file_id: parts[2].parse().ok()?,
+        file_id: file_id.into(),
         is_hearing_impaired: lower.contains("-sdh"),
         is_forced: lower.contains("-forced"),
     })
@@ -607,7 +731,8 @@ fn imdb_number(imdb_id: Option<&str>) -> i64 {
 
 /// `Search`'s parameters: the language, the content `type`, the file's hash
 /// (and `moviehash_match=only` for a perfect match), then the IMDb id when
-/// the item has one, or else the file's name and an episode's numbers.
+/// the item has one, or else, unless only hash matches are wanted, the
+/// file's name and an episode's numbers.
 fn search_options(
     request: &SubtitleSearchRequest,
     language: String,
@@ -626,6 +751,11 @@ fn search_options(
     }
     if imdb_id != 0 {
         options.push(("imdb_id", imdb_id.to_string()));
+        return options;
+    }
+    // `moviehash_match=only` makes the API ignore them, and sending them only
+    // hurts its caching (jellyfin-plugin-opensubtitles `d2bd9d1`).
+    if request.is_perfect_match == Some(true) {
         return options;
     }
     // `Path.GetFileName`: after the platform's last separator.
@@ -705,17 +835,25 @@ pub struct OpenSubtitlesProvider {
     /// The download link's client: refuses the private destinations the
     /// server's `subtitle_private_http_allow` does not list.
     link_http: GuardedHttp,
-    limiter: RateLimiter,
+    /// Every OpenSubtitles request's pacing, retries and `426` latch
+    /// (the plugin's `ClientSideRateLimitedHandler`).
+    api: RateLimitedHandler,
     plugins: Arc<dyn PluginManager>,
     base_url: String,
     /// Held across a login, so concurrent searches and downloads share one.
     state: tokio::sync::Mutex<DownloadState>,
+    /// How many times the plugin's settings were saved
+    /// ([`configuration_changed`](Self::configuration_changed)).
+    config_saves: AtomicU64,
     /// The language codes the API searches, read once (the plugin's
     /// `_languages`).
     languages: tokio::sync::Mutex<Vec<String>>,
     /// The files whose link served an empty subtitle, which automated
     /// searches skip (the plugin's `_badSubtitleIds`).
     bad_subtitle_ids: std::sync::Mutex<HashSet<i64>>,
+    /// When a search last said it was rate limited (the plugin's
+    /// `_lastSearchRatelimitLog`).
+    search_limit_logged: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl std::fmt::Debug for OpenSubtitlesProvider {
@@ -734,12 +872,14 @@ impl OpenSubtitlesProvider {
         Self {
             http: crate::http_client::client(),
             link_http: Self::link_http(PrivateAllowList::default()),
-            limiter: RateLimiter::new("opensubtitles"),
+            api: RateLimitedHandler::default(),
             plugins,
             base_url: API_BASE.to_owned(),
             state: tokio::sync::Mutex::new(DownloadState::default()),
+            config_saves: AtomicU64::new(0),
             languages: tokio::sync::Mutex::new(Vec::new()),
             bad_subtitle_ids: std::sync::Mutex::new(HashSet::new()),
+            search_limit_logged: std::sync::Mutex::new(None),
         }
     }
 
@@ -780,17 +920,17 @@ impl OpenSubtitlesProvider {
             .post(format!("{}/login", self.base_url))
             .header("Api-Key", cfg.effective_api_key())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT, ACCEPT_ANY)
             .json(&LoginRequest {
                 username: &cfg.username,
                 password: cfg.password.expose_secret(),
             })
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(|e| LoginFailure::Request(request_err(e)))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.counted_text().await.unwrap_or_default();
+            let body = failed_reply_body(resp).await;
             return Err(LoginFailure::Rejected { status, body });
         }
         resp.counted_json()
@@ -806,9 +946,9 @@ impl OpenSubtitlesProvider {
             .delete(format!("{}/logout", self.base_url))
             .header("Api-Key", cfg.effective_api_key())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT, ACCEPT_ANY)
             .bearer_auth(token)
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await;
         match result {
             Ok(resp) if resp.status().is_success() => {}
@@ -819,63 +959,181 @@ impl OpenSubtitlesProvider {
         }
     }
 
-    /// The session's token for `cfg`, logging in when there is none for that
-    /// account or it has expired (`OpenSubtitleDownloader.Login`), then
-    /// reading the account's quota (`UpdateUserInfo`).
-    async fn session_token(
+    /// Forgets the login and the login backoff, as the plugin's
+    /// `ConfigurationChanged` does (`OpenSubtitlesAuthenticator.Reset`): the
+    /// next search or download logs in again. The composition root calls it
+    /// for every save of the plugin's settings.
+    pub fn configuration_changed(&self) {
+        self.config_saves.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The shared state, reset first when the settings were saved since it
+    /// was last locked ([`configuration_changed`](Self::configuration_changed)).
+    async fn lock_state(&self) -> tokio::sync::MutexGuard<'_, DownloadState> {
+        let mut state = self.state.lock().await;
+        let saves = self.config_saves.load(Ordering::SeqCst);
+        if state.config_saves != saves {
+            state.config_saves = saves;
+            state.session = None;
+            state.failures = 0;
+            state.next_attempt = None;
+        }
+        state
+    }
+
+    /// `OpenSubtitlesAuthenticator.GetLoginAsync`: the session's token for
+    /// `cfg`'s account, logging in when the session is not that account's or
+    /// is due for renewal, then reading the account's quota (`LoadUserInfo`).
+    ///
+    /// `None` without a login: the account is marked `CredentialsInvalid`, a
+    /// failed login's backoff has not passed, or this login failed
+    /// ([`login_failed`](Self::login_failed)). A request that fails to reach
+    /// the API is an error. The caller has checked that `cfg` has an account.
+    async fn login(
         &self,
         state: &mut DownloadState,
         cfg: &OpenSubtitlesConfig,
-    ) -> Result<SecretString, ServiceError> {
+    ) -> Result<Option<SecretString>, ServiceError> {
         if let Some(session) = state
             .session
             .as_ref()
             .filter(|session| session.belongs_to(cfg) && session.is_live())
         {
-            return Ok(session.token.clone());
+            return Ok(Some(session.token.clone()));
         }
-        state.session = None;
-        let token = match self.login_reply(cfg).await {
-            Ok(reply) => {
-                state.rejected = None;
-                reply.token
-            }
-            Err(failure) => {
-                if failure.refuses_account(cfg) {
-                    tracing::warn!(
-                        "OpenSubtitles refused the account; until it logs in again or changes, \
-                         manual searches go on without a login and automated ones find nothing"
-                    );
-                    state.rejected = Some(cfg.clone());
-                }
-                return Err(failure.into_service_error());
-            }
-        };
-        let expires_at = token_expiry(&token);
-        if expires_at <= chrono::Utc::now() {
+        if cfg.credentials_invalid {
             tracing::debug!(
-                "the OpenSubtitles token carries no future expiry; it serves one download"
+                "skipping the OpenSubtitles login: the credentials are invalid, update them in \
+                 the plugin settings"
             );
+            return Ok(None);
         }
+        if let Some(next_attempt) = state
+            .next_attempt
+            .filter(|next_attempt| chrono::Utc::now() < *next_attempt)
+        {
+            tracing::debug!(%next_attempt, "skipping the OpenSubtitles login after a failed one");
+            return Ok(None);
+        }
+        let (token, user) = match self.login_reply(cfg).await {
+            Ok(reply) if !reply.token.trim().is_empty() => (reply.token, reply.user),
+            // A token-less reply counts as a failed login.
+            Ok(_) => {
+                self.login_failed(state, cfg, reqwest::StatusCode::OK, "")
+                    .await;
+                return Ok(None);
+            }
+            Err(LoginFailure::Rejected { status, body }) => {
+                self.login_failed(state, cfg, status, &body).await;
+                return Ok(None);
+            }
+            Err(LoginFailure::Request(error)) => return Err(error),
+        };
+        let now = chrono::Utc::now();
+        let renew_at = renew_at(token_expiry(&token), now);
         let token = SecretString::from(token);
+        state.failures = 0;
+        state.next_attempt = None;
         state.session = Some(Session {
             username: cfg.username.clone(),
             password: cfg.password.clone(),
             api_key: SecretString::from(cfg.effective_api_key().to_owned()),
             token: token.clone(),
-            expires_at,
-            quota: None,
+            renew_at,
+            // `LoginInfo.User` starts as the login reply's account, which
+            // carries no quota yet; the read below replaces it.
+            quota: user.map(|_| UserQuota::default()),
         });
         self.update_user_info(state, cfg).await?;
-        tracing::debug!(
-            limit_reset = ?state.limit_reset,
-            %expires_at,
-            "logged in to OpenSubtitles"
-        );
-        Ok(token)
+        let limit_reset = state
+            .session
+            .as_ref()
+            .and_then(|session| session.quota.as_ref())
+            .and_then(|quota| quota.reset_time);
+        tracing::debug!(?limit_reset, %renew_at, "logged in to OpenSubtitles");
+        Ok(Some(token))
     }
 
-    /// `UpdateUserInfo`: reads the session's quota and its reset time, and
+    /// `OnLoginFailed`: a login refused with `status` and `body`. A refusal
+    /// of the account itself (a 401, or a 400 for an e-mail address given as
+    /// the username) marks the credentials invalid; a `426 Upgrade Required`
+    /// leaves things as they are; any other failure waits [`login_backoff`]
+    /// before the next login.
+    async fn login_failed(
+        &self,
+        state: &mut DownloadState,
+        cfg: &OpenSubtitlesConfig,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) {
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || (status == reqwest::StatusCode::BAD_REQUEST && cfg.username.contains('@'))
+        {
+            return self
+                .mark_credentials_invalid(state, cfg, status, body)
+                .await;
+        }
+        if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+            return;
+        }
+        state.failures = state.failures.saturating_add(1);
+        let backoff = login_backoff(state.failures);
+        state.next_attempt = Some(chrono::Utc::now() + backoff);
+        tracing::error!(
+            code = %status_name(status),
+            body,
+            backoff_secs = backoff.num_seconds(),
+            "OpenSubtitles login failed; retrying after the backoff"
+        );
+    }
+
+    /// `MarkCredentialsInvalid`: drops the session and saves
+    /// `CredentialsInvalid` into the plugin's settings, so no login is tried
+    /// with `cfg`'s account until the settings are saved again.
+    async fn mark_credentials_invalid(
+        &self,
+        state: &mut DownloadState,
+        cfg: &OpenSubtitlesConfig,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) {
+        tracing::error!(
+            code = %status_name(status),
+            body,
+            "OpenSubtitles login failed due to invalid credentials, invalidating them until \
+             they're updated in the plugin settings"
+        );
+        state.session = None;
+        self.save_credentials_invalid(cfg, true).await;
+    }
+
+    /// Saves `CredentialsInvalid` as `invalid` into the plugin's settings,
+    /// while they still name `cfg`'s account (a save for another account since
+    /// is left as it is). A failed save is logged: the login's outcome stands.
+    async fn save_credentials_invalid(&self, cfg: &OpenSubtitlesConfig, invalid: bool) {
+        let saved = async {
+            let stored = self.plugins.get_plugin_configuration(PLUGIN_ID).await?;
+            let current: OpenSubtitlesConfig = serde_json::from_slice(&stored).unwrap_or_default();
+            let Ok(serde_json::Value::Object(mut settings)) = serde_json::from_slice(&stored)
+            else {
+                return Ok(());
+            };
+            if current.credentials_invalid == invalid || !current.same_account(cfg) {
+                return Ok(());
+            }
+            settings.insert("CredentialsInvalid".to_owned(), invalid.into());
+            let bytes = serde_json::to_vec(&settings)
+                .map_err(|e| ServiceError::backend(format!("serialize the settings: {e}")))?;
+            self.plugins
+                .set_plugin_configuration(PLUGIN_ID, bytes)
+                .await
+        };
+        if let Err(error) = saved.await {
+            tracing::warn!(%error, invalid, "could not save OpenSubtitles' CredentialsInvalid");
+        }
+    }
+
+    /// `LoadUserInfo`: reads the session's quota and its reset time, and
     /// says whether it could. A refused or unreadable reply leaves both as
     /// they were, as upstream.
     async fn update_user_info(
@@ -891,9 +1149,9 @@ impl OpenSubtitlesProvider {
             .get(format!("{}/infos/user", self.base_url))
             .header("Api-Key", cfg.effective_api_key())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT, ACCEPT_ANY)
             .bearer_auth(session.token.expose_secret())
-            .send_limited(&self.limiter)
+            .send_handled(&self.api)
             .await
             .map_err(request_err)?;
         let status = response.status();
@@ -906,13 +1164,6 @@ impl OpenSubtitlesProvider {
             tracing::debug!("OpenSubtitles sent an unreadable quota");
             return Ok(false);
         };
-        // A quota without a reset time counts as already reset: upstream's
-        // `ResetTime` is then `default(DateTime)`.
-        state.limit_reset = info.data.as_ref().map(|quota| {
-            quota
-                .reset_time
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
-        });
         session.quota = info.data;
         Ok(true)
     }
@@ -940,9 +1191,13 @@ impl OpenSubtitlesProvider {
         if !spent(state) {
             return Ok(());
         }
+        // No reset time known (a quota spent by a download whose account was
+        // never read, or read without one) counts as passed: upstream's
+        // `ResetTime` is then `default(DateTime)`.
         if state
-            .limit_reset
-            .is_some_and(|reset| reset < chrono::Utc::now())
+            .account_quota(cfg)
+            .and_then(|quota| quota.reset_time)
+            .is_none_or(|reset| reset < chrono::Utc::now())
         {
             tracing::debug!("OpenSubtitles quota reset time passed; reading the quota again");
             let live = state.session.as_ref().is_some_and(Session::is_live);
@@ -961,10 +1216,11 @@ impl OpenSubtitlesProvider {
     /// before every search, and an automated search goes on only while the
     /// account has downloads left.
     ///
-    /// Without a login an automated search finds nothing and a manual one
-    /// searches on the key alone: upstream's `Login` skips an account it marked
-    /// invalid, leaving `_login` null. With no account at all it throws, and a
-    /// manual search on an API key alone still searches here (gl-808).
+    /// Without a login (`GetLoginAsync`'s `null`) an automated search finds
+    /// nothing and a manual one searches on the key alone, as the search
+    /// needs no token. With no account at all upstream's `GetLoginAsync`
+    /// throws, and a manual search on an API key alone still searches here
+    /// (gl-808).
     async fn may_search(
         &self,
         request: &SubtitleSearchRequest,
@@ -979,15 +1235,10 @@ impl OpenSubtitlesProvider {
         if !cfg.has_account() {
             return without_login();
         }
-        let mut state = self.state.lock().await;
-        if state
-            .rejected
-            .as_ref()
-            .is_some_and(|rejected| rejected.same_account(cfg))
-        {
+        let mut state = self.lock_state().await;
+        if self.login(&mut state, cfg).await?.is_none() {
             return without_login();
         }
-        self.session_token(&mut state, cfg).await?;
         if !request.is_automated || !state.session.as_ref().is_some_and(Session::quota_spent) {
             return Ok(true);
         }
@@ -1051,8 +1302,8 @@ impl OpenSubtitlesProvider {
             .get(format!("{}/infos/languages", self.base_url))
             .header("Api-Key", cfg.effective_api_key())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send_limited(&self.limiter)
+            .header(reqwest::header::ACCEPT, ACCEPT_ANY)
+            .send_handled(&self.api)
             .await
             .map_err(request_err)?;
         let status = response.status();
@@ -1099,10 +1350,15 @@ impl OpenSubtitlesProvider {
                 ))
                 .header("Api-Key", cfg.effective_api_key())
                 .header(reqwest::header::USER_AGENT, USER_AGENT)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send_limited(&self.limiter)
+                .header(reqwest::header::ACCEPT, ACCEPT_ANY)
+                .send_handled(&self.api)
                 .await
                 .map_err(request_err)?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                // Every page's results are dropped, as the plugin's `Search` drops them.
+                self.search_rate_limited(response).await;
+                return Ok(Vec::new());
+            }
             if !response.status().is_success() {
                 return Err(ServiceError::backend(format!(
                     "OpenSubtitles search failed: HTTP {}",
@@ -1129,40 +1385,120 @@ impl OpenSubtitlesProvider {
         Ok(items)
     }
 
+    /// `Search`'s rate-limited reply (jellyfin-plugin-opensubtitles `0f420c3`):
+    /// the search finds nothing, and says so at most once a
+    /// [`LIMIT_LOG_INTERVAL`] however many videos a run searches. The 429 is
+    /// the API's, or the rate limiter's own while its backoff runs.
+    async fn search_rate_limited(&self, response: reqwest::Response) {
+        {
+            let mut logged = self
+                .search_limit_logged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if logged.is_some_and(|logged| logged.elapsed() <= LIMIT_LOG_INTERVAL) {
+                return;
+            }
+            *logged = Some(std::time::Instant::now());
+        }
+        let reply = failed_reply_body(response).await;
+        tracing::warn!(%reply, "OpenSubtitles search rate limited, returning no results");
+    }
+
+    /// `OpenSubtitlesApi.GetSubtitleLinkAsync`: asks for `file_id`'s one-time
+    /// download link, and returns the reply's status, its `x-reason` header
+    /// and its body.
+    async fn request_download(
+        &self,
+        cfg: &OpenSubtitlesConfig,
+        token: &SecretString,
+        file_id: i64,
+        format: &str,
+    ) -> Result<(reqwest::StatusCode, Option<String>, Vec<u8>), ServiceError> {
+        let response = self
+            .http
+            .post(format!("{}/download", self.base_url))
+            .header("Api-Key", cfg.effective_api_key())
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(reqwest::header::ACCEPT, ACCEPT_ANY)
+            .bearer_auth(token.expose_secret())
+            .json(&DownloadRequest {
+                file_id,
+                sub_format: format.to_owned(),
+            })
+            .send_handled(&self.api)
+            .await
+            .map_err(request_err)?;
+        let status = response.status();
+        let reason = reason_header(&response);
+        let body = response.counted_bytes().await.map_err(body_err)?;
+        Ok((status, reason, body))
+    }
+
     /// The subtitle file at `link`, a destination OpenSubtitles chose: vetted
-    /// on every hop (gl-1160). An empty file fails the download and is most
-    /// likely broken at OpenSubtitles, so automated searches skip `file_id`
-    /// from then on (`GetSubtitlesInternal`).
-    async fn download_link(&self, link: &str, file_id: i64) -> Result<Vec<u8>, ServiceError> {
-        let content = self
+    /// on every hop (gl-1160), sent with `api_key` on every hop, as the
+    /// plugin's `RequestHandler` sends it and `HttpClient` keeps it on
+    /// redirects (gl-2132), and read as the plugin reads it
+    /// ([`read_as_string`]). Any status but `200`, or an empty file, fails
+    /// the download (`GetSubtitlesInternal`). An empty `200` is most likely
+    /// broken at OpenSubtitles, so automated searches skip `file_id` from
+    /// then on. The messages never name the link, a one-time capability URL
+    /// (LOGGING.md §5).
+    async fn download_link(
+        &self,
+        link: &str,
+        file_id: i64,
+        api_key: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        // Each hop goes through the handler, as the guard follows redirects
+        // itself; upstream's handler sees only the last, so a redirect here
+        // also takes a place in the window.
+        let response = self
             .link_http
-            .send(link)
+            .send_with(link, |request| {
+                request.header("Api-Key", api_key).send_handled(&self.api)
+            })
             .await
             .map_err(link_err)?
-            .response
-            .error_for_status()
-            // The link is a one-time capability URL: keep it out of the error text (LOGGING.md §5).
-            .map_err(|error| net_err(error.without_url()))?
-            .counted_bytes()
-            .await
-            .map_err(body_err)?;
-        if String::from_utf8_lossy(&content).trim().is_empty() {
-            self.bad_subtitle_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(file_id);
-            return Err(ServiceError::backend(format!(
-                "Subtitle with Id {file_id} could not be downloaded: OK - this is most likely a \
-                 broken subtitle, report at opensubtitles.com/contact and make sure to include \
-                 the id"
-            )));
+            .response;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let content = response.counted_bytes().await.map_err(body_err)?;
+        let text = read_as_string(&content, content_type.as_deref())?;
+        let blank = text.as_deref().map_or_else(
+            || String::from_utf8_lossy(&content).trim().is_empty(),
+            |text| text.trim().is_empty(),
+        );
+        if status != reqwest::StatusCode::OK || blank {
+            let mut message = format!(
+                "Subtitle with Id {file_id} could not be downloaded: {}",
+                status_name(status)
+            );
+            if status == reqwest::StatusCode::OK {
+                self.bad_subtitle_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(file_id);
+                message.push_str(
+                    " - this is most likely a broken subtitle, report at \
+                     opensubtitles.com/contact and make sure to include the id",
+                );
+            }
+            return Err(ServiceError::backend(message));
         }
-        Ok(content)
+        Ok(text.map_or(content, String::into_bytes))
     }
 
     /// Validates the supplied credentials by attempting a login, then logs the
     /// session it opened out again and reports the account's allowed downloads
     /// (the plugin's `ValidateLoginInfo`).
+    ///
+    /// A login that works clears `CredentialsInvalid` when the settings name
+    /// that account, as validation cleared Ferrofin's refusal before it was
+    /// saved; upstream leaves the flag to its settings page's save.
     ///
     /// # Errors
     /// Returns [`ServiceError::Unauthorized`] with upstream's message if the
@@ -1179,9 +1515,8 @@ impl OpenSubtitlesProvider {
         }
         match self.login_reply(cfg).await {
             Ok(reply) => {
-                // The settings page's validation clears `CredentialsInvalid`.
-                self.state.lock().await.rejected = None;
                 self.logout(cfg, &reply.token).await;
+                self.save_credentials_invalid(cfg, false).await;
                 Ok(ProviderLogin {
                     allowed_downloads: reply
                         .user
@@ -1211,6 +1546,9 @@ impl OpenSubtitlesProvider {
 /// `{"Message": null}` when the JSON has no `message`; both keep the status
 /// message here.
 fn rejected_login_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+        return UPGRADE_REQUIRED.to_owned();
+    }
     if body.contains("message\":")
         && let Ok(ErrorReply {
             message: Some(message),
@@ -1222,15 +1560,104 @@ fn rejected_login_message(status: reqwest::StatusCode, body: &str) -> String {
             message
         };
     }
-    let code = status.canonical_reason().map_or_else(
-        || status.as_u16().to_string(),
-        |reason| reason.replace([' ', '-', '\''], ""),
-    );
+    let code = status_name(status);
     if body.encode_utf16().count() < 150 {
         format!("{code} - {body}")
     } else {
         code
     }
+}
+
+/// A failed reply's body as `ApiResponse` reads it: a blank one gives way
+/// to its `x-reason`.
+async fn failed_reply_body(response: reqwest::Response) -> String {
+    let reason = reason_header(&response);
+    let body = response.counted_text().await.unwrap_or_default();
+    match reason {
+        Some(reason) if body.trim().is_empty() && !reason.trim().is_empty() => reason,
+        _ => body,
+    }
+}
+
+/// A reply's `x-reason` header, which the API (and the rate limiter's
+/// answers given without sending) explain a refusal in.
+fn reason_header(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-reason")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// `status` as C# formats an `HttpStatusCode` into the plugin's messages: the
+/// enum member's name, or the number for a code the enum does not name.
+// shortcut: a code with two members (300–303, 307, 422) takes the reason
+// phrase's spelling; the plugin's messages show it only for a redirect, which
+// is followed, or a 422, which OpenSubtitles is not known to send.
+fn status_name(status: reqwest::StatusCode) -> String {
+    match status.as_u16() {
+        413 => "RequestEntityTooLarge".to_owned(),
+        414 => "RequestUriTooLong".to_owned(),
+        416 => "RequestedRangeNotSatisfiable".to_owned(),
+        505 => "HttpVersionNotSupported".to_owned(),
+        418 => "418".to_owned(),
+        _ => status.canonical_reason().map_or_else(
+            || status.as_u16().to_string(),
+            |reason| reason.replace([' ', '-', '\''], ""),
+        ),
+    }
+}
+
+/// The subtitle as the plugin reads it (`HttpContent.ReadAsStringAsync`, then
+/// `Encoding.UTF8.GetBytes`): in the `Content-Type` charset, its own
+/// byte-order mark dropped, or else the encoding a byte-order mark names, or
+/// else UTF-8, and handed on as UTF-8. `None` when the bytes are not valid in
+/// that encoding: .NET writes U+FFFD for them, and the file is kept as sent
+/// instead, so the subtitle reader's charset detection can still read it
+/// (owner rule 2026-11-11: parity never removes working behaviour).
+///
+/// # Errors
+/// A charset no encoding answers to, .NET's `InvalidOperationException`.
+// shortcut: no UTF-32 (encoding_rs has none, and no subtitle source serves it):
+// its charset fails as unknown, and its byte-order mark reads as UTF-16LE's.
+fn read_as_string(body: &[u8], content_type: Option<&str>) -> Result<Option<String>, ServiceError> {
+    use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+    let charset = content_type.and_then(|value| {
+        value.split(';').skip(1).find_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim())
+        })
+    });
+    let (encoding, bom) = match charset {
+        Some(label) => {
+            // `ReadBufferAsString` removes at most one pair of quotes.
+            let label = label
+                .strip_prefix('"')
+                .and_then(|label| label.strip_suffix('"'))
+                .unwrap_or(label);
+            let encoding = Encoding::for_label(label.as_bytes()).ok_or_else(|| {
+                ServiceError::backend(
+                    "The character set provided in ContentType is invalid. Cannot read content \
+                     as string using an invalid character set.",
+                )
+            })?;
+            let bom = Encoding::for_bom(body)
+                .filter(|(found, _)| *found == encoding)
+                .map_or(0, |(_, length)| length);
+            (encoding, bom)
+        }
+        None => Encoding::for_bom(body).unwrap_or((UTF_8, 0)),
+    };
+    let body = &body[bom..];
+    if [UTF_8, UTF_16LE, UTF_16BE].contains(&encoding) {
+        let (text, malformed) = encoding.decode_without_bom_handling(body);
+        return Ok((!malformed).then(|| text.into_owned()));
+    }
+    let mut text = String::new();
+    ferrofin_util::code_page::Decoder::declared(encoding).decode(body, true, &mut text);
+    Ok(Some(text))
 }
 
 /// OpenSubtitles' hash: file size plus the little-endian 64-bit words in
@@ -1301,33 +1728,41 @@ fn download_limit_reached() -> ServiceError {
 }
 
 /// A refused `/download`, with the API's reply unless it is an HTML page
-/// (`GetSubtitlesInternal`'s `[html]`).
+/// (`GetSubtitlesInternal`'s `[html]`). A blank reply gives way to the
+/// `x-reason` header, as `ApiResponse` does.
 fn invalid_download_response(
     file_id: i64,
     status: reqwest::StatusCode,
     body: &[u8],
+    reason: Option<&str>,
 ) -> ServiceError {
-    let body = String::from_utf8_lossy(body);
+    let mut body = String::from_utf8_lossy(body);
+    if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty())
+        && body.trim().is_empty()
+    {
+        body = reason.to_owned().into();
+    }
     let body = if body.to_ascii_lowercase().contains("<html") {
         "[html]".into()
     } else {
         body
     };
     ServiceError::backend(format!(
-        "Invalid response for file {file_id}: {status}\n\n{body}"
+        "Invalid response for file {file_id}: {}\n\n{body}",
+        status_name(status)
     ))
 }
 
 /// `UpdateResetTime`: the API's reset times wander by a second or two, so a
 /// time within two seconds of the known one is not a change.
-fn update_reset_time(state: &mut DownloadState, reset: chrono::DateTime<chrono::Utc>) {
-    if state
-        .limit_reset
+fn update_reset_time(quota: &mut UserQuota, reset: chrono::DateTime<chrono::Utc>) {
+    if quota
+        .reset_time
         .is_some_and(|known| (known - reset).num_milliseconds().abs() <= 2_000)
     {
         return;
     }
-    state.limit_reset = Some(reset);
+    quota.reset_time = Some(reset);
     tracing::debug!(limit_reset = %reset, "OpenSubtitles quota reset time updated");
 }
 
@@ -1354,6 +1789,9 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         &self,
         request: &SubtitleSearchRequest,
     ) -> Result<Vec<RemoteSubtitleInfo>, ServiceError> {
+        if self.api.upgrade_required() {
+            return Ok(Vec::new());
+        }
         let cfg = self.config().await?;
         if !cfg.is_configured() {
             // Unconfigured provider contributes no candidates (not an error).
@@ -1380,6 +1818,18 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             tracing::debug!(item_id = %request.item_id, "no media path; not searched");
             return Ok(Vec::new());
         };
+        let hash = if media_path.to_ascii_lowercase().ends_with(".strm") {
+            None
+        } else {
+            movie_hash(media_path)
+                .await
+                .map_err(|e| ServiceError::backend(format!("subtitle movie hash failed: {e}")))?
+        };
+        if request.is_perfect_match == Some(true) && hash.is_none() {
+            // Only hash matches would be kept, and nothing matches without a hash.
+            tracing::debug!(item_id = %request.item_id, "perfect match requested but the file has no hash; not searched");
+            return Ok(Vec::new());
+        }
         let Some(language) = self.search_language(request, &cfg).await? else {
             // Not searched, as upstream; at debug, since the scheduled task asks once per video.
             tracing::debug!(
@@ -1388,14 +1838,6 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 "OpenSubtitles has no code for this language"
             );
             return Ok(Vec::new());
-        };
-
-        let hash = if media_path.to_ascii_lowercase().ends_with(".strm") {
-            None
-        } else {
-            movie_hash(media_path)
-                .await
-                .map_err(|e| ServiceError::backend(format!("subtitle movie hash failed: {e}")))?
         };
         let options = search_options(request, language, hash, imdb_id, media_path);
 
@@ -1413,91 +1855,126 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         self.validate_config(&cfg).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "GetSubtitlesInternal's steps, in its order"
+    )]
     async fn get_subtitles(
         &self,
         provider_local_id: &str,
     ) -> Result<SubtitleResponse, ServiceError> {
-        let cfg = self.config().await?;
-        if !cfg.has_account() {
-            return Err(ServiceError::unauthorized(
-                "OpenSubtitles account username and/or password are not set up",
+        // Port of `GetSubtitlesInternal`, in its order: the id, the quota,
+        // the id's parts, then the account (`GetLoginAsync`).
+        if provider_local_id.trim().is_empty() {
+            return Err(ServiceError::invalid_input(
+                "Missing param (Parameter 'id')",
             ));
         }
-        let parsed = parse_subtitle_id(provider_local_id)
-            .ok_or_else(|| ServiceError::invalid_input("invalid OpenSubtitles subtitle id"))?;
+        if self.api.upgrade_required() {
+            return Err(ServiceError::backend(UPGRADE_REQUIRED));
+        }
+        let cfg = self.config().await?;
+        {
+            let mut state = self.lock_state().await;
+            self.ensure_quota(&mut state, &cfg).await?;
+        }
+        let parsed = parse_subtitle_id(provider_local_id)?;
         let file_id = parsed.file_id;
+        if !cfg.has_account() {
+            return Err(ServiceError::unauthorized(
+                "Account username and/or password are not set up",
+            ));
+        }
 
-        // Port of `GetSubtitlesInternal`. A rejected token is dropped and the
-        // download tried once more with a fresh login; upstream retries
-        // without a bound.
+        // `SendAuthenticatedAsync`: a rejected token is dropped and the
+        // download tried once more with a fresh login; a second rejection
+        // marks the credentials invalid.
         let mut retried = false;
         let link = loop {
             let token = {
-                let mut state = self.state.lock().await;
-                self.ensure_quota(&mut state, &cfg).await?;
-                self.session_token(&mut state, &cfg).await?
+                let mut state = self.lock_state().await;
+                self.login(&mut state, &cfg)
+                    .await?
+                    .ok_or_else(|| ServiceError::unauthorized(NO_LOGIN))?
             };
-            // Turn the file id into a one-time download link.
-            let response = self
-                .http
-                .post(format!("{}/download", self.base_url))
-                .header("Api-Key", cfg.effective_api_key())
-                .header(reqwest::header::USER_AGENT, USER_AGENT)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .bearer_auth(token.expose_secret())
-                .json(&DownloadRequest {
+            let (status, reason, body) = self
+                .request_download(&cfg, &token, file_id, &parsed.format)
+                .await?;
+            // Upstream's `ApiResponse` reads no data from a failed reply, which
+            // leaves its 406 branch and the reset time it carries unreachable;
+            // they are read here, as the plugin means them to be.
+            let info: Option<DownloadResponse> = if status.is_success() {
+                // The reply that does not parse is left out of the message:
+                // it may hold the one-time link (LOGGING.md §5).
+                serde_json::from_slice(&body).map_err(|_| {
+                    ServiceError::backend(format!(
+                        "Failed to parse response, code: {}, context: file id: {file_id}",
+                        status_name(status)
+                    ))
+                })?
+            } else {
+                serde_json::from_slice(&body).ok().flatten()
+            };
+            // The plugin's `int Remaining`: a reply without the count reads as
+            // none left; a `null` reply (no data) as unknown.
+            let remaining = info.as_ref().map(|info| info.remaining.unwrap_or(0));
+            let mut state = self.lock_state().await;
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                state.forget_rejected(&token);
+                if retried {
+                    let body = String::from_utf8_lossy(&body);
+                    self.mark_credentials_invalid(&mut state, &cfg, status, &body)
+                        .await;
+                    return Err(ServiceError::unauthorized(REJECTED_LOGIN));
+                }
+                tracing::info!(
                     file_id,
-                    sub_format: parsed.format.clone(),
-                })
-                .send_limited(&self.limiter)
-                .await
-                .map_err(request_err)?;
-            let status = response.status();
-            let body = response.counted_bytes().await.map_err(body_err)?;
-            let info: DownloadResponse = serde_json::from_slice(&body).unwrap_or_default();
-            let mut state = self.state.lock().await;
-            if let Some(reset) = info.reset_time {
-                update_reset_time(&mut state, reset);
+                    "OpenSubtitles rejected the login token, logging in again"
+                );
+                retried = true;
+                continue;
+            }
+            if let Some(reset) = info.as_ref().and_then(|info| info.reset_time)
+                && let Some(quota) = state.account_quota(&cfg)
+            {
+                update_reset_time(quota, reset);
             }
             if status == reqwest::StatusCode::NOT_ACCEPTABLE
-                && info.remaining.is_some_and(|remaining| remaining <= 0)
+                && remaining.is_some_and(|remaining| remaining <= 0)
             {
                 if let Some(quota) = state.account_quota(&cfg) {
                     quota.remaining_downloads = Some(0);
                 }
                 return Err(download_limit_reached());
             }
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                state.forget_rejected(&token);
-                if !retried {
-                    tracing::debug!(file_id, "OpenSubtitles refused the token; logging in again");
-                    retried = true;
-                    continue;
-                }
-            }
             if !status.is_success() {
-                return Err(invalid_download_response(file_id, status, &body));
+                return Err(invalid_download_response(
+                    file_id,
+                    status,
+                    &body,
+                    reason.as_deref(),
+                ));
             }
             if let Some(quota) = state.account_quota(&cfg) {
-                quota.remaining_downloads = info.remaining;
+                quota.remaining_downloads = remaining;
                 // Info, as upstream: one line per subtitle a user downloads,
                 // bounded by the account's daily quota.
-                tracing::info!(
-                    remaining = info.remaining,
-                    "remaining OpenSubtitles downloads"
-                );
+                tracing::info!(remaining, "remaining OpenSubtitles downloads");
             }
             break info
-                .link
+                .and_then(|info| info.link)
                 .filter(|link| !link.trim().is_empty())
                 .ok_or_else(|| {
                     ServiceError::backend(format!(
-                        "Failed to obtain download link for file {file_id}: {status} (empty response)"
+                        "Failed to obtain download link for file {file_id}: {} (empty response)",
+                        status_name(status)
                     ))
                 })?;
         };
 
-        let content = self.download_link(&link, file_id).await?;
+        let content = self
+            .download_link(&link, file_id, cfg.effective_api_key())
+            .await?;
 
         Ok(SubtitleResponse {
             language: parsed.language,
@@ -1529,6 +2006,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// The vendored settings page loads its script by the name it is
+    /// registered under, the script reads and saves the configuration of this
+    /// plugin's id, and it is served as JavaScript: jellyfin-web imports it as
+    /// a module, which a browser refuses as `text/html`.
+    #[test]
+    fn the_settings_page_loads_its_script_which_addresses_this_plugin() {
+        let [page, script] = config_pages();
+        let html = std::str::from_utf8(&page.bytes).unwrap();
+        assert_eq!(page.name, "opensubtitles");
+        assert!(html.contains(&format!(r#"data-controller="__plugin/{}""#, script.name)));
+        let js = std::str::from_utf8(&script.bytes).unwrap();
+        assert!(js.contains(&format!("pluginUniqueId: '{PLUGIN_ID}'")));
+        assert_eq!(script.content_type, Some("application/javascript"));
+    }
 
     #[tokio::test]
     async fn movie_hash_uses_file_size_and_little_endian_end_blocks() {
@@ -1621,6 +2113,7 @@ mod tests {
                 api_key: SecretString::from(key),
                 username: "user".to_owned(),
                 password: SecretString::from("password"),
+                credentials_invalid: false,
             };
             provider
                 .validate_config(&cfg)
@@ -1710,6 +2203,7 @@ mod tests {
     #[case(403, "nope", "Forbidden - nope")]
     #[case(429, r#"x"message":y"#, "TooManyRequests - x\"message\":y")]
     #[case(502, &"z".repeat(150), "BadGateway")]
+    #[case(426, r#"{"message":"upgrade"}"#, UPGRADE_REQUIRED)]
     fn a_rejected_login_is_explained_as_upstream_does(
         #[case] status: u16,
         #[case] body: &str,
@@ -1781,8 +2275,14 @@ mod tests {
                                     },
                                 )
                         };
+                        // `with_headers`: what precedes a blank line is headers.
+                        let (headers, body) = body
+                            .split_once("\r\n\r\n")
+                            .map_or((String::new(), body.as_str()), |(headers, body)| {
+                                (format!("{headers}\r\n"), body)
+                            });
                         let response = format!(
-                            "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} Mock\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = socket.write_all(response.as_bytes()).await;
@@ -1806,6 +2306,11 @@ mod tests {
                 .filter(|request| request.starts_with(prefix))
                 .count()
         }
+    }
+
+    /// A reply that also sends `headers` (CRLF-separated `Name: value` lines).
+    fn with_headers(status: u16, headers: &str, body: &str) -> (u16, String) {
+        (status, format!("{headers}\r\n\r\n{body}"))
     }
 
     /// A JWT whose payload is `{"exp": exp}` (the signature is not checked).
@@ -1857,9 +2362,9 @@ mod tests {
         (provider, plugins)
     }
 
-    /// `OpenSubtitleDownloader.Login`: the token is kept until it expires
-    /// (`DateTime.UtcNow < _login.ExpirationDate`), so downloads do not log in
-    /// again; the user's quota is read once, after the login.
+    /// `GetLoginAsync`: the token is kept until 5 minutes before it expires
+    /// (`DateTime.UtcNow < _renewAt`), so downloads do not log in again; the
+    /// user's quota is read once, after the login.
     #[tokio::test]
     async fn downloads_reuse_one_login_until_it_expires() {
         let mock = ApiMock::start(|base| {
@@ -1884,13 +2389,25 @@ mod tests {
         assert_eq!(mock.count("POST /login"), 1);
         assert_eq!(mock.count("GET /infos/user"), 1);
         assert_eq!(mock.count("POST /download"), 2);
+        let exp = chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap();
+        assert_eq!(
+            provider
+                .lock_state()
+                .await
+                .session
+                .as_ref()
+                .map(|s| s.renew_at),
+            Some(exp - RENEWAL_MARGIN),
+            "renewed 5 minutes before it expires"
+        );
     }
 
+    /// Past its renewal time the session logs in again.
     #[tokio::test]
-    async fn an_expired_token_logs_in_again() {
+    async fn a_session_due_for_renewal_logs_in_again() {
         let mock = ApiMock::start(|base| {
             vec![
-                ("/login", vec![login_reply(PAST_PAYLOAD)]),
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
                 ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
                 ("/download", vec![download_reply(base, 19)]),
                 ("/file/", vec![(200, SRT.to_owned())]),
@@ -1899,11 +2416,64 @@ mod tests {
         .await;
         let (provider, _) = account_provider(&mock, "user");
 
+        provider.get_subtitles("srt-en-1").await.expect("download");
+        due_for_renewal(&provider).await;
+        provider.get_subtitles("srt-en-1").await.expect("download");
+
+        assert_eq!(mock.count("POST /login"), 2);
+    }
+
+    /// B7: a token whose expiry is past, absent or unreadable is used for 23
+    /// hours (`_fallbackLifetime`), not logged in again for every request.
+    #[rstest::rstest]
+    #[case::past(token(PAST_PAYLOAD))]
+    #[case::no_exp(token("e30"))]
+    #[case::opaque("opaque".to_owned())]
+    #[tokio::test]
+    async fn a_token_without_a_future_expiry_is_used_for_23_hours(#[case] token: String) {
+        let mock = ApiMock::start(move |base| {
+            vec![
+                ("/login", vec![(200, format!(r#"{{"token":"{token}"}}"#))]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                ("/download", vec![download_reply(base, 19)]),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        let before = chrono::Utc::now();
         for _ in 0..2 {
             provider.get_subtitles("srt-en-1").await.expect("download");
         }
 
-        assert_eq!(mock.count("POST /login"), 2);
+        assert_eq!(mock.count("POST /login"), 1);
+        let renew_at = provider
+            .lock_state()
+            .await
+            .session
+            .as_ref()
+            .map(|s| s.renew_at)
+            .expect("logged in");
+        assert!(
+            renew_at >= before + FALLBACK_LIFETIME
+                && renew_at <= chrono::Utc::now() + FALLBACK_LIFETIME,
+            "{renew_at}"
+        );
+    }
+
+    /// Moves the session's renewal time into the past, as if its time had
+    /// passed.
+    async fn due_for_renewal(provider: &OpenSubtitlesProvider) {
+        let mut state = provider.lock_state().await;
+        let session = state.session.as_mut().expect("logged in");
+        session.renew_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+    }
+
+    /// The stored `CredentialsInvalid`.
+    async fn credentials_invalid(plugins: &Arc<dyn PluginManager>) -> serde_json::Value {
+        let stored = plugins.get_plugin_configuration(PLUGIN_ID).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&stored).unwrap()["CredentialsInvalid"].clone()
     }
 
     /// gl-1160: the link OpenSubtitles answers with is a destination a third
@@ -1988,6 +2558,56 @@ mod tests {
         );
     }
 
+    /// `DownloadSubtitleAsync` sends the link through `RequestHandler`, which
+    /// adds the `Api-Key` that `POST /download` sent (the operator's override,
+    /// else the shared key), and `HttpClient` keeps it on every redirect hop
+    /// (gl-2132).
+    #[rstest::rstest]
+    #[case::shared_key("", DEFAULT_API_KEY)]
+    #[case::override_key("operator-key", "operator-key")]
+    #[tokio::test]
+    async fn the_link_and_each_redirect_hop_carry_the_api_key(
+        #[case] api_key: &str,
+        #[case] sent: &str,
+    ) {
+        use crate::mock_http::MockServer;
+        let file = MockServer::start_raw(vec![MockServer::raw_ok("", SRT.as_bytes())]).await;
+        let hop = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}/file/1.srt\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            file.base_url
+        );
+        let source = MockServer::start_raw(vec![hop.into_bytes()]).await;
+        let link = format!("{}/link/1.srt", source.base_url);
+        let mock = ApiMock::start(move |_| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![(200, format!(r#"{{"link":"{link}","remaining":19}}"#))],
+                ),
+            ]
+        })
+        .await;
+        let config = format!(r#"{{"ApiKey":"{api_key}","Username":"user","Password":"secret"}}"#);
+        let plugins =
+            crate::plugin_config::tests_support::manager_with(PLUGIN_ID, config.into_bytes());
+        let provider = OpenSubtitlesProvider::new(plugins)
+            .with_base_url(&mock.base_url)
+            .with_link_destinations(PrivateAllowList::parse("127.0.0.1").0);
+
+        let response = provider.get_subtitles("srt-en-1").await.expect("download");
+
+        assert_eq!(response.content, SRT.as_bytes());
+        let header = format!("api-key: {}\r\n", sent.to_ascii_lowercase());
+        for (server, what) in [(&source, "the link"), (&file, "the redirect hop")] {
+            let heads = server.heads();
+            assert_eq!(heads.len(), 1, "{what} was fetched once");
+            assert!(heads[0].contains(&header), "{what}: {}", heads[0]);
+        }
+    }
+
     /// A link on a listed host that redirects to a private address the list
     /// does not name is refused at the hop, and nothing reaches that address.
     #[tokio::test]
@@ -2065,8 +2685,11 @@ mod tests {
             .await
             .expect_err("a 404 link fails the download");
 
+        assert_eq!(
+            error.message(),
+            "Subtitle with Id 1 could not be downloaded: NotFound"
+        );
         let text = format!("{error} {error:?}");
-        assert!(text.contains("404"), "{text}");
         assert!(!text.contains("one-time-token"), "{text}");
         assert_eq!(source.requests(), 1, "the link was fetched");
     }
@@ -2132,6 +2755,12 @@ mod tests {
             );
         }
 
+        // The quota is checked before the id is.
+        let error = provider.get_subtitles("srt-en").await.expect_err("limit");
+        assert!(
+            ferrofin_traits::subtitles::is_rate_limit_exceeded(&error),
+            "{error:?}"
+        );
         assert_eq!(
             mock.count("POST /download"),
             1,
@@ -2185,10 +2814,7 @@ mod tests {
     async fn an_expired_spent_session_logs_in_again_past_its_reset() {
         let mock = ApiMock::start(|base| {
             vec![
-                (
-                    "/login",
-                    vec![login_reply(PAST_PAYLOAD), login_reply(FUTURE_PAYLOAD)],
-                ),
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
                 (
                     "/infos/user",
                     vec![
@@ -2213,6 +2839,7 @@ mod tests {
         let (provider, _) = account_provider(&mock, "user");
 
         provider.get_subtitles("srt-en-1").await.expect_err("spent");
+        due_for_renewal(&provider).await;
         provider
             .get_subtitles("srt-en-1")
             .await
@@ -2267,10 +2894,13 @@ mod tests {
         assert_eq!(mock.count("GET /infos/user"), 3);
     }
 
-    /// The retry after a rejected token is bounded: a second rejection fails
-    /// the download, and its token is not kept.
+    /// B7, `SendAuthenticatedAsync`: the retry after a rejected token is
+    /// bounded. A second rejection marks the credentials invalid (saved in the
+    /// plugin's settings) and fails the download with upstream's message; the
+    /// next download fails at once ("Unable to login"), with no login tried,
+    /// until the settings are saved again.
     #[tokio::test]
-    async fn a_second_rejection_fails_the_download_and_drops_the_token() {
+    async fn a_second_rejection_marks_the_credentials_invalid() {
         let mock = ApiMock::start(|_| {
             vec![
                 ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
@@ -2279,26 +2909,96 @@ mod tests {
             ]
         })
         .await;
-        let (provider, _) = account_provider(&mock, "user");
+        let (provider, plugins) = account_provider(&mock, "user");
 
         let error = provider.get_subtitles("srt-en-1").await.expect_err("401");
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid response for file 1: 401"),
-            "{error}"
-        );
+        assert!(matches!(error, ServiceError::Unauthorized(_)), "{error:?}");
+        assert_eq!(error.message(), REJECTED_LOGIN);
         assert_eq!(mock.count("POST /login"), 2);
         assert_eq!(mock.count("POST /download"), 2);
+        assert_eq!(credentials_invalid(&plugins).await, true);
+        assert!(provider.lock_state().await.session.is_none());
 
-        provider.get_subtitles("srt-en-1").await.expect_err("401");
-        // The next download starts with a login of its own (kept, it would
-        // have tried the rejected token first: 3 logins), then retries once.
+        let error = provider
+            .get_subtitles("srt-en-1")
+            .await
+            .expect_err("invalid");
+        assert!(matches!(error, ServiceError::Unauthorized(_)), "{error:?}");
+        assert_eq!(error.message(), NO_LOGIN);
         assert_eq!(
             mock.count("POST /login"),
-            4,
-            "the rejected token was dropped"
+            2,
+            "no login with invalid credentials"
         );
+        assert_eq!(mock.count("POST /download"), 2);
+
+        // A save of the settings (the settings page clears the flag) logs in
+        // again.
+        plugins
+            .set_plugin_configuration(
+                PLUGIN_ID,
+                br#"{"Username":"user","Password":"secret"}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        provider.configuration_changed();
+        provider.get_subtitles("srt-en-1").await.expect_err("401");
+        assert_eq!(mock.count("POST /login"), 4);
+    }
+
+    /// The flag is saved only into settings that still name the refused
+    /// account: a save for another account since is left as it is.
+    #[tokio::test]
+    async fn invalid_credentials_are_not_saved_over_another_account() {
+        let mock = ApiMock::start(|_| vec![("/login", vec![(401, "{}".to_owned())])]).await;
+        let (provider, plugins) = account_provider(&mock, "user");
+        let refused: OpenSubtitlesConfig =
+            serde_json::from_str(r#"{"Username":"user","Password":"secret"}"#).unwrap();
+        plugins
+            .set_plugin_configuration(
+                PLUGIN_ID,
+                br#"{"Username":"other","Password":"secret"}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let mut state = provider.lock_state().await;
+        provider
+            .mark_credentials_invalid(
+                &mut state,
+                &refused,
+                reqwest::StatusCode::UNAUTHORIZED,
+                "{}",
+            )
+            .await;
+
+        assert_eq!(credentials_invalid(&plugins).await, serde_json::Value::Null);
+    }
+
+    /// A login check that works clears `CredentialsInvalid` while the settings
+    /// name the account it checked, and leaves another account's mark.
+    #[tokio::test]
+    async fn a_working_login_check_clears_the_mark_of_its_account() {
+        let mock = ApiMock::start(|_| vec![("/login", vec![login_reply(FUTURE_PAYLOAD)])]).await;
+        let (provider, plugins) = account_provider(&mock, "user");
+        plugins
+            .set_plugin_configuration(
+                PLUGIN_ID,
+                br#"{"Username":"user","Password":"secret","CredentialsInvalid":true}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+
+        provider
+            .validate_login(br#"{"Username":"other","Password":"secret"}"#)
+            .await
+            .expect("validated");
+        assert_eq!(credentials_invalid(&plugins).await, true);
+        provider
+            .validate_login(br#"{"Username":"user","Password":"secret"}"#)
+            .await
+            .expect("validated");
+        assert_eq!(credentials_invalid(&plugins).await, false);
     }
 
     /// `Login`'s account check: a download without a username or password
@@ -2314,6 +3014,30 @@ mod tests {
             .expect_err("no account");
 
         assert!(matches!(error, ServiceError::Unauthorized(_)), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "Account username and/or password are not set up"
+        );
+        assert_eq!(mock.count(""), 0);
+    }
+
+    /// `GetSubtitlesInternal` checks the id before the account: a blank id is
+    /// its `ArgumentException` (a 400), a malformed one its `FormatException`
+    /// (a 500), neither asking anything of the API.
+    #[tokio::test]
+    async fn the_id_is_checked_before_the_account() {
+        let mock = ApiMock::start(|_| Vec::new()).await;
+        let (provider, _) = account_provider(&mock, " ");
+
+        let error = provider.get_subtitles(" ").await.expect_err("blank id");
+        assert!(matches!(error, ServiceError::InvalidInput(_)), "{error:?}");
+        assert_eq!(error.message(), "Missing param (Parameter 'id')");
+        let error = provider
+            .get_subtitles("srt-en")
+            .await
+            .expect_err("malformed");
+        assert!(matches!(error, ServiceError::Backend(_)), "{error:?}");
+        assert_eq!(error.message(), "Invalid subtitle id format: srt-en");
         assert_eq!(mock.count(""), 0);
     }
 
@@ -2337,20 +3061,14 @@ mod tests {
         let (provider, _) = account_provider(&mock, "user");
 
         let error = provider.get_subtitles("srt-en-1").await.expect_err("403");
-        assert!(
-            error.to_string().contains(
-                r#"403 Forbidden
-
-{"message":"forbidden"}"#
-            ),
-            "{error}"
+        assert_eq!(
+            error.message(),
+            "Invalid response for file 1: Forbidden\n\n{\"message\":\"forbidden\"}"
         );
         let error = provider.get_subtitles("srt-en-1").await.expect_err("503");
-        assert!(
-            error
-                .to_string()
-                .ends_with("503 Service Unavailable\n\n[html]"),
-            "{error}"
+        assert_eq!(
+            error.message(),
+            "Invalid response for file 1: ServiceUnavailable\n\n[html]"
         );
     }
 
@@ -2380,21 +3098,177 @@ mod tests {
         assert_eq!(response.content, SRT.as_bytes());
     }
 
+    /// A `/download` reply that does not parse fails as the plugin's
+    /// `ApiResponse` does, without the reply, which may hold the link; a
+    /// `null` reply is one with no link.
+    #[tokio::test]
+    async fn an_unreadable_download_reply_fails_without_its_body() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![
+                        (200, format!(r#"{{"link":"{base}/file/1.srt","remaining":"#)),
+                        (200, "null".to_owned()),
+                    ],
+                ),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        let error = provider
+            .get_subtitles("srt-en-1")
+            .await
+            .expect_err("bad reply");
+        assert_eq!(
+            error.message(),
+            "Failed to parse response, code: OK, context: file id: 1"
+        );
+        let error = provider
+            .get_subtitles("srt-en-1")
+            .await
+            .expect_err("no data");
+        assert_eq!(
+            error.message(),
+            "Failed to obtain download link for file 1: OK (empty response)"
+        );
+        assert_eq!(mock.count("GET /file/"), 0);
+    }
+
+    /// The plugin's `int Remaining`: a download reply without the count
+    /// leaves none, so the next download waits for the reset time.
+    #[tokio::test]
+    async fn a_download_reply_without_its_count_spends_the_quota() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![(
+                        200,
+                        format!(
+                            r#"{{"link":"{base}/file/1.srt","reset_time_utc":"2100-01-01T00:00:00Z"}}"#
+                        ),
+                    )],
+                ),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        provider.get_subtitles("srt-en-1").await.expect("download");
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("spent");
+
+        assert!(
+            ferrofin_traits::subtitles::is_rate_limit_exceeded(&error),
+            "{error:?}"
+        );
+        assert_eq!(mock.count("POST /download"), 1);
+    }
+
+    /// `LoginInfo.User` is the login reply's account until the quota read
+    /// replaces it, so with that read refused a download still counts the
+    /// quota down, and a spent one stops the next download.
+    #[tokio::test]
+    async fn a_refused_quota_read_still_counts_downloads() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                (
+                    "/login",
+                    vec![(
+                        200,
+                        format!(
+                            r#"{{"token":"{}","user":{{"allowed_downloads":20}}}}"#,
+                            token(FUTURE_PAYLOAD)
+                        ),
+                    )],
+                ),
+                ("/infos/user", vec![(403, "{}".to_owned())]),
+                (
+                    "/download",
+                    vec![(
+                        200,
+                        format!(
+                            r#"{{"link":"{base}/file/1.srt","remaining":0,"reset_time_utc":"2100-01-01T00:00:00Z"}}"#
+                        ),
+                    )],
+                ),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        provider.get_subtitles("srt-en-1").await.expect("download");
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("spent");
+
+        assert!(
+            ferrofin_traits::subtitles::is_rate_limit_exceeded(&error),
+            "{error:?}"
+        );
+        assert_eq!(mock.count("POST /download"), 1);
+    }
+
+    /// The link's subtitle is handed on as UTF-8, as the plugin's
+    /// `ReadAsStringAsync` and `Encoding.UTF8.GetBytes` leave it: decoded in
+    /// the charset its `Content-Type` names, its byte-order mark dropped.
+    #[tokio::test]
+    async fn a_downloaded_subtitle_is_handed_on_as_utf8() {
+        use crate::mock_http::MockServer;
+        let source = MockServer::start_raw(vec![
+            MockServer::raw_ok(
+                "Content-Type: application/x-subrip; charset=windows-1252\r\nContent-Length: 4\r\n",
+                b"caf\xE9",
+            ),
+            MockServer::raw_ok("Content-Length: 5\r\n", b"\xEF\xBB\xBFhi"),
+        ])
+        .await;
+        let source_port = source.base_url.rsplit(':').next().unwrap().to_owned();
+        let mock = ApiMock::start(move |_| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![(
+                        200,
+                        format!(
+                            r#"{{"link":"http://localhost:{source_port}/file/1.srt","remaining":19}}"#
+                        ),
+                    )],
+                ),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+        let provider = provider.with_link_destinations(PrivateAllowList::parse("localhost").0);
+
+        let legacy = provider.get_subtitles("srt-en-1").await.expect("download");
+        assert_eq!(legacy.content, "caf\u{e9}".as_bytes());
+        let marked = provider.get_subtitles("srt-en-1").await.expect("download");
+        assert_eq!(marked.content, b"hi");
+    }
+
     /// `UpdateResetTime`: a reset time within two seconds of the known one is
     /// the same time.
     #[test]
     fn reset_times_within_two_seconds_are_the_same() {
         let known = chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap();
-        let mut state = DownloadState {
-            limit_reset: Some(known),
-            ..DownloadState::default()
+        let mut quota = UserQuota {
+            reset_time: Some(known),
+            ..UserQuota::default()
         };
 
-        update_reset_time(&mut state, known + chrono::Duration::milliseconds(1_999));
-        assert_eq!(state.limit_reset, Some(known));
-        update_reset_time(&mut state, known - chrono::Duration::milliseconds(2_500));
+        update_reset_time(&mut quota, known + chrono::Duration::milliseconds(1_999));
+        assert_eq!(quota.reset_time, Some(known));
+        update_reset_time(&mut quota, known - chrono::Duration::milliseconds(2_500));
         assert_eq!(
-            state.limit_reset,
+            quota.reset_time,
             Some(known - chrono::Duration::milliseconds(2_500))
         );
     }
@@ -2463,7 +3337,7 @@ mod tests {
             password: SecretString::from("secret".to_owned()),
             api_key: SecretString::from(DEFAULT_API_KEY.to_owned()),
             token: SecretString::from(token.to_owned()),
-            expires_at: chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
+            renew_at: chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
             quota: None,
         };
         let rejected = SecretString::from("first".to_owned());
@@ -2517,16 +3391,112 @@ mod tests {
         assert_eq!(mock.count("POST /login"), 2);
     }
 
+    /// `ConfigurationChanged` → `Reset`: any save of the settings, the same
+    /// account's included, drops the session and the login backoff.
+    #[tokio::test]
+    async fn a_settings_save_drops_the_session_and_the_backoff() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                (
+                    "/login",
+                    vec![
+                        login_reply(FUTURE_PAYLOAD),
+                        (500, "{}".to_owned()),
+                        login_reply(FUTURE_PAYLOAD),
+                    ],
+                ),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                ("/download", vec![download_reply(base, 19)]),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+        provider.get_subtitles("srt-en-1").await.expect("download");
+
+        provider.configuration_changed();
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("500");
+        assert_eq!(error.message(), NO_LOGIN);
+        assert_eq!(
+            mock.count("POST /login"),
+            2,
+            "the same account logs in again"
+        );
+        provider
+            .get_subtitles("srt-en-1")
+            .await
+            .expect_err("backing off");
+        assert_eq!(mock.count("POST /login"), 2, "backing off");
+
+        provider.configuration_changed();
+        provider.get_subtitles("srt-en-1").await.expect("download");
+        assert_eq!(mock.count("POST /login"), 3, "the backoff was dropped");
+    }
+
     /// `LoginInfo.ExpirationDate`: the JWT payload's `exp`, in seconds; a
-    /// token without one counts as expired.
+    /// token without one counts as expired. The last four cases are
+    /// `LoginInfoTests` (`262958c`).
     #[rstest::rstest]
     #[case::year_2100(token(FUTURE_PAYLOAD), 4_102_444_800)]
     #[case::year_2001(token(PAST_PAYLOAD), 1_000_000_000)]
     #[case::no_exp(token("e30"), 0)]
     #[case::not_a_jwt("opaque".to_owned(), 0)]
     #[case::bad_base64(token("!!!"), 0)]
+    #[case::empty(String::new(), 0)]
+    #[case::not_a_jwt_upstream("not-a-jwt".to_owned(), 0)]
+    #[case::invalid_base64("a.!!!.c".to_owned(), 0)]
+    #[case::base64url(UPSTREAM_JWT.to_owned(), 1_767_268_800)]
     fn the_token_expires_at_its_exp(#[case] token: String, #[case] expected: i64) {
         assert_eq!(token_expiry(&token).timestamp(), expected);
+    }
+
+    /// `LoginInfoTests.ExpirationDate_ReadFromJwt`'s token: header
+    /// `{"alg":"HS256"}`, payload `{"sub":">>>???","exp":1767268800}`, whose
+    /// base64url uses `-` and `_`.
+    const UPSTREAM_JWT: &str =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI-Pj4_Pz8iLCJleHAiOjE3NjcyNjg4MDB9.sig";
+
+    #[test]
+    fn the_upstream_jwt_payload_uses_the_base64url_alphabet() {
+        let payload = UPSTREAM_JWT.split('.').nth(1).unwrap();
+        assert!(payload.contains(['-', '_']));
+    }
+
+    /// `_renewAt`: 5 minutes before the expiry, unless that is not more than
+    /// 5 minutes away; then 23 hours on.
+    #[rstest::rstest]
+    #[case::a_day(24 * 60 * 60, 24 * 60 * 60 - 300)]
+    #[case::just_over_ten_minutes(601, 301)]
+    #[case::ten_minutes(600, 23 * 60 * 60)]
+    #[case::four_minutes(240, 23 * 60 * 60)]
+    #[case::past(-60, 23 * 60 * 60)]
+    fn a_token_is_renewed_5_minutes_before_it_expires(
+        #[case] expires_in: i64,
+        #[case] renewed_in: i64,
+    ) {
+        let now = chrono::DateTime::from_timestamp(1_767_268_800, 0).unwrap();
+        let expiry = now + chrono::TimeDelta::seconds(expires_in);
+        assert_eq!(
+            renew_at(expiry, now),
+            now + chrono::TimeDelta::seconds(renewed_in)
+        );
+        assert_eq!(
+            renew_at(chrono::DateTime::<chrono::Utc>::MIN_UTC, now),
+            now + FALLBACK_LIFETIME
+        );
+    }
+
+    /// `OnLoginFailed`'s backoff: 1, 2, 4 … minutes, at most an hour.
+    #[rstest::rstest]
+    #[case(1, 1)]
+    #[case(2, 2)]
+    #[case(3, 4)]
+    #[case(6, 32)]
+    #[case(7, 60)]
+    #[case(11, 60)]
+    #[case(u32::MAX, 60)]
+    fn a_failed_login_backs_off_doubling_to_an_hour(#[case] failures: u32, #[case] minutes: i64) {
+        assert_eq!(login_backoff(failures), chrono::TimeDelta::minutes(minutes));
     }
 
     #[test]
@@ -2571,8 +3541,101 @@ mod tests {
         assert!(p.is_hearing_impaired && p.is_forced);
         let plain = parse_subtitle_id("srt-fre-7").unwrap();
         assert!(!plain.is_hearing_impaired && !plain.is_forced);
-        assert!(parse_subtitle_id("998877").is_none());
-        assert!(parse_subtitle_id("srt-eng-x").is_none());
+        assert_eq!(parse_subtitle_id("srt-eng-\t7\n").unwrap().file_id, 7);
+    }
+
+    /// `GetSubtitlesInternal`'s id checks fail as the C# does: its
+    /// `FormatException` for fewer than three parts, and `int.Parse`'s
+    /// exceptions for the file id. All are 500s upstream.
+    #[rstest::rstest]
+    #[case("998877", "Invalid subtitle id format: 998877")]
+    #[case("srt-eng", "Invalid subtitle id format: srt-eng")]
+    #[case("srt-eng-x", "The input string 'x' was not in a correct format.")]
+    #[case("srt-eng--sdh", "The input string '' was not in a correct format.")]
+    #[case(
+        "srt-eng-2147483648",
+        "Value was either too large or too small for an Int32."
+    )]
+    #[case(
+        "srt-eng-99999999999x",
+        "The input string '99999999999x' was not in a correct format."
+    )]
+    fn a_malformed_subtitle_id_fails_as_the_plugin_does(#[case] id: &str, #[case] expected: &str) {
+        let error = parse_subtitle_id(id).err().expect("malformed");
+        assert!(matches!(error, ServiceError::Backend(_)), "{error:?}");
+        assert_eq!(error.message(), expected);
+    }
+
+    /// C#'s `HttpStatusCode` names, which the plugin's messages show.
+    #[rstest::rstest]
+    #[case(200, "OK")]
+    #[case(204, "NoContent")]
+    #[case(406, "NotAcceptable")]
+    #[case(413, "RequestEntityTooLarge")]
+    #[case(414, "RequestUriTooLong")]
+    #[case(416, "RequestedRangeNotSatisfiable")]
+    #[case(418, "418")]
+    #[case(429, "TooManyRequests")]
+    #[case(505, "HttpVersionNotSupported")]
+    #[case(520, "520")]
+    fn status_names_are_the_dotnet_enum_names(#[case] code: u16, #[case] expected: &str) {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert_eq!(status_name(status), expected);
+    }
+
+    /// `ReadAsStringAsync`: the charset, else a byte-order mark, else UTF-8,
+    /// each byte-order mark dropped; bytes invalid there are kept as sent.
+    #[rstest::rstest]
+    #[case(b"hi".as_slice(), None, Some("hi"))]
+    #[case(b"\xEF\xBB\xBFhi".as_slice(), None, Some("hi"))]
+    #[case(b"\xFF\xFEh\0i\0".as_slice(), Some("text/plain"), Some("hi"))]
+    #[case(b"\xFE\xFF\0h\0i".as_slice(), None, Some("hi"))]
+    #[case(b"caf\xE9".as_slice(), Some("text/plain; charset=windows-1252"), Some("caf\u{e9}"))]
+    #[case(b"caf\xE9".as_slice(), Some("text/plain; Charset=\"ISO-8859-1\""), Some("caf\u{e9}"))]
+    #[case(b"\xEF\xBB\xBFhi".as_slice(), Some("application/x-subrip; charset=utf-8"), Some("hi"))]
+    // A charset keeps another encoding's byte-order mark, as .NET does.
+    #[case(b"\xEF\xBB\xBFhi".as_slice(), Some("text/plain; charset=windows-1252"), Some("\u{ef}\u{bb}\u{bf}hi"))]
+    // A file that is only a byte-order mark is empty, so the download fails.
+    #[case(b"\xEF\xBB\xBF".as_slice(), None, Some(""))]
+    #[case(b"caf\xE9".as_slice(), None, None)]
+    #[case(b"caf\xE9".as_slice(), Some("text/plain; charset=utf-8"), None)]
+    fn subtitles_are_read_as_dotnet_reads_them(
+        #[case] body: &[u8],
+        #[case] content_type: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            read_as_string(body, content_type).unwrap().as_deref(),
+            expected
+        );
+    }
+
+    /// A charset no encoding answers to fails the read, as .NET's does.
+    #[test]
+    fn an_unknown_charset_fails_the_read() {
+        let error = read_as_string(b"hi", Some("text/plain; charset=klingon")).unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with("The character set provided in ContentType is invalid."),
+            "{error:?}"
+        );
+    }
+
+    /// A blank refusal names the `x-reason` header instead (`ApiResponse`).
+    #[test]
+    fn a_blank_refusal_names_its_reason() {
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        let error = invalid_download_response(3, forbidden, b" ", Some("quota rule"));
+        assert_eq!(
+            error.message(),
+            "Invalid response for file 3: Forbidden\n\nquota rule"
+        );
+        let error = invalid_download_response(3, forbidden, b"{}", Some("quota rule"));
+        assert_eq!(
+            error.message(),
+            "Invalid response for file 3: Forbidden\n\n{}"
+        );
     }
 
     use serde_json::json;
@@ -2820,8 +3883,8 @@ mod tests {
     }
 
     /// A hashed file sends `moviehash`, and a perfect-match search adds
-    /// `moviehash_match=only` and keeps only the hash matches
-    /// (`MatchFilter`).
+    /// `moviehash_match=only`, leaves out the file name (`d2bd9d1`) and keeps
+    /// only the hash matches (`MatchFilter`).
     #[tokio::test]
     async fn a_perfect_match_search_sends_the_hash_and_keeps_its_matches() {
         let temp = tempfile::tempdir().unwrap();
@@ -2854,9 +3917,93 @@ mod tests {
         assert_eq!(
             searches(&mock),
             [
-                "GET /subtitles?languages=en&moviehash=0000000000020001&moviehash_match=only&query=movie.mkv&type=movie"
+                "GET /subtitles?languages=en&moviehash=0000000000020001&moviehash_match=only&type=movie"
             ]
         );
+    }
+
+    /// `d2bd9d1`: a perfect-match search of an episode sends its hash
+    /// without the file name or the episode's numbers. Without a hash (a
+    /// `.strm`, a file under 64 KiB) it sends nothing, not even the read of
+    /// the language list.
+    #[tokio::test]
+    async fn a_perfect_match_search_sends_only_the_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let hashed = temp.path().join("Show S02E05.mkv");
+        std::fs::write(&hashed, vec![0u8; 131_072]).unwrap();
+        let small = temp.path().join("Show S02E06.mkv");
+        std::fs::write(&small, b"too small to hash").unwrap();
+        let mock = search_api(10, &["en"], no_results()).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let perfect = |path: &std::path::Path| SubtitleSearchRequest {
+            is_perfect_match: Some(true),
+            ..episode_request(path.to_str().unwrap())
+        };
+
+        for path in [temp.path().join("Show S02E07.strm"), small] {
+            assert_eq!(provider.search(&perfect(&path)).await.expect("search"), []);
+        }
+        assert_eq!(mock.count("GET /infos/languages"), 0);
+        assert_eq!(mock.count("GET /subtitles"), 0);
+
+        provider.search(&perfect(&hashed)).await.expect("search");
+        assert_eq!(
+            searches(&mock),
+            [
+                "GET /subtitles?languages=en&moviehash=0000000000020000&moviehash_match=only&type=episode"
+            ]
+        );
+    }
+
+    /// `0f420c3`: a search answered 429 finds nothing, and a run says so
+    /// once a minute however many videos it searches. The first 429 asks
+    /// for 300 seconds, so the rate limiter answers the other searches
+    /// itself, unsent, naming the wait.
+    #[tokio::test]
+    async fn a_rate_limited_run_warns_once_a_minute() {
+        use crate::log_capture::{LogBuffer, init_log_capture};
+        use tracing::instrument::WithSubscriber as _;
+        init_log_capture();
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .finish();
+        let throttled = with_headers(
+            429,
+            "Retry-After: 300",
+            r#"{"message":"Throttle limit reached. Retry later."}"#,
+        );
+        let mock = search_api(10, &["en"], vec![throttled]).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let request = SubtitleSearchRequest {
+            is_automated: true,
+            ..movie_request("en", "/films/a.strm")
+        };
+
+        async {
+            for _ in 0..50 {
+                assert_eq!(provider.search(&request).await.expect("search"), []);
+            }
+            *provider.search_limit_logged.lock().unwrap() = std::time::Instant::now()
+                .checked_sub(LIMIT_LOG_INTERVAL + std::time::Duration::from_secs(1));
+            assert_eq!(provider.search(&request).await.expect("search"), []);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 2, "one a minute:\n{logs}");
+        assert!(warnings[0].contains("Throttle limit reached"), "{logs}");
+        assert!(
+            warnings[1].contains("Rate limited by OpenSubtitles, backing off for"),
+            "{logs}"
+        );
+        assert!(!logs.contains("ERROR"), "{logs}");
+        assert_eq!(mock.count("GET /subtitles"), 1);
     }
 
     /// `Search` reads every page and keeps a result only for a file of the
@@ -3105,20 +4252,24 @@ mod tests {
         assert_eq!(keyed.count("POST /login"), 0);
     }
 
-    /// `Login`: a login the API refuses fails the search. A refusal of the
-    /// account itself (`CredentialsInvalid`: a 401, or a 400 for an e-mail
-    /// username) stops the logins with that account: a manual search then goes
-    /// on without one and an automated search finds nothing, until the
-    /// settings page validates the account again (or the account changes).
-    /// Any other refusal is tried again by the next search.
+    /// B7, `GetLoginAsync` and `Search`: a refused login fails no search. A
+    /// manual search goes on without a login (the search needs no token) and
+    /// an automated one finds nothing. A refusal of the account itself (a 401,
+    /// or a 400 for an e-mail username) saves `CredentialsInvalid`, and no
+    /// login is tried until the settings are saved again; a `426` changes
+    /// nothing; any other refusal, or a reply without a token, waits a minute,
+    /// then two, before the next login.
     #[rstest::rstest]
-    #[case::unauthorized(401, "user", true)]
-    #[case::email_username(400, "user@example.com", true)]
-    #[case::bad_request(400, "user", false)]
-    #[case::forbidden(403, "user", false)]
+    #[case::unauthorized(401, "{}", "user", true)]
+    #[case::email_username(400, "{}", "user@example.com", true)]
+    #[case::bad_request(400, "{}", "user", false)]
+    #[case::forbidden(403, "{}", "user", false)]
+    #[case::server_error(500, "{}", "user", false)]
+    #[case::no_token(200, r#"{"token":""}"#, "user", false)]
     #[tokio::test]
-    async fn a_refused_login_fails_the_search(
+    async fn a_refused_login_does_not_fail_the_search(
         #[case] status: u16,
+        #[case] body: &'static str,
         #[case] username: &str,
         #[case] refuses_account: bool,
     ) {
@@ -3126,50 +4277,182 @@ mod tests {
             vec![
                 (
                     "/login",
-                    vec![(status, "{}".to_owned()), login_reply(FUTURE_PAYLOAD)],
+                    vec![
+                        (status, body.to_owned()),
+                        (status, body.to_owned()),
+                        login_reply(FUTURE_PAYLOAD),
+                    ],
                 ),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
                 ("/infos/languages", vec![languages_reply(&["en"])]),
                 ("/subtitles", vec![search_page(1, 1, &[movie_result(1)])]),
             ]
         })
         .await;
-        let (provider, _) = account_provider(&mock, username);
+        let (provider, plugins) = account_provider(&mock, username);
         let manual = movie_request("en", "/films/a.strm");
-
-        let error = provider.search(&manual).await.expect_err("refused login");
-        assert!(matches!(error, ServiceError::Unauthorized(_)), "{error:?}");
-        assert_eq!(mock.count("GET /subtitles"), 0);
-
-        let found = provider.search(&manual).await.expect("search");
-        assert_eq!(ids(&found), ["srt-eng-1"]);
-        if !refuses_account {
-            assert_eq!(mock.count("POST /login"), 2, "logged in again");
-            return;
-        }
         let automated = SubtitleSearchRequest {
             is_automated: true,
             ..manual.clone()
         };
+
+        let found = provider.search(&manual).await.expect("search");
+        assert_eq!(ids(&found), ["srt-eng-1"], "searched without a login");
         assert_eq!(provider.search(&automated).await.expect("search"), []);
+        assert_eq!(mock.count("GET /subtitles"), 1);
         assert_eq!(
             mock.count("POST /login"),
             1,
-            "no login with a refused account"
+            "no login until the backoff passes"
         );
 
-        let config = format!(r#"{{"Username":"{username}","Password":"secret"}}"#);
-        provider
-            .validate_login(config.as_bytes())
-            .await
-            .expect("validated");
+        if refuses_account {
+            assert_eq!(credentials_invalid(&plugins).await, true);
+            provider.lock_state().await.next_attempt = None;
+            provider.search(&automated).await.expect("search");
+            assert_eq!(
+                mock.count("POST /login"),
+                1,
+                "no login with a refused account"
+            );
+            // The settings page's save clears the flag.
+            plugins
+                .set_plugin_configuration(
+                    PLUGIN_ID,
+                    format!(r#"{{"Username":"{username}","Password":"secret"}}"#).into_bytes(),
+                )
+                .await
+                .unwrap();
+            provider.configuration_changed();
+            provider.search(&automated).await.expect("search");
+            assert_eq!(mock.count("POST /login"), 2);
+            return;
+        }
+        assert_eq!(credentials_invalid(&plugins).await, serde_json::Value::Null);
+        let waits = |provider: &OpenSubtitlesProvider| {
+            let state = provider.state.try_lock().unwrap();
+            (
+                state.failures,
+                state.next_attempt.unwrap() - chrono::Utc::now(),
+            )
+        };
+        let (failures, wait) = waits(&provider);
+        assert_eq!(failures, 1);
+        assert!(
+            wait > chrono::TimeDelta::seconds(55) && wait <= MIN_LOGIN_BACKOFF,
+            "{wait}"
+        );
+
+        // The minute passes: the next login fails again and waits two.
+        provider.lock_state().await.next_attempt = None;
         provider.search(&automated).await.expect("search");
-        assert_eq!(mock.count("POST /login"), 3, "validation and the search");
-        assert_eq!(mock.count("GET /subtitles"), 2);
+        assert_eq!(mock.count("POST /login"), 2);
+        let (failures, wait) = waits(&provider);
+        assert_eq!(failures, 2);
+        assert!(wait > chrono::TimeDelta::seconds(115), "{wait}");
+
+        // A login that succeeds clears the backoff.
+        provider.lock_state().await.next_attempt = None;
+        provider.search(&automated).await.expect("search");
+        assert_eq!(mock.count("POST /login"), 3);
+        let state = provider.lock_state().await;
+        assert_eq!((state.failures, state.next_attempt), (0, None));
     }
 
-    /// `GetSubtitlesInternal`: a link that answers with an empty file fails
-    /// the download, and from then on automated searches skip that file
-    /// (`BadSubtitleFilter`); a manual search still lists it.
+    /// `OnLoginFailed`: a `426 Upgrade Required` neither backs off nor marks
+    /// the credentials invalid. From then on nothing is sent (B8, `09fc500`):
+    /// the next download fails with the update message before its login.
+    #[tokio::test]
+    async fn an_upgrade_required_login_leaves_the_backoff_alone() {
+        let mock = ApiMock::start(|_| vec![("/login", vec![(426, "{}".to_owned())])]).await;
+        let (provider, plugins) = account_provider(&mock, "user");
+
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), NO_LOGIN);
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), UPGRADE_REQUIRED);
+
+        assert_eq!(mock.count("POST /login"), 1);
+        assert_eq!(credentials_invalid(&plugins).await, serde_json::Value::Null);
+        let state = provider.lock_state().await;
+        assert_eq!((state.failures, state.next_attempt), (0, None));
+    }
+
+    /// B8, `09fc500`: once OpenSubtitles answers `426 Upgrade Required`,
+    /// nothing more is sent until a restart. The login check answers `401`
+    /// with the update message, searches find nothing and downloads fail.
+    #[tokio::test]
+    async fn an_upgrade_required_stops_every_request() {
+        let mock = ApiMock::start(|_| vec![("/login", vec![(426, "{}".to_owned())])]).await;
+        let (provider, _) = account_provider(&mock, "user");
+        let account = br#"{"Username":"user","Password":"secret"}"#;
+
+        for _ in 0..2 {
+            let error = provider.validate_login(account).await.expect_err("426");
+            assert!(
+                matches!(&error, ServiceError::Unauthorized(m) if m == UPGRADE_REQUIRED),
+                "{error:?}"
+            );
+        }
+        let manual = movie_request("en", "/films/a.strm");
+        assert_eq!(provider.search(&manual).await.expect("search"), []);
+        let error = provider.get_subtitles("srt-en-1").await.expect_err("426");
+        assert_eq!(error.message(), UPGRADE_REQUIRED);
+        assert_eq!(mock.count(""), 1, "only the first login was sent");
+    }
+
+    /// B8, `ClientSideRateLimitedHandler`: a 429 asking for 10 seconds or
+    /// less is waited out and the request sent again, a POST's included.
+    #[tokio::test]
+    async fn a_rate_limited_download_is_sent_again() {
+        let mock = ApiMock::start(|base| {
+            vec![
+                ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
+                ("/infos/user", vec![user_reply(20, "2100-01-01T00:00:00Z")]),
+                (
+                    "/download",
+                    vec![
+                        with_headers(429, "Retry-After: 0", "{}"),
+                        download_reply(base, 19),
+                    ],
+                ),
+                ("/file/", vec![(200, SRT.to_owned())]),
+            ]
+        })
+        .await;
+        let (provider, _) = account_provider(&mock, "user");
+
+        let subtitle = provider.get_subtitles("srt-en-1").await.expect("download");
+
+        assert_eq!(subtitle.content, SRT.as_bytes());
+        assert_eq!(mock.count("POST /download"), 2);
+    }
+
+    /// B8: a 429 asking for more than 10 seconds fails the request, and
+    /// nothing is sent until it has passed: the next login check gets a 429
+    /// that was never sent, whose `x-reason` is its message.
+    #[tokio::test]
+    async fn a_long_rate_limit_sends_nothing_until_it_passes() {
+        let mock =
+            ApiMock::start(|_| vec![("/login", vec![with_headers(429, "Retry-After: 300", "")])])
+                .await;
+        let (provider, _) = account_provider(&mock, "user");
+        let account = br#"{"Username":"user","Password":"secret"}"#;
+
+        let error = provider.validate_login(account).await.expect_err("429");
+        assert_eq!(error.message(), "TooManyRequests - ");
+        let error = provider.validate_login(account).await.expect_err("429");
+        assert_eq!(
+            error.message(),
+            "TooManyRequests - Rate limited by OpenSubtitles, backing off for 300 more seconds"
+        );
+        assert_eq!(mock.count("POST /login"), 1);
+    }
+
+    /// `GetSubtitlesInternal`: a link that answers `200` with an empty file
+    /// fails the download, and from then on automated searches skip that file
+    /// (`BadSubtitleFilter`); a manual search still lists it. A link that
+    /// answers any other status fails the download, and the file stays listed.
     #[tokio::test]
     async fn an_empty_download_is_skipped_by_automated_searches() {
         let mock = ApiMock::start(|base| {
@@ -3177,7 +4460,17 @@ mod tests {
                 ("/login", vec![login_reply(FUTURE_PAYLOAD)]),
                 ("/infos/user", vec![user_reply(10, "2100-01-01T00:00:00Z")]),
                 ("/infos/languages", vec![languages_reply(&["en"])]),
-                ("/download", vec![download_reply(base, 9)]),
+                (
+                    "/download",
+                    vec![
+                        download_reply(base, 9),
+                        (
+                            200,
+                            format!(r#"{{"link":"{base}/file/2.srt","remaining":8}}"#),
+                        ),
+                    ],
+                ),
+                ("/file/2", vec![(204, String::new())]),
                 ("/file/", vec![(200, " \r\n".to_owned())]),
                 (
                     "/subtitles",
@@ -3198,6 +4491,15 @@ mod tests {
                 .to_string()
                 .contains("Subtitle with Id 1 could not be downloaded: OK - this is most likely a broken subtitle"),
             "{error}"
+        );
+        // Any other status fails the download too, and the file stays listed.
+        let error = provider
+            .get_subtitles("srt-eng-2")
+            .await
+            .expect_err("no content");
+        assert_eq!(
+            error.message(),
+            "Subtitle with Id 2 could not be downloaded: NoContent"
         );
         let manual = movie_request("en", "/films/a.strm");
         let found = provider.search(&manual).await.expect("search");

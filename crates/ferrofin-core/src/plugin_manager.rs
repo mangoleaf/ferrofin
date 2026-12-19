@@ -340,6 +340,23 @@ fn stored_image(dir: &Path) -> Option<PathBuf> {
         .min()
 }
 
+/// Copies into the directory `to`, created when missing, each entry of the
+/// directory `from` it lacks, every file synced before it is in place; what
+/// `to` holds stays ([`FerrofinPluginManager::move_plugin_state`]).
+fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_missing(&entry.path(), &target)?;
+        } else if !target.try_exists()? {
+            ferrofin_util::file_helper::atomic_write(&target, &std::fs::read(entry.path())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// The image [`stored_image`] finds in `dir`, served from its file and typed
 /// by its extension, as `GetPluginImage` serves a manifest's `ImagePath`
 /// (`PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`).
@@ -465,6 +482,10 @@ pub struct FerrofinPluginManager {
     /// The packages installed since the boot (`_completedInstallationsInternal`),
     /// reported by [`PluginManager::completed_installations`].
     completed: Mutex<Vec<InstallationInfo>>,
+    /// The `(plugin, setting)` pairs whose stored fraction a read has rounded
+    /// and warned about since the boot ([`round_stored_fractions`]): a read
+    /// runs per request (the skip button's), so each warns once.
+    rounded_warned: Mutex<HashSet<(Uuid, String)>>,
 }
 
 pub use ferrofin_traits::events::PLUGIN_CONFIGURATION_CHANGED;
@@ -534,6 +555,7 @@ impl FerrofinPluginManager {
             restart_required: Mutex::default(),
             offered_items: None,
             completed: Mutex::default(),
+            rounded_warned: Mutex::default(),
         }
     }
 
@@ -663,6 +685,116 @@ impl FerrofinPluginManager {
             );
         }
         kept
+    }
+
+    /// Moves what `plugins_dir` stores for a compiled-in plugin under the id
+    /// `from` it had before to its id `to`: its directory (configuration,
+    /// private data, image) and its enabled flag in `state.json`. Run at boot,
+    /// before [`Self::new`] reads them.
+    ///
+    /// The previous version, serving beside this one during a rolling update,
+    /// keeps reading `from`, so this copies: a boot that finds `from` and no
+    /// `to` copies the directory whole (into `{to}.partial`, renamed once
+    /// complete, so an interrupted copy is made again) and the flag; a later
+    /// boot that finds both copies what only `from` holds (a `to` something
+    /// else made after a failed copy, or a file deleted from `to` since) and
+    /// removes `from`'s, and its flag once the directory is gone. What `to`
+    /// holds is never replaced. A failure is logged and the server starts.
+    ///
+    /// Returns whether `to` holds all `from` held, or there was nothing to
+    /// copy: until then nothing else may write `to`'s configuration, which a
+    /// later boot would keep over `from`'s.
+    #[must_use]
+    pub fn move_plugin_state(plugins_dir: &Path, from: Uuid, to: Uuid) -> bool {
+        let (old, new) = (
+            plugins_dir.join(from.to_string()),
+            plugins_dir.join(to.to_string()),
+        );
+        let moved = match (old.try_exists(), new.try_exists()) {
+            (Ok(false), _) => true,
+            (Ok(true), Ok(true)) => match copy_missing(&old, &new) {
+                Ok(()) => {
+                    match std::fs::remove_dir_all(&old) {
+                        Ok(()) => tracing::info!(
+                            path = %old.display(),
+                            "removed the plugin settings left under its previous id"
+                        ),
+                        Err(error) => tracing::warn!(
+                            path = %old.display(),
+                            %error,
+                            "could not remove the plugin settings left under its previous id; the next start tries again"
+                        ),
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        %error,
+                        "could not copy the plugin settings to the plugin's new id; the next start tries again"
+                    );
+                    false
+                }
+            },
+            (Ok(true), Ok(false)) => {
+                let partial = plugins_dir.join(format!("{to}.partial"));
+                let copied = match std::fs::remove_dir_all(&partial) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => {
+                        copy_missing(&old, &partial).and_then(|()| std::fs::rename(&partial, &new))
+                    }
+                };
+                match copied {
+                    Ok(()) => tracing::info!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        "copied the plugin settings to the plugin's new id"
+                    ),
+                    Err(ref error) => tracing::warn!(
+                        from = %old.display(),
+                        to = %new.display(),
+                        %error,
+                        "could not copy the plugin settings to the plugin's new id; it starts at its defaults and the next start tries again"
+                    ),
+                }
+                copied.is_ok()
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(
+                    from = %old.display(),
+                    to = %new.display(),
+                    %error,
+                    "could not check the plugin settings under its previous id; the next start tries again"
+                );
+                false
+            }
+        };
+        let Some(mut state) = std::fs::read(plugins_dir.join("state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
+        else {
+            return moved;
+        };
+        // The previous version saves `state.json` from its own copy, which can
+        // drop `to`'s key: the next start copies it again.
+        let old_gone = old.try_exists().is_ok_and(|exists| !exists);
+        let (from, to) = (from.to_string(), to.to_string());
+        match (
+            state.enabled.get(&from).copied(),
+            state.enabled.contains_key(&to),
+        ) {
+            (Some(enabled), false) => state.enabled.insert(to, enabled),
+            (Some(_), true) if old_gone => state.enabled.remove(&from),
+            _ => return moved,
+        };
+        if let Err(error) = Self::write_state(plugins_dir, &state) {
+            tracing::warn!(
+                %error,
+                "could not save the plugin's enabled flag under its new id; the next start tries again"
+            );
+        }
+        moved
     }
 
     /// A manager with no plugins — the null shape used before any plugin is wired.
@@ -1074,6 +1206,29 @@ impl FerrofinPluginManager {
 }
 
 impl FerrofinPluginManager {
+    /// Warns once per boot for each setting of the plugin `id` that a read
+    /// has `rounded` ([`round_stored_fractions`]).
+    fn warn_rounded(&self, id: Uuid, rounded: Vec<String>) {
+        if rounded.is_empty() {
+            return;
+        }
+        let mut warned = self
+            .rounded_warned
+            .lock()
+            .expect("rounded settings lock poisoned");
+        for setting in rounded {
+            if warned.insert((id, setting.clone())) {
+                tracing::warn!(
+                    plugin_id = %id,
+                    setting,
+                    "a whole-number plugin setting holds a fraction (saved by v1.6.0 or v1.6.1); \
+                     it is read rounded to the nearest whole number until the plugin's settings \
+                     are saved again"
+                );
+            }
+        }
+    }
+
     /// The configured package repositories, read from the single store.
     ///
     /// Port of `PackageController.GetRepositories`
@@ -1644,7 +1799,12 @@ impl PluginManager for FerrofinPluginManager {
             // saved by an older plugin version (missing newly-added keys) still
             // returns every field at its default — matching how C# deserializes a
             // partial `PluginConfiguration`.
-            Ok(bytes) => merge_config(&plugin.default_config, &bytes),
+            Ok(bytes) => {
+                let (config, rounded) =
+                    merge_config(&plugin.default_config, &bytes, plugin.artifact.is_none());
+                self.warn_rounded(id, rounded);
+                config
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => plugin.default_config.clone(),
             Err(e) => return Err(ServiceError::backend(format!("read plugin config: {e}"))),
         };
@@ -1681,7 +1841,10 @@ impl PluginManager for FerrofinPluginManager {
                 // number bound into a string field keeps (`bind_json`).
                 let members = serde_json::from_slice::<Members>(&config)
                     .map_err(|e| ServiceError::backend(format!("read plugin config: {e}")))?;
-                let projected = project_config(&defaults, &members)?;
+                // A compiled-in plugin's default writes a `double` with a
+                // fraction; a WASM guest's carries no such rule.
+                let integers = plugin.artifact.is_none();
+                let projected = project_config(&defaults, &members, integers)?;
                 let projected = match plugin.config_save {
                     Some(save) => with_hook(projected, save),
                     None => projected,
@@ -1971,8 +2134,15 @@ impl PluginManager for FerrofinPluginManager {
                     name: page.name.clone(),
                     enable_in_main_menu: page.enable_in_main_menu && menu_allowed,
                     menu_section: None,
-                    menu_icon: None,
-                    display_name: Some(plugin.descriptor.name.clone()),
+                    menu_icon: page.menu_icon.clone(),
+                    // `ConfigurationPageInfo`'s constructor: the page's own
+                    // label, or the plugin's name when it has none.
+                    display_name: Some(
+                        page.display_name
+                            .clone()
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| plugin.descriptor.name.clone()),
+                    ),
                     plugin_id: Some(plugin.descriptor.id),
                 });
             }
@@ -2037,21 +2207,106 @@ fn with_hook(
 /// into one `else` arm (which the original `let (Ok(Object), Ok(Object))`
 /// pattern did) threw away a perfectly valid stored config in favour of raw
 /// default bytes.
-fn merge_config(defaults: &[u8], stored: &[u8]) -> Vec<u8> {
+///
+/// With `integers` (a compiled-in plugin, as [`project_config`]'s), a
+/// fraction stored for an `int` setting is read rounded
+/// ([`round_stored_fractions`]); the names of the settings rounded come back
+/// beside the document.
+fn merge_config(defaults: &[u8], stored: &[u8], integers: bool) -> (Vec<u8>, Vec<String>) {
     let parsed_stored = serde_json::from_slice::<serde_json::Value>(stored);
     match (
         serde_json::from_slice::<serde_json::Value>(defaults),
         parsed_stored,
     ) {
-        (Ok(serde_json::Value::Object(mut base)), Ok(serde_json::Value::Object(over))) => {
+        (Ok(serde_json::Value::Object(mut base)), Ok(serde_json::Value::Object(mut over))) => {
+            let rounded = if integers {
+                round_stored_fractions(&base, &mut over)
+            } else {
+                Vec::new()
+            };
             overlay(&mut base, over);
-            serde_json::to_vec(&serde_json::Value::Object(base)).unwrap_or_else(|_| stored.to_vec())
+            let merged = serde_json::to_vec(&serde_json::Value::Object(base))
+                .unwrap_or_else(|_| stored.to_vec());
+            (merged, rounded)
         }
         // The stored document IS a usable object; there is simply nothing to
         // merge it onto.
-        (_, Ok(serde_json::Value::Object(_))) => stored.to_vec(),
+        (_, Ok(serde_json::Value::Object(_))) => (stored.to_vec(), Vec::new()),
         // The stored document is missing, unparseable or not an object.
-        _ => defaults.to_vec(),
+        _ => (defaults.to_vec(), Vec::new()),
+    }
+}
+
+/// Rounds each fraction `settings` holds for an `int` setting of `defaults`
+/// to the nearest whole number, halves away from zero (`1.5` reads as `2`,
+/// `0.5` as `1`), at every depth a save binds ([`bind_json`]); returns the
+/// names of the settings rounded, sorted and once each. A whole number stored
+/// as a `double` (`15.0`) is read as the integer, as a save stores it
+/// ([`integral`]), and is not counted. `defaults` and `settings` are a compiled-in
+/// plugin's default and stored configuration, whose integer default marks an
+/// `int` ([`bind_number`]).
+///
+/// v1.6.0 and v1.6.1 saved a fraction there (the Intro Skipper page steps its
+/// offsets by 0.5), which a save refuses since (gl-2159) and an `i32` field
+/// cannot read. Upstream never stores one, so there is no reading to port:
+/// rounding is the owner's choice (gl-2163). The plugin manager's read, the
+/// export to Jellyfin and the adoption of an exported document apply it; no
+/// file is rewritten, and the next save stores the whole number.
+pub fn round_stored_fractions(
+    defaults: &serde_json::Map<String, serde_json::Value>,
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut rounded = Vec::new();
+    round_members(defaults, settings, &mut rounded);
+    rounded.sort_unstable();
+    rounded.dedup();
+    rounded
+}
+
+/// [`round_stored_fractions`] over the `members` of an object `schema` types.
+fn round_members(
+    schema: &serde_json::Map<String, serde_json::Value>,
+    members: &mut serde_json::Map<String, serde_json::Value>,
+    rounded: &mut Vec<String>,
+) {
+    for (key, value) in members.iter_mut() {
+        if let Some(slot) = schema.get(key) {
+            round_value(slot, value, key, rounded);
+        }
+    }
+}
+
+/// [`round_stored_fractions`] over the `value` of the setting `key`, whose
+/// type `slot` gives: a list's elements by its first, as [`bind_json`] binds
+/// them.
+fn round_value(
+    slot: &serde_json::Value,
+    value: &mut serde_json::Value,
+    key: &str,
+    rounded: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    match (slot, value) {
+        (Value::Object(schema), Value::Object(members)) => round_members(schema, members, rounded),
+        (Value::Array(example), Value::Array(elements)) => {
+            if let Some(slot) = example.first() {
+                for element in elements {
+                    round_value(slot, element, key, rounded);
+                }
+            }
+        }
+        (Value::Number(slot), Value::Number(number)) if !slot.is_f64() && number.is_f64() => {
+            let Some(stored) = number.as_f64() else {
+                return;
+            };
+            if let Some(whole) = serde_json::Number::from_f64(stored.round()) {
+                *number = integral(whole);
+            }
+            if stored.fract() != 0.0 {
+                rounded.push(key.to_owned());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2096,13 +2351,19 @@ fn overlay(
 ///
 /// A number field also reads a string holding a number, as `JsonDefaults`'
 /// `AllowReadingFromString` does, and stores the number ([`bind_json`]).
+/// With `integers`, a number field whose default is an integer is an `int`,
+/// which refuses a fraction ([`bind_number`]).
 ///
 /// The schema is the plugin's `default_config`. When a plugin declares none
 /// (`RegisteredPlugin::new`'s `{}`, and any WASM guest that ships no default
 /// document) there is no type to project onto, so the object is stored as it
 /// arrives — the pre-existing behaviour, kept deliberately rather than silently
 /// emptying a schemaless plugin's configuration.
-fn project_config(defaults: &[u8], body: &Members) -> Result<Vec<u8>, ServiceError> {
+fn project_config(
+    defaults: &[u8],
+    body: &Members,
+    integers: bool,
+) -> Result<Vec<u8>, ServiceError> {
     let Ok(serde_json::Value::Object(schema)) =
         serde_json::from_slice::<serde_json::Value>(defaults)
     else {
@@ -2113,7 +2374,7 @@ fn project_config(defaults: &[u8], body: &Members) -> Result<Vec<u8>, ServiceErr
         return serde_json::to_vec(body)
             .map_err(|e| ServiceError::backend(format!("serialize plugin config: {e}")));
     }
-    let out = bind_object(&schema, body, true).map_err(|key| {
+    let out = bind_object(&schema, body, true, integers).map_err(|key| {
         ServiceError::invalid_input(format!(
             "plugin configuration field {key} has the wrong type"
         ))
@@ -2132,11 +2393,13 @@ type Members<'a> = BTreeMap<String, &'a RawValue>;
 ///
 /// With `defaults`, `schema`'s values are the type's defaults and fill the
 /// members the object omits. Without, they are an example (a list's first
-/// element, which is data), so an omitted member stays out.
+/// element, which is data), so an omitted member stays out. `integers` is
+/// [`project_config`]'s.
 fn bind_object(
     schema: &serde_json::Map<String, serde_json::Value>,
     members: &Members,
     defaults: bool,
+    integers: bool,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let mut out = if defaults {
         schema.clone()
@@ -2147,7 +2410,7 @@ fn bind_object(
         let Some(slot) = schema.get(key) else {
             continue; // unknown key: the deserializer drops it
         };
-        let bound = bind_json(slot, raw, defaults).ok_or_else(|| key.clone())?;
+        let bound = bind_json(slot, raw, defaults, integers).ok_or_else(|| key.clone())?;
         out.insert(key.clone(), bound);
     }
     Ok(out)
@@ -2171,7 +2434,8 @@ fn bind_object(
 ///
 /// A number field stores a whole number as an integer ([`integral`]), so a
 /// `"15.0"` posted for an `int` field is read back by the provider's integer
-/// field rather than failing its whole configuration.
+/// field rather than failing its whole configuration. With `integers`, a
+/// fraction posted for an `int` field is refused ([`bind_number`]).
 ///
 /// The C# binds the whole body into the configuration type, so a nested object
 /// field binds the members its default names as the configuration does
@@ -2195,13 +2459,14 @@ fn bind_json(
     slot: &serde_json::Value,
     raw: &RawValue,
     defaults: bool,
+    integers: bool,
 ) -> Option<serde_json::Value> {
     match slot {
         serde_json::Value::Object(schema) if !schema.is_empty() => {
             let Some(members) = serde_json::from_str::<Option<Members>>(raw.get()).ok()? else {
                 return Some(serde_json::Value::Null);
             };
-            let mut out = bind_object(schema, &members, defaults).ok()?;
+            let mut out = bind_object(schema, &members, defaults, integers).ok()?;
             for (key, raw) in members.iter().filter(|(key, _)| !schema.contains_key(*key)) {
                 out.insert(key.clone(), serde_json::from_str(raw.get()).ok()?);
             }
@@ -2211,7 +2476,7 @@ fn bind_json(
             return match serde_json::from_str::<Option<Vec<&RawValue>>>(raw.get()).ok()? {
                 Some(elements) => elements
                     .into_iter()
-                    .map(|raw| bind_json(&example[0], raw, false))
+                    .map(|raw| bind_json(&example[0], raw, false, integers))
                     .collect::<Option<Vec<_>>>()
                     .map(serde_json::Value::Array),
                 None => Some(serde_json::Value::Null),
@@ -2225,18 +2490,32 @@ fn bind_json(
             serde_json::Value::String(_),
             serde_json::Value::Number(_) | serde_json::Value::Bool(_),
         ) => Some(serde_json::Value::String(raw.get().to_owned())),
-        (serde_json::Value::Number(_), serde_json::Value::String(text)) => {
+        (serde_json::Value::Number(slot), serde_json::Value::String(text)) => {
             // No surrounding whitespace, which .NET's number reader rejects too.
             (text.trim() == text)
                 .then(|| serde_json::from_str::<serde_json::Number>(&text).ok())
                 .flatten()
-                .map(|number| serde_json::Value::Number(integral(number)))
+                .and_then(|number| bind_number(slot, number, integers))
         }
-        (serde_json::Value::Number(_), serde_json::Value::Number(number)) => {
-            Some(serde_json::Value::Number(integral(number)))
+        (serde_json::Value::Number(slot), serde_json::Value::Number(number)) => {
+            bind_number(slot, number, integers)
         }
         (slot, value) => same_json_kind(slot, &value).then_some(value),
     }
+}
+
+/// `number` bound into the number field `slot` types, as an integer when it
+/// is whole ([`integral`]). With `integers`, an integer `slot` is a C# `int`,
+/// since a compiled-in plugin's default writes a `double` with a fraction
+/// (`1.0`), so a fraction there is `None`, as the deserializer refuses it.
+fn bind_number(
+    slot: &serde_json::Number,
+    number: serde_json::Number,
+    integers: bool,
+) -> Option<serde_json::Value> {
+    let number = integral(number);
+    let refused = integers && !slot.is_f64() && number.is_f64();
+    (!refused).then_some(serde_json::Value::Number(number))
 }
 
 /// `number` as an integer when it is a whole number a `double` holds exactly
@@ -2260,8 +2539,8 @@ fn integral(number: serde_json::Number) -> serde_json::Number {
 /// Whether `value` can bind to the field `slot` types.
 ///
 /// One `Number` class, as .NET has: a `double RateLimit` accepts the integer
-/// `1` and an `int MaxCastMembers` accepts `15`, so the JSON distinction between
-/// integer and float is not one the C# deserializer draws. A `null` is accepted
+/// `1` and an `int MaxCastMembers` accepts `15`; only a fraction for an `int`
+/// is refused, which is [`bind_number`]'s to say. A `null` is accepted
 /// for any field, as a C# reference-type or nullable property takes it; the
 /// deserializer refuses it for a non-nullable value type (an `int`, a `bool`, an
 /// enum), which the default document cannot tell apart (gl-1735).
@@ -2282,6 +2561,7 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     mod delete_on_startup;
+    mod plugin_id_move;
     mod repository_images;
 
     use super::{
@@ -2300,7 +2580,7 @@ mod tests {
         let defaults = br#"{"A":1,"B":true,"C":"x"}"#;
         let stored = br#"{"A":9,"D":"extra"}"#;
         let merged: serde_json::Value =
-            serde_json::from_slice(&merge_config(defaults, stored)).unwrap();
+            serde_json::from_slice(&merge_config(defaults, stored, true).0).unwrap();
         assert_eq!(merged["A"], 9); // stored overrides default
         assert_eq!(merged["B"], true); // missing key filled from default
         assert_eq!(merged["C"], "x");
@@ -2310,16 +2590,16 @@ mod tests {
         assert_eq!(merged["D"], "extra");
         // A file damaged out of band answers with the schema, not with the
         // damage: the route's contract is a `BasePluginConfiguration` object.
-        assert_eq!(merge_config(defaults, b"not json"), defaults);
-        assert_eq!(merge_config(defaults, b"[1,2]"), defaults);
+        assert_eq!(merge_config(defaults, b"not json", true).0, defaults);
+        assert_eq!(merge_config(defaults, b"[1,2]", true).0, defaults);
         // But a plugin whose DEFAULTS are not an object has nothing to overlay
         // onto — and that is no reason to discard a perfectly good stored
         // configuration. (It used to: one `let (Ok(Object), Ok(Object))` pattern
         // covered both sides, so a plugin registered with non-object default
         // bytes served those raw bytes and silently lost the admin's saved
         // values.)
-        assert_eq!(merge_config(b"[]", stored), stored);
-        assert_eq!(merge_config(b"not json either", stored), stored);
+        assert_eq!(merge_config(b"[]", stored, true).0, stored);
+        assert_eq!(merge_config(b"not json either", stored, true).0, stored);
     }
 
     /// `GetPluginConfiguration` answers the configuration `LoadConfiguration`
@@ -2335,7 +2615,7 @@ mod tests {
         let stored = br#"{"Inner":{"A":9},"Outer":{"Inner":{"A":9}},"Map":{"k":1},
             "Null":null,"List":[{"A":5}]}"#;
         let merged: serde_json::Value =
-            serde_json::from_slice(&merge_config(defaults, stored)).unwrap();
+            serde_json::from_slice(&merge_config(defaults, stored, true).0).unwrap();
         assert_eq!(
             merged,
             serde_json::json!({
@@ -2359,9 +2639,9 @@ mod tests {
             serde_json::from_str(json).unwrap()
         }
         let defaults =
-            br#"{"Server":"https://musicbrainz.org","RateLimit":1,"ReplaceArtistName":false}"#;
+            br#"{"Server":"https://musicbrainz.org","RateLimit":1.0,"ReplaceArtistName":false}"#;
 
-        let full = project_config(defaults, &body(r#"{"RateLimit":9}"#)).unwrap();
+        let full = project_config(defaults, &body(r#"{"RateLimit":9}"#), true).unwrap();
         let full: serde_json::Value = serde_json::from_slice(&full).unwrap();
         assert_eq!(full["RateLimit"], 9);
         // An absent key falls back to the C# property default, not to whatever
@@ -2369,18 +2649,23 @@ mod tests {
         assert_eq!(full["Server"], "https://musicbrainz.org");
         assert_eq!(full["ReplaceArtistName"], false);
 
-        let dropped = project_config(defaults, &body(r#"{"RateLimit":3,"Bogus":"zzz"}"#)).unwrap();
+        let dropped =
+            project_config(defaults, &body(r#"{"RateLimit":3,"Bogus":"zzz"}"#), true).unwrap();
         let dropped: serde_json::Value = serde_json::from_slice(&dropped).unwrap();
         assert!(dropped.get("Bogus").is_none());
 
         // A `double` field takes an integer literal, as .NET does.
-        assert!(project_config(defaults, &body(r#"{"RateLimit":2.5}"#)).is_ok());
+        assert!(project_config(defaults, &body(r#"{"RateLimit":2.5}"#), true).is_ok());
         // `AllowReadingFromString`: a number field reads a string holding a
         // number, what the settings page's `<input type="number">` posts, and
         // stores the number.
         for (posted, stored) in [("2", serde_json::json!(2)), ("1.5", serde_json::json!(1.5))] {
-            let read =
-                project_config(defaults, &body(&format!(r#"{{"RateLimit":"{posted}"}}"#))).unwrap();
+            let read = project_config(
+                defaults,
+                &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)),
+                true,
+            )
+            .unwrap();
             let read: serde_json::Value = serde_json::from_slice(&read).unwrap();
             assert_eq!(read["RateLimit"], stored, "{posted:?}");
         }
@@ -2388,8 +2673,12 @@ mod tests {
         // the page's `<input type="number">` accepts `15.0` and `1e1` too.
         for (posted, stored) in [("15.0", 15), ("1e1", 10), ("-0", 0)] {
             for value in [format!(r#""{posted}""#), posted.to_owned()] {
-                let read = project_config(defaults, &body(&format!(r#"{{"RateLimit":{value}}}"#)))
-                    .unwrap();
+                let read = project_config(
+                    defaults,
+                    &body(&format!(r#"{{"RateLimit":{value}}}"#)),
+                    true,
+                )
+                .unwrap();
                 let read: serde_json::Value = serde_json::from_slice(&read).unwrap();
                 assert_eq!(read["RateLimit"], serde_json::json!(stored), "{value}");
                 assert!(
@@ -2400,8 +2689,12 @@ mod tests {
         }
         // …but a string that is not a number is refused, as is a padded one.
         for posted in ["abc", "", " 2"] {
-            let err = project_config(defaults, &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)))
-                .unwrap_err();
+            let err = project_config(
+                defaults,
+                &body(&format!(r#"{{"RateLimit":"{posted}"}}"#)),
+                true,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, ServiceError::InvalidInput(_)),
                 "{posted:?}: {err:?}"
@@ -2410,7 +2703,7 @@ mod tests {
 
         // A schemaless plugin has no type to project onto, so its object is
         // stored as it arrives.
-        let raw = project_config(b"{}", &body(r#"{"Anything":[1,2]}"#)).unwrap();
+        let raw = project_config(b"{}", &body(r#"{"Anything":[1,2]}"#), true).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(raw["Anything"], serde_json::json!([1, 2]));
     }
@@ -2426,7 +2719,7 @@ mod tests {
         fn project(json: &str) -> Result<serde_json::Value, ServiceError> {
             let defaults = br#"{"Limits":{"Max":1,"Label":"a"},"Ports":[0],"Tags":["t"],"Rules":[{"Match":"m","Weight":1}],"Free":[]}"#;
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+            project_config(defaults, &body, true).map(|out| serde_json::from_slice(&out).unwrap())
         }
 
         let out =
@@ -2480,7 +2773,7 @@ mod tests {
             let defaults =
                 br#"{"Map":{"a":1},"Rows":[{"Id":"x","Weight":1}],"Deep":{"In":{"n":1}}}"#;
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+            project_config(defaults, &body, true).map(|out| serde_json::from_slice(&out).unwrap())
         }
 
         let out = project(r#"{"Map":{"a":"2","b":"3"}}"#).unwrap();
@@ -2509,7 +2802,7 @@ mod tests {
     fn a_nested_map_default_refills_unless_it_is_empty() {
         fn project(defaults: &str, json: &str) -> serde_json::Value {
             let body: super::Members<'_> = serde_json::from_str(json).unwrap();
-            let out = project_config(defaults.as_bytes(), &body).unwrap();
+            let out = project_config(defaults.as_bytes(), &body, true).unwrap();
             serde_json::from_slice(&out).unwrap()
         }
 
@@ -2755,6 +3048,167 @@ mod tests {
             mgr.set_plugin_configuration(id, b"not json".to_vec())
                 .await
                 .is_err()
+        );
+    }
+
+    /// A compiled-in plugin's default writes a C# `double` with a fraction, so
+    /// an integer default is an `int`: a fraction posted there is refused at
+    /// every depth, as the C# deserializer refuses it (gl-2159), and nothing
+    /// is saved. A WASM plugin's default carries no such rule, so it takes any
+    /// number, as before.
+    #[tokio::test]
+    async fn a_fraction_is_refused_where_a_compiled_in_default_is_an_integer() {
+        let defaults = br#"{"IntroStartOffset":0,"CreditsStartOffset":0.0,"Name":"a","Nested":{"Delay":8},"Rules":[{"Weight":1}]}"#;
+        let (compiled, wasm) = (Uuid::from_u128(0x2159), Uuid::from_u128(0x2160));
+        let (mgr, _dir) = manager(vec![
+            RegisteredPlugin::new(descriptor(compiled, "Compiled", true), None)
+                .with_default_config(defaults.to_vec()),
+            RegisteredPlugin::new(descriptor(wasm, "Wasm", true), None)
+                .with_default_config(defaults.to_vec())
+                .with_artifact(std::path::PathBuf::from("demo.wasm")),
+        ]);
+        let read = |id| {
+            let mgr = &mgr;
+            async move {
+                serde_json::from_slice::<serde_json::Value>(
+                    &mgr.get_plugin_configuration(id).await.expect("read"),
+                )
+                .expect("json")
+            }
+        };
+        for posted in [
+            r#"{"IntroStartOffset":1.5,"Name":"b"}"#,
+            r#"{"IntroStartOffset":"1.5","Name":"b"}"#,
+            r#"{"IntroStartOffset":1e300,"Name":"b"}"#,
+            r#"{"Nested":{"Delay":0.5},"Name":"b"}"#,
+            r#"{"Rules":[{"Weight":2.5}],"Name":"b"}"#,
+        ] {
+            let err = mgr
+                .set_plugin_configuration(compiled, posted.as_bytes().to_vec())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{posted}: {err:?}"
+            );
+            assert_eq!(read(compiled).await["Name"], "a", "{posted} saved nothing");
+        }
+        // A `double` takes a fraction, and a whole number stays an `int`'s.
+        mgr.set_plugin_configuration(
+            compiled,
+            br#"{"CreditsStartOffset":1.5,"IntroStartOffset":"2.0","Nested":{"Delay":1e1}}"#
+                .to_vec(),
+        )
+        .await
+        .expect("save");
+        let saved = read(compiled).await;
+        assert_eq!(saved["CreditsStartOffset"], 1.5);
+        assert!(saved["IntroStartOffset"].is_i64(), "{saved}");
+        assert_eq!(saved["IntroStartOffset"], 2);
+        assert_eq!(saved["Nested"]["Delay"], 10);
+
+        mgr.set_plugin_configuration(wasm, br#"{"IntroStartOffset":1.5}"#.to_vec())
+            .await
+            .expect("a WASM plugin's number takes a fraction");
+        assert_eq!(read(wasm).await["IntroStartOffset"], 1.5);
+    }
+
+    /// The settings rounded are named sorted and once each, however many list
+    /// elements held a fraction, and a whole `double` is read as the integer
+    /// without being named.
+    #[test]
+    fn rounded_settings_are_named_once_each() {
+        let defaults = serde_json::json!({"Rules": [{"Weight": 1}], "Delay": 0, "Whole": 0});
+        let mut settings = serde_json::json!({
+            "Rules": [{"Weight": 2.5}, {"Weight": 0.5}], "Delay": 0.5, "Whole": 3.0,
+        });
+        let (Some(defaults), Some(settings)) = (defaults.as_object(), settings.as_object_mut())
+        else {
+            unreachable!("objects")
+        };
+        assert_eq!(
+            super::round_stored_fractions(defaults, settings),
+            ["Delay", "Weight"]
+        );
+        assert_eq!(settings["Whole"], 3);
+        assert!(settings["Whole"].is_i64());
+    }
+
+    /// A fraction v1.6.0 or v1.6.1 stored for a compiled-in plugin's `int`
+    /// setting is read rounded to the nearest whole number, halves away from
+    /// zero, at every depth (gl-2163). Every other setting reads as stored, the
+    /// file is not rewritten, and each rounded setting is warned about once, by
+    /// name. A WASM plugin's number reads as stored.
+    #[tokio::test]
+    async fn a_stored_fraction_in_an_int_setting_is_read_rounded() {
+        let defaults = br#"{"IntroStartOffset":0,"IntroEndOffset":0,"Lower":0,"Whole":0,"Double":0.0,"Name":"a","Nested":{"Delay":8},"Rules":[{"Weight":1}]}"#;
+        let stored = br#"{"IntroStartOffset":1.5,"IntroEndOffset":0.5,"Lower":-0.5,"Whole":15.0,"Double":1.5,"Name":"b","Nested":{"Delay":2.4},"Rules":[{"Weight":2.5},{"Weight":3.5}]}"#;
+        let (compiled, wasm) = (Uuid::from_u128(0x2163), Uuid::from_u128(0x2164));
+        let (mgr, _dir) = manager(vec![
+            RegisteredPlugin::new(descriptor(compiled, "Compiled", true), None)
+                .with_default_config(defaults.to_vec()),
+            RegisteredPlugin::new(descriptor(wasm, "Wasm", true), None)
+                .with_default_config(defaults.to_vec())
+                .with_artifact(std::path::PathBuf::from("demo.wasm")),
+        ]);
+        for id in [compiled, wasm] {
+            let path = mgr.config_path(id);
+            std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+            std::fs::write(&path, stored).expect("write");
+        }
+        let read = |id| {
+            let mgr = &mgr;
+            async move {
+                serde_json::from_slice::<serde_json::Value>(
+                    &mgr.get_plugin_configuration(id).await.expect("read"),
+                )
+                .expect("json")
+            }
+        };
+        let logs = crate::test_support::CapturedLogs::default();
+        let (first, second, wasm_read) = {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            (read(compiled).await, read(compiled).await, read(wasm).await)
+        };
+        let rounded = serde_json::json!({
+            "IntroStartOffset": 2, "IntroEndOffset": 1, "Lower": -1, "Whole": 15, "Double": 1.5,
+            "Name": "b", "Nested": {"Delay": 2}, "Rules": [{"Weight": 3}, {"Weight": 4}],
+        });
+        assert_eq!(first, rounded);
+        assert_eq!(second, rounded);
+        assert!(first["IntroStartOffset"].is_i64(), "{first}");
+        assert!(first["Whole"].is_i64(), "{first}");
+        assert_eq!(
+            wasm_read,
+            serde_json::from_slice::<serde_json::Value>(stored).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(mgr.config_path(compiled)).expect("read"),
+            stored,
+            "no file is rewritten"
+        );
+        let text = logs.text();
+        for setting in [
+            "IntroStartOffset",
+            "IntroEndOffset",
+            "Lower",
+            "Delay",
+            "Weight",
+        ] {
+            let warnings = text
+                .lines()
+                .filter(|line| line.contains(" WARN ") && line.contains(setting))
+                .count();
+            assert_eq!(warnings, 1, "{setting} warns once:\n{text}");
+        }
+        assert!(
+            !text.contains("Whole") && !text.contains("Double") && !text.contains("Name"),
+            "{text}"
         );
     }
 
@@ -4457,6 +4911,8 @@ mod tests {
                 bytes: b"# Notice".to_vec(),
                 enable_in_main_menu: false,
                 content_type: Some("text/markdown"),
+                display_name: None,
+                menu_icon: None,
             });
         let (mgr, _dir) = manager(vec![plugin]);
         let page = mgr
@@ -4468,6 +4924,33 @@ mod tests {
         assert_eq!(page.bytes, b"# Notice");
     }
 
+    /// `ConfigurationPageInfo`'s constructor: the page's icon as it is, and
+    /// its display name unless blank, then the plugin's name.
+    #[rstest::rstest]
+    #[case::named(Some("JS Injector"), "JS Injector")]
+    #[case::none(None, "Paged")]
+    #[case::empty(Some(""), "Paged")]
+    #[case::blank(Some("  "), "Paged")]
+    #[tokio::test]
+    async fn a_listed_page_takes_its_display_name_unless_blank(
+        #[case] display_name: Option<&str>,
+        #[case] listed: &str,
+    ) {
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
+            .with_config_page(super::PluginConfigPage {
+                name: "paged-settings".to_owned(),
+                bytes: b"x".to_vec(),
+                enable_in_main_menu: true,
+                content_type: None,
+                display_name: display_name.map(str::to_owned),
+                menu_icon: Some("code".to_owned()),
+            });
+        let (mgr, _dir) = manager(vec![plugin]);
+        let pages = mgr.get_configuration_pages().await.unwrap();
+        assert_eq!(pages[0].display_name.as_deref(), Some(listed));
+        assert_eq!(pages[0].menu_icon.as_deref(), Some("code"));
+    }
+
     #[tokio::test]
     async fn disabled_plugins_hide_their_configuration_pages() {
         let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
@@ -4476,6 +4959,8 @@ mod tests {
                 bytes: b"<div data-role=\"page\">x</div>".to_vec(),
                 enable_in_main_menu: false,
                 content_type: None,
+                display_name: None,
+                menu_icon: None,
             });
         let (mgr, _dir) = manager(vec![plugin]);
         // Enabled: listed and fetchable.
@@ -4510,6 +4995,8 @@ mod tests {
             bytes: b"x".to_vec(),
             enable_in_main_menu: false,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         };
         let base_id = Uuid::from_u128(1);
         let mut registered = vec![

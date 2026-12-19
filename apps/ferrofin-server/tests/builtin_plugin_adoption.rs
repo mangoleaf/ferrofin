@@ -88,10 +88,19 @@ async fn an_adopted_tmdb_document_is_the_plugins_configuration_at_boot() {
 }
 
 /// `IntroSkipper.xml` as Intro Skipper `db09359` writes it (trimmed): its
-/// `ExclusionList`s as `<string>` entries, enums by name, a double.
+/// `ExclusionList`s as `<string>` entries, enums by name, a double, a
+/// `CacheFingerprints` turned off, the recap chapter pattern it saved as its
+/// default, a legacy `ExcludeSeries` (12.0 dropped it, `f04deaa`); and
+/// `12.0`'s `ScanTimeoutSeconds`, `e29a760`'s `KeepExistingAnalysis`,
+/// `PreferredAudioLanguage`, `PreferAudioStreamWithMostChannels`,
+/// `UseHardwareDecoding`, `UseEmbeddedChaptersForAnalysis`,
+/// `UseSettledSeasonChromaprintConsensus`,
+/// `SettledSeasonChromaprintConsensusEpisodes`, `AnchorRecapToColdOpen`,
+/// `EnhanceChapterCredits`, the playback settings and the subtitle detection
+/// settings.
 const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <ExcludeSeries />
+  <ExcludeSeries>Old Show</ExcludeSeries>
   <SeriesExclusions>
     <string>Late Night, Live</string>
     <string>1999</string>
@@ -101,11 +110,177 @@ const INTRO_SKIPPER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <string>/media/tv/kids</string>
   </PathExclusions>
   <AutoDetectIntros>false</AutoDetectIntros>
+  <KeepExistingAnalysis>true</KeepExistingAnalysis>
+  <UseSettledSeasonChromaprintConsensus>false</UseSettledSeasonChromaprintConsensus>
+  <SettledSeasonChromaprintConsensusEpisodes>6</SettledSeasonChromaprintConsensusEpisodes>
+  <CacheFingerprints>false</CacheFingerprints>
   <CacheCompressionLevel>SmallestSize</CacheCompressionLevel>
+  <UseHardwareDecoding>true</UseHardwareDecoding>
+  <EnhanceChapterCredits>true</EnhanceChapterCredits>
+  <UseEmbeddedChaptersForAnalysis>true</UseEmbeddedChaptersForAnalysis>
+  <EnableSubtitleRecapDetection>true</EnableSubtitleRecapDetection>
+  <EnableSubtitlePreviewDetection>false</EnableSubtitlePreviewDetection>
+  <SubtitleRecapPattern>\bpreviously\s+on|^\W*zuvor\s+bei</SubtitleRecapPattern>
+  <SubtitleLanguages>ger, eng</SubtitleLanguages>
+  <ChapterAnalyzerRecapPattern>(^|\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\s\w+)?|Catch[ -]up)(?![\s:]+End)(\s|:|$)</ChapterAnalyzerRecapPattern>
   <MaximumIntroDuration>90</MaximumIntroDuration>
   <EndSnapThreshold>1.5</EndSnapThreshold>
   <ProcessPriority>Idle</ProcessPriority>
+  <PreferredAudioLanguage>jpn</PreferredAudioLanguage>
+  <PreferAudioStreamWithMostChannels>false</PreferAudioStreamWithMostChannels>
+  <AnchorRecapToColdOpen>true</AnchorRecapToColdOpen>
+  <CreditsEndOffset>1.5</CreditsEndOffset>
+  <IncludeCreditsEndOffsetWhenSnapping>true</IncludeCreditsEndOffsetWhenSnapping>
+  <IntroStartOffset>5</IntroStartOffset>
+  <CreditsStartOffset>2</CreditsStartOffset>
+  <IncludeIntroStartOffsetWhenSnapping>true</IncludeIntroStartOffsetWhenSnapping>
+  <AutoSkipIntro>true</AutoSkipIntro>
+  <AutoSkipCredits>true</AutoSkipCredits>
+  <SkipButtonVisibleSeconds>10</SkipButtonVisibleSeconds>
+  <ScanTimeoutSeconds>900</ScanTimeoutSeconds>
 </PluginConfiguration>"#;
+
+/// The keyframe credits analyzer's opt-out across releases (12.0 PR 907): a
+/// 12.0 document's `UseLegacyBlackFrameAnalyzer` is adopted, and 10.11's
+/// `UseAlternativeBlackFrameAnalyzer` is not carried over, whatever it says
+/// (upstream renamed it and `0f6869b` stopped mapping it), so an install
+/// adopted from 10.11 runs the keyframe analyzer, the 12.0 default.
+#[tokio::test]
+async fn the_intro_skipper_analyzer_choice_is_adopted_under_its_12_0_name() {
+    let document = |member: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  {member}
+</PluginConfiguration>"#
+        )
+    };
+    for (member, legacy) in [
+        (
+            "<UseLegacyBlackFrameAnalyzer>true</UseLegacyBlackFrameAnalyzer>",
+            true,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>false</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+        (
+            "<UseAlternativeBlackFrameAnalyzer>true</UseAlternativeBlackFrameAnalyzer>",
+            false,
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let xml = document(member);
+        let (_config, wired) = boot(temp.path(), &[("IntroSkipper.xml", &xml)]).await;
+        let intro = configuration(&wired, ferrofin_extensions::intro_skipper::EXTENSION_ID).await;
+        assert_eq!(intro["UseLegacyBlackFrameAnalyzer"], legacy, "{member}");
+        assert!(
+            intro.get("UseAlternativeBlackFrameAnalyzer").is_none(),
+            "{member}"
+        );
+    }
+}
+
+/// Intro Skipper's settings are `12.0`'s (gl-2131, B22), against what
+/// Intro Skipper `12.0.8.0` on `jellyfin/jellyfin:12.4` serves from
+/// `GET /Plugins/{id}/Configuration`: its defaults
+/// (`testdata/IntroSkipper.defaults.json`), and, once every setting was saved
+/// away from its default, the `IntroSkipper.xml` it wrote
+/// (`testdata/IntroSkipper.xml`) adopted as what it served for it
+/// (`testdata/IntroSkipper.json`). `KeepExistingAnalysis` (`c92605a`, after
+/// `12.0.8.0`) keeps its default, and `FileTransformationPluginEnabled`, which
+/// the plugin sets itself, is on: File Transformation is compiled in.
+#[tokio::test]
+async fn intro_skipper_settings_are_12_0s_defaults_and_adopt_every_12_0_setting() {
+    use ferrofin_extensions::intro_skipper::EXTENSION_ID;
+
+    // .NET writes a whole double without its fraction (`5`, Ferrofin `5.0`).
+    fn numbers_as_f64(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Number(n) => n.as_f64().expect("a number").into(),
+            serde_json::Value::Object(members) => members
+                .into_iter()
+                .map(|(k, v)| (k, numbers_as_f64(v)))
+                .collect(),
+            other => other,
+        }
+    }
+    let theirs = |json: &str| {
+        let mut theirs: serde_json::Value = serde_json::from_str(json).expect("json");
+        theirs["FileTransformationPluginEnabled"] = true.into();
+        theirs["KeepExistingAnalysis"] = false.into();
+        numbers_as_f64(theirs)
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (_config, wired) = boot(temp.path(), &[]).await;
+    assert_eq!(
+        numbers_as_f64(configuration(&wired, EXTENSION_ID).await),
+        theirs(include_str!(
+            "../src/export_cmd/testdata/IntroSkipper.defaults.json"
+        ))
+    );
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let document = include_str!("../src/export_cmd/testdata/IntroSkipper.xml");
+    let (_config, wired) = boot(temp.path(), &[("IntroSkipper.xml", document)]).await;
+    assert_eq!(
+        numbers_as_f64(configuration(&wired, EXTENSION_ID).await),
+        theirs(include_str!("../src/export_cmd/testdata/IntroSkipper.json"))
+    );
+}
+
+/// Settings Ferrofin's `10.11` port saved are served in `12.0`'s shape
+/// (gl-2131): the settings `12.0` removed are left out, as `XmlSerializer`
+/// skips them, every `12.0` setting the file lacks is at its default (D6: the
+/// keyframe analyzer), and the saved ones are kept. The file is left as it is
+/// until the next save.
+#[tokio::test]
+async fn intro_skipper_settings_the_10_11_port_saved_read_in_the_12_0_shape() {
+    use ferrofin_extensions::intro_skipper::{EXTENSION_ID, REMOVED_SETTINGS};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp
+        .path()
+        .join("config")
+        .join("plugins")
+        .join(EXTENSION_ID.to_string());
+    std::fs::create_dir_all(&dir).expect("dir");
+    let saved = r#"{"SeriesExclusions":["Old Show"],"CacheFingerprints":false,"ExcludeSeries":"Old Show","UseAlternativeBlackFrameAnalyzer":true,"MaximumIntroDuration":90}"#;
+    std::fs::write(dir.join("config.json"), saved).expect("write");
+
+    let (_config, wired) = boot(temp.path(), &[]).await;
+    let intro = configuration(&wired, EXTENSION_ID).await;
+
+    let defaults: serde_json::Value = serde_json::from_slice(
+        &ferrofin_extensions::builtin_extensions()
+            .iter()
+            .find(|e| e.id() == EXTENSION_ID)
+            .expect("registered")
+            .default_config(),
+    )
+    .expect("json");
+    let keys = |v: &serde_json::Value| {
+        v.as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&intro), keys(&defaults));
+    for setting in REMOVED_SETTINGS {
+        assert!(intro.get(setting).is_none(), "{setting}");
+    }
+    assert_eq!(intro["SeriesExclusions"], serde_json::json!(["Old Show"]));
+    assert_eq!(intro["MaximumIntroDuration"], 90);
+    assert_eq!(intro["UseLegacyBlackFrameAnalyzer"], false);
+    assert_eq!(intro["ScanTimeoutSeconds"], 300);
+    assert_eq!(intro["UseSettledSeasonChromaprintConsensus"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json")).expect("read"),
+        saved
+    );
+}
 
 /// `Jellyfin.Plugin.MergeVersions.xml` as Merge Versions `e6f58d6` writes it.
 const MERGE_VERSIONS_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -131,8 +306,9 @@ const FILE_TRANSFORMATION_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </PluginConfiguration>"#;
 
 /// `Jellyfin.Plugin.OpenSubtitles.xml` as OpenSubtitles `23d00cb` writes it
-/// after a refused sign-in. `CredentialsInvalid` has no Ferrofin member (the
-/// refusal is kept per process), and Ferrofin's `ApiKey` no upstream one.
+/// after a refused sign-in. `CredentialsInvalid` is not imported (the first
+/// login finds a refused account again), and Ferrofin's `ApiKey` has no
+/// upstream member.
 const OPENSUBTITLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Username>basement</Username>
@@ -141,6 +317,7 @@ const OPENSUBTITLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </PluginConfiguration>"#;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one assertion per adopted setting, plugin by plugin
 async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (_config, wired) = boot(
@@ -163,15 +340,60 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
         serde_json::json!(["Late Night, Live", "1999"])
     );
     assert_eq!(intro["MovieExclusions"], serde_json::json!([]));
+    assert!(intro.get("ExcludeSeries").is_none(), "{intro}");
     assert_eq!(
         intro["PathExclusions"],
         serde_json::json!(["/media/tv/kids"])
     );
     assert_eq!(intro["AutoDetectIntros"], false);
+    assert_eq!(intro["KeepExistingAnalysis"], true);
     assert_eq!(intro["CacheCompressionLevel"], "SmallestSize");
+    assert_eq!(intro["UseHardwareDecoding"], true);
+    assert_eq!(intro["EnhanceChapterCredits"], true);
+    assert_eq!(intro["UseEmbeddedChaptersForAnalysis"], true);
+    assert_eq!(intro["EnableSubtitleRecapDetection"], true);
+    assert_eq!(intro["EnableSubtitlePreviewDetection"], false);
+    assert_eq!(
+        intro["SubtitleRecapPattern"],
+        r"\bpreviously\s+on|^\W*zuvor\s+bei"
+    );
+    assert_eq!(intro["SubtitleLanguages"], "ger, eng");
+    assert!(
+        intro["SubtitlePreviewPattern"]
+            .as_str()
+            .is_some_and(|p| p.ends_with(r"next\s+time\b")),
+        "a member left out keeps its default: {}",
+        intro["SubtitlePreviewPattern"]
+    );
+    // The old default reads as 12.0's, as upstream's `UpgradeLegacyDefaults`.
+    assert!(
+        intro["ChapterAnalyzerRecapPattern"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(r"(^|[-\u2013\u2014|:.()\[\]])\s*(Recap")),
+        "{}",
+        intro["ChapterAnalyzerRecapPattern"]
+    );
     assert_eq!(intro["MaximumIntroDuration"], 90);
     assert_eq!(intro["EndSnapThreshold"], 1.5);
     assert_eq!(intro["ProcessPriority"], "Idle");
+    assert_eq!(intro["PreferredAudioLanguage"], "jpn");
+    assert_eq!(intro["PreferAudioStreamWithMostChannels"], false);
+    assert_eq!(intro["UseSettledSeasonChromaprintConsensus"], false);
+    assert_eq!(intro["SettledSeasonChromaprintConsensusEpisodes"], 6);
+    assert_eq!(intro["AnchorRecapToColdOpen"], true);
+    assert!(
+        intro.get("CacheFingerprints").is_none(),
+        "12.0 removed it (PR 966): fingerprints are always cached"
+    );
+    assert_eq!(intro["CreditsEndOffset"], 1.5);
+    assert_eq!(intro["IncludeCreditsEndOffsetWhenSnapping"], true);
+    assert_eq!(intro["IntroStartOffset"], 5);
+    assert_eq!(intro["CreditsStartOffset"], 2.0);
+    assert_eq!(intro["IncludeIntroStartOffsetWhenSnapping"], true);
+    assert_eq!(intro["AutoSkipIntro"], true);
+    assert_eq!(intro["AutoSkipCredits"], true);
+    assert_eq!(intro["SkipButtonVisibleSeconds"], 10);
+    assert_eq!(intro["ScanTimeoutSeconds"], 900);
     assert_eq!(
         intro["ScanCredits"], true,
         "a member left out keeps its default"
@@ -204,8 +426,192 @@ async fn the_compiled_in_counterparts_documents_are_their_configuration_at_boot(
     let subtitles = configuration(&wired, ferrofin_providers::opensubtitles::PLUGIN_ID).await;
     assert_eq!(
         subtitles,
-        serde_json::json!({"ApiKey": "", "Username": "basement", "Password": "hunter2"})
+        serde_json::json!({
+            "ApiKey": "",
+            "Username": "basement",
+            "Password": "hunter2",
+            "CredentialsInvalid": false
+        })
     );
+}
+
+/// B10b (gl-2109): OpenSubtitles reports upstream's id, name and version, and
+/// the account and enabled flag an earlier version stored under its previous
+/// id are its own at boot, ahead of the adopted Jellyfin document. The old
+/// directory survives that boot, for the previous version beside it, and the
+/// next boot removes it.
+#[tokio::test]
+async fn opensubtitles_keeps_the_settings_stored_under_its_previous_id() {
+    use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let state = temp.path().join("config").join("plugins");
+    let old = state.join(LEGACY_PLUGIN_ID.to_string());
+    std::fs::create_dir_all(&old).expect("dir");
+    std::fs::write(
+        old.join("config.json"),
+        r#"{"ApiKey":"","Username":"saved-in-ferrofin","Password":"pw"}"#,
+    )
+    .expect("write");
+    std::fs::write(
+        state.join("state.json"),
+        serde_json::json!({ "enabled": { LEGACY_PLUGIN_ID.to_string(): false } }).to_string(),
+    )
+    .expect("write");
+    let documents = [(
+        ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME,
+        OPENSUBTITLES_XML,
+    )];
+
+    let (_, wired) = boot(temp.path(), &documents).await;
+    let plugin = wired
+        .state
+        .plugins
+        .get_plugin(PLUGIN_ID)
+        .await
+        .expect("plugins")
+        .expect("listed under upstream's id");
+    assert_eq!(
+        PLUGIN_ID.to_string(),
+        "4b9ed42f-5185-48b5-9803-6ff2989014c4"
+    );
+    assert_eq!(
+        (
+            plugin.name.as_str(),
+            plugin.version.as_str(),
+            plugin.enabled
+        ),
+        ("Open Subtitles", "25.0.0.0", false)
+    );
+    assert_eq!(
+        configuration(&wired, PLUGIN_ID).await["Username"],
+        "saved-in-ferrofin"
+    );
+    assert!(
+        wired
+            .state
+            .plugins
+            .get_plugin(LEGACY_PLUGIN_ID)
+            .await
+            .expect("plugins")
+            .is_none()
+    );
+    assert!(
+        old.join("config.json").is_file(),
+        "the previous version reads it"
+    );
+    drop(wired);
+
+    let (_, wired) = boot(temp.path(), &documents).await;
+    assert!(!old.exists());
+    assert_eq!(
+        configuration(&wired, PLUGIN_ID).await["Username"],
+        "saved-in-ferrofin"
+    );
+}
+
+/// `Jellyfin.Plugin.JavaScriptInjector.xml` in the shape `XmlSerializer` writes
+/// JavaScript Injector `4.2.0.0`'s `PluginConfiguration` (read off its classes,
+/// not captured from a server): two scripts of the admin's, the second with
+/// every flag away from its initializer and a name that reads as a bool, a
+/// script another plugin registered, external URLs allowed and upstream's
+/// middleware switch turned off (stored as it is, with no effect here).
+const JAVASCRIPT_INJECTOR_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <CustomJavaScripts>
+    <CustomJavaScriptEntry>
+      <Name>Banner</Name>
+      <Script>document.title = 'Basement &amp; co';</Script>
+      <Src />
+      <Module>false</Module>
+      <Enabled>true</Enabled>
+      <RequiresAuthentication>false</RequiresAuthentication>
+    </CustomJavaScriptEntry>
+    <CustomJavaScriptEntry>
+      <Name>true</Name>
+      <Script />
+      <Src>https://cdn.example/widget.js</Src>
+      <Module>true</Module>
+      <Enabled>false</Enabled>
+      <RequiresAuthentication>true</RequiresAuthentication>
+    </CustomJavaScriptEntry>
+  </CustomJavaScripts>
+  <PluginJavaScripts>
+    <PluginJavaScriptEntry>
+      <Name>Enhanced</Name>
+      <Script>fetch('/JellyfinEnhanced/script');</Script>
+      <Src />
+      <Module>false</Module>
+      <Enabled>true</Enabled>
+      <RequiresAuthentication>true</RequiresAuthentication>
+      <Id>enhanced</Id>
+      <PluginId>f69e946a-4b3c-4e9a-8f0a-8d7c1b2c3d4e</PluginId>
+      <PluginName>Jellyfin Enhanced</PluginName>
+      <PluginVersion>10.0.0.0</PluginVersion>
+    </PluginJavaScriptEntry>
+  </PluginJavaScripts>
+  <DisableScriptInjectionMiddleware>true</DisableScriptInjectionMiddleware>
+  <AllowExternalScriptUrls>true</AllowExternalScriptUrls>
+</PluginConfiguration>"#;
+
+/// B12 (gl-2097): an adopted JavaScript Injector document brings the admin's
+/// scripts, their flags as flags, and "Allow external script URLs"; the
+/// scripts other plugins registered are not imported. A second boot does not
+/// import over an admin's later edit.
+#[tokio::test]
+async fn an_adopted_javascript_injector_document_brings_the_admins_scripts_only() {
+    use ferrofin_extensions::javascript_injector::{CONFIGURATION_FILE_NAME, EXTENSION_ID};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (_config, wired) = boot(
+        temp.path(),
+        &[(CONFIGURATION_FILE_NAME, JAVASCRIPT_INJECTOR_XML)],
+    )
+    .await;
+
+    let expected = serde_json::json!({
+        "CustomJavaScripts": [
+            {
+                "Name": "Banner",
+                "Script": "document.title = 'Basement & co';",
+                "Src": "",
+                "Module": false,
+                "Enabled": true,
+                "RequiresAuthentication": false
+            },
+            {
+                "Name": "true",
+                "Script": "",
+                "Src": "https://cdn.example/widget.js",
+                "Module": true,
+                "Enabled": false,
+                "RequiresAuthentication": true
+            }
+        ],
+        "PluginJavaScripts": [],
+        "DisableScriptInjectionMiddleware": true,
+        "AllowExternalScriptUrls": true,
+        // Ferrofin's own, which Jellyfin's document lacks: its default.
+        "ReplaceJellyfinLogo": true
+    });
+    assert_eq!(configuration(&wired, EXTENSION_ID).await, expected);
+
+    // The admin turns external URLs off; the next boot keeps that.
+    let mut edited = expected;
+    edited["AllowExternalScriptUrls"] = serde_json::json!(false);
+    wired
+        .state
+        .plugins
+        .set_plugin_configuration(EXTENSION_ID, edited.to_string().into_bytes())
+        .await
+        .expect("save");
+    drop(wired);
+    let (_config, wired) = boot(
+        temp.path(),
+        &[(CONFIGURATION_FILE_NAME, JAVASCRIPT_INJECTOR_XML)],
+    )
+    .await;
+    assert_eq!(configuration(&wired, EXTENSION_ID).await, edited);
 }
 
 /// The ListenBrainz plugin as a stock 12.4 serves it once its admin saved the
@@ -275,17 +681,19 @@ fn the_migration_script_copies_every_document_adoption_imports() {
     assert!(
         !adopted
             .iter()
-            .any(|(id, _)| *id == ferrofin_extensions::ldap_auth::EXTENSION_ID)
+            .any(|d| d.id == ferrofin_extensions::ldap_auth::EXTENSION_ID)
     );
     for plugin in ferrofin_providers::builtin_plugins::ALL {
         assert!(
-            adopted.contains(&(plugin.id, plugin.configuration_file_name)),
+            adopted
+                .iter()
+                .any(|d| d.id == plugin.id && d.file == plugin.configuration_file_name),
             "adoption does not import {}",
             plugin.configuration_file_name
         );
     }
     let script = include_str!("../../../scripts/migrate-jellyfin.sh");
-    for (_, file) in adopted {
+    for file in adopted.iter().map(|d| d.file) {
         assert!(
             script.contains(file),
             "scripts/migrate-jellyfin.sh does not copy {file}"
@@ -301,11 +709,11 @@ async fn each_counterpart_reports_its_settings_file() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (_config, wired) = boot(temp.path(), &[]).await;
     let mut documents = ferrofin_server::export_cmd::plugins::adopted_documents();
-    documents.push((
+    documents.push(ferrofin_core::plugin_config_adoption::AdoptedDocument::new(
         ferrofin_extensions::ldap_auth::EXTENSION_ID,
         ferrofin_extensions::ldap_auth::adoption::CONFIGURATION_FILE_NAME,
     ));
-    for (id, file) in documents {
+    for (id, file) in documents.iter().map(|d| (d.id, d.file)) {
         let plugin = wired
             .state
             .plugins

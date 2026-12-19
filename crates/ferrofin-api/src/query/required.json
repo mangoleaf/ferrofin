@@ -6,6 +6,10 @@
   "name",
   "path"
  ],
+ "DELETE /MediaSegmentsApi/{segmentId}": [
+  "itemId",
+  "type"
+ ],
  "DELETE /Videos/ActiveEncodings": [
   "deviceId",
   "playSessionId"
@@ -86,6 +90,9 @@
  ],
  "POST /LiveStreams/Close": [
   "liveStreamId"
+ ],
+ "POST /MediaSegmentsApi/{itemId}": [
+  "providerId"
  ],
  "POST /QuickConnect/Authorize": [
   "code"

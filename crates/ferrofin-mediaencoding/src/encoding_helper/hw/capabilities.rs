@@ -449,6 +449,10 @@ impl ferrofin_traits::media_encoding::EncoderSupport for FfmpegCapabilities {
     fn supports_encoder(&self, encoder: &str) -> bool {
         contains_ignore_case(&self.encoders, encoder)
     }
+
+    fn supports_hwaccel(&self, hwaccel: &str) -> bool {
+        FfmpegCapabilities::supports_hwaccel(self, hwaccel)
+    }
 }
 
 /// `StringComparer.OrdinalIgnoreCase` membership, which is how every C#
@@ -734,6 +738,10 @@ mod tests {
         assert!(!caps.supports_decoder("h264_qsv"));
         assert!(!caps.supports_hwaccel("qsv"));
         assert!(!caps.supports_filter("scale_vaapi"));
+        // The same lookup through the service seam the extensions read.
+        let seam: &dyn ferrofin_traits::media_encoding::EncoderSupport = &caps;
+        assert!(seam.supports_hwaccel("VAAPI"));
+        assert!(!seam.supports_hwaccel("qsv"));
     }
 
     #[test]

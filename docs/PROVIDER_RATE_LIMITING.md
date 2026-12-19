@@ -3,10 +3,11 @@
 `ferrofin_providers::rate_limit::RateLimiter` handles request pacing, response
 quota headers, and transient failures independently of any provider schema.
 MusicBrainz, OMDb, TMDb, TVDB, TheAudioDB, fanart.tv, ListenBrainz Labs,
-LRCLIB, OpenSubtitles, and Studio Images use it. Each provider client owns an
+LRCLIB, and Studio Images use it; OpenSubtitles is the exception, with a
+policy of its own ([below](#opensubtitles)). Each provider client owns an
 independent instance; cloning a client shares only that provider's state.
-Artwork and subtitle-file downloads share separate gates by URL origin
-(scheme, host, port), so one image host's cooldown does not block another host or metadata API.
+Artwork downloads share separate gates by URL origin (scheme, host, port), so
+one image host's cooldown does not block another host or metadata API.
 
 Create one limiter per quota (normally a provider host/account) and keep it on
 the provider client. Clone that limiter for callers sharing the quota: clones
@@ -33,8 +34,9 @@ let metadata: Option<serde_json::Value> = limiter
 text, XML, bytes or custom decoding. `get_json` adds JSON deserialization.
 `send_request` returns HTTP responses, including unsuccessful statuses, for
 callers that need provider-specific error handling. GETs can be retried; POSTs
-(such as TVDB login and OpenSubtitles download-link creation) are sent once,
-while still observing/updating the same provider's quota and cooldown. The
+(such as TVDB login) are sent once, while still observing/updating the same
+provider's quota and cooldown. OpenSubtitles, which retries its POSTs, is the
+exception ([below](#opensubtitles)). The
 GET-only convenience methods continue to reject non-GET requests.
 Callers retain control of request construction, authentication and minimum
 spacing. Request headers and query parameters survive retries. Explicit request
@@ -114,6 +116,43 @@ Transport errors omit URLs to protect API keys. The gate coordinates callers
 within one process, not separate processes sharing an external IP. Upstream
 overload can still reject compliant requests.
 
+## OpenSubtitles
+
+OpenSubtitles is the exception to all of the above (owner decision
+2026-12-16): its requests follow the OpenSubtitles plugin's own policy, its
+`ClientSideRateLimitedHandler` and `ApiBackoff` (jellyfin-plugin-opensubtitles
+`de36d5c`), ported in
+`crates/ferrofin-providers/src/opensubtitles/client_side_rate_limiter.rs`. It
+covers every OpenSubtitles request: the login and logout, the account and
+language reads, the searches, the download-link POST and the GET of the link.
+
+- At most 5 requests start in each one-second window; the rest wait for a
+  later window, oldest first, up to 1000 waiting. Past that, a request gets a
+  429 without being sent.
+- A 429 sets a backoff shared by every OpenSubtitles request: `Retry-After`
+  (seconds or an HTTP date), else `ratelimit-reset` (seconds), else 1, 2, 4 …
+  seconds by the 429s in a row, at most 15 minutes. A later 429 only moves it
+  later. Any other answer starts the doubling over, except a 426 and a 502
+  that is tried again.
+- A request facing a backoff of 10 seconds or less waits it out. A longer one
+  fails at once with a 429 that was never sent, whose `Retry-After` and
+  `x-reason` say the time left.
+- A 429 is tried again while its backoff is 10 seconds or less, and a 502
+  after 500 ms, then 1 s: at most 3 tries in all, POSTs included.
+- A `426 Upgrade Required` stops every OpenSubtitles request until the server
+  restarts, logged once at error: searches find nothing, and downloads and the
+  login check fail with a message to update Ferrofin.
+- A search answered 429, sent or not, finds nothing. It is logged at warn at
+  most once a minute however many videos a run searches (`0f420c3`).
+
+From the shared limiter it keeps the per-attempt timeout
+(`FERROFIN_PROVIDER_TIMEOUT_SECONDS`), the request metrics
+(`provider="opensubtitles"`, where an answer given without sending counts as
+`skipped`) and the failure count a metadata refresh reads. It drops the
+circuit, the adaptive backoff, the quota-header pacing and
+`FERROFIN_PROVIDER_MAX_WAIT_SECONDS`: each would hold back or skip requests
+the plugin's policy sends, or wait longer than its 10 seconds.
+
 ## Settings
 
 Resolved with the rest of the bootstrap configuration (the variable, else the `config.toml`
@@ -124,7 +163,7 @@ them when it sends, so limiters made before the restart see the new values too:
 | Environment variable | `config.toml` key | Default | Range | Meaning |
 | --- | --- | --- | --- | --- |
 | `FERROFIN_PROVIDER_TIMEOUT_SECONDS` | `provider_timeout_seconds` | 20 | 10–60 | Default timeout per HTTP attempt; an explicitly set request timeout takes precedence. |
-| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `provider_max_wait_seconds` | 60 | 30–300 | Maximum pending pacing/quota wait before skipping a lookup. Open circuits always skip until their probe deadline. |
+| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `provider_max_wait_seconds` | 60 | 30–300 | Maximum pending pacing/quota wait before skipping a lookup. Open circuits always skip until their probe deadline. OpenSubtitles waits at most 10 seconds instead ([above](#opensubtitles)). |
 
 A variable that is not a whole number logs a warning and is ignored, so the `config.toml` value
 or the default applies; a value outside the range logs a warning and is clamped to it.

@@ -245,7 +245,7 @@ pub struct Inner {
     /// composition root injects the database-backed one via
     /// [`AppState::with_intro_skipper_store`].
     pub intro_skipper: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
-    /// The Intro Skipper's analysis runtime (season rescans, the scan latch,
+    /// The Intro Skipper's analysis runtime (season rescans, the analysis queue,
     /// the detection cache). Defaults to a detached handle; the composition
     /// root injects the extension's via
     /// [`AppState::with_intro_skipper_analysis`].
@@ -307,6 +307,13 @@ pub struct Inner {
     /// unset those routes report the plugin unavailable (`404`, like a
     /// Jellyfin server without the plugin's controller).
     pub ldap: Option<Arc<dyn ferrofin_traits::ldap::LdapManager>>,
+
+    /// The JavaScript Injector extension's service backing the
+    /// `/JavaScriptInjector/*` routes. `None` until the composition root wires
+    /// it via [`AppState::with_javascript_injector`]; while unset those routes
+    /// answer `404`, like a Jellyfin server without the plugin's controller.
+    pub javascript_injector:
+        Option<Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>>,
 
     /// The Single Sign-On extension's service backing the `/sso` routes.
     /// `None` until the composition root wires it via [`AppState::with_sso`];
@@ -485,6 +492,7 @@ impl AppState {
             playback_metrics: None,
             merge_versions: None,
             ldap: None,
+            javascript_injector: None,
             sso: None,
             backup: None,
             music,
@@ -1098,6 +1106,29 @@ impl AppState {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("with_ldap must be called before the state is shared");
         inner.ldap = Some(ldap);
+        self
+    }
+
+    /// Wires the JavaScript Injector extension's service behind the
+    /// `/JavaScriptInjector/*` routes.
+    ///
+    /// [`new`](Self::new) leaves it unset (the routes answer `404`); the
+    /// composition root calls this with the `ferrofin-extensions`
+    /// implementation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (cloned).
+    #[must_use]
+    pub fn with_javascript_injector(
+        mut self,
+        javascript_injector: Arc<
+            dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
+        >,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_javascript_injector must be called before the state is shared");
+        inner.javascript_injector = Some(javascript_injector);
         self
     }
 

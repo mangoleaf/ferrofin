@@ -1,4 +1,8 @@
 {
+ "DELETE /Intros/Show/{SeriesId}/{SeasonId}": [
+  "eraseCache",
+  "eraseTombstones"
+ ],
  "DELETE /Library/VirtualFolders": [
   "name",
   "refreshLibrary"
@@ -7,6 +11,10 @@
   "name",
   "path",
   "refreshLibrary"
+ ],
+ "DELETE /MediaSegmentsApi/{segmentId}": [
+  "itemId",
+  "type"
  ],
  "DELETE /Videos/ActiveEncodings": [
   "deviceId",
@@ -60,6 +68,9 @@
  ],
  "GET /Environment/ParentPath": [
   "path"
+ ],
+ "GET /Episode/{itemId}/Segments": [
+  "includeSuppressed"
  ],
  "GET /Genres": [
   "enableTotalRecordCount"
@@ -258,6 +269,17 @@
  "POST /DisplayPreferences/{displayPreferencesId}": [
   "client"
  ],
+ "POST /Intros/EraseTimestamps": [
+  "eraseCache",
+  "eraseTombstones",
+  "mode"
+ ],
+ "POST /Intros/ExcludedTimestamps/Clear": [
+  "eraseTombstones"
+ ],
+ "POST /Intros/RebuildDatabase": [
+  "forceCleanOnBackupFailure"
+ ],
  "POST /Items/RemoteSearch/Apply/{itemId}": [
   "replaceAllImages"
  ],
@@ -290,6 +312,9 @@
  "POST /LiveTv/ListingProviders": [
   "validateListings",
   "validateLogin"
+ ],
+ "POST /MediaSegmentsApi/{itemId}": [
+  "providerId"
  ],
  "POST /PlayingItems/{itemId}": [
   "canSeek"

@@ -34,7 +34,8 @@
 //!   none tracked — installs are synchronous)
 
 use axum::body::Bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequest as _, Path, Request, State};
+use axum::handler::Handler as _;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -49,7 +50,7 @@ use crate::auth::RequireAdmin;
 use crate::error::ApiError;
 use crate::extract::{
     DotnetGuid, JsonSeqBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
-    blank_route_values,
+    blank_route_values, upload_body_limit,
 };
 use crate::handlers::streaming::serve_static_file_without_ranges;
 use crate::state::AppState;
@@ -317,7 +318,8 @@ fn without_nulls(bytes: Vec<u8>) -> Vec<u8> {
 /// `POST /Plugins/{pluginId}/Configuration` — replace a plugin's configuration.
 ///
 /// The body is the plugin's opaque config object (validated as JSON). `404` when
-/// the plugin is not installed, `400` when the body is not valid JSON.
+/// the plugin is not installed, `400` when the body is not valid JSON, `413`
+/// past `MAX_UPLOAD_BODY_BYTES`.
 #[utoipa::path(
     post,
     path = "/Plugins/{pluginId}/Configuration",
@@ -326,7 +328,8 @@ fn without_nulls(bytes: Vec<u8>) -> Vec<u8> {
     responses(
         (status = 204, description = "Configuration updated"),
         (status = 400, description = "Body is not valid JSON"),
-        (status = 404, description = "Plugin not found")
+        (status = 404, description = "Plugin not found"),
+        (status = 413, description = "Body larger than 30,000,000 bytes")
     ),
     tag = "ferrofin"
 )]
@@ -334,14 +337,25 @@ async fn update_plugin_configuration(
     State(state): State<AppState>,
     RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
-    body: Bytes,
-) -> Result<StatusCode, ApiError> {
+    request: Request,
+) -> Result<Response, ApiError> {
     require_admin(&state, &auth).await?;
+    // `GetPlugin(pluginId)` answers its 404 before `Request.Body` is read, so
+    // an unknown plugin is a 404 whatever the body's size.
+    if state.plugins.get_plugin(plugin_id).await?.is_none() {
+        return Err(ServiceError::not_found(format!("plugin {plugin_id}")).into());
+    }
+    // The route's `upload_body_limit` sets the cap this read applies, and a
+    // body past it is the read's own `413` rejection.
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     state
         .plugins
         .set_plugin_configuration(plugin_id, body.to_vec())
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Plugins/{pluginId}/{version}/Enable` — enable a plugin.
@@ -970,7 +984,11 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         .route("/Plugins", get(get_plugins))
         .route(
             "/Plugins/{pluginId}/Configuration",
-            get(get_plugin_configuration).post(update_plugin_configuration),
+            // A settings page saves its whole configuration in one request
+            // (JavaScript Injector keeps every script in it), which Kestrel
+            // takes up to its default request size.
+            get(get_plugin_configuration)
+                .post(update_plugin_configuration.layer(upload_body_limit())),
         )
         .route("/Plugins/{pluginId}/{version}/Enable", post(enable_plugin))
         .route(

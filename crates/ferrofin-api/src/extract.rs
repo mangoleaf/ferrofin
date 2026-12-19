@@ -40,12 +40,12 @@
 //!   `/Library/Media/Updated` webhook bound to nothing before it.
 //!
 //! * **A body past the route's limit is 413.** Every route reads at most
-//!   axum's 2 MiB default, except the uploads, which take
-//!   `MAX_UPLOAD_BODY_BYTES` through `upload_body_limit`. Jellyfin's
-//!   `ExceptionMiddleware` answers Kestrel's "request body too large" with a
-//!   plain-text 500 (it maps no `BadHttpRequestException`); Ferrofin keeps the
-//!   `413` the condition is, never the binder's 400 claiming the body is
-//!   required.
+//!   axum's 2 MiB default, except the uploads and the administrator's plugin
+//!   configuration save, which take `MAX_UPLOAD_BODY_BYTES` through
+//!   `upload_body_limit`. Jellyfin's `ExceptionMiddleware` answers Kestrel's
+//!   "request body too large" with a plain-text 500 (it maps no
+//!   `BadHttpRequestException`); Ferrofin keeps the `413` the condition is,
+//!   never the binder's 400 claiming the body is required.
 //!
 //! * **The body parameter is named.** Beside the complaint, ASP.NET files an
 //!   entry under the action's C# `[FromBody]` parameter name
@@ -85,9 +85,10 @@ mod doc;
 
 /// The largest request body an upload route reads, in bytes: Kestrel's default
 /// `MaxRequestBodySize`, which Jellyfin never lowers on its image,
-/// splashscreen, subtitle and lyric uploads (the only `[RequestSizeLimit]` in
-/// the tree is `ClientLogController`'s). Every other route keeps axum's 2 MiB
-/// default, so an anonymous JSON route cannot be made to buffer 30 MB.
+/// splashscreen, subtitle and lyric uploads or on the administrator's plugin
+/// configuration save (the only `[RequestSizeLimit]` in the tree is
+/// `ClientLogController`'s). Every other route keeps axum's 2 MiB default, so
+/// an anonymous JSON route cannot be made to buffer 30 MB.
 ///
 /// Candidate server setting; it ships as this constant (owner, 2026-10-24).
 pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 30_000_000;

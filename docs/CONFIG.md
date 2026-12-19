@@ -312,7 +312,7 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 |---|---|---|
 | `FERROFIN_LIBRARY_ROOTS` | none | Folders a fresh install starts with as libraries, separated by the OS path-list separator (`:` on Linux); in `config.toml`, `library_roots` is an array of paths. On the boot that creates the database's administrator, each folder becomes a library named after it (`/media/Movies` → `Movies`; a name already taken gets a number, `Movies2`), with no content type (mixed content) and Jellyfin's default library options (real-time monitoring off), both changeable in the dashboard; then one library scan starts in the background. A folder that does not exist, is not a directory or is already a library's location is skipped with a warning. Every later boot, and an adopted Jellyfin database, ignores the setting, so a library removed in the dashboard does not come back. |
 | `FERROFIN_DB_POOL` | `auto` | SQLite connection count, or `auto` (sizes to cores — the measured optimum). |
-| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
 | `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
@@ -420,7 +420,7 @@ when the server process restarts.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_PROVIDER_TIMEOUT_SECONDS` | `20` | Default per-attempt HTTP timeout, clamped to 10–60 seconds (a value outside logs a warning). Explicit request timeouts take precedence. The `config.toml` key is `provider_timeout_seconds`. |
-| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `60` | Maximum pending pacing/quota wait before skipping a lookup, clamped to 30–300 seconds (a value outside logs a warning). Open circuits skip immediately until a probe is permitted. The `config.toml` key is `provider_max_wait_seconds`. |
+| `FERROFIN_PROVIDER_MAX_WAIT_SECONDS` | `60` | Maximum pending pacing/quota wait before skipping a lookup, clamped to 30–300 seconds (a value outside logs a warning). Open circuits skip immediately until a probe is permitted. OpenSubtitles waits at most 10 seconds instead, as the plugin does ([PROVIDER_RATE_LIMITING.md](PROVIDER_RATE_LIMITING.md#opensubtitles)). The `config.toml` key is `provider_max_wait_seconds`. |
 
 A change applies at the next restart, the dashboard's in-process restart included.
 See [provider rate limiting](PROVIDER_RATE_LIMITING.md) for retry and cooldown policy.
@@ -484,7 +484,10 @@ Jellyfin's shared keys. The settings below are optional overrides or additions.
 
 TMDB's `TmdbApiKey` plugin setting overrides its shared key. OpenSubtitles uses
 Jellyfin's shared application key with the username/password configured in its
-plugin settings; its `ApiKey` field is an optional override. The shared key does
+plugin settings; its `ApiKey` field is an optional override, which the plugin's settings
+page does not show (set it with `POST /Plugins/{id}/Configuration`). The key goes with
+every request to OpenSubtitles, as the plugin sends it: the one-time download link and
+every redirect from it included, whatever host the API names there. The shared key does
 not replace the account needed for subtitle downloads and for the subtitle
 searches a scan or the scheduled task makes.
 
@@ -492,7 +495,7 @@ searches a scan or the scheduled task makes.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `FERROFIN_DISABLE_EXTENSIONS` | `false` | Register none of the compiled-in extensions (Intro Skipper, File Transformation, Merge Versions, LDAP-Auth, Single Sign-On): their plugins, scheduled tasks and event hooks are gone. Meant for measurement, so a benchmark compares Ferrofin with a Jellyfin that has no plugins installed. The **Ferrofin Settings** plugin stays: it is the server's own settings, with no task or hook. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. |
+| `FERROFIN_DISABLE_EXTENSIONS` | `false` | Register none of the compiled-in extensions (Intro Skipper, File Transformation, Merge Versions, LDAP-Auth, Single Sign-On, JavaScript Injector): their plugins, scheduled tasks and event hooks are gone. Meant for measurement, so a benchmark compares Ferrofin with a Jellyfin that has no plugins installed. The **Ferrofin Settings** plugin stays: it is the server's own settings, with no task or hook. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. |
 
 ## WASM plugins (Tier 1b)
 

@@ -558,6 +558,31 @@ pub(crate) mod tests {
             )
             .contains(&"enableRedirection".to_owned())
         );
+        // A ported plugin's members, from its controller and its own enums
+        // (gl-2161): upstream's `{segmentId}` is the router's `{itemId}`.
+        let editor_delete = "/MediaSegmentsApi/{itemId}";
+        for table in [&super::NON_NULLABLE, &super::REQUIRED] {
+            assert_eq!(
+                super::lookup(table, &Method::DELETE, editor_delete),
+                ["itemId", "type"]
+            );
+            assert_eq!(
+                super::lookup(table, &Method::POST, editor_delete),
+                ["providerId"]
+            );
+        }
+        assert_eq!(
+            super::lookup(
+                &super::NON_NULLABLE,
+                &Method::POST,
+                "/Intros/EraseTimestamps"
+            ),
+            ["eraseCache", "eraseTombstones", "mode"]
+        );
+        assert_eq!(
+            super::required_members(&Method::POST, "/Intros/EraseTimestamps"),
+            &[] as &[String]
+        );
         // A nullable member is never listed; an unknown route has none.
         assert!(
             !super::lookup(&super::NON_NULLABLE, &Method::GET, "/Items")
@@ -646,12 +671,29 @@ pub(crate) mod tests {
                 }
             }
         }
-        // The ported plugins' routes outside the contract (LDAP-Auth's) all
-        // take a body. Single Sign-On is Ferrofin's own: it has no ASP.NET
-        // binder to copy, so its body files no parameter entry.
-        for (method, path, _) in crate::handlers::PLUGIN_ROUTES
-            .iter()
-            .filter(|(_, _, plugin)| *plugin != "sso")
+        // The ported plugins' routes outside the contract that are not a GET
+        // (LDAP-Auth's) take a body, but Intro Skipper's `DisabledItems`
+        // writes, its segment delete and restore, whose actions bind only the
+        // route, and its settings reset and analysis re-check, whose actions
+        // bind nothing; a GET (JavaScript Injector's) takes none. Single
+        // Sign-On is Ferrofin's own: it has no ASP.NET binder to copy, so its
+        // body files no parameter entry.
+        for (method, path, _) in
+            crate::handlers::PLUGIN_ROUTES
+                .iter()
+                .filter(|(method, path, plugin)| {
+                    *method != "get"
+                        && *plugin != "sso"
+                        && !matches!(
+                            *path,
+                            "/Intros/DisabledItems/{ItemId}"
+                                | "/IntroSkipper/Configuration/Reset"
+                                | "/Intros/RecheckAnalysis"
+                                | "/Episode/{itemId}/Segments/{segmentId}/Restore"
+                        )
+                        && !(*method == "delete"
+                            && *path == "/Episode/{itemId}/Segments/{segmentId}")
+                })
         {
             let operation = format!("{} {path}", method.to_ascii_uppercase());
             if !rows.contains(&shape_of(&operation)) {

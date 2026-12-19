@@ -870,6 +870,12 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport) {
             "  LDAP-Auth's {setting} names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path."
         );
     }
+    for (plugin, setting) in &plugins.rounded {
+        let _ = writeln!(
+            report,
+            "  {plugin}'s {setting} held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one."
+        );
+    }
     if !plugins.kept.is_empty() {
         let _ = writeln!(
             report,
@@ -1252,6 +1258,7 @@ mod tests {
                 "a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001)".to_owned(),
             ],
             host_paths: vec!["LdapRootCaPath"],
+            rounded: vec![("Intro Skipper".to_owned(), "IntroStartOffset".to_owned())],
             ..plugins::PluginsExport::default()
         };
     }

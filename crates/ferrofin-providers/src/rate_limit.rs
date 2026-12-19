@@ -466,7 +466,7 @@ impl RateLimiter {
 /// 429 whose `Retry-After` outlasts the wait for the retry — `failed`. A
 /// redirect handed back to be followed ([`is_redirect_to_follow`]) is `ok`:
 /// each hop an image download follows is a request of its own.
-fn request_result(
+pub(crate) fn request_result(
     result: &Result<reqwest::Response, RequestError>,
     sent: u32,
 ) -> crate::metrics::RequestResult {
@@ -527,7 +527,7 @@ pub(crate) fn request_item() -> Option<tracing::field::DisplayValue<uuid::Uuid>>
 /// its retries, an auth failure, a rejected request) is a failure. A redirect
 /// handed back to be followed ([`is_redirect_to_follow`]) is not a final
 /// response, and its caller leaves it out.
-fn is_failure_status(status: reqwest::StatusCode) -> bool {
+pub(crate) fn is_failure_status(status: reqwest::StatusCode) -> bool {
     !status.is_success() && status != reqwest::StatusCode::NOT_FOUND
 }
 

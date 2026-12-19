@@ -116,7 +116,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   configuration. NVENC is verified on real hardware; VAAPI and QSV are verified against
   the upstream argument shapes (except QSV's HLS keyframes, forced as IDR frames like
   NVENC's) but **have not yet been run on an Intel or AMD GPU**.
-  **AMF, VideoToolbox, RKMPP and V4L2M2M are not supported** — see the note in
+  **VideoToolbox** supports decoding on macOS with a compatible FFmpeg build.
+  Frames return to system memory for scaling, tone mapping, subtitle burn-in and
+  software encoding. AV1 stays in software pending a hardware capability probe.
+  Tested on an Apple M4 with H.264 8-bit and HEVC 10-bit input.
+  **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device
     path into the `-init_hw_device` string unquoted, so a path with a space or quote breaks
@@ -227,6 +231,21 @@ Wired and working, with a documented limitation or lighter verification:
   divergences (off by default, an outage not counted toward lockout, the last administrator
   never demoted, timeouts, a blank reset refused, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#ldap-auth).
+- **JavaScript Injector** — the community JavaScript Injector plugin (4.2.0.0), compiled in and on
+  by default ([`EXTENSIONS.md`](EXTENSIONS.md#javascript-injector)). Administrators add JavaScript
+  that runs in jellyfin-web, on upstream's settings page with its code editor (Dashboard → JS
+  Injector): scripts for everyone or only after sign-in, inline or from a URL, exported and imported
+  as a file, applied at the next page load. Ferrofin adds its own logo in place of Jellyfin's square
+  one, its name where the web client names this server, and its own release version on Dashboard →
+  Server and in the drawer (the API still reports 12.4.0), with one checkbox to turn them off; the
+  two wide banners stay Jellyfin's. An adopted Jellyfin's
+  scripts come across, and the export writes the administrator's scripts into Jellyfin's settings
+  file for the plugin; Jellyfin's plugin reading them is not tested ([`EXPORT.md`](EXPORT.md)).
+  Compared against the plugin's C# and run from jellyfin-web 12.4; apps with their own interface
+  never load the scripts, as on Jellyfin. The accepted divergences (nothing written to the web directory,
+  `DisableScriptInjectionMiddleware` stored with no effect, registration as a trait for compiled-in
+  extensions, among others) are listed in
+  [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
 - **Single Sign-On (OpenID Connect)** — Ferrofin's own internal plugin, compiled in and off
   until an administrator enables it under Dashboard → Plugins ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md)).
   Jellyfin has no counterpart, so there is nothing to compare against. A "Sign in with" button on

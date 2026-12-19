@@ -36,6 +36,7 @@ pub mod ffmpeg;
 pub mod file_transformation;
 pub mod fingerprint;
 pub mod intro_skipper;
+pub mod javascript_injector;
 pub mod ldap_auth;
 mod library_pages;
 pub mod merge_versions;
@@ -67,15 +68,25 @@ pub struct ExtensionContext {
     /// The Intro Skipper's own store (segments, season state, disabled
     /// episodes), which detection writes and honours.
     pub intro_skipper: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore>,
-    /// The Intro Skipper's run state (its one-pass latch, `AnalyzeAgain`, the
-    /// automatic analysis), shared by its scheduled tasks and the routes'
-    /// analysis handle.
+    /// The Intro Skipper's run state (its analysis queue, the automatic
+    /// analysis), shared by its scheduled tasks and the routes' analysis
+    /// handle.
     pub intro_skipper_runtime: Arc<intro_skipper::Runtime>,
     /// The libraries and their options (which libraries an extension may
     /// analyse).
     pub virtual_folders: Arc<dyn ferrofin_traits::library::VirtualFolderManager>,
     /// Items' chapters (analysis snaps segment bounds to them).
     pub chapters: Arc<dyn ferrofin_traits::chapters::ChapterManager>,
+    /// The server's localized strings: the Intro Skipper names an untitled
+    /// embedded chapter with `ChapterNameValue`, as the server's probe does.
+    pub localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
+    /// The server configuration: the Intro Skipper's dashboard shows a
+    /// season's episodes by Jellyfin's `DisplaySpecialsWithinSeasons`.
+    pub server_config: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
+    /// The server's paths: the Intro Skipper's subtitle detection also reads
+    /// the subtitles saved in an item's metadata folder. `None` where the
+    /// server keeps none (tests), so only the media folder is read.
+    pub paths: Option<Arc<dyn ferrofin_traits::system::PathManager>>,
     /// The user accounts: an authentication provider looks up and provisions
     /// the users it signs in through them. Such a provider is registered with
     /// this same manager ([`register_auth_providers`]), so each holds the
@@ -95,6 +106,10 @@ pub struct ExtensionContext {
     /// runs every registered segment provider. The Intro Skipper registers its
     /// own scan in its place, which runs detection and then this one.
     pub media_segment_scan: Arc<dyn ScheduledTask>,
+    /// The JavaScript Injector: an extension registers the scripts it needs in
+    /// the web client through it, listed under "Plugin Scripts" on its page.
+    pub javascript_injector:
+        Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
 }
 
 /// A curated, compiled-in capability that surfaces as a Jellyfin plugin.
@@ -106,6 +121,8 @@ pub trait Extension: Send + Sync {
     /// enables or disables the plugin, and the persisted choice after that.
     fn descriptor(&self) -> PluginDescriptor;
     /// The seed configuration written on first run (the plugin config schema).
+    /// A C# `double` is written with a fraction (`1.0`), an `int` without: a
+    /// save refuses a fraction for an integer (`docs/EXTENSIONS.md`).
     fn default_config(&self) -> Vec<u8>;
     /// The dashboard pages/resources this extension ships; the first entry is
     /// the main settings page (jellyfin-web links the first page whose
@@ -119,6 +136,12 @@ pub trait Extension: Send + Sync {
     /// to `POST /Plugins/{id}/Configuration`, before it is stored
     /// ([`RegisteredPlugin::config_save`]). Defaults to none.
     fn config_save(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
+        None
+    }
+    /// Changes every read of the configuration, `GET /Plugins/{id}/Configuration`
+    /// and the extension's own ([`RegisteredPlugin::config_view`]). Defaults to
+    /// none.
+    fn config_view(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
         None
     }
     /// Providers backed by this actual loaded extension.
@@ -159,6 +182,7 @@ pub fn builtin_extensions() -> Vec<Arc<dyn Extension>> {
         Arc::new(ferrofin_settings::FerrofinSettingsExtension),
         Arc::new(ldap_auth::LdapAuthExtension),
         Arc::new(sso::SsoExtension),
+        Arc::new(javascript_injector::JavaScriptInjectorExtension),
     ]
 }
 
@@ -188,6 +212,9 @@ pub fn registered_plugins(extensions: &[Arc<dyn Extension>]) -> Vec<RegisteredPl
                 .with_default_config(ext.default_config());
             for page in ext.config_pages() {
                 plugin = plugin.with_config_page(page);
+            }
+            if let Some(view) = ext.config_view() {
+                plugin = plugin.with_config_view(view);
             }
             match ext.config_save() {
                 Some(save) => plugin.with_config_save(save),
@@ -316,6 +343,44 @@ mod tests {
         }
     }
 
+    /// A server configuration that is the defaults but for
+    /// `DisplaySpecialsWithinSeasons` (its field); nothing else is read.
+    pub(crate) struct SpecialsWithinSeasons(pub bool);
+
+    #[async_trait]
+    impl ferrofin_traits::configuration::ServerConfigurationManager for SpecialsWithinSeasons {
+        fn application_paths(&self) -> Arc<dyn ferrofin_traits::system::ServerApplicationPaths> {
+            unreachable!("not read")
+        }
+        async fn configuration(
+            &self,
+        ) -> Result<Arc<ferrofin_model::configuration::ServerConfiguration>, ServiceError> {
+            Ok(Arc::new(
+                ferrofin_model::configuration::ServerConfiguration {
+                    display_specials_within_seasons: self.0,
+                    ..ferrofin_model::configuration::ServerConfiguration::default()
+                },
+            ))
+        }
+        async fn update_configuration(
+            &self,
+            _configuration: &ferrofin_model::configuration::ServerConfiguration,
+        ) -> Result<(), ServiceError> {
+            unreachable!("not written")
+        }
+        async fn get_branding(
+            &self,
+        ) -> Result<ferrofin_model::branding::BrandingOptions, ServiceError> {
+            unreachable!("not read")
+        }
+        async fn update_branding(
+            &self,
+            _branding: &ferrofin_model::branding::BrandingOptions,
+        ) -> Result<(), ServiceError> {
+            unreachable!("not written")
+        }
+    }
+
     /// A [`ferrofin_traits::chapters::ChapterManager`] with no chapters, for
     /// the extension contexts these tests build without the chapter store.
     pub(crate) struct NoChapters;
@@ -347,6 +412,40 @@ mod tests {
         }
         async fn delete_chapter_data(&self, _item_id: uuid::Uuid) -> Result<(), ServiceError> {
             Err(ServiceError::backend("no chapter store attached"))
+        }
+    }
+
+    /// A [`ferrofin_traits::chapters::ChapterManager`] whose reads fail, as a
+    /// locked database would.
+    pub(crate) struct FailingChapters;
+
+    #[async_trait]
+    impl ferrofin_traits::chapters::ChapterManager for FailingChapters {
+        async fn supports(&self, _item_id: uuid::Uuid) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
+        async fn save_chapters(
+            &self,
+            _item_id: uuid::Uuid,
+            _chapters: &[ferrofin_model::entities_media::ChapterInfo],
+        ) -> Result<(), ServiceError> {
+            Err(ServiceError::backend("chapters unreadable"))
+        }
+        async fn get_chapter(
+            &self,
+            _item_id: uuid::Uuid,
+            _index: i32,
+        ) -> Result<Option<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Err(ServiceError::backend("chapters unreadable"))
+        }
+        async fn get_chapters(
+            &self,
+            _item_id: uuid::Uuid,
+        ) -> Result<Vec<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Err(ServiceError::backend("chapters unreadable"))
+        }
+        async fn delete_chapter_data(&self, _item_id: uuid::Uuid) -> Result<(), ServiceError> {
+            Err(ServiceError::backend("chapters unreadable"))
         }
     }
 
@@ -397,6 +496,9 @@ mod tests {
                 ferrofin_traits::stubs::virtual_folders::DisabledVirtualFolderManager,
             ),
             chapters: Arc::new(NoChapters),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             users: Arc::clone(&users) as Arc<dyn UserManager>,
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
@@ -407,6 +509,11 @@ mod tests {
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),
             ),
             media_segment_scan: Arc::new(NoScan),
+            javascript_injector: Arc::new(
+                crate::javascript_injector::JavaScriptInjectorService::new(Arc::new(
+                    DisabledPluginManager,
+                )),
+            ),
         };
         (cx, users)
     }
@@ -629,7 +736,7 @@ mod tests {
     #[test]
     fn registered_plugins_carry_each_extensions_seed_config_and_pages() {
         let extensions = builtin_extensions();
-        assert_eq!(extensions.len(), 6);
+        assert_eq!(extensions.len(), 7);
         let plugins = registered_plugins(&extensions);
         assert_eq!(plugins.len(), extensions.len());
         for (plugin, ext) in plugins.iter().zip(&extensions) {
@@ -649,7 +756,7 @@ mod tests {
     fn extension_ids_are_unique() {
         let ids: std::collections::HashSet<Uuid> =
             builtin_extensions().iter().map(|e| e.id()).collect();
-        assert_eq!(ids.len(), 6, "plugin ids double as /Plugins keys");
+        assert_eq!(ids.len(), 7, "plugin ids double as /Plugins keys");
     }
 
     #[tokio::test]

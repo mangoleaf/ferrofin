@@ -26,44 +26,37 @@ async fn plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
         .collect()
 }
 
-/// The aggregate is driven from `BaseItems` through a `Type = ?` index and
-/// reaches `UserData` by `(UserId, ItemId)` on its covering index, with no
-/// join-order pin and no table scan.
+/// The aggregate is driven from the user's `UserData` rows and reads each
+/// row's item by its primary key, at every length of the library list.
 ///
-/// The planner takes the `(Type, SeriesPresentationUniqueKey, …)` index — its
-/// order serves the `GROUP BY` — and walks the episodes of the libraries in
-/// scope once, seeking the user's row for each: 6 ms for 7,490 episodes on
-/// the adopted bench database, 40 keys out. The `CROSS JOIN` this statement
-/// used to carry seeded from `UserData (UserId = ?)` instead and iterated the
-/// `TopParentId IN (…)` list once per `UserData` row — fine for one row
-/// against three parents, 5,044 × 1,975 ≈ 10 M probes and 1.4 s once the
-/// scope was every folder in the library and the user had a history. With the
-/// scope fixed to the library folders both orders are single-digit
-/// milliseconds; the v12 shape is kept because it is v12's, and this test
-/// pins that no pin crept back.
+/// Both halves are pinned in the statement (`CROSS JOIN`,
+/// `+bi."TopParentId"`). Unpinned, the planner walks every episode of the
+/// libraries through a `Type`-led index and seeks `UserData` for each: 3.1 ms
+/// for 7,490 episodes against 1.3 for a 4,886-row history, the statement alone
+/// on a copy of the bench corpus database. And with only the join order
+/// pinned it seeks an index once per library per `UserData` row, which is
+/// fine for one row against three parents and was 5,044 × 1,975 ≈ 10 M probes
+/// and 1.4 s once the scope was every folder in the library.
 #[tokio::test]
-async fn series_keys_are_index_driven_with_no_join_pin() {
+async fn series_keys_are_driven_from_the_users_rows_by_primary_key() {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
 
     // user/type/placeholder + `n` `TopParentId` placeholders + cutoff, at
     // every length a padded list takes (gl-1243).
-    for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+    for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
         let sql = next_up_series_keys_sql(n, false, false);
-        assert!(!sql.contains("CROSS JOIN"), "no join-order pin: {sql}");
         let steps = plan(&db, &sql, n + 4).await;
 
+        let ud = steps
+            .iter()
+            .position(|d| d.starts_with("SEARCH ud USING") && d.contains("(UserId=?"));
+        let bi = steps
+            .iter()
+            .position(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)");
         assert!(
-            steps
-                .iter()
-                .any(|d| d.starts_with("SEARCH bi USING INDEX") && d.contains("Type=?")),
-            "{n} parents: BaseItems must be read through a Type-led index, got: {steps:?}"
-        );
-        assert!(
-            steps
-                .iter()
-                .any(|d| d.contains(" ud ") && d.contains("UserId=? AND ItemId=?")),
-            "{n} parents: UserData must be reached by (UserId, ItemId) from the BaseItems row, \
+            matches!((ud, bi), (Some(ud), Some(bi)) if ud < bi),
+            "{n} parents: the user's UserData rows, then each item by primary key, \
              got: {steps:?}"
         );
         assert!(
@@ -79,10 +72,11 @@ async fn series_keys_are_index_driven_with_no_join_pin() {
 }
 
 /// gl-36: a linked box set or playlist adds its descendant set
-/// (`DescendantQueryHelper`'s sub-select) to the same aggregate, and the
-/// statement keeps its shape: no join-order pin, `UserData` reached by
-/// `(UserId, ItemId)`, `AncestorIds` and `LinkedChildren` sought by parent, and
-/// no table scanned (only the `json_each` root lists and the materialized set).
+/// (`DescendantQueryHelper`'s sub-select) to the same aggregate, and the set
+/// drives it: the user's `UserData` row of each descendant by
+/// `(UserId, ItemId)`, its item by primary key, `AncestorIds` and
+/// `LinkedChildren` sought by parent, and no table scanned (only the
+/// `json_each` root lists and the materialized set).
 #[tokio::test]
 async fn series_keys_under_a_box_set_stay_index_driven() {
     let db = Database::connect_in_memory().await.expect("connect");
@@ -90,20 +84,21 @@ async fn series_keys_under_a_box_set_stay_index_driven() {
 
     for n in [1, 8] {
         let sql = next_up_series_keys_sql(n, true, false);
-        assert!(!sql.contains("CROSS JOIN"), "no join-order pin: {sql}");
         // user/type/placeholder + `n` parents + the descendant set's three + cutoff.
         assert_eq!(sql.matches('?').count(), n + 7, "{sql}");
         let steps = plan(&db, &sql, n + 7).await;
 
         assert!(
-            steps.iter().any(|d| d.starts_with("SEARCH bi USING")),
-            "{n} parents: BaseItems must be read through an index, got: {steps:#?}"
+            steps
+                .iter()
+                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{n} parents: BaseItems must be read by primary key, got: {steps:#?}"
         );
         assert!(
             steps
                 .iter()
-                .any(|d| d.contains(" ud ") && d.contains("UserId=? AND ItemId=?")),
-            "{n} parents: UserData must be reached by (UserId, ItemId), got: {steps:#?}"
+                .any(|d| d.starts_with("SEARCH ud USING") && d.contains("(UserId=? AND ItemId=?")),
+            "{n} parents: UserData must be sought by user and item, got: {steps:#?}"
         );
         // The only scans are of the root lists (`json_each`) and the
         // materialized descendant set; every table is reached by an index.

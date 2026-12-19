@@ -9,7 +9,9 @@ scan       on an empty data dir: the startup wizard and the three bench librarie
            POST /Library/Refresh until the RefreshLibrary task reports a newer successful run.
 migration  on a fresh copy of the test data's config, the bench corpus's own Jellyfin
            10.11.8 database: from the container's start to its first authenticated 200 on
-           /UserViews, polled every POLL_MS as coldstart.py does.
+           /UserViews, polled every POLL_MS as coldstart.py does. Once the container is gone,
+           each migration's own time (the run's copy of `_sqlx_migrations`) and the server log's
+           boot steps are recorded beside it, so a stall can be told from a slower chain.
 After each, the movie, series, episode, album and track counts are recorded and must be at
 least media/summary.json's, so a server that finds or keeps less is never "faster". Peak memory is
 the largest cgroup `anon` sample (mem_sample.py) inside each timed span. The server gets
@@ -18,10 +20,12 @@ Writes OUT_DIR/scan.json, or exits non-zero. stdlib only.
 """
 
 import csv
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -49,6 +53,9 @@ CLEANUP_TIMEOUT_S = int(os.environ.get("CLEANUP_TIMEOUT_S", "30"))
 SCAN_TIMEOUT_S = int(os.environ.get("SCAN_TIMEOUT_S", "1800"))
 SCAN_POLL_S = 0.5  # the scan's resolution: under 1% of a two-minute scan, one small GET each
 MIN_ITEMS = 10_000  # B7: the corpus holds at least this many items
+#: The server log's boot steps (a JSON line's `fields.message`, by prefix), timed from the container's start.
+BOOT_MARKERS = ("adopted an existing Jellyfin database", "database snapshot taken", "database pools opened",
+                "database ready", "ferrofin-server ready")
 COUNTS = (("movies", "Movie"), ("series", "Series"), ("episodes", "Episode"), ("albums", "MusicAlbum"),
           ("tracks", "Audio"))
 
@@ -68,6 +75,47 @@ def peak_anon_mib(csv_path, t0, t1):
     if not vals:
         raise RuntimeError("no memory sample inside the timed span")
     return max(vals) / 2**20
+
+
+def migration_times(db):
+    """Each applied migration's own time in s, by version, read-only from the run's copy of the
+    database (`_sqlx_migrations.execution_time` is in ns; a baselined migration records 0)."""
+    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return {str(v): ns / 1e9 for v, ns in con.execute("SELECT version, execution_time FROM _sqlx_migrations ORDER BY version")}
+    finally:
+        con.close()
+
+
+def boot_markers(log, t0):
+    """The server log's BOOT_MARKERS lines in order: each message and its time in s since `t0`."""
+    out = []
+    with open(log) as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue  # docker logs also holds whatever the process printed raw
+            fields = rec.get("fields") if isinstance(rec, dict) else None
+            msg = fields.get("message") if isinstance(fields, dict) else None
+            if isinstance(msg, str) and msg.startswith(BOOT_MARKERS):
+                out.append({"message": msg, "at_s": round(datetime.fromisoformat(rec["timestamp"]).timestamp() - t0, 3)})
+    return out
+
+
+def boot_breakdown(db, log, t0):
+    """`migrations_s` and `boot_markers` for scan.json, each read on its own, and `breakdown_error`
+    naming what could not be read: they explain the wall time, so the measurement stands without them."""
+    out, errors = {}, []
+    for key, path, read in (("migrations_s", db, lambda: migration_times(db)), ("boot_markers", log, lambda: boot_markers(log, t0))):
+        try:
+            out[key] = read()
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+            errors.append(f"{path}: {type(error).__name__}: {error}")
+    if errors:
+        out["breakdown_error"] = "; ".join(errors)
+        print(f"scan: migration breakdown: {out['breakdown_error']}", file=sys.stderr)
+    return out
 
 
 def disable_realtime_monitor(config):
@@ -203,8 +251,10 @@ def measure_migration(image, testdata, out, ids, summary):
         server.stop_sampler()
         api = seed.Api(URL, timeout=HTTP_TIMEOUT_S, attempts=1)
         api.token = ids["token"]
-        return {"wall_s": t1 - t0, "peak_anon_mib": peak_anon_mib(csv_path, t0, t1), "counts": counts(api, ids["user"], summary),
-                "image_id": docker("inspect", "-f", "{{.Image}}", CONTAINER)}
+        measured = {"wall_s": t1 - t0, "peak_anon_mib": peak_anon_mib(csv_path, t0, t1),
+                    "counts": counts(api, ids["user"], summary), "image_id": docker("inspect", "-f", "{{.Image}}", CONTAINER)}
+    # Read once the container is gone and its log saved: the run's own copy, never the fixture.
+    return measured | boot_breakdown(os.path.join(config, "data", "jellyfin.db"), os.path.join(d, "server.log"), t0)
 
 
 def main(argv):

@@ -661,7 +661,7 @@ def _run_matrix(root, image, only, port, recorder):
             api.idle()
             # Configure an invented key so a mistaken subtitle search really
             # reaches the provider request counter. Providers remain offline.
-            api.post("/Plugins/4a3f8e216c944d17a2b80f5e9c3d7a10/Configuration",
+            api.post("/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
                      {"ApiKey": "synthetic-unused-key"})
             previous_logs = 0
             row_reasons = []   # each difference, for the fixture's row in the report (the error that ends the run keeps them whole)

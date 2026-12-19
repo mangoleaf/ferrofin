@@ -1,0 +1,272 @@
+# .NET 10 (mcr.microsoft.com/dotnet/sdk:10.0, 10.0.403, ICU) CultureInfo.GetCultures(NeutralCultures)
+# with a three-letter ThreeLetterISOLanguageName and a name, in its order:
+# TwoLetterISOLanguageName, ThreeLetterISOLanguageName, EnglishName, NativeName.
+# The language table of Intro Skipper 12.0 SubtitleLanguageSelection (e29a760).
+af	afr	Afrikaans	Afrikaans
+agq	agq	Aghem	Aghem
+ak	aka	Akan	Akan
+am	amh	Amharic	አማርኛ
+ar	ara	Arabic	العربية
+as	asm	Assamese	অসমীয়া
+asa	asa	Asu	Kipare
+ast	ast	Asturian	asturianu
+az	aze	Azerbaijani	azərbaycan
+az	aze	Azerbaijani (Cyrillic)	азәрбајҹан (Кирил)
+az	aze	Azerbaijani (Latin)	azərbaycan (latın)
+bas	bas	Basaa	Ɓàsàa
+be	bel	Belarusian	беларуская
+bem	bem	Bemba	Ichibemba
+bez	bez	Bena	Hibena
+bg	bul	Bulgarian	български
+bgc	bgc	Haryanvi	हरियाणवी
+bho	bho	Bhojpuri	भोजपुरी
+blo	blo	Anii	anii kagɩja
+bm	bam	Bambara	bamanakan
+bn	ben	Bangla	বাংলা
+bo	bod	Tibetan	བོད་སྐད་
+br	bre	Breton	brezhoneg
+brx	brx	Bodo	बर’
+bs	bos	Bosnian	bosanski
+bs	bos	Bosnian (Cyrillic)	босански (ћирилица)
+bs	bos	Bosnian (Latin)	bosanski (latinica)
+ca	cat	Catalan	català
+ccp	ccp	Chakma	𑄌𑄋𑄴𑄟𑄳𑄦
+ce	che	Chechen	нохчийн
+ceb	ceb	Cebuano	Cebuano
+cgg	cgg	Chiga	Rukiga
+chr	chr	Cherokee	ᏣᎳᎩ
+ckb	ckb	Central Kurdish	کوردیی ناوەندی
+cs	ces	Czech	čeština
+csw	csw	Swampy Cree	ᓀᐦᐃᓇᐍᐏᐣ
+cv	chv	Chuvash	чӑваш
+cy	cym	Welsh	Cymraeg
+da	dan	Danish	dansk
+dav	dav	Taita	Kitaita
+de	deu	German	Deutsch
+dje	dje	Zarma	Zarmaciine
+doi	doi	Dogri	डोगरी
+dsb	dsb	Lower Sorbian	dolnoserbšćina
+dua	dua	Duala	duálá
+dyo	dyo	Jola-Fonyi	joola
+dz	dzo	Dzongkha	རྫོང་ཁ
+ebu	ebu	Embu	Kĩembu
+ee	ewe	Ewe	Eʋegbe
+el	ell	Greek	Ελληνικά
+en	eng	English	English
+eo	epo	Esperanto	Esperanto
+es	spa	Spanish	español
+et	est	Estonian	eesti
+eu	eus	Basque	euskara
+ewo	ewo	Ewondo	ewondo
+fa	fas	Persian	فارسی
+ff	ful	Fula	Pulaar
+ff	ful	Fula (Adlam)	𞤆𞤵𞤤𞤢𞤪 (𞤀𞤁𞤂𞤢𞤃)
+ff	ful	Fula (Latin)	Fula (Latin)
+fi	fin	Finnish	suomi
+fil	fil	Filipino	Filipino
+fo	fao	Faroese	føroyskt
+fr	fra	French	français
+fur	fur	Friulian	furlan
+fy	fry	Western Frisian	Frysk
+ga	gle	Irish	Gaeilge
+gd	gla	Scottish Gaelic	Gàidhlig
+gl	glg	Galician	galego
+gsw	gsw	Swiss German	Schwiizertüütsch
+gu	guj	Gujarati	ગુજરાતી
+guz	guz	Gusii	Ekegusii
+gv	glv	Manx	Gaelg
+ha	hau	Hausa	Hausa
+haw	haw	Hawaiian	ʻŌlelo Hawaiʻi
+he	heb	Hebrew	עברית
+hi	hin	Hindi	हिन्दी
+hi	hin	Hindi (Latin)	Hindi (Latin)
+hr	hrv	Croatian	hrvatski
+hsb	hsb	Upper Sorbian	hornjoserbšćina
+hu	hun	Hungarian	magyar
+hy	hye	Armenian	հայերեն
+ia	ina	Interlingua	interlingua
+id	ind	Indonesian	Indonesia
+ie	ile	Interlingue	Interlingue
+ig	ibo	Igbo	Igbo
+ii	iii	Sichuan Yi	ꆈꌠꉙ
+is	isl	Icelandic	íslenska
+it	ita	Italian	italiano
+ja	jpn	Japanese	日本語
+jgo	jgo	Ngomba	Ndaꞌa
+jmc	jmc	Machame	Kimachame
+jv	jav	Javanese	Jawa
+ka	kat	Georgian	ქართული
+kab	kab	Kabyle	Taqbaylit
+kam	kam	Kamba	Kikamba
+kde	kde	Makonde	Chimakonde
+kea	kea	Kabuverdianu	kabuverdianu
+kgp	kgp	Kaingang	kanhgág
+khq	khq	Koyra Chiini	Koyra ciini
+ki	kik	Kikuyu	Gikuyu
+kk	kaz	Kazakh	қазақ тілі
+kkj	kkj	Kako	kakɔ
+kl	kal	Kalaallisut	kalaallisut
+kln	kln	Kalenjin	Kalenjin
+km	khm	Khmer	ខ្មែរ
+kn	kan	Kannada	ಕನ್ನಡ
+ko	kor	Korean	한국어
+kok	kok	Konkani	कोंकणी
+ks	kas	Kashmiri	کٲشُر
+ks	kas	Kashmiri (Arabic)	کٲشُر (عربی)
+ks	kas	Kashmiri (Devanagari)	कॉशुर (देवनागरी)
+ksb	ksb	Shambala	Kishambaa
+ksf	ksf	Bafia	rikpa
+ksh	ksh	Colognian	Kölsch
+ku	kur	Kurdish	kurdî (kurmancî)
+kw	cor	Cornish	kernewek
+kxv	kxv	Kuvi	kuvi
+kxv	kxv	Kuvi (Devanagari)	कुवि (देवनागरी)
+kxv	kxv	Kuvi (Latin)	kuvi (laṭin)
+kxv	kxv	Kuvi (Odia)	କୁୱି (ଅଡ଼ିଆ)
+kxv	kxv	Kuvi (Telugu)	కువి (తెలుగు)
+ky	kir	Kyrgyz	кыргызча
+lag	lag	Langi	Kɨlaangi
+lb	ltz	Luxembourgish	Lëtzebuergesch
+lg	lug	Ganda	Luganda
+lij	lij	Ligurian	ligure
+lkt	lkt	Lakota	Lakȟólʼiyapi
+lmo	lmo	Lombard	Lombard
+ln	lin	Lingala	lingála
+lo	lao	Lao	ລາວ
+lrc	lrc	Northern Luri	لۊری شومالی
+lt	lit	Lithuanian	lietuvių
+lu	lub	Luba-Katanga	Tshiluba
+luo	luo	Luo	Dholuo
+luy	luy	Luyia	Luluhia
+lv	lav	Latvian	latviešu
+mai	mai	Maithili	मैथिली
+mas	mas	Masai	Maa
+mer	mer	Meru	Kĩmĩrũ
+mfe	mfe	Morisyen	kreol morisien
+mg	mlg	Malagasy	Malagasy
+mgh	mgh	Makhuwa-Meetto	Makua
+mgo	mgo	Metaʼ	metaʼ
+mi	mri	Māori	Māori
+mk	mkd	Macedonian	македонски
+ml	mal	Malayalam	മലയാളം
+mn	mon	Mongolian	монгол
+mni	mni	Manipuri	মৈতৈলোন্
+mni	mni	Manipuri (Bangla)	মৈতৈলোন্ (বাংলা)
+mr	mar	Marathi	मराठी
+ms	msa	Malay	Melayu
+mt	mlt	Maltese	Malti
+mua	mua	Mundang	MUNDAŊ
+my	mya	Burmese	မြန်မာ
+mzn	mzn	Mazanderani	مازرونی
+naq	naq	Nama	Khoekhoegowab
+nb	nob	Norwegian Bokmål	norsk bokmål
+nd	nde	North Ndebele	isiNdebele
+nds	nds	Low German	Neddersass’sch
+ne	nep	Nepali	नेपाली
+nl	nld	Dutch	Nederlands
+nmg	nmg	Kwasio	Kwasio
+nn	nno	Norwegian Nynorsk	norsk nynorsk
+nnh	nnh	Ngiemboon	Shwóŋò ngiembɔɔn
+no	nor	Norwegian	norsk
+nqo	nqo	N’Ko	ߒߞߏ
+nus	nus	Nuer	Thok Nath
+nyn	nyn	Nyankole	Runyankore
+oc	oci	Occitan	occitan
+om	orm	Oromo	Oromoo
+or	ori	Odia	ଓଡ଼ିଆ
+os	oss	Ossetic	ирон
+pa	pan	Punjabi	ਪੰਜਾਬੀ
+pa	pan	Punjabi (Arabic)	پنجابی (عربی)
+pa	pan	Punjabi (Gurmukhi)	ਪੰਜਾਬੀ (ਗੁਰਮੁਖੀ)
+pcm	pcm	Nigerian Pidgin	Naijíriá Píjin
+pl	pol	Polish	polski
+prg	prg	Prussian	prūsiskan
+ps	pus	Pashto	پښتو
+pt	por	Portuguese	português
+qu	que	Quechua	Runasimi
+raj	raj	Rajasthani	राजस्थानी
+rm	roh	Romansh	rumantsch
+rn	run	Rundi	Ikirundi
+ro	ron	Romanian	română
+rof	rof	Rombo	Kihorombo
+ru	rus	Russian	русский
+rw	kin	Kinyarwanda	Kinyarwanda
+rwk	rwk	Rwa	Kiruwa
+sa	san	Sanskrit	संस्कृत भाषा
+sah	sah	Yakut	саха тыла
+saq	saq	Samburu	Kisampur
+sat	sat	Santali	ᱥᱟᱱᱛᱟᱲᱤ
+sat	sat	Santali (Ol Chiki)	ᱥᱟᱱᱛᱟᱲᱤ (ᱚᱞ ᱪᱤᱠᱤ)
+sbp	sbp	Sangu	Ishisangu
+sc	srd	Sardinian	sardu
+sd	snd	Sindhi	سنڌي
+sd	snd	Sindhi (Arabic)	سنڌي (عربي)
+sd	snd	Sindhi (Devanagari)	सिन्धी (देवनागिरी)
+se	sme	Northern Sami	davvisámegiella
+seh	seh	Sena	sena
+ses	ses	Koyraboro Senni	Koyraboro senni
+sg	sag	Sango	Sängö
+shi	shi	Tachelhit	ⵜⴰⵛⵍⵃⵉⵜ
+shi	shi	Tachelhit (Latin)	Tachelhit (Latin)
+shi	shi	Tachelhit (Tifinagh)	Tachelhit (Tifinagh)
+si	sin	Sinhala	සිංහල
+sk	slk	Slovak	slovenčina
+sl	slv	Slovenian	slovenščina
+smn	smn	Inari Sami	anarâškielâ
+sn	sna	Shona	chiShona
+so	som	Somali	Soomaali
+sq	sqi	Albanian	shqip
+sr	srp	Serbian	српски
+sr	srp	Serbian (Cyrillic)	српски (ћирилица)
+sr	srp	Serbian (Latin)	srpski (latinica)
+su	sun	Sundanese	Basa Sunda
+su	sun	Sundanese (Latin)	Basa Sunda (Latin)
+sv	swe	Swedish	svenska
+sw	swa	Swahili	Kiswahili
+syr	syr	Syriac	ܣܘܪܝܝܐ
+szl	szl	Silesian	ślōnski
+ta	tam	Tamil	தமிழ்
+te	tel	Telugu	తెలుగు
+teo	teo	Teso	Kiteso
+tg	tgk	Tajik	тоҷикӣ
+th	tha	Thai	ไทย
+ti	tir	Tigrinya	ትግርኛ
+tk	tuk	Turkmen	türkmen dili
+to	ton	Tongan	lea fakatonga
+tok	tok	Toki Pona	toki pona
+tr	tur	Turkish	Türkçe
+tt	tat	Tatar	татар
+twq	twq	Tasawaq	Tasawaq senni
+tzm	tzm	Central Atlas Tamazight	Tamaziɣt n laṭlaṣ
+ug	uig	Uyghur	ئۇيغۇرچە
+uk	ukr	Ukrainian	українська
+ur	urd	Urdu	اردو
+uz	uzb	Uzbek	o‘zbek
+uz	uzb	Uzbek (Arabic)	اوزبیک (عربی)
+uz	uzb	Uzbek (Cyrillic)	ўзбекча (Кирил)
+uz	uzb	Uzbek (Latin)	o‘zbek (lotin)
+vai	vai	Vai	ꕙꔤ
+vai	vai	Vai (Latin)	Vai (Latin)
+vai	vai	Vai (Vai)	Vai (Vai)
+vec	vec	Venetian	veneto
+vi	vie	Vietnamese	Tiếng Việt
+vmw	vmw	Makhuwa	emakhuwa
+vun	vun	Vunjo	Kyivunjo
+wae	wae	Walser	Walser
+wo	wol	Wolof	Wolof
+xh	xho	Xhosa	IsiXhosa
+xnr	xnr	Kangri	कांगड़ी
+xog	xog	Soga	Olusoga
+yav	yav	Yangben	nuasue
+yi	yid	Yiddish	ייִדיש
+yo	yor	Yoruba	Èdè Yorùbá
+yrl	yrl	Nheengatu	nheẽgatu
+yue	yue	Cantonese	粵語
+yue	yue	Cantonese (Simplified)	粤语 (简体)
+yue	yue	Cantonese (Traditional)	粵語 (繁體)
+za	zha	Zhuang	Vahcuengh
+zgh	zgh	Standard Moroccan Tamazight	ⵜⴰⵎⴰⵣⵉⵖⵜ
+zh	zho	Chinese	中文
+zh	zho	Chinese (Simplified)	中文（简体）
+zh	zho	Chinese (Traditional)	中文（繁體）
+zu	zul	Zulu	isiZulu

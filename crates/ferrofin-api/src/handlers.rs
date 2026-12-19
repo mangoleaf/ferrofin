@@ -138,6 +138,7 @@ pub mod intro_skipper;
 pub mod item_lookup;
 pub mod item_update;
 pub mod items;
+pub mod javascript_injector;
 pub mod ldap;
 pub mod library;
 pub mod library_structure;
@@ -784,6 +785,69 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/Ldap/TestServerBind", "ldap-auth"),
     ("post", "/Ldap/TestLdapFilters", "ldap-auth"),
     ("post", "/Ldap/LdapUserSearch", "ldap-auth"),
+    // JavaScript Injector plugin (see handlers::javascript_injector).
+    (
+        "get",
+        "/JavaScriptInjector/vendor/{fileName}",
+        "javascript-injector",
+    ),
+    (
+        "get",
+        "/JavaScriptInjector/Configuration/configPage.css",
+        "javascript-injector",
+    ),
+    (
+        "get",
+        "/JavaScriptInjector/public.js",
+        "javascript-injector",
+    ),
+    (
+        "get",
+        "/JavaScriptInjector/private.js",
+        "javascript-injector",
+    ),
+    // Intro Skipper 12.0's routes outside the contract (see
+    // handlers::intro_skipper). Upstream's `DisabledItems` GET names the
+    // segment `{SeasonId}`; the router binds one name per path.
+    ("get", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("put", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("delete", "/Intros/DisabledItems/{ItemId}", "intro-skipper"),
+    ("get", "/IntroSkipper/SupportBundle/Json", "intro-skipper"),
+    ("post", "/IntroSkipper/Configuration/Reset", "intro-skipper"),
+    ("post", "/Intros/RecheckAnalysis", "intro-skipper"),
+    ("get", "/Intros/ScanStatus/{SeasonId}", "intro-skipper"),
+    (
+        "get",
+        "/Intros/AnalysisOverrides/{SeasonId}",
+        "intro-skipper",
+    ),
+    (
+        "post",
+        "/Intros/AnalysisOverrides/UpdateSeason",
+        "intro-skipper",
+    ),
+    // 12.0's segment editor: the plural segments API (`SegmentsController`)
+    // and the editor image of `SegmentEditorController`, whose path the
+    // contract's `/MediaSegmentsApi/{segmentId}` rows share.
+    ("get", "/Episode/{itemId}/Segments", "intro-skipper"),
+    ("post", "/Episode/{itemId}/Segments", "intro-skipper"),
+    (
+        "put",
+        "/Episode/{itemId}/Segments/{segmentId}",
+        "intro-skipper",
+    ),
+    (
+        "delete",
+        "/Episode/{itemId}/Segments/{segmentId}",
+        "intro-skipper",
+    ),
+    (
+        "post",
+        "/Episode/{itemId}/Segments/{segmentId}/Restore",
+        "intro-skipper",
+    ),
+    ("get", "/MediaSegmentsApi/{itemId}", "intro-skipper"),
+    ("put", "/MediaSegmentsApi/{itemId}", "intro-skipper"),
     // Single Sign-On plugin (see handlers::sso): Ferrofin's own, with no
     // upstream to compare with (D15).
     ("get", "/sso/admin/oidc/providers", "sso"),
@@ -2679,16 +2743,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
                    output and HLS muxer arguments, the -copyts of upstream's HLS command line \
                    among them, gl-1768",
-        date: "2026-11-17",
+        date: "2026-12-18",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
              type, as the hardware device arguments do, so an audio-route request for a video \
              item with an accelerator configured passes it, where upstream's audio routes are \
              never video requests, and a video-route request for an audio item does not; \
              ffmpeg reads the file's own demuxer either way. Fix path: gl-1831.",
-            "An AMF, VideoToolbox or RKMPP job passes no -noautoscale where its accelerator \
-             names a decoder: it decodes in software here, so ffmpeg keeps its scaler. That \
-             is the owner's hardware scope decision (CLAUDE.md, Current scope).",
+            "AMF and RKMPP decode in software here. VideoToolbox copies decoded frames \
+             back to system memory. All three keep ffmpeg's software scaler enabled \
+             (no -noautoscale), including when the decoder selector names a decoder.",
             "A seeked HLS job copying the video passes -noaccurate_seek (not for a wtv \
              input), which upstream does not: Ferrofin's HLS output carries -output_ts_offset \
              in place of upstream's -copyts, and without it a re-encoded audio track would \
@@ -4615,7 +4679,11 @@ pub const VERIFIED: &[Verified] = &[
                music/musicvideos library parent → get_music_genres) → handlers/by_name.rs → \
                ferrofin-core item_repository.rs get_genres / get_music_genres \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4629,7 +4697,11 @@ pub const VERIFIED: &[Verified] = &[
                ValueListQuery::genres: the declared parameters only; items.rs \
                resolve_user_or_api_key) → handlers/by_name.rs → ferrofin-core \
                item_repository.rs get_music_genres (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering", "paging-sort"],
@@ -4643,7 +4715,11 @@ pub const VERIFIED: &[Verified] = &[
                the declared parameters only; items.rs resolve_user_or_api_key) → \
                handlers/by_name.rs → ferrofin-core item_repository.rs get_studios \
                (item_values_with_counts, \
-               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds)",
+               top_parent_or_ancestor_scope: LibraryManager.SetTopParentOrAncestorIds); \
+               the per-kind counts item_counts_by_clean_name (BuildItemCountsByCleanName's \
+               rawCounts; BuildEpisodeCountsByCleanName's taggedSeries by \
+               tagged_series_statement, only for the values rawCounts finds on a series, \
+               and its episodesPerSeries) compared at v12.4 on 2026-12-17",
         date: "2026-11-13",
         divergences: BY_NAME_DIVERGENCES_GENRES_STUDIOS,
         refs: &["images", "access-filtering"],
@@ -4656,8 +4732,12 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/items.rs get_resume_items (active_session_item_ids → \
                ferrofin-core session_manager.rs get_session_summaries) → ferrofin-core \
                item_repository.rs get_items → translate_query.rs (push_resumable_predicate, \
-               push_order_expression DatePlayed)",
-        date: "2026-10-30",
+               push_order_expression DatePlayed); the rows read from the user's in-progress \
+               items (in_progress_leaves_user) or, when a series or a season can match, from \
+               push_resume_candidates (rows tied on DatePlayed and SortName then ordered by \
+               RESUME_CANDIDATE_TIES, where ApplyOrder adds no further key), the predicate \
+               still applied to each row",
+        date: "2026-12-17",
         divergences: RESUME_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -7046,6 +7126,45 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Items/Filters",
+        upstream_file: "Jellyfin.Api/Controllers/FilterController.cs",
+        upstream_method: "GetQueryFiltersLegacy",
+        ferrofin: "handlers/filter.rs get_query_filters_legacy (items.rs resolve_user_opt for \
+               RequestHelpers.GetUserId and GetUserById, an id naming no account leaving no \
+               user; parse_csv_enums_lenient for the comma-delimited includeItemTypes and \
+               mediaTypes; is_trailer_or_program skipping GetParentItem; by_name.rs \
+               resolve_parent for GetParentItem's 400s, a nil id or one naming no item, and \
+               require_scope_visible; is_folder for `item is not Folder`; AncestorIds = \
+               [parentId], Recursive) → ferrofin-core item_repository.rs \
+               get_query_filters_legacy (LibraryManager.GetQueryFiltersLegacy: \
+               top_parent_or_ancestor_scope for SetTopParentOrAncestorIds and resolve_views \
+               for AddUserToQuery, query_restrictions.rs resolve for SetUser's preferences; \
+               BaseItemRepository.GetQueryFiltersLegacy: distinct_years_and_ratings over \
+               years_and_ratings_statement for the years and official ratings, \
+               distinct_genres_and_tags over genres_and_tags_statement, or two \
+               item_values_statement under an ancestor scope, for the genres and tags \
+               grouped by CleanValue, MIN(Value), ordered); translate_query.rs \
+               append_predicates for the TranslateQuery fields the query sets, which no \
+               query-translation row covers yet (gl-1769)",
+        date: "2026-12-17",
+        divergences: &[
+            "With a user and no parentId, upstream's GetParentItem answers the user root \
+             folder, under which the libraries are linked rather than nested, so AncestorIds \
+             = [user root] matches nothing and all four lists are empty; Ferrofin answers the \
+             values of everything the user can see, scoped as the user's unscoped browse. \
+             Jellyfin bug not ported (owner decision 2026-10-24, gl-862).",
+            "With no user (an API key naming none) and no parentId, upstream scopes the \
+             facets to the root folder's descendants (AncestorIds = [RootFolder]); Ferrofin \
+             runs them over every item, so a value on a row in no library can be listed. Fix \
+             path: gl-972.",
+            "The 400 (a nil parentId, one naming no item, or a value the query binder cannot \
+             convert) and 403 (another user's id without the administrator role) bodies are \
+             Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering"],
+    },
+    Verified {
+        method: "get",
         path: "/Items/Filters2",
         upstream_file: "Jellyfin.Api/Controllers/FilterController.cs",
         upstream_method: "GetQueryFilters",
@@ -8031,31 +8150,46 @@ pub const VERIFIED: &[Verified] = &[
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
-               v25 @ 60d2c74d: an account's Login first, sharing the downloads' session, and \
-               no login with an account the API refused (CredentialsInvalid: a 401, or a 400 \
-               for an e-mail username); an automated search's [] without a login or with the \
-               quota spent; the [] for an episode without its numbers or series name and for \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: [] at \
+               once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
+               OpenSubtitlesAuthenticator's GetLoginAsync first, sharing the downloads' login, the token reused until 5 \
+               minutes before its exp, or for 23 hours when that is not more than 5 minutes \
+               away; no login with an account marked CredentialsInvalid or within a failed \
+               login's backoff; OnLoginFailed: a 401, or a 400 for an e-mail username, saves \
+               CredentialsInvalid to the plugin's settings and logs at error, a 426 changes \
+               nothing, any other failure or a reply without a token waits 1 minute << \
+               min(failures - 1, 10), at most an hour, logged at error; ConfigurationChanged's \
+               Reset on every save of the settings; an automated search's [] without a login \
+               (logged at debug) or with the quota spent, a manual one searching without a \
+               login; the [] for an episode without its numbers or series name and for \
                a video without a path; \
+               the movie hash, and for an isPerfectMatch search without one [] (logged at \
+               debug) before the language is looked up; \
                GetLanguage's zh-CN and pt-PT checked against the /infos/languages list, read \
                once, a regioned code falling back to its language and no search for a language \
-               the list or the culture lacks; the movie hash; type, then imdb_id or else the \
-               file name as query with an episode's numbers; AddQueryString's sorted, lowercased \
-               query; every page of SearchSubtitlesAsync; BadSubtitleFilter, with the files a \
+               the list or the culture lacks; type, then imdb_id or else, unless \
+               isPerfectMatch, the file name as query with an episode's numbers; \
+               AddQueryString's sorted, lowercased query; every page of SearchSubtitlesAsync, \
+               and [] for a 429 on any page (the API's or the handler's own), warned at most \
+               once a minute (_lastSearchRatelimitLog); BadSubtitleFilter, with the files a \
                download found empty, MediaFilter and MatchFilter; the order by hash match, \
                downloads, rating and trusted uploader; one candidate per result, its first \
                file's id, with ProviderName \"Open Subtitles\" (the plugin's Name, also the \
                fetcher name DisabledSubtitleFetchers and SubtitleFetcherOrder hold), Release, \
-               Comments, Ratings, UploadDate, Fps and the machine and AI translation flags)",
-        date: "2026-11-14",
+               Comments, Ratings, UploadDate, Fps and the machine and AI translation flags; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error)",
+        date: "2026-12-17",
         divergences: &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
          (owner decision).",
-            "OpenSubtitles keeps an account the API refused (CredentialsInvalid) only until the \
-         server restarts, the account changes or a login with it succeeds (the settings page's \
-         validation included), and a download still tries to log in with it; \
-         the plugin saves the flag to its configuration until its settings page validates new \
-         credentials, and fails such a download at once (Unable to login). Fix path: gl-1644.",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
             "The 401 (no or bad token), 403 (no subtitle management) and 404 bodies are \
          Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -8094,11 +8228,73 @@ pub const VERIFIED: &[Verified] = &[
                item id, the error message as ShortOverview) → handlers.rs \
                queue_high_priority_refresh (QueueRefresh at RefreshPriority.High, whose \
                probe records the new file as a stream) → \
-               ferrofin-providers opensubtitles.rs get_subtitles (the OpenSubtitles plugin's \
-               GetSubtitles: a plugin outside the Jellyfin tree, not compared yet, gl-1644)",
-        date: "2026-11-26",
+               ferrofin-providers opensubtitles.rs get_subtitles and download_link (the \
+               OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
+               a 400; after OpenSubtitles answered 426, the HttpRequestException \
+               \"This version of Ferrofin is no longer supported by OpenSubtitles, please \
+               update Ferrofin\", a 500, with nothing sent; the quota first, a spent one RateLimitExceeded until its reset time has \
+               passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
+               a FormatException and the file id int.Parse's FormatException or \
+               OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
+               401, and GetLoginAsync's null (as on the subtitle search: credentials marked \
+               invalid, a backoff, a failed login) \"Unable to login to OpenSubtitles\", a \
+               401; POST /download with file_id and sub_format, the \
+               Api-Key, the bearer token and Accept */*, sent again once after a 401 with a \
+               fresh login, logged at info, the rejected token dropped unless a newer one \
+               replaced it, and a second 401 saving CredentialsInvalid and failing \
+               \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+               settings\", a 401 (SendAuthenticatedAsync); the quota's reset time kept on the \
+               login, so a fresh login reads it again; a 406 with no downloads left \
+               RateLimitExceeded with \
+               the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
+               with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
+               header for a blank one; a reply that does not parse ApiResponse's \
+               \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
+               stored on the login's account, an absent one as 0, and logged at info; a blank \
+               link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
+               downloaded: {code}\", a blank 200 also skipped by later automated searches \
+               (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
+               else its byte-order mark, else UTF-8, and handed on as UTF-8 \
+               (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
+               IsHearingImpaired (-sdh) from the id; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error)",
+        date: "2026-12-18",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
+            "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
+         reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
+         response (an activity log entry, and the next download asks again). Ferrofin reads the \
+         406 reply as the plugin means it: RateLimitExceeded, no entry, no request until the \
+         reset time. Plugin bug not ported.",
+            "OpenSubtitles: past the reset time, a spent session whose token has expired, or \
+         whose quota read is refused, is dropped and the download logs in afresh; the plugin \
+         reads the quota again with the token it holds and, if that read fails, refuses \
+         downloads until the next login. Plugin bug not ported.",
+            "OpenSubtitles: a /download reply that does not parse leaves its body out of the \
+         message, which the plugin's JsonException quotes: it may hold the one-time link \
+         (docs/conventions/LOGGING.md, no secrets).",
+            "OpenSubtitles: a /download reply whose remaining is null (read as 0) or whose \
+         reset_time_utc is not a date (ignored) is still read; the plugin's System.Text.Json \
+         fails the whole reply, so the download fails (owner rule 2026-11-11: parity never \
+         removes working behaviour; the quota only informs downloads).",
+            "OpenSubtitles: a subtitle file whose bytes are not valid in its charset (or in \
+         UTF-8) is handed on as sent, for the subtitle reader's charset detection; \
+         ReadAsStringAsync writes U+FFFD for them (owner rule 2026-11-11: parity never removes \
+         working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
+         ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
+         0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
+            OPENSUBTITLES_UPDATE_FERROFIN,
             "The entry names the OpenSubtitles provider opensubtitles; the plugin's Name, which \
          upstream's entry shows, is Open Subtitles. Fix path: gl-1704.",
             "A nil itemId is a 404, not GetItemById's 400. Fix path: gl-1695.",
@@ -8124,14 +8320,76 @@ pub const VERIFIED: &[Verified] = &[
                restart; SubtitleManager.\
                GetRemoteSubtitles and GetProvider: Split('_', 2), the first provider whose MD5 \
                name id equals the prefix, ordinally, handed the rest of the id, or the whole id \
-               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles (the \
-               OpenSubtitles plugin's GetSubtitles: a plugin outside the Jellyfin tree, not \
-               compared yet, gl-1644) → subtitle_mime (File(result.Stream, \
+               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles and \
+               download_link (the \
+               OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
+               jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
+               a 400; after OpenSubtitles answered 426, the HttpRequestException \
+               \"This version of Ferrofin is no longer supported by OpenSubtitles, please \
+               update Ferrofin\", a 500, with nothing sent; the quota first, a spent one RateLimitExceeded until its reset time has \
+               passed and a fresh read shows downloads left; Split('-'), fewer than three parts \
+               a FormatException and the file id int.Parse's FormatException or \
+               OverflowException, 500s; no account GetLoginAsync's AuthenticationException, a \
+               401, and GetLoginAsync's null (as on the subtitle search: credentials marked \
+               invalid, a backoff, a failed login) \"Unable to login to OpenSubtitles\", a \
+               401; POST /download with file_id and sub_format, the \
+               Api-Key, the bearer token and Accept */*, sent again once after a 401 with a \
+               fresh login, logged at info, the rejected token dropped unless a newer one \
+               replaced it, and a second 401 saving CredentialsInvalid and failing \
+               \"OpenSubtitles rejected the login, please check the credentials in the plugin \
+               settings\", a 401 (SendAuthenticatedAsync); the quota's reset time kept on the \
+               login, so a fresh login reads it again; a 406 with no downloads left \
+               RateLimitExceeded with \
+               the quota spent; any other failure \"Invalid response for file {id}: {code}\" \
+               with the HttpStatusCode name and the reply, [html] for a page, the x-reason \
+               header for a blank one; a reply that does not parse ApiResponse's \
+               \"Failed to parse response\"; UpdateResetTime's two seconds; the int Remaining \
+               stored on the login's account, an absent one as 0, and logged at info; a blank \
+               link \"Failed to obtain download link\"; DownloadSubtitleAsync's GET of the \
+               link with RequestHandler's Api-Key (the key POST /download sent), kept on \
+               every redirect hop as HttpClient keeps it, any status but 200 or a blank \
+               file \"Subtitle with Id {id} could not be \
+               downloaded: {code}\", a blank 200 also skipped by later automated searches \
+               (_badSubtitleIds); the file read as ReadAsStringAsync reads it, its charset, \
+               else its byte-order mark, else UTF-8, and handed on as UTF-8 \
+               (Encoding.UTF8.GetBytes); format, language, IsForced (-forced) and \
+               IsHearingImpaired (-sdh) from the id; every request, the link's GET included, through \
+               client_side_rate_limiter.rs (ClientSideRateLimitedHandler and ApiBackoff: 5 a \
+               second, up to 1000 waiting; a 429's backoff, shared by every request, waited \
+               out up to 10 s and otherwise a 429 never sent; Retry-After, else \
+               ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
+               most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
+               a 426 latched until restart and logged once at error) → subtitle_mime (File(result.Stream, \
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-11-16",
+        date: "2026-12-18",
         divergences: &[
+            "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
+         reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
+         response (an activity log entry, and the next download asks again). Ferrofin reads the \
+         406 reply as the plugin means it: RateLimitExceeded, no entry, no request until the \
+         reset time. Plugin bug not ported.",
+            "OpenSubtitles: past the reset time, a spent session whose token has expired, or \
+         whose quota read is refused, is dropped and the download logs in afresh; the plugin \
+         reads the quota again with the token it holds and, if that read fails, refuses \
+         downloads until the next login. Plugin bug not ported.",
+            "OpenSubtitles: a /download reply that does not parse leaves its body out of the \
+         message, which the plugin's JsonException quotes: it may hold the one-time link \
+         (docs/conventions/LOGGING.md, no secrets).",
+            "OpenSubtitles: a /download reply whose remaining is null (read as 0) or whose \
+         reset_time_utc is not a date (ignored) is still read; the plugin's System.Text.Json \
+         fails the whole reply, so the download fails (owner rule 2026-11-11: parity never \
+         removes working behaviour; the quota only informs downloads).",
+            "OpenSubtitles: a subtitle file whose bytes are not valid in its charset (or in \
+         UTF-8) is handed on as sent, for the subtitle reader's charset detection; \
+         ReadAsStringAsync writes U+FFFD for them (owner rule 2026-11-11: parity never removes \
+         working behaviour). Its UTF-32 is not read (no encoding_rs decoder), and a declared \
+         ISO-8859-1 or us-ascii reads as windows-1252 (WHATWG labels), where .NET reads \
+         0x80-0x9F as C1 controls (ISO-8859-1) and a high byte as ? (us-ascii).",
+            OPENSUBTITLES_MARKED_ACCOUNT,
+            OPENSUBTITLES_CHECK_CLEARS_MARK,
+            OPENSUBTITLES_UPDATE_FERROFIN,
             "An id naming no provider is a 400; upstream's GetProvider (First) throws \
          InvalidOperationException, a 500. Jellyfin bug not ported.",
             "The 400, 401 (no or bad token) and 403 (no subtitle management) bodies are \
@@ -8213,7 +8471,9 @@ pub const VERIFIED: &[Verified] = &[
                attachments/extractor.rs get_attachment, run_to_completion (the extraction \
                on a task of its own: upstream passes CancellationToken.None), \
                extract_attachment (AttachmentExtractor.GetAttachment, GetAttachmentStream, \
-               ExtractAttachment, ExtractAttachmentInternal) → apps/ferrofin-server \
+               ExtractAttachment, ExtractAttachmentInternal; extract_individually, \
+               ExtractAllAttachmentsIndividuallyInternal's run, while another attachment \
+               is missing) → apps/ferrofin-server \
                media_encoding.rs MediaSourceManagerResolver (GetPlaybackMediaSources(item, \
                null, true, false): ferrofin-core media_source_manager.rs \
                get_playback_media_sources, playback_sources over static_sources \
@@ -8225,9 +8485,17 @@ pub const VERIFIED: &[Verified] = &[
                ResolveSymlinkPaths: a file source's link to an existing file is read from \
                its final target), FfmpegAttachmentIo open_file, \
                run_ffmpeg → handlers/streaming.rs opened_file_response (FileStreamResult)",
-        date: "2026-11-26",
+        date: "2026-12-18",
         divergences: &[
             "A nil videoId is a 404, not GetItemById's 400. Fix path: gl-1695.",
+            "A miss while another attachment of the source is missing too dumps every \
+         missing one in one ffmpeg run (ExtractAllAttachmentsIndividuallyInternal's \
+         arguments, mjpeg skipped) instead of ExtractAttachmentInternal's run for the one \
+         requested: a client rendering ASS asks for every font at once, and each run opens \
+         the whole file. The paths are the same, and so are the bytes served, except \
+         where two attachments share a file name and so a cache path: the first one in \
+         the run fills it, not the first one requested. When that run fails, the \
+         requested attachment is then dumped alone. gl-2178.",
             "A mediaSourceId selects its source in any GUID spelling; upstream compares the N \
          form, ignoring case. Clients echo the id they were given, and an adopted database \
          may hold the hyphenated form.",
@@ -9381,21 +9649,21 @@ pub const VERIFIED: &[Verified] = &[
             "The in-tree providers report HasImage false, where the ImageResourceName of their \
              IHasEmbeddedImage makes it true upstream. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
-             LDAP-Auth, File Transformation, Merge Versions, OpenSubtitles) report HasImage \
-             false, where the ImagePath PopulateManifest stores from the catalog's imageUrl \
-             makes it true there. Fix path: gl-2023.",
+             LDAP-Auth, File Transformation, Merge Versions, JavaScript Injector, OpenSubtitles) \
+             report HasImage false, where the ImagePath PopulateManifest stores from the \
+             catalog's imageUrl makes it true there. Fix path: gl-2023.",
             "Stock 12.4 also lists its in-tree ListenBrainz plugin. Ferrofin runs its \
              similar-artist provider with the default settings but does not register it as a \
              plugin yet, so it has no entry, configuration or page. Fix path: gl-220.",
             "The compiled-in plugins (Intro Skipper, LDAP-Auth, File Transformation, Merge \
-             Versions, OpenSubtitles) are listed beside the in-tree providers, as on a Jellyfin \
-             with those plugins installed, and so are Ferrofin's own Ferrofin Settings and \
-             Single Sign-On and the WASM plugins (the plugin tiers, docs/EXTENSIONS.md). Those \
-             two and every WASM plugin report no ConfigurationFileName, where an upstream \
-             BasePlugin<T> always names its XML file, and a WASM plugin reports its semantic \
-             version as it is, which a .NET Version cannot print when it has a prerelease or \
-             build suffix: none of them is a Jellyfin plugin with a file name or a Version to \
-             report.",
+             Versions, JavaScript Injector, OpenSubtitles) are listed beside the in-tree \
+             providers, as on a Jellyfin with those plugins installed, and so are Ferrofin's own \
+             Ferrofin Settings and Single Sign-On and the WASM plugins (the plugin tiers, \
+             docs/EXTENSIONS.md). Those two and every WASM plugin report no \
+             ConfigurationFileName, where an upstream BasePlugin<T> always names its XML file, \
+             and a WASM plugin reports its semantic version as it is, which a .NET Version \
+             cannot print when it has a prerelease or build suffix: none of them is a Jellyfin \
+             plugin with a file name or a Version to report.",
             PLUGINS_HEAD,
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
              error shape, where upstream sends both empty. Fix path: gl-666.",
@@ -9416,12 +9684,20 @@ pub const VERIFIED: &[Verified] = &[
              it was uninstalled since the boot; the stored {config}/plugins/{id}/config.json \
              overlaid on the plugin's default document by merge_config at every depth outside \
              a list, a nested default of {} taken as stored, as LoadConfiguration's typed read \
-             keeps a member the file lacks at its default, else the default document) → \
-             without_nulls (JsonDefaults' WhenWritingNull leaves out a null \
-             property at every depth and keeps array elements) as application/json"
+             keeps a member the file lacks at its default, else the default document; for a \
+             compiled-in plugin, a fraction stored in an int setting read rounded by \
+             round_stored_fractions) → without_nulls (JsonDefaults' WhenWritingNull leaves out \
+             a null property at every depth and keeps array elements) as application/json"
         ),
-        date: "2026-11-27",
+        date: "2026-12-18",
         divergences: &[
+            "A fraction stored in a compiled-in plugin's int setting (an integer default), \
+             which v1.6.0 and v1.6.1 saved (Intro Skipper's page steps its offsets by 0.5) and a \
+             save refuses since (gl-2159), is answered rounded to the nearest whole number, \
+             halves away from zero, with a warning naming the setting once per boot; the file is \
+             not rewritten, and the next save stores the whole number (owner decision, gl-2163). \
+             Upstream never stores one: its save refuses it, and LoadConfiguration replaces a \
+             document XmlSerializer cannot read with the defaults.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             PLUGINS_CONFIGURATION_FERROFIN_SETTINGS,
             PLUGINS_CONFIGURATION_STORAGE,
@@ -9438,35 +9714,50 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: concat!(
             "handlers/plugins.rs update_plugin_configuration (",
             plugins_elevation!(),
-            "; DotnetGuid; the body as it arrives, whatever its Content-Type, as Request.Body) \
-             → ferrofin-core plugin_manager.rs set_plugin_configuration (GetPlugin(pluginId), a \
-             404 when there is none or it was uninstalled since the boot; a JSON null is the \
-             action's null-configuration no-op, still a 204; an object goes to project_config, \
-             which binds it onto the plugin's default document as \
+            "; DotnetGuid; get_plugin's 404 when there is none or it was uninstalled since the \
+             boot, GetPlugin(pluginId) before the body is read; then the body as it arrives, \
+             whatever its Content-Type, as Request.Body, up to Kestrel's default \
+             MaxRequestBodySize of 30,000,000 bytes (upload_body_limit; past it a 413), which \
+             upstream never lowers here) \
+             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404; a JSON \
+             null is the action's null-configuration no-op, still a 204; an object goes to \
+             project_config, which binds it onto the plugin's default document as \
              JsonSerializer.DeserializeAsync(Request.Body, ConfigurationType, \
              JsonDefaults.Options) binds it into the configuration type: members matched by \
              their exact name, an undeclared top-level member dropped and an omitted one at its \
              default, a number or a bool read into a string field as its text \
              (JsonStringConverter), a string holding a number into a number field \
-             (AllowReadingFromString), and a nested object's members and a list's elements \
-             bound against the default's) → the plugin's config_save, where a compiled-in \
-             extension declares one (Single Sign-On drops a provider's ClientSecret, which the \
-             plugin never stores in its configuration, D16) → \
+             (AllowReadingFromString), a fraction refused for an int, which a compiled-in \
+             plugin's default writes as an integer and a double with a fraction \
+             (compiled_in_defaults_write_a_double_with_a_fraction pins each against the \
+             plugin's C#; a WASM plugin's number field takes any number), and a nested \
+             object's members and a list's elements bound against the default's) → the \
+             plugin's config_save, where a compiled-in extension declares one (Single \
+             Sign-On drops a provider's ClientSecret, which the plugin never stores in its \
+             configuration, D16; JavaScript Injector runs its \
+             entries' setters, XmlSanitizer.Sanitize, and their initializers for an omitted \
+             member) → \
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-17",
         divergences: &[
-            "A body that does not bind (not JSON, empty, an array or a scalar, or a member of \
-             the wrong kind) is a 400. Upstream's JsonException reaches ExceptionMiddleware, \
-             which maps no JsonException, so it answers 500 \"Error processing request.\". \
-             Jellyfin bug not ported.",
+            "A body that does not bind (not JSON, empty, an array or a scalar, a member of \
+             the wrong kind, or a fraction for an int) is a 400. Upstream's JsonException \
+             reaches ExceptionMiddleware, which maps no JsonException, so it answers 500 \
+             \"Error processing request.\". Jellyfin bug not ported.",
             PLUGINS_CONFIGURATION_DISABLED_AT_BOOT,
             "A field whose default is null takes any JSON kind, where its C# property's type \
              refuses the wrong one. Fix path: gl-1735.",
-            "A built-in plugin's C# property setters are not run on the save, an enum member \
-             takes any string and an int field a number it cannot hold, which upstream's typed \
-             deserialize settles or refuses. Fix path: gl-1978.",
+            "A body past Kestrel's 30,000,000-byte default (MAX_UPLOAD_BODY_BYTES, the same \
+             cap) is a 413; upstream's ExceptionMiddleware maps no BadHttpRequestException, so \
+             Kestrel's \"request body too large\" reaches the client as a plain-text 500. \
+             Jellyfin bug not ported.",
+            "A built-in plugin's C# property setters are not run on the save (save for those a \
+             config_save ports, JavaScript Injector's), an enum member \
+             takes any string, and an int field a whole number past its range or one written \
+             with a fraction or an exponent (2.0, \"2.0\", 1e1, stored as the integer), which \
+             upstream's typed deserialize settles or refuses. Fix path: gl-1978.",
             "A null is stored for any field, then left out of every later GET, a restart's \
              included; upstream refuses it for a non-nullable value type (an int, a bool, an \
              enum) with its JsonException's 500, and the default document cannot tell those \
@@ -9480,8 +9771,9 @@ pub const VERIFIED: &[Verified] = &[
              docs/EXTENSIONS.md gives plugin authors. Accepted by the owner, the default \
              document staying the only schema (gl-1878).",
             "A list's elements are bound against its default's first element but their \
-             omitted members are not filled, on a save or a read, and a list whose default is \
-             empty keeps its elements as posted, unbound; upstream builds each element of the \
+             omitted members are not filled, on a save or a read (save for those a config_save \
+             fills, JavaScript Injector's), and a list whose default is empty keeps its \
+             elements as posted, unbound; upstream builds each element of the \
              element type, its omitted members at their defaults. Fix path: gl-1735.",
             PLUGINS_CONFIGURATION_FERROFIN_SETTINGS,
             PLUGINS_CONFIGURATION_STORAGE,
@@ -9638,9 +9930,9 @@ pub const VERIFIED: &[Verified] = &[
             "The in-tree providers have no image here and answer 404, where upstream serves \
              the embedded resource their ImageResourceName names. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
-             LDAP-Auth, File Transformation, Merge Versions, OpenSubtitles) have no image here \
-             and answer 404, where upstream serves the one PopulateManifest stored from the \
-             catalog's imageUrl. Fix path: gl-2023.",
+             LDAP-Auth, File Transformation, Merge Versions, JavaScript Injector, OpenSubtitles) \
+             have no image here and answer 404, where upstream serves the one PopulateManifest \
+             stored from the catalog's imageUrl. Fix path: gl-2023.",
             PLUGINS_UNLISTED_ENTRIES,
             "A stored image answers conditional requests as tower-http's ServeFile does: an \
              ETag on the answer, If-Match and If-None-Match honoured, and an If-Modified-Since \
@@ -10211,6 +10503,25 @@ const PLAYBACK_STOP_DIVERGENCES: &[&str] = &[
      Jellyfin bug not ported (gl-1876).",
 ];
 
+/// The OpenSubtitles login's divergences, on the search and both download rows.
+const OPENSUBTITLES_MARKED_ACCOUNT: &str = "OpenSubtitles: an account the API refuses is \
+     marked CredentialsInvalid only while the plugin's settings still name it; the plugin marks \
+     whatever its settings hold by then, so a refusal answered after a save naming another \
+     account marks that one. Plugin race not ported.";
+
+/// The OpenSubtitles 426 messages' divergence, on both download rows.
+const OPENSUBTITLES_UPDATE_FERROFIN: &str = "OpenSubtitles: after a 426 Upgrade \
+     Required, the failed download, the login check and the log line say to update Ferrofin, \
+     which carries the provider; the plugin's say to update the plugin from the catalog \
+     (milestone \"Sync plugin ports with upstream\", 2026-12-16).";
+
+/// See [`OPENSUBTITLES_MARKED_ACCOUNT`].
+const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \
+     (POST /Jellyfin.Plugin.OpenSubtitles/ValidateLoginInfo) that works clears CredentialsInvalid \
+     while the plugin's settings name the account it checked, as it cleared Ferrofin's refusal \
+     before the mark was saved; the plugin's check leaves the mark to its settings page's save \
+     (owner rule 2026-11-11: parity never removes working behaviour).";
+
 /// An activity entry whose template is malformed in the server UI culture
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in
 /// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
@@ -10414,6 +10725,9 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     // The LDAP-Auth plugin's own controller — not a contract operation, so
     // listed in PLUGIN_ROUTES.
     let router = ldap::register(router);
+    // The JavaScript Injector plugin's own controller — not a contract
+    // operation, so listed in PLUGIN_ROUTES.
+    let router = javascript_injector::register(router);
     // The Single Sign-On plugin's own routes — not contract operations, so
     // listed in PLUGIN_ROUTES.
     let router = sso::register(router);

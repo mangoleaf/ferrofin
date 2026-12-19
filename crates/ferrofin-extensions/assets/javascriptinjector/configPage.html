@@ -1,0 +1,1376 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>JavaScript Injector</title>
+  </head>
+  <body>
+    <div
+      id="JavaScriptInjectorConfigPage"
+      data-role="page"
+      class="page type-interior pluginConfigurationPage"
+    >
+      <div data-role="content">
+        <div class="content-primary">
+          <form id="JavaScriptInjectorConfigForm">
+            <div class="verticalSection verticalSection-extrabottompadding" id="mainConfigSection">
+              <div class="sectionTitleContainer flex align-items-center">
+                <h2 class="sectionTitle">JavaScript Injector</h2>
+                <a
+                  is="emby-linkbutton"
+                  class="raised raised-mini emby-button"
+                  style="margin-left: 2em"
+                  target="_blank"
+                  href="https://github.com/n00bcodr/Jellyfin-JavaScript-Injector"
+                >
+                  <i class="md-icon button-icon button-icon-left secondaryText"></i>
+                  <span>Help</span>
+                </a>
+              </div>
+              <hr />
+              <br />
+              <div class="verticalSection" style="display: flex; gap: 1em; align-items: center; flex-wrap: wrap; margin-bottom: 1.5em;">
+                <div class="inputContainer" style="flex: 1; min-width: 200px; margin: 0">
+                  <input
+                    is="emby-input"
+                    type="text"
+                    id="scriptSearchInput"
+                    label="Search Scripts:"
+                    placeholder="Filter by name..."
+                  />
+                </div>
+              </div>
+
+              <div class="checkboxContainer checkboxContainer-withDescription" style="margin-bottom: 1.5em">
+                <label class="emby-checkbox-label">
+                  <input is="emby-checkbox" type="checkbox" id="allowExternalUrlsCheckbox" />
+                  <span>Allow external script URLs</span>
+                </label>
+                <div class="fieldDescription checkboxFieldDescription">
+                  When off, "Script URL" only loads paths on this server (starting with /).
+                </div>
+              </div>
+
+              <div id="scriptsContainer" class="verticalSection-extrabottompadding">
+                <!-- User script entries will be dynamically inserted here -->
+              </div>
+
+              <div
+                id="noScriptsMessage"
+                style="display: none; color: #888; text-align: center; padding: 2em 1em"
+              ></div>
+
+              <div class="verticalSection" style="display: flex; gap: 0.75em; flex-wrap: wrap">
+                <button
+                  is="emby-button"
+                  type="button"
+                  id="exportScriptsBtn"
+                  class="raised block"
+                  style="flex: 1; min-width: 160px"
+                >
+                  <span>Export All</span>
+                </button>
+                <button
+                  is="emby-button"
+                  type="button"
+                  id="importScriptsBtn"
+                  class="raised block"
+                  style="flex: 1; min-width: 160px"
+                >
+                  <span>Import</span>
+                </button>
+                <input
+                  type="file"
+                  id="importScriptsFile"
+                  accept="application/json"
+                  style="display: none"
+                />
+              </div>
+
+              <!-- Plugin Scripts Section -->
+              <div id="pluginScriptsSection" class="verticalSection" style="display: none">
+                <h3 class="sectionTitle">Plugin Scripts</h3>
+                <p style="color: #888; margin-bottom: 1em">
+                  These scripts were added by other plugins and cannot be edited here. You can only
+                  view or delete them.
+                </p>
+                <div id="pluginScriptsContainer" class="verticalSection-extrabottompadding">
+                  <!-- Plugin script entries will be dynamically inserted here -->
+                </div>
+              </div>
+              <br />
+              <div
+                style="
+                  background-color: rgba(255, 255, 255, 0.05);
+                  border-left: 4px solid #00a4dc;
+                  border-radius: 4px;
+                  padding: 1em 1.5em;
+                  margin: 1.5em 0;
+                  display: flex;
+                  align-items: center;
+                  gap: 1em;
+                "
+              >
+                <i class="material-icons" style="color: #00a4dc; font-size: 24px">info</i>
+                <div>
+                  Changes require a browser refresh to take effect. <br />
+                  Scripts marked with 'Requires Authentication' will only be loaded for
+                  authenticated users.
+                </div>
+              </div>
+              <div
+                id="sanitizeNotice"
+                style="
+                  display: none;
+                  background-color: rgba(255, 193, 7, 0.12);
+                  border-left: 4px solid #ffc107;
+                  border-radius: 4px;
+                  color: inherit;
+                  margin: 1em 0;
+                  padding: 1em 1.25em;
+                "
+              ></div>
+              <div
+                id="syntaxNotice"
+                style="
+                  display: none;
+                  background-color: rgba(204, 51, 51, 0.12);
+                  border-left: 4px solid #cc3333;
+                  border-radius: 4px;
+                  color: inherit;
+                  margin: 1em 0;
+                  padding: 1em 1.25em;
+                "
+              ></div>
+              <br />
+
+              <div id="floatingSaveContainer">
+                <button
+                  is="emby-button"
+                  type="button"
+                  id="addScriptBtn"
+                  class="raised"
+                >
+                  <span>Add Script</span>
+                </button>
+                <button
+                  is="emby-button"
+                  type="submit"
+                  id="saveScriptsBtn"
+                  class="raised button-submit"
+                >
+                  <span id="saveScriptsBtnLabel">Save</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <template id="script-entry-template">
+        <details
+          class="verticalSection"
+          style="
+            background-color: rgba(255, 255, 255, 0.05);
+            border-radius: 8px;
+            margin-bottom: 1em;
+          "
+        >
+          <summary
+            style="
+              cursor: pointer;
+              list-style: none;
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              padding: 0.75em 1em;
+            "
+          >
+            <div style="display: flex; align-items: center;">
+              <i
+                class="material-icons drag-handle"
+                style="cursor: grab; color: #888; margin-right: 0.25em"
+                title="Drag to reorder"
+                >drag_indicator</i
+              >
+              <i class="material-icons arrow-icon" style="transition: transform 0.2s ease-in-out"
+                >arrow_right</i
+              >
+              <h3 class="sectionTitle script-name-header" style="margin: 0 0 0 0.5em"></h3>
+              <i
+                class="material-icons script-error-icon"
+                style="display: none; color: #ffc107; margin-left: 0.5em; font-size: 20px"
+                title="This script has errors"
+                >warning</i
+              >
+            </div>
+            <div class="script-quick-actions" style="display: flex; align-items: center; gap: 0.5em;">
+              <button
+                is="emby-button"
+                type="button"
+                class="script-quick-export-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #888;
+                "
+                title="Export as .js"
+              >
+                <i class="material-icons" style="font-size: 20px;">file_download</i>
+              </button>
+              <button
+                is="emby-button"
+                type="button"
+                class="script-quick-enable-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #52b54b;
+                "
+                title="Toggle Enable/Disable"
+              >
+                <i class="material-icons" style="font-size: 20px;">check_box</i>
+              </button>
+              <button
+                is="emby-button"
+                type="button"
+                class="script-quick-remove-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #cc3333;
+                "
+                title="Remove Script"
+              >
+                <i class="material-icons" style="font-size: 20px;">delete</i>
+              </button>
+            </div>
+          </summary>
+          <div
+            class="script-container"
+            style="padding: 1.5em; border-top: 1px solid rgba(255, 255, 255, 0.1)"
+          >
+            <div class="inputContainer">
+              <input is="emby-input" type="text" class="script-name-input" label="Script Name:" />
+            </div>
+            <div class="inputContainer">
+              <input
+                is="emby-input"
+                type="text"
+                class="script-src-input"
+                label="Script URL (optional):"
+              />
+              <div class="fieldDescription">
+                Load the script from this URL (http(s) or a path starting with /) instead of the
+                code below.
+              </div>
+            </div>
+            <div class="inputContainer">
+              <textarea
+                class="script-code-textarea emby-textarea emby-input"
+                style="height: 300px; width: 100%"
+                placeholder="// Insert your custom JavaScript code here..."
+              ></textarea>
+            </div>
+            <div style="display: flex; align-items: center; gap: 2em; margin-top: 1em">
+              <label class="emby-checkbox-label">
+                <input is="emby-checkbox" type="checkbox" class="script-enabled-checkbox" />
+                <span>Enabled</span>
+              </label>
+              <label class="emby-checkbox-label">
+                <input is="emby-checkbox" type="checkbox" class="script-auth-checkbox" />
+                <span>Requires Authentication</span>
+              </label>
+              <label class="emby-checkbox-label">
+                <input is="emby-checkbox" type="checkbox" class="script-module-checkbox" />
+                <span>Load as module</span>
+              </label>
+              <button is="emby-button" type="button" class="raised button-delete script-remove-btn">
+                <span>Remove</span>
+              </button>
+            </div>
+          </div>
+        </details>
+      </template>
+
+      <template id="plugin-script-entry-template">
+        <details
+          class="verticalSection"
+          style="
+            background-color: rgba(255, 193, 7, 0.1);
+            border-left: 4px solid #ffc107;
+            border-radius: 8px;
+            margin-bottom: 1em;
+          "
+        >
+          <summary
+            style="
+              cursor: pointer;
+              list-style: none;
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              padding: 0.75em 1em;
+            "
+          >
+            <div style="display: flex; align-items: center;">
+              <i class="material-icons arrow-icon" style="transition: transform 0.2s ease-in-out"
+                >arrow_right</i
+              >
+              <h3 class="sectionTitle plugin-script-name-header" style="margin: 0 0 0 0.5em"></h3>
+            </div>
+            <div class="plugin-script-quick-actions" style="display: flex; align-items: center; gap: 0.5em;">
+              <button
+                is="emby-button"
+                type="button"
+                class="plugin-script-quick-export-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #888;
+                "
+                title="Export as .js"
+              >
+                <i class="material-icons" style="font-size: 20px;">file_download</i>
+              </button>
+              <button
+                is="emby-button"
+                type="button"
+                class="plugin-script-quick-enable-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #52b54b;
+                "
+                title="Toggle Enable/Disable"
+              >
+                <i class="material-icons" style="font-size: 20px;">check_box</i>
+              </button>
+              <button
+                is="emby-button"
+                type="button"
+                class="plugin-script-quick-remove-btn"
+                style="
+                  background: none;
+                  border: none;
+                  padding: 0.25em;
+                  min-height: auto;
+                  color: #cc3333;
+                "
+                title="Delete Script"
+              >
+                <i class="material-icons" style="font-size: 20px;">delete</i>
+              </button>
+            </div>
+          </summary>
+          <div
+            class="plugin-script-container"
+            style="padding: 1.5em; border-top: 1px solid rgba(255, 193, 7, 0.3)"
+          >
+            <div
+              class="plugin-info"
+              style="
+                background-color: rgba(255, 193, 7, 0.05);
+                border-radius: 4px;
+                padding: 1em;
+                margin-bottom: 1em;
+              "
+            >
+              <h4 style="margin: 0 0 0.5em 0; color: #ffc107">Plugin Information</h4>
+              <p style="margin: 0.25em 0">
+                <strong>Plugin Name:</strong> <span class="plugin-name"></span>
+              </p>
+              <p style="margin: 0.25em 0">
+                <strong>Plugin Version:</strong>
+                <span class="plugin-version"></span>
+              </p>
+              <p style="margin: 0.25em 0">
+                <strong>Script ID:</strong>
+                <span class="plugin-script-id"></span>
+              </p>
+            </div>
+            <div class="inputContainer">
+              <textarea
+                class="plugin-script-code-textarea emby-textarea emby-input"
+                style="height: 300px; width: 100%"
+                readonly
+                placeholder="Script content will be displayed here..."
+              ></textarea>
+            </div>
+            <div style="display: flex; align-items: center; gap: 2em; margin-top: 1em">
+              <label class="emby-checkbox-label">
+                <input is="emby-checkbox" type="checkbox" class="plugin-script-enabled-checkbox" />
+                <span>Enabled</span>
+              </label>
+              <label class="emby-checkbox-label">
+                <input
+                  is="emby-checkbox"
+                  type="checkbox"
+                  class="plugin-script-auth-checkbox"
+                  disabled
+                />
+                <span>Requires Authentication</span>
+              </label>
+              <button
+                is="emby-button"
+                type="button"
+                class="raised button-delete plugin-script-remove-btn"
+              >
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+        </details>
+      </template>
+
+      <script type="text/javascript">
+        (function () {
+          // Jellyfin's dashboard strips <style> tags when it injects this fetched
+          // config page HTML into the SPA, so the stylesheet is served separately
+          // and loaded here via a JS-created <link> instead.
+          var link = document.createElement("link");
+          link.rel = "stylesheet";
+          link.href = ApiClient.getUrl("/JavaScriptInjector/Configuration/configPage.css?v=2");
+          document.head.appendChild(link);
+        })();
+
+        var JavaScriptInjectorConfig = {
+          pluginId: "f5a34f7b-2e8a-4e6a-a722-3a216a81b374",
+          isDirty: false,
+          draggedElement: null,
+
+          // Loads CodeMirror 5 (vendored, served from JavaScriptInjectorController so the
+          // config page doesn't depend on a CDN) and resolves true/false depending on
+          // whether it loaded successfully. Code textareas fall back to plain <textarea>
+          // editing if this fails, so a blocked/offline request never breaks the page.
+          cmReady: (function () {
+            function vendorUrl(name) {
+              return ApiClient.getUrl("/JavaScriptInjector/vendor/" + name);
+            }
+            function loadCss(href) {
+              return new Promise(function (resolve) {
+                var link = document.createElement("link");
+                link.rel = "stylesheet";
+                link.href = href;
+                link.onload = resolve;
+                link.onerror = resolve;
+                document.head.appendChild(link);
+              });
+            }
+            function loadScript(src) {
+              return new Promise(function (resolve, reject) {
+                var script = document.createElement("script");
+                script.src = src;
+                script.onload = resolve;
+                script.onerror = reject;
+                document.head.appendChild(script);
+              });
+            }
+
+            loadCss(vendorUrl("codemirror.min.css"));
+            loadCss(vendorUrl("material-darker.min.css"));
+            loadCss(vendorUrl("lint.min.css"));
+
+            return loadScript(vendorUrl("codemirror.min.js"))
+              .then(function () {
+                return Promise.all([
+                  loadScript(vendorUrl("javascript.min.js")),
+                  loadScript(vendorUrl("matchbrackets.min.js")),
+                  loadScript(vendorUrl("closebrackets.min.js")),
+                  loadScript(vendorUrl("active-line.min.js")),
+                  loadScript(vendorUrl("jshint.min.js")),
+                  loadScript(vendorUrl("lint.min.js")),
+                ]);
+              })
+              .then(function () {
+                // javascript-lint.js registers the "javascript" lint helper, and needs
+                // window.JSHINT (from jshint.min.js) to already be defined when it runs.
+                return loadScript(vendorUrl("javascript-lint.min.js"));
+              })
+              .then(function () {
+                return true;
+              })
+              .catch(function (err) {
+                console.error(
+                  "JavaScript Injector: failed to load the code editor library, falling back to plain textareas.",
+                  err
+                );
+                return false;
+              });
+          })(),
+
+          // Upgrades a code <textarea> to a CodeMirror editor once the library is ready.
+          // Keeps the underlying textarea's .value in sync on every change, so all
+          // existing code that reads textarea.value (save, export, etc.) needs no changes.
+          // onLintUpdate, if given, is called with the current list of JSHint
+          // annotations every time linting re-runs (e.g. to toggle an error icon).
+          attachCodeEditor: function (textarea, readOnly, onLintUpdate, moduleCheckbox) {
+            JavaScriptInjectorConfig.cmReady.then(function (loaded) {
+              if (!loaded || !window.CodeMirror || !document.body.contains(textarea)) {
+                return;
+              }
+              var cm = CodeMirror.fromTextArea(textarea, {
+                mode: "javascript",
+                theme: "material-darker",
+                lineNumbers: true,
+                matchBrackets: true,
+                autoCloseBrackets: true,
+                styleActiveLine: !readOnly,
+                readOnly: readOnly,
+                tabSize: 2,
+                indentUnit: 2,
+                // Editable scripts get live JSHint linting (gutter markers + tooltips) so
+                // typos/syntax errors surface before saving. Loose ruleset on purpose: this
+                // lints arbitrary user snippets that reference host globals like ApiClient,
+                // so it only needs to catch real mistakes, not enforce a style guide.
+                gutters: readOnly ? [] : ["CodeMirror-lint-markers"],
+                lint: readOnly
+                  ? false
+                  : {
+                      getAnnotations: JavaScriptInjectorConfig.lintScript,
+                      options: {
+                        esversion: 11,
+                        browser: true,
+                        devel: true,
+                        undef: false,
+                        unused: false,
+                        laxbreak: true,
+                        laxcomma: true,
+                        expr: true,
+                        // Parse import/export/import.meta; follows the "Load as module" checkbox.
+                        module: !!(moduleCheckbox && moduleCheckbox.checked),
+                      },
+                      onUpdateLinting: onLintUpdate || undefined,
+                    },
+              });
+              if (!readOnly) {
+                if (moduleCheckbox) {
+                  moduleCheckbox.addEventListener("change", function () {
+                    cm.getOption("lint").options.module = moduleCheckbox.checked;
+                    cm.performLint();
+                  });
+                }
+                cm.on("change", function () {
+                  cm.save();
+                  JavaScriptInjectorConfig.markDirty();
+                });
+              }
+            });
+          },
+
+          // Checks a classic (non-module) script with the browser's own parser, using
+          // the same function-body context the server wraps each script in. new Function
+          // only parses the code; it is never called. Returns {ok: true}, {ok: false,
+          // message} or null when the check can't run (e.g. eval blocked by a CSP).
+          checkSyntax: function (code) {
+            try {
+              new Function(code);
+              return { ok: true };
+            } catch (e) {
+              return e instanceof SyntaxError ? { ok: false, message: e.message } : null;
+            }
+          },
+
+          // CodeMirror lint source. JSHint's grammar stops at ES2020, so on its own it
+          // flags valid modern code (class fields, #private, ??=, static blocks) as
+          // errors. For classic scripts the browser's parser is the authority on syntax
+          // errors; JSHint only contributes warnings, and the position of a real error.
+          lintScript: function (text, options) {
+            const jshint = CodeMirror.helpers.lint && CodeMirror.helpers.lint.javascript;
+            const annotations = (jshint ? jshint(text, options) : []).filter(
+              // Semicolon-free code is valid JS; don't flag every line of it.
+              (a) => !/^Missing semicolon/.test(a.message)
+            );
+            if (options.module) {
+              // new Function can't parse import/export, so modules keep JSHint's view.
+              return annotations;
+            }
+            const result = JavaScriptInjectorConfig.checkSyntax(text);
+            if (result === null) {
+              return annotations;
+            }
+            const warnings = annotations.filter((a) => a.severity !== "error");
+            if (result.ok) {
+              return warnings;
+            }
+            const located = annotations.find((a) => a.severity === "error");
+            return [
+              {
+                message: "Syntax error: " + result.message + (located ? " (" + located.message + ")" : ""),
+                severity: "error",
+                from: located ? located.from : CodeMirror.Pos(0, 0),
+                to: located ? located.to : CodeMirror.Pos(0, 1),
+              },
+            ].concat(warnings);
+          },
+
+          // Names enabled inline scripts that won't run because they don't parse. Works
+          // without the code editor, so it also covers the plain-textarea fallback.
+          showSyntaxNotice: function (scripts) {
+            const notice = document.querySelector("#syntaxNotice");
+            const broken = scripts
+              .filter((s) => s.Enabled && !s.Src && !s.Module && s.Script.trim())
+              .map((s) => ({ name: s.Name || "Unnamed Script", result: JavaScriptInjectorConfig.checkSyntax(s.Script) }))
+              .filter((s) => s.result && !s.result.ok);
+            if (broken.length === 0) {
+              notice.style.display = "none";
+              notice.textContent = "";
+              return;
+            }
+            notice.textContent =
+              "Saved, but " +
+              (broken.length === 1 ? "this script has a syntax error" : "these scripts have syntax errors") +
+              " and will be skipped until fixed: " +
+              broken.map((s) => "\"" + s.name + "\" (" + s.result.message + ")").join(", ") +
+              ".";
+            notice.style.display = "block";
+          },
+
+          // Fades closed entries that won't run (disabled, or blocked external URL).
+          refreshDimming: function () {
+            const allowExternal = document.querySelector("#allowExternalUrlsCheckbox").checked;
+            document.querySelectorAll("#scriptsContainer > details").forEach((d) => {
+              const srcInput = d.querySelector(".script-src-input");
+              const src = srcInput ? srcInput.value.trim() : "";
+              const blocked = !allowExternal && src !== "" && !src.startsWith("/");
+              const enabled = d.querySelector(".script-enabled-checkbox").checked;
+              d.classList.toggle("script-dimmed", !enabled || blocked);
+            });
+            document.querySelectorAll("#pluginScriptsContainer > details").forEach((d) => {
+              d.classList.toggle(
+                "script-dimmed",
+                !d.querySelector(".plugin-script-enabled-checkbox").checked
+              );
+            });
+          },
+
+          markDirty: function () {
+            JavaScriptInjectorConfig.isDirty = true;
+            JavaScriptInjectorConfig.updateDirtyIndicator();
+          },
+
+          updateDirtyIndicator: function () {
+            const saveBtn = document.querySelector("#saveScriptsBtn");
+            const label = document.querySelector("#saveScriptsBtnLabel");
+            if (!saveBtn || !label) {
+              return;
+            }
+            saveBtn.classList.toggle("is-dirty", JavaScriptInjectorConfig.isDirty);
+            label.textContent = JavaScriptInjectorConfig.isDirty ? "Save*" : "Save";
+          },
+
+          downloadTextFile: function (filename, content, mimeType) {
+            const blob = new Blob([content], { type: mimeType || "text/plain" });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+          },
+
+          slugifyFilename: function (name) {
+            const trimmed = (name || "script").trim();
+            const slug = trimmed.replace(/[^a-z0-9\-_]+/gi, "_");
+            return (slug || "script") + ".js";
+          },
+
+          updateEmptyState: function () {
+            const scriptsContainer = document.querySelector("#scriptsContainer");
+            const noScriptsMessage = document.querySelector("#noScriptsMessage");
+            const searchTerm = document.querySelector("#scriptSearchInput").value.trim();
+            const allEntries = Array.from(scriptsContainer.querySelectorAll(":scope > details"));
+            const visibleEntries = allEntries.filter((el) => el.style.display !== "none");
+
+            if (allEntries.length === 0) {
+              noScriptsMessage.textContent = "No custom scripts yet. Click 'Add Script' to create one.";
+              noScriptsMessage.style.display = "block";
+            } else if (visibleEntries.length === 0 && searchTerm) {
+              noScriptsMessage.textContent = "No scripts match \"" + searchTerm + "\".";
+              noScriptsMessage.style.display = "block";
+            } else {
+              noScriptsMessage.style.display = "none";
+            }
+          },
+
+          filterScripts: function () {
+            const searchTerm = document
+              .querySelector("#scriptSearchInput")
+              .value.trim()
+              .toLowerCase();
+            const scriptsContainer = document.querySelector("#scriptsContainer");
+            scriptsContainer.querySelectorAll(":scope > details").forEach((entry) => {
+              const nameInput = entry.querySelector(".script-name-input");
+              const name = (nameInput ? nameInput.value : "").toLowerCase();
+              entry.style.display = !searchTerm || name.includes(searchTerm) ? "" : "none";
+            });
+            JavaScriptInjectorConfig.updateEmptyState();
+          },
+
+          getDragAfterElement: function (container, y) {
+            const elements = Array.from(container.querySelectorAll(":scope > details")).filter(
+              (el) => el !== JavaScriptInjectorConfig.draggedElement
+            );
+            return elements.reduce(
+              (closest, child) => {
+                const box = child.getBoundingClientRect();
+                const offset = y - box.top - box.height / 2;
+                if (offset < 0 && offset > closest.offset) {
+                  return { offset: offset, element: child };
+                }
+                return closest;
+              },
+              { offset: Number.NEGATIVE_INFINITY, element: null }
+            ).element;
+          },
+
+          setupDragAndDrop: function (detailsElement, handle) {
+            handle.addEventListener("mousedown", () => {
+              detailsElement.draggable = true;
+            });
+            const resetDraggable = () => {
+              detailsElement.draggable = false;
+            };
+            handle.addEventListener("mouseup", resetDraggable);
+            detailsElement.addEventListener("dragend", () => {
+              resetDraggable();
+              detailsElement.style.opacity = "";
+              JavaScriptInjectorConfig.draggedElement = null;
+            });
+            detailsElement.addEventListener("dragstart", (e) => {
+              JavaScriptInjectorConfig.draggedElement = detailsElement;
+              e.dataTransfer.effectAllowed = "move";
+              detailsElement.style.opacity = "0.4";
+            });
+          },
+
+          sanitizeForXml: function (text) {
+            if (!text) {
+              return "";
+            }
+
+            return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "");
+          },
+
+          showSanitizeNotice: function (changedScriptCount, changedScriptNames) {
+            const notice = document.querySelector("#sanitizeNotice");
+
+            if (!changedScriptCount) {
+              notice.style.display = "none";
+              notice.textContent = "";
+              return;
+            }
+
+            const noun = changedScriptCount === 1 ? "script entry" : "script entries";
+            const uniqueNames = [...new Set(changedScriptNames.filter((name) => !!name))];
+            const listedNames = uniqueNames.length > 0 ? uniqueNames.join(", ") : "Unnamed Script";
+            notice.textContent =
+              "Sanitized XML-invalid control characters from " +
+              changedScriptCount +
+              " " +
+              noun +
+              " before saving. Affected scripts: " +
+              listedNames +
+              ".";
+            notice.style.display = "block";
+          },
+
+          loadConfiguration: function () {
+            Dashboard.showLoadingMsg();
+            ApiClient.getPluginConfiguration(JavaScriptInjectorConfig.pluginId)
+              .then(function (config) {
+                const scriptsContainer = document.querySelector("#scriptsContainer");
+                const pluginScriptsContainer = document.querySelector("#pluginScriptsContainer");
+                const pluginScriptsSection = document.querySelector("#pluginScriptsSection");
+
+                scriptsContainer.innerHTML = "";
+                pluginScriptsContainer.innerHTML = "";
+                document.querySelector("#allowExternalUrlsCheckbox").checked =
+                  !!config.AllowExternalScriptUrls;
+
+                // Load user scripts
+                if (config.CustomJavaScripts && config.CustomJavaScripts.length > 0) {
+                  config.CustomJavaScripts.forEach((script) => {
+                    scriptsContainer.appendChild(
+                      JavaScriptInjectorConfig.createScriptEntry(script)
+                    );
+                  });
+                }
+
+                // Load plugin scripts
+                if (config.PluginJavaScripts && config.PluginJavaScripts.length > 0) {
+                  config.PluginJavaScripts.forEach((script) => {
+                    pluginScriptsContainer.appendChild(
+                      JavaScriptInjectorConfig.createPluginScriptEntry(script)
+                    );
+                  });
+                  pluginScriptsSection.style.display = "block";
+                } else {
+                  pluginScriptsSection.style.display = "none";
+                }
+
+                JavaScriptInjectorConfig.updateEmptyState();
+                JavaScriptInjectorConfig.refreshDimming();
+                JavaScriptInjectorConfig.isDirty = false;
+                JavaScriptInjectorConfig.updateDirtyIndicator();
+                Dashboard.hideLoadingMsg();
+              })
+              .catch(function () {
+                Dashboard.hideLoadingMsg();
+              });
+          },
+
+          createScriptEntry: function (script) {
+            const template = document.querySelector("#script-entry-template");
+            const clone = template.content.cloneNode(true);
+
+            const detailsElement = clone.querySelector("details");
+            const nameHeader = clone.querySelector(".script-name-header");
+            const errorIcon = clone.querySelector(".script-error-icon");
+            const nameInput = clone.querySelector(".script-name-input");
+            const codeTextarea = clone.querySelector(".script-code-textarea");
+            const enabledCheckbox = clone.querySelector(".script-enabled-checkbox");
+            const authCheckbox = clone.querySelector(".script-auth-checkbox");
+            const srcInput = clone.querySelector(".script-src-input");
+            const moduleCheckbox = clone.querySelector(".script-module-checkbox");
+            const removeBtn = clone.querySelector(".script-remove-btn");
+            const arrowIcon = clone.querySelector(".arrow-icon");
+            const dragHandle = clone.querySelector(".drag-handle");
+            const quickEnableBtn = clone.querySelector(".script-quick-enable-btn");
+            const quickRemoveBtn = clone.querySelector(".script-quick-remove-btn");
+            const quickExportBtn = clone.querySelector(".script-quick-export-btn");
+
+            // Populate the cloned template with script data
+            nameHeader.textContent = script.Name;
+            nameInput.value = script.Name;
+            codeTextarea.value = script.Script;
+            enabledCheckbox.checked = script.Enabled;
+            authCheckbox.checked = script.RequiresAuthentication;
+            srcInput.value = script.Src || "";
+            moduleCheckbox.checked = !!script.Module;
+
+            // Update quick enable button icon based on enabled state
+            const updateQuickEnableIcon = () => {
+              JavaScriptInjectorConfig.refreshDimming();
+              const icon = quickEnableBtn.querySelector('.material-icons');
+              if (enabledCheckbox.checked) {
+                icon.textContent = 'check_box';
+                quickEnableBtn.style.color = '#52b54b';
+              } else {
+                icon.textContent = 'check_box_outline_blank';
+                quickEnableBtn.style.color = '#888';
+              }
+            };
+            updateQuickEnableIcon();
+
+            // Add event listeners
+            nameInput.addEventListener("input", (e) => {
+              nameHeader.textContent = e.target.value || "New Script";
+              JavaScriptInjectorConfig.markDirty();
+              JavaScriptInjectorConfig.filterScripts();
+            });
+
+            codeTextarea.addEventListener("input", JavaScriptInjectorConfig.markDirty);
+
+            enabledCheckbox.addEventListener("change", () => {
+              updateQuickEnableIcon();
+              JavaScriptInjectorConfig.markDirty();
+            });
+            authCheckbox.addEventListener("change", JavaScriptInjectorConfig.markDirty);
+            srcInput.addEventListener("input", () => {
+              JavaScriptInjectorConfig.markDirty();
+              JavaScriptInjectorConfig.refreshDimming();
+            });
+            moduleCheckbox.addEventListener("change", JavaScriptInjectorConfig.markDirty);
+
+            quickEnableBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              enabledCheckbox.checked = !enabledCheckbox.checked;
+              updateQuickEnableIcon();
+              JavaScriptInjectorConfig.markDirty();
+            });
+
+            quickExportBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const scriptName = nameInput.value || script.Name || "script";
+              JavaScriptInjectorConfig.downloadTextFile(
+                JavaScriptInjectorConfig.slugifyFilename(scriptName),
+                codeTextarea.value,
+                "text/javascript"
+              );
+            });
+
+            quickRemoveBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const scriptName = nameInput.value || script.Name || "New Script";
+              if (confirm("Are you sure you want to remove the script \"" + scriptName + "\"?")) {
+                detailsElement.remove();
+                JavaScriptInjectorConfig.markDirty();
+                JavaScriptInjectorConfig.updateEmptyState();
+              }
+            });
+
+            removeBtn.addEventListener("click", () => {
+              const scriptName = nameInput.value || script.Name || "New Script";
+              if (confirm("Are you sure you want to remove the script \"" + scriptName + "\"?")) {
+                detailsElement.remove();
+                JavaScriptInjectorConfig.markDirty();
+                JavaScriptInjectorConfig.updateEmptyState();
+              }
+            });
+
+            // Handle arrow icon switching on toggle
+            detailsElement.addEventListener("toggle", () => {
+              arrowIcon.style.transform = detailsElement.open ? "rotate(90deg)" : "rotate(0deg)";
+            });
+
+            JavaScriptInjectorConfig.setupDragAndDrop(detailsElement, dragHandle);
+            JavaScriptInjectorConfig.attachCodeEditor(codeTextarea, false, function (annotations) {
+              // Only real errors get the icon; warnings stay as gutter markers.
+              const errors = (annotations || []).filter((a) => a.severity === "error");
+              errorIcon.style.display = errors.length > 0 ? "" : "none";
+              errorIcon.title = errors.length > 0 ? errors[0].message : "";
+            }, moduleCheckbox);
+
+            return clone;
+          },
+
+          createPluginScriptEntry: function (script) {
+            const template = document.querySelector("#plugin-script-entry-template");
+            const clone = template.content.cloneNode(true);
+
+            const detailsElement = clone.querySelector("details");
+            const nameHeader = clone.querySelector(".plugin-script-name-header");
+            const codeTextarea = clone.querySelector(".plugin-script-code-textarea");
+            const enabledCheckbox = clone.querySelector(".plugin-script-enabled-checkbox");
+            const authCheckbox = clone.querySelector(".plugin-script-auth-checkbox");
+            const removeBtn = clone.querySelector(".plugin-script-remove-btn");
+            const arrowIcon = clone.querySelector(".arrow-icon");
+            const pluginName = clone.querySelector(".plugin-name");
+            const pluginVersion = clone.querySelector(".plugin-version");
+            const pluginScriptId = clone.querySelector(".plugin-script-id");
+            const quickEnableBtn = clone.querySelector(".plugin-script-quick-enable-btn");
+            const quickRemoveBtn = clone.querySelector(".plugin-script-quick-remove-btn");
+            const quickExportBtn = clone.querySelector(".plugin-script-quick-export-btn");
+
+            // Populate the cloned template with script data
+            nameHeader.textContent = script.Name;
+            codeTextarea.value = script.Script;
+            enabledCheckbox.checked = script.Enabled;
+            authCheckbox.checked = script.RequiresAuthentication;
+            pluginName.textContent = script.PluginName || "Unknown Plugin";
+            pluginVersion.textContent = script.PluginVersion || "Unknown Version";
+            pluginScriptId.textContent = script.Id || "Unknown ID";
+
+            // Store the script ID for deletion
+            detailsElement.setAttribute("data-script-id", script.Id);
+
+            // Update quick enable button icon based on enabled state
+            const updateQuickEnableIcon = () => {
+              JavaScriptInjectorConfig.refreshDimming();
+              const icon = quickEnableBtn.querySelector('.material-icons');
+              if (enabledCheckbox.checked) {
+                icon.textContent = 'check_box';
+                quickEnableBtn.style.color = '#52b54b';
+              } else {
+                icon.textContent = 'check_box_outline_blank';
+                quickEnableBtn.style.color = '#888';
+              }
+            };
+            updateQuickEnableIcon();
+
+            // Add event listeners
+            enabledCheckbox.addEventListener("change", () => {
+              // Update the enabled state in the configuration immediately
+              JavaScriptInjectorConfig.updatePluginScriptEnabled(
+                script.Id,
+                enabledCheckbox.checked
+              );
+              updateQuickEnableIcon();
+            });
+
+            quickEnableBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              enabledCheckbox.checked = !enabledCheckbox.checked;
+              JavaScriptInjectorConfig.updatePluginScriptEnabled(
+                script.Id,
+                enabledCheckbox.checked
+              );
+              updateQuickEnableIcon();
+            });
+
+            quickExportBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              JavaScriptInjectorConfig.downloadTextFile(
+                JavaScriptInjectorConfig.slugifyFilename(script.Name),
+                codeTextarea.value,
+                "text/javascript"
+              );
+            });
+
+            quickRemoveBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (
+                confirm(
+                  "Are you sure you want to delete the plugin script \"" + script.Name + "\" from \"" + script.PluginName + "\"?"
+                )
+              ) {
+                JavaScriptInjectorConfig.deletePluginScript(script.Id, detailsElement);
+              }
+            });
+
+            removeBtn.addEventListener("click", () => {
+              if (
+                confirm(
+                  "Are you sure you want to delete the plugin script \"" + script.Name + "\" from \"" + script.PluginName + "\"?"
+                )
+              ) {
+                JavaScriptInjectorConfig.deletePluginScript(script.Id, detailsElement);
+              }
+            });
+
+            // Handle arrow icon switching on toggle
+            detailsElement.addEventListener("toggle", () => {
+              arrowIcon.style.transform = detailsElement.open ? "rotate(90deg)" : "rotate(0deg)";
+            });
+
+            JavaScriptInjectorConfig.attachCodeEditor(codeTextarea, true);
+
+            return clone;
+          },
+
+          saveConfiguration: function () {
+            Dashboard.showLoadingMsg();
+            const scripts = [];
+            let changedScriptCount = 0;
+            const changedScriptNames = [];
+            // Only save user scripts, not plugin scripts
+            document
+              .querySelectorAll("#scriptsContainer .script-container")
+              .forEach((container) => {
+                const nameInput = container.querySelector(".script-name-input");
+                const scriptTextarea = container.querySelector(".script-code-textarea");
+                const originalName = nameInput.value;
+                const originalScript = scriptTextarea.value;
+                const name = JavaScriptInjectorConfig.sanitizeForXml(originalName);
+                const script = JavaScriptInjectorConfig.sanitizeForXml(originalScript);
+                const enabled = container.querySelector(".script-enabled-checkbox").checked;
+                const requiresAuthentication =
+                  container.querySelector(".script-auth-checkbox").checked;
+                const src = JavaScriptInjectorConfig.sanitizeForXml(
+                  container.querySelector(".script-src-input").value.trim()
+                );
+                const isModule = container.querySelector(".script-module-checkbox").checked;
+
+                if (name !== originalName || script !== originalScript) {
+                  changedScriptCount += 1;
+                  changedScriptNames.push((name || originalName || "Unnamed Script").trim());
+                  nameInput.value = name;
+                  scriptTextarea.value = script;
+                }
+
+                scripts.push({
+                  Name: name,
+                  Script: script,
+                  Src: src,
+                  Module: isModule,
+                  Enabled: enabled,
+                  RequiresAuthentication: requiresAuthentication,
+                });
+              });
+
+            JavaScriptInjectorConfig.showSanitizeNotice(changedScriptCount, changedScriptNames);
+            JavaScriptInjectorConfig.showSyntaxNotice(scripts);
+
+            ApiClient.getPluginConfiguration(JavaScriptInjectorConfig.pluginId).then(function (
+              config
+            ) {
+              config.CustomJavaScripts = scripts;
+              config.AllowExternalScriptUrls = document.querySelector(
+                "#allowExternalUrlsCheckbox"
+              ).checked;
+              // Don't modify PluginJavaScripts array here
+              ApiClient.updatePluginConfiguration(JavaScriptInjectorConfig.pluginId, config).then(
+                function (result) {
+                  JavaScriptInjectorConfig.isDirty = false;
+                  JavaScriptInjectorConfig.updateDirtyIndicator();
+                  Dashboard.processPluginConfigurationUpdateResult(result);
+                }
+              );
+            });
+          },
+
+          collectUserScripts: function () {
+            const scripts = [];
+            document
+              .querySelectorAll("#scriptsContainer .script-container")
+              .forEach((container) => {
+                scripts.push({
+                  Name: container.querySelector(".script-name-input").value,
+                  Script: container.querySelector(".script-code-textarea").value,
+                  Enabled: container.querySelector(".script-enabled-checkbox").checked,
+                  RequiresAuthentication: container.querySelector(".script-auth-checkbox").checked,
+                  Src: container.querySelector(".script-src-input").value.trim(),
+                  Module: container.querySelector(".script-module-checkbox").checked,
+                });
+              });
+            return scripts;
+          },
+
+          exportAllScripts: function () {
+            const scripts = JavaScriptInjectorConfig.collectUserScripts();
+            const payload = { CustomJavaScripts: scripts };
+            const timestamp = new Date().toISOString().slice(0, 10);
+            JavaScriptInjectorConfig.downloadTextFile(
+              "jellyfin-javascript-injector-scripts-" + timestamp + ".json",
+              JSON.stringify(payload, null, 2),
+              "application/json"
+            );
+          },
+
+          importScripts: function (file) {
+            const reader = new FileReader();
+            reader.onload = function () {
+              let parsed;
+              try {
+                parsed = JSON.parse(reader.result);
+              } catch (err) {
+                alert("Import failed: the selected file is not valid JSON.");
+                return;
+              }
+
+              const scripts = Array.isArray(parsed)
+                ? parsed
+                : Array.isArray(parsed.CustomJavaScripts)
+                ? parsed.CustomJavaScripts
+                : null;
+
+              if (!scripts) {
+                alert(
+                  "Import failed: expected a JSON array of scripts or an object with a CustomJavaScripts array."
+                );
+                return;
+              }
+
+              const valid = scripts.filter((s) => s && typeof s.Script === "string");
+              if (valid.length === 0) {
+                alert("Import failed: no valid script entries were found in the file.");
+                return;
+              }
+
+              const existingNames = new Set(
+                Array.from(document.querySelectorAll("#scriptsContainer .script-name-input"))
+                  .map((input) => input.value.trim().toLowerCase())
+                  .filter((name) => !!name)
+              );
+              const duplicates = valid.filter((s) =>
+                existingNames.has((s.Name || "").trim().toLowerCase())
+              );
+              const nonDuplicates = valid.filter((s) => !duplicates.includes(s));
+
+              let toImport = valid;
+              if (duplicates.length > 0) {
+                const duplicateNames = [...new Set(duplicates.map((s) => s.Name || "Unnamed Script"))].join(
+                  ", "
+                );
+                const importDuplicates = confirm(
+                  "The following scripts already exist: " +
+                    duplicateNames +
+                    ".\n\nImport them anyway as duplicates? Click Cancel to import only the " +
+                    nonDuplicates.length +
+                    " new script" + (nonDuplicates.length === 1 ? "" : "s") + "."
+                );
+                toImport = importDuplicates ? valid : nonDuplicates;
+              } else if (
+                !confirm(
+                  "Import " + valid.length + " script" + (valid.length === 1 ? "" : "s") +
+                    " and add to your existing list?"
+                )
+              ) {
+                return;
+              }
+
+              if (toImport.length === 0) {
+                return;
+              }
+
+              const scriptsContainer = document.querySelector("#scriptsContainer");
+              toImport.forEach((s) => {
+                scriptsContainer.appendChild(
+                  JavaScriptInjectorConfig.createScriptEntry({
+                    Name: s.Name || "Imported Script",
+                    Script: s.Script,
+                    Enabled: typeof s.Enabled === "boolean" ? s.Enabled : true,
+                    RequiresAuthentication: !!s.RequiresAuthentication,
+                    Src: typeof s.Src === "string" ? s.Src : "",
+                    Module: !!s.Module,
+                  })
+                );
+              });
+
+              JavaScriptInjectorConfig.markDirty();
+              JavaScriptInjectorConfig.refreshDimming();
+              JavaScriptInjectorConfig.filterScripts();
+            };
+            reader.readAsText(file);
+          },
+
+          updatePluginScriptEnabled: function (scriptId, enabled) {
+            ApiClient.getPluginConfiguration(JavaScriptInjectorConfig.pluginId).then(function (
+              config
+            ) {
+              const script = config.PluginJavaScripts.find((s) => s.Id === scriptId);
+              if (script) {
+                script.Enabled = enabled;
+                ApiClient.updatePluginConfiguration(JavaScriptInjectorConfig.pluginId, config).then(
+                  function () {
+                    // Silently update without showing success message
+                  }
+                );
+              }
+            });
+          },
+
+          deletePluginScript: function (scriptId, detailsElement) {
+            ApiClient.getPluginConfiguration(JavaScriptInjectorConfig.pluginId).then(function (
+              config
+            ) {
+              const scriptIndex = config.PluginJavaScripts.findIndex((s) => s.Id === scriptId);
+              if (scriptIndex !== -1) {
+                config.PluginJavaScripts.splice(scriptIndex, 1);
+                ApiClient.updatePluginConfiguration(JavaScriptInjectorConfig.pluginId, config).then(
+                  function () {
+                    detailsElement.remove();
+                    // Hide plugin section if no more plugin scripts
+                    if (config.PluginJavaScripts.length === 0) {
+                      document.querySelector("#pluginScriptsSection").style.display = "none";
+                    }
+                  }
+                );
+              }
+            });
+          },
+
+          eventsRegistered: false,
+
+          registerEvents: function () {
+            if (JavaScriptInjectorConfig.eventsRegistered) {
+              return;
+            }
+            JavaScriptInjectorConfig.eventsRegistered = true;
+
+            document
+              .querySelector("#JavaScriptInjectorConfigForm")
+              .addEventListener("submit", function (e) {
+                e.preventDefault();
+                JavaScriptInjectorConfig.saveConfiguration();
+                return false;
+              });
+
+            document.querySelector("#addScriptBtn").addEventListener("click", function () {
+              const scriptsContainer = document.querySelector("#scriptsContainer");
+              const entry = JavaScriptInjectorConfig.createScriptEntry({
+                Name: "New Script",
+                Script: "",
+                Enabled: true,
+                RequiresAuthentication: false,
+              });
+              scriptsContainer.appendChild(entry);
+
+              const newDetails = scriptsContainer.querySelector("details:last-of-type");
+              newDetails.open = true;
+              newDetails.scrollIntoView({ behavior: "smooth", block: "center" });
+              const newNameInput = newDetails.querySelector(".script-name-input");
+              newNameInput.focus();
+              newNameInput.select();
+
+              JavaScriptInjectorConfig.markDirty();
+              JavaScriptInjectorConfig.updateEmptyState();
+            });
+
+            document
+              .querySelector("#allowExternalUrlsCheckbox")
+              .addEventListener("change", () => {
+                JavaScriptInjectorConfig.markDirty();
+                JavaScriptInjectorConfig.refreshDimming();
+              });
+
+            document.querySelector("#scriptSearchInput").addEventListener("input", function () {
+              JavaScriptInjectorConfig.filterScripts();
+            });
+
+            document.querySelector("#exportScriptsBtn").addEventListener("click", function () {
+              JavaScriptInjectorConfig.exportAllScripts();
+            });
+
+            const importFileInput = document.querySelector("#importScriptsFile");
+            document.querySelector("#importScriptsBtn").addEventListener("click", function () {
+              importFileInput.value = "";
+              importFileInput.click();
+            });
+            importFileInput.addEventListener("change", function (e) {
+              if (e.target.files && e.target.files[0]) {
+                JavaScriptInjectorConfig.importScripts(e.target.files[0]);
+              }
+            });
+
+            const scriptsContainer = document.querySelector("#scriptsContainer");
+            scriptsContainer.addEventListener("dragover", function (e) {
+              if (!JavaScriptInjectorConfig.draggedElement) {
+                return;
+              }
+              e.preventDefault();
+              const afterElement = JavaScriptInjectorConfig.getDragAfterElement(
+                scriptsContainer,
+                e.clientY
+              );
+              if (afterElement == null) {
+                scriptsContainer.appendChild(JavaScriptInjectorConfig.draggedElement);
+              } else {
+                scriptsContainer.insertBefore(JavaScriptInjectorConfig.draggedElement, afterElement);
+              }
+            });
+            scriptsContainer.addEventListener("drop", function (e) {
+              if (JavaScriptInjectorConfig.draggedElement) {
+                e.preventDefault();
+                JavaScriptInjectorConfig.markDirty();
+              }
+            });
+
+            window.addEventListener("beforeunload", function (e) {
+              if (JavaScriptInjectorConfig.isDirty) {
+                e.preventDefault();
+                e.returnValue = "";
+                return "";
+              }
+            });
+          },
+        };
+
+        document.addEventListener("pageshow", function (e) {
+          if (e.target.id === "JavaScriptInjectorConfigPage") {
+            JavaScriptInjectorConfig.loadConfiguration();
+            JavaScriptInjectorConfig.registerEvents();
+          }
+        });
+      </script>
+    </div>
+  </body>
+</html>
