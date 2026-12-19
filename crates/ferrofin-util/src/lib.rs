@@ -17,7 +17,8 @@
 //! culture, which ASP.NET's query binder, the DLNA profile conditions, the
 //! requested transcode level, the Live TV channel numbers and the image
 //! foreground layer use. [`composite_format`] is `string.Format` in the
-//! invariant culture, which fills Jellyfin's localized templates. With the
+//! invariant culture, which fills Jellyfin's localized templates, and
+//! [`dotnet_json`] writes a JSON string as `System.Text.Json` escapes it. With the
 //! `tokio` feature, `keyed_locks` is the async keyed lock the C# takes from
 //! `AsyncKeyedLock`, and `change_watch` tells a run whether its key changed
 //! while it ran.
@@ -28,6 +29,7 @@ pub mod code_page;
 pub mod composite_format;
 pub mod current_culture;
 pub mod directory_path;
+pub mod dotnet_json;
 pub mod error;
 pub mod escape_charset;
 pub mod file_helper;

@@ -171,6 +171,32 @@ where
     Ok(T::deserialize(crate::query::value::Value::nullable(raw)).ok())
 }
 
+/// Binds a NON-nullable wire-enum query member (`[FromQuery, Required]
+/// ImageType type`) the way ASP.NET's `EnumTypeModelBinder` does: as any value
+/// binds ([`crate::query::value`]), but a number no member has fails with
+/// [`UNDEFINED_ENUM`](crate::query::value::UNDEFINED_ENUM), which the binder
+/// words "The value '99' is invalid.", where a wire enum alone would keep it as
+/// `Unrecognized` (measured on Jellyfin 12.4).
+// shortcut: `Enum.IsDefined` only; a [Flags] enum also takes a combination of
+// its members, and none is a non-nullable query or route member today.
+pub(crate) fn defined_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + ferrofin_model::json::enums::JsonEnum + PartialEq,
+{
+    let value = T::deserialize(deserializer)?;
+    if T::members()
+        .iter()
+        .any(|&(_, member)| T::from_discriminant(member) == value)
+    {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            crate::query::value::UNDEFINED_ENUM,
+        ))
+    }
+}
+
 /// Keeps a present query value verbatim, empty included, for a `[FromQuery] T[]`
 /// member: `ArrayModelBinder` binds `?sortBy=` as one empty element (then
 /// refused), where a scalar's `ConvertEmptyStringToNull` would make it `null`.
@@ -386,6 +412,39 @@ mod tests {
         assert_eq!(wire("order=1"), Some(SortOrder::Descending));
         assert_eq!(wire("order=7"), Some(SortOrder::from_json_value(7)));
         assert_eq!(wire("order=Nope"), None);
+    }
+
+    /// A NON-nullable wire enum refuses a number no member has, as
+    /// `EnumTypeModelBinder` does, quoting every value of the key; a defined
+    /// number, a name in any case and a comma list that ORs to a member bind.
+    #[test]
+    fn non_nullable_wire_enums_refuse_undefined_numbers() {
+        #[derive(Debug, serde::Deserialize)]
+        struct W {
+            #[serde(deserialize_with = "super::defined_enum")]
+            order: SortOrder,
+        }
+        impl crate::query::QueryParameters for W {
+            const COLLECTIONS: &'static [(&'static str, char)] = &[];
+        }
+        let bind = |q: &str| {
+            crate::query::Query::<W>::try_from_uri(&format!("/?{q}").parse().unwrap())
+                .map(|crate::query::Query(w)| w.order)
+        };
+        assert_eq!(bind("order=descending").ok(), Some(Descending));
+        assert_eq!(bind("order=%201%20").ok(), Some(Descending));
+        assert_eq!(bind("order=Ascending,Descending").ok(), Some(Descending));
+        for (query, complaint) in [
+            ("order=7", "The value '7' is invalid."),
+            ("order=-1&ORDER=0", "The value '-1,0' is invalid."),
+            ("order=Nope", "The value 'Nope' is not valid."),
+        ] {
+            assert_eq!(
+                bind(query).expect_err(query).to_string(),
+                format!("invalid query; order: {complaint}"),
+                "{query}"
+            );
+        }
     }
 
     #[derive(Debug, serde::Deserialize)]

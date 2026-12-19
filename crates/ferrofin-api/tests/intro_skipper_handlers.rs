@@ -1621,106 +1621,156 @@ async fn editor_and_rebuild_routes_validate_like_upstream() {
 }
 
 /// The plugin's `[Required]` and non-nullable query parameters go through the
-/// query binder, as Jellyfin's own routes' do (gl-2161): absent, the binder
-/// names the missing member; empty, a non-nullable one (`Guid itemId`,
-/// `AnalysisMode mode`, `bool eraseCache = false`) is refused before the
-/// action runs, so an empty `mode` erases nothing.
+/// query binder, as Jellyfin's own routes' do (gl-2161), which answers ASP.NET's
+/// `ValidationProblemDetails` naming every failing member (gl-2176): absent or
+/// blank, a required member is "required"; empty, a non-nullable value type
+/// (`Guid itemId`, `AnalysisMode mode`, `bool eraseCache = false`) is
+/// "invalid", refused before the action runs, so an empty `mode` erases
+/// nothing; a value that does not convert is "not valid". Each answer is
+/// Jellyfin 12.4's with Intro Skipper 12.0.8.0 (measured 2026-12-18), but for
+/// the `providerId` one, which Jellyfin answers 415 for a bodiless request.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // One table of every refused query, as measured.
 async fn required_and_non_nullable_query_members_reach_the_binder() {
     let (_seg, app) = state();
     let item = Uuid::from_u128(0x52);
     let segment = Uuid::from_u128(0x53);
     let editor = |query: &str| format!("/MediaSegmentsApi/{segment}{query}");
     let segment_body = r#"{"Type":"Intro","StartTicks":0,"EndTicks":10}"#;
-    for (method, uri, body, member, complaint) in [
+    let required = |name: &str| format!("The {name} field is required.");
+    let invalid = |value: &str| format!("The value '{value}' is invalid.");
+    let not_valid = |value: &str| format!("The value '{value}' is not valid.");
+    for (method, uri, body, errors) in [
         (
             "DELETE",
             editor(""),
             "",
-            "itemId",
-            "The itemId field is required.",
+            serde_json::json!({ "type": [required("type")], "itemId": [required("itemId")] }),
         ),
         (
             "DELETE",
             editor(&format!("?itemId={item}")),
             "",
-            "type",
-            "The type field is required.",
+            serde_json::json!({ "type": [required("type")] }),
         ),
         (
             "DELETE",
             editor("?itemId=&type=Intro"),
             "",
-            "itemId",
-            "The value '' is invalid.",
+            serde_json::json!({ "itemId": [invalid("")] }),
         ),
-        // Jellyfin's complaint about a blank `string` is "The type field is
-        // required."; the binder's wording is every route's (gl-1672).
         (
             "DELETE",
             editor(&format!("?itemId={item}&type=%20")),
             "",
-            "type",
-            "The value ' ' is invalid.",
+            serde_json::json!({ "type": [required("type")] }),
+        ),
+        (
+            "DELETE",
+            editor("?itemId=&type="),
+            "",
+            serde_json::json!({ "type": [required("type")], "itemId": [invalid("")] }),
+        ),
+        (
+            "DELETE",
+            editor("?itemId=garbage&type=%20"),
+            "",
+            serde_json::json!({ "type": [required("type")], "itemId": [not_valid("garbage")] }),
+        ),
+        (
+            "DELETE",
+            editor("?ITEMID=garbage&itemid=x"),
+            "",
+            serde_json::json!({ "type": [required("type")], "itemId": [not_valid("garbage,x")] }),
         ),
         (
             "POST",
             format!("/MediaSegmentsApi/{item}"),
             segment_body,
-            "providerId",
-            "The providerId field is required.",
+            serde_json::json!({ "providerId": [required("providerId")] }),
         ),
         (
             "POST",
-            "/Intros/EraseTimestamps?mode=".to_owned(),
+            "/Intros/EraseTimestamps?mode=&eraseCache=x&eraseTombstones=".to_owned(),
             "",
-            "mode",
-            "The value '' is invalid.",
+            serde_json::json!({
+                "mode": [invalid("")],
+                "eraseCache": [not_valid("x")],
+                "eraseTombstones": [invalid("")],
+            }),
         ),
         (
             "POST",
-            "/Intros/EraseTimestamps?eraseCache=".to_owned(),
+            "/Intros/EraseTimestamps?mode=Nope&eraseCache=%20".to_owned(),
             "",
-            "eraseCache",
-            "The value '' is invalid.",
+            serde_json::json!({ "mode": [not_valid("Nope")], "eraseCache": [invalid(" ")] }),
+        ),
+        // `EnumTypeModelBinder` refuses a number no `AnalysisMode` has (gl-2177),
+        // beside the other members' complaints, quoting every value of the key.
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=99&MODE=1&eraseCache=x".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("99,1")], "eraseCache": [not_valid("x")] }),
+        ),
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=5".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("5")] }),
         ),
         (
             "POST",
             "/Intros/RebuildDatabase?forceCleanOnBackupFailure=%20".to_owned(),
             "",
-            "forceCleanOnBackupFailure",
-            "The value ' ' is invalid.",
+            serde_json::json!({ "forceCleanOnBackupFailure": [invalid(" ")] }),
         ),
         (
             "POST",
             "/Intros/ExcludedTimestamps/Clear?eraseTombstones=".to_owned(),
             "",
-            "eraseTombstones",
-            "The value '' is invalid.",
+            serde_json::json!({ "eraseTombstones": [invalid("")] }),
         ),
         (
             "DELETE",
             format!("/Intros/Show/{item}/{segment}?eraseTombstones="),
             "",
-            "eraseTombstones",
-            "The value '' is invalid.",
+            serde_json::json!({ "eraseTombstones": [invalid("")] }),
         ),
         (
             "GET",
             format!("/Episode/{item}/Segments?includeSuppressed="),
             "",
-            "includeSuppressed",
-            "The value '' is invalid.",
+            serde_json::json!({ "includeSuppressed": [invalid("")] }),
         ),
     ] {
         let (status, answer) = send(app.clone(), method, &uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {answer}");
         assert_eq!(
-            answer,
-            format!("Failed to deserialize query string: {member}: {complaint}"),
+            ferrofin_api::test_support::query_problem_errors(&answer),
+            errors,
             "{method} {uri}"
         );
     }
+    // Byte for byte as Jellyfin writes it, but for the `traceId`: the
+    // members in model-state order (`type` before `itemId`), `'` escaped.
+    let (_, answer) = send(
+        app.clone(),
+        "DELETE",
+        &editor("?itemId=garbage&type=%20"),
+        "",
+    )
+    .await;
+    let (document, _) = answer.rsplit_once(r#","traceId":"#).expect(&answer);
+    assert_eq!(
+        document,
+        concat!(
+            r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","#,
+            r#""title":"One or more validation errors occurred.","status":400,"#,
+            r#""errors":{"type":["The type field is required."],"#,
+            r#""itemId":["The value \u0027garbage\u0027 is not valid."]}"#
+        )
+    );
     // A padded id binds, as `Guid.Parse` trims it: no such segment, `404`.
     let (status, answer) = send(
         app,

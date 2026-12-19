@@ -27,7 +27,7 @@ use ferrofin_model::dto::{
 };
 use ferrofin_model::session::{
     ClientCapabilities, GeneralCommand, MessageCommand, PlayMethod, PlayRequest,
-    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateRequest,
+    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateCommand, PlaystateRequest,
     SessionMessageType, SessionUserInfo, TranscodingInfo,
 };
 use ferrofin_traits::error::ServiceError;
@@ -2054,6 +2054,53 @@ async fn send_playstate_command_parses_path_enum() {
     assert_eq!(ps.seek_position_ticks, Some(5));
 }
 
+/// `[FromRoute, Required] PlaystateCommand command` binds as `EnumConverter`
+/// converts it, a name in any case or a defined number, and
+/// `EnumTypeModelBinder` refuses a number no member has (measured on Jellyfin
+/// 12.4: `stop` and `0` bind, `99` is "invalid", `Nope` "not valid").
+#[tokio::test]
+async fn the_playstate_route_command_binds_like_jellyfin() {
+    for (command, bound) in [
+        ("stop", PlaystateCommand::Stop),
+        ("0", PlaystateCommand::Stop),
+        ("%20playpause%20", PlaystateCommand::PlayPause),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().playstate.clone();
+        assert_eq!(sent.map(|p| p.command), Some(bound), "{uri}");
+    }
+    for (command, complaint) in [
+        ("99", r"The value \u002799\u0027 is invalid."),
+        ("Nope", r"The value \u0027Nope\u0027 is not valid."),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, body) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(&format!(r#""errors":{{"command":["{complaint}"]}}"#)),
+            "{uri}: {body}"
+        );
+        assert!(sessions.calls.lock().unwrap().playstate.is_none(), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn send_general_command_stamps_controlling_user() {
     let (sessions, user_data) = recording();
@@ -2073,6 +2120,52 @@ async fn send_general_command_stamps_controlling_user() {
         .clone()
         .expect("cmd");
     assert_eq!(cmd.controlling_user_id, USER_ID);
+}
+
+/// `[FromRoute, Required] GeneralCommandType command`: `EnumTypeModelBinder`
+/// refuses a number no member has before the action runs, in the model-state
+/// `400` (measured on Jellyfin 12.4, gl-2177); a defined number binds.
+#[tokio::test]
+async fn an_undefined_route_command_is_the_binders_400() {
+    for route in ["Command", "System"] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/99");
+        let (status, body) = send(
+            state(sessions.clone(), user_data.clone()),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        let (document, _) = body.rsplit_once(r#","traceId":"#).expect(&body);
+        assert_eq!(
+            document,
+            concat!(
+                r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","#,
+                r#""title":"One or more validation errors occurred.","status":400,"#,
+                r#""errors":{"command":["The value \u002799\u0027 is invalid."]}"#
+            ),
+            "{uri}"
+        );
+        assert!(sessions.calls.lock().unwrap().general_command.is_none());
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/19");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().general_command.clone();
+        assert_eq!(
+            sent.map(|c| c.name),
+            Some(ferrofin_model::session::GeneralCommandType::Mute),
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
