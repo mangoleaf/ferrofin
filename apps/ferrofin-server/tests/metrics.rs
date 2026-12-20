@@ -120,7 +120,7 @@ async fn metrics_enabled_serves_exposition() {
     assert_eq!(status, StatusCode::OK);
     for name in [
         "http_requests_received_total", // HTTP family (from the warm scrape)
-        "process_open_handles",         // process family
+        "process_cpu_count",            // process family (registered on every OS)
         "ferrofin_db_pool_connections", // sampler-fed gauge
     ] {
         assert!(
