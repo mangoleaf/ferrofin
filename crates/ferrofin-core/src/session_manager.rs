@@ -2511,9 +2511,14 @@ impl SessionManager for FerrofinSessionManager {
             .iter()
             .all(|u| u.user_id != user_id)
         {
-            session
-                .additional_users
-                .push(SessionUserInfo { user_id, user_name });
+            // `GetUserById(userId) ?? throw new ArgumentException(...)`: a user
+            // that does not exist is refused, never attached as a nameless guest.
+            let user_name = user_name
+                .ok_or_else(|| ServiceError::invalid_input("The requested user does not exist."))?;
+            session.additional_users.push(SessionUserInfo {
+                user_id,
+                user_name: Some(user_name),
+            });
         }
         Ok(())
     }

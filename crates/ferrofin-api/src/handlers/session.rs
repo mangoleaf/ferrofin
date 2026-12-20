@@ -36,7 +36,9 @@ use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query, RequiredRouteString, RouteParameter};
+use crate::extract::{
+    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+};
 use crate::handlers::items::effective_user_id;
 use crate::handlers::query_parse::{defined_enum, parse_csv_enums_lenient, parse_csv_uuids};
 use crate::handlers::session_ctx::current_session_id;
@@ -153,9 +155,12 @@ async fn display_content(
         arguments.insert("ItemName".to_owned(), name.clone());
     }
     let controlling_id = controlling_session_id(&state, &auth).await?;
+    // Upstream's `SendBrowseCommand` builds the command without a controlling
+    // user and `SendGeneralCommand` does not stamp one, so the client receives
+    // the nil id (unlike the `/Command` routes, whose controller sets it).
     let general = GeneralCommand {
         name: GeneralCommandType::DisplayContent,
-        controlling_user_id: auth.user_id(),
+        controlling_user_id: Uuid::nil(),
         arguments,
     };
     state
@@ -359,7 +364,10 @@ async fn send_full_general_command(
     path = "/Sessions/{sessionId}/Message",
     params(("sessionId" = String, Path, description = "The session id")),
     request_body = MessageCommand,
-    responses((status = 204, description = "Message sent")),
+    responses(
+        (status = 204, description = "Message sent"),
+        (status = 400, description = "A missing or blank message text")
+    ),
     tag = "ferrofin"
 )]
 async fn send_message_command(
@@ -367,9 +375,21 @@ async fn send_message_command(
     RequireAuth(auth): RequireAuth,
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     JsonBody(mut command): JsonBody<MessageCommand>,
-) -> Result<StatusCode, ApiError> {
-    // C# defaults a blank header to "Message from Server".
-    if command.header.as_deref().is_none_or(str::is_empty) {
+) -> Result<Response, ApiError> {
+    // `MessageCommand.Text` is `[Required(AllowEmptyStrings = false)]`: model
+    // validation refuses a missing, `null` or blank text before the action runs.
+    if command.text.trim().is_empty() {
+        return Ok(
+            ProblemDetails::member_validation("Text", "The Text field is required.")
+                .into_response(),
+        );
+    }
+    // C# defaults a header `string.IsNullOrWhiteSpace` matches to "Message from Server".
+    if command
+        .header
+        .as_deref()
+        .is_none_or(|h| h.trim().is_empty())
+    {
         command.header = Some("Message from Server".to_owned());
     }
     let controlling_id = controlling_session_id(&state, &auth).await?;
@@ -377,7 +397,7 @@ async fn send_message_command(
         .sessions
         .send_message_command(&controlling_id, &session_id, &command)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Sessions/{sessionId}/User/{userId}` — add a guest user to a session.
@@ -390,7 +410,10 @@ async fn send_message_command(
         ("sessionId" = String, Path, description = "The session id"),
         ("userId" = String, Path, description = "The user id")
     ),
-    responses((status = 204, description = "User added to session")),
+    responses(
+        (status = 204, description = "User added to session"),
+        (status = 400, description = "The user does not exist or is the session's own user")
+    ),
     tag = "ferrofin"
 )]
 async fn add_user_to_session(
