@@ -75,6 +75,17 @@ struct UserIdQuery {
     user_id: Option<Uuid>,
 }
 
+/// The `400` of a route whose item C# resolves with `GetItemById` and no
+/// empty-guid fallback: `LibraryManager.GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+pub(crate) fn reject_nil_item_id(item_id: Uuid) -> Result<(), ApiError> {
+    if item_id.is_nil() {
+        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+    }
+    Ok(())
+}
+
 /// Resolves the effective item for a user-data route: the empty guid maps to the
 /// user root folder (C# `itemId.IsEmpty() ? GetUserRootFolder() : …`), any other
 /// id to the addressed item. A missing item is reported as `None` so the caller
@@ -340,6 +351,7 @@ async fn delete_rating(
     params(("itemId" = String, Path, description = "The item id")),
     responses(
         (status = 200, description = "User data returned (UserItemDataDto)", body = UserItemDataDto),
+        (status = 400, description = "A nil item id"),
         (status = 403, description = "The user may not view this item user data"),
         (status = 404, description = "Item or user not found")
     ),
@@ -355,7 +367,9 @@ async fn get_item_user_data(
     // C# `AssertCanUpdateUser(User, user, true)`, before the item lookup.
     super::users::assert_can_update_user(&state, &auth, &user).await?;
     let user_uuid = user_uuid(&user)?;
-    // C# `GetItemById<BaseItem>` requires a real item (no empty-guid fallback).
+    // C# `GetItemById<BaseItem>` requires a real item (no empty-guid fallback):
+    // `GetItemById(Guid.Empty)` throws `ArgumentException`, a 400.
+    reject_nil_item_id(item_id)?;
     state
         .library
         .get_item_by_id_for_user(item_id, Some(&user))
@@ -379,6 +393,7 @@ async fn get_item_user_data(
     request_body = UpdateUserItemDataDto,
     responses(
         (status = 200, description = "User data updated (UserItemDataDto)", body = UserItemDataDto),
+        (status = 400, description = "A nil item id"),
         (status = 403, description = "The user may not update this item user data"),
         (status = 404, description = "Item or user not found")
     ),
@@ -395,6 +410,7 @@ async fn update_item_user_data(
     // C# `AssertCanUpdateUser(User, user, true)`, before the item lookup.
     super::users::assert_can_update_user(&state, &auth, &user).await?;
     let user_uuid = user_uuid(&user)?;
+    reject_nil_item_id(item_id)?;
     state
         .library
         .get_item_by_id_for_user(item_id, Some(&user))

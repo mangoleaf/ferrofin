@@ -1738,6 +1738,7 @@ async fn translate_parent_item(
     params(("itemId" = String, Path, description = "The item id")),
     responses(
         (status = 200, description = "Ancestors returned (Vec<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -1749,6 +1750,8 @@ async fn get_ancestors(
     Query(query): Query<AncestorsQuery>,
 ) -> Result<Json<Vec<BaseItemDto>>, ApiError> {
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
+    // `GetItemById(Guid.Empty)` throws `ArgumentException`, a 400.
+    super::user_library::reject_nil_item_id(item_id)?;
     require_visible_item(&state, item_id, user.as_deref()).await?;
     let mut chain = state
         .library

@@ -1776,18 +1776,39 @@ async fn mark_unplayed_returns_dto() {
     assert_eq!(user_data.unplayed.lock().unwrap().as_slice(), &[USER_ID]);
 }
 
+/// The played routes answer a missing item with a `404` and the nil id with a
+/// `400`, the contract form and the legacy one, marking nothing: `GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xDEAD), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn mark_played_missing_item_is_404() {
-    let (sessions, user_data) = recording();
-    let missing = Uuid::from_u128(0xDEAD);
-    let (status, _) = send(
-        state(sessions, user_data),
-        "POST",
-        &format!("/UserPlayedItems/{missing}"),
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+async fn mark_played_unresolved_item(#[case] item_id: Uuid, #[case] expected: StatusCode) {
+    for method in ["POST", "DELETE"] {
+        for uri in [
+            format!("/UserPlayedItems/{item_id}"),
+            format!("/Users/{USER_ID}/PlayedItems/{item_id}"),
+        ] {
+            let (sessions, user_data) = recording();
+            let (status, _) = send(
+                state(sessions, user_data.clone()),
+                method,
+                &uri,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(status, expected, "{method} {uri}");
+            assert!(
+                user_data.played.lock().unwrap().is_empty(),
+                "{method} {uri}"
+            );
+            assert!(
+                user_data.unplayed.lock().unwrap().is_empty(),
+                "{method} {uri}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
