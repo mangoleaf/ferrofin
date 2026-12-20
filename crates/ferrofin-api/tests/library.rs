@@ -167,6 +167,14 @@ impl LibraryManager for RecordingLibrary {
                         })
                     })
             })
+            .filter(|it| {
+                query.has_tvdb_id.is_none_or(|wanted| {
+                    it.provider_ids
+                        .iter()
+                        .any(|(pk, pv)| pk.eq_ignore_ascii_case("Tvdb") && !pv.is_empty())
+                        == wanted
+                })
+            })
             .map(|it| it.entity.clone())
             .collect())
     }
@@ -298,8 +306,9 @@ impl LibraryMonitor for RecordingMonitor {
     }
 }
 
-/// The seeded catalogue used by the selection tests: two series (one TVDB id),
-/// two movies (one IMDb + TMDb id, one only TMDb).
+/// The seeded catalogue used by the selection tests: three series (two with a
+/// TVDB id, one with only a TMDb id), two movies (one IMDb + TMDb id, one only
+/// TMDb).
 fn seeded_items() -> Vec<SeededItem> {
     vec![
         SeededItem {
@@ -309,6 +318,10 @@ fn seeded_items() -> Vec<SeededItem> {
         SeededItem {
             entity: item("Series", "/tv/Other Show"),
             provider_ids: vec![("Tvdb", "999")],
+        },
+        SeededItem {
+            entity: item("Series", "/tv/Unidentified"),
+            provider_ids: vec![("Tmdb", "1399")],
         },
         SeededItem {
             entity: item("Movie", "/movies/Heat"),
@@ -386,13 +399,14 @@ async fn series_added_uses_the_same_handler() {
     assert_eq!(reported(&monitor), vec!["/tv/The Wire".to_owned()]);
 }
 
+/// `string.Equals(tvdbId, i.GetProviderId(Tvdb))` with no `tvdbId`: the null
+/// equals the null of every series without a TVDB id, so those are reported.
 #[tokio::test]
-async fn series_updated_without_tvdb_reports_nothing() {
+async fn series_updated_without_tvdb_reports_the_series_without_one() {
     let (router, monitor) = router_with(seeded_items());
     let status = post(router, "/Library/Series/Updated", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let found = reported(&monitor);
-    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(reported(&monitor), vec!["/tv/Unidentified".to_owned()]);
 }
 
 #[tokio::test]
@@ -499,13 +513,21 @@ async fn media_updated_empty_batch_is_noop() {
 }
 
 #[tokio::test]
-async fn series_updated_empty_tvdb_reports_nothing() {
-    // An empty (but present) `tvdbId` is treated as "no id" — no series match.
-    let (router, monitor) = router_with(seeded_items());
-    let status = post(router, "/Library/Series/Updated?tvdbId=", None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let found = reported(&monitor);
-    assert!(found.is_empty(), "{found:?}");
+async fn series_updated_blank_tvdb_is_no_tvdb() {
+    // An empty or blank `tvdbId` binds as `null` (`ConvertEmptyStringToNull`).
+    for uri in [
+        "/Library/Series/Updated?tvdbId=",
+        "/Library/Series/Updated?tvdbId=%20",
+    ] {
+        let (router, monitor) = router_with(seeded_items());
+        let status = post(router, uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        assert_eq!(
+            reported(&monitor),
+            vec!["/tv/Unidentified".to_owned()],
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]

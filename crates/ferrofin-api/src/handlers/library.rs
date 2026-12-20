@@ -763,9 +763,11 @@ async fn paths_by_provider_id(
 /// `POST /Library/Series/Added` / `Updated` — report changed series files.
 ///
 /// Port of `LibraryController.PostUpdatedSeries`: reports the path of every
-/// `Series` whose TVDB id equals `tvdbId`. With no `tvdbId` no series match, so
-/// nothing is reported — the same faithful no-op the C# `Where` yields. Always
-/// `204`.
+/// `Series` whose TVDB id equals `tvdbId`. The C# `Where` compares with
+/// `string.Equals(tvdbId, i.GetProviderId(Tvdb), OrdinalIgnoreCase)`, so with
+/// no `tvdbId` (absent or blank, both bound as `null`) the `null` equals the
+/// `null` `GetProviderId` returns for a series without a TVDB id, and every
+/// such series is reported. Always `204`.
 #[utoipa::path(
     post,
     path = "/Library/Series/Updated",
@@ -778,16 +780,26 @@ async fn post_updated_series(
     RequireAuth(_auth): RequireAuth,
     Query(query): Query<SeriesUpdatedQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    if let Some(tvdb_id) = query.tvdb_id.as_deref().filter(|v| !v.is_empty()) {
-        let paths = paths_by_provider_id(
+    let paths = if let Some(tvdb_id) = query.tvdb_id.as_deref() {
+        paths_by_provider_id(
             &state,
             BaseItemKind::Series,
             MetadataProvider::Tvdb,
             tvdb_id,
         )
-        .await?;
-        report_paths(&state, paths).await?;
-    }
+        .await?
+    } else {
+        let items = state
+            .library
+            .get_item_list(&InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Series],
+                has_tvdb_id: Some(false),
+                ..InternalItemsQuery::default()
+            })
+            .await?;
+        items.into_iter().filter_map(|i| i.path).collect()
+    };
+    report_paths(&state, paths).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
