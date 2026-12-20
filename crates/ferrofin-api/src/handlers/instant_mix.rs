@@ -154,6 +154,8 @@ async fn instant_mix_from_item(
     require_kind: Option<ferrofin_model::data::BaseItemKind>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let user = resolve_user_opt(state, auth, query.user_id).await?;
+    // `GetItemById<T>(itemId, user)` throws for `Guid.Empty`: a 400, not a 404.
+    super::user_library::reject_nil_item_id(item_id)?;
     let entity = state
         .library
         .get_item_by_id_for_user(item_id, user.as_deref())
@@ -180,6 +182,7 @@ async fn instant_mix_from_item(
     params(("itemId" = String, Path, description = "The seed song id")),
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -200,6 +203,7 @@ async fn from_song(
     params(("itemId" = String, Path, description = "The seed album id")),
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -220,6 +224,7 @@ async fn from_album(
     params(("itemId" = String, Path, description = "The seed playlist id")),
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Playlist not found (or the id is not a playlist)")
     ),
     tag = "ferrofin"
@@ -247,6 +252,7 @@ async fn from_playlist(
     params(("itemId" = String, Path, description = "The seed artist id")),
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -267,6 +273,7 @@ async fn from_artist(
     params(("itemId" = String, Path, description = "The seed item id")),
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -320,6 +327,7 @@ async fn from_music_genre_name(
     path = "/Artists/InstantMix",
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -342,6 +350,7 @@ async fn from_artist_by_id(
     path = "/MusicGenres/InstantMix",
     responses(
         (status = 200, description = "Instant playlist returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
