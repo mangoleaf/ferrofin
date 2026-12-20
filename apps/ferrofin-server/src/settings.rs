@@ -681,7 +681,7 @@ pub static SETTINGS: &[SettingSpec] = &[
                 note: "Clients pick by screen; Wholphin and the Jellyfin Android and Android \
                        TV apps take 640, so they fetch 4 times the tiles of 320 (see 640). One \
                        ffmpeg pass per video makes both sizes (one per size when trickplay uses \
-                       a VAAPI or QSV GPU), at the disk cost of both.",
+                       a VAAPI, QSV or VideoToolbox GPU), at the disk cost of both.",
             },
         ],
         store: SettingStore::ServerConfiguration(ConfigurationField {
