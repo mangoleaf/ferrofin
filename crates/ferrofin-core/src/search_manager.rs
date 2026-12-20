@@ -374,6 +374,20 @@ impl FerrofinSearchManager {
     }
 }
 
+/// Whether v12.4 `SqlSearchProvider.SearchAsync` returns no candidate for
+/// `term` before querying (`SqlSearchProvider.cs:89-99`): a non-blank term that
+/// is empty once trimmed and stripped of its diacritics, or once cleaned. A
+/// blank one is refused before that (`ThrowIfNullOrWhiteSpace`) and is left to
+/// the caller.
+fn finds_no_candidate(term: &str) -> bool {
+    let trimmed = term.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw = ferrofin_util::string_extensions::remove_diacritics(trimmed);
+    raw.is_empty() || crate::text_util::get_clean_value(&raw).is_empty()
+}
+
 /// The relevance score of `name` against the search `term` (both compared
 /// case-insensitively), or `None` when the name does not match at all.
 fn score(name: &str, term: &str) -> Option<f32> {
@@ -654,6 +668,14 @@ impl SearchManager for FerrofinSearchManager {
         &self,
         query: &SearchQuery,
     ) -> Result<QueryResult<SearchHint>, ServiceError> {
+        // v12.4 `SqlSearchProvider.SearchAsync` finds no candidate for a term
+        // that is empty once trimmed and stripped of its diacritics, or once
+        // cleaned (punctuation only: "!!!", "-"), and `GetSearchHintsAsync`
+        // then answers `new QueryResult<SearchHintInfo>()`. The repository's
+        // `CleanName LIKE '%%'` would match every row instead.
+        if finds_no_candidate(&query.search_term) {
+            return Ok(QueryResult::new(None, Some(0), Vec::new()));
+        }
         // The repository already returned the rows in relevance order, capped at
         // `limit`. C# `SearchEngine.GetSearchHints` counts *that* window (its
         // `TotalRecordCount` is the size of the ranked page, not of the whole
@@ -926,6 +948,34 @@ mod tests {
         seed(season, vec![(ImageType::Thumb, "/img/season-thumb.jpg")]).await;
         seed(episode, vec![(ImageType::Primary, "/img/episode.jpg")]).await;
         [series, season, episode, movie, channel]
+    }
+
+    /// A term that cleans to nothing (`SqlSearchProvider.cs:95-99`) finds no
+    /// candidate, so the search answers an empty result instead of every row.
+    #[tokio::test]
+    async fn a_term_that_cleans_to_nothing_finds_nothing() {
+        let db = test_db().await;
+        seed_hint_artwork(&db).await;
+        let mgr = manager(&db).with_image_processor(Arc::new(FakeImages));
+        for term in ["!!!", "-", " . ", "?!"] {
+            let result = mgr
+                .get_search_hints(&SearchQuery {
+                    search_term: term.to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("hints");
+            assert!(result.items.is_empty(), "{term:?}: {:?}", result.items);
+            assert_eq!(result.total_record_count, 0, "{term:?}");
+        }
+        let pilot = mgr
+            .get_search_hints(&SearchQuery {
+                search_term: "pilot".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("hints");
+        assert!(pilot.total_record_count > 0, "{:?}", pilot.items);
     }
 
     /// `SearchController.GetSearchHintResult`: a hint carries its Primary tag
