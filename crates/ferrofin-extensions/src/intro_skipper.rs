@@ -6294,6 +6294,49 @@ mod tests {
         previews
     }
 
+    /// Erasing Preview reopens the Credits of the episodes whose preview came
+    /// from the credits (12.0's `DeleteSegmentsByModeAsync`): the next pass
+    /// detects their credits again and derives the preview from that result,
+    /// not from the credits rows the erase left, here made wrong on purpose.
+    #[tokio::test]
+    async fn erasing_preview_detects_the_credits_again() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let first = derived_season(&h).await;
+        assert_eq!(first.len(), 2);
+        let credits = h
+            .actions
+            .segments(EP_A)
+            .await
+            .expect("tier")
+            .into_iter()
+            .find(|s| s.mode == WireMode::Credits)
+            .expect("credits");
+        let wrong = StoredSegment {
+            end: credits.end - 30.0,
+            ..credits.clone()
+        };
+        h.actions
+            .replace_automatic(
+                EP_A,
+                WireMode::Credits,
+                &[wrong],
+                None,
+                &credits.config_hash,
+            )
+            .await
+            .expect("wrong credits");
+
+        h.actions
+            .delete_mode(WireMode::Preview, true)
+            .await
+            .expect("erase");
+        h.task
+            .execute(&TaskProgress::default())
+            .await
+            .expect("rerun");
+        assert_eq!(derived_previews(&h).await, first);
+    }
+
     /// `TestSeasonReanalysis`'s cases of `fe9ada2` (PR 1112): a season that
     /// stops deriving previews loses them on the next pass, with `ScanPreview`
     /// on (its Preview pass analyses those episodes again) and off (no mode

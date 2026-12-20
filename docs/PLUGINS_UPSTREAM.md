@@ -511,9 +511,10 @@ compare with.
     `PreviewCreditsToken`, `PreviewAnchorToken` and
     `PreviewDerivedMinimumToken`, so those seasons analyse Credits and Preview
     once more. A keyframe card candidate is cut at a preview chapter in every
-    season (`KeepCardCreditsBeforePreview`). Erasing Preview does not reopen
-    Credits as 12.0's `DeleteSegmentsByModeAsync` does: the Preview-mode derive
-    makes the preview again.
+    season (`KeepCardCreditsBeforePreview`). Erasing Preview also drops the
+    Credits records of the episodes holding a derived preview, a kept
+    tombstone included (12.0's `DeleteSegmentsByModeAsync`), so the next pass
+    detects their credits again and derives the preview from that result.
   - `KeepExistingAnalysis` (`c92605a` PR 1197, which replaced `0a64133` PR
     1195's `DisableAutomaticHashValidation`, `UpdateHashesOnce` and
     `UpdateHashesRequestId` before any release, so none of the three exists
