@@ -3291,6 +3291,47 @@ mod tests {
         assert_eq!(fake.runs().len() - scans.len(), probes, "{:?}", fake.runs());
     }
 
+    /// VideoToolbox configured on macOS, the interval probe decodes with
+    /// `-hwaccel videotoolbox`, while the server's ffmpeg lists that hwaccel
+    /// (`HardwareGate_AsksForTheHwaccelTheMethodUses`); without it the probe
+    /// stays in software, decided before the file is probed.
+    #[cfg(target_os = "macos")]
+    #[rstest::rstest]
+    #[case::supported(&["videotoolbox"], true, 1)]
+    #[case::unsupported(&["cuda", "vaapi", "d3d11va", "qsv", "amf"], false, 0)]
+    #[tokio::test]
+    async fn videotoolbox_scans_follow_the_servers_hwaccel(
+        #[case] hwaccels: &'static [&'static str],
+        #[case] hardware: bool,
+        #[case] probes: usize,
+    ) {
+        let gates = Gates {
+            encoding: Some(ferrofin_model::configuration::EncodingOptions {
+                hardware_acceleration_type:
+                    ferrofin_model::entities::HardwareAccelerationType::videotoolbox,
+                hardware_decoding_codecs: vec!["h264".to_owned()],
+                ..ferrofin_model::configuration::EncodingOptions::default()
+            }),
+            hwaccels,
+            transcoding: false,
+        };
+        let fake = FakeScript::new(gates, &probe_log("h264", "yuv420p"), ("", 0), "");
+        let options = ProcessOptions::new("Idle", 0, DEFAULT_SCAN_TIMEOUT_SECONDS)
+            .with_hardware_decoding(true);
+        scan(&fake.ffmpeg, "intervals", options).await;
+        let scans = fake.scans();
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert_eq!(
+            scans[0].starts_with(
+                "-hide_banner -threads 0 -loglevel info -hwaccel videotoolbox -xerror -ss 5 "
+            ),
+            hardware,
+            "{scans:?}"
+        );
+        assert!(hardware || !scans[0].contains("-hwaccel"), "{scans:?}");
+        assert_eq!(fake.runs().len() - scans.len(), probes, "{:?}", fake.runs());
+    }
+
     /// Every scan `Scans_DecodeOnHardwareOnlyWhereItApplies` names that reads
     /// the video stream, of `path`: two interval probes, a recap black-frame
     /// scan, the keyframe page scan and the keyframe time scan.

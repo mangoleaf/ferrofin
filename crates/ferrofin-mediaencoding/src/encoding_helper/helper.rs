@@ -7,10 +7,10 @@
 //!
 //! It also holds the hardware encoders' bitrate and encoder-parameter arms.
 //! The rest of the hardware-acceleration half (device setup, decoder and
-//! encoder selection, the NVENC, QSV and VAAPI filter chains, and tonemapping)
-//! lives in [`hw`](super::hw). `CanStreamCopyVideo`'s check that ffmpeg can strip a
-//! copy's dynamic HDR metadata asks this helper's `EncoderCapabilities` (see
-//! `can_stream_copy_video`).
+//! encoder selection, the NVENC, QSV, VAAPI and Apple filter chains, and
+//! tonemapping) lives in [`hw`](super::hw). `CanStreamCopyVideo`'s check that
+//! ffmpeg can strip a copy's dynamic HDR metadata asks this helper's
+//! `EncoderCapabilities` (see `can_stream_copy_video`).
 //!
 //! There is **no parity oracle in this test project** — the upstream
 //! `EncodingHelper` xUnit tests live in the out-of-scope `Jellyfin.Controller`
@@ -342,11 +342,12 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// Port of `GetVideoBitrateParam`: the `libx264`/`libx265` (`-maxrate`/
     /// `-bufsize`) and `libsvtav1` (`-b:v`/`-bufsize`) arms, plus the generic
     /// fallback every encoder with no arm of its own takes — NVENC among them —
-    /// and the QSV and VAAPI arms. `-mbbrc` is not here: v12.2 moved it into
-    /// `GetEncoderParam`. AMF and VideoToolbox are not supported. The VAAPI
-    /// arm reads the driver from `capabilities`, which must be the planner's
-    /// per-job probe (see [`Self::video_quality_param_with`]): this helper's
-    /// own capabilities never carry the driver, so they always read as VBR.
+    /// and the QSV, VAAPI and VideoToolbox arms. `-mbbrc` is not here: v12.2
+    /// moved it into `GetEncoderParam`. AMF is not supported. The VAAPI arm
+    /// reads the driver from `capabilities`, which must be the planner's
+    /// per-job probe (see
+    /// [`Self::video_quality_param_with`]): this helper's own capabilities
+    /// never carry the driver, so they always read as VBR.
     /// Returns empty when no output bitrate is set.
     #[must_use]
     pub fn video_bitrate_param(
@@ -415,6 +416,12 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
             return format!(
                 " -rc_mode {rc_mode} -b:v {bitrate} -maxrate {bitrate} -bufsize {bufsize}"
             );
+        }
+
+        if eq_any(video_codec, &["h264_videotoolbox", "hevc_videotoolbox"]) {
+            // `-maxrate` and `-bufsize` can slow the encoder down, or hang it
+            // when the value is very high.
+            return format!(" -b:v {bitrate} -qmin -1 -qmax -1");
         }
 
         // The generic fallback every encoder with no arm of its own takes —
@@ -956,9 +963,13 @@ fn normalize_output_profile(
     {
         "main".clone_into(&mut profile);
     }
-    // Neither libx264 nor the h264 hardware encoders support Constrained
-    // Baseline — force plain Baseline. (`h264_vaapi` is the exception and goes
-    // the other way; that arm lands with its phase.)
+    // `h264_vaapi` has no plain Baseline, so it gets the compatible
+    // Constrained Baseline instead.
+    if video_encoder.eq_ignore_ascii_case("h264_vaapi") && profile.contains("baseline") {
+        "constrained_baseline".clone_into(&mut profile);
+    }
+    // Neither libx264 nor the other h264 hardware encoders support Constrained
+    // Baseline — force plain Baseline.
     if eq_any(
         video_encoder,
         &["libx264", "h264_qsv", "h264_nvenc", "h264_rkmpp"],
@@ -982,6 +993,15 @@ fn normalize_output_profile(
     ) && profile.contains("high")
     {
         "high".clone_into(&mut profile);
+    }
+    // `h264_videotoolbox` takes both constrained profiles, under ffmpeg's names.
+    if video_encoder.eq_ignore_ascii_case("h264_videotoolbox") {
+        if profile.contains("constrainedbaseline") {
+            "constrained_baseline".clone_into(&mut profile);
+        }
+        if profile.contains("constrainedhigh") {
+            "constrained_high".clone_into(&mut profile);
+        }
     }
 
     profile
@@ -1086,8 +1106,8 @@ fn codec_specific_quality_args(
 }
 
 /// Builds the encoder's preset/quality argument. Port of `GetEncoderParam`:
-/// the libx264/libx265, libsvtav1, VAAPI, QSV and NVENC arms. AMF has no arm,
-/// as it is out of scope (CLAUDE.md, "Current scope").
+/// the libx264/libx265, libsvtav1, VAAPI, QSV, NVENC and VideoToolbox arms.
+/// AMF has no arm, as it is out of scope (CLAUDE.md, "Current scope").
 ///
 /// `vaapi_intel_ihd` is `IMediaEncoder.IsVaapiDeviceInteliHD`, which gates
 /// the VAAPI arm.
@@ -1205,6 +1225,16 @@ fn encoder_param(
         if !video_encoder.eq_ignore_ascii_case("h264_nvenc") {
             param.push_str(" -spatial-aq 1 -aq-strength 15");
         }
+    } else if eq_any(video_encoder, &["h264_videotoolbox", "hevc_videotoolbox"]) {
+        // The four slowest presets favour quality, every other one speed.
+        let prio_speed = match encoder_preset {
+            EncoderPreset::veryslow
+            | EncoderPreset::slower
+            | EncoderPreset::slow
+            | EncoderPreset::medium => " -prio_speed 0",
+            _ => " -prio_speed 1",
+        };
+        param.push_str(prio_speed);
     }
 
     param
@@ -2826,6 +2856,21 @@ mod tests {
         );
     }
 
+    /// `GetVideoBitrateParam`'s VideoToolbox arm: the target bitrate with the
+    /// quantiser bounds lifted, and no `-maxrate`/`-bufsize`, which upstream
+    /// found can slow the encoder down or hang it at high values.
+    #[rstest]
+    #[case::h264("h264_videotoolbox")]
+    #[case::hevc("hevc_videotoolbox")]
+    fn video_bitrate_param_videotoolbox_sets_the_bitrate_and_no_buffer(#[case] encoder: &str) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_bitrate = Some(3_000_000);
+        assert_eq!(
+            bitrate_param(&state, encoder),
+            " -b:v 3000000 -qmin -1 -qmax -1"
+        );
+    }
+
     #[test]
     fn the_h264_qsv_bitrate_floor_is_in_bits_not_kilobits() {
         // Upstream's comment says "Bit rate under 1000k is not allowed in
@@ -2955,6 +3000,44 @@ mod tests {
             assert!(param.contains(expected), "{encoder}: {param}");
             // No `-crf`: that is a libx264/libx265 argument and NVENC rejects it.
             assert!(!param.contains("-crf"), "{encoder}: {param}");
+        }
+    }
+
+    /// `GetEncoderParam`'s VideoToolbox arm: the four slowest presets favour
+    /// quality (`-prio_speed 0`); every other one, `auto` included, speed.
+    #[rstest]
+    #[case(EncoderPreset::veryslow, "0")]
+    #[case(EncoderPreset::slower, "0")]
+    #[case(EncoderPreset::slow, "0")]
+    #[case(EncoderPreset::medium, "0")]
+    #[case(EncoderPreset::fast, "1")]
+    #[case(EncoderPreset::faster, "1")]
+    #[case(EncoderPreset::veryfast, "1")]
+    #[case(EncoderPreset::superfast, "1")]
+    #[case(EncoderPreset::ultrafast, "1")]
+    #[case(EncoderPreset::placebo, "1")]
+    #[case(EncoderPreset::auto, "1")]
+    fn video_quality_param_maps_the_preset_to_videotoolbox_prio_speed(
+        #[case] preset: EncoderPreset,
+        #[case] prio_speed: &str,
+    ) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        let mut opts = default_encoding_options(0);
+        opts.encoder_preset = preset;
+        for encoder in ["h264_videotoolbox", "hevc_videotoolbox"] {
+            let param =
+                helper(vec![]).video_quality_param(&state, encoder, &opts, EncoderPreset::veryfast);
+            assert_eq!(
+                argument_value(&param, "-prio_speed"),
+                Some(prio_speed),
+                "{encoder}: {param}"
+            );
+            // Neither libx264's preset and CRF nor any other encoder's knobs.
+            assert!(
+                !param.contains("-crf") && !param.contains("-preset"),
+                "{encoder}: {param}"
+            );
         }
     }
 
@@ -3165,6 +3248,58 @@ mod tests {
         assert!(param.contains(expected), "{encoder}/{requested}: {param}");
     }
 
+    /// `h264_vaapi` has no plain Baseline profile, so upstream asks it for the
+    /// compatible Constrained Baseline instead, whichever of the two was
+    /// requested.
+    #[rstest]
+    #[case("baseline")]
+    #[case("constrainedbaseline")]
+    fn video_quality_param_gives_h264_vaapi_constrained_baseline(#[case] requested: &str) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        state.base_request.profile = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param = helper(vec![]).video_quality_param(
+            &state,
+            "h264_vaapi",
+            &opts,
+            EncoderPreset::veryfast,
+        );
+        assert_eq!(
+            argument_value(&param, "-profile:v:0"),
+            Some("constrained_baseline"),
+            "{requested}: {param}"
+        );
+    }
+
+    /// `h264_videotoolbox` takes the constrained profiles under ffmpeg's own
+    /// names, so upstream renames them for it instead of collapsing them.
+    #[rstest]
+    #[case("constrainedbaseline", "constrained_baseline")]
+    #[case("constrainedhigh", "constrained_high")]
+    #[case("baseline", "baseline")]
+    #[case("high", "high")]
+    fn video_quality_param_names_the_constrained_h264_profiles_for_videotoolbox(
+        #[case] requested: &str,
+        #[case] expected: &str,
+    ) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        state.base_request.profile = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param = helper(vec![]).video_quality_param(
+            &state,
+            "h264_videotoolbox",
+            &opts,
+            EncoderPreset::veryfast,
+        );
+        assert_eq!(
+            argument_value(&param, "-profile:v:0"),
+            Some(expected),
+            "{requested}: {param}"
+        );
+    }
+
     #[test]
     fn video_quality_param_gives_av1_nvenc_no_profile_at_all() {
         // `av1_nvenc` has no profile option, so naming one is an ffmpeg error
@@ -3267,9 +3402,15 @@ mod tests {
     /// The value of `param`'s `-level`, asserting there is at most one: an
     /// encoder's own arm must not also fall through to the generic one.
     fn level_arg(param: &str) -> Option<&str> {
-        let mut parts = param.split(" -level ");
+        argument_value(param, "-level")
+    }
+
+    /// The value after `flag` in `param`, asserting `flag` appears at most once.
+    fn argument_value<'a>(param: &'a str, flag: &str) -> Option<&'a str> {
+        let separator = format!(" {flag} ");
+        let mut parts = param.split(separator.as_str());
         let value = parts.nth(1).and_then(|rest| rest.split_whitespace().next());
-        assert!(parts.next().is_none(), "more than one -level: {param}");
+        assert!(parts.next().is_none(), "more than one {flag}: {param}");
         value
     }
 
@@ -3996,6 +4137,19 @@ mod tests {
     // Any other encoder gets both.
     #[case(
         "mpeg4",
+        Some(25.0),
+        false,
+        " -force_key_frames:0 expr:gte(t,n_forced*3) -g:v:0 75 -keyint_min:v:0 75"
+    )]
+    // VideoToolbox's encoders are in neither list, so they get both too.
+    #[case(
+        "h264_videotoolbox",
+        Some(25.0),
+        false,
+        " -force_key_frames:0 expr:gte(t,n_forced*3) -g:v:0 75 -keyint_min:v:0 75"
+    )]
+    #[case(
+        "hevc_videotoolbox",
         Some(25.0),
         false,
         " -force_key_frames:0 expr:gte(t,n_forced*3) -g:v:0 75 -keyint_min:v:0 75"

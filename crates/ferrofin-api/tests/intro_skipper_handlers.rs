@@ -1706,6 +1706,20 @@ async fn required_and_non_nullable_query_members_reach_the_binder() {
             "",
             serde_json::json!({ "mode": [not_valid("Nope")], "eraseCache": [invalid(" ")] }),
         ),
+        // `EnumTypeModelBinder` refuses a number no `AnalysisMode` has (gl-2177),
+        // beside the other members' complaints, quoting every value of the key.
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=99&MODE=1&eraseCache=x".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("99,1")], "eraseCache": [not_valid("x")] }),
+        ),
+        (
+            "POST",
+            "/Intros/EraseTimestamps?mode=5".to_owned(),
+            "",
+            serde_json::json!({ "mode": [invalid("5")] }),
+        ),
         (
             "POST",
             "/Intros/RebuildDatabase?forceCleanOnBackupFailure=%20".to_owned(),

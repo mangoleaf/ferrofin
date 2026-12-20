@@ -119,17 +119,24 @@ async fn tracks_requests_and_satisfies_parity_name_set() {
     );
 
     // Every name the crate declares renders (the dashboard lint test trusts
-    // this list).
+    // this list); the /proc family only on Linux, where it is registered.
     for name in ferrofin_metrics::METRIC_NAMES {
+        if skipped_off_linux(name) {
+            continue;
+        }
         assert!(
             out.lines().any(|l| l.starts_with(name)),
             "declared metric `{name}` is absent from the exposition:\n{out}"
         );
     }
 
-    // Parity name-set gate: every portable Jellyfin metric name renders here.
+    // Parity name-set gate: every portable Jellyfin metric name renders here
+    // (the /proc family only on Linux).
     // (dotnet_* / prometheus_net_* families are honest divergences — excluded.)
     for name in PORTABLE_JELLYFIN_METRICS {
+        if skipped_off_linux(name) {
+            continue;
+        }
         assert!(
             out.contains(name),
             "portable Jellyfin metric `{name}` is absent from Ferrofin's exposition:\n{out}"
@@ -215,6 +222,22 @@ const EXPECTED_HTTP_SERIES: &[&str] = &[
     r#"http_requests_received_total{action="",code="405",controller="",endpoint="/Items/{itemId}",method="_OTHER",page=""} 1"#,
     r#"http_requests_received_total{action="GetItem",code="200",controller="Items",endpoint="Items/{itemId}",method="GET",page=""} 1"#,
 ];
+
+/// The `process_*` metrics read from `/proc`, registered on Linux only.
+const LINUX_ONLY_METRICS: &[&str] = &[
+    "process_cpu_seconds_total",
+    "process_start_time_seconds",
+    "process_open_handles",
+    "process_working_set_bytes",
+    "process_virtual_memory_bytes",
+    "process_private_memory_bytes",
+    "process_num_threads",
+];
+
+/// Whether `name` is left out of this platform's exposition.
+fn skipped_off_linux(name: &str) -> bool {
+    !cfg!(target_os = "linux") && LINUX_ONLY_METRICS.contains(&name)
+}
 
 /// The Jellyfin (prometheus-net) metric names whose concept exists in Rust and
 /// that Ferrofin therefore ports 1:1. Kept in sync with

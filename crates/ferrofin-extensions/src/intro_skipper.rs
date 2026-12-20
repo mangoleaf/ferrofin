@@ -851,9 +851,12 @@ pub struct IntroSkipperConfig {
     pub scan_timeout_seconds: i32,
     /// Decode H.264 and HEVC for the keyframe scan, the recap black-frame
     /// scan and the black interval probe on the hardware the server's
-    /// playback uses (NVENC, VAAPI or QSV), in software while a session
-    /// transcodes video (`12.0`, `3050644`). In no hash: the scans measure
-    /// the same either way.
+    /// playback uses (NVENC, VAAPI, QSV or VideoToolbox), in software while a
+    /// session transcodes video (`12.0`, `3050644`). In no hash: in those
+    /// formats, under VAAPI and D3D11VA, the scans matched software's, apart
+    /// from the differences upstream accepts. QSV on Windows and VideoToolbox
+    /// were not compared, so their rows share software's hash on upstream's
+    /// untested assumption that they match too.
     pub use_hardware_decoding: bool,
     /// Probe the audio-stream duration for credits fingerprinting.
     pub probe_audio_duration: bool,

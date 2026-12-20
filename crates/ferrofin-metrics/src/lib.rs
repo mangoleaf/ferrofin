@@ -36,7 +36,9 @@ pub use labels::RouteLabels;
 
 /// Every metric name this crate's own instruments expose (the `http_*` and
 /// `process_*` parity families plus `ferrofin_tokio_*`), for the dashboard
-/// lint test. The integration test asserts each one renders.
+/// lint test. The integration test asserts each one renders: all of them on
+/// Linux, and elsewhere all but the `process_*` metrics that read `/proc`,
+/// which only Linux registers (`process_cpu_count` registers everywhere).
 pub const METRIC_NAMES: &[&str] = &[
     "http_requests_received_total",
     "http_requests_in_progress",

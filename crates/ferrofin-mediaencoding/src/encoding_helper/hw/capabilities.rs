@@ -297,12 +297,9 @@ impl FfmpegCapabilities {
     /// below `_minKernelVersionAmdVkFmtModifier` (so: no Vulkan interop) — the
     /// same two outcomes `None` produces.
     ///
-    /// **On macOS it is a real divergence.** .NET does not parse a release
-    /// string there at all; `Environment.OSVersion.OSX.cs` asks Objective-C for
-    /// the product version. Ferrofin reports `None` on macOS today, so the
-    /// VideoToolbox H.264 Hi10P gate (`>= 14.6`) never opens and Hi10P falls
-    /// back to software decoding. Closing that is a named work item of
-    /// the hardware-transcoding roadmap phase 6 (VideoToolbox).
+    /// **On macOS it is the product version** (`14.6`), not the Darwin kernel
+    /// release. .NET asks Objective-C for it (`Environment.OSVersion.OSX.cs`);
+    /// Ferrofin reads the same number from `/usr/bin/sw_vers -productVersion`.
     #[must_use]
     pub fn os_version(&self) -> Option<FfmpegVersion> {
         self.os_version
@@ -598,8 +595,8 @@ impl FfmpegCapabilitiesBuilder {
         self
     }
 
-    /// Sets whether this Mac can decode AV1 in hardware.
-    #[cfg(test)]
+    /// Sets whether this Mac can decode AV1 in hardware: the server's
+    /// `ApplePlatformHelper.HasAv1HardwareAccel` port, read at boot.
     #[must_use]
     pub fn videotoolbox_av1_decode(mut self, available: bool) -> Self {
         self.caps.is_videotoolbox_av1_decode = available;

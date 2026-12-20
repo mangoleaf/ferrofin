@@ -1160,8 +1160,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    scalar's first value bound, each value converted as SimpleTypeModelBinder's \
                    TypeConverter converts it (ConvertEmptyStringToNull, bool.TryParse, \
                    BaseNumberConverter's hex, DoubleModelBinder, Enum.Parse with \
-                   EnumTypeModelBinder's undefined-value check, and the \
-                   NullableEnumModelBinderProvider AddJellyfinApi registers); the generated \
+                   EnumTypeModelBinder's undefined-value check, which a wire enum, keeping any \
+                   number as System.Text.Json does, takes through query_parse::defined_enum on \
+                   each non-nullable enum member upstream declares (RemoteImages/Download's \
+                   type, Sessions/{sessionId}/Viewing's itemType, Intro Skipper's EraseTimestamps \
+                   mode), and the NullableEnumModelBinderProvider AddJellyfinApi registers); \
+                   query.rs bind_route_enum, the same conversion and check for a [FromRoute] \
+                   enum (Sessions/{sessionId}/Command|System|Playing/{command}); the generated \
                    non_nullable and required tables (contracts/gen_query_nullability.py, from \
                    every action's C# signature, Jellyfin's and the ported plugins'), for \
                    CheckModel's \"The value '' is invalid.\" on a blank non-nullable value type \
@@ -1178,19 +1183,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    AddJellyfinApi and BaseJellyfinApiController at the pinned v12.4 tag, and \
                    live against Jellyfin 12.4 with Intro Skipper 12.0.8.0: /Items, /Search/Hints, \
                    /Library/VirtualFolders, the image index and remote image download routes, \
-                   and Intro Skipper's editor delete and erase routes.",
+                   the session Viewing, Command, System and Playing routes, and Intro Skipper's \
+                   editor delete and erase routes.",
         date: "2026-12-18",
         divergences: &[
             "Failures in different extractors (route values, the body, the query) are not \
              merged into one body: the first extractor to fail answers alone. Fix path: \
              gl-1672.",
             "A query value a handler checks itself after binding (the activity log's \
-             sortBy and sortOrder, Intro Skipper's undefined erase mode, the bitrate test's \
-             [Range] size) answers Ferrofin's error shape, where upstream's model state files \
-             it in the same ValidationProblemDetails. Fix path: gl-666.",
-            "A non-nullable wire enum (ImageType type, BaseItemKind itemType, AnalysisMode \
-             mode) binds an undefined number, which EnumTypeModelBinder refuses as \"The value \
-             '99' is invalid.\". Fix path: gl-2177.",
+             sortBy and sortOrder, the bitrate test's [Range] size) answers Ferrofin's error \
+             shape, where upstream's model state files it in the same ValidationProblemDetails. \
+             Fix path: gl-666.",
             "The traceId is the request span's OpenTelemetry context while export is on \
              (sampled or not, as its flags say), or a new random id while it is off; an \
              incoming traceparent header does not parent it, as it parents upstream's request \
@@ -1842,16 +1845,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ExtractVideoImagesOnIntervalInternal and, in \
                    MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs, \
                    GetVideoProcessingFilterParam, GetSwVidFilterChain, IsSwTonemapAvailable, \
-                   the software fallbacks of GetNvidiaVidFilterChain, GetVaapiVidFilterChain and \
-                   GetIntelVidFilterChain, and GetInputArgument, GetInputVideoHwaccelArgs and \
-                   GetMjpegEncoder as the trickplay job calls them. The VAAPI device's driver and \
+                   the software fallbacks of GetNvidiaVidFilterChain, GetVaapiVidFilterChain, \
+                   GetIntelVidFilterChain and GetAppleVidFilterChain, and GetInputArgument, \
+                   GetInputVideoHwaccelArgs and GetMjpegEncoder as the trickplay job calls them. \
+                   The VAAPI device's driver and \
                    Vulkan interop those read come from the device probe the transcode planner \
                    shares (apps/ferrofin-server vaapi_probe.rs VaapiProber, through \
                    DeviceCapabilities and device_caps), compared with the VAAPI vendor block of \
                    MediaEncoder.SetFFmpegPath. The vendor filter chains \
                    themselves are the transcode ports in encoding_helper/hw and are not part of \
                    this row",
-        date: "2026-12-12",
+        date: "2026-12-19",
         divergences: &[
             "The fps= sampler is emitted for every stream, where upstream's GetFramerateParam \
              emits none for a stream ffprobe read no frame rate for, or one whose rate is not \
@@ -1883,17 +1887,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "With trickplay hardware acceleration on, a job with nothing on the GPU, a source \
              it cannot decode and a software MJPEG encoder, takes the software path with its \
              divergences, where upstream runs the same GetSwVidFilterChain through the vendor \
-             chain. Neither initialises a device, except upstream with VAAPI or QSV when the \
-             server's hardware encoding is on, its MJPEG encoder is available (iHD for VAAPI) \
-             and trickplay's switch is off: GetInputVideoHwaccelArgs re-derives the encoder \
-             from the server's switch and starts a device nothing uses.",
+             chain. Neither initialises a device, except upstream with VAAPI, QSV or \
+             VideoToolbox when the server's hardware encoding is on, its MJPEG encoder is \
+             available (iHD for VAAPI) and trickplay's switch is off: GetInputVideoHwaccelArgs \
+             re-derives the encoder from the server's switch and starts a device nothing uses. \
+             With VideoToolbox, when ffmpeg accepted the flag, MediaEncoder also gives every \
+             such job -hwaccel_flags +low_priority, which nothing uses without a hardware \
+             decoder.",
             "On ffmpeg 5.1 or later, frames a hardware decoder hands the software MJPEG encoder \
              are converted to BT.601 at the end of the graph, from the matrix they hold (BT.709 \
              when tone-mapped, else the probed colour space; a BT.601 or untagged source is not \
              converted), where upstream converts none (gl-1157): a Jellyfin bug, deliberately \
              not ported. Measured on NVENC; the VAAPI and QSV downloads were measured with CPU \
-             scalers in their formats, not on Intel or AMD hardware. Frames for a hardware \
-             MJPEG encoder are not converted yet, as upstream's are not: open work (gl-1169).",
+             scalers in their formats, not on Intel or AMD hardware, and VideoToolbox's nv12 \
+             download was not measured on Apple hardware. Frames for a hardware MJPEG encoder \
+             are not converted yet, as upstream's are not: open work (gl-1169).",
             "A stream whose aspect ratio is 0:1 or does not parse keeps its stored height, \
              where upstream's height correction, which runs for every job, throws and the item \
              gets no trickplay. For 1:0, which upstream turns into a height of 0 that only a \
@@ -1910,14 +1918,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              its standard-way retry when it was keyframe-only, falls back to one run per width, \
              and one width is always its own run. VAAPI and QSV keep one run per width, as their \
              split would share hardware frames ahead of the GPU scaler, which is not verified on \
-             Intel or AMD hardware: open work (gl-1237).",
+             Intel or AMD hardware: open work (gl-1237). VideoToolbox keeps one run per \
+             width too, until the split is checked on a Mac (gl-2195).",
             "The argument line is logged at debug, not information, because it is logged once \
              per video and width (docs/conventions/LOGGING.md), and a run stopped for writing \
              no new frame logs no lines of its own: its reason is in the error the caller \
              logs.",
-            "AMF, VideoToolbox, RKMPP and V4L2M2M have no ported filter chain, so a job \
-             configured for one takes the software path. That is the owner's hardware scope \
-             decision (CLAUDE.md, Current scope).",
+            "AMF, RKMPP and V4L2M2M have no ported filter chain, so a job configured for one \
+             takes the software path. That is the owner's hardware scope decision (CLAUDE.md, \
+             Current scope).",
             "A git build (ffmpeg version N-…) is read as the release its libavutil names \
              (encoder_validator.rs get_ffmpeg_version_internal) and gets -fps_mode from 5.1 \
              on, where upstream's GetFFmpegVersionInternal reads every such build as 4.4 and \
@@ -2793,16 +2802,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
                    output and HLS muxer arguments, the -copyts of upstream's HLS command line \
                    among them, gl-1768",
-        date: "2026-12-18",
+        date: "2026-11-17",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
              type, as the hardware device arguments do, so an audio-route request for a video \
              item with an accelerator configured passes it, where upstream's audio routes are \
              never video requests, and a video-route request for an audio item does not; \
              ffmpeg reads the file's own demuxer either way. Fix path: gl-1831.",
-            "AMF and RKMPP decode in software here. VideoToolbox copies decoded frames \
-             back to system memory. All three keep ffmpeg's software scaler enabled \
-             (no -noautoscale), including when the decoder selector names a decoder.",
+            "An AMF or RKMPP job passes no -noautoscale where its accelerator names a \
+             decoder: it decodes in software here, so ffmpeg keeps its scaler. That is the \
+             owner's hardware scope decision (CLAUDE.md, Current scope).",
             "A seeked HLS job copying the video passes -noaccurate_seek (not for a wtv \
              input), which upstream does not: Ferrofin's HLS output carries -output_ts_offset \
              in place of upstream's -copyts, and without it a re-encoded audio track would \
