@@ -1483,6 +1483,7 @@ fn delete_with_files() -> DeleteOptions {
 /// (`_libraryManager.GetItemById<BaseItem>(itemId, user)`,
 /// `LibraryController.cs:380,425`).
 async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Result<(), ApiError> {
+    super::user_library::reject_nil_item_id(id)?;
     let item = state
         .library
         .get_item_by_id_for_user(id, auth.user.as_deref())
@@ -1517,6 +1518,7 @@ async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Res
     path = "/Items/{itemId}",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Item deleted"),
         (status = 401, description = "Unauthorized access"),
         (status = 404, description = "Item not found")
@@ -1561,6 +1563,7 @@ struct DeleteItemsQuery {
     delete,
     path = "/Items",
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Items deleted"),
         (status = 401, description = "Unauthorized access"),
         (status = 404, description = "An item was not found")

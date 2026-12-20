@@ -1054,6 +1054,7 @@ struct PositionalImageQuery {
     path = "/Items/{itemId}/Images",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 200, description = "Item images returned"),
         (status = 404, description = "Item not found"),
     ),
@@ -1064,6 +1065,7 @@ async fn get_item_image_infos(
     RequireAuth(auth): RequireAuth,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
 ) -> Result<axum::Json<Vec<ImageInfo>>, ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     let item = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
@@ -1680,6 +1682,7 @@ async fn save_item_image(
         ("imageType" = String, Path, description = "The image type"),
     ),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image saved"),
         (status = 400, description = "Incorrect content type"),
         (status = 404, description = "Item not found"),
@@ -1694,6 +1697,7 @@ async fn set_item_image(
     body: String,
 ) -> Result<StatusCode, ApiError> {
     let image_type = parse_image_type(&image_type)?;
+    super::user_library::reject_nil_item_id(item_id)?;
     require_item(&state, item_id, auth.user.as_deref()).await?;
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -1715,6 +1719,7 @@ async fn set_item_image(
         ("imageIndex" = i32, Path, description = "Unused image index"),
     ),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image saved"),
         (status = 400, description = "Incorrect content type"),
         (status = 404, description = "Item not found"),
@@ -1730,6 +1735,7 @@ async fn set_item_image_by_index(
 ) -> Result<StatusCode, ApiError> {
     let _image_index: i32 = crate::query::bind_route_number(&image_index, "imageIndex")?;
     let image_type = parse_image_type(&image_type)?;
+    super::user_library::reject_nil_item_id(item_id)?;
     require_item(&state, item_id, auth.user.as_deref()).await?;
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -1847,6 +1853,7 @@ pub(crate) struct UpdateImageIndexQuery {
         ("newIndex" = i32, Query, description = "The new image index"),
     ),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image index updated"),
         (status = 400, description = "Image type does not allow reordering"),
         (status = 404, description = "Item not found"),
@@ -1861,6 +1868,7 @@ async fn update_item_image_index(
 ) -> Result<StatusCode, ApiError> {
     let image_index: i32 = crate::query::bind_route_number(&image_index, "imageIndex")?;
     let image_type = parse_image_type(&image_type)?;
+    super::user_library::reject_nil_item_id(item_id)?;
     require_item(&state, item_id, auth.user.as_deref()).await?;
     let swapped = state
         .library
