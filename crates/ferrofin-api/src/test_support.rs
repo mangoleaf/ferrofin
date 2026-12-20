@@ -1839,7 +1839,9 @@ impl SimilarItemsManager for FakeSimilarItems {
     }
 }
 
-/// A fake [`SearchManager`]; every method is unused by INFRA-level tests.
+/// A fake [`SearchManager`]: the search providers find no candidates, so a
+/// `GET /Items` search falls back to the repository's own; hints are unused by
+/// INFRA-level tests.
 pub struct FakeSearch;
 
 #[async_trait]
@@ -1852,9 +1854,9 @@ impl SearchManager for FakeSearch {
     }
     async fn get_search_results(
         &self,
-        _query: &SearchQuery,
+        _query: &ferrofin_traits::library::SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError> {
-        unimplemented!("fake")
+        Ok(Vec::new())
     }
 }
 

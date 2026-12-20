@@ -4151,6 +4151,71 @@ impl ItemRepository for FerrofinItemRepository {
         ))
     }
 
+    async fn search_provider_candidates(
+        &self,
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        user: Option<&UserEntity>,
+    ) -> Result<Vec<ferrofin_traits::library::SearchResult>, ServiceError> {
+        // `rawSearchTerm = SearchTerm.Trim().RemoveDiacritics()` and its
+        // `GetCleanValue`: a term that is empty either way finds nothing.
+        let raw = ferrofin_util::string_extensions::remove_diacritics(query.search_term.trim());
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clean = crate::text_util::get_clean_value(&raw);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `ApplyUserAccessFilter`: `SearchQueryAccessFilter.Build`, an
+        // `InternalItemsQuery(user)` with the query's types and by-name items
+        // unless a parent scopes the search, through `ConfigureUserAccess`.
+        let access = match user {
+            Some(user) => {
+                let mut filter = InternalItemsQuery {
+                    include_item_types: query.include_item_types.clone(),
+                    exclude_item_types: query.exclude_item_types.clone(),
+                    include_items_by_name: Some(query.parent_id.is_none_or(|id| id.is_nil())),
+                    ..InternalItemsQuery::default()
+                };
+                filter.set_user(Arc::new(user.clone()));
+                Some(
+                    scope_to_user_libraries(
+                        &self.db,
+                        &self.virtual_paths,
+                        self.visibility().as_deref(),
+                        &self.user_views,
+                        &filter,
+                    )
+                    .await?
+                    .unwrap_or(filter),
+                )
+            }
+            None => None,
+        };
+        let limit = query
+            .limit
+            .unwrap_or(crate::translate_query::DEFAULT_SEARCH_LIMIT);
+        let rows: Vec<(String, i64)> = crate::translate_query::build_search_provider_query(
+            query,
+            &clean,
+            access.as_ref(),
+            limit,
+        )
+        .build_query_as()
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, score)| {
+                Some(ferrofin_traits::library::SearchResult {
+                    item_id: Uuid::parse_str(&id).ok()?,
+                    score: f32::from(i16::try_from(score).ok()?),
+                })
+            })
+            .collect())
+    }
+
     async fn retrieve_item(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
         if id.is_nil() {
             return Err(ServiceError::invalid_input("item id can't be empty"));

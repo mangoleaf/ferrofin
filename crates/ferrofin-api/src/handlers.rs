@@ -4188,13 +4188,6 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
      an unrecognized rating clears it. Jellyfin bug not ported (gl-809).",
     "An albums name no album has matches nothing, where upstream drops it, so a list of only \
      unknown names filters nothing there. Jellyfin bug not ported.",
-    "A searchTerm is ranked and paged by the repository's search (relevance, then SortName), \
-     not by the search providers' scores with their 3 × limit candidates paged in memory, and \
-     explicit ids are intersected with the term rather than joined to its matches. \
-     SqlSearchProvider's predicate is followed (the trimmed term and its SortName arm), but \
-     not its exclusions (virtual items, the placeholder id, alternate versions of a matched \
-     primary), nor GetItems' fallback to TranslateQuery's predicate when no provider returns \
-     a candidate. Fix path: gl-450.",
     SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
     "An API key without a userId runs at the user root, so a non-recursive request lists every \
      trailer where upstream's parent is the root folder, whose direct children hold none; a \
@@ -4555,8 +4548,11 @@ pub const VERIFIED: &[Verified] = &[
                    handlers/items.rs get_items, the GetItems port compared with it: \
                    resolve_user_or_api_key and effective_user_id, whitelists_tags (AllowedTags \
                    adds Tags), ItemsQuery::dto_options (AddAdditionalDtoOptions), \
-                   items_query_options (provider_search: SqlSearchProvider.SearchAsync's term \
-                   predicate, ferrofin-core translate_query.rs push_search_term), \
+                   items_query_options, search_provider_candidates and ProviderSearch \
+                   (the search providers' candidates, ranked by score then SortName and \
+                   paged in memory; ferrofin-core search_manager.rs get_search_results → \
+                   item_repository.rs search_provider_candidates, translate_query.rs \
+                   build_search_provider_query: SqlSearchProvider.SearchAsync), \
                    official_rating_score, resolve_name_filters, \
                    apply_media_stream_filter_rules, apply_location_types, apply_filters, \
                    check_parent_visibility (GetParentItem, IsVisible, and a UserView parent's \
@@ -10489,8 +10485,9 @@ const SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE: &str = "`searchTerm`'s OriginalTitl
      through CleanName). Jellyfin bug not ported (gl-957).";
 
 /// `searchTerm`'s `OriginalTitle` arm on the search provider's path (`GET
-/// /Items`, `GET /Search/Hints`: `translate_query::push_search_term` with
-/// `provider_search`, gl-2065).
+/// /Items`: `translate_query::build_search_provider_query`; `GET
+/// /Search/Hints`: `translate_query::push_search_term` with `provider_search`;
+/// gl-2065).
 const SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE: &str = "searchTerm's OriginalTitle arm \
      matches the term with its diacritics as well as without them, and lower-cases both sides \
      (Unicode); v12.4 SqlSearchProvider matches only the term stripped of its diacritics, with \

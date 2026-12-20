@@ -2225,6 +2225,103 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provid
     qb.push(")");
 }
 
+/// `SqlSearchProvider.DefaultSearchLimit`: the candidates a provider query
+/// with no limit returns.
+pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
+
+/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores and
+/// their scores, best first, ties in `Id` order, at most `limit` (a negative
+/// one returns nothing, as `Take` does).
+///
+/// `clean` is the trimmed term stripped of its diacritics and put through
+/// `GetCleanValue`. The rows are the placeholder-free, non-virtual ones the
+/// provider predicate matches ([`push_search_term`] with `provider_search`),
+/// within `query`'s types (`ApplyTypeFilter`: the included kinds, else not the
+/// excluded ones, each only when some kind maps to a stored type), media types
+/// and parent (its child or descendant), and, with `access`, what
+/// `ApplyAccessFiltering` lets its user see: [`append_ancestor_predicates`]'
+/// library scope, by-name kinds exempted, then [`push_access_filter`]'s
+/// parental, version and owner rules. `ExcludeVersionsOfMatchedPrimaries` then
+/// drops a version whose primary is among those rows, which is why they are
+/// materialised first.
+///
+/// The score is upstream's `CASE`: 100 for `CleanName` equal to `clean`, 80
+/// when it starts with it, 75 when it holds `clean` and a space, 50 otherwise
+/// (a match on `OriginalTitle` or `SortName` alone). `CleanName` and `clean`
+/// are both lower case and hold no `LIKE` wildcard, so `substr` and `instr`
+/// compare as EF's `StartsWith` and `Contains` translations do.
+pub(crate) fn build_search_provider_query(
+    query: &ferrofin_traits::library::SearchProviderQuery,
+    clean: &str,
+    access: Option<&InternalItemsQuery>,
+    limit: i32,
+) -> QueryBuilder<Sqlite> {
+    let mut qb = QueryBuilder::new(
+        r#"WITH matched AS MATERIALIZED (SELECT bi."Id", bi."PrimaryVersionId", CASE WHEN bi."CleanName" = "#,
+    );
+    qb.push_bind(clean.to_owned())
+        .push(r#" THEN 100 WHEN substr(bi."CleanName", 1, "#)
+        .push_bind(i64::try_from(clean.chars().count()).unwrap_or(i64::MAX))
+        .push(") = ")
+        .push_bind(clean.to_owned())
+        .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
+        .push_bind(format!("{clean} "))
+        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score" FROM "BaseItems" bi WHERE bi."Id" <> "#)
+        .push_bind(PLACEHOLDER_ID)
+        .push(r#" AND bi."IsVirtualItem" = 0"#);
+    push_search_term(&mut qb, &query.search_term, true);
+
+    let stored = |kinds: &[BaseItemKind]| -> Vec<String> {
+        kinds
+            .iter()
+            .filter_map(|kind| stored_type_name(*kind))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    if query.include_item_types.is_empty() {
+        let excluded = stored(&query.exclude_item_types);
+        if !excluded.is_empty() {
+            qb.push(" AND NOT ");
+            push_in_list(&mut qb, r#"bi."Type""#, &excluded);
+        }
+    } else {
+        let included = stored(&query.include_item_types);
+        if !included.is_empty() {
+            qb.push(" AND ");
+            push_in_list(&mut qb, r#"bi."Type""#, &included);
+        }
+    }
+    if !query.media_types.is_empty() {
+        let media: Vec<String> = query
+            .media_types
+            .iter()
+            .copied()
+            .map(media_type_name)
+            .collect();
+        qb.push(" AND ");
+        push_in_list(&mut qb, r#"bi."MediaType""#, &media);
+    }
+    if let Some(parent) = query.parent_id.filter(|id| !id.is_nil()) {
+        let parent = guid_to_db(parent);
+        qb.push(r#" AND (bi."ParentId" = "#)
+            .push_bind(parent.clone())
+            .push(
+                r#" OR EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND a."ParentItemId" = "#,
+            )
+            .push_bind(parent)
+            .push("))");
+    }
+    if let Some(access) = access {
+        append_ancestor_predicates(&mut qb, access);
+        push_access_filter(&mut qb, access, &[], TopParentTerm::Seek);
+    }
+    qb.push(
+        r#") SELECT m."Id", m."Score" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
+    )
+    .push(limit.max(0));
+    qb
+}
+
 /// The three letter-range filters run on the substituted BoxSet row in a
 /// recursive collapsed query (pinned ApplyGroupingFilter/ApplyNameFilters).
 /// A by-name list's outer query runs them too (`GetItemValues`).

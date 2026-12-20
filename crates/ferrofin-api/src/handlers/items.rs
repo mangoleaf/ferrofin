@@ -17,7 +17,7 @@
 //! collapsing (`collapseBoxSetItems`, `Folder.CollapseBoxSetItems`) is decided
 //! by the library manager before the query reaches the persistence layer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::{Path, State};
@@ -139,6 +139,23 @@ async fn retain_visible_ids(
         .get_visible_item_ids(&query.item_ids, user)
         .await?;
     Ok(!query.item_ids.is_empty())
+}
+
+/// [`retain_visible_ids`], then a search's candidates joined to the ids it
+/// left ([`ProviderSearch::join_candidates`]): the provider already kept to
+/// what the user may see. `false` when the caller must answer an empty page.
+async fn retain_visible_ids_and_candidates(
+    state: &AppState,
+    auth: &AuthorizationInfo,
+    query: &mut InternalItemsQuery,
+    search: Option<&ProviderSearch>,
+) -> Result<bool, ApiError> {
+    let any_left = retain_visible_ids(state, auth, query).await?;
+    let Some(search) = search else {
+        return Ok(any_left);
+    };
+    search.join_candidates(&mut query.item_ids);
+    Ok(true)
 }
 
 /// The page [`retain_visible_ids`] calls for when no id is left.
@@ -772,14 +789,17 @@ pub(crate) async fn get_items(
     list_playlists_folder_as_playlists(&mut internal);
     apply_library_browse_defaults(&mut internal, library, query.recursive);
     // The default order sees the final query: the resolved `artists` names and
-    // the rewritten types. The search order then leads with `SortName`.
+    // the rewritten types.
     apply_albums_by_artist_order(&mut internal);
-    order_search_by_sort_name(&mut internal);
+    // After the parent and type rewrites, as upstream asks its search
+    // providers once those are made.
+    let search = search_provider_candidates(&state, &query, &mut internal).await?;
     // `|| query.HasFilters` (v12.2 ItemsController.cs:592) with
     // `UserRootFolder.GetItemsInternal` (UserRootFolder.cs:77): at the user
     // root only an unfiltered request is the plain listing of the user's
     // libraries; a filtered one runs recursively.
     if internal.item_ids.is_empty()
+        && search.is_none()
         && (internal.parent_id.is_nil()
             || internal.parent_type == Some(BaseItemKind::UserRootFolder))
         && internal.has_filters()
@@ -787,7 +807,7 @@ pub(crate) async fn get_items(
         internal.recursive = true;
         internal.user_root_children = false;
     }
-    if !internal.item_ids.is_empty() {
+    if !internal.item_ids.is_empty() || search.is_some() {
         // ItemsController clears query.Parent immediately before GetItems.
         // Keep any linked-child ancestor constraint established by the
         // BoxSet/Playlist redirect, but bypass parent/view child selection.
@@ -795,7 +815,7 @@ pub(crate) async fn get_items(
         internal.user_root_children = false;
     }
     // Last, so a request the checks above refuse is still refused.
-    if !retain_visible_ids(&state, &auth, &mut internal).await? {
+    if !retain_visible_ids_and_candidates(&state, &auth, &mut internal, search.as_ref()).await? {
         return Ok(Json(empty_page(&internal)));
     }
 
@@ -817,6 +837,12 @@ pub(crate) async fn get_items(
     }
     let mut result = state.library.query_items(&internal).await?;
     sort_items_by_request(&internal, &mut result.items);
+    if let Some(search) = &search {
+        return search
+            .page(&state, &internal, &options, result.items)
+            .await
+            .map(Json);
+    }
     // A playlist's or box set's own listing is its linked children
     // (`Folder.GetItemsInternal` → `GetChildren` → `GetLinkedChildren(user)`),
     // which upstream resolves with every field loaded; a recursive listing is
@@ -1041,30 +1067,143 @@ fn apply_albums_by_artist_order(internal: &mut InternalItemsQuery) {
     }
 }
 
-/// Leads a searched query's sort keys with `SortName` ascending.
-///
-/// v12.2 `ItemsController.GetItems` (ItemsController.cs:596-600) orders a
-/// searched page by the search providers' score, then `SortName`, with a
-/// stable in-memory sort of what `folder.GetItems` returned in the caller's
-/// order — so the caller's `sortBy` only orders rows tied on both. The
-/// repository's search branch (v12.2 `ApplyOrder`) emits the relevance rank,
-/// then these keys (the leading `SortName` earning its `Name` tiebreaker), so
-/// this reproduces that order with the relevance rank standing in for the
-/// provider score until those providers are ported (gl-450). The extra `Name`
-/// term only reorders rows tied on `SortName`. Upstream falls back to `ApplyOrder` alone when no provider
-/// returns a candidate; that fallback belongs to the same port.
-fn order_search_by_sort_name(internal: &mut InternalItemsQuery) {
-    use ferrofin_model::dto::SortOrder;
-    use ferrofin_model::live_tv::ItemSortBy;
-    if internal
+/// A `GET /Items` search the providers found candidates for: the ids, best
+/// first, their scores, and the request's paging, which applies after them.
+struct ProviderSearch {
+    /// The candidates in the providers' order.
+    candidates: Vec<Uuid>,
+    /// Each candidate's score.
+    scores: HashMap<Uuid, f32>,
+    /// The request's `startIndex`.
+    start_index: Option<i32>,
+    /// The request's `limit`.
+    limit: Option<i32>,
+}
+
+impl ProviderSearch {
+    /// `ids.Concat(searchResultScores.Keys).Distinct()`, or the candidates
+    /// alone when no ids were requested.
+    fn join_candidates(&self, item_ids: &mut Vec<Uuid>) {
+        let mut seen: HashSet<Uuid> = item_ids.iter().copied().collect();
+        item_ids.retain({
+            let mut kept = HashSet::new();
+            move |id| kept.insert(*id)
+        });
+        item_ids.extend(
+            self.candidates
+                .iter()
+                .copied()
+                .filter(|id| seen.insert(*id)),
+        );
+    }
+
+    /// The answer: the rows ranked and paged ([`Self::rank_and_page`]), as
+    /// `_dtoService.GetBaseItemDtos(orderedItems, …)`, with the total and the
+    /// request's start index.
+    async fn page(
+        &self,
+        state: &AppState,
+        internal: &InternalItemsQuery,
+        options: &DtoOptions,
+        items: Vec<BaseItemEntity>,
+    ) -> Result<QueryResult<BaseItemDto>, ApiError> {
+        let (total, page) = self.rank_and_page(items);
+        let dtos = state
+            .dto
+            .get_base_item_dtos(&page, options, internal.user.as_deref(), None, true)
+            .await?;
+        Ok(QueryResult::new(self.start_index, Some(total), dtos))
+    }
+
+    /// v12.4 `GetItems` over what `folder.GetItems` returned for the
+    /// candidates (ItemsController.cs:596-617): a stable sort by score, best
+    /// first, then by `SortName` under the current culture's comparer (a row
+    /// without one first, as `Comparer<string>.Default` puts null); the count
+    /// of that list as the total; then `Skip(startIndex)` when it is positive
+    /// and `Take(limit)`, a negative limit taking nothing.
+    fn rank_and_page(&self, mut items: Vec<BaseItemEntity>) -> (i32, Vec<BaseItemEntity>) {
+        let comparer =
+            ferrofin_util::current_culture::comparer(&ferrofin_util::current_culture::capture())
+                .ok();
+        let score = |row: &BaseItemEntity| {
+            Uuid::parse_str(&row.id)
+                .ok()
+                .and_then(|id| self.scores.get(&id).copied())
+                .unwrap_or(0.0_f32)
+        };
+        items.sort_by(|a, b| {
+            score(b).total_cmp(&score(a)).then_with(|| {
+                match (a.sort_name.as_deref(), b.sort_name.as_deref()) {
+                    (Some(a), Some(b)) => comparer
+                        .as_ref()
+                        .map_or_else(|| a.cmp(b), |comparer| comparer.compare(a, b)),
+                    (a, b) => a.is_some().cmp(&b.is_some()),
+                }
+            })
+        });
+        let total = i32::try_from(items.len()).unwrap_or(i32::MAX);
+        if let Some(start) = self.start_index.filter(|start| *start > 0) {
+            let start = usize::try_from(start)
+                .unwrap_or(usize::MAX)
+                .min(items.len());
+            items.drain(..start);
+        }
+        if let Some(limit) = self.limit {
+            items.truncate(usize::try_from(limit).unwrap_or(0));
+        }
+        (total, items)
+    }
+}
+
+/// v12.4 `GetItems`' search-provider step (ItemsController.cs:353-379, 389-390,
+/// 447): a non-blank `searchTerm` goes to the search providers with the
+/// request's user, its (rewritten) types, media types and parent, and three
+/// times its limit (unchecked, as C#'s `limit.Value * 3`; with no limit the
+/// providers' default). With candidates, the query asks for them by id with
+/// no term and no paging, and [`ProviderSearch`] ranks and pages the rows.
+/// With none, the repository searches with `TranslateQuery`'s own predicate
+/// (no `SortName` arm, the term untrimmed) and `ApplyOrder` ranks by relevance
+/// and then the request's sort.
+async fn search_provider_candidates(
+    state: &AppState,
+    query: &ItemsQuery,
+    internal: &mut InternalItemsQuery,
+) -> Result<Option<ProviderSearch>, ApiError> {
+    let Some(term) = query
         .search_term
         .as_deref()
-        .is_some_and(|term| !term.trim().is_empty())
-    {
-        internal
-            .order_by
-            .insert(0, (ItemSortBy::SortName, SortOrder::Ascending));
+        .filter(|term| !term.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let provider_query = ferrofin_traits::library::SearchProviderQuery {
+        search_term: term.to_owned(),
+        user_id: internal
+            .user
+            .as_ref()
+            .and_then(|user| Uuid::parse_str(&user.id).ok()),
+        include_item_types: internal.include_item_types.clone(),
+        exclude_item_types: internal.exclude_item_types.clone(),
+        media_types: internal.media_types.clone(),
+        limit: query.limit.map(|limit| limit.wrapping_mul(3)),
+        parent_id: Some(internal.parent_id).filter(|id| !id.is_nil()),
+    };
+    let results = state.search.get_search_results(&provider_query).await?;
+    if results.is_empty() {
+        return Ok(None);
     }
+    internal.search_term = None;
+    internal.limit = None;
+    internal.start_index = None;
+    Ok(Some(ProviderSearch {
+        candidates: results.iter().map(|result| result.item_id).collect(),
+        scores: results
+            .iter()
+            .map(|result| (result.item_id, result.score))
+            .collect(),
+        start_index: query.start_index,
+        limit: query.limit,
+    }))
 }
 
 /// Puts an explicit-ids page back in the order its ids were requested.
@@ -1075,9 +1214,9 @@ fn order_search_by_sort_name(internal: &mut InternalItemsQuery) {
 /// a stable sort in which a row whose id was not asked for (`-1`) comes first.
 /// Only the page is reordered; the start index and total stay as they are.
 /// `order_by` is the request's, so `sortBy=Default` still counts as a sort
-/// (the repository drops it later). A search already leads its keys with
-/// `SortName` ([`order_search_by_sort_name`]), standing in for the score sort
-/// upstream applies after this one, so it keeps that order.
+/// (the repository drops it later). A search's candidates are ranked after
+/// this ([`ProviderSearch::rank_and_page`]), as upstream's score sort follows
+/// it.
 fn sort_items_by_request(query: &InternalItemsQuery, items: &mut [BaseItemEntity]) {
     if !query.order_by.is_empty() || query.item_ids.len() <= 1 {
         return;
@@ -1140,9 +1279,9 @@ fn items_query_options(
         recursive: query.recursive.unwrap_or(false),
         collapse_box_set_items: query.collapse_box_set_items,
         apply_folder_display_options: true,
+        // Asked of the search providers first ([`search_provider_candidates`]);
+        // the repository searches with it only when they find nothing.
         search_term: query.search_term.clone(),
-        // v12.4 GetItems searches through SqlSearchProvider (ItemsController.cs:358-379).
-        provider_search: true,
         include_item_types: parse_csv_enums_lenient(query.include_item_types.as_deref()),
         exclude_item_types: parse_csv_enums_lenient(query.exclude_item_types.as_deref()),
         media_types: parse_csv_enums_lenient(query.media_types.as_deref()),
@@ -2582,18 +2721,19 @@ mod tests {
         );
     }
 
-    /// v12.4 `GetItems` searches through `SqlSearchProvider`
-    /// (ItemsController.cs:358-379), so its `searchTerm` matches `SortName` too
-    /// (gl-2065).
+    /// The term reaches the repository as `TranslateQuery`'s own: the search
+    /// providers' predicate runs in them, not in the repository's fallback
+    /// (v12.4 ItemsController.cs:353-379).
     #[test]
-    fn items_query_searches_as_the_search_provider() {
+    fn items_query_keeps_translate_querys_search_predicate() {
         let Query(query) =
             Query::<ItemsQuery>::try_from_uri(&"/Items?searchTerm=spiderman".parse().expect("uri"))
                 .expect("binds");
         let internal =
             items_query_options(&query, Some(Arc::new(crate::test_support::sample_user())))
                 .expect("maps");
-        assert!(internal.provider_search);
+        assert_eq!(internal.search_term.as_deref(), Some("spiderman"));
+        assert!(!internal.provider_search);
     }
 
     /// The filters `TranslateQuery` already applies reach it from the URL

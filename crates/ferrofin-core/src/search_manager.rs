@@ -10,9 +10,10 @@
 //! [`translate_query`](crate::translate_query), and paging is applied to the
 //! ranked window afterwards exactly as `SearchEngine.GetSearchHints` does.
 //!
-//! [`SearchManager::get_search_results`] has no 10.11.8 analogue (it is a
-//! Ferrofin-side convenience returning ids + a coarse score); it keeps the
-//! exact/prefix/substring tiering below.
+//! [`SearchManager::get_search_results`] is v12.4's
+//! `SearchManager.GetSearchResultsAsync`: the search providers' candidates for
+//! `GET /Items`, which only the database provider (`SqlSearchProvider`,
+//! [`ItemRepository::search_provider_candidates`]) supplies.
 
 use std::sync::Arc;
 
@@ -30,18 +31,11 @@ use ferrofin_util::directory_path::DirectoryPath;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::library::{SearchManager, SearchResult, UserManager};
+use ferrofin_traits::library::{SearchManager, SearchProviderQuery, SearchResult, UserManager};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::ItemRepository;
 
 use crate::item_type_lookup::kind_from_type_name;
-
-/// Score for an exact, case-insensitive name match.
-const SCORE_EXACT: f32 = 3.0;
-/// Score for a prefix (starts-with) match.
-const SCORE_PREFIX: f32 = 2.0;
-/// Score for a substring match anywhere in the name.
-const SCORE_SUBSTRING: f32 = 1.0;
 
 /// The concrete search manager.
 #[derive(Clone)]
@@ -374,25 +368,6 @@ impl FerrofinSearchManager {
     }
 }
 
-/// The relevance score of `name` against the search `term` (both compared
-/// case-insensitively), or `None` when the name does not match at all.
-fn score(name: &str, term: &str) -> Option<f32> {
-    if term.is_empty() {
-        return Some(SCORE_SUBSTRING);
-    }
-    let name_lc = ferrofin_util::string_extensions::lower_invariant(name);
-    let term_lc = ferrofin_util::string_extensions::lower_invariant(term);
-    if name_lc == term_lc {
-        Some(SCORE_EXACT)
-    } else if name_lc.starts_with(&term_lc) {
-        Some(SCORE_PREFIX)
-    } else if name_lc.contains(&term_lc) {
-        Some(SCORE_SUBSTRING)
-    } else {
-        None
-    }
-}
-
 /// A row's parent id, when it has one.
 fn parent_of(row: &BaseItemEntity) -> Option<Uuid> {
     row.parent_id
@@ -681,39 +656,46 @@ impl SearchManager for FerrofinSearchManager {
 
     async fn get_search_results(
         &self,
-        query: &SearchQuery,
+        query: &SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError> {
-        let items = self.matching_items(query).await?;
-        let mut results: Vec<SearchResult> = items
-            .iter()
-            .filter_map(|item| {
-                let name = item.name.as_deref().unwrap_or_default();
-                let s = score(name, &query.search_term)?;
-                let id = Uuid::parse_str(&item.id).ok()?;
-                Some(SearchResult {
-                    item_id: id,
-                    score: s,
-                })
-            })
-            .collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(results)
+        // `SqlSearchProvider.ApplyUserAccessFilter`: a user id no user has
+        // filters nothing.
+        let user = match query.user_id.filter(|id| !id.is_nil()) {
+            Some(id) => self.users.get_user_by_id(id).await?,
+            None => None,
+        };
+        // No external provider is registered, so the internal results are
+        // the answer: `CollectFromProvidersAsync` keeps each id's best score
+        // and takes `Limit ?? 100` of them in score order, which one
+        // provider's results already are. A provider that throws is logged
+        // and contributes nothing.
+        match self
+            .items
+            .search_provider_candidates(query, user.as_ref())
+            .await
+        {
+            Ok(results) => Ok(results),
+            Err(error) => {
+                tracing::warn!(error = %error, "the database search provider failed");
+                Ok(Vec::new())
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item_persistence_service::FerrofinItemPersistenceService;
     use crate::item_repository::FerrofinItemRepository;
     use crate::item_type_lookup::ItemTypeLookup;
     use crate::test_support::{
-        FakeImages, image_info, save_item, seed_images, seed_named_item, set_clean_name, test_db,
+        FakeImages, fetch_item, image_info, link_alternate_version, save_item, seed_images,
+        seed_library_over, seed_named_item, seed_named_user, seed_top_parented_item,
+        seed_user_with_defaults, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
 
     /// `to_hint` must DROP a row whose stored `Id` is not a `Guid` rather than
     /// emit one carrying the nil GUID: a hint is pure navigation, so the client
@@ -990,22 +972,6 @@ mod tests {
         assert_eq!(show[0].status.as_deref(), Some("Ended"));
     }
 
-    #[rstest::rstest]
-    #[case("ΟΣ", "οσ")]
-    #[case("Élodie", "élodie")]
-    #[case("𐐀", "𐐨")]
-    fn unicode_search_score(#[case] name: &str, #[case] term: &str) {
-        assert_eq!(score(name, term), Some(SCORE_EXACT));
-    }
-
-    #[test]
-    fn score_tiers_exact_prefix_substring() {
-        assert_eq!(score("The Matrix", "the matrix"), Some(SCORE_EXACT));
-        assert_eq!(score("The Matrix", "the"), Some(SCORE_PREFIX));
-        assert_eq!(score("The Matrix", "atri"), Some(SCORE_SUBSTRING));
-        assert_eq!(score("The Matrix", "zzz"), None);
-    }
-
     /// v12.4 `GetSearchHintsAsync` takes its candidates from `SqlSearchProvider`, so a
     /// hint search matches `SortName` too (gl-2065).
     #[test]
@@ -1253,21 +1219,285 @@ mod tests {
         assert_eq!(by_kind(BaseItemKind::Series).is_folder, Some(true));
     }
 
-    #[tokio::test]
-    async fn results_carry_id_and_score() {
-        let db = test_db().await;
-        let id = Uuid::from_u128(5);
-        seed_named_item(&db, id, BaseItemKind::Movie, "Solaris").await;
-        set_clean_name(&db, id, "Solaris").await;
-        let mgr = manager(&db);
+    /// Changes a seeded row through the real upsert, for the provider tests.
+    async fn update_item(db: &Database, id: Uuid, change: impl FnOnce(&mut BaseItemEntity)) {
+        let mut row = fetch_item(db, id).await;
+        change(&mut row);
+        save_item(db, &row).await;
+    }
 
-        let query = SearchQuery {
-            search_term: "solaris".to_owned(),
-            ..Default::default()
+    /// A movie named `name`, its `CleanName` set as a scan sets it.
+    async fn seed_titled(db: &Database, id: Uuid, kind: BaseItemKind, name: &str) {
+        seed_named_item(db, id, kind, name).await;
+        set_clean_name(db, id, name).await;
+    }
+
+    /// The candidates for `term` with no other scope.
+    fn provider_query(term: &str) -> SearchProviderQuery {
+        SearchProviderQuery {
+            search_term: term.to_owned(),
+            ..SearchProviderQuery::default()
+        }
+    }
+
+    fn ranked(results: &[SearchResult]) -> Vec<(Uuid, f32)> {
+        results.iter().map(|r| (r.item_id, r.score)).collect()
+    }
+
+    /// `SqlSearchProvider.SearchAsync`'s score tiers, best first and ties in
+    /// `Id` order: 100 the whole `CleanName`, 80 a prefix, 75 the term and a
+    /// space inside it, 50 anywhere else, or a match on `OriginalTitle` alone.
+    #[tokio::test]
+    async fn provider_candidates_are_scored_and_ordered_as_upstream() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        for (n, name) in [
+            (0x10, "Middle Earth"),
+            (0x11, "Earth"),
+            (0x12, "Earthbound"),
+            (0x13, "The Earth Song"),
+            (0x0f, "Zzz"),
+            (0x14, "Mars"),
+        ] {
+            seed_titled(&db, id(n), BaseItemKind::Movie, name).await;
+        }
+        update_item(&db, id(0x0f), |row| {
+            row.original_title = Some("Earthsea".to_owned());
+        })
+        .await;
+
+        let results = manager(&db)
+            .get_search_results(&provider_query(" Earth "))
+            .await
+            .expect("results");
+        assert_eq!(
+            ranked(&results),
+            vec![
+                (id(0x11), 100.0),
+                (id(0x12), 80.0),
+                (id(0x13), 75.0),
+                (id(0x0f), 50.0),
+                (id(0x10), 50.0),
+            ]
+        );
+    }
+
+    /// `Take(query.Limit ?? DefaultSearchLimit)`, after the order: the best
+    /// candidates, at most 100 with no limit, none for a negative one.
+    #[tokio::test]
+    async fn provider_candidates_stop_at_the_limit() {
+        let db = test_db().await;
+        for n in 0..101_u128 {
+            seed_titled(
+                &db,
+                Uuid::from_u128(0x100 + n),
+                BaseItemKind::Movie,
+                &format!("Earth {n}"),
+            )
+            .await;
+        }
+        let exact = Uuid::from_u128(0x300);
+        seed_titled(&db, exact, BaseItemKind::Movie, "Earth").await;
+        let mgr = manager(&db);
+        let count = |limit: Option<i32>| {
+            let query = SearchProviderQuery {
+                limit,
+                ..provider_query("earth")
+            };
+            let mgr = &mgr;
+            async move { mgr.get_search_results(&query).await.expect("results") }
         };
-        let results = mgr.get_search_results(&query).await.expect("results");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].item_id, Uuid::from_u128(5));
-        assert!((results[0].score - SCORE_EXACT).abs() < f32::EPSILON);
+        let unlimited = count(None).await;
+        assert_eq!(unlimited.len(), 100);
+        assert_eq!(unlimited[0].item_id, exact, "the best match is kept");
+        let three = count(Some(3)).await;
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0].item_id, exact);
+        assert_eq!(count(Some(-1)).await, Vec::new());
+        assert_eq!(count(Some(0)).await, Vec::new());
+    }
+
+    /// The placeholder and virtual items are never candidates, and
+    /// `ExcludeVersionsOfMatchedPrimaries` drops a version whose primary also
+    /// matched, keeping one whose primary did not.
+    #[tokio::test]
+    async fn provider_candidates_leave_out_virtual_items_and_versions_of_matches() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (primary, version, kept, other_primary, virtual_item) =
+            (id(0x21), id(0x22), id(0x23), id(0x24), id(0x25));
+        seed_titled(&db, primary, BaseItemKind::Movie, "Earth").await;
+        seed_titled(&db, version, BaseItemKind::Movie, "Earth Remastered").await;
+        seed_titled(&db, other_primary, BaseItemKind::Movie, "Mars").await;
+        seed_titled(&db, kept, BaseItemKind::Movie, "Earth Directors Cut").await;
+        seed_titled(&db, virtual_item, BaseItemKind::Movie, "Earth Missing").await;
+        link_alternate_version(&db, version, primary).await;
+        link_alternate_version(&db, kept, other_primary).await;
+        update_item(&db, virtual_item, |row| row.is_virtual_item = true).await;
+
+        let found: Vec<Uuid> = manager(&db)
+            .get_search_results(&provider_query("earth"))
+            .await
+            .expect("results")
+            .iter()
+            .map(|r| r.item_id)
+            .collect();
+        assert_eq!(found, vec![primary, kept]);
+    }
+
+    /// `ApplyTypeFilter` (the included kinds, else not the excluded ones),
+    /// `ApplyMediaTypeFilter`, and `ApplyParentFilter` (a child of the parent
+    /// or any descendant of it).
+    #[tokio::test]
+    async fn provider_candidates_keep_to_the_types_media_types_and_parent() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (movie, series, song, folder, child, grandchild) =
+            (id(0x31), id(0x32), id(0x33), id(0x34), id(0x35), id(0x36));
+        seed_titled(&db, movie, BaseItemKind::Movie, "Earth A").await;
+        seed_titled(&db, series, BaseItemKind::Series, "Earth B").await;
+        seed_titled(&db, song, BaseItemKind::Audio, "Earth C").await;
+        update_item(&db, movie, |row| row.media_type = Some("Video".to_owned())).await;
+        update_item(&db, song, |row| row.media_type = Some("Audio".to_owned())).await;
+        seed_named_item(&db, folder, BaseItemKind::Folder, "Shelf").await;
+        seed_titled(&db, child, BaseItemKind::Movie, "Earth D").await;
+        seed_titled(&db, grandchild, BaseItemKind::Movie, "Earth E").await;
+        update_item(&db, child, |row| {
+            row.parent_id = Some(ferrofin_db::store::guid_to_db(folder));
+        })
+        .await;
+        FerrofinItemPersistenceService::new(db.clone())
+            .set_ancestors(grandchild, &[folder])
+            .await
+            .expect("ancestor");
+
+        let mgr = manager(&db);
+        let found = |query: SearchProviderQuery| {
+            let mgr = &mgr;
+            async move {
+                let mut ids: Vec<Uuid> = mgr
+                    .get_search_results(&query)
+                    .await
+                    .expect("results")
+                    .iter()
+                    .map(|r| r.item_id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        let term = || provider_query("earth");
+        assert_eq!(
+            found(SearchProviderQuery {
+                include_item_types: vec![BaseItemKind::Series],
+                exclude_item_types: vec![BaseItemKind::Series],
+                ..term()
+            })
+            .await,
+            vec![series],
+            "the included kinds win over the excluded ones"
+        );
+        assert_eq!(
+            found(SearchProviderQuery {
+                exclude_item_types: vec![BaseItemKind::Movie],
+                ..term()
+            })
+            .await,
+            vec![series, song]
+        );
+        assert_eq!(
+            found(SearchProviderQuery {
+                media_types: vec![MediaType::Audio],
+                ..term()
+            })
+            .await,
+            vec![song]
+        );
+        assert_eq!(
+            found(SearchProviderQuery {
+                parent_id: Some(folder),
+                ..term()
+            })
+            .await,
+            vec![child, grandchild]
+        );
+        assert_eq!(
+            found(SearchProviderQuery {
+                parent_id: Some(Uuid::nil()),
+                ..term()
+            })
+            .await
+            .len(),
+            5,
+            "a nil parent scopes nothing"
+        );
+    }
+
+    /// `ApplyUserAccessFilter`: a user's candidates are in the libraries they
+    /// may open, or by-name items when no parent scopes the search (for a
+    /// restricted user, only those with media they can see); with no user, or
+    /// an id no user has, nothing is filtered.
+    #[tokio::test]
+    async fn provider_candidates_keep_to_the_users_libraries() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (inside, outside, genre) = (id(0x41), id(0x42), id(0x43));
+        seed_titled(&db, inside, BaseItemKind::Movie, "Earth Inside").await;
+        seed_library_over(&db, &[inside]).await;
+        seed_top_parented_item(&db, outside, BaseItemKind::Movie, "Earth Outside", id(0x4f)).await;
+        set_clean_name(&db, outside, "Earth Outside").await;
+        seed_titled(&db, genre, BaseItemKind::Genre, "Earth Genre").await;
+        let (viewer, nobody) = (id(0x51), id(0x52));
+        seed_user_with_defaults(&db, viewer).await;
+        seed_named_user(&db, nobody, "nobody").await;
+
+        let mgr = manager(&db);
+        let found = |user_id: Option<Uuid>| {
+            let mgr = &mgr;
+            async move {
+                let mut ids: Vec<Uuid> = mgr
+                    .get_search_results(&SearchProviderQuery {
+                        user_id,
+                        ..provider_query("earth")
+                    })
+                    .await
+                    .expect("results")
+                    .iter()
+                    .map(|r| r.item_id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(
+            found(Some(viewer)).await,
+            vec![inside, genre],
+            "a by-name item belongs to no library and is exempt from the scope"
+        );
+        assert_eq!(
+            found(Some(nobody)).await,
+            Vec::<Uuid>::new(),
+            "without EnableAllFolders a user is restricted, and a genre needs media they can see \
+             (ApplyItemByNameAccessFiltering)"
+        );
+        assert_eq!(found(None).await, vec![inside, outside, genre]);
+        assert_eq!(found(Some(id(0x5f))).await, vec![inside, outside, genre]);
+    }
+
+    /// A term that is blank once trimmed, or once cleaned, finds nothing.
+    #[tokio::test]
+    async fn a_term_that_cleans_to_nothing_has_no_candidates() {
+        let db = test_db().await;
+        seed_titled(&db, Uuid::from_u128(0x61), BaseItemKind::Movie, "Earth").await;
+        let mgr = manager(&db);
+        for term in ["   ", "!!!"] {
+            assert!(
+                mgr.get_search_results(&provider_query(term))
+                    .await
+                    .expect("results")
+                    .is_empty(),
+                "{term:?}"
+            );
+        }
     }
 }
