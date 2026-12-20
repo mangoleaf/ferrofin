@@ -595,8 +595,8 @@ impl FfmpegCapabilitiesBuilder {
         self
     }
 
-    /// Sets whether this Mac can decode AV1 in hardware.
-    #[cfg(test)]
+    /// Sets whether this Mac can decode AV1 in hardware: the server's
+    /// `ApplePlatformHelper.HasAv1HardwareAccel` port, read at boot.
     #[must_use]
     pub fn videotoolbox_av1_decode(mut self, available: bool) -> Self {
         self.caps.is_videotoolbox_av1_decode = available;
