@@ -1,5 +1,6 @@
 //! Hardware decode for the analysis scans, from upstream's `12.0`
-//! (`3050644`, PR 1172, and the QSV part of `bccf791`, PR 1173):
+//! (`3050644`, PR 1172, and `bccf791`'s QSV on Windows and VideoToolbox,
+//! PR 1173):
 //! `UseHardwareDecoding` decodes H.264 and HEVC for the keyframe scan, the
 //! recap black-frame scan and the black interval probe on the hardware the
 //! server's playback uses, with the frames returned to system memory. A scan
@@ -9,10 +10,9 @@
 //! The method is the plugin's own table (`HardwareDecodeMethod`), not the
 //! transcode's input arguments: those keep the frames on the device for the
 //! hardware filters, and the scans' filters run on the CPU. It follows
-//! NVENC, VAAPI and QSV only: under AMF (not supported, owner decision
-//! 2026-08-26), which upstream decodes through D3D11VA, the scans stay in
-//! software, as under RKMPP and V4L2M2M. VideoToolbox is supported, but its
-//! decode here is open work (gl-2175), so its scans stay in software too.
+//! NVENC, VAAPI, QSV and VideoToolbox: under AMF (not supported, owner
+//! decision 2026-08-26), which upstream decodes through D3D11VA, the scans
+//! stay in software, as under RKMPP and V4L2M2M.
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -168,8 +168,8 @@ pub(crate) fn hwaccel(method: &[String]) -> Option<&str> {
 /// software. VAAPI decodes on the server's VAAPI device and only on Linux,
 /// NVENC through CUDA, and QSV through VAAPI on Linux ([`linux_qsv_method`])
 /// and through D3D11VA on Windows ([`windows_qsv_device`]), both only while
-/// `PreferSystemNativeHwDecoder` is on. No output format is set, so each
-/// frame comes back to system memory.
+/// `PreferSystemNativeHwDecoder` is on, and VideoToolbox only on macOS. No
+/// output format is set, so each frame comes back to system memory.
 pub(crate) fn hardware_decode_method(encoding: &EncodingOptions) -> Vec<String> {
     let method: Vec<&str> = match encoding.hardware_acceleration_type {
         HardwareAccelerationType::vaapi if cfg!(target_os = "linux") => {
@@ -194,9 +194,11 @@ pub(crate) fn hardware_decode_method(encoding: &EncodingOptions) -> Vec<String> 
                 "d3d11va".to_owned(),
             ];
         }
-        // AMF is not supported (owner decision 2026-08-26); VideoToolbox's
-        // decode is open work (gl-2175); RKMPP and V4L2M2M decode in software
-        // upstream too.
+        HardwareAccelerationType::videotoolbox if cfg!(target_os = "macos") => {
+            vec!["-hwaccel", "videotoolbox"]
+        }
+        // AMF is not supported (owner decision 2026-08-26); RKMPP and V4L2M2M
+        // decode in software upstream too.
         _ => Vec::new(),
     };
     method.into_iter().map(str::to_owned).collect()
@@ -245,7 +247,11 @@ pub(crate) fn windows_qsv_device(qsv_device: Option<&str>) -> String {
 /// the codec on hardware: H.264 and HEVC at `yuv420p` or `yuvj420p`, and
 /// 10-bit 4:2:0 HEVC while 10-bit HEVC decodes on hardware. HEVC `RExt`,
 /// H.264 High 4:2:2 and High 4:4:4 (refused by profile, since they can be
-/// encoded at 4:2:0), Hi10P H.264 and AV1 stay in software.
+/// encoded at 4:2:0), Hi10P H.264 and AV1 stay in software. QSV on Windows
+/// and VideoToolbox decode the same formats without having been compared with
+/// software. Under VideoToolbox the server's playback decodes more on hardware
+/// than the scans do: HEVC `RExt`, 10-bit HEVC with its setting off, and on
+/// Apple Silicon H.264 High 4:2:2 and High 4:4:4.
 pub(crate) fn decodes_on_hardware(
     encoding: &EncodingOptions,
     stream: Option<&VideoStream>,
@@ -358,9 +364,9 @@ mod tests {
     /// maps to the hwaccel the server decodes with, on the device its VAAPI or
     /// QSV setting names (the row's device is in the setting its type reads,
     /// a 9 in the other), on the platforms where it decodes with it. Only the
-    /// column of the OS running the tests is checked. AMF and VideoToolbox
-    /// add nothing here (upstream: D3D11VA on Windows, VideoToolbox on
-    /// macOS), and NVENC maps to CUDA everywhere, as upstream.
+    /// column of the OS running the tests is checked, and CI runs none on
+    /// macOS. AMF adds nothing here (upstream: D3D11VA on Windows), and
+    /// NVENC maps to CUDA everywhere, as upstream.
     #[rstest::rstest]
     #[case(
         HardwareAccelerationType::vaapi,
@@ -406,7 +412,14 @@ mod tests {
         ""
     )]
     #[case(HardwareAccelerationType::qsv, "", false, "", "", "")]
-    #[case(HardwareAccelerationType::videotoolbox, "", true, "", "", "")]
+    #[case(
+        HardwareAccelerationType::videotoolbox,
+        "",
+        true,
+        "",
+        "",
+        "-hwaccel videotoolbox"
+    )]
     #[case(HardwareAccelerationType::rkmpp, "", true, "", "", "")]
     #[case(HardwareAccelerationType::v4l2m2m, "", true, "", "", "")]
     fn hardware_decode_methods_follow_the_acceleration_type(
@@ -415,7 +428,7 @@ mod tests {
         #[case] prefer_native: bool,
         #[case] linux: &str,
         #[case] windows: &str,
-        #[case] other: &str,
+        #[case] mac_os: &str,
     ) {
         let qsv = kind == HardwareAccelerationType::qsv;
         let encoding = EncodingOptions {
@@ -429,8 +442,11 @@ mod tests {
             windows
         } else if cfg!(target_os = "linux") {
             linux
+        } else if cfg!(target_os = "macos") {
+            mac_os
         } else {
-            other
+            // Upstream's theory has columns for these three only.
+            return;
         };
         assert_eq!(hardware_decode_method(&encoding).join(" "), expected);
     }

@@ -119,7 +119,7 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   follows Jellyfin's Apple chain, verified against the upstream argument shapes but
   **not yet run on a Mac**, and encodes H.264 and HEVC with `h264_videotoolbox` and
   `hevc_videotoolbox`. It decodes AV1 on Apple Silicon newer than M1 and M2 and makes
-  trickplay frames on the GPU; Intro Skipper's decode is open work.
+  trickplay frames on the GPU; Intro Skipper's scans decode on it too.
   **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device

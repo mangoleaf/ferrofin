@@ -324,11 +324,14 @@ compare with.
     (`delete_segments`), so an item without a segment already serves what a
     publish would give it, and a kept user segment is published back. A
     re-keyed item's journal moves with its rows;
-  - hardware decode (`3050644`, and `bccf791`'s QSV on Windows): with
-    `UseHardwareDecoding` on (off by default, in no hash), the keyframe scan,
-    the recap black-frame scan and the black interval probe decode H.264 and
-    HEVC on the hardware the server's playback uses, in the formats upstream
-    measured (`ffmpeg/hardware.rs`, `decodes_on_hardware`). A scan starts on
+  - hardware decode (`3050644`, and `bccf791`'s QSV on Windows and
+    VideoToolbox): with `UseHardwareDecoding` on (off by default, in no
+    hash), the keyframe scan, the recap black-frame scan and the black
+    interval probe decode H.264 and HEVC on the hardware the server's playback
+    uses, in the formats upstream measured under VAAPI and D3D11VA
+    (`ffmpeg/hardware.rs`, `decodes_on_hardware`); QSV on Windows and
+    VideoToolbox decode them on upstream's untested assumption that they
+    match software. A scan starts on
     hardware only while the server's ffmpeg lists the hwaccel and no session
     transcodes video, probes the file's video stream first, adds `-xerror`, and
     a hardware run that fails to start, times out or exits nonzero is thrown
@@ -748,10 +751,9 @@ compare with.
     derived has no provenance (`Unknown`), so the Preview pass's stale
     cleanup takes it under the Preview hash it was stored with, and the
     derive makes it again.
-  - **Hardware decode:** NVENC, VAAPI and QSV only: under AMF (not
+  - **Hardware decode:** NVENC, VAAPI, QSV and VideoToolbox: under AMF (not
     supported, owner decision 2026-08-26), which upstream decodes through
-    D3D11VA, the scans stay in software, and so they do under VideoToolbox
-    until its decode is ported here. The keyframe scan's
+    D3D11VA, the scans stay in software. The keyframe scan's
     page pipe decodes on hardware and, on a 10-bit 4:2:0 source, converts
     through `yuv420p10le` first; a hardware run that exits nonzero, times out
     or breaks the pipe is thrown away and run again in software. The video

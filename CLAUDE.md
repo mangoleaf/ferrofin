@@ -564,7 +564,7 @@ The real remaining gaps are **by design**, not un-ported routes:
   2026-12-18: the owner verifies it on Macs. It decodes, scales, deinterlaces, rotates,
   tone-maps, burns subtitles in and encodes H.264 and HEVC on the GPU, decodes AV1 on
   Apple Silicon newer than M1 and M2, and makes trickplay frames on the GPU; Intro
-  Skipper's decode is being ported too. It has not yet been run on a Mac.
+  Skipper's scans decode on it too. It has not yet been run on a Mac.
 - **Images are shrunk with Lanczos3, not Skia's filters** — owner decisions (2026-11-05, narrowed to
   shrinks 2026-11-23). Upstream's `SkiaEncoder.ResizeImage` shrinks with bilinear sampling over mipmaps
   and then sharpens with a 3×3 kernel (`SharpenInPlace`); Ferrofin shrinks with Lanczos3
