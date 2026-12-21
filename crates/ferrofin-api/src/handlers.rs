@@ -4959,19 +4959,95 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
         upstream_method: "ReportViewing",
         ferrofin: "handlers/session.rs report_viewing (a missing or blank itemId a 400 before \
-               anything else, as [Required] model validation; sessionId absent or blank the \
-               caller's own, RequestHelpers.GetSessionId; controlling_session_id → \
-               assert_can_control: \
-               GetSession's 404 and AssertCanControl's 403) → ferrofin-core session_manager.rs \
+               anything else, as [Required] model validation; current_session_id first, \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too; the itemId read as new Guid(itemId) reads it (parse_dotnet_guid: \
+               Guid.Parse's formats, trimmed) and a nil one refused, GetItemById's \
+               ArgumentException 400, before the session is looked up; sessionId absent or \
+               blank the caller's own; assert_can_control: GetSession's 404 and \
+               AssertCanControl's 403) → ferrofin-core session_manager.rs \
                report_now_viewing_item (SessionManager.ReportNowViewingItem: the library item, \
                with no user check, built by get_item_info as GetItemInfo(item, null), an unknown \
                item GetItemInfo's ArgumentNullException 400), shown by GET /Sessions",
-        date: "2026-11-02",
+        date: "2026-12-20",
         divergences: &[
             "An itemId that is not a GUID answers 400; upstream's new Guid(itemId) throws a \
          FormatException, a 500. Jellyfin bug not ported.",
-            "The 400 (a malformed or unknown itemId), 403 and 404 bodies are Ferrofin's error \
-             shape, not upstream's. Fix path: gl-666.",
+            "The 400 (a malformed, nil or unknown itemId), 403 and 404 bodies are Ferrofin's \
+             error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Viewing",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "DisplayContent",
+        ferrofin: "handlers/session.rs display_content (RequiredRouteString sessionId, a blank \
+               one [Required]'s 400; DisplayContentQuery: itemType a defined BaseItemKind \
+               (defined_enum), itemId and itemName kept as sent, each refused absent or blank by \
+               the query binder's [Required] table; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's \
+               user-less one too) → a DisplayContent GeneralCommand carrying ItemId, ItemName \
+               and ItemType (the enum's name) with the nil ControllingUserId \
+               (SessionManager.SendBrowseCommand; the item is never looked up) → ferrofin-core \
+               session_manager.rs send_general_command → send_to_controllable \
+               (SendGeneralCommand: GetSessionToRemoteControl's 404, AssertCanControl's 403, \
+               then SendMessageToSession to whatever controllers the session has, none a 204 \
+               that sends nothing)",
+        date: "2026-12-20",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Message",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendMessageCommand",
+        ferrofin: "handlers/session.rs send_message_command (RequiredRouteString sessionId; \
+               JsonBody<MessageCommand>, a missing, empty or malformed body the binder's 400 and \
+               TimeoutMs a long read bare or quoted; a missing, null, empty or blank Text model \
+               validation's 400 keyed Text before anything else, MessageCommand.Text's \
+               [Required(AllowEmptyStrings = false)]; a Header string.IsNullOrWhiteSpace \
+               matches becomes \"Message from Server\"; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's \
+               user-less one too) → ferrofin-core session_manager.rs send_message_command \
+               (SessionManager.SendMessageCommand: a DisplayMessage GeneralCommand carrying \
+               Header, Text and TimeoutMs when set, with the nil ControllingUserId) → \
+               send_general_command → send_to_controllable (SendGeneralCommand: \
+               GetSessionToRemoteControl's 404, AssertCanControl's 403, then the session's \
+               controllers)",
+        date: "2026-12-20",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/User/{userId}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "AddUserToSession",
+        ferrofin: "handlers/session.rs add_user_to_session (RequiredRouteString sessionId; userId \
+               a DotnetGuid, Guid's route binding, a malformed one the binder's 400; \
+               current_session_id: RequestHelpers.GetSessionId, logging the caller's session, an \
+               API key's user-less one too; assert_can_control: GetSession's 404 and \
+               AssertCanControl's 403; then AssertCanAttachUser's 403 for a caller that attaches \
+               another user without being an administrator, an API key exempt) → ferrofin-core \
+               session_manager.rs add_additional_user (SessionManager.AddAdditionalUser: the \
+               session's own user ArgumentException's 400; an attached user again changes \
+               nothing and is never read; a user not attached yet is read (GetUserById, \
+               between two holds of the session lock), one that does not exist, the nil id \
+               included, a 400, else appended as a SessionUserInfo with its name), shown by GET \
+               /Sessions' AdditionalUsers",
+        date: "2026-12-20",
+        divergences: &[
+            "The 400 (the session's own user, a user that does not exist), 403 and 404 bodies \
+             are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
