@@ -5,13 +5,13 @@ Third-party notices for ferrofin-server
 
 ferrofin-server is Ferrofin's own code, under GPL-3.0-only (see the copyright
 file beside this one), built together with the Rust standard library (MIT OR
-Apache-2.0), the third-party Rust crates and C libraries below, and the
-JavaScript code editor of a plugin settings page, which keep their own
-licenses. Each section of the license list at the end is one license text
-and the crates it covers. The C libraries are compiled from the -sys crates that
-carry them: AWS-LC (aws-lc-sys), jemalloc (tikv-jemalloc-sys), libwebp
-(libwebp-sys) and SQLite (libsqlite3-sys; public domain). libjpeg-turbo is
-compiled from its own release source and linked through turbojpeg-sys.
+Apache-2.0), the third-party Rust crates and C libraries below, code ported from
+the blurhash crate, and the JavaScript code editor of a plugin settings page,
+which keep their own licenses. Each section of the license list at the end is
+one license text and the crates it covers. The C libraries are compiled from the
+-sys crates that carry them: AWS-LC (aws-lc-sys), jemalloc (tikv-jemalloc-sys),
+libwebp (libwebp-sys) and SQLite (libsqlite3-sys; public domain). libjpeg-turbo
+is compiled from its own release source and linked through turbojpeg-sys.
 
 This software is based in part on the work of the Independent JPEG Group.
 
@@ -44,6 +44,33 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+The BlurHash encoder of ferrofin-drawing and the build script of its lookup
+tables are ported from the blurhash crate 0.2.3
+(https://github.com/whisperfish/blurhash-rs, MIT OR Apache-2.0), taken under
+its MIT License:
+
+MIT License
+
+Copyright (c) 2019 Raincal
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 The settings page of the JavaScript Injector extension edits scripts in a
 code editor whose files are compiled into ferrofin-server as cdnjs builds

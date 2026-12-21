@@ -2456,6 +2456,56 @@ async fn display_content_carries_no_controlling_user() {
     );
 }
 
+/// `RequestHelpers.GetSessionId` logs the caller's session before each of
+/// these actions, an API key's user-less one too, and that session controls
+/// the target (`AssertCanControl` lets a user-less controller through).
+#[tokio::test]
+async fn an_api_key_controls_a_session_from_its_own_user_less_session() {
+    for (uri, body) in [
+        (
+            format!("/Sessions/{SESSION_ID}/Message"),
+            r#"{"Text":"hello"}"#,
+        ),
+        (
+            format!("/Sessions/{SESSION_ID}/Viewing?itemType=Movie&itemId={ITEM_ID}&itemName=Film"),
+            "",
+        ),
+        (format!("/Sessions/{SESSION_ID}/User/{GUEST_ID}"), ""),
+        (
+            format!("/Sessions/Viewing?sessionId={SESSION_ID}&itemId={ITEM_ID}"),
+            "",
+        ),
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state_with_auth(
+                sessions.clone(),
+                user_data,
+                Arc::new(OkUsers),
+                &OkAuth {
+                    elevated: false,
+                    api_key: true,
+                },
+            ),
+            "POST",
+            &uri,
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{uri}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(
+            sessions.calls.lock().unwrap().logged_users,
+            vec![None],
+            "{uri}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn attaching_another_user_needs_admin_but_removal_only_needs_control() {
     let (sessions, user_data) = recording();
@@ -2621,6 +2671,48 @@ async fn report_viewing_wants_an_item_first_and_reads_a_blank_session_as_the_cal
         viewing.map(|(session, _)| session).as_deref(),
         Some(SESSION_ID)
     );
+}
+
+/// `ReportNowViewingItem` reads the id with `new Guid(itemId)` and looks it
+/// up before it finds the session: a malformed id and the nil id answer 400
+/// even for a session the caller may not control, and every spelling
+/// `Guid.Parse` reads names the item.
+#[tokio::test]
+async fn report_viewing_reads_the_item_id_as_new_guid_does_before_the_session() {
+    let (sessions, user_data) = recording();
+    let app = state(sessions.clone(), user_data);
+    for item in ["not-a-guid", "00000000-0000-0000-0000-000000000000"] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?sessionId=forbidden-session&itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{item}");
+    }
+    assert!(sessions.calls.lock().unwrap().now_viewing.is_none());
+    for item in [
+        format!("%20{ITEM_ID}%20"),
+        format!("({ITEM_ID})"),
+        format!("%7B{ITEM_ID}%7D"),
+        ITEM_ID.simple().to_string().to_uppercase(),
+    ] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{item}");
+        let viewing = sessions.calls.lock().unwrap().now_viewing.take();
+        assert_eq!(
+            viewing.map(|(_, id)| id),
+            Some(ITEM_ID.to_string()),
+            "{item}"
+        );
+    }
 }
 
 #[tokio::test]

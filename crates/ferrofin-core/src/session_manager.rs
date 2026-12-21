@@ -2491,30 +2491,37 @@ impl SessionManager for FerrofinSessionManager {
         session_id: &str,
         user_id: Uuid,
     ) -> Result<(), ServiceError> {
+        let not_found = || ServiceError::not_found(format!("session {session_id}"));
+        {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .values()
+                .find(|s| s.id == session_id)
+                .ok_or_else(not_found)?;
+            if session.user_id == user_id {
+                return Err(ServiceError::invalid_input(
+                    "the requested user is already the primary user of the session",
+                ));
+            }
+            if session.contains_user(user_id) {
+                return Ok(());
+            }
+        }
+        // `GetUserById(userId) ?? throw new ArgumentException(...)`, only for a
+        // user not attached yet: one that does not exist is refused, never
+        // attached as a nameless guest. A database read, so not under the lock.
         let user_name = self
             .user_manager
             .get_user_by_id(user_id)
             .await?
-            .map(|u| u.username);
+            .ok_or_else(|| ServiceError::invalid_input("The requested user does not exist."))?
+            .username;
         let mut sessions = self.sessions.lock().await;
         let session = sessions
             .values_mut()
             .find(|s| s.id == session_id)
-            .ok_or_else(|| ServiceError::not_found(format!("session {session_id}")))?;
-        if session.user_id == user_id {
-            return Err(ServiceError::invalid_input(
-                "the requested user is already the primary user of the session",
-            ));
-        }
-        if session
-            .additional_users
-            .iter()
-            .all(|u| u.user_id != user_id)
-        {
-            // `GetUserById(userId) ?? throw new ArgumentException(...)`: a user
-            // that does not exist is refused, never attached as a nameless guest.
-            let user_name = user_name
-                .ok_or_else(|| ServiceError::invalid_input("The requested user does not exist."))?;
+            .ok_or_else(not_found)?;
+        if !session.contains_user(user_id) {
             session.additional_users.push(SessionUserInfo {
                 user_id,
                 user_name: Some(user_name),
