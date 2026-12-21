@@ -3501,6 +3501,7 @@ mod tests {
             ),
         );
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        warm_up(std::path::Path::new(&script), std::path::Path::new(&log));
         let ffmpeg = Ffmpeg::new(script, "ffprobe").with_hardware_decode(Arc::new(nvenc()));
         let options = ProcessOptions {
             timeout: Some(Duration::from_millis(500)),
@@ -3704,6 +3705,7 @@ mod tests {
         )
         .expect("script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        warm_up(&script, &runs);
         let options = ProcessOptions {
             timeout: Some(Duration::from_millis(500)),
             ..ProcessOptions::default()
@@ -3736,8 +3738,27 @@ mod tests {
         assert_eq!(pipe_runs(&runs).len(), 1);
     }
 
+    /// Runs the fake ffmpeg `script` once with no arguments, outside any time
+    /// limit, then deletes the `log` its run wrote. macOS checks an executable
+    /// file the first time it runs, which took 110 to 460 ms for a new script
+    /// on an M2 Pro, and more with the suite running beside it: a 500 ms limit
+    /// could run out before the script had logged its arguments. Later runs of
+    /// the same file take a few milliseconds, so the timed runs time the
+    /// script alone.
+    #[cfg(unix)]
+    fn warm_up(script: &std::path::Path, log: &std::path::Path) {
+        let status = std::process::Command::new(script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run the script");
+        assert!(status.success(), "{status}");
+        std::fs::remove_file(log).expect("delete the warm-up's log");
+    }
+
     /// An ffmpeg in `dir` that logs each command line to `dir/log`, then runs
-    /// the `case "$*" in` arms `arms`, under [`nvenc`]'s gates.
+    /// the `case "$*" in` arms `arms`, under [`nvenc`]'s gates. It has run
+    /// once ([`warm_up`]) and logged nothing.
     #[cfg(unix)]
     fn ffmpeg_script(dir: &std::path::Path, arms: &str) -> Ffmpeg {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3752,6 +3773,7 @@ mod tests {
         )
         .expect("write");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        warm_up(&script, &log);
         Ffmpeg::new(script.to_string_lossy(), "ffprobe").with_hardware_decode(Arc::new(nvenc()))
     }
 

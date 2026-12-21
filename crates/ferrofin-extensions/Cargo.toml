@@ -77,3 +77,8 @@ tracing-subscriber.workspace = true
 # Certificates and in-process TLS servers for the LDAP-Auth connection tests.
 rcgen.workspace = true
 tokio-rustls.workspace = true
+
+# The LDAP-Auth connection tests' refused port on macOS: an IPv6-only socket,
+# which neither std nor tokio can make.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+socket2.workspace = true

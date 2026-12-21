@@ -642,7 +642,15 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join(std::ffi::OsStr::from_bytes(b"bad\xff"));
-        std::fs::create_dir(&root).unwrap();
+        match std::fs::create_dir(&root) {
+            Ok(()) => {}
+            // APFS stores names as UTF-8 and refuses any other (EILSEQ), so on
+            // macOS no such root can exist. Its name is refused before the path
+            // is looked up, so the check stands without the directory.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {}
+            Err(error) => panic!("{error}"),
+        }
         assert_eq!(
             library_location(&root, &[]).await,
             Err("the path is not valid UTF-8".to_owned())

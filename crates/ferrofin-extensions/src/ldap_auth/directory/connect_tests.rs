@@ -466,19 +466,76 @@ async fn certificate_files_that_cannot_be_read_fail_the_connect_step() {
     );
 }
 
+/// A port on 127.0.0.1 that refuses connections, held until this is dropped:
+/// a port bound then dropped is free for another test process's listener.
+struct ClosedPort {
+    port: u16,
+    #[cfg(not(target_os = "macos"))]
+    _held: tokio::net::TcpSocket,
+    #[cfg(target_os = "macos")]
+    _held: (std::net::TcpStream, std::net::TcpStream, socket2::Socket),
+}
+
+impl ClosedPort {
+    /// Bound and never listening, so connecting is refused. The hold is
+    /// exclusive only without `SO_REUSEADDR`, as the assert checks.
+    #[cfg(not(target_os = "macos"))]
+    fn hold() -> Self {
+        let held = tokio::net::TcpSocket::new_v4().expect("socket");
+        held.bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let port = held.local_addr().expect("addr").port();
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "port is held"
+        );
+        Self { port, _held: held }
+    }
+
+    /// On macOS a connection request for a socket that is bound and not
+    /// listening is dropped, not refused as on Linux, so connecting to the
+    /// hold above waits out the connect timeout. Here the port is held by a
+    /// connection whose listener is closed, and by an IPv6-only socket on
+    /// `[::]` that never listens. A new IPv4 connection reaches neither, so
+    /// it is refused. A bind to port 0 hands their port to no listener on
+    /// 127.0.0.1, `0.0.0.0` or dual-stack `[::]` (checked by binding every
+    /// port of the ephemeral range), and the asserts check a bind of it
+    /// without `SO_REUSEADDR` and a dual-stack one. Only a bind of this very
+    /// port with `SO_REUSEADDR` on IPv4 could still take it.
+    #[cfg(target_os = "macos")]
+    fn hold() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        drop(listener);
+        let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
+            .expect("socket");
+        v6.set_only_v6(true).expect("IPv6 only");
+        v6.bind(&std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
+            .expect("bind [::]");
+        let plain = tokio::net::TcpSocket::new_v4().expect("socket");
+        assert!(
+            plain
+                .bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                .is_err(),
+            "port is held"
+        );
+        assert!(
+            std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_err(),
+            "port is held for a dual-stack listener"
+        );
+        Self {
+            port,
+            _held: (client, server, v6),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_closed_port_or_a_bad_port_fails_the_connect_step() {
-    // Bound for the whole test and never listening, so connecting is refused.
-    // A port bound then dropped is free for another test process's listener.
-    // The hold is exclusive only without `SO_REUSEADDR`, as the assert checks.
-    let held = tokio::net::TcpSocket::new_v4().expect("socket");
-    held.bind("127.0.0.1:0".parse().expect("addr"))
-        .expect("bind");
-    let port = held.local_addr().expect("addr").port();
-    assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
-        "port is held"
-    );
+    let held = ClosedPort::hold();
+    let port = held.port;
     let mut options = ldaps("127.0.0.1", port, CertificateVerification::None);
     options.use_ssl = false;
 
