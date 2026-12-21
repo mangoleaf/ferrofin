@@ -78,7 +78,12 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
 /// little-endian, the last eight bytes are in order.
 #[must_use]
 pub fn get_md5(str: &str) -> Uuid {
-    let utf16le: Vec<u8> = str.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // At most two bytes per UTF-8 byte: a unit for each of 1 to 3 bytes, two
+    // for 4.
+    let mut utf16le = Vec::with_capacity(str.len() * 2);
+    for unit in str.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
     let digest = md5::compute(&utf16le);
 
     // .NET Guid(byte[16]): fields Data1 (u32) and Data2/Data3 (u16) are stored
@@ -92,6 +97,33 @@ pub fn get_md5(str: &str) -> Uuid {
         digest[15],
     ];
     Uuid::from_bytes(bytes)
+}
+
+#[cfg(test)]
+mod get_md5_tests {
+    /// The .NET `Guid` of the MD5 of each string's UTF-16LE bytes, from
+    /// Python (`uuid.UUID(bytes_le=hashlib.md5(s.encode("utf-16-le")).digest())`):
+    /// ASCII, Latin, CJK, a character outside the BMP (a surrogate pair), and
+    /// 27, 28 and 32 characters (54, 56 and 64 bytes, either side of where the
+    /// padding needs a second block).
+    #[test]
+    fn hashes_the_utf16le_bytes_into_a_dotnet_guid() {
+        for (input, guid) in [
+            ("", "d98c1dd4-008f-04b2-e980-0998ecf8427e"),
+            ("abc", "cf7314ce-c680-fdb3-a8e3-dfc006adc315"),
+            (
+                "/media/movies/Amélie (2001)/poster.jpg638703456000000000",
+                "ac08880a-d4a6-3558-9e6f-8fb354d5002d",
+            ),
+            ("日本語のタイトル", "7f0599d2-79a4-3ce4-f86c-bf27d3c7e299"),
+            ("emoji 🎬 test", "9d070228-6c35-f260-50ba-15ac4a5e26ff"),
+            (&"x".repeat(27), "724a3432-d014-02b2-7ab9-ab2979fba284"),
+            (&"x".repeat(28), "bff3cae3-b418-23b4-f6da-451e7ea19c47"),
+            (&"x".repeat(32), "d0711866-51dd-8bcf-2009-37eb65241f18"),
+        ] {
+            assert_eq!(super::get_md5(input).to_string(), guid, "{input:?}");
+        }
+    }
 }
 
 #[cfg(test)]
