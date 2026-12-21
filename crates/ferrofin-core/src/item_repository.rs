@@ -81,6 +81,7 @@ struct EpisodeOrderRow {
     parent_index_number: Option<i64>,
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
+    sort_name: Option<String>,
     data: Option<String>,
 }
 
@@ -97,6 +98,7 @@ impl From<EpisodeOrderRow> for BaseItemEntity {
             parent_index_number: row.parent_index_number,
             premiere_date: row.premiere_date,
             presentation_unique_key: row.presentation_unique_key,
+            sort_name: row.sort_name,
             data: row.data,
             ..Self::default()
         }

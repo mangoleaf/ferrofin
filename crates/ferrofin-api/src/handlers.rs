@@ -10903,22 +10903,24 @@ pub const VERIFIED: &[Verified] = &[
                get_item_by_id_for_user and the Series type, GetItemById<Series>(seriesId, \
                user)'s 404; build_dto_options for new DtoOptions { Fields \
                }.AddAdditionalDtoOptions; Folder.GetItemList → Series.GetItemsInternal's query: \
-               the user, IsSpecialSeason and AdjacentTo, then SetSeasonQueryOptions' \
+               the user, IsSpecialSeason (translate_query.rs: IndexNumber = 0, else IS NOT 0, \
+               which keeps a season with no number as EF Core's C# null semantics for \
+               IndexNumber != 0 do) and AdjacentTo, then SetSeasonQueryOptions' \
                SeriesPresentationUniqueKey (presentation_key, GetPresentationUniqueKey), \
                Season, SortName ascending, and season_is_missing: IsMissing = false for a user \
                who hides missing episodes, else isMissing) → ferrofin-core library_manager.rs \
                get_item_list (LibraryManager.GetItemsResult with AddUserToQuery; \
                item_repository.rs adjacent_ids_resolved for ApplyAdjacencyFilter) → \
                dto_service.rs get_base_item_dtos with skip_visibility_check, the query's rating \
-               and tag filters standing for GetBaseItemDtos' IsVisible(user) (no difference \
-               found; whether a row with a stale inherited rating shows one is open, item 5 of \
-               gl-2212); \
+               and tag filters standing for GetBaseItemDtos' IsVisible(user) (no repro of a \
+               difference: the tag filters read the ancestors' tags as GetInheritedTags does; \
+               the rating filter reads the stored InheritedParentalRatingValue, which every edit \
+               keeps with OnMetadataChanged and cascades to seasons and episodes, and a rating \
+               raised on the series hides the series first, a 404; not checked: a refresh that \
+               changes a season's rating and leaves its episodes' stored one); \
                QueryResult(items): StartIndex 0, TotalRecordCount the item count",
         date: "2026-12-20",
         divergences: &[
-            "isSpecialSeason=false leaves out a season with no IndexNumber (IndexNumber <> 0 in \
-             SQL); upstream's EF Core query keeps C#'s null semantics for IndexNumber != 0 and \
-             lists it (measured on 12.4). Fix path: gl-2212.",
             "The 400 (a nil series id), 403 (another user's id without the administrator role) \
              and 404 (no series the user can see) bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
@@ -10943,37 +10945,28 @@ pub const VERIFIED: &[Verified] = &[
                library_manager.rs get_episode_order_rows (Series.GetEpisodes' and \
                GetSeasonEpisodes' query: the series' SeriesPresentationUniqueKey, Episode and \
                Season, SortName, IsMissing = false unless missing episodes are included); the \
-               season by number among those seasons (GetSeasons().FirstOrDefault); each \
+               season by number, the first by SortName (GetSeasons(user).FirstOrDefault) under \
+               SetSeasonQueryOptions' missing rule (season_is_missing): among those seasons \
+               when the two rules agree, else from get_item_list's seasons query; each \
                episode's season by SeasonId, else ParentId, else, stored under the series, by \
                ParentIndexNumber (Episode.Season, FindSeasonId); season_episode_rows \
                (FilterEpisodesBySeason: AiredSeasonNumber for a numbered non-zero season with \
                DisplaySpecialsWithinSeasons on, the virtual-season and presentation-key arms, \
                and with it off the season ancestry GetSeasonEpisodes' \
                AncestorWithPresentationUniqueKey query imposes; LibraryManager.Sort's \
-               AiredEpisodeOrder as a stable sort); for all episodes every season's list \
+               AiredEpisodeOrder as a stable sort, and for season 0 its SortName \
+               (SortNameComparer, OrdinalIgnoreCase, stable; the narrow read carries SortName)); \
+               for all episodes every season's list \
                flattened keeping a special's last appearance (Reverse, DistinctBy(Id), \
                Reverse); isMissing on LocationType Virtual; startItemId through its \
                PrimaryVersionId, then SkipWhile; FilterForAdjacency; sortBy=Random through the \
                repository's random order (Shuffle); TotalRecordCount before paging; paginate \
-               (ApplyPaging); the page's rows read by id → dto_service.rs get_base_item_dtos \
+               (ApplyPaging: Skip, then Take, which takes nothing for a negative limit); the \
+               page's rows read by id → dto_service.rs get_base_item_dtos \
                with skip_visibility_check, as the seasons row; QueryResult(startIndex, the \
                count, the DTOs)",
         date: "2026-12-20",
         divergences: &[
-            "A negative limit returns every episode from startIndex on; upstream's ApplyPaging \
-             Take(limit) returns none, with the same TotalRecordCount (measured on 12.4). Fix \
-             path: gl-2212.",
-            "Season 0's episodes keep the query's SortName order, which compares code units; \
-             upstream's GetSeasonEpisodes sorts them again with SortNameComparer \
-             (OrdinalIgnoreCase), so specials whose numbers tie or are absent and whose titles \
-             differ in case are listed in another order (a Look Back before Behind the Scenes \
-             upstream, measured on 12.4; after it here). Fix path: gl-2212.",
-            "With season and no seasonId, the season is picked from seasons read under the \
-             episodes' missing rule (every season for an API key or a user who displays missing \
-             episodes, else none missing); upstream's GetSeasons applies SetSeasonQueryOptions' \
-             rule (none missing only for a user who hides them), so an API key naming such a \
-             user can list a missing season here that upstream does not find, and a userId \
-             naming no account cannot list one upstream finds. Fix path: gl-2212.",
             "The 400 (a nil seriesId, seasonId or startItemId), 403 (another user's id without \
              the administrator role) and 404 (no series, no season) bodies are Ferrofin's error \
              shape, not upstream's. Fix path: gl-666.",

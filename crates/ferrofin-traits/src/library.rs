@@ -692,7 +692,7 @@ pub trait LibraryManager: Send + Sync {
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
     /// [`Self::get_item_list`]'s rows with only the columns a season's episode
-    /// filter and the aired-order sort read
+    /// filter and its sorts read
     /// ([`ItemRepository::get_episode_order_rows`](crate::persistence::ItemRepository::get_episode_order_rows));
     /// this default returns the full rows.
     ///
