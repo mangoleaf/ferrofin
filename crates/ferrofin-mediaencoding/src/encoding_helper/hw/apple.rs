@@ -13,7 +13,9 @@
 //! | VideoToolbox, ffmpeg ≥ 7.0.1 | `videotoolbox_vld` surfaces | nothing |
 //! | VideoToolbox, older ffmpeg, or software | system memory | `format=…,hwupload` |
 //!
-//! and a software encoder takes them back with `hwdownload,format=nv12`.
+//! and a software encoder takes them back with `hwdownload,format=nv12`, behind
+//! the subtitle overlay when there is one (a departure from upstream, see
+//! `download_for_software_encoder`).
 
 use ferrofin_model::entities::HardwareAccelerationType;
 
@@ -47,6 +49,7 @@ pub fn apple_vid_filter_chain(input: &ChainInput<'_>) -> FilterChain {
 
     let is_vt_decoder = contains(input.video_decoder, "videotoolbox");
     let is_vt_encoder = contains(input.video_encoder, "videotoolbox");
+
     let is_vt_full_supported =
         input.caps.platform().is_macos() && is_videotoolbox_full_supported(input.caps);
 
@@ -196,7 +199,8 @@ pub fn apple_vid_filters_preferred(input: &ChainInput<'_>) -> FilterChain {
         }
         SubtitleOverlay::None => {}
     }
-    if input.subtitle.is_some() {
+    let has_subtitle = input.subtitle.is_some();
+    if has_subtitle {
         chain.sub.push("hwupload".to_owned());
         chain
             .overlay
@@ -205,8 +209,7 @@ pub fn apple_vid_filters_preferred(input: &ChainInput<'_>) -> FilterChain {
 
     if using_hw_surface {
         if !is_vt_encoder {
-            chain.main.push("hwdownload".to_owned());
-            chain.main.push("format=nv12".to_owned());
+            download_for_software_encoder(&mut chain, has_subtitle);
         }
         return chain;
     }
@@ -223,12 +226,32 @@ pub fn apple_vid_filters_preferred(input: &ChainInput<'_>) -> FilterChain {
             .main
             .insert(0, "format=nv12|p010le|videotoolbox_vld".to_owned());
         if !is_vt_encoder {
-            chain.main.push("hwdownload".to_owned());
-            chain.main.push("format=nv12".to_owned());
+            download_for_software_encoder(&mut chain, has_subtitle);
         }
     }
 
     chain
+}
+
+/// Brings the frames back to system memory for a software encoder.
+///
+/// Departs from upstream, which always appends the download to the main
+/// chain, so with a burned-in subtitle the overlay is handed system-memory
+/// frames. `overlay_videotoolbox` takes VideoToolbox frames only, and
+/// jellyfin-ffmpeg refuses that graph ("Impossible to convert between the
+/// formats supported by the filter 'Parsed_format_6' and the filter
+/// 'auto_scale_0'"; jellyfin-ffmpeg 8.1.3 on an M2 Pro, macOS 15.7.7,
+/// 2026-12-21). So with a subtitle the download follows the overlay, as the
+/// VAAPI chain's does behind its own overlay. On that Mac the ASS and PGS
+/// tracks then burn in where they belong, in their own colours.
+fn download_for_software_encoder(chain: &mut FilterChain, has_subtitle: bool) {
+    let tail = if has_subtitle {
+        &mut chain.overlay
+    } else {
+        &mut chain.main
+    };
+    tail.push("hwdownload".to_owned());
+    tail.push("format=nv12".to_owned());
 }
 
 #[cfg(test)]
@@ -449,12 +472,62 @@ mod tests {
                 "hwupload"
             ]
         );
+        // The software encoder's download follows the overlay, which takes
+        // VideoToolbox frames only (see `download_for_software_encoder`).
+        assert_eq!(
+            chain.overlay,
+            [
+                "overlay_videotoolbox=eof_action=pass:repeatlast=0",
+                "hwdownload",
+                "format=nv12"
+            ]
+        );
+        assert_eq!(chain.main, ["scale_vt=w=1280:h=720"]);
+    }
+
+    #[test]
+    fn a_videotoolbox_encoder_takes_the_overlay_on_the_gpu() {
+        let (caps, options) = (caps(), options());
+        let mut job = input(&caps, &options, VT_DECODER, "h264_videotoolbox");
+        job.subtitle = SubtitleOverlay::Text {
+            plain: "",
+            alpha_sub2video: "subtitles=f=a",
+            is_ass: true,
+        };
+        let chain = chain(&job);
         assert_eq!(
             chain.overlay,
             ["overlay_videotoolbox=eof_action=pass:repeatlast=0"]
         );
-        // The video's own chain still downloads for the software encoder.
-        assert_eq!(chain.main[1..], ["hwdownload", "format=nv12"]);
+        assert_eq!(chain.main, ["scale_vt=w=1280:h=720"]);
+    }
+
+    #[test]
+    fn an_ffmpeg_before_7_0_1_downloads_after_the_overlay_too() {
+        let caps = caps_with(FfmpegVersion::new(7, 0), &[]);
+        let options = options();
+        let mut job = input(&caps, &options, VT_DECODER, "libx264");
+        job.subtitle = SubtitleOverlay::Graphical {
+            width: Some(1920),
+            height: Some(1080),
+        };
+        let chain = chain(&job);
+        assert_eq!(
+            chain.main,
+            [
+                "format=nv12|p010le|videotoolbox_vld",
+                "hwupload",
+                "scale_vt=w=1280:h=720"
+            ]
+        );
+        assert_eq!(
+            chain.overlay,
+            [
+                "overlay_videotoolbox=eof_action=pass:repeatlast=0",
+                "hwdownload",
+                "format=nv12"
+            ]
+        );
     }
 
     #[test]
@@ -485,7 +558,11 @@ mod tests {
         assert_eq!(chain.sub[1..], ["format=bgra", "hwupload"]);
         assert_eq!(
             chain.overlay,
-            ["overlay_videotoolbox=eof_action=pass:repeatlast=0"]
+            [
+                "overlay_videotoolbox=eof_action=pass:repeatlast=0",
+                "hwdownload",
+                "format=nv12"
+            ]
         );
     }
 
