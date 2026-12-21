@@ -12,6 +12,11 @@ pub struct MessageCommand {
     pub header: Option<String>,
 
     /// Gets or sets the message text.
+    ///
+    /// `[Required(AllowEmptyStrings = false)]` upstream: a missing or `null`
+    /// text binds as `""`, so `POST /Sessions/{sessionId}/Message` refuses it
+    /// with model validation's `400`, as it refuses a blank one.
+    #[serde(default, deserialize_with = "crate::json::value::null_as_default")]
     pub text: String,
 
     /// Gets or sets the timeout in milliseconds after which the message should
