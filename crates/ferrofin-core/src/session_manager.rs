@@ -1615,6 +1615,12 @@ impl FerrofinSessionManager {
         };
         let user_id = user.as_ref().map(|_| target.user_id);
 
+        // Both translators start with `GetItemById(id)`, which throws
+        // `ArgumentException` for the nil id: a 400, whatever the other ids.
+        if command.item_ids.iter().any(Uuid::is_nil) {
+            return Err(ServiceError::invalid_input("Guid can't be empty"));
+        }
+
         let mut translated = command.clone();
         let mut items: Vec<Uuid> = Vec::new();
         if command.play_command == PlayCommand::PlayInstantMix {
@@ -2313,11 +2319,11 @@ impl SessionManager for FerrofinSessionManager {
         // C# builds a DisplayMessage GeneralCommand carrying the header/text.
         let mut arguments = std::collections::HashMap::new();
         if let Some(header) = &command.header {
-            arguments.insert("Header".to_owned(), header.clone());
+            arguments.insert("Header".to_owned(), Some(header.clone()));
         }
-        arguments.insert("Text".to_owned(), command.text.clone());
+        arguments.insert("Text".to_owned(), Some(command.text.clone()));
         if let Some(timeout) = command.timeout_ms {
-            arguments.insert("TimeoutMs".to_owned(), timeout.to_string());
+            arguments.insert("TimeoutMs".to_owned(), Some(timeout.to_string()));
         }
         let general = GeneralCommand {
             name: GeneralCommandType::DisplayMessage,

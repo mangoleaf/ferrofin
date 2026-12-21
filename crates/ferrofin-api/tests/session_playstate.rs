@@ -2190,6 +2190,31 @@ async fn play_forwards_item_ids() {
     assert_eq!(play.item_ids, vec![ITEM_ID]);
 }
 
+/// `CommaDelimitedCollectionModelBinder` binds an absent or empty `itemIds`
+/// to an empty `Guid[]`, which `[Required]` accepts: the command goes out with
+/// an empty queue.
+#[tokio::test]
+async fn play_without_item_ids_sends_an_empty_queue() {
+    for query in ["playCommand=PlayNow", "playCommand=PlayNow&itemIds="] {
+        let (sessions, user_data) = recording();
+        let (status, body) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Playing?{query}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{query}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let play = sessions.calls.lock().unwrap().play.clone().expect(query);
+        assert!(play.item_ids.is_empty(), "{query}");
+    }
+}
+
 #[tokio::test]
 async fn send_playstate_command_parses_path_enum() {
     let (sessions, user_data) = recording();
@@ -2352,6 +2377,70 @@ async fn send_full_general_command_is_204() {
     assert_eq!(cmd.controlling_user_id, USER_ID);
 }
 
+/// `GeneralCommand.Name` is a plain enum property, so a body without it binds
+/// `MoveUp` (0), and its `[JsonConstructor]` turns a null `Arguments` into an
+/// empty map.
+#[tokio::test]
+async fn a_full_general_command_body_takes_the_dtos_defaults() {
+    use ferrofin_model::session::GeneralCommandType;
+    for (body, name) in [
+        ("{}", GeneralCommandType::MoveUp),
+        (r#"{"Arguments":null}"#, GeneralCommandType::MoveUp),
+        (
+            r#"{"Name":"Mute","Arguments":null}"#,
+            GeneralCommandType::Mute,
+        ),
+        (r#"{"Name":999}"#, GeneralCommandType::Unrecognized(999)),
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Command"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{body}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let cmd = sessions.calls.lock().unwrap().general_command.clone();
+        let cmd = cmd.expect(body);
+        assert_eq!(cmd.name, name, "{body}");
+        assert!(cmd.arguments.is_empty(), "{body}");
+        assert_eq!(cmd.controlling_user_id, USER_ID, "{body}");
+    }
+}
+
+/// `JsonStringConverter` reads a number or bool argument as its raw text, and
+/// a `null` one stays `null` all the way to the session (measured on Jellyfin
+/// 12.4: `{"Header":null}` is pushed as `"Header":null`).
+#[tokio::test]
+async fn full_general_command_arguments_bind_like_jellyfin() {
+    let (sessions, user_data) = recording();
+    let body = r#"{"Name":"DisplayMessage","Arguments":{"Text":5,"Header":true,"TimeoutMs":null}}"#;
+    let (status, response) = send(
+        state(sessions.clone(), user_data),
+        "POST",
+        &format!("/Sessions/{SESSION_ID}/Command"),
+        Body::from(body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let cmd = sessions.calls.lock().unwrap().general_command.clone();
+    let arguments = cmd.expect("command").arguments;
+    assert_eq!(arguments.get("Text"), Some(&Some("5".to_owned())));
+    assert_eq!(arguments.get("Header"), Some(&Some("true".to_owned())));
+    assert_eq!(arguments.get("TimeoutMs"), Some(&None));
+}
+
 #[tokio::test]
 async fn send_message_defaults_header() {
     let (sessions, user_data) = recording();
@@ -2451,7 +2540,7 @@ async fn display_content_carries_no_controlling_user() {
     assert_eq!(cmd.name, GeneralCommandType::DisplayContent);
     assert_eq!(cmd.controlling_user_id, Uuid::nil());
     assert_eq!(
-        cmd.arguments.get("ItemName").map(String::as_str),
+        cmd.arguments.get("ItemName").cloned().flatten().as_deref(),
         Some("Film")
     );
 }
