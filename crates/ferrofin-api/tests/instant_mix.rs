@@ -636,6 +636,25 @@ async fn songs_instant_mix_missing_seed_is_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Every by-id route resolves its seed with `GetItemById<T>`, which throws for
+/// `Guid.Empty`: the nil id is a 400 where a missing one is a 404.
+#[tokio::test]
+async fn instant_mix_of_the_nil_id_is_400() {
+    let nil = Uuid::nil();
+    for uri in [
+        format!("/Songs/{nil}/InstantMix"),
+        format!("/Albums/{nil}/InstantMix"),
+        format!("/Playlists/{nil}/InstantMix"),
+        format!("/Artists/{nil}/InstantMix"),
+        format!("/Items/{nil}/InstantMix"),
+        format!("/Artists/InstantMix?id={nil}"),
+        format!("/MusicGenres/InstantMix?id={nil}"),
+    ] {
+        let (status, _) = get(&uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn music_genre_instant_mix_by_name_returns_songs() {
     let (status, body) = get("/MusicGenres/Jazz/InstantMix").await;

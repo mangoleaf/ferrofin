@@ -443,6 +443,7 @@ struct EpisodesParams {
     params(("itemId" = String, Path, description = "The series id")),
     responses(
         (status = 200, description = "Episodes returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil series or season id"),
         (status = 404, description = "Series or season not found")
     ),
     tag = "ferrofin"
@@ -471,6 +472,8 @@ async fn get_episodes(
         .await?
         .display_specials_within_seasons;
     let (series_key, selected_season, actual_series_id) = if let Some(season_id) = query.season_id {
+        // `GetItemById(Guid.Empty)` throws, a 400; only the id the branch reads.
+        super::user_library::reject_nil_item_id(season_id)?;
         let (season, chain) = state
             .library
             .get_item_by_id_for_user_with_chain(season_id, user.as_deref())
@@ -508,6 +511,7 @@ async fn get_episodes(
         let key = presentation_key(&series).to_owned();
         (key, Some(season), actual_series)
     } else {
+        super::user_library::reject_nil_item_id(series_id)?;
         let series = state
             .library
             .get_item_by_id_for_user(series_id, user.as_deref())
@@ -775,6 +779,7 @@ struct SeasonsParams {
     params(("itemId" = String, Path, description = "The series id")),
     responses(
         (status = 200, description = "Seasons returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil series id"),
         (status = 404, description = "Series not found")
     ),
     tag = "ferrofin"
@@ -786,6 +791,8 @@ async fn get_seasons(
     Query(query): Query<SeasonsParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
+    // `GetItemById<Series>(Guid.Empty)` throws, a 400.
+    super::user_library::reject_nil_item_id(series_id)?;
     let series = state
         .library
         .get_item_by_id_for_user(series_id, user.as_deref())

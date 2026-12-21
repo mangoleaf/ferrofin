@@ -316,3 +316,28 @@ async fn every_contract_guid_parameter_binds_like_dotnet_guid_parse() {
         "only {query_ids} query ids checked"
     );
 }
+
+/// These actions resolve the id with `LibraryManager.GetItemById`, which throws
+/// `ArgumentException` for `Guid.Empty`: the nil id is a 400, after the
+/// authorization policy and before any lookup.
+#[rstest]
+#[case::delete_item("DELETE", "/Items/{nil}")]
+#[case::delete_items("DELETE", "/Items?ids={nil}")]
+#[case::image_infos("GET", "/Items/{nil}/Images")]
+#[case::set_image("POST", "/Items/{nil}/Images/Primary")]
+#[case::set_image_by_index("POST", "/Items/{nil}/Images/Primary/0")]
+#[case::image_index("POST", "/Items/{nil}/Images/Primary/0/Index?newIndex=1")]
+#[case::media_segments("GET", "/MediaSegments/{nil}")]
+#[case::external_id_infos("GET", "/Items/{nil}/ExternalIdInfos")]
+#[case::metadata_editor("GET", "/Items/{nil}/MetadataEditor")]
+#[case::alternate_sources("DELETE", "/Videos/{nil}/AlternateSources")]
+#[tokio::test]
+async fn the_nil_item_id_is_400_where_upstream_looks_it_up(
+    #[case] method: &str,
+    #[case] uri: &str,
+) {
+    let router = create_router(elevated_fake_state());
+    let uri = uri.replace("{nil}", &Uuid::nil().to_string());
+    let (status, body) = send(&router, method, &uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {body}");
+}
