@@ -10965,18 +10965,13 @@ pub const VERIFIED: &[Verified] = &[
                nearest first, ended by a row of no known type); with a user each hop through \
                translate_parent_item (TranslateParentItem: a hop whose parent is the \
                AggregateFolder becomes the first library by SortName whose locations hold its \
-               path, an aggregate virtual child, the playlists folder, matches itself, no match \
-               ends the walk) and the walk continued from the view's own parents; \
-               dto_service.rs get_base_item_dtos with the all-fields DtoOptions and no IsVisible \
-               pass (GetBaseItemDto per parent) → the DTOs as an array",
+               path, of those the user can open (is_item_visible, GetChildren(user, true)'s \
+               IsVisible(user)), an aggregate virtual child, the playlists folder, matches \
+               itself, no match ends the walk) and the walk continued from the view's own \
+               parents; dto_service.rs get_base_item_dtos with the all-fields DtoOptions and no \
+               IsVisible pass (GetBaseItemDto per parent) → the DTOs as an array",
         date: "2026-12-20",
         divergences: &[
-            "A hop under the aggregate root becomes the first library, by SortName, of every \
-             library whose locations hold its path; upstream searches \
-             GetUserRootFolder().GetChildren(user, true), the libraries the user may open, so \
-             for a folder two libraries share (12.4 accepts a second library on a path another \
-             uses) it answers the one the user can open where this may answer the other. Fix \
-             path: gl-2216.",
             "The 400 (a nil id), 403 (another user's id without the administrator role) and 404 \
              (no item the user can see) bodies are Ferrofin's error shape, not upstream's. Fix \
              path: gl-666.",
