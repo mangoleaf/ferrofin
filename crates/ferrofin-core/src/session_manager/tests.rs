@@ -492,6 +492,51 @@ async fn adding_a_user_that_does_not_exist_is_rejected() {
     assert!(additional_users.is_empty(), "{additional_users:?}");
 }
 
+/// `AddAdditionalUser` checks the session's own user and the users already
+/// attached before it reads the user (`GetUserById`), and reads it only for a
+/// user not attached yet: with the users table unreadable, attaching an
+/// attached guest again still succeeds and the primary user is still refused.
+#[tokio::test]
+async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary_id = Uuid::new_v4();
+    let primary = seed_named_user(&db, primary_id, "primary").await;
+    let guest_id = Uuid::new_v4();
+    seed_named_user(&db, guest_id, "guest").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    sqlx::query(r#"ALTER TABLE "Users" RENAME TO "UsersAway""#)
+        .execute(db.writer())
+        .await
+        .expect("hide the users table");
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    let err = mgr
+        .add_additional_user(&session_id, primary_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
+    let sessions = mgr
+        .get_sessions(Uuid::nil(), None, None, None, true)
+        .await
+        .unwrap();
+    let s = sessions
+        .iter()
+        .find(|s| s.id.as_deref() == Some(&session_id))
+        .unwrap();
+    let additional_users = s.additional_users.as_ref().unwrap();
+    assert_eq!(additional_users.len(), 1, "{additional_users:?}");
+    assert_eq!(additional_users[0].user_name.as_deref(), Some("guest"));
+}
+
 #[tokio::test]
 async fn report_capabilities_updates_session_and_persists() {
     let db = test_db().await;
