@@ -1,6 +1,7 @@
 """routes.sh against the fixtures gates/adoption builds: there is a route for every fixture, and each names a
 fixture build-fixtures.sh builds, the generation Ferrofin adopts it as, the log of Jellyfin's own first start
-on its source that build-fixtures.sh writes, the directories Ferrofin runs in and its kind."""
+on its source that build-fixtures.sh writes, the directories Ferrofin runs in, its kind and the layout Jellyfin
+returns to, which its name carries when it is not the image's, so a fixture can have a route for each."""
 
 from pathlib import Path
 import subprocess
@@ -12,15 +13,17 @@ sys.path.append(str(ROUNDTRIP.parent / "adoption"))
 import messy  # noqa: E402
 from preservation import GENERATIONS  # noqa: E402
 import scale  # noqa: E402
-from synthetic import FIRST_STARTS, LAYOUTS, RETURN_RELEASE, VERSIONS  # noqa: E402
+from synthetic import DEBIAN, FIRST_STARTS, LAYOUTS, RETURN_RELEASE, VERSIONS  # noqa: E402
 
 #: The copies messy.py and scale.py derive, {fixture: (source, kind)}.
 DERIVED = {**{name: (source, "messy") for name, source, _ in messy.DERIVED}, scale.DERIVED[0]: (scale.DERIVED[1], "scale")}
+#: The layouts a route can return Jellyfin to (run.sh): its image's, and the Debian package's.
+RETURNS = ("docker", "debian")
 
 
 def routes():
-    """[(route, fixture, generation, first start, data directory, configuration directory, kind)], as run.sh
-    reads them."""
+    """[(route, fixture, generation, first start, data directory, configuration directory, kind, return layout)],
+    as run.sh reads them."""
     printed = subprocess.run(["bash", "-c", '. "$1"; printf "%s\\n" "${ROUNDTRIP_ROUTES[@]}"', "_",
                               str(ROUNDTRIP / "routes.sh")], check=True, capture_output=True, text=True).stdout
     return [tuple(line.split("|")) for line in printed.splitlines()]
@@ -33,49 +36,75 @@ def moved_dirs():
     return tuple(printed.split())
 
 
+def debian_dirs():
+    """{data, config, cache, log}: the directories gates/roundtrip/lib.sh returns Jellyfin to on a debian route."""
+    printed = subprocess.run(["bash", "-c", '. "$1"; printf "%s\\n" "$RT_DEBIAN_DATA" "$RT_DEBIAN_CONFIG" '
+                              '"$RT_DEBIAN_CACHE" "$RT_DEBIAN_LOG"', "_", str(ROUNDTRIP / "lib.sh")],
+                             check=True, capture_output=True, text=True).stdout
+    return dict(zip(("data", "config", "cache", "log"), printed.split()))
+
+
 class Routes(unittest.TestCase):
-    def test_each_route_returns_to_jellyfin_s_own_first_start_on_its_source(self):
+    def check_route(self, route, fixture, generation, first_start, ran_at, config_at, kind, returns):
+        """One route's record holds for the fixture it names."""
         built = {name: (version, parent) for name, version, parent in VERSIONS}
-        for route, fixture, generation, first_start, ran_at, config_at, kind in routes():
-            if kind == "native":
+        self.assertIn(returns, RETURNS)
+        # named for its source, and for its return when that is not to the image's layout
+        name = fixture.removeprefix("jellyfin-")
+        self.assertEqual(route, name if returns == "docker" else f"{name}-to-{returns}")
+        source, expected_kind = DERIVED.get(fixture, (fixture, "path"))
+        self.assertEqual(kind, expected_kind)
+        version, _ = built[source]
+        self.assertEqual(generation, GENERATIONS[version])
+        if source in FIRST_STARTS:
+            self.assertEqual(first_start, f"oracle/first-start-{RETURN_RELEASE}/{source}")
+        else:
+            # a fixture of that release whose build was its first start on the source, or the
+            # source itself when it is one: what it ran there, the source's history records
+            release, parent = built[first_start]
+            self.assertEqual(release, RETURN_RELEASE)
+            self.assertIn(source, (parent, first_start))
+        self.assertTrue(ran_at.startswith("/"))
+        # a fixture Jellyfin wrote in another layout runs with its configuration apart, as a
+        # package migration leaves it; every other one in its data directory
+        if fixture in LAYOUTS:   # where the adoption gate adopts it (gates/adoption/lib.sh ADOPTION_MOVED_*)
+            self.assertEqual((ran_at, config_at), moved_dirs())
+        else:
+            self.assertEqual(config_at, "-")
+
+    def test_each_route_returns_to_jellyfin_s_own_first_start_on_its_source(self):
+        for route in routes():
+            if route[6] == "native":
                 continue   # test_the_native_route_has_no_fixture_and_returns_to_a_fresh_install
-            with self.subTest(route=route):
-                self.assertEqual(route, fixture.removeprefix("jellyfin-"))
-                source, expected_kind = DERIVED.get(fixture, (fixture, "path"))
-                self.assertEqual(kind, expected_kind)
-                version, _ = built[source]
-                self.assertEqual(generation, GENERATIONS[version])
-                if source in FIRST_STARTS:
-                    self.assertEqual(first_start, f"oracle/first-start-{RETURN_RELEASE}/{source}")
-                else:
-                    # a fixture of that release whose build was its first start on the source, or the
-                    # source itself when it is one: what it ran there, the source's history records
-                    release, parent = built[first_start]
-                    self.assertEqual(release, RETURN_RELEASE)
-                    self.assertIn(source, (parent, first_start))
-                self.assertTrue(ran_at.startswith("/"))
-                # a fixture Jellyfin wrote in another layout runs with its configuration apart, as a
-                # package migration leaves it; every other one in its data directory
-                if fixture in LAYOUTS:   # where the adoption gate adopts it (gates/adoption/lib.sh ADOPTION_MOVED_*)
-                    self.assertEqual((ran_at, config_at), moved_dirs())
-                else:
-                    self.assertEqual(config_at, "-")
+            with self.subTest(route=route[0]):
+                self.check_route(*route)
+
+    def test_a_fixture_can_have_a_route_for_each_layout_jellyfin_returns_to(self):
+        # the Debian-layout fixture's route back to the image's layout, and a second one back to the package's
+        route, *fields, _ = next(record for record in routes() if record[1] in LAYOUTS and record[7] == "docker")
+        self.check_route(f"{route}-to-debian", *fields, "debian")
+        with self.assertRaises(AssertionError):   # the second named for its source alone, as the first is
+            self.check_route(route, *fields, "debian")
+
+    def test_the_debian_layout_is_the_one_the_adoption_gate_models_the_package_with(self):
+        self.assertEqual(debian_dirs(), DEBIAN)
 
     def test_the_native_route_has_no_fixture_and_returns_to_a_fresh_install(self):
-        native = [route for route in routes() if route[-1] == "native"]
-        self.assertEqual(native, [("native", "-", "-", f"jellyfin-{RETURN_RELEASE}-fresh", "/data", "-", "native")])
+        native = [route for route in routes() if route[6] == "native"]
+        self.assertEqual(native, [("native", "-", "-", f"jellyfin-{RETURN_RELEASE}-fresh", "/data", "-", "native",
+                                   "docker")])
         # the fresh install of the release every route returns to: the history its export records
         self.assertIn((f"jellyfin-{RETURN_RELEASE}-fresh", RETURN_RELEASE, None), VERSIONS)
 
     def test_every_fixture_build_fixtures_sh_builds_is_a_route(self):
-        fixtures = {route[1] for route in routes() if route[-1] != "native"}
+        fixtures = {route[1] for route in routes() if route[6] != "native"}
         self.assertEqual(fixtures, {name for name, _, _ in VERSIONS} | set(DERIVED))
 
     def test_every_kind_is_one_the_report_records(self):
         import adoption_report
         for route in routes():
             with self.subTest(route=route[0]):
-                self.assertEqual(adoption_report.kind_of(route[-1]), route[-1])
+                self.assertEqual(adoption_report.kind_of(route[6]), route[6])
 
     def test_routes_are_named_once(self):
         names = [route[0] for route in routes()]
