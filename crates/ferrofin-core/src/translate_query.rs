@@ -793,12 +793,22 @@ pub(crate) const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 64;
 /// (`SQLITE_MAX_VARIABLE_NUMBER`, left at its default in the bundled build).
 const MAX_BINDS: usize = 32_766;
 
-/// Whether `qb` binds more values than SQLite takes. A walk per top parent
+/// Whether `qb` binds more values than SQLite takes, or would have without a
+/// list [`push_in_list`] bound as JSON for want of room. A walk per top parent
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
 fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
-    qb.sql().as_str().matches('?').count() > MAX_BINDS
+    bind_count(qb) > MAX_BINDS || qb.sql().as_str().contains(JSON_IN_LIST)
 }
+
+/// The values `qb` binds so far, counted as the `?` in its text: an upper
+/// bound, as a literal `?` counts too.
+fn bind_count(qb: &QueryBuilder<Sqlite>) -> usize {
+    qb.sql().as_str().matches('?').count()
+}
+
+/// How [`push_in_list`] opens a list it binds as one JSON array.
+const JSON_IN_LIST: &str = " IN (SELECT value FROM json_each(";
 
 /// The top parents of `filter`'s scope, when a "latest" statement can read
 /// them one at a time ([`push_newest_first_arms`]): a capped request with a
@@ -4366,20 +4376,36 @@ fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
 /// list (an empty `IN ()` is a SQL syntax error and, like C# `Contains` over an
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
+/// A list that would take the statement past [`MAX_BINDS`] binds one JSON
+/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
+/// Only the binds pushed before the list count: a statement that binds more
+/// after a list that just fits still fails.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
 /// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'a` encode bound.
 pub(crate) fn push_in_list<'a, T>(qb: &mut QueryBuilder<Sqlite>, column: &str, values: &[T])
 where
-    T: sqlx::Type<Sqlite> + sqlx::Encode<'a, Sqlite> + Clone + 'a,
+    T: sqlx::Type<Sqlite> + sqlx::Encode<'a, Sqlite> + serde::Serialize + Clone + 'a,
 {
     if values.is_empty() {
         qb.push("1 = 0");
         return;
     }
+    let padded = ferrofin_db::padded_in_list(values);
+    // A list SQLite cannot take a bind at a time goes as one JSON array
+    // (gl-2226).
+    if bind_count(qb) + padded.len() > MAX_BINDS
+        && let Ok(json) = serde_json::to_string(values)
+    {
+        qb.push(column)
+            .push(JSON_IN_LIST)
+            .push_bind(json)
+            .push("))");
+        return;
+    }
     qb.push(column).push(" IN (");
     let mut sep = qb.separated(", ");
-    for v in ferrofin_db::padded_in_list(values) {
+    for v in padded {
         sep.push_bind(v.clone());
     }
     qb.push(")");
@@ -5923,6 +5949,111 @@ mod tests {
         let browse = plan(Vec::new()).await;
         assert!(!browse.iter().any(|d| d == per_row), "{browse:#?}");
         assert!(lists(&browse) > lists(&listed), "{browse:#?} {listed:#?}");
+    }
+
+    /// An `Ids` list longer than SQLite can bind a value at a time (a `GET
+    /// /Items` search's candidates, `limit × 3`, past 32,766) is bound as one JSON
+    /// array and still found by key; a shorter one keeps its binds (gl-2226).
+    #[tokio::test]
+    async fn an_id_list_past_the_bind_limit_is_bound_as_one_json_array() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let wanted = uuid::Uuid::from_u128(0x2226);
+        crate::test_support::seed_named_item(&db, wanted, BaseItemKind::Movie, "Wanted").await;
+        let filter = |count: u128| InternalItemsQuery {
+            item_ids: (1..count)
+                .map(|n| uuid::Uuid::from_u128(n << 64))
+                .chain([wanted])
+                .collect(),
+            ..InternalItemsQuery::default()
+        };
+
+        let short = build_query(&filter(2), QueryShape::FullRows);
+        assert!(
+            !short.sql().as_str().contains("json_each"),
+            "{}",
+            short.sql().as_str()
+        );
+
+        let long = filter(40_000);
+        let mut builder = build_query(&long, QueryShape::FullRows);
+        assert!(builder.sql().as_str().contains("json_each"));
+        let found: Vec<String> = builder
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("an id list past the bind limit")
+            .iter()
+            .map(|row| row.get::<String, _>("Id"))
+            .collect();
+        assert_eq!(found, [super::guid_to_db(wanted)]);
+
+        let mut builder = build_query(&long, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{plan:#?}"
+        );
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+
+        // A list that fits alone but not after the binds before it: the ids
+        // keep their binds and the excluded ids go as JSON, and still exclude.
+        let listed_and_excluded = uuid::Uuid::from_u128(5 << 64);
+        crate::test_support::seed_named_item(
+            &db,
+            listed_and_excluded,
+            BaseItemKind::Movie,
+            "Excluded",
+        )
+        .await;
+        let mut excluded = filter(32_000);
+        excluded.exclude_item_ids = (1..=1_000)
+            .map(|n| uuid::Uuid::from_u128(n << 64))
+            .collect();
+        let mut builder = build_query(&excluded, QueryShape::FullRows);
+        let sql = builder.sql().as_str().to_owned();
+        assert_eq!(sql.matches(super::JSON_IN_LIST).count(), 1);
+        assert!(sql.contains(&format!("NOT bi.\"Id\"{}", super::JSON_IN_LIST)));
+        let found: Vec<String> = builder
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("a list pushed past the bind limit")
+            .iter()
+            .map(|row| row.get::<String, _>("Id"))
+            .collect();
+        assert_eq!(found, [super::guid_to_db(wanted)]);
+    }
+
+    /// A list that exactly fits what is left of [`super::MAX_BINDS`] keeps its
+    /// binds; one value more and it goes as JSON (gl-2226).
+    #[test]
+    fn a_list_goes_as_json_only_past_the_bind_limit() {
+        // Past `PADDED_LIST_MAX`, so the list is bound as it is.
+        let values: Vec<i64> = (0..300).collect();
+        let pushed = |before: usize| {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(before));
+            super::push_in_list(&mut qb, "x", &values);
+            qb.sql().as_str().contains(super::JSON_IN_LIST)
+        };
+        assert!(!pushed(super::MAX_BINDS - values.len()));
+        assert!(pushed(super::MAX_BINDS - values.len() + 1));
+
+        // A shorter list counts as padded: 129 values bind 256.
+        let short: Vec<i64> = (0..129).collect();
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_BINDS - 200));
+        super::push_in_list(&mut qb, "x", &short);
+        assert!(qb.sql().as_str().contains(super::JSON_IN_LIST));
     }
 
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the
