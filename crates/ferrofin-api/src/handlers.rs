@@ -2473,15 +2473,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
-             one of these routes, except the total of a GET /Items search (below). Jellyfin bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
+             one of these routes, except the total of a GET /Items search (below). Jellyfin \
+             bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
              hidden by BoxSet.IsVisible are still listed, as upstream, except by a GET /Items \
              search (below).",
-            "A GET /Items search with a user (not an API key) leaves out the rows that fail \
-             IsVisibleStandalone (another user's private playlist, a playlist or box set the \
-             user may not see, a row whose parent or library the user may not open) before it \
-             ranks, counts and pages them. Upstream counts every row and only its page drops \
-             the ones that fail IsVisible, which is less strict, as for ids below, and has no \
-             administrator arm: for an administrator the rows match and the total differs. \
+            "A GET /Items search with a user (an API key's named user too) leaves out the rows \
+             that fail IsVisibleStandalone (another user's private playlist, a playlist or box \
+             set the user may not see, a row whose parent or library the user may not open) \
+             before it ranks, counts and pages them. Upstream counts every row and only its \
+             page drops the ones that fail IsVisible, which is less strict, as for ids below, \
+             and has no administrator arm: for an administrator the rows match and the total \
+             differs. \
              Jellyfin bug not ported (gl-831, gl-2223).",
             "A request naming an item as its scope (parentId, ids, seriesId, appearsInItemId) \
              stops at the libraries the user may open, on every route that takes one: a \

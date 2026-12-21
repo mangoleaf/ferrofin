@@ -2763,7 +2763,8 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
     // jellyfin-web's search is `GET /Items` with a term: rows the user may not
     // see leave before the count (gl-2223), an administrator's too, whose rows
     // keep upstream's `IsVisible` pass, which has no administrator arm. An API
-    // key is exempt, even when it names the viewer, as for ids.
+    // key that names the viewer is checked as the viewer, as upstream's page is;
+    // one that names no user sees every row.
     let key = only_api_key(&f).await;
     for (token, scope, term, expected) in [
         (&f.viewer, "", "Admin", &["Admin open", "Admin shared"][..]),
@@ -2778,6 +2779,12 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
         (
             &key,
             viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin shared"][..],
+        ),
+        (
+            &key,
+            "",
             "Admin",
             &["Admin open", "Admin private", "Admin shared"][..],
         ),

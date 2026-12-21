@@ -842,7 +842,7 @@ pub(crate) async fn get_items(
     sort_items_by_request(&internal, &mut result.items);
     if let Some(search) = &search {
         return search
-            .page(&state, &auth, &internal, &options, result.items)
+            .page(&state, &internal, &options, result.items)
             .await
             .map(Json);
     }
@@ -1100,8 +1100,8 @@ impl ProviderSearch {
         );
     }
 
-    /// The answer: the rows the request's user may see (all of them for an API
-    /// key or no user), ranked and paged ([`Self::rank_and_page`]), as
+    /// The answer: the rows the request's user may see (all of them with no
+    /// user), ranked and paged ([`Self::rank_and_page`]), as
     /// `_dtoService.GetBaseItemDtos(orderedItems, …)`, with the total and the
     /// request's start index.
     ///
@@ -1110,16 +1110,16 @@ impl ProviderSearch {
     /// playlist reaches these rows (gl-2223). Upstream counts it and drops it from
     /// the page through `GetBaseItemDtos`' `IsVisible`; here it leaves before the
     /// count, as a listing for a user who is not an administrator leaves it out
-    /// (gl-831). An API key is exempt, as for ids.
+    /// (gl-831). A user an API key names is checked too, as upstream's page
+    /// checks the request's user however it signed in.
     async fn page(
         &self,
         state: &AppState,
-        auth: &AuthorizationInfo,
         internal: &InternalItemsQuery,
         options: &DtoOptions,
         items: Vec<BaseItemEntity>,
     ) -> Result<QueryResult<BaseItemDto>, ApiError> {
-        let items = match internal.user.as_deref().filter(|_| !auth.is_api_key) {
+        let items = match internal.user.as_deref() {
             Some(user) => {
                 state
                     .library
@@ -1129,7 +1129,7 @@ impl ProviderSearch {
             None => items,
         };
         let (total, page) = self.rank_and_page(items);
-        // No second pass: visibility was applied above, or the caller is exempt.
+        // No second pass: visibility was applied above, or there is no user.
         let dtos = state
             .dto
             .get_base_item_dtos(&page, options, internal.user.as_deref(), None, true)
