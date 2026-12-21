@@ -4572,9 +4572,9 @@ macro_rules! instant_mix_tail {
          user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
          Playlist's FilterLinkedChildrenPerUser and IsVisible); anything else an empty list. \
          music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, else by_name_store.rs \
-         ensure creating the row and its metadata directory, as GetMusicGenre's CreateItemByName \
-         does; a create that fails leaves the name out with a warning, GetInstantMixFromGenres' \
-         catch. mix_from_genre_ids: Audio, GenreIds through \
+         ensure making the metadata directory and then the row, as GetMusicGenre's \
+         CreateItemByName does; a create that fails stores no row and leaves the name out with a \
+         warning, GetInstantMixFromGenres' catch. mix_from_genre_ids: Audio, GenreIds through \
          push_referenced_item (WhereReferencedItem; no genre predicate for an empty list, as \
          upstream), Limit 200, Random, and for a user scope_to_user_libraries with the user's \
          rating and tag rules, GetItemList's AddUserToQuery) → build_result (GetResult: \
@@ -4608,11 +4608,6 @@ const INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES: &str = "A folder seed's walk appl
      its members' genres into the mix; upstream's AddChildrenFromCollection keeps only children \
      that pass IsVisible(user) (Playlist.IsVisible: owner, shares or open access) and descends \
      only into those. Fix path: gl-2230.";
-/// InstantMix when a genre's metadata directory cannot be made.
-const INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW: &str = "A genre whose metadata directory cannot be \
-     made is left out of the first mix only: ByNameStore::ensure stores the row before it makes \
-     the directory, so later mixes find that row and filter on it; upstream's CreateItemByName \
-     makes the directory before the row and leaves the name out every time. Fix path: gl-2231.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -4625,12 +4620,6 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
     INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES,
-    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
-    INSTANT_MIX_ERROR_BODIES,
-];
-/// The divergences of the playlist InstantMix row (its seed is always a playlist).
-const INSTANT_MIX_PLAYLIST_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
     INSTANT_MIX_ERROR_BODIES,
 ];
 
@@ -11051,7 +11040,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11066,7 +11055,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11082,8 +11071,8 @@ pub const VERIFIED: &[Verified] = &[
              null for another type, a 404 after the visibility check) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
-        divergences: INSTANT_MIX_PLAYLIST_DIVERGENCES,
+        date: "2026-12-21",
+        divergences: &[INSTANT_MIX_ERROR_BODIES],
         refs: &["access-filtering", "images", "query-binding"],
     },
     Verified {
@@ -11098,7 +11087,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11113,7 +11102,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11128,7 +11117,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11143,7 +11132,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },

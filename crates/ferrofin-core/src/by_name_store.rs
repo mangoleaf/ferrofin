@@ -102,8 +102,8 @@ impl ByNameStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be created or the row cannot be
-    /// written.
+    /// Returns an error if the row cannot be looked up or written, or the
+    /// directory cannot be created.
     pub async fn ensure(
         &self,
         kind: BaseItemKind,
@@ -113,19 +113,18 @@ impl ByNameStore {
         let Some(path) = self.path_of(kind, name).filter(|_| !name.is_empty()) else {
             return Ok(None);
         };
-        let id = self
-            .persistence
-            .ensure_by_name_item(kind, name, &path)
-            .await?;
-        if id.is_some() {
-            // `Directory.CreateDirectory(path)` — the C# does it before the
-            // write; doing it after keeps a filesystem failure from being the
-            // reason a lookup 404s.
-            tokio::fs::create_dir_all(&path)
-                .await
-                .map_err(|e| ServiceError::backend(format!("create by-name directory: {e}")))?;
+        if let Some(id) = self.persistence.by_name_item_id(kind, name).await? {
+            return Ok(Some(id));
         }
-        Ok(id)
+        // `Directory.CreateDirectory(path)` before `CreateItem`, as the C#
+        // does: a directory that cannot be made stores no row, so every
+        // lookup of the name fails, not only the first.
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("create by-name directory: {e}")))?;
+        self.persistence
+            .ensure_by_name_item(kind, name, &path)
+            .await
     }
 
     /// Fills in the metadata `Path` of by-name rows that have none.
@@ -300,6 +299,39 @@ mod tests {
                 .expect("ensure"),
             Some(scanned)
         );
+        // `CreateItemByName` makes the directory only for a new item.
+        assert!(!tmp.path().join("metadata/Genre").exists());
+    }
+
+    /// `CreateItemByName` makes the directory before it writes the row, so a
+    /// directory that cannot be made stores nothing and fails every lookup of
+    /// the name, not only the first.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_made_stores_no_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (db, store) = store(&tmp).await;
+        // A file where the MusicGenre directory belongs.
+        std::fs::create_dir_all(tmp.path().join("metadata")).expect("metadata");
+        std::fs::write(tmp.path().join("metadata/MusicGenre"), b"").expect("blocker");
+
+        for attempt in 1..=2 {
+            assert!(
+                store
+                    .ensure(BaseItemKind::MusicGenre, "Jazz")
+                    .await
+                    .is_err(),
+                "attempt {attempt} fails"
+            );
+        }
+        let rows = crate::test_support::item_repository_over(db)
+            .get_item_list(&ferrofin_traits::options::InternalItemsQuery {
+                names: vec!["Jazz".to_owned()],
+                include_item_types: vec![BaseItemKind::MusicGenre],
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            })
+            .await
+            .expect("rows");
+        assert!(rows.is_empty(), "no row without its directory");
     }
 
     #[tokio::test]

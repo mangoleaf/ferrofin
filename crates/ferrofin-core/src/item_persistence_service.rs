@@ -1186,6 +1186,24 @@ async fn set_container_path<'e>(
     Ok(())
 }
 
+/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`.
+/// An existing row wins, whatever id it carries: Jellyfin's own on an adopted
+/// database, or the one a scan materialized (gl-1597, gl-1624).
+async fn existing_by_name_id<'e>(
+    conn: impl sqlx::SqliteExecutor<'e>,
+    type_name: &str,
+    clean: &str,
+) -> Result<Option<String>, ServiceError> {
+    sqlx::query_scalar(
+        r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
+    )
+    .bind(type_name)
+    .bind(clean)
+    .fetch_optional(conn)
+    .await
+    .map_err(db_err)
+}
+
 /// Puts the orphans an older Ferrofin created into `container`.
 ///
 /// Only rows with **neither** a parent nor a top parent are touched: those can
@@ -3746,17 +3764,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        // An existing row wins, whatever id it carries — Jellyfin's own on an
-        // adopted database, or the one a scan materialized.
-        let existing: Option<String> = sqlx::query_scalar(
-            r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
-        )
-        .bind(type_name)
-        .bind(&clean)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if let Some(id) = existing {
+        if let Some(id) = existing_by_name_id(&mut *tx, type_name, &clean).await? {
             tx.rollback().await.map_err(db_err)?;
             return Ok(Uuid::parse_str(&id).ok());
         }
@@ -3848,6 +3856,22 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some(id))
+    }
+
+    async fn by_name_item_id(
+        &self,
+        kind: BaseItemKind,
+        name: &str,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        let name = name.trim();
+        let (Some(type_name), false) = (stored_type_name(kind), name.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(
+            existing_by_name_id(self.db.pool(), type_name, &get_clean_value(name))
+                .await?
+                .and_then(|id| Uuid::parse_str(&id).ok()),
+        )
     }
 
     async fn by_name_rows_without_path(

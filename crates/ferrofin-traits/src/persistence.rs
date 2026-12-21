@@ -1296,6 +1296,23 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(None)
     }
 
+    /// The id of the by-name item row for `(kind, name)`, or [`None`] when
+    /// there is none yet: the lookup of
+    /// [`ensure_by_name_item`](Self::ensure_by_name_item), with its match
+    /// (`Type` + `CleanName`, any id), and no write.
+    ///
+    /// `CreateItemByName<T>` looks first because it makes the metadata
+    /// directory of a new item before its row, and none for an existing item.
+    /// The default finds nothing.
+    async fn by_name_item_id(
+        &self,
+        kind: ferrofin_model::data::BaseItemKind,
+        name: &str,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        let _ = (kind, name);
+        Ok(None)
+    }
+
     /// The `(id, name)` of every by-name row of `kind` whose `Path` is `NULL`.
     ///
     /// Jellyfin's by-name rows always carry their metadata path and `DtoService`
