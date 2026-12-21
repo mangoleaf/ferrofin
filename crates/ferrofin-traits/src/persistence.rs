@@ -1278,7 +1278,9 @@ pub trait ItemPersistenceService: Send + Sync {
     /// which is why Jellyfin never 404s one.
     ///
     /// `path` is the item's metadata path (`<T>.GetPath(name)`), persisted on
-    /// the row. An existing row under **any** id (matched on `Type` +
+    /// the row, and `date_created`/`date_modified` the new row's dates (the
+    /// C# takes them from the directory it just made: `CreationTimeUtc`,
+    /// `LastWriteTimeUtc`). An existing row under **any** id (matched on `Type` +
     /// `CleanName`) wins and is returned untouched — laying a second row beside
     /// an adopted Jellyfin row, or beside one a scan already made, is the
     /// duplicate-identity trap the by-name browses (which join on `CleanName`)
@@ -1291,8 +1293,27 @@ pub trait ItemPersistenceService: Send + Sync {
         kind: ferrofin_model::data::BaseItemKind,
         name: &str,
         path: &str,
+        date_created: chrono::DateTime<chrono::Utc>,
+        date_modified: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Uuid>, ServiceError> {
-        let _ = (kind, name, path);
+        let _ = (kind, name, path, date_created, date_modified);
+        Ok(None)
+    }
+
+    /// The id of the by-name item row for `(kind, name)`, or [`None`] when
+    /// there is none yet: the lookup of
+    /// [`ensure_by_name_item`](Self::ensure_by_name_item), with its match
+    /// (`Type` + `CleanName`, any id), and no write.
+    ///
+    /// `CreateItemByName<T>` looks first because it makes the metadata
+    /// directory of a new item before its row, and none for an existing item.
+    /// The default finds nothing.
+    async fn by_name_item_id(
+        &self,
+        kind: ferrofin_model::data::BaseItemKind,
+        name: &str,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        let _ = (kind, name);
         Ok(None)
     }
 

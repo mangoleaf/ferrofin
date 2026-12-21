@@ -1823,8 +1823,8 @@ impl FerrofinPeopleRepository {
     /// update: C# creates the person's metadata folder as part of writing the
     /// row (`SavePeopleMetadataAsync`), and a real 10.11.8 install has
     /// `/config/metadata/People/A/Alice Parity` on disk. Made after the
-    /// commit, the ordering `by_name_store::ensure` uses, so a filesystem
-    /// failure can never be the reason a person lookup 404s. Best-effort.
+    /// commit, so a filesystem failure can never be the reason a person
+    /// lookup 404s. Best-effort.
     async fn create_person_directories(&self, credits: &[&PeopleEntity]) {
         let mut seen = HashSet::new();
         for person in credits {
