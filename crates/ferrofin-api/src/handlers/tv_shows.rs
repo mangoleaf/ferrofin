@@ -443,7 +443,7 @@ struct EpisodesParams {
     params(("itemId" = String, Path, description = "The series id")),
     responses(
         (status = 200, description = "Episodes returned (QueryResult<BaseItemDto>)"),
-        (status = 400, description = "A nil series or season id"),
+        (status = 400, description = "A nil series, season or start item id"),
         (status = 404, description = "Series or season not found")
     ),
     tag = "ferrofin"
@@ -480,6 +480,11 @@ async fn get_episodes(
             .await?
             .filter(|(item, _)| item.type_.ends_with("Season"))
             .ok_or_else(|| ApiError::NotFound(format!("No season exists with Id {season_id}")))?;
+        // `GetItemById<Video>(startItemId)` throws for `Guid.Empty`: a 400 after the
+        // season's 404, and also when no episode is listed (the returns below).
+        query
+            .start_item_id
+            .map_or(Ok(()), super::user_library::reject_nil_item_id)?;
         // Season.GetEpisodes follows its actual Series, even when the route's
         // series id names another row. An orphan season has no episodes.
         let actual_series = relation_id(season.series_id.as_deref())
@@ -518,6 +523,10 @@ async fn get_episodes(
             .await?
             .filter(|item| item.type_.ends_with("Series"))
             .ok_or_else(|| ApiError::NotFound("Series not found".to_owned()))?;
+        // As in the season branch: after the series' 404, before any early return.
+        query
+            .start_item_id
+            .map_or(Ok(()), super::user_library::reject_nil_item_id)?;
         (presentation_key(&series).to_owned(), None, series_id)
     };
     // Fetch visible rows in source SortName order. Parse aired metadata once, then
