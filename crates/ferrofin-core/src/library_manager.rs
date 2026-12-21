@@ -2233,7 +2233,13 @@ impl FerrofinLibraryManager {
     ///   (account policy), neither of which says "scan, then retry".
     ///   Collections and playlists are the server's own containers, never
     ///   scanned, and an item outside every library (a recording) is not
-    ///   held back.
+    ///   held back;
+    /// - with `delete_file_location`, an item whose delete paths
+    ///   ([`crate::item_deletion::delete_paths`]) name a protected folder —
+    ///   a video wrongly stored as not mixed at a library's root names the
+    ///   library's own folder — is refused as an item whose own path is one
+    ///   (`401`), here rather than at the file delete, which runs after the
+    ///   metadata folders are gone.
     async fn check_delete_allowed(
         &self,
         row: &BaseItemEntity,
@@ -2248,24 +2254,50 @@ impl FerrofinLibraryManager {
         if protected.covers(stored) || protected.covers(&path) {
             return Err(ServiceError::unauthorized("Unauthorized access"));
         }
-        if !options.delete_file_location
-            || matches!(kind, BaseItemKind::BoxSet | BaseItemKind::Playlist)
-            || !crate::media_info_resolver::is_file_protocol(&path)
-        {
+        if !options.delete_file_location || !crate::media_info_resolver::is_file_protocol(&path) {
             return Ok(());
         }
-        let unscanned = libraries.iter().find(|library| {
-            library.scanned_by.as_deref() != Some(crate::library_scan::LIBRARY_LAYOUT_GENERATION)
-                && library.locations.iter().any(|location| {
-                    crate::library_scan::path_is_under(&path, &self.expand_path(location))
-                })
-        });
-        if let Some(library) = unscanned {
-            return Err(ServiceError::Conflict(format!(
-                "library {} has not been scanned by this version of the server yet; \
-                 scan it, then delete the item again",
-                library.id
-            )));
+        if !matches!(kind, BaseItemKind::BoxSet | BaseItemKind::Playlist) {
+            let unscanned = libraries.iter().find(|library| {
+                library.scanned_by.as_deref()
+                    != Some(crate::library_scan::LIBRARY_LAYOUT_GENERATION)
+                    && library.locations.iter().any(|location| {
+                        crate::library_scan::path_is_under(&path, &self.expand_path(location))
+                    })
+            });
+            if let Some(library) = unscanned {
+                return Err(ServiceError::Conflict(format!(
+                    "library {} has not been scanned by this version of the server yet; \
+                     scan it, then delete the item again",
+                    library.id
+                )));
+            }
+        }
+        // A channel item has no files to delete (`delete_item_files`).
+        let channel = row
+            .channel_id
+            .as_deref()
+            .and_then(|c| Uuid::parse_str(c).ok())
+            .is_some_and(|c| !c.is_nil());
+        if channel {
+            return Ok(());
+        }
+        let listing_failed = |e: &dyn std::fmt::Display| {
+            ServiceError::Backend(format!("listing item {}'s delete paths: {e}", row.id))
+        };
+        let owned = row.clone();
+        let names_protected = tokio::task::spawn_blocking(move || {
+            crate::item_deletion::delete_paths(&owned, kind, &path).map(|paths| {
+                paths
+                    .iter()
+                    .any(|target| protected.covers(&target.path.to_string_lossy()))
+            })
+        })
+        .await
+        .map_err(|e| listing_failed(&e))?
+        .map_err(|e| listing_failed(&e))?;
+        if names_protected {
+            return Err(ServiceError::unauthorized("Unauthorized access"));
         }
         Ok(())
     }

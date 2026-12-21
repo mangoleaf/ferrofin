@@ -83,6 +83,16 @@ Comment: The extension to MIME type table of the MimeTypes NuGet package,
  (https://github.com/jshttp/mime-db, Expat). Both notices are kept beside
  the file.
 
+Files: crates/ferrofin-drawing/src/blur_hash.rs
+       crates/ferrofin-drawing/build.rs
+Copyright: Ferrofin contributors
+           2019 Raincal
+License: GPL-3 and Expat
+Comment: The BlurHash encoder and the build script of its lookup tables,
+ ported from the blurhash crate 0.2.3
+ (https://github.com/whisperfish/blurhash-rs, MIT OR Apache-2.0), taken under
+ its MIT License, whose notice THIRD-PARTY-NOTICES.txt also carries.
+
 License: GPL-3
  This program is free software: you can redistribute it and/or modify
  it under the terms of the GNU General Public License as published by
