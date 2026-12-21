@@ -2320,6 +2320,56 @@ async fn display_content_carries_no_controlling_user() {
     );
 }
 
+/// `RequestHelpers.GetSessionId` logs the caller's session before each of
+/// these actions, an API key's user-less one too, and that session controls
+/// the target (`AssertCanControl` lets a user-less controller through).
+#[tokio::test]
+async fn an_api_key_controls_a_session_from_its_own_user_less_session() {
+    for (uri, body) in [
+        (
+            format!("/Sessions/{SESSION_ID}/Message"),
+            r#"{"Text":"hello"}"#,
+        ),
+        (
+            format!("/Sessions/{SESSION_ID}/Viewing?itemType=Movie&itemId={ITEM_ID}&itemName=Film"),
+            "",
+        ),
+        (format!("/Sessions/{SESSION_ID}/User/{GUEST_ID}"), ""),
+        (
+            format!("/Sessions/Viewing?sessionId={SESSION_ID}&itemId={ITEM_ID}"),
+            "",
+        ),
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state_with_auth(
+                sessions.clone(),
+                user_data,
+                Arc::new(OkUsers),
+                &OkAuth {
+                    elevated: false,
+                    api_key: true,
+                },
+            ),
+            "POST",
+            &uri,
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{uri}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(
+            sessions.calls.lock().unwrap().logged_users,
+            vec![None],
+            "{uri}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn attaching_another_user_needs_admin_but_removal_only_needs_control() {
     let (sessions, user_data) = recording();
