@@ -732,6 +732,25 @@ mod tests {
         assert_eq!(names, vec!["Rock In"]);
     }
 
+    /// An `Audio` row in `library`, with `genre` on the row and as a genre item.
+    async fn seed_library_song(db: &Database, id: Uuid, name: &str, genre: &str, library: Uuid) {
+        crate::test_support::seed_top_parented_item(db, id, BaseItemKind::Audio, name, library)
+            .await;
+        set_genres(db, id, genre).await;
+        seed_item_genre(db, id, genre).await;
+    }
+
+    /// Saves `id`'s row with `edit` applied, through the persistence service.
+    async fn edit_row(db: &Database, id: Uuid, edit: impl FnOnce(&mut BaseItemEntity)) {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+        let mut row = crate::test_support::fetch_item(db, id).await;
+        edit(&mut row);
+        crate::FerrofinItemPersistenceService::new(db.clone())
+            .save_items(std::slice::from_ref(&row))
+            .await
+            .expect("save");
+    }
+
     /// `GetRecursiveChildren(user, …)` keeps only the children that pass
     /// `IsVisible(user)` and descends only into those
     /// (`Folder.AddChildrenFromCollection`): a playlist private to another
@@ -747,23 +766,14 @@ mod tests {
         seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Music").await;
         let [rock, jazz, blues, pop, country] =
             [0x101, 0x102, 0x103, 0x104, 0x105].map(Uuid::from_u128);
-        for (id, name, genre) in [
-            (rock, "Rock A", "Rock"),
-            (jazz, "Jazz A", "Jazz"),
-            (blues, "Blues A", "Blues"),
-            (pop, "Pop A", "Pop"),
-            (country, "Country A", "Country"),
+        for (id, genre) in [
+            (rock, "Rock"),
+            (jazz, "Jazz"),
+            (blues, "Blues"),
+            (pop, "Pop"),
+            (country, "Country"),
         ] {
-            crate::test_support::seed_top_parented_item(
-                &db,
-                id,
-                BaseItemKind::Audio,
-                name,
-                library,
-            )
-            .await;
-            set_genres(&db, id, genre).await;
-            seed_item_genre(&db, id, genre).await;
+            seed_library_song(&db, id, &format!("{genre} A"), genre, library).await;
         }
         let mut users = Vec::new();
         for (id, name) in [(0x601, "owner"), (0x602, "other")] {
@@ -794,14 +804,14 @@ mod tests {
         for (id, user, song) in [(0x302, &owner, jazz), (0x303, &other, rock)] {
             let id = Uuid::from_u128(id);
             seed_folder_item(&db, id, BaseItemKind::Playlist, "List", Some(playlists)).await;
+            edit_row(&db, id, |row| {
+                row.path = Some(format!("/server/data/playlists/{id}"));
+                row.data = Some(
+                    serde_json::json!({"OwnerUserId": user.id, "OpenAccess": false}).to_string(),
+                );
+            })
+            .await;
             set_ancestors(&db, id, &[playlists]).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2, "Data" = ?3 WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .bind(format!("/server/data/playlists/{id}"))
-                .bind(serde_json::json!({"OwnerUserId": user.id, "OpenAccess": false}).to_string())
-                .execute(db.writer())
-                .await
-                .expect("private playlist");
             link(&db, id, song).await;
         }
         // set -> outer -> hidden_set -> deep, one level each: the tag-hidden
@@ -815,11 +825,7 @@ mod tests {
         ] {
             seed_folder_item(&db, id, BaseItemKind::BoxSet, name, None).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "Tags" = 'Hidden' WHERE "Id" = ?1"#)
-            .bind(guid_to_db(hidden_set))
-            .execute(db.writer())
-            .await
-            .expect("tag");
+        edit_row(&db, hidden_set, |row| row.tags = Some("Hidden".to_owned())).await;
         link(&db, set, rock).await;
         link(&db, set, Uuid::from_u128(0x302)).await;
         link(&db, set, outer).await;
