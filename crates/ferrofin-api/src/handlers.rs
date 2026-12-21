@@ -2161,8 +2161,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ferrofin-providers provider_manager.rs update_images, run by \
                    update_to_repository (an upload, a chosen image, a delete, a reorder, \
                    a collection's edit, the metadata editor's save of the item and of each \
-                   child its lock, rating or tag cascade saves, handlers/item_update.rs) \
-                   and by a refresh's save: it measures each local \
+                   child its lock, rating or tag cascade saves, handlers/item_update.rs), \
+                   by a refresh's save and, not forced, by GET /Items/{itemId}/Images \
+                   (update_outdated_images): it measures each local \
                    image that image_metadata.rs image_needs_refresh flags, or every one for \
                    a save from ImageUpdate up in upstream's order (an image, download or \
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
@@ -4644,10 +4645,14 @@ macro_rules! item_image_upload_tail {
          handlers/image_upload.rs try_get_image_extension_from_content_type and ferrofin-model \
          mime_types.rs to_extension, a type that is not an image ToExtension knows the 400 \
          \"Incorrect ContentType.\"; GetFromBase64Stream through decode_base64; SaveImage's \
-         imageIndex null) → ferrofin-providers provider_manager.rs save_image \
-         (ImageSaver.SaveImage: a Backdrop appended at GetImages(type).Count(), any other type \
-         in slot 0; write_image_file and the image saver for GetSavePaths and \
-         SaveImageToLocation, set_item_image or set_item_image_at_index for SetImagePath, \
+         imageIndex null; the save on handlers.rs run_detached's task, as upstream's \
+         CancellationToken.None finishes it for a client that hangs up, and a failure a throw, \
+         answered as ExceptionMiddleware answers it, its status with text/plain \"Error \
+         processing request.\", error.rs into_exception_response) → ferrofin-providers \
+         provider_manager.rs save_image (ImageSaver.SaveImage: a Chapter refused before \
+         anything is written, GetImages(Chapter)'s ArgumentException, a 400; a Backdrop \
+         appended at GetImages(type).Count(), any other type in slot 0; write_image_file and \
+         the image saver for GetSavePaths and SaveImageToLocation, set_item_image or set_item_image_at_index for SetImagePath, \
          remove_replaced_internal_file for \"Delete the current path\") → \
          update_to_repository(ImageUpdate), the action's UpdateToRepositoryAsync (the savers, \
          ItemUpdated, UpdateImagesAsync forced, the local versions) → 204"
@@ -4656,11 +4661,6 @@ macro_rules! item_image_upload_tail {
 
 /// The divergences of the two item image upload rows.
 const ITEM_IMAGE_UPLOAD_DIVERGENCES: &[&str] = &[
-    "An imageType of Chapter is saved: the file is written as chapter.<ext> and stored as the \
-     item's one Chapter row of BaseItemImageInfos, and the answer is 204. Upstream's \
-     ImageSaver.SaveImage counts GetImages(Chapter), which throws ArgumentException (\"No image \
-     info for chapter images\"), a 400 before anything is written (measured on 12.4). Fix path: \
-     gl-2214.",
     "The body is read whole as UTF-8 text before the route's values bind and the item and the \
      Content-Type are checked, so a body that is not UTF-8 is the extractor's 400 whatever those \
      say; upstream binds, finds the item and checks the type first, and fails such a body with a \
@@ -4682,9 +4682,6 @@ const ITEM_IMAGE_UPLOAD_DIVERGENCES: &[&str] = &[
      Request.ContentType split at ';' and not trimmed, which ToExtension does not know, a 400 \
      (\"Unable to determine image file extension from mime type image/png \", measured on 12.4; \
      `image/png;` saves on both). Jellyfin bug not ported.",
-    "The save runs on the request's task, so a client that hangs up once its body is read can \
-     stop it between the file's write and the row's save, the new file under the old row's date \
-     and tag; upstream passes CancellationToken.None and finishes. Fix path: gl-2214.",
     "The 400 (the route's binder, a nil item id, a Content-Type that is not an image type, a \
      body that is not base64 or not UTF-8) and 404 bodies are Ferrofin's error shape, not \
      upstream's. Fix path: gl-666.",
@@ -11150,24 +11147,37 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/images.rs get_item_image_infos (RequireAuth for [Authorize]; \
                reject_nil_item_id, GetItemById(Guid.Empty)'s 400; get_item_by_id_for_user, \
                GetItemById(itemId, User.GetUserId()): a missing item or one a signed-in user \
-               cannot see is a 404; LibraryManager::get_item_images for item.ImageInfos, a Live \
-               TV item's rows live_tv_image_is_servable refuses left out but keeping their place \
-               in the numbering) → project_image_infos (the two passes: each type \
+               cannot see is a 404; LibraryManager::get_item_images for item.ImageInfos, none \
+               answered at once as the action's short-circuit; then \
+               ProviderManager::update_outdated_images, ferrofin-providers provider_manager.rs \
+               update_images not forced (UpdateImagesAsync(item): each local image \
+               image_metadata.rs image_needs_refresh flags, its size or blurhash missing or its \
+               file's write time more than a second away or the file gone, checked on the \
+               blocking pool, measured by fill_image_metadata and dated by its file, one whose \
+               file is gone dropped, a guide programme's left alone), and when it saved the rows \
+               are read again and each row read before it taken as measured, matched by type and \
+               path, so a dropped one is listed this once with its stored values, as the action \
+               lists the itemImages it read before the update; a Live TV item's rows \
+               live_tv_image_is_servable refuses left out but keeping their place in the \
+               numbering) → project_image_infos (the two passes: each type \
                AllowsMultipleImages refuses with a null ImageIndex in stored order, then Backdrop \
                and Chapter numbered from 0) → image_info_dto (GetImageInfo: Size the file's \
                length for a local file, else 0; Width and Height null unless both are above 0; \
                ImageTag GetImageCacheTag(item, info) through ferrofin-drawing processor.rs \
                get_image_cache_tag; Path and BlurHash as stored)",
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: &[
-            "The images are not brought up to date first (LibraryManager.UpdateImagesAsync, not \
-             forced): upstream measures each local image whose file's write time moved, or whose \
-             size or blurhash is missing, and answers with the new Size, ImageTag and BlurHash \
-             (Width and Height as stored), and a local image whose file is gone is listed once \
-             with Size 0 and then dropped from the item (all measured on 12.4). Here a file \
-             replaced or removed on disk keeps its stored size, blurhash and tag, and stays \
-             listed, until a save or a scan measures it; a remote row is not downloaded either, \
-             as the images row's first divergence says. Fix path: gl-2214.",
+            "Width and Height are read from the file whenever update_images measures an image \
+             (fill_image_metadata), so a file replaced in place answers its new size and its \
+             blurhash is computed at it. UpdateImagesAsync measures through \
+             GetImageDimensions(item, info), which keeps a positive stored size: upstream answers \
+             the old Width and Height (measured on 12.4: 200x300 kept for a 400x600 file) and \
+             computes the blurhash at them, until a scan or an upload resets the size. Every save \
+             update_images measures differs the same way. Fix path: gl-2233, an owner decision \
+             (keep the file's size as an accepted divergence, or port the stored one).",
+            "A remote row is not downloaded into a local file first (UpdateImagesAsync's \
+             ConvertImageToLocal), so it stays listed as its URL, where upstream lists it so this \
+             once and as the downloaded file after; as the images row's first divergence says.",
             ITEM_ID_ERROR_BODIES,
         ],
         refs: &["images", "access-filtering"],
@@ -11184,7 +11194,7 @@ pub const VERIFIED: &[Verified] = &[
             item_image_upload_tail!(),
             ")"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: ITEM_IMAGE_UPLOAD_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -11202,7 +11212,7 @@ pub const VERIFIED: &[Verified] = &[
             item_image_upload_tail!(),
             ")"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: ITEM_IMAGE_UPLOAD_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -11216,32 +11226,33 @@ pub const VERIFIED: &[Verified] = &[
                {imageType} by parse_image_type, newIndex, the action's only query member, a \
                [FromQuery, Required] int through UpdateImageIndexQuery; reject_nil_item_id, \
                GetItemById(Guid.Empty)'s 400; require_item, a missing item or one a signed-in \
-               user cannot see a 404) → ferrofin-core library_manager.rs swap_images \
-               (SwapImagesAsync: a type AllowsMultipleImages refuses is the ArgumentException's \
-               400, after the item is found) → item_repository.rs swap_item_images \
+               user cannot see a 404) → the swap and the item's save on handlers.rs \
+               run_detached's task, as upstream finishes them for a client that hangs up \
+               (UpdateToRepositoryAsync is passed CancellationToken.None), and a failure a throw, \
+               answered as ExceptionMiddleware answers it, its status with text/plain \"Error \
+               processing request.\" (error.rs into_exception_response) → ferrofin-core \
+               library_manager.rs swap_images (SwapImagesAsync: a type AllowsMultipleImages \
+               refuses is the ArgumentException's 400, after the item is found; a Chapter through \
+               swap_chapter_images: GetImageInfo(Chapter, index) through chapter_repository.rs \
+               get_chapter by ChapterIndex, as ChapterManager.GetChapter reads it, a missing \
+               chapter or image path nothing to do, a URL on either side nothing to do, the two \
+               files exchanged through item_repository.rs swap_image_files_dated, and each \
+               chapter's ImageDateModified, so its tag, left as it was, since upstream dates only \
+               the infos it read, which nothing saves) → item_repository.rs swap_item_images \
                (GetImageInfo(type, index) over the type's rows in get_image_infos' order, a \
                missing or negative index nothing to do; a URL on either side nothing to do; \
-               SwapFiles through swap_image_files; both rows' Width and Height 0, the blurhash \
-               cleared, DateModified from each file) → when swapped, the local versions and \
-               provider_manager.rs update_to_repository(ImageUpdate), SwapImagesAsync's \
-               UpdateToRepositoryAsync → 204",
-        date: "2026-12-20",
+               SwapFiles through swap_image_files_dated and swap_image_files, a file or folder \
+               that is gone File.Copy's FileNotFoundException or DirectoryNotFoundException, a \
+               404; both rows' Width and Height 0, the blurhash cleared, DateModified from each \
+               file) → when swapped, the local versions and provider_manager.rs \
+               update_to_repository(ImageUpdate), SwapImagesAsync's UpdateToRepositoryAsync → 204",
+        date: "2026-12-21",
         divergences: &[
-            "A Chapter reorder looks for Chapter rows among the item's stored images, where there \
-             are none, and does nothing; upstream's GetImageInfo(Chapter, index) reads the two \
-             chapters (ChapterManager.GetChapter) and swaps their image files, leaving each \
-             chapter's ImageDateModified, so its tag, as it was. Fix path: gl-2214.",
-            "An exchange that fails on a missing file or folder is a 500, with the first file put \
-             back; upstream's File.Copy throws FileNotFoundException or \
-             DirectoryNotFoundException, which ExceptionMiddleware answers 404 (fix path: \
-             gl-2214), and nothing puts a file it already overwrote back (a Jellyfin bug not \
-             ported).",
-            "The exchange runs on the request's task, so a client that hangs up while the files \
-             are copied leaves them exchanged with the rows' sizes, blurhashes and dates, so the \
-             tags, unchanged and the item not saved; upstream finishes. Fix path: gl-2214.",
-            "The 400 (the route's binder, newIndex, a nil item id, a type that does not allow \
-             several images) and 404 bodies are Ferrofin's error shape, not upstream's. Fix \
-             path: gl-666.",
+            "An exchange that fails part-way puts the first file back (and keeps its temporary \
+             copy, named in the error, when that fails too); upstream's SwapFiles leaves a file \
+             it already overwrote as it is. Jellyfin bug not ported.",
+            "The 400 (the route's binder, newIndex, a nil item id) and the missing item's 404 \
+             bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "access-filtering", "query-binding"],
     },
