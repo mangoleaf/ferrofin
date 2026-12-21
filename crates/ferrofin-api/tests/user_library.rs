@@ -886,6 +886,9 @@ async fn user_data_routes_require_preference_access() {
         ("POST", format!("/Users/{USER_ID}/Items/{ITEM_ID}/UserData")),
         ("GET", format!("/UserItems/{missing}/UserData")),
         ("POST", format!("/UserItems/{missing}/UserData")),
+        // `AssertCanUpdateUser` runs before `GetItemById`, so the 403 comes before the nil 400.
+        ("GET", format!("/UserItems/{}/UserData", Uuid::nil())),
+        ("POST", format!("/UserItems/{}/UserData", Uuid::nil())),
     ] {
         let body = if method == "POST" {
             payload()
@@ -911,16 +914,29 @@ async fn user_data_routes_require_preference_access() {
     assert_eq!(status, StatusCode::OK, "an API key may");
 }
 
+/// The user-data routes answer a missing item with a `404` and the nil id
+/// with a `400`: `GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xDEAD), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn user_data_missing_item_is_404() {
-    let missing = Uuid::from_u128(0xDEAD);
+async fn user_data_unresolved_item(#[case] item_id: Uuid, #[case] expected: StatusCode) {
     let (status, _) = send(
         "GET",
-        &format!("/UserItems/{missing}/UserData"),
+        &format!("/UserItems/{item_id}/UserData"),
         Body::empty(),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, expected, "GET");
+    let (status, _) = send(
+        "POST",
+        &format!("/UserItems/{item_id}/UserData"),
+        Body::from(r#"{"IsFavorite":true}"#),
+    )
+    .await;
+    assert_eq!(status, expected, "POST");
 }
 
 #[tokio::test]

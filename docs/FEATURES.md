@@ -1,8 +1,8 @@
 # Feature status
 
-**Parity: 76 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-13 compared against v12.2 and owed a re-check, 10 subsystem rows (as of 2026-11-11; the
-`contract_superset` test prints the current line).
+**Parity: 215 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+2 compared against an earlier release and owed a re-check, 32 subsystem rows (as of 2026-12-20;
+the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
 the root README's [Results](../README.md#answering-like-jellyfin), and every API area on the release's page there.
@@ -130,7 +130,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
   its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
   recording in progress joins its library as it starts, playable while it grows, and is probed
-  when it ends. The Schedules Direct provider is a
+  when it ends. The first tune of a channel's stream after the server starts waits about 3
+  seconds for the stream to fill, then probes it for its video and audio, as Jellyfin does. Later
+  tunes of that stream (each of an HDHomeRun channel's profiles is a stream of its own) reuse
+  what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
+  on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits); it is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real

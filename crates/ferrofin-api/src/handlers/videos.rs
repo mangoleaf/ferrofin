@@ -220,6 +220,7 @@ async fn merge_versions(
     path = "/Videos/{itemId}/AlternateSources",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Alternate sources deleted"),
         (status = 404, description = "Video not found")
     ),
@@ -230,6 +231,7 @@ async fn delete_alternate_sources(
     RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
 ) -> Result<StatusCode, ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     let item = require_visible_item(&state, item_id, auth.user.as_deref()).await?;
     if !is_video(&item) {
         return Err(ApiError::NotFound(format!("video {item_id}")));

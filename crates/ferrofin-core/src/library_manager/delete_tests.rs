@@ -961,7 +961,9 @@ async fn the_collections_folder_is_never_deleted() {
 }
 
 /// A video wrongly stored as not mixed at a library's root names the
-/// library's own folder: the delete is refused and the library stays.
+/// library's own folder: the delete is refused as the item's own protected
+/// path is (`401`), before anything is deleted, so the library, the row and
+/// the item's internal metadata all stay.
 #[tokio::test]
 async fn a_delete_never_removes_a_library_folder() {
     let f = fixture().await;
@@ -971,12 +973,23 @@ async fn a_delete_never_removes_a_library_folder() {
     touch(&movies.join("Other (2001)/Other (2001).mkv"));
     library(&f, &[&movies], true).await;
     let loose = row(&f.db, BaseItemKind::Movie, Some(&file), |_| {}).await;
-    assert!(
-        f.manager.delete_item(loose, &with_files()).await.is_err(),
-        "names the library folder"
+    let metadata = crate::path_manager::item_internal_metadata_path(
+        &f.root.path().join("server/metadata").to_string_lossy(),
+        loose,
     );
+    touch(&metadata.join("poster.jpg"));
+    let err = f
+        .manager
+        .delete_item(loose, &with_files())
+        .await
+        .expect_err("names the library folder");
+    assert!(matches!(err, ServiceError::Unauthorized(_)), "{err}");
     assert!(file.is_file() && movies.join("Other (2001)/Other (2001).mkv").is_file());
     assert!(exists(&f, loose).await);
+    assert!(
+        metadata.join("poster.jpg").is_file(),
+        "refused before the metadata folders are deleted"
+    );
 }
 
 /// Deleting a local version with its files is upstream's `Video.

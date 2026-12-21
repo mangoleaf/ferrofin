@@ -706,11 +706,16 @@ async fn seasons_returns_series_seasons() {
     assert_eq!(result.items[0].name.as_deref(), Some("Season 1"));
 }
 
+/// A missing series is a `404`, the nil id a `400`: `GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xDEAD), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn seasons_missing_series_is_404() {
-    let missing = Uuid::from_u128(0xDEAD);
-    let (status, _) = get(&format!("/Shows/{missing}/Seasons")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+async fn seasons_unresolved_series(#[case] series_id: Uuid, #[case] expected: StatusCode) {
+    let (status, _) = get(&format!("/Shows/{series_id}/Seasons")).await;
+    assert_eq!(status, expected);
 }
 
 #[tokio::test]
@@ -846,11 +851,25 @@ async fn episodes_by_season_id_take_the_series_from_the_visibility_chain() {
     assert_eq!(plain_reads - chain_reads, 1, "the series is not read again");
 }
 
+/// A missing season or series is a `404`, a nil one a `400`: `GetItemById(Guid.Empty)`
+/// throws. With a `seasonId` only the season is looked up, so a nil series id is not
+/// read. `startItemId` is looked up after the series or season (`GetItemById<Video>`),
+/// so its nil is a `400` once they resolve, even when no episode is listed.
+#[rstest::rstest]
+#[case::missing_season(format!("/Shows/{SERIES_ID}/Episodes?seasonId={}", Uuid::from_u128(0xDEAD)), StatusCode::NOT_FOUND)]
+#[case::nil_season(format!("/Shows/{SERIES_ID}/Episodes?seasonId={}", Uuid::nil()), StatusCode::BAD_REQUEST)]
+#[case::missing_series(format!("/Shows/{}/Episodes", Uuid::from_u128(0xDEAD)), StatusCode::NOT_FOUND)]
+#[case::nil_series(format!("/Shows/{}/Episodes", Uuid::nil()), StatusCode::BAD_REQUEST)]
+#[case::nil_series_with_season_number(format!("/Shows/{}/Episodes?season=1", Uuid::nil()), StatusCode::BAD_REQUEST)]
+#[case::nil_start_item(format!("/Shows/{SERIES_ID}/Episodes?startItemId={}", Uuid::nil()), StatusCode::BAD_REQUEST)]
+#[case::nil_start_item_of_missing_series(format!("/Shows/{}/Episodes?startItemId={}", Uuid::from_u128(0xDEAD), Uuid::nil()), StatusCode::NOT_FOUND)]
+#[case::nil_start_item_of_season(format!("/Shows/{SERIES_ID}/Episodes?seasonId={SEASON_ID}&startItemId={}", Uuid::nil()), StatusCode::BAD_REQUEST)]
+#[case::nil_start_item_of_missing_season(format!("/Shows/{SERIES_ID}/Episodes?seasonId={}&startItemId={}", Uuid::from_u128(0xDEAD), Uuid::nil()), StatusCode::NOT_FOUND)]
+#[case::nil_start_item_of_unmatched_season_number(format!("/Shows/{SERIES_ID}/Episodes?season=99&startItemId={}", Uuid::nil()), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn episodes_bad_season_id_is_404() {
-    let missing = Uuid::from_u128(0xDEAD);
-    let (status, _) = get(&format!("/Shows/{SERIES_ID}/Episodes?seasonId={missing}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+async fn episodes_unresolved_series_or_season(#[case] uri: String, #[case] expected: StatusCode) {
+    let (status, _) = get(&uri).await;
+    assert_eq!(status, expected, "{uri}");
 }
 
 #[tokio::test]

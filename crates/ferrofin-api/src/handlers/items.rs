@@ -1614,14 +1614,15 @@ fn delete_with_files() -> DeleteOptions {
 }
 
 /// `LibraryController.DeleteItem`'s body for one id, after the user check:
-/// resolve the item as the user (`404`), ask `CanDelete(user)` (`401`),
-/// delete it with its files.
+/// refuse the nil id (`400`, `GetItemById` throws), resolve the item as the
+/// user (`404`), ask `CanDelete(user)` (`401`), delete it with its files.
 ///
 /// Resolve visibility before CanDelete: a hidden item is indistinguishable
 /// from a missing one, even when the caller may delete from every library
 /// (`_libraryManager.GetItemById<BaseItem>(itemId, user)`,
 /// `LibraryController.cs:380,425`).
 async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Result<(), ApiError> {
+    super::user_library::reject_nil_item_id(id)?;
     let item = state
         .library
         .get_item_by_id_for_user(id, auth.user.as_deref())
@@ -1644,18 +1645,20 @@ async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Res
 /// filesystem.
 ///
 /// Port of `LibraryController.DeleteItem`. A token whose user no longer
-/// exists, or a missing or hidden item, is a `404`; a user who may not
-/// delete the item (`CanDelete(user)`) is a `401`. Otherwise the item,
-/// everything under it and its files are deleted (`LibraryManager.DeleteItem`
-/// with `DeleteFileLocation = true`) and the handler returns `204`. When the
-/// item's first path cannot be deleted — a read-only mount — the request
-/// fails (`500`) with its rows in place. The work finishes even if the
+/// exists, or a missing or hidden item, is a `404`; the nil id is a `400`;
+/// a user who may not delete the item (`CanDelete(user)`) is a `401`.
+/// Otherwise the item, everything under it and its files are deleted
+/// (`LibraryManager.DeleteItem` with `DeleteFileLocation = true`) and the
+/// handler returns `204`. When the item's first path cannot be deleted — a
+/// read-only mount — the request fails (`500`) with its rows in place. The
+/// work finishes even if the
 /// client disconnects.
 #[utoipa::path(
     delete,
     path = "/Items/{itemId}",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Item deleted"),
         (status = 401, description = "Unauthorized access"),
         (status = 404, description = "Item not found")
@@ -1691,15 +1694,16 @@ struct DeleteItemsQuery {
 /// `DELETE /Items` — deletes several items by id, with their files.
 ///
 /// Port of `LibraryController.DeleteItems`, which is **per item, in order**,
-/// not all-or-nothing: each id is resolved (`404` if missing), checked
-/// (`401` if the user may not delete it) and deleted before the next is
-/// looked at, so the ids before the first refused or missing one are
-/// already deleted when the request fails. The loop finishes even if the
-/// client disconnects, as upstream's does.
+/// not all-or-nothing: each id is resolved (`400` if nil, `404` if
+/// missing), checked (`401` if the user may not delete it) and deleted
+/// before the next is looked at, so the ids before the first refused or
+/// missing one are already deleted when the request fails. The loop
+/// finishes even if the client disconnects, as upstream's does.
 #[utoipa::path(
     delete,
     path = "/Items",
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 204, description = "Items deleted"),
         (status = 401, description = "Unauthorized access"),
         (status = 404, description = "An item was not found")
@@ -1870,13 +1874,14 @@ async fn translate_parent_item(
 /// item, translating each hop through [`translate_parent_item`] when a user
 /// is in scope (a physical root becomes the user's view, whose own parent is
 /// the `UserRootFolder`), and stops at the first hop that translates to
-/// nothing. A missing item is a `404`.
+/// nothing. A missing item is a `404`, the nil id a `400`.
 #[utoipa::path(
     get,
     path = "/Items/{itemId}/Ancestors",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
         (status = 200, description = "Ancestors returned (Vec<BaseItemDto>)"),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item not found")
     ),
     tag = "ferrofin"
@@ -1888,6 +1893,8 @@ async fn get_ancestors(
     Query(query): Query<AncestorsQuery>,
 ) -> Result<Json<Vec<BaseItemDto>>, ApiError> {
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
+    // `GetItemById(Guid.Empty)` throws `ArgumentException`, a 400.
+    super::user_library::reject_nil_item_id(item_id)?;
     require_visible_item(&state, item_id, user.as_deref()).await?;
     let mut chain = state
         .library

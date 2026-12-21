@@ -762,10 +762,13 @@ async fn paths_by_provider_id(
 
 /// `POST /Library/Series/Added` / `Updated` — report changed series files.
 ///
-/// Port of `LibraryController.PostUpdatedSeries`: reports the path of every
-/// `Series` whose TVDB id equals `tvdbId`. With no `tvdbId` no series match, so
-/// nothing is reported — the same faithful no-op the C# `Where` yields. Always
-/// `204`.
+/// Port of `LibraryController.PostUpdatedSeries`, which reports the path of
+/// every `Series` where `string.Equals(tvdbId, i.GetProviderId(Tvdb),
+/// OrdinalIgnoreCase)`. Its query passes `DtoOptions(false)`, which loads no
+/// provider ids, so `GetProviderId` is `null` for every series: with no
+/// `tvdbId` (absent or blank, both bound as `null`) every series is reported,
+/// as here. With a `tvdbId` upstream reports none; this reports the series
+/// with that TVDB id (a divergence its `VERIFIED` row records). Always `204`.
 #[utoipa::path(
     post,
     path = "/Library/Series/Updated",
@@ -778,16 +781,25 @@ async fn post_updated_series(
     RequireAuth(_auth): RequireAuth,
     Query(query): Query<SeriesUpdatedQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    if let Some(tvdb_id) = query.tvdb_id.as_deref().filter(|v| !v.is_empty()) {
-        let paths = paths_by_provider_id(
+    let paths = if let Some(tvdb_id) = query.tvdb_id.as_deref() {
+        paths_by_provider_id(
             &state,
             BaseItemKind::Series,
             MetadataProvider::Tvdb,
             tvdb_id,
         )
-        .await?;
-        report_paths(&state, paths).await?;
-    }
+        .await?
+    } else {
+        let items = state
+            .library
+            .get_item_list(&InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Series],
+                ..InternalItemsQuery::default()
+            })
+            .await?;
+        items.into_iter().filter_map(|i| i.path).collect()
+    };
+    report_paths(&state, paths).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

@@ -160,7 +160,7 @@ pub enum QueryShape {
     CountedRows,
     /// Select the columns of `EPISODE_ORDER_SELECT`: the rows and order of
     /// [`QueryShape::FullRows`], with only the columns a season's episode
-    /// filter and the aired-order sort read.
+    /// filter and its sorts read.
     EpisodeOrder,
 }
 
@@ -172,15 +172,16 @@ macro_rules! group_representative {
     };
 }
 
-/// The [`QueryShape::EpisodeOrder`] projection: what `FilterEpisodesBySeason`
-/// and `AiredEpisodeOrderComparer` read of an episode or season row. `Data` is
+/// The [`QueryShape::EpisodeOrder`] projection: what `FilterEpisodesBySeason`,
+/// `AiredEpisodeOrderComparer` and season 0's `SortNameComparer` read of an
+/// episode or season row. `Data` is
 /// read only for its `Airs*` members, so a blob that spells no `"Airs` key
 /// literally is left out: both parsers read all three as absent from it,
 /// valid or not. (A key written with a `\u` escape would be missed; no
 /// writer, serde_json or System.Text.Json, escapes a letter.)
 const EPISODE_ORDER_SELECT: &str = r#"SELECT bi."Id", bi."Type", bi."ParentId", bi."SeasonId",
     bi."ChannelId", bi."Path", bi."IndexNumber", bi."ParentIndexNumber", bi."PremiereDate",
-    bi."PresentationUniqueKey",
+    bi."PresentationUniqueKey", bi."SortName",
     CASE WHEN instr(bi."Data", '"Airs') > 0 THEN bi."Data" END AS "Data""#;
 
 /// Whether this query collapses merged versions into one row — C#
@@ -1703,10 +1704,11 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(special) = filter.is_special_season {
+        // EF Core keeps C#'s null semantics: `IndexNumber != 0` holds for a null one.
         qb.push(if special {
             r#" AND bi."IndexNumber" = 0"#
         } else {
-            r#" AND bi."IndexNumber" <> 0"#
+            r#" AND bi."IndexNumber" IS NOT 0"#
         });
     }
 
@@ -2195,28 +2197,33 @@ fn append_name_predicates(
 ///
 /// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
 /// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
-/// predicate instead: the term is trimmed, and `SortName` also matches the
-/// term put through `GetSortName(term, true, config)`, when that is not blank.
+/// predicate instead: the term is trimmed, `CleanName` matches it cleaned once
+/// stripped of its diacritics (so "¡ ¿", which strips to " ", finds the names of
+/// more than one word, where cleaned as given it would find every row), and
+/// `SortName` also matches the term put through `GetSortName(term, true,
+/// config)`, when that is not blank.
 /// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
 /// matches `OriginalTitle` with the term stripped of its diacritics; here the
 /// term with them matches too, so "élodie" finds an `OriginalTitle` "Élodie" as
 /// well as "Elodie" (a recorded divergence).
 pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provider_search: bool) {
     let raw = if provider_search { term.trim() } else { term };
+    // Upstream's `rawSearchTerm`: the provider cleans it, not the term (gl-2209).
+    let stripped = provider_search.then(|| remove_diacritics(raw));
+    let clean = get_clean_value(stripped.as_deref().unwrap_or(raw));
     let original = lower_invariant(raw);
     qb.push(r#" AND (bi."CleanName" LIKE "#)
-        .push_bind(format!("%{}%", get_clean_value(term)))
+        .push_bind(format!("%{clean}%"))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
         .push_bind(format!("%{original}%"))
         .push(")");
-    if provider_search {
-        let stripped = remove_diacritics(raw);
-        let stripped_lower = lower_invariant(&stripped);
+    if let Some(stripped) = stripped.as_deref() {
+        let stripped_lower = lower_invariant(stripped);
         if stripped_lower != original {
             qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
                 .push_bind(format!("%{stripped_lower}%"));
         }
-        let shape = create_sort_name(&stripped);
+        let shape = create_sort_name(stripped);
         if !shape.trim().is_empty() {
             qb.push(r#" OR bi."SortName" LIKE "#)
                 .push_bind(format!("%{shape}%"));

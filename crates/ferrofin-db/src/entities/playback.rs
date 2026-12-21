@@ -35,6 +35,7 @@ pub struct UserDataEntity {
     /// Whether the user has favourited the item (`IsFavorite`).
     pub is_favorite: bool,
     /// When the item was last played by the user (`LastPlayedDate`), if ever.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub last_played_date: Option<DateTime<Utc>>,
     /// Whether the user likes (`Some(true)`) or dislikes (`Some(false)`) the
     /// item (`Likes`); `None` when unset.
@@ -48,6 +49,7 @@ pub struct UserDataEntity {
     /// The user's 0–10 rating (`Rating`), if any.
     pub rating: Option<f64>,
     /// When the referenced item was deleted, for retention (`RetentionDate`).
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub retention_date: Option<DateTime<Utc>>,
     /// The index of the preferred subtitle stream (`SubtitleStreamIndex`).
     pub subtitle_stream_index: Option<i32>,

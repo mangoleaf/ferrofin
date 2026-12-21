@@ -461,6 +461,79 @@ async fn adding_the_primary_user_as_additional_is_rejected() {
 }
 
 #[tokio::test]
+async fn adding_a_user_that_does_not_exist_is_rejected() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary = seed_named_user(&db, Uuid::new_v4(), "primary").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    for missing in [Uuid::new_v4(), Uuid::nil()] {
+        let err = mgr
+            .add_additional_user(&session_id, missing)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::InvalidInput(_)),
+            "{missing}: {err:?}"
+        );
+    }
+    let sessions = mgr
+        .get_sessions(Uuid::nil(), None, None, None, true)
+        .await
+        .unwrap();
+    let s = sessions
+        .iter()
+        .find(|s| s.id.as_deref() == Some(&session_id))
+        .unwrap();
+    let additional_users = s.additional_users.as_ref().unwrap();
+    assert!(additional_users.is_empty(), "{additional_users:?}");
+}
+
+/// `AddAdditionalUser` checks the session's own user and the users already
+/// attached before it reads the user (`GetUserById`), and reads it only for a
+/// user not attached yet: with the database closed, attaching an attached
+/// guest again still succeeds and the primary user is still refused.
+#[tokio::test]
+async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary_id = Uuid::new_v4();
+    let primary = seed_named_user(&db, primary_id, "primary").await;
+    let guest_id = Uuid::new_v4();
+    seed_named_user(&db, guest_id, "guest").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    // Every read fails from here on, as a database error would.
+    db.pool().close().await;
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    let err = mgr
+        .add_additional_user(&session_id, primary_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
+    // Attached once, not twice: read from memory, since the pool is closed.
+    let sessions = mgr.sessions.lock().await;
+    let session = sessions.values().find(|s| s.id == session_id).unwrap();
+    let names: Vec<_> = session
+        .additional_users
+        .iter()
+        .map(|u| u.user_name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("guest")]);
+}
+
+#[tokio::test]
 async fn report_capabilities_updates_session_and_persists() {
     let db = test_db().await;
     let mgr = manager(&db);

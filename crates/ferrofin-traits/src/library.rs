@@ -720,7 +720,7 @@ pub trait LibraryManager: Send + Sync {
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
     /// [`Self::get_item_list`]'s rows with only the columns a season's episode
-    /// filter and the aired-order sort read
+    /// filter and its sorts read
     /// ([`ItemRepository::get_episode_order_rows`](crate::persistence::ItemRepository::get_episode_order_rows));
     /// this default returns the full rows.
     ///
@@ -2495,7 +2495,8 @@ pub trait UserDataManager: Send + Sync {
     }
 
     /// Sets — or clears, when `likes` is `None` — a user's like flag for an item,
-    /// returning the refreshed data DTO.
+    /// returning the item's user data as [`Self::get_user_data_dto`] reads it
+    /// (C# `GetUserDataDto`: played numbers and version resume filled in).
     ///
     /// Unlike [`Self::save_user_data`]'s merge semantics (an absent field is left
     /// unchanged), a `None` here **explicitly clears** the stored like, matching
@@ -2615,7 +2616,8 @@ pub trait UserDataManager: Send + Sync {
         Ok(())
     }
 
-    /// Marks an item as played for a user, returning the refreshed data DTO.
+    /// Marks an item as played for a user, returning its user data as
+    /// [`Self::get_user_data_dto`] reads it once the mark is saved.
     ///
     /// Port of `BaseItem.MarkPlayed`: sets `Played`, resets the resume position,
     /// stamps `LastPlayedDate` (defaulting to now), and — when `date_played` is
@@ -2631,7 +2633,8 @@ pub trait UserDataManager: Send + Sync {
         date_played: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<UserItemDataDto, ServiceError>;
 
-    /// Marks an item as unplayed for a user, returning the refreshed data DTO.
+    /// Marks an item as unplayed for a user, returning its user data as
+    /// [`Self::get_user_data_dto`] reads it once the mark is saved.
     ///
     /// Port of `BaseItem.MarkUnplayed` / `ResetPlayedState`: clears `Played`,
     /// the play count, the resume position, and `LastPlayedDate`. A container

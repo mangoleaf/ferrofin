@@ -1210,6 +1210,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     path = "/Items/{itemId}/MetadataEditor",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 200, description = "Metadata editor returned", body = MetadataEditorInfo),
         (status = 404, description = "Item not found"),
     ),
@@ -1220,6 +1221,7 @@ async fn get_metadata_editor(
     RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
 ) -> Result<Json<MetadataEditorInfo>, ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     let item = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())

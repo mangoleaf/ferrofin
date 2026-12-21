@@ -468,10 +468,10 @@ pub trait ItemRepository: Send + Sync {
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
     /// [`Self::get_item_list`]'s rows, in its order, carrying only what a
-    /// season's episode filter and the aired-order sort read: `Id`, `Type`,
-    /// `ParentId`, `SeasonId`, `ChannelId`, `Path`, `IndexNumber`,
-    /// `ParentIndexNumber`, `PremiereDate`, `PresentationUniqueKey`, and `Data`
-    /// where it names an `Airs*` member. A repository may leave every other
+    /// season's episode filter and its sorts read: `Id`, `Type`, `ParentId`,
+    /// `SeasonId`, `ChannelId`, `Path`, `IndexNumber`, `ParentIndexNumber`,
+    /// `PremiereDate`, `PresentationUniqueKey`, `SortName`, and `Data` where it
+    /// names an `Airs*` member. A repository may leave every other
     /// column at its default; this default returns the full rows.
     ///
     /// A series' episode listing reads all of its rows to place one season's,
