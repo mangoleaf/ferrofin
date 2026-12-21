@@ -494,8 +494,8 @@ async fn adding_a_user_that_does_not_exist_is_rejected() {
 
 /// `AddAdditionalUser` checks the session's own user and the users already
 /// attached before it reads the user (`GetUserById`), and reads it only for a
-/// user not attached yet: with the users table unreadable, attaching an
-/// attached guest again still succeeds and the primary user is still refused.
+/// user not attached yet: with the database closed, attaching an attached
+/// guest again still succeeds and the primary user is still refused.
 #[tokio::test]
 async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
     let db = test_db().await;
@@ -512,10 +512,8 @@ async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
     mgr.add_additional_user(&session_id, guest_id)
         .await
         .unwrap();
-    sqlx::query(r#"ALTER TABLE "Users" RENAME TO "UsersAway""#)
-        .execute(db.writer())
-        .await
-        .expect("hide the users table");
+    // Every read fails from here on, as a database error would.
+    db.pool().close().await;
     mgr.add_additional_user(&session_id, guest_id)
         .await
         .unwrap();
@@ -524,17 +522,15 @@ async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
-    let sessions = mgr
-        .get_sessions(Uuid::nil(), None, None, None, true)
-        .await
-        .unwrap();
-    let s = sessions
+    // Attached once, not twice: read from memory, since the pool is closed.
+    let sessions = mgr.sessions.lock().await;
+    let session = sessions.values().find(|s| s.id == session_id).unwrap();
+    let names: Vec<_> = session
+        .additional_users
         .iter()
-        .find(|s| s.id.as_deref() == Some(&session_id))
-        .unwrap();
-    let additional_users = s.additional_users.as_ref().unwrap();
-    assert_eq!(additional_users.len(), 1, "{additional_users:?}");
-    assert_eq!(additional_users[0].user_name.as_deref(), Some("guest"));
+        .map(|u| u.user_name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("guest")]);
 }
 
 #[tokio::test]
