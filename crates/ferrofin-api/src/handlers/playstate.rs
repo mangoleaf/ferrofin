@@ -81,6 +81,7 @@ struct UserIdQuery {
     ),
     responses(
         (status = 200, description = "Item marked as played (UserItemDataDto)", body = UserItemDataDto),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item or user not found")
     ),
     tag = "ferrofin"
@@ -119,6 +120,7 @@ async fn mark_played_item(
     params(("itemId" = String, Path, description = "The item id")),
     responses(
         (status = 200, description = "Item marked as unplayed (UserItemDataDto)", body = UserItemDataDto),
+        (status = 400, description = "A nil item id"),
         (status = 404, description = "Item or user not found")
     ),
     tag = "ferrofin"
@@ -614,12 +616,14 @@ async fn validate_play_method(
     })
 }
 
-/// Asserts the item exists (C# `GetItemById` null-check → `404`).
+/// Asserts the item exists (C# `GetItemById` null-check → `404`). The nil id
+/// is a `400`: `GetItemById(Guid.Empty)` throws.
 async fn assert_item_exists(
     state: &AppState,
     item_id: Uuid,
     user: &ferrofin_db::entities::users::UserEntity,
 ) -> Result<(), ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     state
         .library
         .get_item_by_id_for_user(item_id, Some(user))

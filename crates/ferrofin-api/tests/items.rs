@@ -2930,6 +2930,25 @@ async fn item_counts_returns_counts() {
     assert_eq!(json["SeriesCount"], 1);
 }
 
+/// `GET /Items/{itemId}/Ancestors` answers the nil id with a `400`: `GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+#[tokio::test]
+async fn ancestors_of_the_nil_id_is_400() {
+    let router = create_router(ok_state(Uuid::from_u128(0x54)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/Items/{}/Ancestors", Uuid::nil()))
+                .header("X-Emby-Token", "valid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
 /// `GET /Items/{itemId}/Ancestors` returns an array (empty for a root item).
 #[tokio::test]
 async fn ancestors_of_root_item_is_empty_array() {

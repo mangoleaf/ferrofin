@@ -1230,6 +1230,22 @@ impl FerrofinUserDataManager {
         }
     }
 
+    /// `GetUserDataDto(item, user)` of the row a write just saved, the answer
+    /// of the rating and played routes (UserLibraryController.cs:721,
+    /// PlaystateController.cs:524): the stored row with
+    /// [`Self::fill_user_data_dto_values`]' played numbers and version resume.
+    async fn saved_dto(
+        &self,
+        row: UserDataEntity,
+        item_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<UserItemDataDto, ServiceError> {
+        let mut dto = to_dto(row, item_id);
+        self.fill_user_data_dto_values(&mut dto, item_id, user_id)
+            .await?;
+        Ok(dto)
+    }
+
     /// [`UserDataManager::get_user_data_dto`] for each of `items`, read
     /// together for the `UserDataChanged` push: the rows and keys in one
     /// batch ([`UserDataManager::get_user_data_dtos_for_rows`], provider ids
@@ -1395,7 +1411,8 @@ impl FerrofinUserDataManager {
         // `Video.MarkPlayed` → `PropagatePlayedState(user, true, resetPosition)`.
         self.propagate_played_state(user_id, item_id, true, true)
             .await?;
-        Ok(to_dto(row, item_id))
+        // Read after the propagation, as `UpdatePlayedStatus` reads it.
+        self.saved_dto(row, item_id, user_id).await
     }
 
     /// Port of `BaseItem.MarkUnplayed` → `ResetPlayedState` for one item
@@ -1411,7 +1428,7 @@ impl FerrofinUserDataManager {
         // `Video.MarkUnplayed` → `PropagatePlayedState(user, false, true)`.
         self.propagate_played_state(user_id, item_id, false, true)
             .await?;
-        Ok(to_dto(row, item_id))
+        self.saved_dto(row, item_id, user_id).await
     }
 }
 
@@ -2024,7 +2041,8 @@ impl UserDataManager for FerrofinUserDataManager {
             .await?;
         self.notify_saved(user_id, item_id, UserDataSaveReason::UpdateUserRating)
             .await;
-        Ok(to_dto(row, item_id))
+        // `return _userDataRepository.GetUserDataDto(item, user)`.
+        self.saved_dto(row, item_id, user_id).await
     }
 
     async fn update_play_state(
@@ -6353,6 +6371,102 @@ mod tests {
             .unwrap();
         resume_at(&mgr, ep2, user, 250).await;
         assert_eq!(data(&mgr, ep2, user).await.played_percentage, Some(25.0));
+    }
+
+    /// The rating routes answer `GetUserDataDto(item, user)`
+    /// (UserLibraryController.cs:709-721), not the row they saved: a like on
+    /// a series carries its episodes' counts, one on an episode its resume
+    /// percentage, as a read of each shows them.
+    #[tokio::test]
+    async fn a_rating_answers_the_user_data_a_read_shows() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let (series, season) = (Uuid::from_u128(0x5E0), Uuid::from_u128(0x5E1));
+        let (ep1, ep2) = (Uuid::from_u128(0xE1), Uuid::from_u128(0xE2));
+        seed_show(
+            &db,
+            series,
+            season,
+            &[(ep1, false, None), (ep2, false, None)],
+        )
+        .await;
+        sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1000 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(ep2))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let (mgr, _library) = container_manager(&db);
+        mgr.mark_played(user, ep1, None).await.unwrap();
+        resume_at(&mgr, ep2, user, 250).await;
+
+        let liked = mgr.set_likes(user, series, Some(true)).await.unwrap();
+        assert_eq!(liked.likes, Some(true));
+        assert_eq!(
+            liked.unplayed_item_count,
+            Some(1),
+            "one episode of two is unplayed"
+        );
+        assert_eq!(liked.played_percentage, Some(50.0));
+        assert_eq!(liked, data(&mgr, series, user).await);
+
+        let cleared = mgr.set_likes(user, series, None).await.unwrap();
+        assert_eq!(cleared.likes, None);
+        assert_eq!(cleared.unplayed_item_count, Some(1));
+        assert_eq!(cleared, data(&mgr, series, user).await);
+
+        let disliked = mgr.set_likes(user, ep2, Some(false)).await.unwrap();
+        assert_eq!(disliked.likes, Some(false));
+        assert_eq!(disliked.played_percentage, Some(25.0), "250 of 1000 ticks");
+        assert_eq!(disliked, data(&mgr, ep2, user).await);
+    }
+
+    /// Marking a video played answers `GetUserDataDto(item, user)` read after
+    /// `PropagatePlayedState` (PlaystateController.cs:524): a primary marked
+    /// with a date older than the one its 4K version was finished on answers
+    /// that later date (`VersionResumeData.ApplyTo`), as a read of the movie
+    /// shows it, not its own row's. Marking it unplayed resets every version,
+    /// so its answer is its own reset row again.
+    #[tokio::test]
+    async fn marking_a_primary_answers_with_the_version_played_last() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let (primary, _alt1, alt2) = version_group(&db).await;
+        let (mgr, _library) = container_manager(&db);
+        let finished = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        mgr.save_user_data(
+            user,
+            alt2,
+            &UpdateUserItemDataDto {
+                played: Some(true),
+                last_played_date: Some(finished),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let marked_on = finished - chrono::Duration::days(30);
+        let played = mgr
+            .mark_played(user, primary, Some(marked_on))
+            .await
+            .unwrap();
+        assert_eq!(played.item_id, primary);
+        assert!(played.played);
+        assert_eq!(
+            played.last_played_date,
+            Some(finished),
+            "the 4K version was played last"
+        );
+        assert_eq!(played, data(&mgr, primary, user).await);
+
+        let unplayed = mgr.mark_unplayed(user, primary).await.unwrap();
+        assert!(!unplayed.played);
+        assert_eq!(unplayed.last_played_date, None);
+        assert_eq!(unplayed, data(&mgr, primary, user).await);
     }
 
     /// `Folder.MarkPlayed` on a season, through `Season.GetItemsInternal`:
