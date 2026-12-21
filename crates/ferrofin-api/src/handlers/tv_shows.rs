@@ -32,6 +32,7 @@ use ferrofin_model::live_tv::ItemSortBy;
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use ferrofin_traits::tv::NextUpQuery;
+use ferrofin_util::string_extensions::compare_ordinal_ignore_case;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
@@ -123,15 +124,22 @@ fn season_episode_rows(
             same_season
         })
         .collect();
-    if number != Some(0) {
-        // `LibraryManager.Sort`'s LINQ `OrderBy`: stable, and the aired-order
-        // comparer is not a total order, on which `sort_by` may panic.
+    // `LibraryManager.Sort`'s LINQ `OrderBy`, stable: ties keep the query's order.
+    if number == Some(0) {
+        // `SortNameComparer`: `OrdinalIgnoreCase`, a null `SortName` first.
+        matches.sort_by(|(_, (_, left, _)), (_, (_, right, _))| {
+            match (left.sort_name.as_deref(), right.sort_name.as_deref()) {
+                (Some(left), Some(right)) => compare_ordinal_ignore_case(left, right),
+                (left, right) => left.is_some().cmp(&right.is_some()),
+            }
+        });
+    } else {
+        // The aired-order comparer is not a total order, on which `sort_by` may panic.
         ferrofin_util::stable_sort::stable_sort_by(
             &mut matches,
             |(_, (left, _, _)), (_, (right, _, _))| left.compare(right),
         );
     }
-    // Stable input SortName order remains for season zero and comparator ties.
     matches.into_iter().map(|(index, _)| index).collect()
 }
 
@@ -436,7 +444,7 @@ struct EpisodesParams {
 /// Port of `TvShowsController.GetEpisodes`. The season-id / season-number /
 /// all-episodes branches mirror C#, but instead of walking the OOP tree the
 /// episodes are queried from `BaseItems` by the series' presentation key plus the
-/// season filter, ordered by aired-episode order.
+/// season filter, ordered by aired-episode order (season 0 by sort name).
 #[utoipa::path(
     get,
     path = "/Shows/{itemId}/Episodes",
@@ -466,6 +474,7 @@ async fn get_episodes(
     // Source admits missing rows before applying the explicit request filter.
     let include_missing =
         auth.is_api_key || user.as_ref().is_some_and(|u| u.display_missing_episodes);
+    let episodes_missing = (!include_missing).then_some(false);
     let include_specials = state
         .config
         .configuration()
@@ -537,10 +546,10 @@ async fn get_episodes(
         .library
         .get_episode_order_rows(&InternalItemsQuery {
             user: user.clone(),
-            series_presentation_unique_key: Some(series_key),
+            series_presentation_unique_key: Some(series_key.clone()),
             include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Season],
             order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
-            is_missing: (!include_missing).then_some(false),
+            is_missing: episodes_missing,
             dto_options: Arc::clone(&options),
             ..Default::default()
         })
@@ -560,11 +569,33 @@ async fn get_episodes(
     let selected = if query.season_id.is_some() {
         selected_season
     } else if let Some(number) = query.season {
-        let Some(season) = seasons
-            .iter()
-            .find(|season| season.index_number == Some(i64::from(number)))
-            .cloned()
-        else {
+        let number = Some(i64::from(number));
+        // `Series.GetSeasons(user)` reads under `SetSeasonQueryOptions`' missing
+        // rule. The query above shares it, so its seasons serve, unless an API key
+        // names a user who hides missing episodes or no user is found.
+        let seasons_missing = season_is_missing(user.as_deref(), None);
+        let found = if seasons_missing == episodes_missing {
+            seasons
+                .iter()
+                .find(|season| season.index_number == number)
+                .cloned()
+        } else {
+            state
+                .library
+                .get_item_list(&InternalItemsQuery {
+                    user: user.clone(),
+                    series_presentation_unique_key: Some(series_key),
+                    include_item_types: vec![BaseItemKind::Season],
+                    order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+                    is_missing: seasons_missing,
+                    dto_options: Arc::clone(&options),
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .find(|season| season.index_number == number)
+        };
+        let Some(season) = found else {
             return Ok(Json(QueryResult::new(
                 query.start_index,
                 Some(0),
@@ -858,10 +889,9 @@ fn paginate<T>(items: Vec<T>, start_index: Option<i32>, limit: Option<i32>) -> V
         .and_then(|s| usize::try_from(s).ok())
         .unwrap_or(0);
     let mut page: Vec<T> = items.into_iter().skip(start).collect();
-    if let Some(limit) = limit
-        && limit >= 0
-    {
-        page.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    if let Some(limit) = limit {
+        // `Take` of a negative count takes nothing.
+        page.truncate(usize::try_from(limit).unwrap_or(0));
     }
     page
 }

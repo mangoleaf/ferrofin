@@ -160,7 +160,7 @@ pub enum QueryShape {
     CountedRows,
     /// Select the columns of `EPISODE_ORDER_SELECT`: the rows and order of
     /// [`QueryShape::FullRows`], with only the columns a season's episode
-    /// filter and the aired-order sort read.
+    /// filter and its sorts read.
     EpisodeOrder,
 }
 
@@ -172,15 +172,16 @@ macro_rules! group_representative {
     };
 }
 
-/// The [`QueryShape::EpisodeOrder`] projection: what `FilterEpisodesBySeason`
-/// and `AiredEpisodeOrderComparer` read of an episode or season row. `Data` is
+/// The [`QueryShape::EpisodeOrder`] projection: what `FilterEpisodesBySeason`,
+/// `AiredEpisodeOrderComparer` and season 0's `SortNameComparer` read of an
+/// episode or season row. `Data` is
 /// read only for its `Airs*` members, so a blob that spells no `"Airs` key
 /// literally is left out: both parsers read all three as absent from it,
 /// valid or not. (A key written with a `\u` escape would be missed; no
 /// writer, serde_json or System.Text.Json, escapes a letter.)
 const EPISODE_ORDER_SELECT: &str = r#"SELECT bi."Id", bi."Type", bi."ParentId", bi."SeasonId",
     bi."ChannelId", bi."Path", bi."IndexNumber", bi."ParentIndexNumber", bi."PremiereDate",
-    bi."PresentationUniqueKey",
+    bi."PresentationUniqueKey", bi."SortName",
     CASE WHEN instr(bi."Data", '"Airs') > 0 THEN bi."Data" END AS "Data""#;
 
 /// Whether this query collapses merged versions into one row — C#
@@ -1703,10 +1704,11 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(special) = filter.is_special_season {
+        // EF Core keeps C#'s null semantics: `IndexNumber != 0` holds for a null one.
         qb.push(if special {
             r#" AND bi."IndexNumber" = 0"#
         } else {
-            r#" AND bi."IndexNumber" <> 0"#
+            r#" AND bi."IndexNumber" IS NOT 0"#
         });
     }
 

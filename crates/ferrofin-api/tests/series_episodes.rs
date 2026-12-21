@@ -30,24 +30,27 @@ use axum::http::{Request, StatusCode};
 use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
-    ApiKeyAuthService, FakeActivity, FakeApiKeys, FakeAppHost, FakeAuthContext,
+    ApiKeyAuthService, FakeActivity, FakeAdminUsers, FakeApiKeys, FakeAppHost, FakeAuthContext,
     FakeClientEventLogger, FakeCollections, FakeDevices, FakeDisplayPreferences, FakeFileSystem,
     FakeLocalization, FakeLyrics, FakeMediaSegments, FakeMediaSources, FakeMusic, FakePaths,
     FakePlaylists, FakeProviders, FakeQuickConnect, FakeSearch, FakeSessions, FakeSimilarItems,
     FakeSubtitles, FakeSystem, FakeTasks, FakeTrickplay, FakeTvSeries, FakeUserData, FakeUserViews,
-    FakeUsers,
+    FakeUsers, FixedAuth, PolicyUsers, fake_user_entity,
 };
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::configuration::ServerConfiguration;
+use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, ItemCounts};
 use ferrofin_model::querying::{QueryFiltersLegacy, QueryResult};
+use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::library::LibraryManager;
+use ferrofin_traits::library::{LibraryManager, UserManager};
+use ferrofin_traits::net::{AuthService, AuthorizationContext};
 use ferrofin_traits::options::{
     DeleteOptions, DtoOptions, InternalItemsQuery, InternalPeopleQuery,
 };
@@ -373,8 +376,21 @@ fn rows_by_id(rows: &[BaseItemEntity]) -> HashMap<Uuid, BaseItemEntity> {
         .collect()
 }
 
+/// `rows` without the missing ones when `query` asks for none (`IsMissing = false`,
+/// which the repository reads as `IsVirtualItem = false`).
+fn without_missing(rows: Vec<BaseItemEntity>, query: &InternalItemsQuery) -> Vec<BaseItemEntity> {
+    if query.is_missing == Some(false) {
+        rows.into_iter()
+            .filter(|row| !row.is_virtual_item)
+            .collect()
+    } else {
+        rows
+    }
+}
+
 /// A [`LibraryManager`] holding one series: the series query returns its
-/// rows, and `get_item_by_id` finds any row by id.
+/// rows, `get_item_list` the series' seasons or rows by id, and
+/// `get_item_by_id` finds any row by id.
 struct SeriesLibrary {
     rows: Vec<BaseItemEntity>,
     by_id: HashMap<Uuid, BaseItemEntity>,
@@ -402,6 +418,13 @@ impl LibraryManager for SeriesLibrary {
     async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
         Ok(self.by_id.get(&id).cloned())
     }
+    async fn is_item_visible_standalone(
+        &self,
+        _item: &BaseItemEntity,
+        _user: &UserEntity,
+    ) -> Result<bool, ServiceError> {
+        Ok(true)
+    }
     async fn get_episode_order_rows(
         &self,
         query: &InternalItemsQuery,
@@ -412,16 +435,26 @@ impl LibraryManager for SeriesLibrary {
             "only the series query is expected"
         );
         let staged = self.staged.lock().expect("staged").take();
-        Ok(staged.unwrap_or_else(|| self.rows.clone()))
+        let rows = staged.unwrap_or_else(|| self.rows.clone());
+        Ok(without_missing(rows, query))
     }
     async fn get_item_list(
         &self,
         query: &InternalItemsQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        assert!(
-            !query.item_ids.is_empty(),
-            "only the page's rows are read in full"
-        );
+        if query.item_ids.is_empty() {
+            // `Series.GetSeasons`: the series' seasons, under the query's own missing rule.
+            assert_eq!(
+                (
+                    query.series_presentation_unique_key.as_deref(),
+                    query.include_item_types.as_slice()
+                ),
+                (Some(SERIES_KEY), &[BaseItemKind::Season][..]),
+                "only the seasons query or the page's rows are read in full"
+            );
+            let seasons = self.rows.iter().filter(|row| row.type_ == SEASON_TYPE);
+            return Ok(without_missing(seasons.cloned().collect(), query));
+        }
         Ok(query
             .item_ids
             .iter()
@@ -587,9 +620,26 @@ impl DtoService for NameDto {
 /// The router over `library`, authenticated as an API key (which lists
 /// missing episodes), with specials within seasons as given.
 fn router(library: Arc<SeriesLibrary>, specials_within_seasons: bool) -> Router {
+    router_as(
+        library,
+        specials_within_seasons,
+        Arc::new(FakeUsers),
+        Arc::new(FakeAuthContext),
+        Arc::new(ApiKeyAuthService),
+    )
+}
+
+/// [`router`] with the users and the caller given.
+fn router_as(
+    library: Arc<SeriesLibrary>,
+    specials_within_seasons: bool,
+    users: Arc<dyn UserManager>,
+    context: Arc<dyn AuthorizationContext>,
+    auth: Arc<dyn AuthService>,
+) -> Router {
     create_router(AppState::new(
         library,
-        Arc::new(FakeUsers),
+        users,
         Arc::new(FakeUserViews),
         Arc::new(FakeUserData),
         Arc::new(FakeMediaSources),
@@ -602,8 +652,8 @@ fn router(library: Arc<SeriesLibrary>, specials_within_seasons: bool) -> Router 
         Arc::new(FakeSimilarItems),
         Arc::new(FakeSearch),
         Arc::new(NameDto),
-        Arc::new(FakeAuthContext),
-        Arc::new(ApiKeyAuthService),
+        context,
+        auth,
         Arc::new(FakeQuickConnect),
         Arc::new(FakePlaylists),
         Arc::new(FakeCollections),
@@ -657,7 +707,8 @@ async fn listed(router: Router, query: &str) -> (Vec<String>, Option<i32>) {
 
 /// The list every request shape returns, with specials within seasons and
 /// without. The expected lists are what the handler returned before gl-1003
-/// changed how it holds the rows; none may change.
+/// changed how it holds the rows; none may change, but season 0's order, which
+/// gl-2212 sorted by `SortName`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one row per request shape
 async fn every_request_shape_lists_the_same_episodes_in_the_same_order() {
@@ -674,18 +725,18 @@ async fn every_request_shape_lists_the_same_episodes_in_the_same_order() {
         "S02E01",
         "S02E02",
         "S02E03 again",
-        "Special before S02E02",
         "Special after S01",
-        "Special plain",
+        "Special before S02E02",
         "Special broken data",
-        "Special string position",
-        "Special float position",
-        "Special nested data",
         "Special duplicate member",
+        "Special float position",
         "Special huge position",
         "Special negative position",
-        "Special not an object",
+        "Special nested data",
         "Special no data",
+        "Special not an object",
+        "Special plain",
+        "Special string position",
         "Unknown missing",
         "No season missing",
         "No season on disk",
@@ -822,6 +873,145 @@ async fn every_request_shape_lists_the_same_episodes_in_the_same_order() {
             )
         );
     }
+}
+
+/// A negative `limit` lists no episode, as `ApplyPaging`'s `Take` does, and
+/// the total still counts the whole list (12.4: `limit=-1`, no item of 6).
+#[tokio::test]
+async fn a_negative_limit_lists_no_episode() {
+    let library = Arc::new(SeriesLibrary::new(series_rows()));
+    for query in ["?limit=-1", "?startIndex=2&limit=-1"] {
+        let listed = listed(router(Arc::clone(&library), true), query).await;
+        assert_eq!(listed, (Vec::new(), Some(25)), "{query}");
+    }
+}
+
+/// Season 0 lists its episodes by `SortName` ignoring case, as
+/// `GetSeasonEpisodes` sorts it with `SortNameComparer` (`OrdinalIgnoreCase`),
+/// ties in the query's order. The query's `BINARY` order put every capital
+/// first (12.4 lists "a Look Back" before "Behind the Scenes").
+#[tokio::test]
+async fn season_zero_sorts_by_sort_name_ignoring_case() {
+    // Name and SortName, in the query's order.
+    let specials = [
+        ("Behind the Scenes", "Behind the Scenes"),
+        ("Recap", "Recap"),
+        ("a Look Back", "a Look Back"),
+        ("recap two", "recap"),
+        ("recap one", "recap"),
+    ];
+    let mut rows = vec![season(SPECIALS, Some(0), "specials", true)];
+    rows.extend(
+        specials
+            .into_iter()
+            .zip(0xE0A1_u128..)
+            .map(|((name, sort_name), id)| BaseItemEntity {
+                sort_name: Some(sort_name.to_owned()),
+                ..Episode {
+                    id,
+                    name,
+                    season: Some(SPECIALS),
+                    season_number: Some(0),
+                    number: None,
+                    data: Some("{}"),
+                    physical: true,
+                    under_series: false,
+                }
+                .row()
+            }),
+    );
+    let library = Arc::new(SeriesLibrary::new(rows));
+    let expected = [
+        "a Look Back",
+        "Behind the Scenes",
+        "Recap",
+        "recap two",
+        "recap one",
+    ];
+    for query in [
+        String::new(),
+        "?season=0".to_owned(),
+        format!("?seasonId={SPECIALS}"),
+    ] {
+        for specials_within_seasons in [true, false] {
+            let (names, _) = listed(
+                router(Arc::clone(&library), specials_within_seasons),
+                &query,
+            )
+            .await;
+            assert_eq!(
+                names, expected,
+                "{query} (specials within seasons {specials_within_seasons})"
+            );
+        }
+    }
+}
+
+/// A season with no episode on disk: a missing one.
+const MISSING_SEASON: Uuid = Uuid::from_u128(0x5A04);
+
+/// `season` picks among the series' seasons as `Series.GetSeasons(user)` lists
+/// them, under `SetSeasonQueryOptions`' missing rule (missing seasons left out
+/// for a user who hides them, whoever asks), not the episodes' (left out
+/// unless an API key or a user who displays them asks).
+#[tokio::test]
+async fn the_season_number_picks_under_the_seasons_missing_rule() {
+    let episode = |id, name, physical| {
+        Episode {
+            id,
+            name,
+            season: Some(MISSING_SEASON),
+            season_number: Some(4),
+            number: Some(i64::try_from(id & 0xF).expect("number")),
+            data: Some("{}"),
+            physical,
+            under_series: false,
+        }
+        .row()
+    };
+    let rows = vec![
+        BaseItemEntity {
+            is_virtual_item: true,
+            ..season(MISSING_SEASON, Some(4), "season-4", false)
+        },
+        episode(0xE401, "S04E01 on disk", true),
+        episode(0xE402, "S04E02 missing", false),
+    ];
+    let library = Arc::new(SeriesLibrary::new(rows));
+    let names = |result: (Vec<String>, Option<i32>)| result.0;
+
+    // An API key: the missing season and its missing episode are listed.
+    let all = names(listed(router(Arc::clone(&library), true), "?season=4").await);
+    assert_eq!(all, ["S04E01 on disk", "S04E02 missing"]);
+
+    // An API key naming a user who hides missing episodes: the seasons query
+    // leaves the season out, so nothing is listed.
+    let hiding_user = Uuid::from_u128(0x0005_E401);
+    let as_hiding_user = router_as(
+        Arc::clone(&library),
+        true,
+        Arc::new(FakeAdminUsers),
+        Arc::new(FakeAuthContext),
+        Arc::new(ApiKeyAuthService),
+    );
+    let query = format!("?season=4&userId={hiding_user}");
+    assert_eq!(listed(as_hiding_user, &query).await, (Vec::new(), Some(0)));
+
+    // An administrator naming no account runs with no user: the seasons query
+    // keeps the missing season, the episodes query only the episode on disk.
+    let admin = FixedAuth::signed_in(fake_user_entity(Uuid::from_u128(0xAD), "admin"));
+    let as_no_user = router_as(
+        Arc::clone(&library),
+        true,
+        Arc::new(PolicyUsers(UserPolicy {
+            is_administrator: true,
+            ..UserPolicy::default()
+        })),
+        Arc::new(admin.clone()),
+        Arc::new(admin),
+    );
+    let query = format!("?season=4&userId={}", Uuid::from_u128(0x0005_E402));
+    assert_eq!(names(listed(as_no_user, &query).await), ["S04E01 on disk"]);
 }
 
 /// The numbered seasons of [`long_series_rows`].
