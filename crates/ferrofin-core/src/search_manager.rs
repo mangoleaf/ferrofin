@@ -968,6 +968,11 @@ mod tests {
             assert!(result.items.is_empty(), "{term:?}: {:?}", result.items);
             assert_eq!(result.total_record_count, 0, "{term:?}");
         }
+        // A term that strips to a space cleans to that space (`GetCleanValue`
+        // keeps whitespace), so upstream searches with it (gl-2209).
+        for term in ["¡ ¿", "\u{FFFD} \u{FFFD}"] {
+            assert!(!finds_no_candidate(term), "{term:?}");
+        }
         let pilot = mgr
             .get_search_hints(&SearchQuery {
                 search_term: "pilot".to_owned(),

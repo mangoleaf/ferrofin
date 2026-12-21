@@ -81,6 +81,7 @@ struct EpisodeOrderRow {
     parent_index_number: Option<i64>,
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
+    sort_name: Option<String>,
     data: Option<String>,
 }
 
@@ -97,6 +98,7 @@ impl From<EpisodeOrderRow> for BaseItemEntity {
             parent_index_number: row.parent_index_number,
             premiere_date: row.premiere_date,
             presentation_unique_key: row.presentation_unique_key,
+            sort_name: row.sort_name,
             data: row.data,
             ..Self::default()
         }
@@ -7609,6 +7611,48 @@ mod tests {
         assert_eq!(confined.items[0].id, guid_to_db(visible));
     }
 
+    /// An InstantMix folder seed's walk (`music_manager.rs` `mix_from_folder`:
+    /// Audio rows below a `descendant_of_id`) seeks the Audio rows by type and
+    /// probes them against a descendant set built once: no table scan, no
+    /// per-row correlated walk.
+    #[tokio::test]
+    async fn an_audio_walk_below_a_descendant_seed_reads_the_set_once() {
+        use sqlx::{Execute as _, Row as _};
+        let db = test_db().await;
+        let seed = Uuid::from_u128(0x201);
+        let query = InternalItemsQuery {
+            descendant_of_id: Some(seed),
+            descendant_roots: Some(DescendantQueryRoots {
+                parent_id: seed,
+                closure_roots: vec![seed],
+                link_roots: vec![seed],
+            }),
+            include_item_types: vec![BaseItemKind::Audio],
+            recursive: true,
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = crate::translate_query::build_query(
+            &query,
+            crate::translate_query::QueryShape::FullRows,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(plan.contains("SEARCH bi USING INDEX"), "{plan}");
+        assert!(plan.contains("(Type=?"), "{plan}");
+        assert!(!plan.contains("SCAN bi"), "{plan}");
+        assert!(plan.contains("MATERIALIZE all_descendants"), "{plan}");
+        assert!(!plan.contains("CORRELATED LIST SUBQUERY"), "{plan}");
+    }
+
     #[tokio::test]
     async fn explicit_descendant_seed_can_be_nonfolder_and_counts_reuse_root_resolution() {
         use ferrofin_traits::persistence::ItemCountService as _;
@@ -9917,6 +9961,47 @@ mod tests {
             assert_eq!(
                 rows.len(),
                 found,
+                "searching {term:?}, provider_search {provider_search}"
+            );
+        }
+    }
+
+    /// v12.4 `SqlSearchProvider` cleans the term once it is trimmed and
+    /// stripped of its diacritics, which drop `¡`, `¿` and U+FFFD: "¡ ¿" strips
+    /// to " ", which `GetCleanValue` keeps, so the provider finds the names of
+    /// more than one word; "¡¿ " is trimmed first, strips to nothing and finds
+    /// every name. `TranslateQuery` cleans the term as given, to nothing, and
+    /// finds every name (gl-2209).
+    #[rstest::rstest]
+    #[case("¡ ¿", &["Heat Wave"])]
+    #[case("\u{FFFD} \u{FFFD}", &["Heat Wave"])]
+    #[case("¡¿ ", &["Heat", "Heat Wave"])]
+    #[tokio::test]
+    async fn a_provider_term_that_strips_to_a_space_finds_multi_word_names(
+        #[case] term: &str,
+        #[case] provider_found: &[&str],
+    ) {
+        let db = test_db().await;
+        for (id, name) in [(0x5C1, "Heat"), (0x5C2, "Heat Wave")] {
+            seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
+            set_clean_name(&db, Uuid::from_u128(id), name).await;
+        }
+
+        for (provider_search, found) in [(true, provider_found), (false, &["Heat", "Heat Wave"])] {
+            let rows = repo(&db)
+                .get_item_list(&InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    provider_search,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    recursive: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("search");
+            let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names, found,
                 "searching {term:?}, provider_search {provider_search}"
             );
         }

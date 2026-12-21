@@ -1481,6 +1481,7 @@ name = "ferrofin-common"
 version = "0.4.1"
 dependencies = [
  "ferrofin-model",
+ "md-5",
  "pbkdf2",
  "quick-xml",
  "rand 0.10.3",

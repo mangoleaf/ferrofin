@@ -122,11 +122,9 @@ async fn build_result(
     options: &DtoOptions,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let total = i32::try_from(items.len()).unwrap_or(i32::MAX);
-    if let Some(limit) = limit
-        && let Ok(limit) = usize::try_from(limit)
-        && limit < items.len()
-    {
-        items.truncate(limit);
+    if let Some(limit) = limit {
+        // `Take(limit)`: a negative count takes no item.
+        items.truncate(usize::try_from(limit).unwrap_or(0));
     }
     let dtos = state
         .dto
