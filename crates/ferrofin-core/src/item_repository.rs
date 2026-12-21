@@ -7611,6 +7611,48 @@ mod tests {
         assert_eq!(confined.items[0].id, guid_to_db(visible));
     }
 
+    /// An InstantMix folder seed's walk (`music_manager.rs` `mix_from_folder`:
+    /// Audio rows below a `descendant_of_id`) seeks the Audio rows by type and
+    /// probes them against a descendant set built once: no table scan, no
+    /// per-row correlated walk.
+    #[tokio::test]
+    async fn an_audio_walk_below_a_descendant_seed_reads_the_set_once() {
+        use sqlx::{Execute as _, Row as _};
+        let db = test_db().await;
+        let seed = Uuid::from_u128(0x201);
+        let query = InternalItemsQuery {
+            descendant_of_id: Some(seed),
+            descendant_roots: Some(DescendantQueryRoots {
+                parent_id: seed,
+                closure_roots: vec![seed],
+                link_roots: vec![seed],
+            }),
+            include_item_types: vec![BaseItemKind::Audio],
+            recursive: true,
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = crate::translate_query::build_query(
+            &query,
+            crate::translate_query::QueryShape::FullRows,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(plan.contains("SEARCH bi USING INDEX"), "{plan}");
+        assert!(plan.contains("(Type=?"), "{plan}");
+        assert!(!plan.contains("SCAN bi"), "{plan}");
+        assert!(plan.contains("MATERIALIZE all_descendants"), "{plan}");
+        assert!(!plan.contains("CORRELATED LIST SUBQUERY"), "{plan}");
+    }
+
     #[tokio::test]
     async fn explicit_descendant_seed_can_be_nonfolder_and_counts_reuse_root_resolution() {
         use ferrofin_traits::persistence::ItemCountService as _;
