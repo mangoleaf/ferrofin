@@ -465,10 +465,14 @@ pub trait ItemRepository: Send + Sync {
         self.get_item_list(filter).await
     }
 
-    /// Returns `(Id, CleanName)` for every row matching the query, in the same
-    /// order — and under the same predicates, ordering and paging — as
-    /// [`Self::get_item_list`]. Like the ids-only reads, the concrete projection
+    /// Returns `(Id, CleanName)` for every row matching the query, under the
+    /// same predicates and paging as [`Self::get_item_list`], ordered by the
+    /// filter's sort keys. Like the ids-only reads, the concrete projection
     /// keeps a row of an unknown stored `Type`, which `get_item_list` skips.
+    ///
+    /// Rows that tie on every sort key may come back in a different order from
+    /// `get_item_list`, so a page that ends inside such a tie can hold other
+    /// tied rows: a narrower projection can drive the query from another index.
     ///
     /// The by-name resolvers ([`crate::library::LibraryManager::get_named_item_ids`])
     /// join a page's names against `CleanName` and then read nothing but the id,
@@ -476,7 +480,7 @@ pub trait ItemRepository: Send + Sync {
     /// page that is hundreds of 72-column rows decoded and dropped. The default
     /// delegates to [`Self::get_item_list`], so every implementation keeps
     /// working; the concrete repository overrides it with a two-column
-    /// projection over the identical query.
+    /// projection of the same filter.
     async fn get_item_id_clean_names(
         &self,
         filter: &InternalItemsQuery,

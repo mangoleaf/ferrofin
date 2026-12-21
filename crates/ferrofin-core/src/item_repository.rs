@@ -1966,11 +1966,18 @@ impl FerrofinItemRepository {
 
     /// Runs a translated query returning only the id and clean-name columns.
     ///
-    /// Same statement as [`Self::fetch_rows`] but for the projection, so the
-    /// rows — and their order — are identical to what `get_item_list` would
-    /// have returned, except that a row of an unknown stored `Type` is kept, as
-    /// the ids-only reads keep it. An `AdjacentTo` window (a few rows) is read
-    /// as whole rows, as `fetch_rows` reads it.
+    /// The same predicates and paging as [`Self::fetch_rows`], ordered by the
+    /// filter's sort keys, except that a row of an unknown stored `Type` is
+    /// kept, as the ids-only reads keep it. Rows that tie on every sort key may
+    /// come back in a different order from `get_item_list`, so a page that ends
+    /// inside such a tie can hold other tied rows: ties come back in the order
+    /// of the statement's driving loop, and SQLite costs a sort by the number of
+    /// columns it carries, so this two-column projection can choose another
+    /// driving index than the full-row read (`BASE_ITEMS_COLUMNS` in
+    /// `translate_query`), as some pages filtered on `is_folder` do. gl-861 asks
+    /// whether to order ties by `Id`, which would make the two orders match. An
+    /// `AdjacentTo` window (a few rows) is read as whole rows, as `fetch_rows`
+    /// reads it.
     async fn fetch_id_clean_names(
         &self,
         filter: &InternalItemsQuery,
@@ -8517,10 +8524,11 @@ mod tests {
         }
     }
 
-    // The two-column projection is only safe because it runs the SAME statement
-    // as `get_item_list` — same predicates, same ordering, same paging — so its
-    // rows must line up with the full-row form one for one. If the two ever
-    // drift, the by-name resolvers silently resolve the wrong id.
+    // The two-column projection is only safe because it applies the same
+    // predicates, sort keys and paging as `get_item_list`, so, with no two rows
+    // tying on every key, its rows must line up with the full-row form one for
+    // one. If the two ever drift, the by-name resolvers silently resolve the
+    // wrong id.
     #[tokio::test]
     async fn id_clean_name_projection_matches_the_full_row_query() {
         let db = test_db().await;

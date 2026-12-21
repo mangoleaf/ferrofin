@@ -3182,12 +3182,15 @@ impl LibraryManager for FerrofinLibraryManager {
         kind: BaseItemKind,
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
-        // Same resolution as `get_named_items` — same predicates, same ordering,
-        // same first-match-wins — over a two-column projection, because the
-        // caller wants the id and nothing else. On a cast-heavy page this is the
-        // difference between decoding one 72-column row per credited name and
-        // decoding two columns. A `Person` is read by its derived id
-        // (`GetPerson`), never by clean name.
+        // Same resolution as `get_named_items` — same predicates, same sort
+        // keys, same first-match-wins — over a two-column projection, because the
+        // caller wants the id and nothing else. Which of two rows sharing a clean
+        // name and a `SortName` wins rests on their tie order, which a narrower
+        // projection can change (`get_item_id_clean_names`); this query (names,
+        // one kind, no page, no user) plans alike under both. On a cast-heavy
+        // page this is the difference between decoding one 72-column row per
+        // credited name and decoding two columns. A `Person` is read by its
+        // derived id (`GetPerson`), never by clean name.
         if kind == BaseItemKind::Person {
             return self.people.find_person_item_ids(names).await;
         }
