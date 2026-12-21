@@ -2334,7 +2334,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    user_data_keys), \
                    MediaBrowser.Controller/Entities/Video.cs (PropagatePlayedState) and \
                    Jellyfin.Api/Controllers/UserLibraryController.cs (MarkFavorite, \
-                   UpdateUserItemRatingInternal). The version groups: dto_service.rs prefetch's \
+                   UpdateUserItemRatingInternal). Also the answer of the rating writes and of \
+                   the played marks on an item that is no container: set_likes, \
+                   mark_item_played and mark_item_unplayed answer get_user_data_dto read after \
+                   the write (after propagate_played_state for the marks), compared with \
+                   Emby.Server.Implementations/Library/UserDataManager.cs (GetUserDataDto), \
+                   Jellyfin.Api/Controllers/UserLibraryController.cs \
+                   (UpdateUserItemRatingInternal) and Jellyfin.Api/Controllers/\
+                   PlaystateController.cs (UpdatePlayedStatus). The version groups: \
+                   dto_service.rs prefetch's \
                    version user data (a page item's from the page's own read, a version off \
                    the page from user_data_manager.rs get_stored_user_data_batch), compared \
                    with Emby.Server.Implementations/Library/UserDataManager.cs \
@@ -2366,7 +2374,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
                    DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
                    counted is not part of this row",
-        date: "2026-11-26",
+        date: "2026-12-20",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
