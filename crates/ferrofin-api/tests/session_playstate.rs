@@ -26,9 +26,9 @@ use ferrofin_model::dto::{
     BaseItemDto, NameIdPair, SessionInfoDto, UpdateUserItemDataDto, UserItemDataDto,
 };
 use ferrofin_model::session::{
-    ClientCapabilities, GeneralCommand, MessageCommand, PlayMethod, PlayRequest,
-    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateCommand, PlaystateRequest,
-    SessionMessageType, SessionUserInfo, TranscodingInfo,
+    ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand, PlayMethod,
+    PlayRequest, PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateCommand,
+    PlaystateRequest, SessionMessageType, SessionUserInfo, TranscodingInfo,
 };
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{LibraryManager, UserDataManager, UserManager};
@@ -2234,6 +2234,90 @@ async fn send_message_defaults_header() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let msg = sessions.calls.lock().unwrap().message.clone().expect("msg");
     assert_eq!(msg.header.as_deref(), Some("Message from Server"));
+}
+
+/// `MessageCommand.Text` is `[Required(AllowEmptyStrings = false)]`: a body
+/// that leaves it out, sends `null` or a blank text fails model validation
+/// before the action runs, and nothing is sent.
+#[tokio::test]
+async fn send_message_without_text_is_the_validation_400() {
+    for body in [
+        "{}",
+        r#"{"Text":null}"#,
+        r#"{"Text":""}"#,
+        r#"{"Header":"Hi","Text":" \t "}"#,
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Message"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.contains(r#""errors":{"Text":["The Text field is required."]}"#),
+            "{body}: {response}"
+        );
+        assert!(sessions.calls.lock().unwrap().message.is_none(), "{body}");
+    }
+}
+
+/// `SendMessageCommand` defaults a header `string.IsNullOrWhiteSpace` matches,
+/// and keeps any other.
+#[tokio::test]
+async fn send_message_defaults_a_blank_header() {
+    for (header, sent) in [
+        ("null", "Message from Server"),
+        (r#""""#, "Message from Server"),
+        (r#""  ""#, "Message from Server"),
+        (r#""Hi""#, "Hi"),
+    ] {
+        let (sessions, user_data) = recording();
+        let body = format!(r#"{{"Header":{header},"Text":"hello"}}"#);
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Message"),
+            Body::from(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let msg = sessions.calls.lock().unwrap().message.clone().expect("msg");
+        assert_eq!(msg.header.as_deref(), Some(sent), "{body}");
+        assert_eq!(msg.text, "hello");
+    }
+}
+
+/// `SendBrowseCommand` builds its `DisplayContent` command without a
+/// controlling user and `SendGeneralCommand` stamps none, so it goes out with
+/// the nil id, unlike the `/Command` routes.
+#[tokio::test]
+async fn display_content_carries_no_controlling_user() {
+    let (sessions, user_data) = recording();
+    let (status, _) = send(
+        state(sessions.clone(), user_data),
+        "POST",
+        &format!("/Sessions/{SESSION_ID}/Viewing?itemType=Movie&itemId={ITEM_ID}&itemName=Film"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cmd = sessions
+        .calls
+        .lock()
+        .unwrap()
+        .general_command
+        .clone()
+        .expect("command");
+    assert_eq!(cmd.name, GeneralCommandType::DisplayContent);
+    assert_eq!(cmd.controlling_user_id, Uuid::nil());
+    assert_eq!(
+        cmd.arguments.get("ItemName").map(String::as_str),
+        Some("Film")
+    );
 }
 
 #[tokio::test]
