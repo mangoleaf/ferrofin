@@ -173,8 +173,15 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
 #[tokio::test]
 async fn a_by_name_row_made_on_demand_stores_jellyfins_text() {
     let db = database().await;
+    let now = chrono::Utc::now();
     let id = FerrofinItemPersistenceService::new(db.clone())
-        .ensure_by_name_item(BaseItemKind::Genre, "Comedy", "/metadata/Genre/Comedy")
+        .ensure_by_name_item(
+            BaseItemKind::Genre,
+            "Comedy",
+            "/metadata/Genre/Comedy",
+            now,
+            now,
+        )
         .await
         .expect("ensure")
         .expect("a genre row");

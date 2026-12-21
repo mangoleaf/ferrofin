@@ -342,6 +342,21 @@ pub(crate) async fn resolve_descendant_query(
     {
         return Ok(None);
     }
+    let mut resolved = filter.clone();
+    resolved.descendant_roots = Some(descendant_roots(db, parent, None).await?);
+    Ok(Some(resolved))
+}
+
+/// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
+/// read. With `visible_to`, a folder found that the user cannot see
+/// (`IsVisible(user)`) is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
+/// children; one batched visibility check per level.
+pub(crate) async fn descendant_roots(
+    db: &Database,
+    parent: Uuid,
+    visible_to: Option<(&ItemVisibility, &UserEntity)>,
+) -> Result<DescendantQueryRoots, ServiceError> {
     let mut roots = DescendantQueryRoots {
         parent_id: parent,
         closure_roots: vec![parent],
@@ -350,23 +365,29 @@ pub(crate) async fn resolve_descendant_query(
     let mut visited = std::collections::HashSet::from([parent]);
     let mut frontier = vec![parent];
     while !frontier.is_empty() {
-        let discovered = discover_linked_roots(db, &frontier).await?;
-        frontier.clear();
-        for (id, linked_folder) in discovered {
+        let mut found = Vec::new();
+        for (id, linked_folder) in discover_linked_roots(db, &frontier).await? {
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
-                frontier.push(id);
-                roots.link_roots.push(id);
-                if linked_folder {
-                    roots.closure_roots.push(id);
-                }
+                found.push((id, linked_folder));
+            }
+        }
+        if let Some((visibility, user)) = visible_to {
+            let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+            let visible = visibility.visible_ids(&ids, user).await?;
+            found.retain(|(id, _)| visible.contains(id));
+        }
+        frontier.clear();
+        for (id, linked_folder) in found {
+            frontier.push(id);
+            roots.link_roots.push(id);
+            if linked_folder {
+                roots.closure_roots.push(id);
             }
         }
     }
-    let mut resolved = filter.clone();
-    resolved.descendant_roots = Some(roots);
-    Ok(Some(resolved))
+    Ok(roots)
 }
 
 /// Whether `parent` has any `LinkedChildren` row: C# `folder.LinkedChildren.Length > 0`,
