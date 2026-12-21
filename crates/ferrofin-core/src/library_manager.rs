@@ -2542,6 +2542,22 @@ impl FerrofinLibraryManager {
         lock_queue(&self.scan_queue).record_edited(ids);
     }
 
+    /// `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)` through the
+    /// provider manager. Nothing without one (unit tests).
+    async fn save_metadata_edit(&self, id: Uuid) -> Result<(), ServiceError> {
+        match &self.providers {
+            Some(providers) => {
+                providers
+                    .update_to_repository(
+                        id,
+                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
+                    )
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
     /// for an item without a path.
     async fn item_containing_folder(&self, item: &BaseItemEntity) -> Option<String> {
@@ -3509,18 +3525,35 @@ impl LibraryManager for FerrofinLibraryManager {
         {
             primary_id = Uuid::parse_str(pid)
                 .map_err(|_| ServiceError::invalid_input("malformed PrimaryVersionId"))?;
+            // `GetItemById<Video>(item.PrimaryVersionId.Value)`: a primary
+            // that is gone or is no video is a 404, before anything changes.
+            let is_video = self
+                .items
+                .retrieve_item(primary_id)
+                .await?
+                .is_some_and(|row| {
+                    crate::item_type_lookup::kind_from_type_name(&row.type_)
+                        .is_some_and(crate::kinds::is_video)
+                });
+            if !is_video {
+                return Err(ServiceError::not_found(format!("video {primary_id}")));
+            }
             merged = self.items.get_merged_version_ids(primary_id).await?;
         }
 
         // Clear the pointer of every merged version
         // (`GetLinkedAlternateVersions`), then the primary's own, so each
-        // becomes a standalone version again. Only merged versions split:
+        // becomes a standalone version again, and save each with
+        // `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`: the
+        // metadata savers, `DateLastSaved`, the images and `ItemUpdated`,
+        // which tells clients the versions split. Only merged versions split:
         // the files the scan grouped with the primary (its local versions)
         // stay in the group. Targeted single-column writes — a full-row save
         // of the loaded copies would revert any column another writer
         // changed since the load.
         for id in merged {
             self.persistence.set_primary_version_id(id, None).await?;
+            self.save_metadata_edit(id).await?;
         }
         if let Some(primary) = self.items.retrieve_item(primary_id).await?
             && primary.primary_version_id.is_some()
@@ -3529,7 +3562,7 @@ impl LibraryManager for FerrofinLibraryManager {
                 .set_primary_version_id(primary_id, None)
                 .await?;
         }
-        Ok(())
+        self.save_metadata_edit(primary_id).await
     }
 
     async fn update_people(

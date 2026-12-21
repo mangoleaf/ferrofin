@@ -845,9 +845,12 @@ pub trait LibraryManager: Send + Sync {
     /// Removes the alternate-version links of a video (and of its whole group).
     ///
     /// Port of `VideosController.DeleteAlternateSources`: resolves the item's
-    /// primary version, then clears the `PrimaryVersionId` pointer on the primary
-    /// and on every item linked to it, so each becomes a standalone version again.
-    /// Returns [`ServiceError::NotFound`] when the item does not exist.
+    /// primary version, then clears the `PrimaryVersionId` pointer on every
+    /// item linked to it and on the primary, saving each with
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so each becomes a
+    /// standalone version again and clients are told.
+    /// Returns [`ServiceError::NotFound`] when the item does not exist, or when
+    /// it stands for a primary that is missing or no video.
     ///
     /// The default implementation reports the operation as unsupported (see
     /// [`merge_versions`](Self::merge_versions)); `FerrofinLibraryManager` overrides
