@@ -9964,6 +9964,47 @@ mod tests {
         }
     }
 
+    /// v12.4 `SqlSearchProvider` cleans the term once it is trimmed and
+    /// stripped of its diacritics, which drop `¡`, `¿` and U+FFFD: "¡ ¿" strips
+    /// to " ", which `GetCleanValue` keeps, so the provider finds the names of
+    /// more than one word; "¡¿ " is trimmed first, strips to nothing and finds
+    /// every name. `TranslateQuery` cleans the term as given, to nothing, and
+    /// finds every name (gl-2209).
+    #[rstest::rstest]
+    #[case("¡ ¿", &["Heat Wave"])]
+    #[case("\u{FFFD} \u{FFFD}", &["Heat Wave"])]
+    #[case("¡¿ ", &["Heat", "Heat Wave"])]
+    #[tokio::test]
+    async fn a_provider_term_that_strips_to_a_space_finds_multi_word_names(
+        #[case] term: &str,
+        #[case] provider_found: &[&str],
+    ) {
+        let db = test_db().await;
+        for (id, name) in [(0x5C1, "Heat"), (0x5C2, "Heat Wave")] {
+            seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
+            set_clean_name(&db, Uuid::from_u128(id), name).await;
+        }
+
+        for (provider_search, found) in [(true, provider_found), (false, &["Heat", "Heat Wave"])] {
+            let rows = repo(&db)
+                .get_item_list(&InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    provider_search,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    recursive: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("search");
+            let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names, found,
+                "searching {term:?}, provider_search {provider_search}"
+            );
+        }
+    }
+
     /// `NameStartsWith` on a by-name list is v12.2 `ApplyNameFilters`, the
     /// same as on a browse: `SortName.ToLower().StartsWith(term)`, which EF
     /// translates as a literal prefix. `%` and `_` match only themselves, the

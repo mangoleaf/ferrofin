@@ -88,9 +88,11 @@ file changed: read the new one, and when its terms are unchanged, update its che
 of the file). A clarification for a crate that left the graph fails it too: delete it. A new crate
 that compiles C code into the binary needs a clarification adding that library's license file.
 The template, `about.hbs`, also holds the notices of code cargo-about cannot see, written by hand:
-libjpeg-turbo's, and the JavaScript editor files the JavaScript Injector settings page vendors,
-which `contrib/debian/copyright` lists too. A refresh that brings other releases of those files
-rewrites both, and `the_third_party_notices_name_the_vendored_editor_releases` fails until it does.
+libjpeg-turbo's, the `blurhash` crate's (a dev-dependency, whose encoder `blur_hash.rs` ports into
+`ferrofin-drawing`), and those of the JavaScript editor files the JavaScript Injector settings page
+vendors. `contrib/debian/copyright` lists the last two too. A refresh that brings other releases of
+the editor files rewrites both files, and
+`the_third_party_notices_name_the_vendored_editor_releases` fails until it does.
 
 **Dependency cooldown.** `.cargo/config.toml` holds Cargo's dependency cooldown:
 `cargo update`, and resolving a newly added dependency, never pick a crate version published

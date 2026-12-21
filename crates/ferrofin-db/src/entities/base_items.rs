@@ -70,16 +70,22 @@ pub struct BaseItemEntity {
     /// The serialized item payload (`Data`), if any.
     pub data: Option<String>,
     /// When the item was created (`DateCreated`), if known.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_created: Option<DateTime<Utc>>,
     /// When media was last added under the item (`DateLastMediaAdded`).
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_last_media_added: Option<DateTime<Utc>>,
     /// When the item's metadata was last refreshed (`DateLastRefreshed`).
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_last_refreshed: Option<DateTime<Utc>>,
     /// When the item was last saved (`DateLastSaved`), if known.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_last_saved: Option<DateTime<Utc>>,
     /// When the item was last modified (`DateModified`), if known.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_modified: Option<DateTime<Utc>>,
     /// The item's end date (`EndDate`), if any.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub end_date: Option<DateTime<Utc>>,
     /// The episode title (`EpisodeTitle`), if any.
     pub episode_title: Option<String>,
@@ -154,6 +160,7 @@ pub struct BaseItemEntity {
     /// The preferred metadata language (`PreferredMetadataLanguage`).
     pub preferred_metadata_language: Option<String>,
     /// The premiere date (`PremiereDate`), if any.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub premiere_date: Option<DateTime<Utc>>,
     /// The presentation unique key (`PresentationUniqueKey`), if any.
     pub presentation_unique_key: Option<String>,
@@ -188,6 +195,7 @@ pub struct BaseItemEntity {
     /// The sort name (`SortName`), if any.
     pub sort_name: Option<String>,
     /// The item's start date (`StartDate`), if any.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub start_date: Option<DateTime<Utc>>,
     /// The studios, as stored (`Studios`), if any (`''` reads as `None`).
     #[sqlx(try_from = "crate::entities::unset::NonEmptyText")]
@@ -222,6 +230,7 @@ pub struct BaseItemImageInfoEntity {
     /// The blurhash bytes (`Blurhash`), if computed.
     pub blurhash: Option<Vec<u8>>,
     /// When the image file was last modified (`DateModified`), if known.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub date_modified: Option<DateTime<Utc>>,
     /// The pixel height (`Height`).
     pub height: i64,
@@ -279,6 +288,7 @@ pub struct ChapterEntity {
     /// The chapter's zero-based index within the item (`ChapterIndex`).
     pub chapter_index: i64,
     /// When the chapter image was last modified (`ImageDateModified`).
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub image_date_modified: Option<DateTime<Utc>>,
     /// The chapter image's file path (`ImagePath`), if any.
     pub image_path: Option<String>,
