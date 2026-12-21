@@ -3551,6 +3551,46 @@ async fn casting_a_nonexistent_id_contributes_nothing() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// Both translators start with `GetItemById(id)`, which throws
+/// `ArgumentException` ("Guid can't be empty") for the nil id: a cast naming
+/// it is refused, after `GetSessionToRemoteControl`'s 404, and nothing is sent.
+#[tokio::test]
+async fn casting_the_nil_id_is_refused_after_the_session_lookup() {
+    let db = test_db().await;
+    let (mgr, bus) = cast_manager(&db);
+    let user = seed_named_user(&db, Uuid::new_v4(), "alice").await;
+
+    let missing = mgr
+        .send_play_command("", "no-such-session", &play_now(vec![Uuid::nil()]))
+        .await;
+    assert!(
+        matches!(missing, Err(ServiceError::NotFound(_))),
+        "{missing:?}"
+    );
+
+    let (session_id, received) = cast_target(&mgr, bus.as_ref(), &user, "dev-cast").await;
+    for play_command in [
+        ferrofin_model::session::PlayCommand::PlayNow,
+        ferrofin_model::session::PlayCommand::PlayInstantMix,
+    ] {
+        let refused = mgr
+            .send_play_command(
+                "",
+                &session_id,
+                &ferrofin_model::session::PlayRequest {
+                    play_command,
+                    ..play_now(vec![Uuid::new_v4(), Uuid::nil()])
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ServiceError::InvalidInput(_))),
+            "{play_command:?}: {refused:?}"
+        );
+    }
+    assert!(received.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn play_shuffle_becomes_play_now_over_the_expanded_list() {
     let db = test_db().await;

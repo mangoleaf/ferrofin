@@ -146,11 +146,12 @@ pub enum PlaystateCommand {
 }
 
 /// A set of known remote-control commands a client can issue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, ToSchema)]
 #[serde(rename_all = "PascalCase")]
 #[repr(i32)]
 pub enum GeneralCommandType {
-    /// Move the focus up.
+    /// Move the focus up. The C# default (0).
+    #[default]
     MoveUp = 0,
     /// Move the focus down.
     MoveDown = 1,

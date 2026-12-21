@@ -5328,6 +5328,204 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "delete",
+        path: "/Sessions/{sessionId}/User/{userId}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "RemoveUserFromSession",
+        ferrofin: "handlers/session.rs remove_user_from_session (RequiredRouteString sessionId; \
+               userId a DotnetGuid, Guid's route binding, a malformed one the binder's 400 and \
+               the nil id bound; current_session_id: RequestHelpers.GetSessionId, logging the \
+               caller's session, an API key's user-less one too; assert_can_control: GetSession's \
+               404 and AssertCanControl's 403) → ferrofin-core session_manager.rs \
+               remove_additional_user (SessionManager.RemoveAdditionalUser: the session's own \
+               user, the nil id on a user-less session included, ArgumentException's 400; an \
+               attached user removed, any other id a 204 that changes nothing, no user ever \
+               read), shown by GET /Sessions' AdditionalUsers",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (the session's own user), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Playing",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "Play",
+        ferrofin: "handlers/session.rs play (RequiredRouteString sessionId; PlayQuery: playCommand \
+               a PlayCommand name in any case or a defined number, absent [Required]'s 400 and an \
+               undefined number EnumTypeModelBinder's; itemIds through parse_csv_uuids, \
+               CommaDelimitedCollectionModelBinder's split (commas, empty entries skipped, each \
+               trimmed and read as Guid.Parse reads it), absent or empty an empty list the \
+               command still goes out with; the other members as sent; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too) → ferrofin-core session_manager.rs send_play_command \
+               (SessionManager.SendPlayCommand: GetSessionToRemoteControl's 404, then \
+               translate_play_request: the target session's user; a nil id GetItemById's \
+               ArgumentException 400, whatever the other ids; PlayInstantMix through \
+               translate_item_for_instant_mix (TranslateItemForInstantMix, \
+               MusicManager.GetInstantMixFromItem) and sent as PlayNow, any other command through \
+               translate_item_for_playback (TranslateItemForPlayback: a box set or playlist its \
+               linked items, a folder its recursive non-folder, non-virtual children, an item by \
+               name its tagged playable items, in SortName order for the target's user; an \
+               unknown id nothing); PlayShuffle shuffled and sent as PlayNow; GetPlayAccess's 400 \
+               \"{user} is not allowed to play media.\" when an item is listed and the user lacks \
+               EnableMediaPlayback; a lone episode with EnableNextEpisodeAutoPlay extended to the \
+               series' later episodes; ControllingUserId the controlling session's user when it \
+               has one) → send_to_controllable (GetSession's 404 for the controlling session, \
+               AssertCanControl's 403, then the session's controllers), the Play message",
+        date: "2026-12-21",
+        divergences: &[
+            "A malformed id in itemIds is a 400; upstream's CommaDelimitedCollectionModelBinder \
+             drops it. Fix path: gl-884.",
+            "A lone episode cast with next-episode autoplay extends to the episodes under the \
+             series row in SortName order (episodes_from); upstream's Series.GetEpisodes walks \
+             the presentation key's seasons, places a special in its aired season and orders \
+             each season by AiredEpisodeOrder. Fix path: gl-2237.",
+            "The 400 (a nil id, no play access), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["query-binding", "access-filtering"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Playing/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendPlaystateCommand",
+        ferrofin: "handlers/session.rs send_playstate_command (RequiredRouteString sessionId; \
+               command through bind_route_enum, a PlaystateCommand name in any case or a defined \
+               number, an undefined number or a name no member has the binder's 400; \
+               PlaystateQuery: seekPositionTicks a long, a malformed one the binder's 400, \
+               controllingUserId kept as sent; current_session_id: RequestHelpers.GetSessionId, \
+               logging the caller's session, an API key's user-less one too) → ferrofin-core \
+               session_manager.rs send_playstate_command (SessionManager.SendPlaystateCommand: \
+               ControllingUserId replaced by the controlling session's user, \"N\" format, when \
+               it has one, else the query's kept) → send_to_controllable \
+               (GetSessionToRemoteControl's 404, GetSession's 404 for the controlling session, \
+               AssertCanControl's 403, then the session's controllers), the Playstate message",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/System/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendSystemCommand",
+        ferrofin: "handlers/session.rs send_system_command (RequiredRouteString sessionId; command \
+               through bind_route_enum and defined_enum, a GeneralCommandType name in any case or \
+               a defined number, an undefined number or a name no member has the binder's 400) → \
+               send_named_command (RequestHelpers.GetSession: current_session_id, logging the \
+               caller's session, an API key's user-less one too; a GeneralCommand with no \
+               arguments, ControllingUserId the caller's user, currentSession.UserId, nil for an \
+               API key) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Command/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendGeneralCommand",
+        ferrofin: "handlers/session.rs send_general_command (RequiredRouteString sessionId; command \
+               through bind_route_enum and defined_enum, a GeneralCommandType name in any case or \
+               a defined number, an undefined number or a name no member has the binder's 400) → \
+               send_named_command (RequestHelpers.GetSession: current_session_id, logging the \
+               caller's session, an API key's user-less one too; a GeneralCommand with no \
+               arguments, ControllingUserId the caller's user, currentSession.UserId, nil for an \
+               API key) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Command",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendFullGeneralCommand",
+        ferrofin: "handlers/session.rs send_full_general_command (RequiredRouteString sessionId; \
+               JsonBody<GeneralCommand>, a missing, empty or malformed body the binder's 400; Name \
+               a GeneralCommandType name in any case or any number, absent MoveUp, the C# \
+               default; Arguments a null map empty, as the [JsonConstructor]'s arguments ?? new(), \
+               a number or bool value its raw text (JsonStringConverter) and a null value kept; \
+               current_session_id: RequestHelpers.GetSession, logging the caller's session, an \
+               API key's user-less one too; ControllingUserId overwritten with the caller's user, \
+               currentSession.UserId) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers, the arguments forwarded as \
+               bound, a null one as null)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (a body or a member that does not bind, keyed and worded by Ferrofin's \
+             binder), 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/Capabilities",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "PostCapabilities",
+        ferrofin: "handlers/session.rs post_capabilities (CapabilitiesQuery: id, absent or blank \
+               (ConvertEmptyStringToNull) the caller's own session; playableMediaTypes and \
+               supportedCommands through parse_csv_enums_lenient, CommaDelimitedCollectionModelBinder's \
+               split, a name in any case or a number, a token that does not convert dropped; \
+               supportsMediaControl false and supportsPersistentIdentifier true when absent, \
+               bool.TryParse, a malformed or blank one the binder's 400; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too; assert_can_control: GetSession's 404 for the named session, then the \
+               caller's, AssertCanControl's 403) → ferrofin-core session_manager.rs \
+               report_capabilities (SessionManager.ReportCapabilities: the session's Capabilities \
+               replaced, CapabilitiesChanged raised, device_manager save_capabilities for its \
+               device), shown by GET /Sessions' Capabilities",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/Capabilities/Full",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "PostFullCapabilities",
+        ferrofin: "handlers/session.rs post_full_capabilities (FullCapabilitiesQuery: id, absent or \
+               blank the caller's own session; JsonBody<ClientCapabilitiesDto>, a missing, empty or \
+               malformed body the binder's 400, every member optional with the DTO's defaults (no \
+               media types or commands, both flags false), PlayableMediaTypes and \
+               SupportedCommands an array or a comma-delimited string \
+               (JsonCommaDelimitedCollectionConverterFactory); current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too; assert_can_control: GetSession's 404 for the named session, then the \
+               caller's, AssertCanControl's 403) → ClientCapabilitiesDto to_client_capabilities \
+               (ToClientCapabilities) → ferrofin-core session_manager.rs report_capabilities \
+               (SessionManager.ReportCapabilities: the session's Capabilities replaced, \
+               CapabilitiesChanged raised, saved for its device)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (a body that does not bind), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
         method: "get",
         path: "/UserImage",
         upstream_file: "Jellyfin.Api/Controllers/ImageController.cs",
