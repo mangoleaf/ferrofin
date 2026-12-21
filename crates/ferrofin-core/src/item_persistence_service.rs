@@ -282,7 +282,9 @@ fn item_value_ids_sql(count: usize) -> String {
 /// a `MusicArtist` is `IsAccessedByName` (`MusicArtist.cs:30-33`,
 /// `IsFolder => !IsAccessedByName`).
 fn by_name_insert_sql(count: usize) -> String {
-    // `DateCreated` is `CreateItemByName`'s (`LibraryManager.cs:1374-1381`).
+    // `DateCreated` is set as `CreateItemByName` sets it
+    // (`LibraryManager.cs:1374-1381`), but at the scan's time: the scan
+    // makes no directory to take it from (gl-2235).
     // Its `DateModified` is not stored: the validator's refresh of the new row
     // restats its path, a directory, which has none (D2), and the post-scan
     // pass that ports that refresh stamps the rest.
@@ -3751,6 +3753,8 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         kind: BaseItemKind,
         name: &str,
         path: &str,
+        date_created: chrono::DateTime<chrono::Utc>,
+        date_modified: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Uuid>, ServiceError> {
         let name = name.trim();
         let (Some(type_name), false) = (stored_type_name(kind), name.is_empty()) else {
@@ -3830,7 +3834,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 "IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem","#,
                 unset_columns!(),
                 r#")
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,0,0,0,0,0,0,0,"#,
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,0,0,0,0,0,"#,
                 unset_values!(),
                 ")"
             ),
@@ -3849,7 +3853,8 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             None,
         ))
         .bind(self.virtual_paths.reverse(path))
-        .bind(datetime_to_db(chrono::Utc::now()))
+        .bind(datetime_to_db(date_created))
+        .bind(datetime_to_db(date_modified))
         .bind(unrated_type_name(kind))
         .execute(&mut *tx)
         .await
@@ -8878,8 +8883,9 @@ mod tests {
         let mut kept = expected_defaults();
         kept[3] = Some("Kept".to_owned());
         assert_eq!(stored_defaults(&db, legacy_rekeyed).await, kept);
+        let now = chrono::Utc::now();
         let artist = store
-            .ensure_by_name_item(BaseItemKind::MusicArtist, "Band", "/artists/Band")
+            .ensure_by_name_item(BaseItemKind::MusicArtist, "Band", "/artists/Band", now, now)
             .await
             .unwrap()
             .unwrap();
@@ -11013,11 +11019,14 @@ mod tests {
                 .as_deref(),
             Some("7566EE57-563D-F93E-E76C-CE4F2C4349A7")
         );
+        let now = chrono::Utc::now();
         let created = svc
             .ensure_by_name_item(
                 BaseItemKind::Genre,
                 "Comedy",
                 "/config/metadata/Genre/Comedy",
+                now,
+                now,
             )
             .await
             .expect("ensure")
@@ -11090,11 +11099,14 @@ mod tests {
             "a stored artist keeps its id"
         );
 
+        let now = chrono::Utc::now();
         let created = svc
             .ensure_by_name_item(
                 BaseItemKind::MusicArtist,
                 "Guest",
                 "/config/metadata/artists/Guest",
+                now,
+                now,
             )
             .await
             .expect("ensure");
@@ -15910,13 +15922,20 @@ mod tests {
         svc.save_item_values(gone, &[(0, "Chet Baker".to_owned())])
             .await
             .expect("values");
+        let now = chrono::Utc::now();
         let by_name = |name: &'static str| {
             let svc = &svc;
             async move {
-                svc.ensure_by_name_item(BaseItemKind::MusicArtist, name, "/metadata/artists")
-                    .await
-                    .expect("by-name artist")
-                    .expect("an id")
+                svc.ensure_by_name_item(
+                    BaseItemKind::MusicArtist,
+                    name,
+                    "/metadata/artists",
+                    now,
+                    now,
+                )
+                .await
+                .expect("by-name artist")
+                .expect("an id")
             }
         };
         let chet = by_name("Chet Baker").await;

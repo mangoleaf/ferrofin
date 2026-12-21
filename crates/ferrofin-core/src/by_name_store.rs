@@ -37,6 +37,22 @@ pub const PROVISIONED_KINDS: &[BaseItemKind] = &[
     BaseItemKind::MusicArtist,
 ];
 
+/// The `CreationTimeUtc` and `LastWriteTimeUtc` of the directory
+/// `CreateItemByName` just made, its new row's `DateCreated` and
+/// `DateModified`.
+///
+/// # Errors
+///
+/// Returns an error if the directory's metadata cannot be read.
+pub(crate) async fn directory_dates(
+    path: &str,
+) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), ServiceError> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ServiceError::backend(format!("read by-name directory dates: {e}")))?;
+    Ok(crate::library_scan::created_and_modified(&meta))
+}
+
 /// Creates by-name item rows (`Genre`, `MusicGenre`, `Studio`, `MusicArtist`).
 #[derive(Clone)]
 pub struct ByNameStore {
@@ -103,7 +119,7 @@ impl ByNameStore {
     /// # Errors
     ///
     /// Returns an error if the row cannot be looked up or written, or the
-    /// directory cannot be created.
+    /// directory cannot be created or its dates read.
     pub async fn ensure(
         &self,
         kind: BaseItemKind,
@@ -122,8 +138,9 @@ impl ByNameStore {
         tokio::fs::create_dir_all(&path)
             .await
             .map_err(|e| ServiceError::backend(format!("create by-name directory: {e}")))?;
+        let (created, modified) = directory_dates(&path).await?;
         self.persistence
-            .ensure_by_name_item(kind, name, &path)
+            .ensure_by_name_item(kind, name, &path, created, modified)
             .await
     }
 
@@ -301,6 +318,37 @@ mod tests {
         );
         // `CreateItemByName` makes the directory only for a new item.
         assert!(!tmp.path().join("metadata/Genre").exists());
+    }
+
+    /// `CreateItemByName`'s new row takes its dates from the directory it
+    /// made (`CreationTimeUtc`, `LastWriteTimeUtc`), here one left behind by
+    /// a row the dead by-name sweep removed.
+    #[tokio::test]
+    async fn a_new_row_takes_its_directorys_dates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (db, store) = store(&tmp).await;
+        let dir = tmp.path().join("metadata/Studio/Pixar");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let written = chrono::DateTime::parse_from_rfc3339("2020-01-02T03:04:05Z")
+            .expect("date")
+            .with_timezone(&chrono::Utc);
+        std::fs::File::open(&dir)
+            .expect("open dir")
+            .set_modified(written.into())
+            .expect("set mtime");
+
+        let id = store
+            .ensure(BaseItemKind::Studio, "Pixar")
+            .await
+            .expect("ensure")
+            .expect("a row");
+        let row = fetch_item(&db, id).await;
+        assert_eq!(row.date_modified, Some(written), "LastWriteTimeUtc");
+        assert_eq!(
+            row.date_created,
+            Some(written),
+            "CreationTimeUtc: the older of ctime and mtime"
+        );
     }
 
     /// `CreateItemByName` makes the directory before it writes the row, so a
