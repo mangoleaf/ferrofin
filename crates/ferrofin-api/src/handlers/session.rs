@@ -32,6 +32,7 @@ use ferrofin_model::session::{
     BrowseRequest, ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand,
     PlayCommand, PlayRequest, PlaystateCommand, PlaystateRequest,
 };
+use ferrofin_util::guid_extensions::parse_dotnet_guid;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
@@ -154,7 +155,7 @@ async fn display_content(
     if let Some(name) = &command.item_name {
         arguments.insert("ItemName".to_owned(), name.clone());
     }
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     // Upstream's `SendBrowseCommand` builds the command without a controlling
     // user and `SendGeneralCommand` does not stamp one, so the client receives
     // the nil id (unlike the `/Command` routes, whose controller sets it).
@@ -216,7 +217,7 @@ async fn play(
         start_index: query.start_index,
         ..PlayRequest::default()
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     state
         .sessions
         .send_play_command(&controlling_id, &session_id, &play_request)
@@ -267,7 +268,7 @@ async fn send_playstate_command(
         controlling_user_id: query.controlling_user_id,
         seek_position_ticks: query.seek_position_ticks,
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     state
         .sessions
         .send_playstate_command(&controlling_id, &session_id, &request)
@@ -347,7 +348,7 @@ async fn send_full_general_command(
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     JsonBody(mut command): JsonBody<GeneralCommand>,
 ) -> Result<StatusCode, ApiError> {
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     command.controlling_user_id = auth.user_id();
     state
         .sessions
@@ -392,7 +393,7 @@ async fn send_message_command(
     {
         command.header = Some("Message from Server".to_owned());
     }
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     state
         .sessions
         .send_message_command(&controlling_id, &session_id, &command)
@@ -422,7 +423,7 @@ async fn add_user_to_session(
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     Path((_, DotnetGuid(user_id))): Path<(String, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     state
         .sessions
         .assert_can_control(&controlling_id, &session_id)
@@ -466,7 +467,7 @@ async fn remove_user_from_session(
     RequiredRouteString(session_id, _): RequiredRouteString<SessionId>,
     Path((_, DotnetGuid(user_id))): Path<(String, DotnetGuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let controlling_id = controlling_session_id(&state, &auth).await?;
+    let controlling_id = current_session_id(&state, &auth).await?;
     state
         .sessions
         .assert_can_control(&controlling_id, &session_id)
@@ -508,9 +509,10 @@ async fn post_capabilities(
     RequireAuth(auth): RequireAuth,
     Query(query): Query<CapabilitiesQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let controlling_id = current_session_id(&state, &auth).await?;
     let id = match query.id {
         Some(id) if !id.is_empty() => id,
-        _ => current_session_id(&state, &auth).await?,
+        _ => controlling_id.clone(),
     };
     let playable_media_types: Vec<MediaType> =
         parse_csv_enums_lenient(query.playable_media_types.as_deref());
@@ -523,7 +525,6 @@ async fn post_capabilities(
         supports_persistent_identifier: query.supports_persistent_identifier.unwrap_or(true),
         ..ClientCapabilities::default()
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
     state
         .sessions
         .assert_can_control(&controlling_id, &id)
@@ -559,11 +560,11 @@ async fn post_full_capabilities(
     Query(query): Query<FullCapabilitiesQuery>,
     JsonBody(capabilities): JsonBody<ClientCapabilitiesDto>,
 ) -> Result<StatusCode, ApiError> {
+    let controlling_id = current_session_id(&state, &auth).await?;
     let id = match query.id {
         Some(id) if !id.is_empty() => id,
-        _ => current_session_id(&state, &auth).await?,
+        _ => controlling_id.clone(),
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
     state
         .sessions
         .assert_can_control(&controlling_id, &id)
@@ -599,18 +600,25 @@ async fn report_viewing(
     RequireAuth(auth): RequireAuth,
     Query(query): Query<ReportViewingQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let controlling_id = current_session_id(&state, &auth).await?;
+    // `ReportNowViewingItem` reads the id with `new Guid(itemId)` and looks it
+    // up before it finds the session: a malformed id and the nil id
+    // (`GetItemById`'s `ArgumentException`) answer 400 before its 404 or 403.
+    let raw_item_id = query.item_id.as_deref().unwrap_or_default();
+    let item_id = parse_dotnet_guid(raw_item_id)
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid item id {raw_item_id}")))?;
     let session = match query.session_id {
         Some(id) if !id.is_empty() => id,
-        _ => current_session_id(&state, &auth).await?,
+        _ => controlling_id.clone(),
     };
-    let controlling_id = controlling_session_id(&state, &auth).await?;
     state
         .sessions
         .assert_can_control(&controlling_id, &session)
         .await?;
     state
         .sessions
-        .report_now_viewing_item(&session, query.item_id.as_deref().unwrap_or_default())
+        .report_now_viewing_item(&session, &item_id.to_string())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -679,7 +687,7 @@ async fn send_named_command(
     session_id: &str,
     command: GeneralCommandType,
 ) -> Result<StatusCode, ApiError> {
-    let controlling_id = controlling_session_id(state, auth).await?;
+    let controlling_id = current_session_id(state, auth).await?;
     let general = GeneralCommand {
         name: command,
         controlling_user_id: auth.user_id(),
@@ -690,19 +698,6 @@ async fn send_named_command(
         .send_general_command(&controlling_id, session_id, &general)
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// An API key has no controlling user; an empty id is the manager's trusted
-/// internal-operation convention. User requests always resolve their session.
-async fn controlling_session_id(
-    state: &AppState,
-    auth: &ferrofin_traits::options::AuthorizationInfo,
-) -> Result<String, ApiError> {
-    if auth.is_api_key {
-        Ok(String::new())
-    } else {
-        current_session_id(state, auth).await
-    }
 }
 
 /// The PascalCase serde token for an enum value (used as a command argument).
