@@ -27,18 +27,26 @@ are compared with Ferrofin's.
 The routes are in [`routes.sh`](routes.sh): one record per route, every fixture `build-fixtures.sh` builds, with
 everything that makes a route differ in its own fields (its fixture, the generation Ferrofin adopts it as, the
 log of Jellyfin's own first start on its source, the data directory Ferrofin runs at, its configuration directory
-when apart, and its kind, which names its media tree). `run.sh` needs no change for a new route: a fixture added
-later gets a record, and [`tests/test_routes.py`](tests/test_routes.py) fails until it has one.
+when apart, its kind, which names its media tree, and the layout Jellyfin returns to). `run.sh` needs no change
+for a new route: a fixture added later gets a record, and [`tests/test_routes.py`](tests/test_routes.py) fails
+until it has one.
 The native route has no fixture of its own: its record names `-` for the fixture and the generation. It still needs
 the fixtures' `media/` and the `jellyfin-12.4-fresh` build log its record names, and its seeding needs Pillow, as
 the fixtures' build does. Open work: no route starts from a database an earlier Ferrofin release wrote,
 whose rows keep the forms of the writers of their day, so a green run does not cover every supported source.
-Jellyfin always runs at `/config`, its image's layout. Ferrofin runs at
-`/data`, its own image's directory, on every route but `12.4-from-123` and `12.4-debian`, and the export reads
-it there, so the export must rewrite every stored path from `/data` onto `/config`: with source and output both
-at `/config`, a missed rewrite could not show. The Debian-layout route is a source layout: Ferrofin adopts that
-fixture into its own package directories, its configuration apart, as the adoption gate does, and the export
-still writes the docker layout.
+Every route returns Jellyfin to its image's layout, at `/config` (`docker`, the record's last field). A route whose
+last field is `debian` returns it to the Debian package's directories instead, as the adoption gate models them
+(`/var/lib/jellyfin`, `/etc/jellyfin`, `/var/cache/jellyfin` and `/var/log/jellyfin`; `RT_DEBIAN_*` in
+[`lib.sh`](lib.sh)): the export stage runs `export-jellyfin --layout debian`, moves the export's `config/` out to
+`jellyfin-config/`, as an operator moves it to `/etc/jellyfin`, and checks the stored paths in that layout; Jellyfin
+then starts with each directory mounted at its path, none inside another (a mount of the configuration inside the
+program data would let a path the export left under `config/` still resolve), and named in its `JELLYFIN_*_DIR`
+variable. Such a route is named for its source with `-to-debian` after it, so a fixture can have a route for each
+layout. Ferrofin runs at `/data`, its own image's directory, on every route but `12.4-from-123` and `12.4-debian`,
+and the export reads it there, so the export must rewrite every stored path from `/data` onto `/config`: with
+source and output both at `/config`, a missed rewrite could not show. The Debian-layout route is a source layout:
+Ferrofin adopts that fixture into its own package directories, its configuration apart, as the adoption gate
+does, and the export still writes the docker layout.
 
 For an adopted source whose history lacks them, the code migrations the exported history records as applied are
 only those this gate showed damage a database Ferrofin maintained when Jellyfin runs them (gl-1902, owner decision
@@ -104,7 +112,7 @@ events, the adoption report's format). Each route also has a folder with:
 | `jellyfin-boot.log`, `jellyfin.log` | Jellyfin's log up to its startup tasks, and its whole log |
 | `jellyfin-again-boot.log`, `jellyfin-again.log` | the same of its second start |
 | `fresh.log`, `fresh/` | the native route's drift guard: the fresh install's log, whenever its container started, and its directory, kept only when the guard failed |
-| `ferrofin/`, `ferrofin-config/`, `jellyfin/`, `db/` | the copy Ferrofin ran on (its configuration apart on the Debian-layout route), the export Jellyfin ran on, and the copies of Jellyfin's database at the end of each window, kept only when the route failed |
+| `ferrofin/`, `ferrofin-config/`, `jellyfin/`, `jellyfin-config/`, `jellyfin-log/`, `db/` | the copy Ferrofin ran on (its configuration apart on the Debian-layout route), the export Jellyfin ran on (on a route returning to the Debian layout, its configuration moved out, and Jellyfin's log directory), and the copies of Jellyfin's database at the end of each window, kept only when the route failed |
 | `ferrofin.cid`, `export.cid`, `jellyfin.cid`, `jellyfin-again.cid`, `fresh.cid` | while a container runs, the id docker gave it |
 
 Options: `--image IMAGE` (default `ferrofin:bench`), `--jellyfin-image IMAGE` (default
@@ -137,8 +145,8 @@ Settings (environment), each a whole number of seconds:
 | | usage stage, then Ferrofin's answers | an action fails (named), an action does not show in the answers, or no answers were written |
 | | clean stop | the server does not exit 0 on TERM (judged only when every check before it passed) |
 | | a legacy library.db.old beside its database, which only Jellyfin's code migrations would read | the native route only: `native.py decoy` cannot write `data/library.db.old` (a movie marked a folder, a user-data row of no item) |
-| Export | the export completes | `export-jellyfin`, run from the image under test in a container of its own on the stopped server's data directory, exits non-zero (its last line is the reason) or runs past `ROUNDTRIP_SCAN_TIMEOUT` |
-| | every stored path is in the export, none under the directory Ferrofin ran at | a path in `BaseItems.Path`, `BaseItemImageInfos.Path`, `Chapters.ImagePath`, `MediaStreamInfos.Path` or `ImageInfos.Path` of the exported database does not resolve as Jellyfin's image reads it (`/config/…` in the export, `%AppDataPath%` and `%MetadataPath%` under its `data` and `metadata`, `/media/…` in the route's media tree), or lies under a directory Ferrofin ran at (`/data`, and its configuration directory where it is apart) or the copy's own path; and no string value of an item's `BaseItems.Data` (a library's `PhysicalLocationsList`, a video's `SubtitleFiles`, ...) may lie under one either, though those are not checked for resolving ([`checks_paths.py`](checks_paths.py) `stored`). A path the same column of the database Ferrofin stopped with already stored without a file where it points, in the copy or the media (a person whose folder Jellyfin never made, a file gone from the media), is not the export's to resolve and is left out of that half of the check; an absolute path outside both never is. Checked before Jellyfin opens the file |
+| Export | the export completes | `export-jellyfin`, run from the image under test in a container of its own on the stopped server's data directory (with `--layout` on a route returning to another layout than the image's), exits non-zero (its last line is the reason) or runs past `ROUNDTRIP_SCAN_TIMEOUT`; or, on a route returning to the Debian layout, its `config/` cannot be moved out (`mv`'s reason: none written, say) |
+| | every stored path is in the export, none under the directory Ferrofin ran at | a path in `BaseItems.Path`, `BaseItemImageInfos.Path`, `Chapters.ImagePath`, `MediaStreamInfos.Path` or `ImageInfos.Path` of the exported database does not resolve as Jellyfin reads it in the layout the route returns to (`/config/…` in the export in its image's; `/var/lib/jellyfin/…` in the export and `/etc/jellyfin/…` in its configuration moved out in the Debian package's, where nothing under the export's `config/` resolves; `%AppDataPath%` and `%MetadataPath%` under its `data` and `metadata`, `/media/…` in the route's media tree), or lies under a directory Ferrofin ran at (`/data`, and its configuration directory where it is apart) or the copy's own path; and no string value of an item's `BaseItems.Data` (a library's `PhysicalLocationsList`, a video's `SubtitleFiles`, ...) may lie under one either, though those are not checked for resolving ([`checks_paths.py`](checks_paths.py) `stored`). A path the same column of the database Ferrofin stopped with already stored without a file where it points, in the copy or the media (a person whose folder Jellyfin never made, a file gone from the media), is not the export's to resolve and is left out of that half of the check; an absolute path outside both never is. Checked before Jellyfin opens the file |
 | | its database has Jellyfin's schema, and its loss report every table of Ferrofin's that held rows | the exported database's tables (each column's name, type, `NOT NULL`, default and key, in order, and whether the key is `AUTOINCREMENT`) and indexes (columns and uniqueness; a partial index's `WHERE` aside) differ from Jellyfin's pinned schema (`RT_SCHEMA`, the 12.2 dump: 12.3 and 12.4 add no schema migration), as the export's own test compares them (`AUTOINCREMENT` aside, which only the gate compares), so a table or index of Ferrofin's left behind fails; or a table of Ferrofin's (`Ferrofin*`, `_sqlx_migrations`) that held rows in the database the export read has no `  <table> (<n> rows): ` line in the export's `ferrofin-export-report.txt`; or that database holds no table of Ferrofin's (nothing to find in the report) ([`checks_db.py`](checks_db.py) `export`) |
 | | a fresh Jellyfin records the history the export wrote, no id more or less (the drift guard) | the native route only ([`stage_drift.sh`](stage_drift.sh)): the Jellyfin image the gate runs, started on an empty directory, never answers, or the history it records differs from the export's: an id it records that the export lacks (one the exporter does not classify, or retires), one the export records that it does not, or another `ProductVersion` ([`native.py`](native.py) `drift`). Before Jellyfin opens the export |
 | Jellyfin | ready | its start failed (`Main: Error while starting server`; it keeps answering 503, so the wait stops at that line), it exited (named with its status), or it is not ready within `ROUNDTRIP_READY_TIMEOUT`. Ready is `/System/Ping` and then `/System/Info/Public` answering: Jellyfin's setup server answers `/System/Info/Public` while Jellyfin still runs its last migrations and optimises the database, and 503 to everything else; the real server then answers only `/System/Ping` until its core startup completes |
@@ -549,11 +557,16 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
     included;
   - a route of each other kind: the Debian-layout route, its configuration directory moved apart for
     Ferrofin and its export, a messy route on its own media tree (or failing without it) and the scale route,
-    its time and size on its line; and `result.json`, the round trip's in the gates' envelope.
+    its time and size on its line; and `result.json`, the round trip's in the gates' envelope;
+  - a route returning to the Debian layout, in a scratch `routes.sh`: its export run with `--layout debian`, the
+    export's `config/` moved out, not copied, and both of Jellyfin's starts given the package's four directories,
+    each in its `JELLYFIN_*_DIR` variable, and the port the moved `network.xml` names.
 - [`tests/test_routes.py`](tests/test_routes.py) checks `routes.sh` against the fixtures `build-fixtures.sh`
   builds: every fixture has a route, and each route its fixture, the generation Ferrofin adopts it as, the
   first-start log it returns to, a configuration directory exactly where the fixture was written in another
-  layout, and its kind (a messy or the scale copy, or a path).
+  layout, its kind (a messy or the scale copy, or a path) and the layout Jellyfin returns to, which a route's name
+  carries when it is not the image's, so a fixture can have a second route; and that the Debian layout is the
+  adoption gate's (`gates/adoption/synthetic.py` `DEBIAN`).
 - Canned Jellyfin logs exercise `checks_boot.py`, the second start's and the rest of the log's checks included.
 - Databases shaped as Jellyfin's tables exercise `checks_paths.py` and what `probes.py` probes; databases with
   Jellyfin's pinned schema exercise `checks_db.py` (a schema or a loss report that misses a table, each kind of

@@ -645,6 +645,26 @@ struct StubProviders {
     /// What TheMovieDb's client configuration answers; `Err` → TMDb did not
     /// answer.
     tmdb_images: Mutex<Result<Option<ferrofin_model::dto::ConfigImageTypes>, &'static str>>,
+    /// Holds `save_image` and `update_to_repository` half way, so a test can
+    /// drop the request meanwhile.
+    gate: Option<Arc<WriteGate>>,
+}
+
+/// Holds a fake write half way.
+#[derive(Default)]
+struct WriteGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl StubProviders {
+    /// Waits for the test to release the write, when it holds one.
+    async fn hold(&self) {
+        if let Some(gate) = &self.gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -697,6 +717,7 @@ impl ProviderManager for StubProviders {
         image_type: ImageType,
         image_index: Option<i32>,
     ) -> Result<(), ServiceError> {
+        self.hold().await;
         self.saved.lock().expect("lock").push((
             item_id,
             mime_type.to_owned(),
@@ -756,6 +777,7 @@ impl ProviderManager for StubProviders {
         item_id: Uuid,
         _update_type: ItemUpdateType,
     ) -> Result<(), ServiceError> {
+        self.hold().await;
         self.updates.lock().expect("lock").push(item_id);
         Ok(())
     }
@@ -919,6 +941,7 @@ fn stubs(image_path: String, profile_path: String) -> Stubs {
                 ]),
                 ..ferrofin_model::dto::ConfigImageTypes::default()
             }))),
+            gate: None,
         }),
         elevated: false,
         restricted: false,
@@ -1636,6 +1659,7 @@ async fn remote_image_backdrop_is_served_from_its_local_copy() {
             remote_copy: Some(copy.path()),
             remote_asked: Arc::clone(&asked),
             tmdb_images: Mutex::new(Err("TheMovieDb did not answer")),
+            gate: None,
         }),
         ..stubs(img.path(), String::new())
     };
@@ -1677,6 +1701,7 @@ async fn a_live_tv_items_local_row_is_not_served_outside_the_metadata_directory(
             remote_copy: Some(copy.path()),
             remote_asked: Arc::new(Mutex::new(Vec::new())),
             tmdb_images: Mutex::new(Err("TheMovieDb did not answer")),
+            gate: None,
         }),
         ..stubs(img.path(), String::new())
     };
@@ -2136,6 +2161,64 @@ async fn update_item_image_index_missing_item_is_404() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(s.library.swaps.lock().expect("lock").is_empty());
+}
+
+/// A client that hangs up once its upload or reorder is in does not stop it:
+/// upstream's `SetItemImage`, `SetItemImageByIndex` and `UpdateItemImageIndex`
+/// pass `CancellationToken.None` and never read `RequestAborted`, so the image
+/// is saved, or the item saved after its files are exchanged (gl-2214).
+#[rstest::rstest]
+#[case::upload("/Images/Primary", true)]
+#[case::indexed_upload("/Images/Primary/0", true)]
+#[case::reorder("/Images/Backdrop/1/Index?newIndex=3", false)]
+#[tokio::test]
+async fn an_item_image_write_finishes_after_the_client_hangs_up(
+    #[case] route: &str,
+    #[case] upload: bool,
+) {
+    let gate = Arc::new(WriteGate::default());
+    let base = elevated_stubs(String::new(), String::new());
+    let s = Stubs {
+        providers: Arc::new(StubProviders {
+            saved: Arc::new(Mutex::new(Vec::new())),
+            deleted: Arc::new(Mutex::new(Vec::new())),
+            updates: Arc::new(Mutex::new(Vec::new())),
+            remote_copy: None,
+            remote_asked: Arc::new(Mutex::new(Vec::new())),
+            tmdb_images: Mutex::new(Err("TheMovieDb did not answer")),
+            gate: Some(Arc::clone(&gate)),
+        }),
+        ..base
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/Items/{ITEM_ID}{route}"))
+        .header("Authorization", "Bearer token")
+        .header("Content-Type", "image/png")
+        .body(Body::from("aGk="))
+        .expect("request");
+    let pending = tokio::spawn(create_router(state(&s)).oneshot(request));
+    gate.started.notified().await;
+    pending.abort();
+    assert!(
+        pending.await.is_err_and(|e| e.is_cancelled()),
+        "the request was dropped"
+    );
+    gate.release.notify_one();
+    let done = || {
+        if upload {
+            !s.providers.saved.lock().expect("lock").is_empty()
+        } else {
+            !s.providers.updates.lock().expect("lock").is_empty()
+        }
+    };
+    for _ in 0..200 {
+        if done() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(done(), "the write finished");
 }
 
 // ---- TMDb client configuration ------------------------------------------------

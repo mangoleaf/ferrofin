@@ -498,7 +498,7 @@ jobs:
           curl -fsS http://127.0.0.1:8096/health/live > live.json
           kill "$pid" || true
           cat live.json
-          # /System/Info/Public reports the Jellyfin API version (10.11.8) for client
+          # /System/Info/Public reports the Jellyfin version Ferrofin emulates, for client
           # compatibility; Ferrofin's own build version is the `build` field of /health/live.
           grep -q "\"build\":\"$GITHUB_REF_NAME\"" live.json || { echo "version mismatch"; cat smoke.log; exit 1; }
           # The CLI names the release too; it once printed the manifest's placeholder version.

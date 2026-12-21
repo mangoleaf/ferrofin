@@ -209,9 +209,11 @@ async fn merge_versions(
 /// `DELETE /Videos/{itemId}/AlternateSources` — split a version group apart.
 ///
 /// Port of `VideosController.DeleteAlternateSources`: clears the group's
-/// `PrimaryVersionId` links via
-/// [`LibraryManager::remove_alternate_sources`](ferrofin_traits::library::LibraryManager::remove_alternate_sources).
-/// Returns `204 No Content`, or `404` when the item does not exist.
+/// `PrimaryVersionId` links and saves each version, then the primary, via
+/// [`LibraryManager::remove_alternate_sources`](ferrofin_traits::library::LibraryManager::remove_alternate_sources),
+/// on a task of its own ([`crate::handlers::run_detached`]).
+/// Returns `204 No Content`, or `404` when the item, or the primary a
+/// version stands for, is missing or no video.
 /// Administrators and API keys only (`Policies.RequiresElevation`, enforced by
 /// [`RequireAdmin`]); upstream asks no `CanDelete(user)` here, and no item or
 /// file is deleted — only the version links are cleared.
@@ -236,7 +238,11 @@ async fn delete_alternate_sources(
     if !is_video(&item) {
         return Err(ApiError::NotFound(format!("video {item_id}")));
     }
-    state.library.remove_alternate_sources(item_id).await?;
+    // Upstream saves with `CancellationToken.None`: a client that hangs up
+    // does not leave the group half split.
+    let library = std::sync::Arc::clone(&state.library);
+    crate::handlers::run_detached(async move { library.remove_alternate_sources(item_id).await })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

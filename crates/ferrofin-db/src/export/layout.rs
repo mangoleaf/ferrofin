@@ -1,15 +1,17 @@
 //! Where an export reads the stopped server's directories, and the layout
 //! Jellyfin reads the output in (gl-1557, decision D5).
 //!
-//! The output is Jellyfin's program data directory in the layout of its
-//! docker image: one `/config` volume, with `config`, `data`, `metadata`,
-//! `plugins` and `root` under it. The data directory is copied to it whole,
-//! and a configuration or metadata directory the server kept elsewhere is
-//! copied to the place Jellyfin reads it, `config` or `metadata`. The paths the
-//! database stores are rewritten onto the same layout (`super::paths`).
+//! The output is one directory, Jellyfin's program data, with `config`,
+//! `data`, `metadata`, `plugins` and `root` under it: the whole of Jellyfin's
+//! docker image's `/config` volume ([`DOCKER`]), or, for its Debian package
+//! ([`DEBIAN`]), `/var/lib/jellyfin` with the configuration at `config`, for
+//! the operator to move to `/etc/jellyfin` (gl-1900, D2). The data directory is
+//! copied to it whole, and a configuration or metadata directory the server
+//! kept elsewhere is copied to `config` or `metadata`. The paths the database
+//! stores are rewritten onto the layout's directories (`super::paths`).
 //!
-//! The layout is a value ([`Layout`]): another one (a Debian package's, or
-//! directories the operator names) is another value, not literals to find.
+//! The layout is a value ([`Layout`]): another one (directories the operator
+//! names) is another value, not literals to find.
 
 use std::path::{Path, PathBuf};
 
@@ -58,10 +60,20 @@ impl Layout {
 }
 
 /// The layout of Jellyfin's docker image (`JELLYFIN_DATA_DIR=/config`,
-/// `JELLYFIN_CONFIG_DIR=/config/config`), which every export writes (D5).
+/// `JELLYFIN_CONFIG_DIR=/config/config`), which an export writes by default
+/// (D5).
 pub const DOCKER: Layout = Layout {
     program_data: "/config",
     config: "/config/config",
+};
+
+/// The layout of Jellyfin's Debian package
+/// (`JELLYFIN_DATA_DIR=/var/lib/jellyfin`, `JELLYFIN_CONFIG_DIR=/etc/jellyfin`).
+/// Its configuration is outside program data: the export writes it to
+/// `config` all the same (gl-1900, D2).
+pub const DEBIAN: Layout = Layout {
+    program_data: "/var/lib/jellyfin",
+    config: "/etc/jellyfin",
 };
 
 /// The configuration directory's place under program data in the source's
@@ -80,8 +92,8 @@ pub(super) const DATA: &str = "data";
 pub struct SourceDirs {
     /// Its data directory: Jellyfin's program data, copied to the output.
     pub program_data: PathBuf,
-    /// Its configuration directory, copied to the layout's configuration
-    /// directory when it is not the data directory's own.
+    /// Its configuration directory, copied to the output's `config` when it
+    /// is not the data directory's own.
     pub config: PathBuf,
     /// Its metadata directory, as its settings name it, copied to the layout's
     /// metadata directory when it is not the data directory's own.
@@ -131,22 +143,25 @@ impl SourceDirs {
     ///
     /// A configuration or metadata directory kept elsewhere is its own tree,
     /// and the data directory's own `config` or `metadata` is left out: Jellyfin
-    /// reads one directory there, and it must be the one the server used.
+    /// reads one directory there, and it must be the one the server used. The
+    /// configuration goes to `config` in every layout, one that keeps it
+    /// outside program data included (D2); the metadata to its place under
+    /// program data.
     pub(super) fn trees(&self, layout: &Layout) -> Result<Trees> {
         let mut trees = Trees {
             copied: vec![(self.program_data.clone(), PathBuf::new())],
             left_out: Vec::new(),
         };
         for (dir, own, to) in [
-            (&self.config, CONFIG, layout.config.to_owned()),
-            (&self.metadata, METADATA, layout.metadata()),
+            (&self.config, CONFIG, PathBuf::from(CONFIG)),
+            (&self.metadata, METADATA, layout.place(&layout.metadata())?),
         ] {
             let own = self.program_data.join(own);
             if same_dir(dir, &own)? {
                 continue;
             }
             if exists(dir)? {
-                trees.copied.push((dir.clone(), layout.place(&to)?));
+                trees.copied.push((dir.clone(), to));
             }
             trees.leave_out(&self.program_data, &own, LeftOut::NotUsed)?;
             trees.leave_out(&self.program_data, dir, LeftOut::Moved)?;
@@ -222,13 +237,21 @@ fn real(path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{DOCKER, Layout, LeftOut, SourceDirs};
+    use super::{DEBIAN, DOCKER, LeftOut, SourceDirs};
 
     #[test]
     fn the_docker_layout_keeps_everything_under_config() {
         assert_eq!(DOCKER.program_data, "/config");
         assert_eq!(DOCKER.config, "/config/config");
         assert_eq!(DOCKER.metadata(), "/config/metadata");
+    }
+
+    #[test]
+    fn the_debian_layout_keeps_its_configuration_in_etc() {
+        assert_eq!(DEBIAN.program_data, "/var/lib/jellyfin");
+        assert_eq!(DEBIAN.config, "/etc/jellyfin");
+        assert_eq!(DEBIAN.metadata(), "/var/lib/jellyfin/metadata");
+        assert_eq!(DEBIAN.data(), "/var/lib/jellyfin/data");
     }
 
     #[test]
@@ -287,9 +310,64 @@ mod tests {
         );
     }
 
+    /// In the Debian layout, which keeps its configuration outside program
+    /// data, a configuration directory kept apart (`/etc/ferrofin`) is copied
+    /// to `config` all the same, and a metadata directory kept apart to
+    /// `metadata`; one in its default place is copied with the data directory.
+    #[test]
+    fn the_debian_layout_copies_a_configuration_kept_apart_to_config() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let (etc, meta) = (scratch.path().join("etc"), scratch.path().join("meta"));
+        for made in ["data/config", "data/metadata", "etc", "meta"] {
+            std::fs::create_dir_all(scratch.path().join(made)).unwrap();
+        }
+
+        let in_place = SourceDirs::new(&data).trees(&DEBIAN).unwrap();
+        let apart = SourceDirs {
+            config: etc.clone(),
+            metadata: meta.clone(),
+            ..SourceDirs::new(&data)
+        }
+        .trees(&DEBIAN)
+        .unwrap();
+
+        assert_eq!(in_place.copied, [(data.clone(), PathBuf::new())]);
+        assert_eq!(in_place.left_out, Vec::new());
+        assert_eq!(
+            apart.copied,
+            [
+                (data, PathBuf::new()),
+                (etc, PathBuf::from("config")),
+                (meta, PathBuf::from("metadata")),
+            ]
+        );
+        assert_eq!(
+            apart.left_out,
+            [
+                (PathBuf::from("config"), LeftOut::NotUsed),
+                (PathBuf::from("metadata"), LeftOut::NotUsed),
+            ]
+        );
+    }
+
+    /// A directory outside a layout's program data has no place in the
+    /// output, which is one directory.
+    #[test]
+    fn a_directory_outside_program_data_has_no_place() {
+        assert_eq!(
+            DEBIAN.place(&DEBIAN.metadata()).unwrap(),
+            PathBuf::from("metadata")
+        );
+        let error = DEBIAN.place(DEBIAN.config).unwrap_err().to_string();
+        assert!(
+            error.contains("outside its program data directory"),
+            "{error}"
+        );
+    }
+
     /// A not-needed directory that is a link to another volume is left out by
-    /// the name the walk finds it under, and a layout that keeps a directory
-    /// outside its program data cannot place it.
+    /// the name the walk finds it under.
     #[cfg(unix)]
     #[test]
     fn a_linked_directory_is_left_out_by_its_name() {
@@ -308,21 +386,6 @@ mod tests {
         assert_eq!(
             trees.left_out,
             [(PathBuf::from("cache"), LeftOut::NotNeeded)]
-        );
-        let apart = Layout {
-            program_data: "/var/lib/jellyfin",
-            config: "/etc/jellyfin",
-        };
-        let error = SourceDirs {
-            config: scratch.path().join("volume"),
-            ..SourceDirs::new(&data)
-        }
-        .trees(&apart)
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("outside its program data directory"),
-            "{error}"
         );
     }
 }

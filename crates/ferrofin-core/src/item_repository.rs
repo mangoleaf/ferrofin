@@ -342,6 +342,21 @@ pub(crate) async fn resolve_descendant_query(
     {
         return Ok(None);
     }
+    let mut resolved = filter.clone();
+    resolved.descendant_roots = Some(descendant_roots(db, parent, None).await?);
+    Ok(Some(resolved))
+}
+
+/// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
+/// read. With `visible_to`, a folder found that the user cannot see
+/// (`IsVisible(user)`) is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
+/// children; one batched visibility check per level.
+pub(crate) async fn descendant_roots(
+    db: &Database,
+    parent: Uuid,
+    visible_to: Option<(&ItemVisibility, &UserEntity)>,
+) -> Result<DescendantQueryRoots, ServiceError> {
     let mut roots = DescendantQueryRoots {
         parent_id: parent,
         closure_roots: vec![parent],
@@ -350,23 +365,29 @@ pub(crate) async fn resolve_descendant_query(
     let mut visited = std::collections::HashSet::from([parent]);
     let mut frontier = vec![parent];
     while !frontier.is_empty() {
-        let discovered = discover_linked_roots(db, &frontier).await?;
-        frontier.clear();
-        for (id, linked_folder) in discovered {
+        let mut found = Vec::new();
+        for (id, linked_folder) in discover_linked_roots(db, &frontier).await? {
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
-                frontier.push(id);
-                roots.link_roots.push(id);
-                if linked_folder {
-                    roots.closure_roots.push(id);
-                }
+                found.push((id, linked_folder));
+            }
+        }
+        if let Some((visibility, user)) = visible_to {
+            let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+            let visible = visibility.visible_ids(&ids, user).await?;
+            found.retain(|(id, _)| visible.contains(id));
+        }
+        frontier.clear();
+        for (id, linked_folder) in found {
+            frontier.push(id);
+            roots.link_roots.push(id);
+            if linked_folder {
+                roots.closure_roots.push(id);
             }
         }
     }
-    let mut resolved = filter.clone();
-    resolved.descendant_roots = Some(roots);
-    Ok(Some(resolved))
+    Ok(roots)
 }
 
 /// Whether `parent` has any `LinkedChildren` row: C# `folder.LinkedChildren.Length > 0`,
@@ -1966,11 +1987,18 @@ impl FerrofinItemRepository {
 
     /// Runs a translated query returning only the id and clean-name columns.
     ///
-    /// Same statement as [`Self::fetch_rows`] but for the projection, so the
-    /// rows — and their order — are identical to what `get_item_list` would
-    /// have returned, except that a row of an unknown stored `Type` is kept, as
-    /// the ids-only reads keep it. An `AdjacentTo` window (a few rows) is read
-    /// as whole rows, as `fetch_rows` reads it.
+    /// The same predicates and paging as [`Self::fetch_rows`], ordered by the
+    /// filter's sort keys, except that a row of an unknown stored `Type` is
+    /// kept, as the ids-only reads keep it. Rows that tie on every sort key may
+    /// come back in a different order from `get_item_list`, so a page that ends
+    /// inside such a tie can hold other tied rows: ties come back in the order
+    /// of the statement's driving loop, and SQLite costs a sort by the number of
+    /// columns it carries, so this two-column projection can choose another
+    /// driving index than the full-row read (`BASE_ITEMS_COLUMNS` in
+    /// `translate_query`), as some pages filtered on `is_folder` do. gl-861 asks
+    /// whether to order ties by `Id`, which would make the two orders match. An
+    /// `AdjacentTo` window (a few rows) is read as whole rows, as `fetch_rows`
+    /// reads it.
     async fn fetch_id_clean_names(
         &self,
         filter: &InternalItemsQuery,
@@ -4096,6 +4124,32 @@ fn swap_image_files(first: &std::path::Path, second: &std::path::Path) -> std::i
     Err(error)
 }
 
+/// [`swap_image_files`] on the blocking pool, then each file's write time, which
+/// `SwapImagesAsync` reads back. A file or folder that is gone is a
+/// [`ServiceError::NotFound`], as `File.Copy`'s `FileNotFoundException` and
+/// `DirectoryNotFoundException` are `ExceptionMiddleware`'s 404.
+pub(crate) async fn swap_image_files_dated(
+    path1: String,
+    path2: String,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), ServiceError> {
+    tokio::task::spawn_blocking(move || {
+        let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
+        swap_image_files(path1, path2)?;
+        Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
+    })
+    .await
+    .map_err(|error| ServiceError::backend(error.to_string()))?
+    .map_err(|error| {
+        let message = format!("swap image files: {error}");
+        match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                ServiceError::not_found(message)
+            }
+            _ => ServiceError::backend(message),
+        }
+    })
+}
+
 /// `!ItemImageInfo.IsLocalFile`: upstream's case-insensitive `StartsWith("http")`.
 fn is_remote_image_path(path: &str) -> bool {
     path.get(..4)
@@ -4772,14 +4826,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `SwapImagesAsync` swaps the CONTENTS of the two files — the rows keep
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
-        let modified = tokio::task::spawn_blocking(move || {
-            let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
-            swap_image_files(path1, path2)?;
-            Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
-        })
-        .await
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .map_err(|error| ServiceError::backend(format!("swap image files: {error}")))?;
+        let modified = swap_image_files_dated(path1, path2).await?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
@@ -8498,10 +8545,11 @@ mod tests {
         }
     }
 
-    // The two-column projection is only safe because it runs the SAME statement
-    // as `get_item_list` — same predicates, same ordering, same paging — so its
-    // rows must line up with the full-row form one for one. If the two ever
-    // drift, the by-name resolvers silently resolve the wrong id.
+    // The two-column projection is only safe because it applies the same
+    // predicates, sort keys and paging as `get_item_list`, so, with no two rows
+    // tying on every key, its rows must line up with the full-row form one for
+    // one. If the two ever drift, the by-name resolvers silently resolve the
+    // wrong id.
     #[tokio::test]
     async fn id_clean_name_projection_matches_the_full_row_query() {
         let db = test_db().await;
@@ -9118,8 +9166,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&only).unwrap(), "ONLY");
     }
 
-    /// A row whose file is gone fails the swap, as `File.Copy` throws, and the
-    /// rows and the other file stay as they were.
+    /// A row whose file is gone fails the swap with a not-found, as `File.Copy`
+    /// throws `FileNotFoundException` (upstream's 404), and the rows and the
+    /// other file stay as they were.
     #[tokio::test]
     async fn swap_item_images_fails_cleanly_when_a_file_is_missing() {
         let db = test_db().await;
@@ -9142,12 +9191,11 @@ mod tests {
             .await
             .expect("insert backdrop");
         }
-        assert!(
-            repository
-                .swap_item_images(item, ImageType::Backdrop, 0, 1)
-                .await
-                .is_err()
-        );
+        let error = repository
+            .swap_item_images(item, ImageType::Backdrop, 0, 1)
+            .await
+            .expect_err("the swap fails");
+        assert!(matches!(error, ServiceError::NotFound(_)), "{error}");
         assert_eq!(std::fs::read_to_string(&present).unwrap(), "PRESENT");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let images = repository.get_image_infos(item).await.expect("images");

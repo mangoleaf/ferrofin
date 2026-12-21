@@ -81,13 +81,18 @@
 //!   hands the software MJPEG encoder get the same conversion at the end of
 //!   the graph, from the matrix they really hold (BT.709 when tone-mapped,
 //!   else the probed colour space), not from the BT.709 the chain's
-//!   `setparams` re-tags every SDR frame with. That was measured on NVENC;
-//!   the VAAPI and QSV downloads (`nv12`, limited or full range) were
-//!   measured with CPU scalers in their formats, not on Intel or AMD
-//!   hardware, and VideoToolbox's `nv12` download was not measured on Apple
-//!   hardware. Frames for a hardware MJPEG encoder (VAAPI, QSV,
-//!   VideoToolbox) keep the source's matrix, as upstream's do: open work
-//!   (gl-1169), which needs that hardware to verify.
+//!   `setparams` re-tags every SDR frame with. That was measured on NVENC
+//!   and on VideoToolbox's `nv12` download (an M2 Pro: colour bars within
+//!   2/255 of a BT.709-correct render); the VAAPI and QSV downloads (`nv12`,
+//!   limited or full range) were measured with CPU scalers in their formats,
+//!   not on Intel or AMD hardware. VideoToolbox's MJPEG encoder writes the
+//!   matrix it is handed into the BT.601 JPEG as upstream's does, up to
+//!   40/255 off on a BT.709 source and 30/255 on a tone-mapped HDR10 one, so
+//!   a last `scale_vt=color_matrix=bt470bg` converts its frames on the GPU
+//!   (within 3/255 on that Mac, SDR, both tone-maps and untone-mapped HDR).
+//!   Frames for the VAAPI and QSV MJPEG encoders keep the source's matrix,
+//!   as upstream's do: open work (gl-1169), which needs that hardware to
+//!   verify.
 //! - The tone-map of an HDR source departs twice. `tonemapx` writes BT.709,
 //!   so the BT.601 conversion above moves out of the scale, where it would
 //!   convert the BT.2020 input, into a `scale=out_color_matrix=bt601` behind
@@ -935,19 +940,28 @@ fn accelerated_command(
 
     // Frames a hardware decoder hands the software MJPEG encoder are still in
     // the source's matrix; convert them to the JPEG's BT.601, as the software
-    // path does (the module's departures). A hardware MJPEG encoder keeps them
-    // on the GPU, where nothing converts them yet (gl-1169).
-    if video_encoder == hw::encoder::DEFAULT_MJPEG_ENCODER
-        && caps
-            .ffmpeg_version()
-            .is_some_and(|v| v >= MIN_FFMPEG_JPEG_MATRIX_CONVERSION)
-        && let Some(matrix) = frame_matrix(stream, &graph)
-    {
+    // path does (the module's departures). VideoToolbox's MJPEG encoder writes
+    // the matrix it is handed too, so its frames are converted on the GPU by
+    // one more `scale_vt`, which reads the frame's own matrix (the tone-mapped
+    // BT.709 included), or in software when the chain fell back to system
+    // memory. The VAAPI and QSV MJPEG encoders keep the source's matrix, as
+    // upstream's do: open work (gl-1169), which needs that hardware to verify.
+    let is_vt_mjpeg = video_encoder.to_ascii_lowercase().contains("videotoolbox");
+    let matrix_conversion = caps
+        .ffmpeg_version()
+        .is_some_and(|v| v >= MIN_FFMPEG_JPEG_MATRIX_CONVERSION);
+    if let Some(matrix) = frame_matrix(stream, &graph) {
         use std::fmt::Write as _;
-        let _ = write!(
-            graph,
-            ",scale=in_color_matrix={matrix}:out_color_matrix=bt601"
-        );
+        if is_vt_mjpeg && hw::apple::is_preferred_chain_available(caps) {
+            graph.push_str(",scale_vt=color_matrix=bt470bg");
+        } else if matrix_conversion
+            && (is_vt_mjpeg || video_encoder == hw::encoder::DEFAULT_MJPEG_ENCODER)
+        {
+            let _ = write!(
+                graph,
+                ",scale=in_color_matrix={matrix}:out_color_matrix=bt601"
+            );
+        }
     }
 
     let (quality_option, quality) = mjpeg_quality(&video_encoder, qscale);
@@ -4358,6 +4372,100 @@ mod accelerated_tests {
             ),
             "{args}"
         );
+    }
+
+    /// VideoToolbox's MJPEG encoder writes the matrix it is handed, so a
+    /// tagged source's frames are converted to the JPEG's BT.601 on the GPU,
+    /// tone-mapped ones included; an untagged one is left alone, as the
+    /// software path leaves it.
+    #[rstest::rstest]
+    #[case::bt709(
+        Some("bt709"),
+        false,
+        "scale_vt=w=320:h=180,scale_vt=color_matrix=bt470bg\""
+    )]
+    #[case::untagged(None, false, "scale_vt=w=320:h=180\"")]
+    #[case::tone_mapped(
+        Some("bt2020nc"),
+        true,
+        "color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,scale_vt=color_matrix=bt470bg\""
+    )]
+    fn videotoolbox_jpegs_are_converted_to_bt601_on_the_gpu(
+        #[case] color_space: Option<&str>,
+        #[case] hdr10: bool,
+        #[case] graph_end: &str,
+    ) {
+        let mut source = stream(1920, 1080, None);
+        source.color_space = color_space.map(str::to_owned);
+        let mut options = vt_options();
+        if hdr10 {
+            source.codec = Some("hevc".to_owned());
+            source.pixel_format = Some("yuv420p10le".to_owned());
+            source.bit_depth = Some(10);
+            source.color_transfer = Some("smpte2084".to_owned());
+            source.color_primaries = Some("bt2020".to_owned());
+            options.enable_video_toolbox_tonemapping = true;
+            options.enable_decoding_color_depth10_hevc = true;
+            options.hardware_decoding_codecs = vec!["hevc".to_owned()];
+        }
+        let (args, _) = build_accelerated_trickplay_args(
+            &vt_caps(true),
+            &options,
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the Apple chain");
+        assert!(args.contains("-c:v mjpeg_videotoolbox"), "{args}");
+        assert!(args.contains(graph_end), "{args}");
+        assert!(!args.contains("out_color_matrix"), "{args}");
+    }
+
+    /// Without the VideoToolbox filters the chain falls back to software, so
+    /// the frames reach `mjpeg_videotoolbox` in system memory and are
+    /// converted there.
+    #[test]
+    fn videotoolbox_jpegs_from_the_software_chain_are_converted_in_software() {
+        let caps = FfmpegCapabilities::builder()
+            .platform(Platform::MacOs)
+            .arm64(true)
+            .encoders(["mjpeg_videotoolbox", "mjpeg"])
+            .hwaccels(["videotoolbox"])
+            .filters(REQUIRED_FILTERS.into_iter().filter(|f| *f != "scale_vt"))
+            .all_filter_options(true)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build();
+        let mut source = stream(1920, 1080, None);
+        source.color_space = Some("bt709".to_owned());
+        let (args, _) = build_accelerated_trickplay_args(
+            &caps,
+            &vt_options(),
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the software chain behind the VideoToolbox decoder");
+        assert!(!args.contains("scale_vt"), "{args}");
+        assert!(
+            args.contains(",scale=in_color_matrix=bt709:out_color_matrix=bt601\""),
+            "{args}"
+        );
+    }
+
+    /// Interlaced H.264 is not decoded on VideoToolbox, which garbles it: the
+    /// frames are uploaded for the GPU deinterlacer, scaler and encoder.
+    #[test]
+    fn interlaced_h264_is_uploaded_not_decoded_on_videotoolbox() {
+        let mut source = stream(1920, 1080, None);
+        source.is_interlaced = true;
+        let (args, _) = build_accelerated_trickplay_args(
+            &vt_caps(true),
+            &vt_options(),
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the Apple chain, for the hardware encoder");
+        assert!(!args.contains("-hwaccel videotoolbox"), "{args}");
+        assert!(
+            args.contains("format=nv12|p010le|videotoolbox_vld,hwupload,yadif_videotoolbox"),
+            "{args}"
+        );
+        assert!(args.contains("-c:v mjpeg_videotoolbox"), "{args}");
     }
 
     /// `+low_priority` is VideoToolbox's alone: upstream gates it on the

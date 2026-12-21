@@ -2536,10 +2536,63 @@ async fn containing_folder_path(item: &BaseItemEntity, path: &str) -> Option<Str
 }
 
 impl FerrofinLibraryManager {
+    /// `SwapImagesAsync` for chapters: `GetImageInfo(Chapter, index)` reads each
+    /// chapter's image (`ChapterManager.GetChapter`, by `ChapterIndex`), and the
+    /// two files are exchanged. Each chapter keeps its `ImageDateModified`, so
+    /// its tag: upstream dates only the infos it read, which nothing saves.
+    /// Returns whether the files were exchanged.
+    async fn swap_chapter_images(
+        &self,
+        item_id: Uuid,
+        index1: i32,
+        index2: i32,
+    ) -> Result<bool, ServiceError> {
+        let Some(chapters) = &self.chapters else {
+            return Ok(false);
+        };
+        let image_path = |chapter: Option<ferrofin_db::entities::base_items::ChapterEntity>| {
+            chapter
+                .and_then(|chapter| chapter.image_path)
+                .filter(|path| !path.is_empty())
+        };
+        let (Some(path1), Some(path2)) = (
+            image_path(chapters.get_chapter(item_id, index1).await?),
+            image_path(chapters.get_chapter(item_id, index2).await?),
+        ) else {
+            return Ok(false);
+        };
+        // `!info.IsLocalFile` on either side: "Not supported yet". One file
+        // under both has nothing to exchange, as for the item's own images.
+        if !ferrofin_traits::options::ItemImageInfo::is_local_path(&path1)
+            || !ferrofin_traits::options::ItemImageInfo::is_local_path(&path2)
+            || path1 == path2
+        {
+            return Ok(false);
+        }
+        crate::item_repository::swap_image_files_dated(path1, path2).await?;
+        Ok(true)
+    }
+
     /// Tells the running scan, if any, that `ids` were just edited, so it
     /// reads them again before it saves them ([`ScanQueue::record_edited`]).
     fn edited(&self, ids: impl IntoIterator<Item = Uuid>) {
         lock_queue(&self.scan_queue).record_edited(ids);
+    }
+
+    /// `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)` through the
+    /// provider manager. Nothing without one (unit tests).
+    async fn save_metadata_edit(&self, id: Uuid) -> Result<(), ServiceError> {
+        match &self.providers {
+            Some(providers) => {
+                providers
+                    .update_to_repository(
+                        id,
+                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
+                    )
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
@@ -2963,10 +3016,13 @@ impl LibraryManager for FerrofinLibraryManager {
                 "The change index operation is only applicable to backdrops and chapters",
             ));
         }
-        let swapped = self
-            .items
-            .swap_item_images(item_id, image_type, index1, index2)
-            .await?;
+        let swapped = if image_type == ImageType::Chapter {
+            self.swap_chapter_images(item_id, index1, index2).await?
+        } else {
+            self.items
+                .swap_item_images(item_id, image_type, index1, index2)
+                .await?
+        };
         // `SwapImagesAsync` saves the item (`UpdateToRepositoryAsync`), which
         // gives a primary's local versions its reordered images.
         if swapped {
@@ -3126,12 +3182,15 @@ impl LibraryManager for FerrofinLibraryManager {
         kind: BaseItemKind,
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
-        // Same resolution as `get_named_items` — same predicates, same ordering,
-        // same first-match-wins — over a two-column projection, because the
-        // caller wants the id and nothing else. On a cast-heavy page this is the
-        // difference between decoding one 72-column row per credited name and
-        // decoding two columns. A `Person` is read by its derived id
-        // (`GetPerson`), never by clean name.
+        // Same resolution as `get_named_items` — same predicates, same sort
+        // keys, same first-match-wins — over a two-column projection, because the
+        // caller wants the id and nothing else. Which of two rows sharing a clean
+        // name and a `SortName` wins rests on their tie order, which a narrower
+        // projection can change (`get_item_id_clean_names`); this query (names,
+        // one kind, no page, no user) plans alike under both. On a cast-heavy
+        // page this is the difference between decoding one 72-column row per
+        // credited name and decoding two columns. A `Person` is read by its
+        // derived id (`GetPerson`), never by clean name.
         if kind == BaseItemKind::Person {
             return self.people.find_person_item_ids(names).await;
         }
@@ -3509,18 +3568,35 @@ impl LibraryManager for FerrofinLibraryManager {
         {
             primary_id = Uuid::parse_str(pid)
                 .map_err(|_| ServiceError::invalid_input("malformed PrimaryVersionId"))?;
+            // `GetItemById<Video>(item.PrimaryVersionId.Value)`: a primary
+            // that is gone or is no video is a 404, before anything changes.
+            let is_video = self
+                .items
+                .retrieve_item(primary_id)
+                .await?
+                .is_some_and(|row| {
+                    crate::item_type_lookup::kind_from_type_name(&row.type_)
+                        .is_some_and(crate::kinds::is_video)
+                });
+            if !is_video {
+                return Err(ServiceError::not_found(format!("video {primary_id}")));
+            }
             merged = self.items.get_merged_version_ids(primary_id).await?;
         }
 
         // Clear the pointer of every merged version
         // (`GetLinkedAlternateVersions`), then the primary's own, so each
-        // becomes a standalone version again. Only merged versions split:
+        // becomes a standalone version again, and save each with
+        // `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`: the
+        // metadata savers, `DateLastSaved`, the images and `ItemUpdated`,
+        // which tells clients the versions split. Only merged versions split:
         // the files the scan grouped with the primary (its local versions)
         // stay in the group. Targeted single-column writes — a full-row save
         // of the loaded copies would revert any column another writer
         // changed since the load.
         for id in merged {
             self.persistence.set_primary_version_id(id, None).await?;
+            self.save_metadata_edit(id).await?;
         }
         if let Some(primary) = self.items.retrieve_item(primary_id).await?
             && primary.primary_version_id.is_some()
@@ -3529,7 +3605,7 @@ impl LibraryManager for FerrofinLibraryManager {
                 .set_primary_version_id(primary_id, None)
                 .await?;
         }
-        Ok(())
+        self.save_metadata_edit(primary_id).await
     }
 
     async fn update_people(

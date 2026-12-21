@@ -324,6 +324,15 @@ impl MediaSourceManager for StreamSources {
 struct StreamLibrary {
     merged: Arc<Mutex<Vec<Vec<Uuid>>>>,
     removed: Arc<Mutex<Vec<Uuid>>>,
+    split_gate: Arc<SplitGate>,
+}
+
+/// Once armed, holds a split between its start and its write.
+#[derive(Default)]
+struct SplitGate {
+    armed: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 /// A [`MergeVersionsManager`] recording which bulk op each route invoked.
@@ -393,6 +402,14 @@ impl LibraryManager for StreamLibrary {
         Ok(())
     }
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        if self
+            .split_gate
+            .armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.split_gate.started.notify_one();
+            self.split_gate.release.notified().await;
+        }
         self.removed.lock().unwrap().push(item_id);
         Ok(())
     }
@@ -565,6 +582,8 @@ struct Harness {
     merged: Arc<Mutex<Vec<Vec<Uuid>>>>,
     /// Ids passed to `remove_alternate_sources`.
     removed: Arc<Mutex<Vec<Uuid>>>,
+    /// Holds `remove_alternate_sources` once armed.
+    split_gate: Arc<SplitGate>,
     /// Bulk `MergeVersions`-plugin ops invoked, in order.
     bulk: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -602,9 +621,11 @@ fn state_with(
     let merged = Arc::new(Mutex::new(Vec::new()));
     let removed = Arc::new(Mutex::new(Vec::new()));
     let bulk = Arc::new(Mutex::new(Vec::new()));
+    let split_gate = Arc::new(SplitGate::default());
     let library = StreamLibrary {
         merged: merged.clone(),
         removed: removed.clone(),
+        split_gate: split_gate.clone(),
     };
     let app = AppState::new(
         Arc::new(library),
@@ -645,6 +666,7 @@ fn state_with(
         app,
         merged,
         removed,
+        split_gate,
         bulk,
     }
 }
@@ -1650,6 +1672,35 @@ async fn delete_alternate_sources_ok() {
         .await
         .expect("response");
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(removed.lock().unwrap().as_slice(), [ITEM_ID]);
+}
+
+/// `DeleteAlternateSources` saves with `CancellationToken.None`: a client
+/// that hangs up once the split has started does not stop it part way.
+#[tokio::test]
+async fn delete_alternate_sources_finishes_for_a_client_that_hangs_up() {
+    let (_dir, path) = temp_media();
+    let h = elevated_state(&path, no_subtitles());
+    let removed = h.removed.clone();
+    let gate = h.split_gate.clone();
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = tokio::spawn(create_router(h.app).oneshot(authed(
+        "DELETE",
+        &format!("/Videos/{ITEM_ID}/AlternateSources"),
+    )));
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.started.notified())
+        .await
+        .expect("the split never started");
+    // The client hangs up: the request's future is dropped mid-split.
+    request.abort();
+    assert!(request.await.is_err_and(|e| e.is_cancelled()));
+    gate.release.notify_one();
+    for _ in 0..200 {
+        if !removed.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert_eq!(removed.lock().unwrap().as_slice(), [ITEM_ID]);
 }
 
