@@ -1671,9 +1671,10 @@ async fn save_item_image(
 
 /// `POST /Items/{itemId}/Images/{imageType}` — upload an item's image.
 ///
-/// Port of `ImageController.SetItemImage`. A missing item is `404`, a
-/// `Content-Type` that is not a known image type (or a non-base64 body) is
-/// `400`, and on success the image is saved and the handler returns `204`.
+/// Port of `ImageController.SetItemImage`. A nil item id is `400`, a missing
+/// item `404`, a `Content-Type` that is not a known image type (or a
+/// non-base64 body) `400`, and on success the image is saved and the handler
+/// returns `204`.
 #[utoipa::path(
     post,
     path = "/Items/{itemId}/Images/{imageType}",
@@ -1682,9 +1683,8 @@ async fn save_item_image(
         ("imageType" = String, Path, description = "The image type"),
     ),
     responses(
-        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image saved"),
-        (status = 400, description = "Incorrect content type"),
+        (status = 400, description = "A nil item id or an incorrect content type"),
         (status = 404, description = "Item not found"),
     ),
     tag = "ferrofin"
@@ -1719,9 +1719,8 @@ async fn set_item_image(
         ("imageIndex" = i32, Path, description = "Unused image index"),
     ),
     responses(
-        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image saved"),
-        (status = 400, description = "Incorrect content type"),
+        (status = 400, description = "A nil item id or an incorrect content type"),
         (status = 404, description = "Item not found"),
     ),
     tag = "ferrofin"
@@ -1837,12 +1836,13 @@ pub(crate) struct UpdateImageIndexQuery {
 /// `POST /Items/{itemId}/Images/{imageType}/{imageIndex}/Index` — reorder an
 /// item image.
 ///
-/// Port of `ImageController.UpdateItemImageIndex`. A missing item is `404`; an
-/// image type that does not allow multiple images (anything but Backdrop and
-/// Chapter, per C# `AllowsMultipleImages`) is a `400`; otherwise the image at
-/// `imageIndex` is swapped with the one at `newIndex` and the handler returns
-/// `204` (an out-of-range index or a URL row is a faithful no-op, still `204`,
-/// and so is a Live TV item's file outside the internal metadata directory).
+/// Port of `ImageController.UpdateItemImageIndex`. A nil item id is `400`, a
+/// missing item `404`; an image type that does not allow multiple images
+/// (anything but Backdrop and Chapter, per C# `AllowsMultipleImages`) is a
+/// `400`; otherwise the image at `imageIndex` is swapped with the one at
+/// `newIndex` and the handler returns `204` (an out-of-range index or a URL
+/// row is a faithful no-op, still `204`, and so is a Live TV item's file
+/// outside the internal metadata directory).
 #[utoipa::path(
     post,
     path = "/Items/{itemId}/Images/{imageType}/{imageIndex}/Index",
@@ -1853,9 +1853,8 @@ pub(crate) struct UpdateImageIndexQuery {
         ("newIndex" = i32, Query, description = "The new image index"),
     ),
     responses(
-        (status = 400, description = "A nil item id"),
         (status = 204, description = "Image index updated"),
-        (status = 400, description = "Image type does not allow reordering"),
+        (status = 400, description = "A nil item id or an image type that does not allow reordering"),
         (status = 404, description = "Item not found"),
     ),
     tag = "ferrofin"

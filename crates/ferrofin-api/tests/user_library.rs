@@ -886,6 +886,9 @@ async fn user_data_routes_require_preference_access() {
         ("POST", format!("/Users/{USER_ID}/Items/{ITEM_ID}/UserData")),
         ("GET", format!("/UserItems/{missing}/UserData")),
         ("POST", format!("/UserItems/{missing}/UserData")),
+        // `AssertCanUpdateUser` runs before `GetItemById`, so the 403 comes before the nil 400.
+        ("GET", format!("/UserItems/{}/UserData", Uuid::nil())),
+        ("POST", format!("/UserItems/{}/UserData", Uuid::nil())),
     ] {
         let body = if method == "POST" {
             payload()
