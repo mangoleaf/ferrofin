@@ -12,7 +12,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ferrofin_api::create_router;
-use ferrofin_api::test_support::{FakeAdminUsers, elevated_fake_state, elevated_state_with_users};
+use ferrofin_api::test_support::{
+    FakeAdminUsers, authed_fake_state, elevated_fake_state, elevated_state_with_users,
+};
 use rstest::rstest;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -340,4 +342,24 @@ async fn the_nil_item_id_is_400_where_upstream_looks_it_up(
     let uri = uri.replace("{nil}", &Uuid::nil().to_string());
     let (status, body) = send(&router, method, &uri).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {body}");
+}
+
+/// `RequiresElevation` runs before the action, so a user who is not an
+/// administrator gets the policy's 403 for the nil id, never the lookup's 400.
+#[rstest]
+#[case::set_image("POST", "/Items/{nil}/Images/Primary")]
+#[case::set_image_by_index("POST", "/Items/{nil}/Images/Primary/0")]
+#[case::image_index("POST", "/Items/{nil}/Images/Primary/0/Index?newIndex=1")]
+#[case::external_id_infos("GET", "/Items/{nil}/ExternalIdInfos")]
+#[case::metadata_editor("GET", "/Items/{nil}/MetadataEditor")]
+#[case::alternate_sources("DELETE", "/Videos/{nil}/AlternateSources")]
+#[tokio::test]
+async fn the_elevation_policy_answers_before_the_nil_item_id(
+    #[case] method: &str,
+    #[case] uri: &str,
+) {
+    let router = create_router(authed_fake_state());
+    let uri = uri.replace("{nil}", &Uuid::nil().to_string());
+    let (status, body) = send(&router, method, &uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
 }
