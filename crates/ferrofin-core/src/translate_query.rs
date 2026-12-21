@@ -2275,6 +2275,10 @@ pub(crate) fn build_search_provider_query(
         .push_bind(format!("{clean} "))
         .push(r#") > 0 THEN 75 ELSE 50 END AS "Score" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
+        // No `+`, unlike the item query's: with a type filter (jellyfin-web always
+        // sends one) the planner seeks it in a `Type`-led index, not the slower
+        // `TopParentId`-led one (gl-976).
+        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library`.
         .push(r#" AND bi."IsVirtualItem" = 0"#);
     push_search_term(&mut qb, &query.search_term, true);
 
@@ -4918,6 +4922,80 @@ mod tests {
             sql.contains(r#" AND bi."IsVirtualItem" = "#)
                 && !sql.contains(r#"+bi."IsVirtualItem""#),
             "{sql}"
+        );
+    }
+
+    /// The search provider's statement (`GET /Items`' candidates) for
+    /// jellyfin-web's typed search in a user's libraries seeks each type and
+    /// library through a `Type`-led index, never the `TopParentId`-led
+    /// `IsVirtualItem` one the benchmark's search page measured slower (gl-976).
+    /// Its `IsVirtualItem = 0` term is left a seek term because the planner takes
+    /// it into `IX_BaseItems_Type_TopParentId_IsVirtualItem_…` here; a `+` would
+    /// only drop it to `IX_BaseItems_Type_TopParentId_StartDate`. `matched` is
+    /// built once, and the check for a version whose primary also matched looks
+    /// each primary up by id instead of rescanning `matched` (gl-2225).
+    #[rstest::rstest]
+    #[case::movies(vec![BaseItemKind::Movie])]
+    #[case::shows_and_movies(vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode])]
+    #[tokio::test]
+    async fn a_typed_search_provider_statement_seeks_type_and_library(
+        #[case] kinds: Vec<BaseItemKind>,
+    ) {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let access = InternalItemsQuery {
+            include_item_types: kinds.clone(),
+            top_parent_ids: vec![uuid::Uuid::from_u128(0x8691), uuid::Uuid::from_u128(0x8692)],
+            ..InternalItemsQuery::default()
+        };
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "crimson".to_owned(),
+            include_item_types: kinds,
+            ..Default::default()
+        };
+        let mut builder = super::build_search_provider_query(
+            &query,
+            "crimson",
+            Some(&access),
+            super::DEFAULT_SEARCH_LIMIT,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| d
+                .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
+                && d.contains("(Type=? AND TopParentId=?")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.contains("IX_BaseItems_TopParentId_Type_IsVirtualItem")),
+            "{plan:#?}"
+        );
+        assert_eq!(
+            plan.iter().filter(|d| *d == "MATERIALIZE matched").count(),
+            1,
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|d| d == "SEARCH p USING AUTOMATIC COVERING INDEX (Id=?)"),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.starts_with("SCAN bi") || d.starts_with("SCAN p")),
+            "{plan:#?}"
         );
     }
 
