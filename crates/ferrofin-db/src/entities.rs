@@ -29,6 +29,7 @@ pub mod display_preferences;
 pub mod finite_real;
 pub mod playback;
 pub mod security;
+pub mod series_episodes;
 pub mod unset;
 pub mod users;
 

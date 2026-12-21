@@ -5367,18 +5367,20 @@ pub const VERIFIED: &[Verified] = &[
                name its tagged playable items, in SortName order for the target's user; an \
                unknown id nothing); PlayShuffle shuffled and sent as PlayNow; GetPlayAccess's 400 \
                \"{user} is not allowed to play media.\" when an item is listed and the user lacks \
-               EnableMediaPlayback; a lone episode with EnableNextEpisodeAutoPlay extended to the \
-               series' later episodes; ControllingUserId the controlling session's user when it \
+               EnableMediaPlayback; a lone episode with EnableNextEpisodeAutoPlay replaced by \
+               episodes_from's list when it is not empty: Episode.Series (its SeriesId row, else \
+               the first series up its ParentId chain), Series.GetEpisodes for the target's user \
+               (the Episode and Season rows under the series' presentation key, IsMissing = false \
+               unless the user displays missing episodes, walked season by season by ferrofin-db \
+               series_episodes.rs series_episode_rows with DisplaySpecialsWithinSeasons read \
+               live, as GET /Shows/{itemId}/Episodes lists all episodes), virtual items dropped, \
+               then SkipWhile to the cast episode; ControllingUserId the controlling session's user when it \
                has one) → send_to_controllable (GetSession's 404 for the controlling session, \
                AssertCanControl's 403, then the session's controllers), the Play message",
         date: "2026-12-21",
         divergences: &[
             "A malformed id in itemIds is a 400; upstream's CommaDelimitedCollectionModelBinder \
              drops it. Fix path: gl-884.",
-            "A lone episode cast with next-episode autoplay extends to the episodes under the \
-             series row in SortName order (episodes_from); upstream's Series.GetEpisodes walks \
-             the presentation key's seasons, places a special in its aired season and orders \
-             each season by AiredEpisodeOrder. Fix path: gl-2237.",
             "The 400 (a nil id, no play access), 403 and 404 bodies are Ferrofin's error shape, \
              not upstream's. Fix path: gl-666.",
         ],
@@ -11124,10 +11126,11 @@ pub const VERIFIED: &[Verified] = &[
                Season, SortName, IsMissing = false unless missing episodes are included); the \
                season by number, the first by SortName (GetSeasons(user).FirstOrDefault) under \
                SetSeasonQueryOptions' missing rule (season_is_missing): among those seasons \
-               when the two rules agree, else from get_item_list's seasons query; each \
-               episode's season by SeasonId, else ParentId, else, stored under the series, by \
-               ParentIndexNumber (Episode.Season, FindSeasonId); season_episode_rows \
-               (FilterEpisodesBySeason: AiredSeasonNumber for a numbered non-zero season with \
+               when the two rules agree, else from get_item_list's seasons query; then \
+               ferrofin-db series_episodes.rs series_episode_rows: each episode's season by \
+               SeasonId, else ParentId, else, stored under the series, by ParentIndexNumber \
+               (Episode.Season, FindSeasonId); season_episode_rows (FilterEpisodesBySeason: \
+               AiredSeasonNumber for a numbered non-zero season with \
                DisplaySpecialsWithinSeasons on, the virtual-season and presentation-key arms, \
                and with it off the season ancestry GetSeasonEpisodes' \
                AncestorWithPresentationUniqueKey query imposes; LibraryManager.Sort's \
