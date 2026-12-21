@@ -4005,6 +4005,7 @@ async fn delete_swept(
     let options = DeleteOptions {
         delete_file_location: false,
         delete_from_external_provider: false,
+        allow_item_by_name: false,
     };
     let mut deleted = 0;
     for (index, (id, _path)) in items.iter().enumerate() {

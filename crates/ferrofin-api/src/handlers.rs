@@ -4511,8 +4511,10 @@ macro_rules! item_delete_tail {
          item_deletion.rs can_delete (BaseItem.CanDelete() with its overrides, \
          IsAuthorizedToDelete with BoxSet's, Playlist.CanDelete(User)), a 401 \"Unauthorized \
          access\", not asked of an API key) → ferrofin-core library_manager.rs delete_item with \
-         DeleteFileLocation = true (LibraryManager.DeleteItem: under the item's refresh and \
-         metadata locks; promote_alternate_version for a primary video's versions and \
+         DeleteFileLocation = true, and allow_item_by_name for an API key (LibraryManager.\
+         DeleteItem: under the item's refresh and metadata locks; the kinds::can_delete \
+         backstop, which a by-name item passes only with allow_item_by_name, as upstream asks \
+         an API key nothing; promote_alternate_version for a primary video's versions and \
          detach_alternate_version for a version; delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
          delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
@@ -4551,11 +4553,12 @@ const ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE: &str = "An API key's delete of the u
      (kinds::can_delete); upstream asks an API key nothing and deletes it with its rows and its \
      folder, root/default holding every library's configuration for the user root. Jellyfin \
      bug not ported.";
-/// The kind backstop for by-name items, which only an API key reaches.
-const ITEM_DELETE_API_KEY_BY_NAME_DIVERGENCE: &str = "An API key's delete of a Genre, \
-     MusicGenre, Studio, Year, Person or a MusicArtist with no parent answers 401 \
-     (kinds::can_delete); upstream deletes the row and its metadata folder (IsInternalItem), and \
-     the item is made again at its next lookup or scan. Fix path: gl-2218.";
+/// An API key's by-name delete never takes its kind's shared folder.
+const ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE: &str = "An API key's delete of a by-name item \
+     stored at its kind's folder or above it (a name that leaves no folder name of its own, \
+     such as \"...\", is stored at {metadata}/Genre) answers 401 (is_by_name_folder_root); \
+     upstream deletes that folder, and with it every other item's of the kind (measured on \
+     12.4). Jellyfin bug not ported.";
 
 /// The code path the seven InstantMix rows share after their handler binds the seed id.
 macro_rules! instant_mix_tail {
@@ -11188,13 +11191,13 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
-            ITEM_DELETE_API_KEY_BY_NAME_DIVERGENCE,
+            ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             "The 400 (a nil id), 401 and 404 bodies are Ferrofin's error shape, not upstream's. \
              Fix path: gl-666.",
         ],
@@ -11214,7 +11217,7 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: &[
             "A malformed id in ids is a 400 before anything is deleted; upstream's \
              CommaDelimitedCollectionModelBinder drops it and deletes the rest. Fix path: gl-884.",
@@ -11227,7 +11230,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
-            ITEM_DELETE_API_KEY_BY_NAME_DIVERGENCE,
+            ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             "The 400 (a nil or malformed id), 401 and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
         ],

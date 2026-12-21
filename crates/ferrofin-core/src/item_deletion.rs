@@ -95,6 +95,19 @@ pub(crate) struct ProtectedPaths {
 pub(crate) const PROTECTED_DATA_FOLDERS: [&str; 2] =
     ["%AppDataPath%/collections", "%AppDataPath%/playlists"];
 
+/// Each by-name kind's folder in the internal metadata directory, in its
+/// stored (`%MetadataPath%`) spelling (`ApplicationPaths.ArtistsPath`,
+/// `GenrePath`, `MusicGenrePath`, `PeoplePath`, `StudioPath`, `YearPath`):
+/// a by-name item's own folder is below it.
+pub(crate) const BY_NAME_FOLDERS: [&str; 6] = [
+    "%MetadataPath%/artists",
+    "%MetadataPath%/Genre",
+    "%MetadataPath%/MusicGenre",
+    "%MetadataPath%/People",
+    "%MetadataPath%/Studio",
+    "%MetadataPath%/Year",
+];
+
 /// `path` without trailing separators (the root stays `/`).
 fn trim_separators(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');

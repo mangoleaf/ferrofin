@@ -1100,3 +1100,65 @@ async fn a_promotion_detaches_the_deleted_rows_history_and_keeps_the_promoted() 
         );
     }
 }
+
+/// gl-2218: an API key's delete (`allow_item_by_name`) takes a by-name item
+/// (an artist with no parent among them) as upstream's does: its own folder
+/// (`GetDeletePaths`; a person's is below its letter folder) and its row,
+/// while its kind's folder and the other items' stay. One stored at its
+/// kind's folder or above it, as a name that leaves no folder name of its
+/// own (`...`) is, is refused: deleting it would take every other item's
+/// folder of its kind (upstream's does, measured on 12.4). Without the flag
+/// every by-name item is refused.
+#[tokio::test]
+async fn an_api_keys_delete_takes_a_by_name_item_but_never_its_kinds_folder() {
+    let f = fixture().await;
+    let metadata = f.root.path().join("server/metadata");
+    let action = metadata.join("Genre/Action");
+    let drama = metadata.join("Genre/Drama");
+    let tom = metadata.join("People/T/Tom");
+    let band = metadata.join("artists/Band");
+    for folder in [&action, &drama, &tom, &band] {
+        touch(&folder.join("poster.jpg"));
+    }
+    let genre = row(&f.db, BaseItemKind::Genre, Some(&action), |_| {}).await;
+    let person = row(&f.db, BaseItemKind::Person, Some(&tom), |_| {}).await;
+    // A by-name artist is no folder (`IsFolder => !IsAccessedByName`).
+    let artist = row(&f.db, BaseItemKind::MusicArtist, Some(&band), |e| {
+        e.is_folder = false;
+    })
+    .await;
+    let at_its_folder = row(&f.db, BaseItemKind::Genre, None, |e| {
+        e.path = Some("%MetadataPath%/Genre".to_owned());
+    })
+    .await;
+    let at_metadata = row(&f.db, BaseItemKind::Studio, Some(&metadata), |_| {}).await;
+    let api_key = DeleteOptions {
+        allow_item_by_name: true,
+        ..with_files()
+    };
+
+    let err = f
+        .manager
+        .delete_item(genre, &with_files())
+        .await
+        .expect_err("not an API key");
+    assert!(matches!(err, ServiceError::Unauthorized(_)), "{err}");
+    for refused in [at_its_folder, at_metadata] {
+        let err = f
+            .manager
+            .delete_item(refused, &api_key)
+            .await
+            .expect_err("its kind's folder");
+        assert!(matches!(err, ServiceError::Unauthorized(_)), "{err}");
+        assert!(exists(&f, refused).await);
+    }
+    assert!(action.join("poster.jpg").is_file() && drama.join("poster.jpg").is_file());
+
+    for id in [genre, person, artist] {
+        f.manager.delete_item(id, &api_key).await.expect("deleted");
+        assert!(!exists(&f, id).await);
+    }
+    assert!(!action.exists() && !tom.exists() && !band.exists());
+    assert!(drama.join("poster.jpg").is_file());
+    assert!(metadata.join("People/T").is_dir());
+}
