@@ -2458,6 +2458,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
                    runs through filter_visible_items before its one projection; \
+                   handlers/items.rs ProviderSearch::page, which runs \
+                   filter_visible_items_standalone over a GET /Items search's rows before ranking \
+                   them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
+                   user)); translate_query.rs build_search_provider_query over \
+                   item_repository.rs search_provider_candidates' scope_to_user_libraries \
+                   (SqlSearchProvider.ApplyUserAccessFilter: SearchQueryAccessFilter.Build, \
+                   ConfigureUserAccess, ApplyAccessFiltering), append_ancestor_predicates for \
+                   the library scope, the by-name exemption and the by-name access \
+                   (ApplyTopParentFiltering, GetExemptedItemByNameTypes, \
+                   ApplyItemByNameAccessFiltering) and push_access_filter for the parental, \
+                   alternate-version and owner rules (compared 2026-12-21); \
                    handlers/live_tv.rs query_programs_inner \
                    (LiveTvController.GetLiveTvPrograms, GetPrograms)",
         date: "2026-11-01",
@@ -2470,8 +2481,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
-             one of these routes. Jellyfin bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
-             hidden by BoxSet.IsVisible are still listed, as upstream.",
+             one of these routes, except the total of a GET /Items search (below). Jellyfin \
+             bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
+             hidden by BoxSet.IsVisible are still listed, as upstream, except by a GET /Items \
+             search (below).",
+            "A GET /Items search with a user (an API key's named user too) leaves out the rows \
+             that fail IsVisibleStandalone (another user's private playlist, a playlist or box \
+             set the user may not see, a row whose parent or library the user may not open) \
+             before it ranks, counts and pages them. Upstream counts every row and only its \
+             page drops the ones that fail IsVisible, which is less strict, as for ids below, \
+             and has no administrator arm: for an administrator the rows match and the total \
+             differs. \
+             Jellyfin bug not ported (gl-831, gl-2223).",
             "A request naming an item as its scope (parentId, ids, seriesId, appearsInItemId) \
              stops at the libraries the user may open, on every route that takes one: a \
              library or view must pass IsVisible and anything else IsVisibleStandalone, or \
@@ -4233,15 +4254,12 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
      an unrecognized rating clears it. Jellyfin bug not ported (gl-809).",
     "An albums name no album has matches nothing, where upstream drops it, so a list of only \
      unknown names filters nothing there. Jellyfin bug not ported.",
-    "A searchTerm is ranked and paged by the repository's search (relevance, then SortName), \
-     not by the search providers' scores with their 3 × limit candidates paged in memory, and \
-     explicit ids are intersected with the term rather than joined to its matches. \
-     SqlSearchProvider's predicate is followed (the trimmed term, cleaned for CleanName once \
-     stripped of its diacritics, and its SortName arm), but not its exclusions (virtual \
-     items, the placeholder id, alternate versions of a matched primary), nor GetItems' \
-     fallback to TranslateQuery's predicate when no provider returns a candidate. Fix path: \
-     gl-450.",
     SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
+    SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
+    "A search asks the search providers with the types and parent the user-view builder and \
+     the playlists re-root have already rewritten; upstream asks with the request's, after its \
+     BoxSet/Playlist redirect and collection-type defaults only, so a search under a UserView \
+     or a playlists folder can be scoped differently. Fix path: gl-2238.",
     "An API key without a userId runs at the user root, so a non-recursive request lists every \
      trailer where upstream's parent is the root folder, whose direct children hold none; a \
      parentId naming an item that is not a folder stays the parent, where upstream answers at \
@@ -4830,8 +4848,13 @@ pub const VERIFIED: &[Verified] = &[
                    handlers/items.rs get_items, the GetItems port compared with it: \
                    resolve_user_or_api_key and effective_user_id, whitelists_tags (AllowedTags \
                    adds Tags), ItemsQuery::dto_options (AddAdditionalDtoOptions), \
-                   items_query_options (provider_search: SqlSearchProvider.SearchAsync's term \
-                   predicate, ferrofin-core translate_query.rs push_search_term), \
+                   items_query_options, search_provider_candidates and ProviderSearch \
+                   (the search providers' candidates, the rows the user may not see left out \
+                   by filter_visible_items_standalone, ranked by score then SortName and \
+                   paged in memory; with none, TranslateQuery's own searchTerm predicate; \
+                   ferrofin-core search_manager.rs get_search_results → \
+                   item_repository.rs search_provider_candidates, translate_query.rs \
+                   build_search_provider_query: SqlSearchProvider.SearchAsync), \
                    official_rating_score, resolve_name_filters, \
                    apply_media_stream_filter_rules, apply_location_types, apply_filters, \
                    check_parent_visibility (GetParentItem, IsVisible, and a UserView parent's \
@@ -4849,12 +4872,12 @@ pub const VERIFIED: &[Verified] = &[
                    user PlaylistsFolder.GetItemsInternal's own children unless the browse is \
                    typed exactly [Playlist]), apply_library_browse_defaults (recursive ??= \
                    true for a typed library browse), apply_albums_by_artist_order, \
-                   order_search_by_sort_name, the UserRootFolder and HasFilters dispatch, \
+                   the UserRootFolder and HasFilters dispatch, \
                    retain_visible_ids, sort_items_by_request (Folder.GetItems' request order) \
                    → LibraryManager query_items and DtoService get_base_item_dtos, or \
                    get_linked_children_dtos for a box set's or playlist's own non-recursive \
                    listing",
-        date: "2026-12-12",
+        date: "2026-12-21",
         divergences: TRAILERS_DIVERGENCES,
         refs: &["access-filtering", "images", "paging-sort", "user-data"],
     },
@@ -11660,8 +11683,9 @@ const SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE: &str = "`searchTerm`'s OriginalTitl
      through CleanName). Jellyfin bug not ported (gl-957).";
 
 /// `searchTerm`'s `OriginalTitle` arm on the search provider's path (`GET
-/// /Items`, `GET /Search/Hints`: `translate_query::push_search_term` with
-/// `provider_search`, gl-2065).
+/// /Items`: `translate_query::build_search_provider_query`; `GET
+/// /Search/Hints`: `translate_query::push_search_term` with `provider_search`;
+/// gl-2065).
 const SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE: &str = "searchTerm's OriginalTitle arm \
      matches the term with its diacritics as well as without them, and lower-cases both sides \
      (Unicode); v12.4 SqlSearchProvider matches only the term stripped of its diacritics, with \

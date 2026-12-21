@@ -410,6 +410,27 @@ pub trait ItemRepository: Send + Sync {
         Err(ServiceError::backend("access filtering is not configured"))
     }
 
+    /// The database search provider's candidates for `query`, best score
+    /// first, ties in `Id` order, at most `query.limit` (100 when `None`).
+    ///
+    /// Port of `SqlSearchProvider.SearchAsync` (v12.4): items that are not
+    /// virtual whose `CleanName`, `OriginalTitle` or `SortName` holds the
+    /// term, within the query's types, media types and parent and, for a
+    /// `user`, what `SearchQueryAccessFilter.Build` lets them see; a version
+    /// whose primary also matched is left out. Scores are 100 for the whole
+    /// `CleanName`, 80 for a prefix of it, 75 for the term followed by a space
+    /// anywhere in it and 50 otherwise. Repositories must supply the query;
+    /// the default fails closed.
+    async fn search_provider_candidates(
+        &self,
+        _query: &crate::library::SearchProviderQuery,
+        _user: Option<&UserEntity>,
+    ) -> Result<Vec<crate::library::SearchResult>, ServiceError> {
+        Err(ServiceError::backend(
+            "search candidates are not implemented",
+        ))
+    }
+
     /// Returns the ids of every item whose metadata the user has **locked**
     /// (`IsLocked = 1`).
     ///

@@ -30,7 +30,8 @@ use ferrofin_model::querying::{AllThemeMediaResult, QueryResult, ThemeMediaResul
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{
-    LibraryManager, UserManager, UserViewManager, VirtualFolderManager,
+    LibraryManager, SearchManager, SearchProviderQuery, SearchResult, UserManager, UserViewManager,
+    VirtualFolderManager,
 };
 use ferrofin_traits::net::{AuthService, AuthorizationContext};
 use ferrofin_traits::options::{
@@ -332,7 +333,8 @@ struct OkLibrary {
     last_query: Arc<std::sync::Mutex<Option<InternalItemsQuery>>>,
     /// Every id a caller names is one they may not open.
     no_visible_ids: bool,
-    /// The items `is_item_visible` and `is_item_visible_standalone` refuse.
+    /// The items `is_item_visible`, `is_item_visible_standalone` and
+    /// `get_visible_item_ids` refuse.
     hidden: Vec<Uuid>,
     /// Every `delete_item` call: the id and whether its files were asked to go
     /// (`DeleteOptions::delete_file_location`).
@@ -419,7 +421,10 @@ impl LibraryManager for OkLibrary {
         Ok(if self.no_visible_ids {
             Vec::new()
         } else {
-            ids.to_vec()
+            ids.iter()
+                .copied()
+                .filter(|id| !self.hidden.contains(id))
+                .collect()
         })
     }
     async fn is_item_visible_standalone(
@@ -951,8 +956,32 @@ fn ok_state_providers(
     library: OkLibrary,
     users: Arc<dyn UserManager>,
     dto: Arc<dyn DtoService>,
+    auth: Auth,
+    providers: Arc<dyn ProviderManager>,
+) -> AppState {
+    ok_state_searching(library, users, dto, auth, providers, Arc::new(FakeSearch))
+}
+
+/// [`ok_state_with`] over a caller-chosen [`SearchManager`].
+fn ok_state_with_search(library: OkLibrary, search: Arc<dyn SearchManager>) -> AppState {
+    ok_state_searching(
+        library,
+        Arc::new(OkUsers),
+        Arc::new(OkDto),
+        (Arc::new(ok_auth_context()), Arc::new(ok_auth_service())),
+        Arc::new(FakeProviders),
+        search,
+    )
+}
+
+/// [`ok_state_providers`] over a caller-chosen [`SearchManager`].
+fn ok_state_searching(
+    library: OkLibrary,
+    users: Arc<dyn UserManager>,
+    dto: Arc<dyn DtoService>,
     (auth_context, auth_service): Auth,
     providers: Arc<dyn ProviderManager>,
+    search: Arc<dyn SearchManager>,
 ) -> AppState {
     let item_id = library.item_id;
     AppState::new(
@@ -968,7 +997,7 @@ fn ok_state_providers(
         providers,
         Arc::new(FakeMusic),
         Arc::new(FakeSimilarItems),
-        Arc::new(FakeSearch),
+        search,
         dto,
         auth_context,
         auth_service,
@@ -2220,20 +2249,14 @@ async fn get_items_orders_an_artists_albums_newest_first_by_default() {
         let query = items_query_with_named(&params, named.clone()).await;
         assert_eq!(query.order_by, expected, "{params}");
     }
-    // A search still leads with SortName, over the default.
+    // A search keeps the default: no SortName is put in front of it
+    // (v12.4 ItemsController.cs:579-587).
     let searched = items_query_with_named(
         &format!("recursive=true&artistIds={artist}&includeItemTypes=MusicAlbum&searchTerm=light"),
         named,
     )
     .await;
-    assert_eq!(
-        searched.order_by,
-        [
-            (ItemSortBy::SortName, SortOrder::Ascending),
-            newest_first[0],
-            newest_first[1]
-        ]
-    );
+    assert_eq!(searched.order_by, newest_first);
 }
 
 /// jellyfin-web's artist page filters by `AlbumArtistIds` (Albums),
@@ -2586,12 +2609,12 @@ async fn trailers_are_get_items_of_the_trailer_kind() {
     assert_eq!(query.audio_languages, ["eng", "ger", "fre"]);
     assert!(query.include_owned_items);
     assert!(query.recursive, "a filtered request at the user root");
+    // No provider found the term, so it reaches the repository with the
+    // caller's sort.
+    assert_eq!(query.search_term.as_deref(), Some("blade"));
     assert_eq!(
         query.order_by,
-        [
-            (ItemSortBy::SortName, SortOrder::Ascending),
-            (ItemSortBy::PremiereDate, SortOrder::Ascending)
-        ]
+        [(ItemSortBy::PremiereDate, SortOrder::Ascending)]
     );
 }
 
@@ -2635,8 +2658,9 @@ async fn a_bare_trailers_request_runs_recursively_at_the_user_root() {
 /// `/Users/{userId}/Items` and `/Trailers` delegate to `GetItems`
 /// (ItemsController.cs:725, TrailersController.cs:216-217). Only the page is
 /// reordered: the start index and the total stay the repository's. Any
-/// `sortBy`, `Default` included, keeps the repository's order, and so does a
-/// search, which is ordered by relevance and `SortName`.
+/// `sortBy`, `Default` included, keeps the repository's order. A search the
+/// providers find nothing for is reordered too: `Folder.GetItems` does not
+/// look at the term (v12.4 Folder.cs:1070-1082).
 #[tokio::test]
 async fn explicit_ids_answer_in_the_requested_order_unless_a_sort_is_asked() {
     let [alpha, bravo, charlie] = [0x852_0001, 0x852_0002, 0x852_0003].map(Uuid::from_u128);
@@ -2684,7 +2708,12 @@ async fn explicit_ids_answer_in_the_requested_order_unless_a_sort_is_asked() {
                 ["Charlie", "Alpha", "Bravo"],
                 "{path}: the requested order"
             );
-            for kept in ["sortBy=SortName", "sortBy=Default", "searchTerm=a"] {
+            assert_eq!(
+                names(format!("{path}?{ids}&searchTerm=a")).await,
+                ["Charlie", "Alpha", "Bravo"],
+                "{path}: a search no provider answers keeps the requested order"
+            );
+            for kept in ["sortBy=SortName", "sortBy=Default"] {
                 assert_eq!(
                     names(format!("{path}?{ids}&{kept}")).await,
                     ["Alpha", "Bravo", "Charlie"],
@@ -2741,23 +2770,17 @@ async fn repeated_item_filters_keep_collections_and_first_scalars_on_both_routes
     }
 }
 
-/// v12.2 `ItemsController.GetItems` re-sorts a searched page by the search
-/// providers' score, then `SortName` (ItemsController.cs:596-600), a stable
-/// sort over what `folder.GetItems` returned in the caller's order. The
-/// handler reproduces it by leading the caller's keys with `SortName`, which
-/// `ApplyOrder`'s search branch puts right after the relevance rank. Without
-/// a (non-blank) search the caller's keys pass through untouched.
+/// v12.4 `ItemsController.GetItems` asks the search providers first
+/// (ItemsController.cs:353-379). When they find nothing the term reaches the
+/// repository, whose `ApplyOrder` ranks by relevance and then by the caller's
+/// keys, which pass through untouched; a blank term asks no provider.
 #[tokio::test]
-async fn get_items_orders_a_search_by_sort_name_before_the_callers_keys() {
+async fn a_search_without_candidates_reaches_the_repository_with_the_callers_keys() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
-    let order_by_for = |params: &'static str| async move {
+    let query_for = |params: &'static str| async move {
         let library = OkLibrary {
             item_id: Uuid::from_u128(0x5B),
-            adopted_tree: false,
-            last_query: Arc::default(),
-            deleted: Arc::default(),
-            gate: None,
             ..Default::default()
         };
         let seen = Arc::clone(&library.last_query);
@@ -2772,31 +2795,201 @@ async fn get_items_orders_a_search_by_sort_name_before_the_callers_keys() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{params}");
-        seen.lock()
-            .unwrap()
-            .take()
-            .expect("query_items ran")
-            .order_by
+        seen.lock().unwrap().take().expect("query_items ran")
     };
+    let query = query_for("searchTerm=blade&sortBy=DateCreated&sortOrder=Descending&limit=5").await;
     assert_eq!(
-        order_by_for("searchTerm=blade&sortBy=DateCreated&sortOrder=Descending").await,
-        [
-            (ItemSortBy::SortName, SortOrder::Ascending),
-            (ItemSortBy::DateCreated, SortOrder::Descending)
-        ]
-    );
-    assert_eq!(
-        order_by_for("searchTerm=blade").await,
-        [(ItemSortBy::SortName, SortOrder::Ascending)]
-    );
-    assert_eq!(
-        order_by_for("sortBy=DateCreated&sortOrder=Descending").await,
+        query.order_by,
         [(ItemSortBy::DateCreated, SortOrder::Descending)]
     );
+    assert_eq!(query.search_term.as_deref(), Some("blade"));
+    assert!(!query.provider_search, "TranslateQuery's own predicate");
+    assert_eq!(query.limit, Some(5));
+    assert_eq!(query.item_ids, Vec::<Uuid>::new());
+    let query = query_for("searchTerm=%20&sortBy=DateCreated").await;
     assert_eq!(
-        order_by_for("searchTerm=%20&sortBy=DateCreated").await,
+        query.order_by,
         [(ItemSortBy::DateCreated, SortOrder::Ascending)]
     );
+}
+
+/// A [`SearchManager`] whose providers answer with fixed candidates, and that
+/// records the query they were asked.
+struct ScriptedSearch {
+    results: Vec<SearchResult>,
+    asked: Arc<std::sync::Mutex<Vec<SearchProviderQuery>>>,
+}
+
+#[async_trait]
+impl SearchManager for ScriptedSearch {
+    async fn get_search_hints(
+        &self,
+        _query: &ferrofin_model::search::SearchQuery,
+    ) -> Result<QueryResult<ferrofin_model::search::SearchHint>, ServiceError> {
+        unimplemented!("unused")
+    }
+    async fn get_search_results(
+        &self,
+        query: &SearchProviderQuery,
+    ) -> Result<Vec<SearchResult>, ServiceError> {
+        self.asked.lock().unwrap().push(query.clone());
+        Ok(self.results.clone())
+    }
+}
+
+/// The candidates [`ScriptedSearch`] answers `searchTerm=earth` with, and
+/// an id no provider scored.
+const SEARCHED: [Uuid; 5] = [
+    Uuid::from_u128(0x7E1),
+    Uuid::from_u128(0x7E2),
+    Uuid::from_u128(0x7E3),
+    Uuid::from_u128(0x7E4),
+    Uuid::from_u128(0x7E5),
+];
+
+/// A searched `GET /Items` whose providers find four candidates while the
+/// repository returns all five rows in an order of its own: the body, the
+/// names on the page, the repository's query and the providers'.
+async fn search_with_candidates(
+    params: String,
+    hidden_ids: &[Uuid],
+) -> (
+    serde_json::Value,
+    Vec<String>,
+    InternalItemsQuery,
+    SearchProviderQuery,
+) {
+    let [earth, earthbound, earthsea, middle, requested] = SEARCHED;
+    let row = |id: Uuid, name: &str| {
+        let mut row = item_entity(id, name, BaseItemKind::Movie);
+        row.sort_name = Some(name.to_lowercase());
+        row
+    };
+    let library = OkLibrary {
+        item_id: earth,
+        hidden: hidden_ids.to_vec(),
+        // The repository's own order, which the score sort replaces.
+        rows: vec![
+            row(middle, "Middle Earth"),
+            row(earthsea, "Earthsea"),
+            row(requested, "Requested"),
+            row(earthbound, "Earthbound"),
+            row(earth, "Earth"),
+        ],
+        ..Default::default()
+    };
+    let seen = Arc::clone(&library.last_query);
+    let asked = Arc::default();
+    let state = ok_state_with_search(
+        library,
+        Arc::new(ScriptedSearch {
+            results: [
+                (earth, 100.0),
+                (earthbound, 80.0),
+                (middle, 50.0),
+                (earthsea, 50.0),
+            ]
+            .map(|(item_id, score)| SearchResult { item_id, score })
+            .to_vec(),
+            asked: Arc::clone(&asked),
+        }),
+    );
+    let response = create_router(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/Items?recursive=true&userId={USER_ID}&searchTerm=earth{params}"
+                ))
+                .header("X-Emby-Token", "valid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{params}");
+    let body = json_body(response).await;
+    let names: Vec<String> = body["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Name"].as_str().unwrap().to_owned())
+        .collect();
+    let query = seen.lock().unwrap().take().expect("query_items ran");
+    let asked = asked
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the providers were asked");
+    (body, names, query, asked)
+}
+
+/// v12.4 `GetItems` with candidates (ItemsController.cs:353-390, 594-617):
+/// the providers get the request's user, types, parent and three times its
+/// limit; the repository is asked for the candidates (and the requested ids
+/// it may show) by id, with no term and no paging; the answer is sorted by
+/// score, best first, then `SortName`, the total is every row, and the
+/// request's `startIndex` and `limit` page it.
+#[tokio::test]
+async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() {
+    let [earth, earthbound, earthsea, middle, requested] = SEARCHED;
+    let answer = search_with_candidates;
+
+    let (body, names, query, asked) = answer(
+        format!("&includeItemTypes=Movie&limit=2&startIndex=1&ids={requested}"),
+        &[],
+    )
+    .await;
+    assert_eq!(names, ["Earthbound", "Earthsea"]);
+    assert_eq!(body["TotalRecordCount"], 5, "{body}");
+    assert_eq!(body["StartIndex"], 1, "{body}");
+    assert_eq!(asked.search_term, "earth");
+    assert_eq!(asked.user_id, Some(USER_ID));
+    assert_eq!(asked.include_item_types, [BaseItemKind::Movie]);
+    assert_eq!(asked.limit, Some(6), "three times the request's limit");
+    assert_eq!(asked.parent_id, None);
+    assert_eq!(
+        query.item_ids,
+        [requested, earth, earthbound, middle, earthsea],
+        "the requested ids, then the candidates in the providers' order"
+    );
+    assert_eq!(query.search_term, None);
+    assert_eq!((query.limit, query.start_index), (None, None));
+
+    let (body, names, query, asked) = answer(String::new(), &[]).await;
+    assert_eq!(
+        names,
+        [
+            "Earth",
+            "Earthbound",
+            "Earthsea",
+            "Middle Earth",
+            "Requested"
+        ],
+        "score, then SortName; a row no provider scored is last"
+    );
+    assert_eq!(body["TotalRecordCount"], 5);
+    assert_eq!(body["StartIndex"], 0);
+    assert_eq!(asked.limit, None, "the providers' default");
+    assert_eq!(query.item_ids, [earth, earthbound, middle, earthsea]);
+
+    let (_, _, query, _) = answer(format!("&ids={requested}"), &[requested]).await;
+    assert_eq!(
+        query.item_ids,
+        [earth, earthbound, middle, earthsea],
+        "an id the caller may not open is dropped, and the candidates stand"
+    );
+    let (body, names, _, _) = answer(String::new(), &[earthsea]).await;
+    assert_eq!(
+        names,
+        ["Earth", "Earthbound", "Middle Earth", "Requested"],
+        "a row the caller may not open leaves before the count (gl-2223)"
+    );
+    assert_eq!(body["TotalRecordCount"], 4, "{body}");
+
+    let (body, names, _, asked) = answer("&limit=-1".to_owned(), &[]).await;
+    assert!(names.is_empty(), "Take(-1) takes nothing: {body}");
+    assert_eq!(body["TotalRecordCount"], 5);
+    assert_eq!(asked.limit, Some(-3));
 }
 
 /// Wholphin's genre grid asks each genre for one random item that has a

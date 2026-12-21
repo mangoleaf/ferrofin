@@ -793,12 +793,22 @@ pub(crate) const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 64;
 /// (`SQLITE_MAX_VARIABLE_NUMBER`, left at its default in the bundled build).
 const MAX_BINDS: usize = 32_766;
 
-/// Whether `qb` binds more values than SQLite takes. A walk per top parent
+/// Whether `qb` binds more values than SQLite takes, or would have without a
+/// list [`push_in_list`] bound as JSON for want of room. A walk per top parent
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
 fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
-    qb.sql().as_str().matches('?').count() > MAX_BINDS
+    bind_count(qb) > MAX_BINDS || qb.sql().as_str().contains(JSON_IN_LIST)
 }
+
+/// The values `qb` binds so far, counted as the `?` in its text: an upper
+/// bound, as a literal `?` counts too.
+fn bind_count(qb: &QueryBuilder<Sqlite>) -> usize {
+    qb.sql().as_str().matches('?').count()
+}
+
+/// How [`push_in_list`] opens a list it binds as one JSON array.
+const JSON_IN_LIST: &str = " IN (SELECT value FROM json_each(";
 
 /// The top parents of `filter`'s scope, when a "latest" statement can read
 /// them one at a time ([`push_newest_first_arms`]): a capped request with a
@@ -2195,11 +2205,13 @@ fn append_name_predicates(
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
 ///
-/// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
-/// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
-/// predicate instead: the term is trimmed, `CleanName` matches it cleaned once
-/// stripped of its diacritics (so "¡ ¿", which strips to " ", finds the names of
-/// more than one word, where cleaned as given it would find every row), and
+/// With `provider_search` (`GET /Search/Hints`' query, through
+/// [`InternalItemsQuery::provider_search`], and `GET /Items`' candidate
+/// statement, [`build_search_provider_query`]) it is v12.4
+/// `SqlSearchProvider.SearchAsync`'s predicate instead: the term is trimmed,
+/// `CleanName` matches it cleaned once stripped of its diacritics (so "¡ ¿",
+/// which strips to " ", finds the names of more than one word, where cleaned
+/// as given it would find every row), and
 /// `SortName` also matches the term put through `GetSortName(term, true,
 /// config)`, when that is not blank.
 /// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
@@ -2230,6 +2242,107 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provid
         }
     }
     qb.push(")");
+}
+
+/// `SqlSearchProvider.DefaultSearchLimit`: the candidates a provider query
+/// with no limit returns.
+pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
+
+/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores and
+/// their scores, best first, ties in `Id` order, at most `limit` (a negative
+/// one returns nothing, as `Take` does).
+///
+/// `clean` is the trimmed term stripped of its diacritics and put through
+/// `GetCleanValue`. The rows are the placeholder-free, non-virtual ones the
+/// provider predicate matches ([`push_search_term`] with `provider_search`),
+/// within `query`'s types (`ApplyTypeFilter`: the included kinds, else not the
+/// excluded ones, each only when some kind maps to a stored type), media types
+/// and parent (its child or descendant), and, with `access`, what
+/// `ApplyAccessFiltering` lets its user see: [`append_ancestor_predicates`]'
+/// library scope, by-name kinds exempted, then [`push_access_filter`]'s
+/// parental, version and owner rules. `ExcludeVersionsOfMatchedPrimaries` then
+/// drops a version whose primary is among those rows, which is why they are
+/// materialised first.
+///
+/// The score is upstream's `CASE`: 100 for `CleanName` equal to `clean`, 80
+/// when it starts with it, 75 when it holds `clean` and a space, 50 otherwise
+/// (a match on `OriginalTitle` or `SortName` alone). `CleanName` and `clean`
+/// are both lower case and hold no `LIKE` wildcard, so `substr` and `instr`
+/// compare as EF's `StartsWith` and `Contains` translations do.
+pub(crate) fn build_search_provider_query(
+    query: &ferrofin_traits::library::SearchProviderQuery,
+    clean: &str,
+    access: Option<&InternalItemsQuery>,
+    limit: i32,
+) -> QueryBuilder<Sqlite> {
+    let mut qb = QueryBuilder::new(
+        r#"WITH matched AS MATERIALIZED (SELECT bi."Id", bi."PrimaryVersionId", CASE WHEN bi."CleanName" = "#,
+    );
+    qb.push_bind(clean.to_owned())
+        .push(r#" THEN 100 WHEN substr(bi."CleanName", 1, "#)
+        .push_bind(i64::try_from(clean.chars().count()).unwrap_or(i64::MAX))
+        .push(") = ")
+        .push_bind(clean.to_owned())
+        .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
+        .push_bind(format!("{clean} "))
+        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score" FROM "BaseItems" bi WHERE bi."Id" <> "#)
+        .push_bind(PLACEHOLDER_ID)
+        // No `+`, unlike the item query's: with a type filter (jellyfin-web always
+        // sends one) the planner seeks it in a `Type`-led index, not the slower
+        // `TopParentId`-led one (gl-976).
+        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library`.
+        .push(r#" AND bi."IsVirtualItem" = 0"#);
+    push_search_term(&mut qb, &query.search_term, true);
+
+    let stored = |kinds: &[BaseItemKind]| -> Vec<String> {
+        kinds
+            .iter()
+            .filter_map(|kind| stored_type_name(*kind))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    if query.include_item_types.is_empty() {
+        let excluded = stored(&query.exclude_item_types);
+        if !excluded.is_empty() {
+            qb.push(" AND NOT ");
+            push_in_list(&mut qb, r#"bi."Type""#, &excluded);
+        }
+    } else {
+        let included = stored(&query.include_item_types);
+        if !included.is_empty() {
+            qb.push(" AND ");
+            push_in_list(&mut qb, r#"bi."Type""#, &included);
+        }
+    }
+    if !query.media_types.is_empty() {
+        let media: Vec<String> = query
+            .media_types
+            .iter()
+            .copied()
+            .map(media_type_name)
+            .collect();
+        qb.push(" AND ");
+        push_in_list(&mut qb, r#"bi."MediaType""#, &media);
+    }
+    if let Some(parent) = query.parent_id.filter(|id| !id.is_nil()) {
+        let parent = guid_to_db(parent);
+        qb.push(r#" AND (bi."ParentId" = "#)
+            .push_bind(parent.clone())
+            .push(
+                r#" OR EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND a."ParentItemId" = "#,
+            )
+            .push_bind(parent)
+            .push("))");
+    }
+    if let Some(access) = access {
+        append_ancestor_predicates(&mut qb, access);
+        push_access_filter(&mut qb, access, &[], TopParentTerm::Seek);
+    }
+    qb.push(
+        r#") SELECT m."Id", m."Score" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
+    )
+    .push(limit.max(0));
+    qb
 }
 
 /// The three letter-range filters run on the substituted BoxSet row in a
@@ -4265,20 +4378,36 @@ fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
 /// list (an empty `IN ()` is a SQL syntax error and, like C# `Contains` over an
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
+/// A list that would take the statement past [`MAX_BINDS`] binds one JSON
+/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
+/// Only the binds pushed before the list count: a statement that binds more
+/// after a list that just fits still fails.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
 /// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'a` encode bound.
 pub(crate) fn push_in_list<'a, T>(qb: &mut QueryBuilder<Sqlite>, column: &str, values: &[T])
 where
-    T: sqlx::Type<Sqlite> + sqlx::Encode<'a, Sqlite> + Clone + 'a,
+    T: sqlx::Type<Sqlite> + sqlx::Encode<'a, Sqlite> + serde::Serialize + Clone + 'a,
 {
     if values.is_empty() {
         qb.push("1 = 0");
         return;
     }
+    let padded = ferrofin_db::padded_in_list(values);
+    // A list SQLite cannot take a bind at a time goes as one JSON array
+    // (gl-2226).
+    if bind_count(qb) + padded.len() > MAX_BINDS
+        && let Ok(json) = serde_json::to_string(values)
+    {
+        qb.push(column)
+            .push(JSON_IN_LIST)
+            .push_bind(json)
+            .push("))");
+        return;
+    }
     qb.push(column).push(" IN (");
     let mut sep = qb.separated(", ");
-    for v in ferrofin_db::padded_in_list(values) {
+    for v in padded {
         sep.push_bind(v.clone());
     }
     qb.push(")");
@@ -4763,8 +4892,10 @@ mod tests {
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
-    /// search page took 12 ms against 8 (gl-976). jellyfin-web's search is `GET /Items`, so
-    /// it runs with `provider_search` and its `SortName` arm (gl-2065); the plan holds both ways.
+    /// search page took 12 ms against 8 (gl-976). The predicate with `provider_search` (`GET
+    /// /Search/Hints`, gl-2065) adds a `SortName` arm; the plan holds both ways. `GET /Items`
+    /// asks the search provider for candidates first, a statement pinned by
+    /// `a_typed_search_provider_statement_seeks_type_and_library`.
     #[rstest::rstest]
     #[case::translate_query(false)]
     #[case::search_provider(true)]
@@ -4821,6 +4952,80 @@ mod tests {
             sql.contains(r#" AND bi."IsVirtualItem" = "#)
                 && !sql.contains(r#"+bi."IsVirtualItem""#),
             "{sql}"
+        );
+    }
+
+    /// The search provider's statement (`GET /Items`' candidates) for
+    /// jellyfin-web's typed search in a user's libraries seeks each type and
+    /// library through a `Type`-led index, never the `TopParentId`-led
+    /// `IsVirtualItem` one the benchmark's search page measured slower (gl-976).
+    /// Its `IsVirtualItem = 0` term is left a seek term because the planner takes
+    /// it into `IX_BaseItems_Type_TopParentId_IsVirtualItem_…` here; a `+` would
+    /// only drop it to `IX_BaseItems_Type_TopParentId_StartDate`. `matched` is
+    /// built once, and the check for a version whose primary also matched looks
+    /// each primary up by id instead of rescanning `matched` (gl-2225).
+    #[rstest::rstest]
+    #[case::movies(vec![BaseItemKind::Movie])]
+    #[case::shows_and_movies(vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode])]
+    #[tokio::test]
+    async fn a_typed_search_provider_statement_seeks_type_and_library(
+        #[case] kinds: Vec<BaseItemKind>,
+    ) {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let access = InternalItemsQuery {
+            include_item_types: kinds.clone(),
+            top_parent_ids: vec![uuid::Uuid::from_u128(0x8691), uuid::Uuid::from_u128(0x8692)],
+            ..InternalItemsQuery::default()
+        };
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "crimson".to_owned(),
+            include_item_types: kinds,
+            ..Default::default()
+        };
+        let mut builder = super::build_search_provider_query(
+            &query,
+            "crimson",
+            Some(&access),
+            super::DEFAULT_SEARCH_LIMIT,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| d
+                .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
+                && d.contains("(Type=? AND TopParentId=?")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.contains("IX_BaseItems_TopParentId_Type_IsVirtualItem")),
+            "{plan:#?}"
+        );
+        assert_eq!(
+            plan.iter().filter(|d| *d == "MATERIALIZE matched").count(),
+            1,
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|d| d == "SEARCH p USING AUTOMATIC COVERING INDEX (Id=?)"),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.starts_with("SCAN bi") || d.starts_with("SCAN p")),
+            "{plan:#?}"
         );
     }
 
@@ -5748,6 +5953,111 @@ mod tests {
         let browse = plan(Vec::new()).await;
         assert!(!browse.iter().any(|d| d == per_row), "{browse:#?}");
         assert!(lists(&browse) > lists(&listed), "{browse:#?} {listed:#?}");
+    }
+
+    /// An `Ids` list longer than SQLite can bind a value at a time (a `GET
+    /// /Items` search's candidates, `limit × 3`, past 32,766) is bound as one JSON
+    /// array and still found by key; a shorter one keeps its binds (gl-2226).
+    #[tokio::test]
+    async fn an_id_list_past_the_bind_limit_is_bound_as_one_json_array() {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let wanted = uuid::Uuid::from_u128(0x2226);
+        crate::test_support::seed_named_item(&db, wanted, BaseItemKind::Movie, "Wanted").await;
+        let filter = |count: u128| InternalItemsQuery {
+            item_ids: (1..count)
+                .map(|n| uuid::Uuid::from_u128(n << 64))
+                .chain([wanted])
+                .collect(),
+            ..InternalItemsQuery::default()
+        };
+
+        let short = build_query(&filter(2), QueryShape::FullRows);
+        assert!(
+            !short.sql().as_str().contains("json_each"),
+            "{}",
+            short.sql().as_str()
+        );
+
+        let long = filter(40_000);
+        let mut builder = build_query(&long, QueryShape::FullRows);
+        assert!(builder.sql().as_str().contains("json_each"));
+        let found: Vec<String> = builder
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("an id list past the bind limit")
+            .iter()
+            .map(|row| row.get::<String, _>("Id"))
+            .collect();
+        assert_eq!(found, [super::guid_to_db(wanted)]);
+
+        let mut builder = build_query(&long, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{plan:#?}"
+        );
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+
+        // A list that fits alone but not after the binds before it: the ids
+        // keep their binds and the excluded ids go as JSON, and still exclude.
+        let listed_and_excluded = uuid::Uuid::from_u128(5 << 64);
+        crate::test_support::seed_named_item(
+            &db,
+            listed_and_excluded,
+            BaseItemKind::Movie,
+            "Excluded",
+        )
+        .await;
+        let mut excluded = filter(32_000);
+        excluded.exclude_item_ids = (1..=1_000)
+            .map(|n| uuid::Uuid::from_u128(n << 64))
+            .collect();
+        let mut builder = build_query(&excluded, QueryShape::FullRows);
+        let sql = builder.sql().as_str().to_owned();
+        assert_eq!(sql.matches(super::JSON_IN_LIST).count(), 1);
+        assert!(sql.contains(&format!("NOT bi.\"Id\"{}", super::JSON_IN_LIST)));
+        let found: Vec<String> = builder
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("a list pushed past the bind limit")
+            .iter()
+            .map(|row| row.get::<String, _>("Id"))
+            .collect();
+        assert_eq!(found, [super::guid_to_db(wanted)]);
+    }
+
+    /// A list that exactly fits what is left of [`super::MAX_BINDS`] keeps its
+    /// binds; one value more and it goes as JSON (gl-2226).
+    #[test]
+    fn a_list_goes_as_json_only_past_the_bind_limit() {
+        // Past `PADDED_LIST_MAX`, so the list is bound as it is.
+        let values: Vec<i64> = (0..300).collect();
+        let pushed = |before: usize| {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(before));
+            super::push_in_list(&mut qb, "x", &values);
+            qb.sql().as_str().contains(super::JSON_IN_LIST)
+        };
+        assert!(!pushed(super::MAX_BINDS - values.len()));
+        assert!(pushed(super::MAX_BINDS - values.len() + 1));
+
+        // A shorter list counts as padded: 129 values bind 256.
+        let short: Vec<i64> = (0..129).collect();
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_BINDS - 200));
+        super::push_in_list(&mut qb, "x", &short);
+        assert!(qb.sql().as_str().contains(super::JSON_IN_LIST));
     }
 
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the

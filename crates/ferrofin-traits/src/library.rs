@@ -184,6 +184,34 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// What the search providers are asked for.
+///
+/// Port of `MediaBrowser.Controller.Library.SearchProviderQuery` (v12.4): the
+/// term with the type, media type and parent scope a caller searches in, and
+/// the user whose access bounds the candidates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchProviderQuery {
+    /// The term as the caller sent it (`SearchTerm`); the providers trim it
+    /// and strip its diacritics.
+    pub search_term: String,
+    /// The user whose libraries and restrictions bound the candidates
+    /// (`UserId`); `None`, or an id no user has, bounds nothing.
+    pub user_id: Option<Uuid>,
+    /// Only items of these kinds (`IncludeItemTypes`); empty for any.
+    pub include_item_types: Vec<BaseItemKind>,
+    /// No items of these kinds (`ExcludeItemTypes`), read only when
+    /// `include_item_types` is empty.
+    pub exclude_item_types: Vec<BaseItemKind>,
+    /// Only items of these media types (`MediaTypes`); empty for any.
+    pub media_types: Vec<ferrofin_model::data::MediaType>,
+    /// The most candidates to return (`Limit`); `None` asks for the
+    /// provider's default of 100.
+    pub limit: Option<i32>,
+    /// Only items whose parent or ancestor this is (`ParentId`); `None` or the
+    /// nil id for any.
+    pub parent_id: Option<Uuid>,
+}
+
 /// A recommendation category derived from a baseline item.
 ///
 /// Port of `MediaBrowser.Controller.Library.SimilarItemsRecommendation`; the
@@ -3120,10 +3148,14 @@ pub trait SearchManager: Send + Sync {
         query: &SearchQuery,
     ) -> Result<QueryResult<SearchHint>, ServiceError>;
 
-    /// Gets ranked (id, score) search results for a provider query.
+    /// The candidates the search providers find for `query`, best score first.
+    ///
+    /// Port of `ISearchManager.GetSearchResultsAsync` (v12.4): the providers'
+    /// results merged, each id with its best score, at most `query.limit`
+    /// (100 when `None`) of them. A provider that fails contributes nothing.
     async fn get_search_results(
         &self,
-        query: &SearchQuery,
+        query: &SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError>;
 }
 
