@@ -2504,6 +2504,43 @@ async fn containing_folder_path(item: &BaseItemEntity, path: &str) -> Option<Str
 }
 
 impl FerrofinLibraryManager {
+    /// `SwapImagesAsync` for chapters: `GetImageInfo(Chapter, index)` reads each
+    /// chapter's image (`ChapterManager.GetChapter`, by `ChapterIndex`), and the
+    /// two files are exchanged. Each chapter keeps its `ImageDateModified`, so
+    /// its tag: upstream dates only the infos it read, which nothing saves.
+    /// Returns whether the files were exchanged.
+    async fn swap_chapter_images(
+        &self,
+        item_id: Uuid,
+        index1: i32,
+        index2: i32,
+    ) -> Result<bool, ServiceError> {
+        let Some(chapters) = &self.chapters else {
+            return Ok(false);
+        };
+        let image_path = |chapter: Option<ferrofin_db::entities::base_items::ChapterEntity>| {
+            chapter
+                .and_then(|chapter| chapter.image_path)
+                .filter(|path| !path.is_empty())
+        };
+        let (Some(path1), Some(path2)) = (
+            image_path(chapters.get_chapter(item_id, index1).await?),
+            image_path(chapters.get_chapter(item_id, index2).await?),
+        ) else {
+            return Ok(false);
+        };
+        // `!info.IsLocalFile` on either side: "Not supported yet". One file
+        // under both has nothing to exchange, as for the item's own images.
+        if !ferrofin_traits::options::ItemImageInfo::is_local_path(&path1)
+            || !ferrofin_traits::options::ItemImageInfo::is_local_path(&path2)
+            || path1 == path2
+        {
+            return Ok(false);
+        }
+        crate::item_repository::swap_image_files_dated(path1, path2).await?;
+        Ok(true)
+    }
+
     /// Tells the running scan, if any, that `ids` were just edited, so it
     /// reads them again before it saves them ([`ScanQueue::record_edited`]).
     fn edited(&self, ids: impl IntoIterator<Item = Uuid>) {
@@ -2931,10 +2968,13 @@ impl LibraryManager for FerrofinLibraryManager {
                 "The change index operation is only applicable to backdrops and chapters",
             ));
         }
-        let swapped = self
-            .items
-            .swap_item_images(item_id, image_type, index1, index2)
-            .await?;
+        let swapped = if image_type == ImageType::Chapter {
+            self.swap_chapter_images(item_id, index1, index2).await?
+        } else {
+            self.items
+                .swap_item_images(item_id, image_type, index1, index2)
+                .await?
+        };
         // `SwapImagesAsync` saves the item (`UpdateToRepositoryAsync`), which
         // gives a primary's local versions its reordered images.
         if swapped {

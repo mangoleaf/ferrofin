@@ -538,7 +538,9 @@ pub trait LibraryManager: Send + Sync {
     /// [`ServiceError::InvalidInput`] (the controller's `400`). An index that is
     /// out of range is a no-op, mirroring C#'s "nothing to do" branch. The
     /// concrete manager delegates to
-    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images).
+    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images),
+    /// or for a Chapter exchanges the two chapters' image files; a file or
+    /// folder that is gone is a [`ServiceError::NotFound`].
     ///
     /// The default is a no-op so managers without a persistence seam (test
     /// doubles) compile unchanged; the concrete manager overrides it.

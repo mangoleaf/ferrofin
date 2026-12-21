@@ -4094,6 +4094,32 @@ fn swap_image_files(first: &std::path::Path, second: &std::path::Path) -> std::i
     Err(error)
 }
 
+/// [`swap_image_files`] on the blocking pool, then each file's write time, which
+/// `SwapImagesAsync` reads back. A file or folder that is gone is a
+/// [`ServiceError::NotFound`], as `File.Copy`'s `FileNotFoundException` and
+/// `DirectoryNotFoundException` are `ExceptionMiddleware`'s 404.
+pub(crate) async fn swap_image_files_dated(
+    path1: String,
+    path2: String,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), ServiceError> {
+    tokio::task::spawn_blocking(move || {
+        let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
+        swap_image_files(path1, path2)?;
+        Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
+    })
+    .await
+    .map_err(|error| ServiceError::backend(error.to_string()))?
+    .map_err(|error| {
+        let message = format!("swap image files: {error}");
+        match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                ServiceError::not_found(message)
+            }
+            _ => ServiceError::backend(message),
+        }
+    })
+}
+
 /// `!ItemImageInfo.IsLocalFile`: upstream's case-insensitive `StartsWith("http")`.
 fn is_remote_image_path(path: &str) -> bool {
     path.get(..4)
@@ -4770,14 +4796,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `SwapImagesAsync` swaps the CONTENTS of the two files — the rows keep
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
-        let modified = tokio::task::spawn_blocking(move || {
-            let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
-            swap_image_files(path1, path2)?;
-            Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
-        })
-        .await
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .map_err(|error| ServiceError::backend(format!("swap image files: {error}")))?;
+        let modified = swap_image_files_dated(path1, path2).await?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
@@ -9074,8 +9093,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&only).unwrap(), "ONLY");
     }
 
-    /// A row whose file is gone fails the swap, as `File.Copy` throws, and the
-    /// rows and the other file stay as they were.
+    /// A row whose file is gone fails the swap with a not-found, as `File.Copy`
+    /// throws `FileNotFoundException` (upstream's 404), and the rows and the
+    /// other file stay as they were.
     #[tokio::test]
     async fn swap_item_images_fails_cleanly_when_a_file_is_missing() {
         let db = test_db().await;
@@ -9098,12 +9118,11 @@ mod tests {
             .await
             .expect("insert backdrop");
         }
-        assert!(
-            repository
-                .swap_item_images(item, ImageType::Backdrop, 0, 1)
-                .await
-                .is_err()
-        );
+        let error = repository
+            .swap_item_images(item, ImageType::Backdrop, 0, 1)
+            .await
+            .expect_err("the swap fails");
+        assert!(matches!(error, ServiceError::NotFound(_)), "{error}");
         assert_eq!(std::fs::read_to_string(&present).unwrap(), "PRESENT");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let images = repository.get_image_infos(item).await.expect("images");

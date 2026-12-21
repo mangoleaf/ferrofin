@@ -441,6 +441,22 @@ pub trait ProviderManager: Send + Sync {
         self.save_metadata(item_id, update_type).await
     }
 
+    /// `LibraryManager.UpdateImagesAsync(item)`, not forced, which
+    /// `ImageController.GetItemImageInfos` runs before it lists an item's
+    /// images: each local image whose size or blurhash is missing or whose
+    /// file's write time moved is measured and dated by its file, and one whose
+    /// file is gone is dropped. Returns whether the stored images changed.
+    ///
+    /// The default does nothing (for managers without an image store).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the image store's read or save surfaces.
+    async fn update_outdated_images(&self, item_id: Uuid) -> Result<bool, ServiceError> {
+        let _ = item_id;
+        Ok(false)
+    }
+
     /// Gets the external-id descriptors applicable to an item.
     async fn get_external_id_infos(
         &self,
