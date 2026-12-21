@@ -32,6 +32,7 @@ use ferrofin_model::session::{
     BrowseRequest, ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand,
     PlayCommand, PlayRequest, PlaystateCommand, PlaystateRequest,
 };
+use ferrofin_util::guid_extensions::parse_dotnet_guid;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
@@ -600,6 +601,13 @@ async fn report_viewing(
     Query(query): Query<ReportViewingQuery>,
 ) -> Result<StatusCode, ApiError> {
     let controlling_id = current_session_id(&state, &auth).await?;
+    // `ReportNowViewingItem` reads the id with `new Guid(itemId)` and looks it
+    // up before it finds the session: a malformed id and the nil id
+    // (`GetItemById`'s `ArgumentException`) answer 400 before its 404 or 403.
+    let raw_item_id = query.item_id.as_deref().unwrap_or_default();
+    let item_id = parse_dotnet_guid(raw_item_id)
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid item id {raw_item_id}")))?;
     let session = match query.session_id {
         Some(id) if !id.is_empty() => id,
         _ => controlling_id.clone(),
@@ -610,7 +618,7 @@ async fn report_viewing(
         .await?;
     state
         .sessions
-        .report_now_viewing_item(&session, query.item_id.as_deref().unwrap_or_default())
+        .report_now_viewing_item(&session, &item_id.to_string())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

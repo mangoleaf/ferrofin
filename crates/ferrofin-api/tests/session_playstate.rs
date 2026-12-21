@@ -2537,6 +2537,48 @@ async fn report_viewing_wants_an_item_first_and_reads_a_blank_session_as_the_cal
     );
 }
 
+/// `ReportNowViewingItem` reads the id with `new Guid(itemId)` and looks it
+/// up before it finds the session: a malformed id and the nil id answer 400
+/// even for a session the caller may not control, and every spelling
+/// `Guid.Parse` reads names the item.
+#[tokio::test]
+async fn report_viewing_reads_the_item_id_as_new_guid_does_before_the_session() {
+    let (sessions, user_data) = recording();
+    let app = state(sessions.clone(), user_data);
+    for item in ["not-a-guid", "00000000-0000-0000-0000-000000000000"] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?sessionId=forbidden-session&itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{item}");
+    }
+    assert!(sessions.calls.lock().unwrap().now_viewing.is_none());
+    for item in [
+        format!("%20{ITEM_ID}%20"),
+        format!("({ITEM_ID})"),
+        format!("%7B{ITEM_ID}%7D"),
+        ITEM_ID.simple().to_string().to_uppercase(),
+    ] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{item}");
+        let viewing = sessions.calls.lock().unwrap().now_viewing.take();
+        assert_eq!(
+            viewing.map(|(_, id)| id),
+            Some(ITEM_ID.to_string()),
+            "{item}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn logout_uses_caller_token() {
     let (sessions, user_data) = recording();
