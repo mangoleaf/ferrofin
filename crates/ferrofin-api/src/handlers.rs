@@ -4550,15 +4550,21 @@ macro_rules! instant_mix_tail {
          stored type: a MusicGenre filters on its own id; a Playlist, MusicAlbum or MusicArtist \
          on its own Genres; an Audio or AudioBook on its own Genres with the seed first and \
          removed from the tail, GetInstantMixFromSong; any other folder on the distinct names \
-         of its Audio descendants' Genres and its own, GetInstantMixFromFolder; anything else an \
-         empty list. music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, else \
-         by_name_store.rs ensure creating the row and its metadata directory, as GetMusicGenre's \
-         CreateItemByName does. mix_from_genre_ids: Audio, GenreIds through \
+         of its Audio descendants' Genres and its own, GetInstantMixFromFolder, the descendants \
+         through descendant_of_id (DescendantQueryHelper's AncestorIds closure and LinkedChildren, \
+         iterated, so each level's linked children and their own descendants count, as \
+         GetRecursiveChildren's AddChildren adds GetLinkedChildren(user) at every level; for a \
+         user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
+         Playlist's FilterLinkedChildrenPerUser and IsVisible); anything else an empty list. \
+         music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, else by_name_store.rs \
+         ensure creating the row and its metadata directory, as GetMusicGenre's CreateItemByName \
+         does; a create that fails leaves the name out with a warning, GetInstantMixFromGenres' \
+         catch. mix_from_genre_ids: Audio, GenreIds through \
          push_referenced_item (WhereReferencedItem; no genre predicate for an empty list, as \
          upstream), Limit 200, Random, and for a user scope_to_user_libraries with the user's \
          rating and tag rules, GetItemList's AddUserToQuery) → build_result (GetResult: \
-         TotalRecordCount the mix's count, a limit below it keeping the first limit items, \
-         StartIndex 0; dto_service.rs get_base_item_dtos)"
+         TotalRecordCount the mix's count, a limit below it keeping the first limit items and a \
+         negative one none, Take, StartIndex 0; dto_service.rs get_base_item_dtos)"
     };
 }
 
@@ -4573,10 +4579,6 @@ macro_rules! instant_mix_id_binding {
     };
 }
 
-/// InstantMix's negative limit.
-const INSTANT_MIX_NEGATIVE_LIMIT: &str = "A negative limit returns the whole mix; upstream's \
-     GetResult takes Take(limit), which for a negative count is no item (TotalRecordCount is the \
-     mix's count in both, measured on 12.4). Fix path: gl-2213.";
 /// InstantMix from a folder with no user.
 const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playlist, album or \
      artist (a series, season, box set, library or plain folder) with no user (an API key \
@@ -4584,17 +4586,18 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix walks no linked children of a folder seed.
-const INSTANT_MIX_FOLDER_LINKED_CHILDREN: &str = "A folder seed's genres come from its Audio \
-     descendants in AncestorIds; upstream's GetRecursiveChildren also walks each folder's linked \
-     children, so a box set's linked albums and songs and the songs in a Playlists folder's \
-     playlists feed upstream's genre list and not Ferrofin's, which then filters on the seed's \
-     own genres or, with none, on no genre at all. Fix path: gl-2213.";
-/// InstantMix when a genre row cannot be created.
-const INSTANT_MIX_GENRE_CREATE_FAILURE: &str = "A genre name whose MusicGenre row cannot be \
-     created (a metadata directory the server cannot write, a failed insert) fails the request \
-     with a 500; upstream's GetInstantMixFromGenres catches the exception and leaves that name \
-     out. Fix path: gl-2213.";
+/// InstantMix reads the members of folders the user cannot see.
+const INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES: &str = "A folder seed's walk applies the user's \
+     access to the songs, not to the folders between them: another user's private playlist in the \
+     Playlists folder, or a box set or folder the user's rating or tag rules hide, still feeds \
+     its members' genres into the mix; upstream's AddChildrenFromCollection keeps only children \
+     that pass IsVisible(user) (Playlist.IsVisible: owner, shares or open access) and descends \
+     only into those. Fix path: gl-2230.";
+/// InstantMix when a genre's metadata directory cannot be made.
+const INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW: &str = "A genre whose metadata directory cannot be \
+     made is left out of the first mix only: ByNameStore::ensure stores the row before it makes \
+     the directory, so later mixes find that row and filter on it; upstream's CreateItemByName \
+     makes the directory before the row and leaves the name out every time. Fix path: gl-2231.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -4605,16 +4608,14 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_NEGATIVE_LIMIT,
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_LINKED_CHILDREN,
-    INSTANT_MIX_GENRE_CREATE_FAILURE,
+    INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES,
+    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
     INSTANT_MIX_ERROR_BODIES,
 ];
 /// The divergences of the playlist InstantMix row (its seed is always a playlist).
 const INSTANT_MIX_PLAYLIST_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_NEGATIVE_LIMIT,
-    INSTANT_MIX_GENRE_CREATE_FAILURE,
+    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
     INSTANT_MIX_ERROR_BODIES,
 ];
 

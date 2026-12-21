@@ -629,6 +629,26 @@ async fn item_instant_mix_returns_songs() {
     assert_eq!(result.items.len(), 1);
 }
 
+/// `GetResult` takes `Take(limit)` when `limit < items.Count`, and LINQ's
+/// `Take` of a negative count is no item: measured on stock 12.4,
+/// `/Items/{song}/InstantMix?limit=-1` answers no item with the mix's total.
+#[tokio::test]
+async fn a_negative_limit_returns_no_item_and_the_mix_total() {
+    for uri in [
+        format!("/Items/{SEED_ID}/InstantMix?limit=-1"),
+        format!("/Songs/{SEED_ID}/InstantMix?limit=-1"),
+        format!("/Playlists/{PLAYLIST_ID}/InstantMix?limit=-1"),
+        format!("/Artists/InstantMix?id={SEED_ID}&limit=-1"),
+        "/MusicGenres/Jazz/InstantMix?limit=-1".to_owned(),
+    ] {
+        let (status, body) = get(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let result: QueryResult<BaseItemDto> = serde_json::from_slice(&body).expect("mix");
+        assert_eq!(result.total_record_count, 2, "{uri}");
+        assert!(result.items.is_empty(), "{uri}: {}", result.items.len());
+    }
+}
+
 #[tokio::test]
 async fn songs_instant_mix_missing_seed_is_404() {
     let missing = Uuid::from_u128(0x9999);
