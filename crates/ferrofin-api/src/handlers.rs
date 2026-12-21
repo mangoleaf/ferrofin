@@ -11241,30 +11241,22 @@ pub const VERIFIED: &[Verified] = &[
                RequiresElevation; reject_nil_item_id, GetItemById(Guid.Empty)'s 400; \
                require_visible_item and is_video for GetItemById<Video>(itemId, \
                User.GetUserId()): a missing item, one a signed-in user cannot see, or one that is \
-               not a video is a 404) → ferrofin-core library_manager.rs remove_alternate_sources \
-               (an item with no linked versions of its own and a PrimaryVersionId stands for its \
-               primary; item_repository.rs get_merged_version_ids for \
+               not a video is a 404) → run_detached, as CancellationToken.None → ferrofin-core \
+               library_manager.rs remove_alternate_sources (an item with no linked versions of \
+               its own and a PrimaryVersionId stands for its primary, and a primary that is \
+               missing or not a video is GetItemById<Video>'s null, a 404 before anything \
+               changes; item_repository.rs get_merged_version_ids for \
                GetLinkedAlternateVersions, the primary's LinkedAlternateVersion rows and any \
                other video naming it as PrimaryVersionId that is not one of its local versions; \
                each, then the primary, through item_persistence_service.rs \
                set_primary_version_id(None): SetPrimaryVersionId(null)'s PresentationUniqueKey \
-               and the version's link rows removed; local versions stay grouped) → 204",
+               and the version's link rows removed; local versions stay grouped; each, then the \
+               primary, saved with UpdateToRepositoryAsync(MetadataEdit) as \
+               ProviderManager::update_to_repository: the metadata savers, DateLastSaved, \
+               UpdateImagesAsync and ItemUpdated, which LibraryChangedNotifier sends as \
+               ItemsUpdated) → 204",
         date: "2026-12-20",
-        divergences: &[
-            "Nothing is saved through the repository: each version's and the primary's \
-             PrimaryVersionId, PresentationUniqueKey and link rows are written alone, where \
-             upstream saves each with UpdateToRepositoryAsync(MetadataEdit): the metadata \
-             savers, DateLastSaved, UpdateImagesAsync, the save and ItemUpdated, which \
-             LibraryChangedNotifier sends to clients as ItemsUpdated. No client is told the \
-             versions split. Fix path: gl-2215.",
-            "A version whose PrimaryVersionId names an item that is missing or not a video is a \
-             204 that changes nothing; upstream's GetItemById<Video> of that id is null, a 404. \
-             Fix path: gl-2215.",
-            "The writes run on the request's task, so a client that hangs up can stop them part \
-             way, some versions split and the rest not; upstream passes CancellationToken.None \
-             and finishes. Fix path: gl-2215.",
-            ITEM_ID_ERROR_BODIES,
-        ],
+        divergences: &[ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
 ];
