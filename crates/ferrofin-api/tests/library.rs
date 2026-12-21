@@ -7,7 +7,8 @@
 //! path), asserting the ported status codes and that exactly the right paths are
 //! reported to [`LibraryMonitor`]:
 //!
-//! - `POST /Library/Series/Added` / `Updated` — by TVDB id.
+//! - `POST /Library/Series/Added` / `Updated` — by TVDB id, or every series
+//!   when no `tvdbId` is given.
 //! - `POST /Library/Movies/Added` / `Updated` — by IMDb id (preferred) or TMDb id.
 //! - `POST /Library/Media/Updated` — by request-body paths.
 //! - `POST /Library/Refresh` — queues a full library scan.
@@ -166,14 +167,6 @@ impl LibraryManager for RecordingLibrary {
                             pk.eq_ignore_ascii_case(k) && pv.eq_ignore_ascii_case(v)
                         })
                     })
-            })
-            .filter(|it| {
-                query.has_tvdb_id.is_none_or(|wanted| {
-                    it.provider_ids
-                        .iter()
-                        .any(|(pk, pv)| pk.eq_ignore_ascii_case("Tvdb") && !pv.is_empty())
-                        == wanted
-                })
             })
             .map(|it| it.entity.clone())
             .collect())
@@ -399,14 +392,23 @@ async fn series_added_uses_the_same_handler() {
     assert_eq!(reported(&monitor), vec!["/tv/The Wire".to_owned()]);
 }
 
-/// `string.Equals(tvdbId, i.GetProviderId(Tvdb))` with no `tvdbId`: the null
-/// equals the null of every series without a TVDB id, so those are reported.
+/// With no `tvdbId` (absent, empty or blank, all bound as `null`), Jellyfin
+/// 12.4 reports every series, identified or not: `PostUpdatedSeries` queries
+/// with `DtoOptions(false)`, which loads no provider ids, so
+/// `GetProviderId(Tvdb)` is `null` for each and equals the `null` `tvdbId`.
+#[rstest::rstest]
+#[case::absent("/Library/Series/Updated")]
+#[case::empty("/Library/Series/Updated?tvdbId=")]
+#[case::blank("/Library/Series/Updated?tvdbId=%20")]
+#[case::added("/Library/Series/Added")]
 #[tokio::test]
-async fn series_updated_without_tvdb_reports_the_series_without_one() {
+async fn series_updated_without_tvdb_reports_every_series(#[case] uri: &str) {
     let (router, monitor) = router_with(seeded_items());
-    let status = post(router, "/Library/Series/Updated", None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(reported(&monitor), vec!["/tv/Unidentified".to_owned()]);
+    assert_eq!(post(router, uri, None).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        reported(&monitor),
+        ["/tv/The Wire", "/tv/Other Show", "/tv/Unidentified"].map(str::to_owned)
+    );
 }
 
 #[tokio::test]
@@ -510,24 +512,6 @@ async fn media_updated_empty_batch_is_noop() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let found = reported(&monitor);
     assert!(found.is_empty(), "{found:?}");
-}
-
-#[tokio::test]
-async fn series_updated_blank_tvdb_is_no_tvdb() {
-    // An empty or blank `tvdbId` binds as `null` (`ConvertEmptyStringToNull`).
-    for uri in [
-        "/Library/Series/Updated?tvdbId=",
-        "/Library/Series/Updated?tvdbId=%20",
-    ] {
-        let (router, monitor) = router_with(seeded_items());
-        let status = post(router, uri, None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
-        assert_eq!(
-            reported(&monitor),
-            vec!["/tv/Unidentified".to_owned()],
-            "{uri}"
-        );
-    }
 }
 
 #[tokio::test]

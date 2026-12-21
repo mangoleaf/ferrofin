@@ -762,12 +762,13 @@ async fn paths_by_provider_id(
 
 /// `POST /Library/Series/Added` / `Updated` — report changed series files.
 ///
-/// Port of `LibraryController.PostUpdatedSeries`: reports the path of every
-/// `Series` whose TVDB id equals `tvdbId`. The C# `Where` compares with
-/// `string.Equals(tvdbId, i.GetProviderId(Tvdb), OrdinalIgnoreCase)`, so with
-/// no `tvdbId` (absent or blank, both bound as `null`) the `null` equals the
-/// `null` `GetProviderId` returns for a series without a TVDB id, and every
-/// such series is reported. Always `204`.
+/// Port of `LibraryController.PostUpdatedSeries`, which reports the path of
+/// every `Series` where `string.Equals(tvdbId, i.GetProviderId(Tvdb),
+/// OrdinalIgnoreCase)`. Its query passes `DtoOptions(false)`, which loads no
+/// provider ids, so `GetProviderId` is `null` for every series: with no
+/// `tvdbId` (absent or blank, both bound as `null`) every series is reported,
+/// as here. With a `tvdbId` upstream reports none; this reports the series
+/// with that TVDB id (a divergence its `VERIFIED` row records). Always `204`.
 #[utoipa::path(
     post,
     path = "/Library/Series/Updated",
@@ -793,7 +794,6 @@ async fn post_updated_series(
             .library
             .get_item_list(&InternalItemsQuery {
                 include_item_types: vec![BaseItemKind::Series],
-                has_tvdb_id: Some(false),
                 ..InternalItemsQuery::default()
             })
             .await?;
