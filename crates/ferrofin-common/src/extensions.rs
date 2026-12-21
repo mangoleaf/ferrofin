@@ -10,8 +10,6 @@ use std::sync::OnceLock;
 use regex::Regex;
 use uuid::Uuid;
 
-mod md5;
-
 /// The HTML-stripping regex, copied byte-for-byte from `BaseExtensions`.
 ///
 /// Source: `[GeneratedRegex(@"<(.|\n)*?>")]`.
@@ -38,7 +36,8 @@ pub fn strip_html(html_string: &str) -> String {
 /// Change detection only, never security (MD5 is broken).
 #[must_use]
 pub fn md5_digest(bytes: &[u8]) -> [u8; 16] {
-    md5::compute(bytes)
+    use md5::Digest as _;
+    md5::Md5::digest(bytes).into()
 }
 
 /// Lowercase hex MD5 of raw bytes — the checksum format Jellyfin plugin
@@ -46,7 +45,7 @@ pub fn md5_digest(bytes: &[u8]) -> [u8; 16] {
 /// security (HTTPS) is the trust root for downloads.
 #[must_use]
 pub fn md5_hex(bytes: &[u8]) -> String {
-    let digest = md5::compute(bytes);
+    let digest = md5_digest(bytes);
     let mut out = String::with_capacity(32);
     for b in digest {
         use std::fmt::Write as _;
@@ -84,7 +83,7 @@ pub fn get_md5(str: &str) -> Uuid {
     for unit in str.encode_utf16() {
         utf16le.extend_from_slice(&unit.to_le_bytes());
     }
-    let digest = md5::compute(&utf16le);
+    let digest = md5_digest(&utf16le);
 
     // .NET Guid(byte[16]): fields Data1 (u32) and Data2/Data3 (u16) are stored
     // little-endian, so reversing those groups recovers the big-endian order
@@ -136,6 +135,28 @@ mod md5_hex_tests {
             super::md5_hex(b"message digest"),
             "f96b697d7cb7938d525a2f31aaf161d0"
         );
+    }
+
+    /// Every way the padding can fall: the tail filling one block or two, and
+    /// inputs of whole blocks. The digests are Python's `hashlib.md5` of that
+    /// many `a`s.
+    #[test]
+    fn padding_at_every_block_boundary() {
+        for (len, digest) in [
+            (55, "ef1772b6dff9a122358552954ad0df65"),
+            (56, "3b0c8ac703f828b04c6c197006d17218"),
+            (57, "652b906d60af96844ebd21b674f35e93"),
+            (63, "b06521f39153d618550606be297466d5"),
+            (64, "014842d480b571495a4a0363793f7367"),
+            (65, "c743a45e0d2e6a95cb859adae0248435"),
+            (119, "8a7bd0732ed6a28ce75f6dabc90e1613"),
+            (120, "5f61c0ccad4cac44c75ff505e1f1e537"),
+            (121, "f6acfca2d47c87f2b14ca038234d3614"),
+            (128, "e510683b3f5ffe4093d021808bc6ff70"),
+            (200, "887f30b43b2867f4a9accceee7d16e6c"),
+        ] {
+            assert_eq!(super::md5_hex(&vec![b'a'; len]), digest, "{len} bytes");
+        }
     }
 
     #[test]
