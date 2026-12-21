@@ -252,6 +252,11 @@ pub(crate) fn windows_qsv_device(qsv_device: Option<&str>) -> String {
 /// software. Under VideoToolbox the server's playback decodes more on hardware
 /// than the scans do: HEVC `RExt`, 10-bit HEVC with its setting off, and on
 /// Apple Silicon H.264 High 4:2:2 and High 4:4:4.
+///
+/// Ferrofin's addition: under VideoToolbox, interlaced H.264 stays in
+/// software, as the server's playback leaves it (the VideoToolbox decoder
+/// selection in `ferrofin-mediaencoding`): Apple's decoder garbles it
+/// without an error, which would feed the black-frame scans wrong pictures.
 pub(crate) fn decodes_on_hardware(
     encoding: &EncodingOptions,
     stream: Option<&VideoStream>,
@@ -260,6 +265,12 @@ pub(crate) fn decodes_on_hardware(
         return false;
     };
     let codec = stream.codec.as_str();
+    if codec == "h264"
+        && stream.interlaced
+        && encoding.hardware_acceleration_type == HardwareAccelerationType::videotoolbox
+    {
+        return false;
+    }
     if !matches!(codec, "h264" | "hevc")
         || !encoding
             .hardware_decoding_codecs
@@ -293,18 +304,25 @@ pub(crate) struct VideoStream {
     /// The parenthesized text after the codec in the input dump, the profile
     /// and any container tag, such as `(Main 10) (hvc1 / 0x31637668)`.
     pub profile: Option<String>,
+    /// Whether the input dump gives the stream a field order other than
+    /// `progressive` (Ferrofin's addition, for [`decodes_on_hardware`]).
+    pub interlaced: bool,
 }
 
-/// `FFmpegOutputParser`'s stream expressions, verbatim: a stream mapping line
-/// for the first output stream, such as `  Stream #0:1 -> #0:0 (hevc
-/// (native) -> ...`, and a video stream of the input dump: the codec, its
-/// parenthesized profile and tag, then the pixel format.
+/// `FFmpegOutputParser`'s stream expressions, verbatim but for the input
+/// one's trailing `attrs` group: a stream mapping line for the first output
+/// stream, such as `  Stream #0:1 -> #0:0 (hevc (native) -> ...`, and a video
+/// stream of the input dump: the codec, its parenthesized profile and tag,
+/// then the pixel format and its attributes.
 static MAPPED_STREAM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^  Stream #(?<stream>\d+:\d+) -> #0:0 \((?<codec>[^\s()]+) ")
         .expect("mapped stream regex")
 });
 static INPUT_VIDEO_STREAM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^  Stream #(?<stream>\d+:\d+)\S*: Video: [^\s,(]+ ?(?<profile>(?:\([^)]*\) ?)*), (?<format>[a-z][^\s,(]*)")
+    // Ferrofin's addition: `attrs`, the parenthesized range, colour and field
+    // order after the pixel format, such as `(tv, bt709, top first)`, read up
+    // to its first `)` (a swapped field order ends in a nested `(swapped)`).
+    Regex::new(r"^  Stream #(?<stream>\d+:\d+)\S*: Video: [^\s,(]+ ?(?<profile>(?:\([^)]*\) ?)*), (?<format>[a-z][^\s,(]*)(?:\((?<attrs>[^)]*)\))?")
         .expect("input video stream regex")
 });
 
@@ -324,9 +342,13 @@ pub(crate) fn parse_mapped_video_stream(raw: &str) -> Option<VideoStream> {
             in_block = text == "Stream mapping:";
             if let Some(input) = INPUT_VIDEO_STREAM.captures(text) {
                 let field = |name| input.name(name).map(|m| m.as_str().to_owned());
+                // ffmpeg names every field order but `progressive` "… first".
+                let interlaced = input
+                    .name("attrs")
+                    .is_some_and(|attrs| attrs.as_str().contains(" first"));
                 inputs.insert(
                     input["stream"].to_owned(),
-                    (field("format"), field("profile")),
+                    (field("format"), field("profile"), interlaced),
                 );
             }
             continue;
@@ -335,11 +357,13 @@ pub(crate) fn parse_mapped_video_stream(raw: &str) -> Option<VideoStream> {
             return None;
         }
         if let Some(mapped) = MAPPED_STREAM.captures(text) {
-            let (pixel_format, profile) = inputs.remove(&mapped["stream"]).unwrap_or_default();
+            let (pixel_format, profile, interlaced) =
+                inputs.remove(&mapped["stream"]).unwrap_or_default();
             return Some(VideoStream {
                 codec: mapped["codec"].to_owned(),
                 pixel_format,
                 profile,
+                interlaced,
             });
         }
     }
@@ -357,6 +381,7 @@ mod tests {
             codec: codec.to_owned(),
             pixel_format: pixel_format.map(str::to_owned),
             profile: None,
+            interlaced: false,
         }
     }
 
@@ -519,6 +544,62 @@ mod tests {
         assert_eq!(decodes_on_hardware(&encoding, stream.as_ref()), hardware);
     }
 
+    /// Ferrofin's addition: interlaced H.264 scans in software under
+    /// VideoToolbox, whose decoder garbles it, and only there. Stream lines as
+    /// jellyfin-ffmpeg 8.1.3 prints them for libx264 1080i and a PAFF
+    /// conformance stream.
+    #[rstest::rstest]
+    #[case(
+        "h264 (High), yuv420p(tv, bt709, progressive)",
+        HardwareAccelerationType::videotoolbox,
+        true
+    )]
+    #[case(
+        "h264 (High), yuv420p(tv, bt709/unknown/unknown, top coded first (swapped))",
+        HardwareAccelerationType::videotoolbox,
+        false
+    )]
+    #[case(
+        "h264 (High), yuv420p(tv, bottom coded first (swapped))",
+        HardwareAccelerationType::videotoolbox,
+        false
+    )]
+    #[case(
+        "h264 (Main), yuv420p(top first)",
+        HardwareAccelerationType::videotoolbox,
+        false
+    )]
+    #[case(
+        "h264 (Main), yuv420p(top first)",
+        HardwareAccelerationType::vaapi,
+        true
+    )]
+    #[case(
+        "hevc (Main), yuv420p(tv, top first)",
+        HardwareAccelerationType::videotoolbox,
+        true
+    )]
+    #[case("h264 (High), yuv420p", HardwareAccelerationType::videotoolbox, true)]
+    fn videotoolbox_scans_interlaced_h264_in_software(
+        #[case] description: &str,
+        #[case] accelerator: HardwareAccelerationType,
+        #[case] hardware: bool,
+    ) {
+        let encoding = EncodingOptions {
+            hardware_acceleration_type: accelerator,
+            hardware_decoding_codecs: vec!["h264".to_owned(), "hevc".to_owned()],
+            ..EncodingOptions::default()
+        };
+        let codec = &description[..4];
+        let stderr = format!(
+            "  Stream #0:0: Video: {description}, 1920x1080, 29.97 fps\n\
+             Stream mapping:\n  Stream #0:0 -> #0:0 ({codec} (native) -> rawvideo (native))\n"
+        );
+        let stream = parse_mapped_video_stream(&stderr);
+        assert!(stream.is_some(), "{stderr}");
+        assert_eq!(decodes_on_hardware(&encoding, stream.as_ref()), hardware);
+    }
+
     /// `DecodesOnHardware_RefusesTheProfilesJellyfinKeepsInSoftware`: these
     /// profiles stay in software whatever the pixel format, and the container
     /// tag after the profile does not hide it. Stream lines as jellyfin-ffmpeg
@@ -592,6 +673,7 @@ mod tests {
                 codec: "h264".to_owned(),
                 pixel_format: Some("yuv420p".to_owned()),
                 profile: Some("(High)".to_owned()),
+                interlaced: false,
             })
         );
     }
@@ -624,6 +706,7 @@ mod tests {
                 codec: "hevc".to_owned(),
                 pixel_format: Some("yuv420p10le".to_owned()),
                 profile: Some("(Main 10) (hvc1 / 0x31637668)".to_owned()),
+                interlaced: false,
             })
         );
     }

@@ -1898,10 +1898,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              are converted to BT.601 at the end of the graph, from the matrix they hold (BT.709 \
              when tone-mapped, else the probed colour space; a BT.601 or untagged source is not \
              converted), where upstream converts none (gl-1157): a Jellyfin bug, deliberately \
-             not ported. Measured on NVENC; the VAAPI and QSV downloads were measured with CPU \
-             scalers in their formats, not on Intel or AMD hardware, and VideoToolbox's nv12 \
-             download was not measured on Apple hardware. Frames for a hardware MJPEG encoder \
-             are not converted yet, as upstream's are not: open work (gl-1169).",
+             not ported. Measured on NVENC and on VideoToolbox's nv12 download (an M2 Pro); \
+             the VAAPI and QSV downloads were measured with CPU scalers in their formats, not \
+             on Intel or AMD hardware.",
+            "Frames for VideoToolbox's MJPEG encoder are converted to BT.601 on the GPU by a \
+             last scale_vt=color_matrix=bt470bg, from the matrix the frame holds, whenever the \
+             software path would convert, or in software when the Apple chain fell back to \
+             system memory. Upstream converts none, and mjpeg_videotoolbox writes the matrix \
+             it is handed into the BT.601 JPEG, up to 40/255 off on a BT.709 source and 30/255 \
+             on a tone-mapped HDR10 one (an M2 Pro): a Jellyfin bug, deliberately not ported \
+             (gl-1169). Frames for the VAAPI and QSV MJPEG encoders are not converted yet, as \
+             upstream's are not: open work (gl-1169), which needs that hardware to verify.",
             "A stream whose aspect ratio is 0:1 or does not parse keeps its stored height, \
              where upstream's height correction, which runs for every job, throws and the item \
              gets no trickplay. For 1:0, which upstream turns into a height of 0 that only a \
