@@ -115,9 +115,10 @@ tokio-tungstenite.workspace = true
 # reads the drawn pixels back.
 image.workspace = true
 
-# jemalloc's configure script cannot build under MSVC; main.rs cfg-gates the
-# allocator the same way, so Windows falls back to the system allocator.
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# jemalloc's configure script cannot build under MSVC, and its bundled config.sub
+# does not know illumos; main.rs cfg-gates the allocator the same way, so those
+# targets fall back to the system allocator.
+[target.'cfg(not(any(target_env = "msvc", target_os = "illumos")))'.dependencies]
 tikv-jemallocator.workspace = true
 
 # `bootstrap::disable_transparent_huge_pages`: the `prctl` opt-out.
