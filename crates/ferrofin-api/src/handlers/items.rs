@@ -142,8 +142,9 @@ async fn retain_visible_ids(
 }
 
 /// [`retain_visible_ids`], then a search's candidates joined to the ids it
-/// left ([`ProviderSearch::join_candidates`]): the provider already kept to
-/// what the user may see. `false` when the caller must answer an empty page.
+/// left ([`ProviderSearch::join_candidates`]): the provider keeps to the
+/// user's libraries, and [`ProviderSearch::page`] takes out the rest of what
+/// the user may not see. `false` when the caller must answer an empty page.
 async fn retain_visible_ids_and_candidates(
     state: &AppState,
     auth: &AuthorizationInfo,
@@ -839,7 +840,7 @@ pub(crate) async fn get_items(
     sort_items_by_request(&internal, &mut result.items);
     if let Some(search) = &search {
         return search
-            .page(&state, &internal, &options, result.items)
+            .page(&state, &auth, &internal, &options, result.items)
             .await
             .map(Json);
     }
@@ -1097,17 +1098,36 @@ impl ProviderSearch {
         );
     }
 
-    /// The answer: the rows ranked and paged ([`Self::rank_and_page`]), as
+    /// The answer: the rows the request's user may see (all of them for an API
+    /// key or no user), ranked and paged ([`Self::rank_and_page`]), as
     /// `_dtoService.GetBaseItemDtos(orderedItems, …)`, with the total and the
     /// request's start index.
+    ///
+    /// The candidates keep to the user's libraries, but with ids set the
+    /// repository's hidden-playlist rule does not run, so another user's private
+    /// playlist reaches these rows (gl-2223). Upstream counts it and drops it from
+    /// the page through `GetBaseItemDtos`' `IsVisible`; here it leaves before the
+    /// count, as a listing for a user who is not an administrator leaves it out
+    /// (gl-831). An API key is exempt, as for ids.
     async fn page(
         &self,
         state: &AppState,
+        auth: &AuthorizationInfo,
         internal: &InternalItemsQuery,
         options: &DtoOptions,
         items: Vec<BaseItemEntity>,
     ) -> Result<QueryResult<BaseItemDto>, ApiError> {
+        let items = match internal.user.as_deref().filter(|_| !auth.is_api_key) {
+            Some(user) => {
+                state
+                    .library
+                    .filter_visible_items_standalone(items, user)
+                    .await?
+            }
+            None => items,
+        };
         let (total, page) = self.rank_and_page(items);
+        // No second pass: visibility was applied above, or the caller is exempt.
         let dtos = state
             .dto
             .get_base_item_dtos(&page, options, internal.user.as_deref(), None, true)

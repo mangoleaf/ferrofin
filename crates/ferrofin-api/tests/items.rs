@@ -330,6 +330,8 @@ struct OkLibrary {
     last_query: Arc<std::sync::Mutex<Option<InternalItemsQuery>>>,
     /// Every id a caller names is one they may not open.
     no_visible_ids: bool,
+    /// The ids a caller may not open, when `no_visible_ids` is not set.
+    hidden_ids: Vec<Uuid>,
     /// Every `delete_item` call: the id and whether its files were asked to go
     /// (`DeleteOptions::delete_file_location`).
     deleted: Arc<std::sync::Mutex<Vec<(Uuid, bool)>>>,
@@ -415,7 +417,10 @@ impl LibraryManager for OkLibrary {
         Ok(if self.no_visible_ids {
             Vec::new()
         } else {
-            ids.to_vec()
+            ids.iter()
+                .copied()
+                .filter(|id| !self.hidden_ids.contains(id))
+                .collect()
         })
     }
     async fn is_item_visible_standalone(
@@ -2833,7 +2838,7 @@ const SEARCHED: [Uuid; 5] = [
 /// names on the page, the repository's query and the providers'.
 async fn search_with_candidates(
     params: String,
-    no_visible_ids: bool,
+    hidden_ids: &[Uuid],
 ) -> (
     serde_json::Value,
     Vec<String>,
@@ -2848,7 +2853,7 @@ async fn search_with_candidates(
     };
     let library = OkLibrary {
         item_id: earth,
-        no_visible_ids,
+        hidden_ids: hidden_ids.to_vec(),
         // The repository's own order, which the score sort replaces.
         rows: vec![
             row(middle, "Middle Earth"),
@@ -2917,7 +2922,7 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
 
     let (body, names, query, asked) = answer(
         format!("&includeItemTypes=Movie&limit=2&startIndex=1&ids={requested}"),
-        false,
+        &[],
     )
     .await;
     assert_eq!(names, ["Earthbound", "Earthsea"]);
@@ -2936,7 +2941,7 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
     assert_eq!(query.search_term, None);
     assert_eq!((query.limit, query.start_index), (None, None));
 
-    let (body, names, query, asked) = answer(String::new(), false).await;
+    let (body, names, query, asked) = answer(String::new(), &[]).await;
     assert_eq!(
         names,
         [
@@ -2953,14 +2958,21 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
     assert_eq!(asked.limit, None, "the providers' default");
     assert_eq!(query.item_ids, [earth, earthbound, middle, earthsea]);
 
-    let (_, _, query, _) = answer(format!("&ids={requested}"), true).await;
+    let (_, _, query, _) = answer(format!("&ids={requested}"), &[requested]).await;
     assert_eq!(
         query.item_ids,
         [earth, earthbound, middle, earthsea],
         "an id the caller may not open is dropped, and the candidates stand"
     );
+    let (body, names, _, _) = answer(String::new(), &[earthsea]).await;
+    assert_eq!(
+        names,
+        ["Earth", "Earthbound", "Middle Earth", "Requested"],
+        "a row the caller may not open leaves before the count (gl-2223)"
+    );
+    assert_eq!(body["TotalRecordCount"], 4, "{body}");
 
-    let (body, names, _, asked) = answer("&limit=-1".to_owned(), false).await;
+    let (body, names, _, asked) = answer("&limit=-1".to_owned(), &[]).await;
     assert!(names.is_empty(), "Take(-1) takes nothing: {body}");
     assert_eq!(body["TotalRecordCount"], 5);
     assert_eq!(asked.limit, Some(-3));

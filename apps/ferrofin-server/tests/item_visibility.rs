@@ -2760,6 +2760,41 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
     names.sort_unstable();
     assert_eq!(names, ["Admin open", "Admin shared"], "{hints}");
 
+    // jellyfin-web's search is `GET /Items` with a term: rows the user may not
+    // see leave before the count (gl-2223), an administrator's too, whose rows
+    // keep upstream's `IsVisible` pass, which has no administrator arm. An API
+    // key is exempt, even when it names the viewer, as for ids.
+    let key = only_api_key(&f).await;
+    for (token, scope, term, expected) in [
+        (&f.viewer, "", "Admin", &["Admin open", "Admin shared"][..]),
+        (&f.viewer, "", "Viewer", &["Viewer own"][..]),
+        (
+            &f.admin,
+            "",
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+        (&f.admin, "", "Viewer", &[][..]),
+        (
+            &key,
+            viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+    ] {
+        let uri =
+            format!("/Items?{scope}&recursive=true&searchTerm={term}&enableTotalRecordCount=true");
+        let (status, found) = call(&f.router, "GET", &uri, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+        assert_eq!(playlist_names(&found), expected, "{uri}");
+        assert_eq!(
+            found["Items"].as_array().unwrap().len(),
+            expected.len(),
+            "{found}"
+        );
+        assert_eq!(found["TotalRecordCount"], expected.len(), "{uri}: {found}");
+    }
+
     // Suggestions: `SuggestionsController` passes no skip, and the total stays
     // right because the rows never reach the page.
     for filter in ["", "&type=Playlist"] {

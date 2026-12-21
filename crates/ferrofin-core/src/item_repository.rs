@@ -3468,7 +3468,8 @@ async fn scope_to_user_libraries_prepared(
 
 /// Whether `filter`'s rows can hold a playlist its user may not see, and no one
 /// else checks: a query limited to kinds or leaves that leave `Playlist` out pays
-/// nothing. Named ids stop at their own check (`retain_visible_ids`), and a plain
+/// nothing. Named ids stop at their own check (`retain_visible_ids`), a search's
+/// candidates at `ProviderSearch::page` (gl-2223), and a plain
 /// folder's direct children at `Folder.GetChildren`'s.
 ///
 /// TODO(gl-1127): box sets `BoxSet.IsVisible` hides are still listed.

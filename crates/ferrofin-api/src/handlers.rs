@@ -2450,6 +2450,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
                    runs through filter_visible_items before its one projection; \
+                   handlers/items.rs ProviderSearch::page, which runs \
+                   filter_visible_items_standalone over a GET /Items search's rows before ranking \
+                   them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
+                   user)); \
                    handlers/live_tv.rs query_programs_inner \
                    (LiveTvController.GetLiveTvPrograms, GetPrograms)",
         date: "2026-11-01",
@@ -2462,8 +2466,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
-             one of these routes. Jellyfin bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
-             hidden by BoxSet.IsVisible are still listed, as upstream.",
+             one of these routes, except the total of a GET /Items search (below). Jellyfin bug not ported (owner decision 2026-10-31, gl-831). TODO(gl-1127): box sets \
+             hidden by BoxSet.IsVisible are still listed, as upstream, except by a GET /Items \
+             search (below).",
+            "A GET /Items search with a user (not an API key) leaves out the rows that fail \
+             IsVisibleStandalone (another user's private playlist, a playlist or box set the \
+             user may not see, a row whose parent or library the user may not open) before it \
+             ranks, counts and pages them. Upstream counts every row and only its page drops \
+             the ones that fail IsVisible, which is less strict, as for ids below, and has no \
+             administrator arm: for an administrator the rows match and the total differs. \
+             Jellyfin bug not ported (gl-831, gl-2223).",
             "A request naming an item as its scope (parentId, ids, seriesId, appearsInItemId) \
              stops at the libraries the user may open, on every route that takes one: a \
              library or view must pass IsVisible and anything else IsVisibleStandalone, or \
