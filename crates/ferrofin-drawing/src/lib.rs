@@ -5,6 +5,7 @@
 //! `fast_image_resize`, libwebp for writing WebP and libjpeg-turbo, Skia's own
 //! JPEG codec, for reading and writing JPEG; no native Skia.
 
+mod blur_hash;
 pub mod error;
 pub mod image_encoder;
 pub mod limits;

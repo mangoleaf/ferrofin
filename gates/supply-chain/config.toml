@@ -152,7 +152,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.blurhash]]
 version = "0.2.3"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.brotli]]
 version = "9.1.1"
