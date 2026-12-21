@@ -783,8 +783,10 @@ pub trait IntroSkipperStore: Send + Sync {
     /// record of the mode, together, so the next pass detects them again
     /// (12.0's `DeleteSegmentsByModeAsync`). The mode's
     /// tombstones go too with `erase_tombstones`; kept, they go on refusing
-    /// what a user deleted. User-provided segments stay; the items that keep
-    /// one of `mode`, which settles the mode for them.
+    /// what a user deleted. An item holding a row of `mode` derived from the
+    /// credits, a tombstone too, loses its Credits record as well: only the
+    /// credits pass makes that row again. User-provided segments stay; the
+    /// items that keep one of `mode`, which settles the mode for them.
     async fn delete_mode(
         &self,
         mode: AnalysisMode,
@@ -1629,6 +1631,15 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
             .filter(|s| s.mode == mode)
             .map(|s| s.item_id)
             .collect();
+        // Only the credits pass makes a derived row again, so its items'
+        // Credits reopen too, a kept tombstone's included.
+        let derived: Vec<Uuid> = memory
+            .segments
+            .iter()
+            .chain(&memory.tombstones)
+            .filter(|s| s.mode == mode && s.source == SegmentSource::CreditsDerived)
+            .map(|s| s.item_id)
+            .collect();
         memory.enqueue(held);
         memory
             .segments
@@ -1636,7 +1647,9 @@ impl IntroSkipperStore for InMemoryIntroSkipperStore {
         if erase_tombstones {
             memory.tombstones.retain(|t| t.mode != mode);
         }
-        memory.records.retain(|(_, of), _| *of != mode);
+        memory.records.retain(|(id, of), _| {
+            *of != mode && (*of != AnalysisMode::Credits || !derived.contains(id))
+        });
         let mut kept: Vec<Uuid> = memory
             .segments
             .iter()
