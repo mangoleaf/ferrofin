@@ -10,17 +10,18 @@
 #              is stopped. Checks: ready; boot log (generation, migrations, no ERROR); the scan completes;
 #              the usage stage; a clean stop.
 #   Export     `ferrofin-server export-jellyfin` from IMAGE, in a container of its own, writes what
-#              Ferrofin left into the copy Jellyfin boots on (stage_export.sh). Checks: it completes; every
-#              path the exported database stores resolves in it, in the layout of Jellyfin's image, and
+#              Ferrofin left into the copy Jellyfin boots on (stage_export.sh), for the layout the route returns
+#              to (routes.sh), and its configuration moves out of it where that layout keeps it apart. Checks: it
+#              completes; every path the exported database stores resolves in it, in that layout, and
 #              none lies under the directory Ferrofin ran at (checks_paths.py stored); its database has
 #              Jellyfin's schema and nothing of Ferrofin's, and its loss report names every table of
 #              Ferrofin's that held rows, with its count (checks_db.py export).
 #   Jellyfin   the Jellyfin release UPSTREAM_TAG names (jellyfin/jellyfin:<minor>, or --jellyfin-image)
-#              boots on the export (stage_jellyfin.sh). Checks: ready within ROUNDTRIP_READY_TIMEOUT; every
-#              migration it began finished (a failure names the migration and its SQLite error); it ran the
-#              code migrations its own first start on the route's source ran (routes.sh), but those the export
-#              records as applied, and no schema migration; no ERR or FTL entry outside checks_boot.py's
-#              allowlist up to its startup tasks; a full metadata refresh of every playlist completes
+#              boots on the export, in the layout the route returns to (stage_jellyfin.sh). Checks: ready within
+#              ROUNDTRIP_READY_TIMEOUT; every migration it began finished (a failure names the migration and its
+#              SQLite error); it ran the code migrations its own first start on the route's source ran (routes.sh),
+#              but those the export records as applied, and no schema migration; no ERR or FTL entry outside
+#              checks_boot.py's allowlist up to its startup tasks; a full metadata refresh of every playlist completes
 #              (api.py refresh-playlists), then its answers equal Ferrofin's (adoption_normalise: ids, image
 #              sizes and the probes that differ by design left out), so everything answers.py captures came
 #              back: users and their logins, watch state, devices, API keys, settings, libraries, playlists
@@ -36,12 +37,12 @@
 #              window (its start, the gate's requests, its scan, the rest until its stop, its second start, the
 #              full refresh), and every row a window added, removed or changed must be explained by an entry
 #              of allowlist.py (checks_db.py rows, rows-<window>.txt), which run.sh checks first.
-# Each route is a record in routes.sh: its fixture, the directories Ferrofin runs in, the media tree it mounts
-# and its kind (a scale route's time and size are recorded on its line, not gated). One PASS/FAIL line per
-# route listed (a missing fixture is a FAIL line too, never a skip), then how many passed; the exit status is
-# 1 if any failed, 2 if the run was refused (an unknown route in --only, or no route to run). Every check's verdict goes to WORK/results.jsonl
-# as it runs, and WORK/report.html and WORK/result.json (the gates' envelope, gates/result.py, which a
-# gates/run session reads) are built from it however the run ends (report.py). A failed route keeps its
+# Each route is a record in routes.sh: its fixture, the directories Ferrofin runs in, the media tree it mounts, its
+# kind (a scale route's time and size are recorded on its line, not gated) and the layout Jellyfin returns to. One
+# PASS/FAIL line per route listed (a missing fixture is a FAIL line too, never a skip), then how many passed; the exit
+# status is 1 if any failed, 2 if the run was refused (an unknown route in --only, or no route to run). Every check's
+# verdict goes to WORK/results.jsonl as it runs, and WORK/report.html and WORK/result.json (the gates' envelope,
+# gates/result.py, which a gates/run session reads) are built from it however the run ends (report.py). A failed route keeps its
 # copies and its database snapshots under WORK; a passed one keeps only its logs, answers and row diffs. The
 # stages are stage_ferrofin.sh, stage_export.sh and stage_jellyfin.sh.
 #
@@ -105,10 +106,11 @@ for want in "${WANTED[@]}"; do
 done
 SELECTED=()
 for spec in "${ROUNDTRIP_ROUTES[@]}"; do   # the fields routes.sh describes
-  IFS='|' read -r route _ _ _ ran_at config_at kind <<<"$spec"
+  IFS='|' read -r route _ _ _ ran_at config_at kind returns <<<"$spec"
   [[ $ran_at == /?* ]] || die "route $route in routes.sh names no absolute data directory for Ferrofin"
   [[ $config_at == - || $config_at == /?* ]] || die "route $route in routes.sh names a configuration directory that is neither - nor absolute"
   [[ $kind =~ ^(path|messy|scale|native)$ ]] || die "route $route in routes.sh is of kind '$kind', not path, messy, scale or native"
+  [[ $returns =~ ^(docker|debian)$ ]] || die "route $route in routes.sh returns Jellyfin to '$returns', not docker or debian"
   [ -z "$ONLY" ] || [[ ",$ONLY," == *",$route,"* ]] && SELECTED+=("$spec")
 done
 (( ${#SELECTED[@]} )) || die "no route to run: routes.sh lists none"
@@ -190,13 +192,28 @@ reasons() { local out; out=$("$@" 2>&1) || printf '%s\n' "${out:-$1 failed}"; }
 timed() { local from=$SECONDS rc=0; "$@" || rc=$?; took+=("$((SECONDS - from)) s"); return "$rc"; }
 failed=0 passed=0
 for spec in "${SELECTED[@]}"; do
-  IFS='|' read -r route fixture generation first_start ran_at config_at kind <<<"$spec"
+  IFS='|' read -r route fixture generation first_start ran_at config_at kind returns <<<"$spec"
   dst=$WORK/$route
   case $kind in path|native) media=media;; *) media=media-$kind;; esac
   MEDIA=(-v "$FIXTURES/$media:/media:ro")
   # where Ferrofin runs, for its server and its export: the data directory, and the configuration apart from it
   SERVER_DIRS=(-e FERROFIN_DATA_DIR="$ran_at" -v "$dst/ferrofin:$ran_at")
   [ "$config_at" = - ] || SERVER_DIRS+=(-e FERROFIN_CONFIG_DIR="$config_at" -v "$dst/ferrofin-config:$config_at")
+  # where Jellyfin finds the export, for its starts and the export's path checks: its image's /config, or the
+  # package's four directories with the configuration apart, moved out of the export by the export stage (never
+  # mounted inside the program data, where a path the export left under its config/ would still resolve)
+  jellyfin_config=$dst/jellyfin/config
+  JELLYFIN_AT=()
+  JELLYFIN_DIRS=(-v "$dst/jellyfin:/config" -v "$dst/jellyfin-cache:/cache")
+  if [ "$returns" = debian ]; then
+    jellyfin_config=$dst/jellyfin-config
+    JELLYFIN_AT=(--at "$RT_DEBIAN_DATA" --config-at "$RT_DEBIAN_CONFIG" "$jellyfin_config")
+    JELLYFIN_DIRS=(-v "$dst/jellyfin:$RT_DEBIAN_DATA" -v "$jellyfin_config:$RT_DEBIAN_CONFIG"
+      -v "$dst/jellyfin-cache:$RT_DEBIAN_CACHE" -v "$dst/jellyfin-log:$RT_DEBIAN_LOG"
+      -e JELLYFIN_DATA_DIR="$RT_DEBIAN_DATA" -e JELLYFIN_CONFIG_DIR="$RT_DEBIAN_CONFIG"
+      -e JELLYFIN_CACHE_DIR="$RT_DEBIAN_CACHE" -e JELLYFIN_LOG_DIR="$RT_DEBIAN_LOG"
+      -e XDG_CACHE_HOME="$RT_DEBIAN_CACHE")   # the image points it at /cache, as the adoption gate's Debian fixture
+  fi
   for needed in "$fixture" "$first_start.server.log" "$media"; do
     [ "$needed" != - ] && [ ! -e "$FIXTURES/$needed" ] || continue   # "-": the native route's source is built here
     printf '%-5s %-14s %s\n' FAIL "$route" "fixture $needed missing: build the fixtures again into a new directory (gates/adoption/build-fixtures.sh)"
@@ -209,7 +226,7 @@ for spec in "${SELECTED[@]}"; do
     [ "$kind" != scale ] || size=$(du -sh "$dst/jellyfin" 2>/dev/null | cut -f1)   # as written, before Jellyfin's start
     [ "$kind" != native ] || drift_stage   # the history as the export wrote it, before Jellyfin opens it
     # Jellyfin serves on the port the export carried over from Ferrofin's settings
-    RT_HTTP_PORT=$(rt_http_port "$dst/jellyfin/config/network.xml") timed jellyfin_stage
+    RT_HTTP_PORT=$(rt_http_port "$jellyfin_config/network.xml") timed jellyfin_stage
   fi
   verdict=PASS; [ "${#why[@]}" = 0 ] || { verdict=FAIL; failed=1; }
   detail=$(printf '%s; ' "${why[@]}"); detail=${detail%; }
@@ -221,7 +238,8 @@ for spec in "${SELECTED[@]}"; do
   [ "$verdict" = FAIL ] || passed=$((passed + 1))
   # a passed route keeps its logs, answers and row diffs; its copies and snapshots go (a failed one keeps them to
   # look into, and to run checks_db.py rows on again with another allowlist)
-  [ "$verdict" = FAIL ] || rm -rf -- "${dst:?}/ferrofin" "${dst:?}/ferrofin-config" "${dst:?}/ferrofin-cache" "${dst:?}/jellyfin" "${dst:?}/jellyfin-cache" "${dst:?}/db"
+  [ "$verdict" = FAIL ] || rm -rf -- "${dst:?}/ferrofin" "${dst:?}/ferrofin-config" "${dst:?}/ferrofin-cache" "${dst:?}/jellyfin" \
+    "${dst:?}/jellyfin-config" "${dst:?}/jellyfin-cache" "${dst:?}/jellyfin-log" "${dst:?}/db"
 done
 echo "roundtrip: $passed of ${#SELECTED[@]} route(s) passed"
 exit "$failed"

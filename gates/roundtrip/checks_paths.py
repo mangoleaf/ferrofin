@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """The stored paths of a round trip's export, and its libraries once Jellyfin has scanned it (stdlib only).
 
-    checks_paths.py stored --db FILE --out DIR --media DIR [--source DIR]... [--ran DIR COPY]... [--before FILE]
+    checks_paths.py stored --db FILE --out DIR [--at DIR] [--config-at DIR COPY] --media DIR [--source DIR]...
+                           [--ran DIR COPY]... [--before FILE]
         on the exported database, before Jellyfin boots on it: every path it stores under Jellyfin's
-        directories resolves in the export, where DIR (--out) is Jellyfin's /config, a token path through the
-        directory Jellyfin expands it to, a media path under the media mount (--media is /media), and no path
+        directories resolves in the export, in the layout Jellyfin returns to: --out is the program data Jellyfin
+        reads at --at (its image's /config by default), and with --config-at, COPY its configuration, read at DIR
+        apart from the program data (the Debian package's /etc/jellyfin; by default the program data's config/);
+        a token path through the directory Jellyfin expands it to, under the program data; a media path under
+        the media mount (--media is /media); and no path
         lies under a directory of the source (each --source, and both of each --ran: where the server ran, as
         its rows named it, and the copy that holds it; the first --ran its data directory, a second its
         configuration directory), in a path column or as a string value of an item's Data (a library's
@@ -34,7 +38,8 @@ PATH_COLUMNS = (("BaseItems", "Path"), ("BaseItemImageInfos", "Path"), ("Chapter
 #: The Jellyfin JSON columns whose string values can hold such a path (the export's own list): free text is in
 #: columns of its own.
 JSON_PATH_COLUMNS = (("BaseItems", "Data"),)
-#: Where Jellyfin's docker image reads its program data, and the tokens it expands below it.
+#: Where Jellyfin's docker image reads its program data (the default --at), and the tokens Jellyfin expands below
+#: its program data.
 CONFIG = "/config"
 TOKENS = {"%AppDataPath%": "data", "%MetadataPath%": "metadata"}
 MEDIA = "/media"
@@ -65,7 +70,9 @@ def place(path, roots, media):
     """Where `path` is on the host: a Path; OUTSIDE for an absolute path elsewhere, which the server's container
     never has (whatever the host holds there); or None when it names no file at all (a URL, a relative name:
     nothing to check). `roots` is [(a directory the server saw, where it is on the host)], the tokens expanding
-    under the first: [(/config, the export)] for Jellyfin's docker image."""
+    under the first: [(/config, the export)] for Jellyfin's docker image; [(/var/lib/jellyfin, the export),
+    (/etc/jellyfin, its configuration moved out)] for the Debian package's layout, where nothing under the
+    program data's config/ resolves once the configuration has moved."""
     for token, under in TOKENS.items():
         if path == token or path.startswith(token + "/"):
             return Path(roots[0][1], under, path[len(token):].lstrip("/"))
@@ -102,22 +109,26 @@ def fileless(before, table, column, media, ran):
     return out
 
 
-def source_forms(value, ran):
+def source_forms(value, ran, targets=(CONFIG, CONFIG + "/config")):
     """`value` as the source may have stored it: as it is, or before the export moved its directory onto
-    Jellyfin's, the first of `ran` (the data directory) onto /config, a second (the configuration) onto
-    /config/config."""
+    Jellyfin's `targets` (its program data and its configuration directory), the first of `ran` (the data
+    directory) onto the first, a second (the configuration) onto the second: /config and /config/config in
+    Jellyfin's image."""
     forms = {value}
-    for (directory, _), target in zip(ran, (CONFIG, CONFIG + "/config")):
+    for (directory, _), target in zip(ran, targets):
         if value.startswith(target + "/"):
             forms.add(directory.rstrip("/") + value[len(target):])
     return forms
 
 
-def stored(db, out, media, sources, before=None, ran=()):
-    """The problems of `stored` mode. A database with Jellyfin's items table and not one path in it checks
-    nothing, which is a problem, not a pass. With `before`, the source's database, a path missing from the export
-    that the same column of the source stored, in one of its `source_forms`, without a file (`fileless`) is left
-    out."""
+def stored(db, out, media, sources, before=None, ran=(), at=CONFIG, config_at=None):
+    """The problems of `stored` mode, the export `out` read by Jellyfin at `at`, and its configuration, when
+    `config_at` (directory, copy) names it apart, at that directory. A database with Jellyfin's items table and not
+    one path in it checks nothing, which is a problem, not a pass. With `before`, the source's database, a path
+    missing from the export that the same column of the source stored, in one of its `source_forms`, without a
+    file (`fileless`) is left out."""
+    roots = [(at, out), *([tuple(config_at)] if config_at else [])]
+    targets = (at, config_at[0] if config_at else at.rstrip("/") + "/config")
     if before and not ran:
         raise ValueError("the source's database needs the directories that place its paths (ran)")
     problems = []
@@ -135,12 +146,12 @@ def stored(db, out, media, sources, before=None, ran=()):
                             + ", ".join(under[:EXAMPLES]))
         missing = []
         for value in values:
-            where = place(value, [(CONFIG, out)], media)
+            where = place(value, roots, media)
             if where is OUTSIDE or (where is not None and not where.exists()):
                 missing.append(value)
         if missing and before:
             without_file = fileless(before, table, column, media, ran)
-            missing = [value for value in missing if not source_forms(value, ran) & without_file]
+            missing = [value for value in missing if not source_forms(value, ran, targets) & without_file]
         if missing:
             problems.append(f"{table}.{column}: {len(missing)} of {len(values)} path(s) not in the export, first: "
                             + ", ".join(missing[:EXAMPLES]))
@@ -193,6 +204,8 @@ def main(argv=None):
     paths = modes.add_parser("stored")
     paths.add_argument("--db", required=True)
     paths.add_argument("--out", required=True)
+    paths.add_argument("--at", default=CONFIG)
+    paths.add_argument("--config-at", nargs=2, metavar=("DIR", "COPY"))
     paths.add_argument("--media", required=True)
     paths.add_argument("--source", action="append", default=[])
     paths.add_argument("--before")
@@ -206,8 +219,10 @@ def main(argv=None):
     try:
         if args.mode == "stored":
             sources = args.source + [directory for pair in args.ran for directory in pair]
-            problems = stored(args.db, args.out, args.media, [s for s in sources if s.rstrip("/") != CONFIG],
-                              args.before, [tuple(pair) for pair in args.ran])
+            # a directory Jellyfin reads too is no source's alone: a path under it is where it belongs
+            jellyfin = {directory.rstrip("/") for directory in [args.at, *(args.config_at or [])[:1]]}
+            problems = stored(args.db, args.out, args.media, [s for s in sources if s.rstrip("/") not in jellyfin],
+                              args.before, [tuple(pair) for pair in args.ran], args.at, args.config_at)
         else:
             problems = libraries(args.before, args.after)
     except (OSError, sqlite3.Error) as error:
