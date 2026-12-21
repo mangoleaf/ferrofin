@@ -785,6 +785,18 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        // Only the credits pass makes a derived row again, so its items'
+        // Credits reopen too, a kept tombstone's included.
+        let derived: Option<String> = sqlx::query_scalar(
+            r#"SELECT json_group_array(DISTINCT "ItemId") FROM (
+                   SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "Source" = ?2
+                   UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1 AND "Source" = ?2)"#,
+        )
+        .bind(mode.value())
+        .bind(SegmentSource::CreditsDerived.value())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
         sqlx::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "IsUserProvided" = 0"#,
@@ -805,6 +817,8 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        let derived = derived.as_deref().unwrap_or("[]");
+        clear_records(&mut tx, derived, Some(AnalysisMode::Credits)).await?;
         let kept: Vec<(String,)> = sqlx::query_as(
             r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#,
         )
@@ -3025,6 +3039,60 @@ mod tests {
     async fn derived_previews_follow_their_credits() {
         derived_preview_rules(&FerrofinIntroSkipperStore::new(test_db().await)).await;
         derived_preview_rules(
+            &ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default(),
+        )
+        .await;
+    }
+
+    /// `DeleteSegmentsByModeAsync_ReopensCreditsForPreservedCreditsDerivedRows`
+    /// on `store`, with an active derived preview beside the tombstoned one:
+    /// erasing Preview reopens the Credits of the episodes whose preview came
+    /// from the credits, a kept tombstone's too, since only the credits pass
+    /// makes those rows again. An episode with a chapter preview keeps its
+    /// Credits record.
+    async fn erasing_derived_previews(store: &dyn IntroSkipperStore) {
+        use AnalysisMode::{Credits, Preview};
+        let (one, two, three) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let all = [one, two, three];
+        for (item, source) in [
+            (1, SegmentSource::CreditsDerived),
+            (2, SegmentSource::CreditsDerived),
+            (3, SegmentSource::Chapter),
+        ] {
+            let preview = StoredSegment {
+                source,
+                config_hash: "credits-hash".to_owned(),
+                ..seg(item, Preview, 10.0, 20.0, false)
+            };
+            assert!(store.update_timestamp(preview).await.unwrap());
+        }
+        assert_eq!(store.delete_timestamp(two, Preview, None).await.unwrap(), 1);
+        let recorded: Vec<(Uuid, Option<i64>)> = all.iter().map(|id| (*id, None)).collect();
+        for mode in [Credits, Preview] {
+            store
+                .mark_analyzed(mode, &recorded, "credits-hash", "K")
+                .await
+                .unwrap();
+        }
+
+        store.delete_mode(Preview, false).await.unwrap();
+
+        let mut left: Vec<(Uuid, AnalysisMode)> =
+            records_of(store, &all).await.into_keys().collect();
+        left.sort_unstable_by_key(|(id, mode)| (*id, mode.value()));
+        assert_eq!(left, [(three, Credits)]);
+        // The kept tombstone goes on refusing its range.
+        let again = StoredSegment {
+            source: SegmentSource::CreditsDerived,
+            ..seg(2, Preview, 10.0, 20.0, false)
+        };
+        assert!(!store.update_timestamp(again).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn erasing_preview_reopens_the_credits_it_came_from() {
+        erasing_derived_previews(&FerrofinIntroSkipperStore::new(test_db().await)).await;
+        erasing_derived_previews(
             &ferrofin_traits::intro_skipper::InMemoryIntroSkipperStore::default(),
         )
         .await;
