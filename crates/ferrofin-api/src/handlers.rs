@@ -4685,10 +4685,6 @@ const ITEM_ID_ERROR_BODIES: &str = "The 400 (a nil or malformed item id) and 404
 macro_rules! external_id_info_divergences {
     ($($own:expr),* $(,)?) => {
         &[
-            "An AudioBook lists no external ids; upstream's MusicBrainz (AlbumArtist, Album, \
-             OtherArtist, Recording, ReleaseGroup, Track) and TheAudioDb (Album, OtherArtist) ids \
-             support any Audio, which an AudioBook is, so 12.4 lists for an audiobook the eight \
-             fields it lists for a song (measured). Fix path: gl-2200.",
             "A Live TV programme that is a movie lists no external ids; ImdbExternalId and \
              TmdbMovieExternalId support a LiveTvProgram whose IsMovie is set. Fix path: \
              gl-1737.",
@@ -10807,9 +10803,9 @@ pub const VERIFIED: &[Verified] = &[
                MarkPlayed(user, datePlayed, resetPosition: true): container_members and \
                mark_container for a Folder (Folder.MarkPlayed, container_dto for \
                GetUserDataDto), else mark_item_played (BaseItem.MarkPlayed: mark_row_played, \
-               notify_saved with TogglePlayed, Video.PropagatePlayedState, then saved_dto: \
-               GetUserDataDto's fill_user_data_dto_values read after the propagation, as \
-               UpdatePlayedStatus reads it)); then \
+               notify_saved with TogglePlayed, Video.PropagatePlayedState, then read_dto: \
+               GetUserDataDto read again after the propagation, as UpdatePlayedStatus reads \
+               it)); then \
                additional_user_ids (session_ctx.rs current_session for RequestHelpers.GetSession's \
                LogSessionActivity; each AdditionalUsers entry's GetUserById, a 404 when gone) and \
                mark_played for each",
@@ -10834,7 +10830,7 @@ pub const VERIFIED: &[Verified] = &[
                mark_unplayed (UpdatePlayedStatus → MarkUnplayed(user): mark_container for a \
                Folder (Folder.MarkUnplayed), else mark_item_unplayed (BaseItem.MarkUnplayed: \
                mark_row_unplayed for ResetPlayedState, notify_saved with TogglePlayed, \
-               Video.PropagatePlayedState(user, false, true), then saved_dto, as POST)); then \
+               Video.PropagatePlayedState(user, false, true), then read_dto, as POST)); then \
                additional_user_ids and \
                mark_unplayed for each, as POST",
         date: "2026-12-20",
@@ -11277,7 +11273,8 @@ pub const VERIFIED: &[Verified] = &[
                caller cannot see a 404) → ferrofin-providers provider_manager.rs \
                get_external_id_infos (the item's kind from its stored Type) → external_ids.rs \
                external_id_infos (EXTERNAL_IDS: v12.4's 25 IExternalId classes, each \
-               Supports(item) as a kind list; ProviderManager's OrderBy(ProviderName) through \
+               Supports(item) as a kind list, is_kind taking an AudioBook as the Audio it is, so \
+               it lists a song's eight ids; ProviderManager's OrderBy(ProviderName) through \
                compare_provider_names, stable, so the MusicBrainz and TheAudioDb entries keep the \
                export order measured on 12.4)",
         date: "2026-12-20",
