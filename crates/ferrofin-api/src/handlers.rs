@@ -4487,21 +4487,6 @@ const USER_ITEM_DATA_ERROR_BODIES: &str = "The 400 (no effective user, an API ke
      JSON string) and 404 (user or item; upstream's NotFound() ProblemDetails) bodies are \
      Ferrofin's error shape, not upstream's. Fix path: gl-666.";
 
-/// Whose session the two `/UserPlayedItems/{itemId}` rows log and whose guests they mark.
-const USER_PLAYED_ITEMS_SESSION: &str = "The session whose AdditionalUsers are marked too is \
-     the caller's own, read after the requested user's mark; upstream's RequestHelpers.GetSession \
-     runs first with the requested userId, so an administrator or API key naming another user \
-     gets a session keyed by that user on the caller's device (listed by GET /Sessions, with \
-     SessionStarted's \"is online\" activity entry and that user's LastActivityDate set, \
-     measured on 12.4) and marks only that session's guests, where here the caller's own guests \
-     are marked as well. Fix path: gl-2211.";
-
-/// How the two `/UserPlayedItems/{itemId}` rows treat a guest that no longer exists.
-const USER_PLAYED_ITEMS_GUEST_ORDER: &str = "Every additional user is looked up before any of \
-     them is marked, so one that no longer exists answers 404 with none of them marked; \
-     upstream marks them in turn and stops at the missing one, leaving those before it marked. \
-     Fix path: gl-2211.";
-
 /// The error bodies of the two `/UserPlayedItems/{itemId}` rows.
 const USER_PLAYED_ITEMS_ERROR_BODIES: &str = "The 400 (no effective user, an API key naming \
      no userId, or a nil itemId; upstream's text/plain), 403 (another user's userId without the \
@@ -10846,28 +10831,25 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/playstate.rs mark_played_item (RequireAuth for the controller's \
                [Authorize]; MarkPlayedQuery, datePlayed through query_date_time.rs \
                deserialize_optional_legacy_date_time (LegacyDateTimeModelBinder: exactly \
-               yyyyMMddHHmmss as UTC, else DateTimeModelBinder's rules, blank as null); \
-               resolve_user (GetUserId, GetUserById), no AssertCanUpdateUser, as upstream; \
-               assert_item_exists: reject_nil_item_id and GetItemById<BaseItem>(itemId, user)'s \
-               404) → ferrofin-core user_data_manager.rs mark_played (UpdatePlayedStatus → \
+               yyyyMMddHHmmss as UTC, else DateTimeModelBinder's rules, blank as null), \
+               declared single-valued (query.rs SINGLE_VALUED: a repeated key binds null, the \
+               binder's Values.Count == 1); resolve_user (GetUserId, GetUserById), no \
+               AssertCanUpdateUser, as upstream; assert_item_exists: reject_nil_item_id and \
+               GetItemById<BaseItem>(itemId, user)'s 404) → update_played_status (session_ctx.rs \
+               user_session for RequestHelpers.GetSession(…, userId), after the item check and \
+               before any mark: \
+               LogSessionActivity with the request's client and device and the requested user, \
+               so a caller acting for another user opens that user's session on its device) → \
+               ferrofin-core user_data_manager.rs mark_played (UpdatePlayedStatus → \
                MarkPlayed(user, datePlayed, resetPosition: true): container_members and \
                mark_container for a Folder (Folder.MarkPlayed, container_dto for \
                GetUserDataDto), else mark_item_played (BaseItem.MarkPlayed: mark_row_played, \
                notify_saved with TogglePlayed, Video.PropagatePlayedState, then read_dto: \
                GetUserDataDto read again after the propagation, as UpdatePlayedStatus reads \
-               it)); then \
-               additional_user_ids (session_ctx.rs current_session for RequestHelpers.GetSession's \
-               LogSessionActivity; each AdditionalUsers entry's GetUserById, a 404 when gone) and \
-               mark_played for each",
+               it)); then that session's AdditionalUsers in turn: GetUserById, a 404 at the \
+               first that is gone with those before it marked, and mark_played",
         date: "2026-12-20",
-        divergences: &[
-            USER_PLAYED_ITEMS_SESSION,
-            USER_PLAYED_ITEMS_GUEST_ORDER,
-            "A datePlayed given more than once binds its first value; LegacyDateTimeModelBinder \
-             binds only a single value and leaves a repeated one null, so upstream dates the \
-             play at the time of the request (measured on 12.4). Fix path: gl-2211.",
-            USER_PLAYED_ITEMS_ERROR_BODIES,
-        ],
+        divergences: &[USER_PLAYED_ITEMS_ERROR_BODIES],
         refs: &["user-data", "access-filtering", "query-binding"],
     },
     Verified {
@@ -10876,19 +10858,15 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/PlaystateController.cs",
         upstream_method: "MarkUnplayedItem",
         ferrofin: "handlers/playstate.rs mark_unplayed_item (RequireAuth; UserIdQuery; \
-               resolve_user; assert_item_exists, as POST) → ferrofin-core user_data_manager.rs \
+               resolve_user; assert_item_exists, as POST) → update_played_status (user_session, as \
+               POST) → ferrofin-core user_data_manager.rs \
                mark_unplayed (UpdatePlayedStatus → MarkUnplayed(user): mark_container for a \
                Folder (Folder.MarkUnplayed), else mark_item_unplayed (BaseItem.MarkUnplayed: \
                mark_row_unplayed for ResetPlayedState, notify_saved with TogglePlayed, \
                Video.PropagatePlayedState(user, false, true), then read_dto, as POST)); then \
-               additional_user_ids and \
-               mark_unplayed for each, as POST",
+               the session's AdditionalUsers in turn and mark_unplayed for each, as POST",
         date: "2026-12-20",
-        divergences: &[
-            USER_PLAYED_ITEMS_SESSION,
-            USER_PLAYED_ITEMS_GUEST_ORDER,
-            USER_PLAYED_ITEMS_ERROR_BODIES,
-        ],
+        divergences: &[USER_PLAYED_ITEMS_ERROR_BODIES],
         refs: &["user-data", "access-filtering", "query-binding"],
     },
     Verified {
