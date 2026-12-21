@@ -2205,11 +2205,13 @@ fn append_name_predicates(
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
 ///
-/// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
-/// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
-/// predicate instead: the term is trimmed, `CleanName` matches it cleaned once
-/// stripped of its diacritics (so "¡ ¿", which strips to " ", finds the names of
-/// more than one word, where cleaned as given it would find every row), and
+/// With `provider_search` (`GET /Search/Hints`' query, through
+/// [`InternalItemsQuery::provider_search`], and `GET /Items`' candidate
+/// statement, [`build_search_provider_query`]) it is v12.4
+/// `SqlSearchProvider.SearchAsync`'s predicate instead: the term is trimmed,
+/// `CleanName` matches it cleaned once stripped of its diacritics (so "¡ ¿",
+/// which strips to " ", finds the names of more than one word, where cleaned
+/// as given it would find every row), and
 /// `SortName` also matches the term put through `GetSortName(term, true,
 /// config)`, when that is not blank.
 /// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
@@ -4890,8 +4892,10 @@ mod tests {
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
-    /// search page took 12 ms against 8 (gl-976). jellyfin-web's search is `GET /Items`, so
-    /// it runs with `provider_search` and its `SortName` arm (gl-2065); the plan holds both ways.
+    /// search page took 12 ms against 8 (gl-976). The predicate with `provider_search` (`GET
+    /// /Search/Hints`, gl-2065) adds a `SortName` arm; the plan holds both ways. `GET /Items`
+    /// asks the search provider for candidates first, a statement pinned by
+    /// `a_typed_search_provider_statement_seeks_type_and_library`.
     #[rstest::rstest]
     #[case::translate_query(false)]
     #[case::search_provider(true)]

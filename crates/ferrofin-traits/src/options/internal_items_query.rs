@@ -522,10 +522,12 @@ pub struct InternalItemsQuery {
     /// A free-text search term.
     pub search_term: Option<String>,
     /// Whether `search_term` is matched as v12.4's `SqlSearchProvider` matches
-    /// it, which `GET /Items` and `GET /Search/Hints` search through: the term
-    /// trimmed, and `SortName` matched too. Otherwise it is `TranslateQuery`'s
-    /// `SearchTerm` predicate (`GetResumeItems`, the by-name lists, a plugin's
-    /// query).
+    /// it: the term trimmed, and `SortName` matched too. `GET /Search/Hints`
+    /// searches with it. Otherwise it is `TranslateQuery`'s `SearchTerm`
+    /// predicate (`GetResumeItems`, the by-name lists, a plugin's query, and
+    /// `GET /Items` when the search provider finds no candidates; with some, its
+    /// candidate statement matches as the provider does and this query names
+    /// them by id).
     pub provider_search: bool,
     /// A series-timer id filter.
     pub series_timer_id: Option<String>,
