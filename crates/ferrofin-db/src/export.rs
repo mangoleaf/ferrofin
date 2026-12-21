@@ -58,7 +58,7 @@ pub use counts::FirstStartCounts;
 pub use drop_objects::{DroppedObjects, DroppedTable};
 pub use earlier_art::ArtRelocation;
 pub use history::HistoryRewrite;
-pub use layout::{DOCKER, Layout, LeftOut, SourceDirs};
+pub use layout::{DEBIAN, DOCKER, Layout, LeftOut, SourceDirs};
 pub use paths::PathRewrite;
 pub use refusal::{Preflight, START_FIRST};
 pub use report::{first_start_effects, recorded_as_applied, table_note};
@@ -89,15 +89,15 @@ pub const EXPORTED_DATABASE: &str = "data/jellyfin.db";
 pub const LOSS_REPORT: &str = "ferrofin-export-report.txt";
 
 /// Jellyfin's list of the migrations it applied before 10.11, under the
-/// configuration directory of the docker layout. Jellyfin 10.11 moved its
-/// entries into the history table and renamed the file. One still there that
-/// lists any makes Jellyfin 12.4 seed the history from it, and stop when the
-/// history already holds every entry, as an exported one does
-/// (`JellyfinMigrationService.cs`).
+/// output's configuration directory (`config` in every layout). Jellyfin
+/// 10.11 moved its entries into the history table and renamed the file. One
+/// still there that lists any makes Jellyfin 12.4 seed the history from it,
+/// and stop when the history already holds every entry, as an exported one
+/// does (`JellyfinMigrationService.cs`).
 const LEGACY_MIGRATIONS_FILE: &str = "config/migrations.xml";
 
 /// Its file name, in a configuration directory kept outside the data
-/// directory, which the export copies to the layout's.
+/// directory, which the export copies to the output's `config`.
 const LEGACY_MIGRATIONS_NAME: &str = "migrations.xml";
 
 /// The first bytes of every SQLite database file.
@@ -264,7 +264,7 @@ async fn edit_staged(
 }
 
 /// Copies the stopped server's directories `dirs` into `out`, in `layout`
-/// (the export writes [`DOCKER`]), with a consistent snapshot of its
+/// ([`DOCKER`] or [`DEBIAN`]), with a consistent snapshot of its
 /// database `database` (a path under the data directory) at
 /// [`EXPORTED_DATABASE`] under `out`.
 ///
@@ -282,8 +282,9 @@ async fn edit_staged(
 /// files of each. The snapshot holds what they do. So are the files of
 /// [`SourceDirs::not_needed_files`], in every tree copied. Also left out is a
 /// `migrations.xml` in the configuration directory (the data directory's own,
-/// or the one copied to the layout's), which Jellyfin would read again: from
-/// one listing migrations it writes history rows, or stops its start. So are
+/// or the one copied to the output's `config`), which Jellyfin would read
+/// again: from one listing migrations it writes history rows, or stops its
+/// start. So are
 /// the `playlist.xml` of each playlist in the data directory's
 /// `data/playlists` and the `collection.xml` of each `[boxset]` folder in its
 /// `data/collections`, which may hold what Jellyfin last wrote rather than

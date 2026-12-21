@@ -11,8 +11,9 @@
 # be explained by an allowlist entry (checks_db.py rows); its scan must keep every item and the counts by type
 # (checks_db.py counts). On the scale route, where Ferrofin captured no answers, there is no playlist refresh, answer,
 # Live TV check, probe, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and file
-# are checked. It uses run.sh's state: route, kind, dst, first_start, the settings, FIXTURES, JELLYFIN_ID, MEDIA,
-# MADE, and why[] through check and mark.
+# are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
+# the Debian package's four directories (run.sh). It uses run.sh's state: route, kind, returns, dst, first_start,
+# the settings, FIXTURES, JELLYFIN_ID, JELLYFIN_DIRS, MEDIA, MADE, and why[] through check and mark.
 # shellcheck disable=SC2154  # run.sh sets what this reads
 
 # jellyfin_start <stage> <role>: start Jellyfin on the export as the container <role> and wait until it answers and
@@ -21,7 +22,7 @@ jellyfin_start() {
   local stage=$1 role=$2 port log
   name=$(rt_name "$RUN_ID" "$route" "$role") cid=$dst/$role.cid url=''
   MADE+=("$cid")
-  if port=$(rt_start "$name" "$cid" "$JELLYFIN_ID" -v "$dst/jellyfin:/config" -v "$dst/jellyfin-cache:/cache" \
+  if port=$(rt_start "$name" "$cid" "$JELLYFIN_ID" "${JELLYFIN_DIRS[@]}" \
       -v "$dst/livetv:/livetv:ro" "${MEDIA[@]}" 2>"$dst/$role-start.err"); then
     if rt_wait_up "$name" "$port" "$READY_TIMEOUT" "$RT_JELLYFIN_START_FAILED"; then
       url=http://127.0.0.1:$port
@@ -78,10 +79,12 @@ stopped() {
 
 # jellyfin_stage: the Jellyfin checks of one route, each recorded.
 jellyfin_stage() {
-  local name cid url full=1 last out
+  local name cid url full=1 last out made=("$dst/jellyfin-cache" "$dst/db")
   [ "$kind" != scale ] || full=''   # nothing Ferrofin captured to compare, and no scan (stage_ferrofin.sh)
-  if ! mkdir -p "$dst/jellyfin-cache" "$dst/db"; then
-    why+=("cannot create its cache and snapshot directories"); mark Jellyfin ready; return
+  # made here: docker would make a missing mount's source itself, owned by root
+  [ "$returns" = docker ] || made+=("$dst/jellyfin-log")
+  if ! mkdir -p "${made[@]}"; then
+    why+=("cannot create its cache, log and snapshot directories"); mark Jellyfin ready; return
   fi
   if ! out=$(python3 "$HERE/checks_db.py" snapshot --db "$dst/jellyfin/data/jellyfin.db" --to "$dst/db/export.db" 2>&1); then
     why+=("cannot copy the export's database: $out"); mark Jellyfin ready; return

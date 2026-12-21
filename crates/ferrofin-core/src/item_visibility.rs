@@ -248,6 +248,52 @@ impl ItemVisibility {
         Ok(Some((item, kept)))
     }
 
+    /// The ids among `ids` that `user` may see as a folder's children
+    /// (`IsVisible(user)`), from one read of their rows and the chain above them.
+    ///
+    /// # Errors
+    /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
+    pub(crate) async fn visible_ids(
+        &self,
+        ids: &[Uuid],
+        user: &UserEntity,
+    ) -> Result<HashSet<Uuid>, ServiceError> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let chain = repository::reachable(&self.db, ids).await?;
+        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
+        let items: Vec<&BaseItemEntity> = chain
+            .iter()
+            .filter(|row| wanted.contains(&row_id(row)))
+            .collect();
+        let libraries = self.rating_libraries().await?;
+        let context = self
+            .load_known(items.iter().copied(), &chain, Some(user), &libraries.set)
+            .await?;
+        let mut visible = HashSet::new();
+        for item in items {
+            if context.visible(context.row(item), false)? {
+                visible.insert(row_id(item));
+            }
+        }
+        Ok(visible)
+    }
+
+    /// `Folder.GetRecursiveChildren(user, …)`'s walk below `parent`: the
+    /// descendant query's roots without the folders `user` cannot see
+    /// ([`crate::item_repository::descendant_roots`]).
+    ///
+    /// # Errors
+    /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
+    pub(crate) async fn descendant_roots(
+        &self,
+        parent: Uuid,
+        user: &UserEntity,
+    ) -> Result<ferrofin_traits::options::DescendantQueryRoots, ServiceError> {
+        crate::item_repository::descendant_roots(&self.db, parent, Some((self, user))).await
+    }
+
     /// `BaseItem.IsParentalAllowed(user, skipAllowedTagsCheck)` for each row,
     /// preserving input order: the rating, unrated and tag rules with no
     /// folder or library access check. `Person.IsVisible(user)` is this with

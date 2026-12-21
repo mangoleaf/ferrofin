@@ -148,12 +148,12 @@ async fn display_content(
     // Browse is a general command carrying the browse payload as arguments (C#
     // `SendBrowseCommand` builds a `DisplayContent` general command).
     let mut arguments = HashMap::new();
-    arguments.insert("ItemType".to_owned(), enum_token(&command.item_type));
+    arguments.insert("ItemType".to_owned(), Some(enum_token(&command.item_type)));
     if let Some(id) = &command.item_id {
-        arguments.insert("ItemId".to_owned(), id.clone());
+        arguments.insert("ItemId".to_owned(), Some(id.clone()));
     }
     if let Some(name) = &command.item_name {
-        arguments.insert("ItemName".to_owned(), name.clone());
+        arguments.insert("ItemName".to_owned(), Some(name.clone()));
     }
     let controlling_id = current_session_id(&state, &auth).await?;
     // Upstream's `SendBrowseCommand` builds the command without a controlling
@@ -177,8 +177,11 @@ async fn display_content(
 struct PlayQuery {
     /// The type of play command (`PlayNow`/`PlayNext`/`PlayLast`).
     play_command: PlayCommand,
-    /// Comma-delimited item ids to play.
-    item_ids: String,
+    /// Comma-delimited item ids to play. `CommaDelimitedCollectionModelBinder`
+    /// binds an absent or empty one to an empty `Guid[]`, which `[Required]`
+    /// accepts: the command goes out with no items.
+    #[serde(default)]
+    item_ids: Option<String>,
     #[serde(default)]
     start_position_ticks: Option<i64>,
     #[serde(default)]
@@ -208,7 +211,7 @@ async fn play(
     Query(query): Query<PlayQuery>,
 ) -> Result<StatusCode, ApiError> {
     let play_request = PlayRequest {
-        item_ids: parse_csv_uuids(Some(&query.item_ids))?,
+        item_ids: parse_csv_uuids(query.item_ids.as_deref())?,
         start_position_ticks: query.start_position_ticks,
         play_command: query.play_command,
         media_source_id: query.media_source_id,

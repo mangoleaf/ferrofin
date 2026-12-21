@@ -45,6 +45,12 @@ RT_SCHEMA=crates/ferrofin-db/tests/data/jellyfin-12.2-schema.sql
 # shellcheck disable=SC2034
 RT_LOSS_REPORT=ferrofin-export-report.txt
 
+# Where Jellyfin keeps its program data, configuration, cache and logs on a route that returns to the Debian
+# package's layout (routes.sh): the package's directories, as the adoption gate models them
+# (gates/adoption/synthetic.py DEBIAN, which tests/test_routes.py holds these to).
+# shellcheck disable=SC2034  # read by run.sh
+RT_DEBIAN_DATA=/var/lib/jellyfin RT_DEBIAN_CONFIG=/etc/jellyfin RT_DEBIAN_CACHE=/var/cache/jellyfin RT_DEBIAN_LOG=/var/log/jellyfin
+
 # rt_name <run id> <route> <role>: the container of one server of one route of one run.
 rt_name() { printf 'rt-%s-%s-%s\n' "$1" "$2" "$3"; }
 

@@ -1898,10 +1898,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              are converted to BT.601 at the end of the graph, from the matrix they hold (BT.709 \
              when tone-mapped, else the probed colour space; a BT.601 or untagged source is not \
              converted), where upstream converts none (gl-1157): a Jellyfin bug, deliberately \
-             not ported. Measured on NVENC; the VAAPI and QSV downloads were measured with CPU \
-             scalers in their formats, not on Intel or AMD hardware, and VideoToolbox's nv12 \
-             download was not measured on Apple hardware. Frames for a hardware MJPEG encoder \
-             are not converted yet, as upstream's are not: open work (gl-1169).",
+             not ported. Measured on NVENC and on VideoToolbox's nv12 download (an M2 Pro); \
+             the VAAPI and QSV downloads were measured with CPU scalers in their formats, not \
+             on Intel or AMD hardware.",
+            "Frames for VideoToolbox's MJPEG encoder are converted to BT.601 on the GPU by a \
+             last scale_vt=color_matrix=bt470bg, from the matrix the frame holds, whenever the \
+             software path would convert, or in software when the Apple chain fell back to \
+             system memory. Upstream converts none, and mjpeg_videotoolbox writes the matrix \
+             it is handed into the BT.601 JPEG, up to 40/255 off on a BT.709 source and 30/255 \
+             on a tone-mapped HDR10 one (an M2 Pro): a Jellyfin bug, deliberately not ported \
+             (gl-1169). Frames for the VAAPI and QSV MJPEG encoders are not converted yet, as \
+             upstream's are not: open work (gl-1169), which needs that hardware to verify.",
             "A stream whose aspect ratio is 0:1 or does not parse keeps its stored height, \
              where upstream's height correction, which runs for every job, throws and the item \
              gets no trickplay. For 1:0, which upstream turns into a height of 0 that only a \
@@ -2161,8 +2168,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ferrofin-providers provider_manager.rs update_images, run by \
                    update_to_repository (an upload, a chosen image, a delete, a reorder, \
                    a collection's edit, the metadata editor's save of the item and of each \
-                   child its lock, rating or tag cascade saves, handlers/item_update.rs) \
-                   and by a refresh's save: it measures each local \
+                   child its lock, rating or tag cascade saves, handlers/item_update.rs), \
+                   by a refresh's save and, not forced, by GET /Items/{itemId}/Images \
+                   (update_outdated_images): it measures each local \
                    image that image_metadata.rs image_needs_refresh flags, or every one for \
                    a save from ImageUpdate up in upstream's order (an image, download or \
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
@@ -4588,11 +4596,17 @@ macro_rules! instant_mix_tail {
          iterated, so each level's linked children and their own descendants count, as \
          GetRecursiveChildren's AddChildren adds GetLinkedChildren(user) at every level; for a \
          user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
-         Playlist's FilterLinkedChildrenPerUser and IsVisible); anything else an empty list. \
-         music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, else by_name_store.rs \
-         ensure creating the row and its metadata directory, as GetMusicGenre's CreateItemByName \
-         does; a create that fails leaves the name out with a warning, GetInstantMixFromGenres' \
-         catch. mix_from_genre_ids: Audio, GenreIds through \
+         Playlist's FilterLinkedChildrenPerUser and IsVisible, and the walk itself first kept to \
+         the linked folders and link owners the user can see, item_visibility.rs \
+         descendant_roots: each level's newly found folders through visible_ids, \
+         IsVisible(user) with Playlist's owner, shares or open access and a box set's rating, \
+         tag and library rules, one batch of reads per level, so a hidden one adds neither its \
+         members nor what it links, AddChildrenFromCollection's visibleChildren); anything else \
+         an empty list. music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, \
+         else by_name_store.rs ensure making the metadata directory and then the row, as \
+         GetMusicGenre's CreateItemByName does; a create that fails stores no row and leaves the \
+         name out with a warning, GetInstantMixFromGenres' catch. mix_from_genre_ids: Audio, \
+         GenreIds through \
          push_referenced_item (WhereReferencedItem; no genre predicate for an empty list, as \
          upstream), Limit 200, Random, and for a user scope_to_user_libraries with the user's \
          rating and tag rules, GetItemList's AddUserToQuery) → build_result (GetResult: \
@@ -4619,18 +4633,14 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix reads the members of folders the user cannot see.
-const INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES: &str = "A folder seed's walk applies the user's \
-     access to the songs, not to the folders between them: another user's private playlist in the \
-     Playlists folder, or a box set or folder the user's rating or tag rules hide, still feeds \
-     its members' genres into the mix; upstream's AddChildrenFromCollection keeps only children \
-     that pass IsVisible(user) (Playlist.IsVisible: owner, shares or open access) and descends \
-     only into those. Fix path: gl-2230.";
-/// InstantMix when a genre's metadata directory cannot be made.
-const INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW: &str = "A genre whose metadata directory cannot be \
-     made is left out of the first mix only: ByNameStore::ensure stores the row before it makes \
-     the directory, so later mixes find that row and filter on it; upstream's CreateItemByName \
-     makes the directory before the row and leaves the name out every time. Fix path: gl-2231.";
+/// InstantMix reads below a plain folder the user cannot see.
+const INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS: &str = "A folder seed's walk leaves out the \
+     linked folders and link owners the user cannot see, not the plain folders of its physical \
+     tree: a song rated within the user's limit inside an album or folder rated above it, or \
+     carrying the user's allowed tag inside a folder without it, still feeds its genre into the \
+     mix, and so do the members of a visible playlist or box set inside such a folder; \
+     upstream's AddChildrenFromCollection descends only into children that pass \
+     IsVisible(user). Fix path: gl-2236.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -4642,13 +4652,7 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES,
-    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
-    INSTANT_MIX_ERROR_BODIES,
-];
-/// The divergences of the playlist InstantMix row (its seed is always a playlist).
-const INSTANT_MIX_PLAYLIST_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
+    INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS,
     INSTANT_MIX_ERROR_BODIES,
 ];
 
@@ -4662,10 +4666,14 @@ macro_rules! item_image_upload_tail {
          handlers/image_upload.rs try_get_image_extension_from_content_type and ferrofin-model \
          mime_types.rs to_extension, a type that is not an image ToExtension knows the 400 \
          \"Incorrect ContentType.\"; GetFromBase64Stream through decode_base64; SaveImage's \
-         imageIndex null) → ferrofin-providers provider_manager.rs save_image \
-         (ImageSaver.SaveImage: a Backdrop appended at GetImages(type).Count(), any other type \
-         in slot 0; write_image_file and the image saver for GetSavePaths and \
-         SaveImageToLocation, set_item_image or set_item_image_at_index for SetImagePath, \
+         imageIndex null; the save on handlers.rs run_detached's task, as upstream's \
+         CancellationToken.None finishes it for a client that hangs up, and a failure a throw, \
+         answered as ExceptionMiddleware answers it, its status with text/plain \"Error \
+         processing request.\", error.rs into_exception_response) → ferrofin-providers \
+         provider_manager.rs save_image (ImageSaver.SaveImage: a Chapter refused before \
+         anything is written, GetImages(Chapter)'s ArgumentException, a 400; a Backdrop \
+         appended at GetImages(type).Count(), any other type in slot 0; write_image_file and \
+         the image saver for GetSavePaths and SaveImageToLocation, set_item_image or set_item_image_at_index for SetImagePath, \
          remove_replaced_internal_file for \"Delete the current path\") → \
          update_to_repository(ImageUpdate), the action's UpdateToRepositoryAsync (the savers, \
          ItemUpdated, UpdateImagesAsync forced, the local versions) → 204"
@@ -4674,11 +4682,6 @@ macro_rules! item_image_upload_tail {
 
 /// The divergences of the two item image upload rows.
 const ITEM_IMAGE_UPLOAD_DIVERGENCES: &[&str] = &[
-    "An imageType of Chapter is saved: the file is written as chapter.<ext> and stored as the \
-     item's one Chapter row of BaseItemImageInfos, and the answer is 204. Upstream's \
-     ImageSaver.SaveImage counts GetImages(Chapter), which throws ArgumentException (\"No image \
-     info for chapter images\"), a 400 before anything is written (measured on 12.4). Fix path: \
-     gl-2214.",
     "The body is read whole as UTF-8 text before the route's values bind and the item and the \
      Content-Type are checked, so a body that is not UTF-8 is the extractor's 400 whatever those \
      say; upstream binds, finds the item and checks the type first, and fails such a body with a \
@@ -4700,9 +4703,6 @@ const ITEM_IMAGE_UPLOAD_DIVERGENCES: &[&str] = &[
      Request.ContentType split at ';' and not trimmed, which ToExtension does not know, a 400 \
      (\"Unable to determine image file extension from mime type image/png \", measured on 12.4; \
      `image/png;` saves on both). Jellyfin bug not ported.",
-    "The save runs on the request's task, so a client that hangs up once its body is read can \
-     stop it between the file's write and the row's save, the new file under the old row's date \
-     and tag; upstream passes CancellationToken.None and finishes. Fix path: gl-2214.",
     "The 400 (the route's binder, a nil item id, a Content-Type that is not an image type, a \
      body that is not base64 or not UTF-8) and 404 bodies are Ferrofin's error shape, not \
      upstream's. Fix path: gl-666.",
@@ -5343,6 +5343,204 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             "The 400 (the session's own user, a user that does not exist), 403 and 404 bodies \
              are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "delete",
+        path: "/Sessions/{sessionId}/User/{userId}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "RemoveUserFromSession",
+        ferrofin: "handlers/session.rs remove_user_from_session (RequiredRouteString sessionId; \
+               userId a DotnetGuid, Guid's route binding, a malformed one the binder's 400 and \
+               the nil id bound; current_session_id: RequestHelpers.GetSessionId, logging the \
+               caller's session, an API key's user-less one too; assert_can_control: GetSession's \
+               404 and AssertCanControl's 403) → ferrofin-core session_manager.rs \
+               remove_additional_user (SessionManager.RemoveAdditionalUser: the session's own \
+               user, the nil id on a user-less session included, ArgumentException's 400; an \
+               attached user removed, any other id a 204 that changes nothing, no user ever \
+               read), shown by GET /Sessions' AdditionalUsers",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (the session's own user), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Playing",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "Play",
+        ferrofin: "handlers/session.rs play (RequiredRouteString sessionId; PlayQuery: playCommand \
+               a PlayCommand name in any case or a defined number, absent [Required]'s 400 and an \
+               undefined number EnumTypeModelBinder's; itemIds through parse_csv_uuids, \
+               CommaDelimitedCollectionModelBinder's split (commas, empty entries skipped, each \
+               trimmed and read as Guid.Parse reads it), absent or empty an empty list the \
+               command still goes out with; the other members as sent; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too) → ferrofin-core session_manager.rs send_play_command \
+               (SessionManager.SendPlayCommand: GetSessionToRemoteControl's 404, then \
+               translate_play_request: the target session's user; a nil id GetItemById's \
+               ArgumentException 400, whatever the other ids; PlayInstantMix through \
+               translate_item_for_instant_mix (TranslateItemForInstantMix, \
+               MusicManager.GetInstantMixFromItem) and sent as PlayNow, any other command through \
+               translate_item_for_playback (TranslateItemForPlayback: a box set or playlist its \
+               linked items, a folder its recursive non-folder, non-virtual children, an item by \
+               name its tagged playable items, in SortName order for the target's user; an \
+               unknown id nothing); PlayShuffle shuffled and sent as PlayNow; GetPlayAccess's 400 \
+               \"{user} is not allowed to play media.\" when an item is listed and the user lacks \
+               EnableMediaPlayback; a lone episode with EnableNextEpisodeAutoPlay extended to the \
+               series' later episodes; ControllingUserId the controlling session's user when it \
+               has one) → send_to_controllable (GetSession's 404 for the controlling session, \
+               AssertCanControl's 403, then the session's controllers), the Play message",
+        date: "2026-12-21",
+        divergences: &[
+            "A malformed id in itemIds is a 400; upstream's CommaDelimitedCollectionModelBinder \
+             drops it. Fix path: gl-884.",
+            "A lone episode cast with next-episode autoplay extends to the episodes under the \
+             series row in SortName order (episodes_from); upstream's Series.GetEpisodes walks \
+             the presentation key's seasons, places a special in its aired season and orders \
+             each season by AiredEpisodeOrder. Fix path: gl-2237.",
+            "The 400 (a nil id, no play access), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
+        ],
+        refs: &["query-binding", "access-filtering"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Playing/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendPlaystateCommand",
+        ferrofin: "handlers/session.rs send_playstate_command (RequiredRouteString sessionId; \
+               command through bind_route_enum, a PlaystateCommand name in any case or a defined \
+               number, an undefined number or a name no member has the binder's 400; \
+               PlaystateQuery: seekPositionTicks a long, a malformed one the binder's 400, \
+               controllingUserId kept as sent; current_session_id: RequestHelpers.GetSessionId, \
+               logging the caller's session, an API key's user-less one too) → ferrofin-core \
+               session_manager.rs send_playstate_command (SessionManager.SendPlaystateCommand: \
+               ControllingUserId replaced by the controlling session's user, \"N\" format, when \
+               it has one, else the query's kept) → send_to_controllable \
+               (GetSessionToRemoteControl's 404, GetSession's 404 for the controlling session, \
+               AssertCanControl's 403, then the session's controllers), the Playstate message",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/System/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendSystemCommand",
+        ferrofin: "handlers/session.rs send_system_command (RequiredRouteString sessionId; command \
+               through bind_route_enum and defined_enum, a GeneralCommandType name in any case or \
+               a defined number, an undefined number or a name no member has the binder's 400) → \
+               send_named_command (RequestHelpers.GetSession: current_session_id, logging the \
+               caller's session, an API key's user-less one too; a GeneralCommand with no \
+               arguments, ControllingUserId the caller's user, currentSession.UserId, nil for an \
+               API key) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Command/{command}",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendGeneralCommand",
+        ferrofin: "handlers/session.rs send_general_command (RequiredRouteString sessionId; command \
+               through bind_route_enum and defined_enum, a GeneralCommandType name in any case or \
+               a defined number, an undefined number or a name no member has the binder's 400) → \
+               send_named_command (RequestHelpers.GetSession: current_session_id, logging the \
+               caller's session, an API key's user-less one too; a GeneralCommand with no \
+               arguments, ControllingUserId the caller's user, currentSession.UserId, nil for an \
+               API key) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/{sessionId}/Command",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "SendFullGeneralCommand",
+        ferrofin: "handlers/session.rs send_full_general_command (RequiredRouteString sessionId; \
+               JsonBody<GeneralCommand>, a missing, empty or malformed body the binder's 400; Name \
+               a GeneralCommandType name in any case or any number, absent MoveUp, the C# \
+               default; Arguments a null map empty, as the [JsonConstructor]'s arguments ?? new(), \
+               a number or bool value its raw text (JsonStringConverter) and a null value kept; \
+               current_session_id: RequestHelpers.GetSession, logging the caller's session, an \
+               API key's user-less one too; ControllingUserId overwritten with the caller's user, \
+               currentSession.UserId) → ferrofin-core session_manager.rs send_general_command → \
+               send_to_controllable (SendGeneralCommand: GetSessionToRemoteControl's 404, \
+               AssertCanControl's 403, then the session's controllers, the arguments forwarded as \
+               bound, a null one as null)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (a body or a member that does not bind, keyed and worded by Ferrofin's \
+             binder), 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/Capabilities",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "PostCapabilities",
+        ferrofin: "handlers/session.rs post_capabilities (CapabilitiesQuery: id, absent or blank \
+               (ConvertEmptyStringToNull) the caller's own session; playableMediaTypes and \
+               supportedCommands through parse_csv_enums_lenient, CommaDelimitedCollectionModelBinder's \
+               split, a name in any case or a number, a token that does not convert dropped; \
+               supportsMediaControl false and supportsPersistentIdentifier true when absent, \
+               bool.TryParse, a malformed or blank one the binder's 400; current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too; assert_can_control: GetSession's 404 for the named session, then the \
+               caller's, AssertCanControl's 403) → ferrofin-core session_manager.rs \
+               report_capabilities (SessionManager.ReportCapabilities: the session's Capabilities \
+               replaced, CapabilitiesChanged raised, device_manager save_capabilities for its \
+               device), shown by GET /Sessions' Capabilities",
+        date: "2026-12-21",
+        divergences: &[
+            "The 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
+             gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/Capabilities/Full",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "PostFullCapabilities",
+        ferrofin: "handlers/session.rs post_full_capabilities (FullCapabilitiesQuery: id, absent or \
+               blank the caller's own session; JsonBody<ClientCapabilitiesDto>, a missing, empty or \
+               malformed body the binder's 400, every member optional with the DTO's defaults (no \
+               media types or commands, both flags false), PlayableMediaTypes and \
+               SupportedCommands an array or a comma-delimited string \
+               (JsonCommaDelimitedCollectionConverterFactory); current_session_id: \
+               RequestHelpers.GetSessionId, logging the caller's session, an API key's user-less \
+               one too; assert_can_control: GetSession's 404 for the named session, then the \
+               caller's, AssertCanControl's 403) → ClientCapabilitiesDto to_client_capabilities \
+               (ToClientCapabilities) → ferrofin-core session_manager.rs report_capabilities \
+               (SessionManager.ReportCapabilities: the session's Capabilities replaced, \
+               CapabilitiesChanged raised, saved for its device)",
+        date: "2026-12-21",
+        divergences: &[
+            "The 400 (a body that does not bind), 403 and 404 bodies are Ferrofin's error shape, \
+             not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -10988,18 +11186,13 @@ pub const VERIFIED: &[Verified] = &[
                nearest first, ended by a row of no known type); with a user each hop through \
                translate_parent_item (TranslateParentItem: a hop whose parent is the \
                AggregateFolder becomes the first library by SortName whose locations hold its \
-               path, an aggregate virtual child, the playlists folder, matches itself, no match \
-               ends the walk) and the walk continued from the view's own parents; \
-               dto_service.rs get_base_item_dtos with the all-fields DtoOptions and no IsVisible \
-               pass (GetBaseItemDto per parent) → the DTOs as an array",
+               path, of those the user can open (is_item_visible, GetChildren(user, true)'s \
+               IsVisible(user)), an aggregate virtual child, the playlists folder, matches \
+               itself, no match ends the walk) and the walk continued from the view's own \
+               parents; dto_service.rs get_base_item_dtos with the all-fields DtoOptions and no \
+               IsVisible pass (GetBaseItemDto per parent) → the DTOs as an array",
         date: "2026-12-20",
         divergences: &[
-            "A hop under the aggregate root becomes the first library, by SortName, of every \
-             library whose locations hold its path; upstream searches \
-             GetUserRootFolder().GetChildren(user, true), the libraries the user may open, so \
-             for a folder two libraries share (12.4 accepts a second library on a path another \
-             uses) it answers the one the user can open where this may answer the other. Fix \
-             path: gl-2216.",
             "The 400 (a nil id), 403 (another user's id without the administrator role) and 404 \
              (no item the user can see) bodies are Ferrofin's error shape, not upstream's. Fix \
              path: gl-666.",
@@ -11074,7 +11267,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11089,7 +11282,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11105,8 +11298,8 @@ pub const VERIFIED: &[Verified] = &[
              null for another type, a 404 after the visibility check) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
-        divergences: INSTANT_MIX_PLAYLIST_DIVERGENCES,
+        date: "2026-12-21",
+        divergences: &[INSTANT_MIX_ERROR_BODIES],
         refs: &["access-filtering", "images", "query-binding"],
     },
     Verified {
@@ -11121,7 +11314,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11136,7 +11329,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11151,7 +11344,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11166,7 +11359,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11178,24 +11371,37 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/images.rs get_item_image_infos (RequireAuth for [Authorize]; \
                reject_nil_item_id, GetItemById(Guid.Empty)'s 400; get_item_by_id_for_user, \
                GetItemById(itemId, User.GetUserId()): a missing item or one a signed-in user \
-               cannot see is a 404; LibraryManager::get_item_images for item.ImageInfos, a Live \
-               TV item's rows live_tv_image_is_servable refuses left out but keeping their place \
-               in the numbering) → project_image_infos (the two passes: each type \
+               cannot see is a 404; LibraryManager::get_item_images for item.ImageInfos, none \
+               answered at once as the action's short-circuit; then \
+               ProviderManager::update_outdated_images, ferrofin-providers provider_manager.rs \
+               update_images not forced (UpdateImagesAsync(item): each local image \
+               image_metadata.rs image_needs_refresh flags, its size or blurhash missing or its \
+               file's write time more than a second away or the file gone, checked on the \
+               blocking pool, measured by fill_image_metadata and dated by its file, one whose \
+               file is gone dropped, a guide programme's left alone), and when it saved the rows \
+               are read again and each row read before it taken as measured, matched by type and \
+               path, so a dropped one is listed this once with its stored values, as the action \
+               lists the itemImages it read before the update; a Live TV item's rows \
+               live_tv_image_is_servable refuses left out but keeping their place in the \
+               numbering) → project_image_infos (the two passes: each type \
                AllowsMultipleImages refuses with a null ImageIndex in stored order, then Backdrop \
                and Chapter numbered from 0) → image_info_dto (GetImageInfo: Size the file's \
                length for a local file, else 0; Width and Height null unless both are above 0; \
                ImageTag GetImageCacheTag(item, info) through ferrofin-drawing processor.rs \
                get_image_cache_tag; Path and BlurHash as stored)",
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: &[
-            "The images are not brought up to date first (LibraryManager.UpdateImagesAsync, not \
-             forced): upstream measures each local image whose file's write time moved, or whose \
-             size or blurhash is missing, and answers with the new Size, ImageTag and BlurHash \
-             (Width and Height as stored), and a local image whose file is gone is listed once \
-             with Size 0 and then dropped from the item (all measured on 12.4). Here a file \
-             replaced or removed on disk keeps its stored size, blurhash and tag, and stays \
-             listed, until a save or a scan measures it; a remote row is not downloaded either, \
-             as the images row's first divergence says. Fix path: gl-2214.",
+            "Width and Height are read from the file whenever update_images measures an image \
+             (fill_image_metadata), so a file replaced in place answers its new size and its \
+             blurhash is computed at it. UpdateImagesAsync measures through \
+             GetImageDimensions(item, info), which keeps a positive stored size: upstream answers \
+             the old Width and Height (measured on 12.4: 200x300 kept for a 400x600 file) and \
+             computes the blurhash at them, until a scan or an upload resets the size. Every save \
+             update_images measures differs the same way. Fix path: gl-2233, an owner decision \
+             (keep the file's size as an accepted divergence, or port the stored one).",
+            "A remote row is not downloaded into a local file first (UpdateImagesAsync's \
+             ConvertImageToLocal), so it stays listed as its URL, where upstream lists it so this \
+             once and as the downloaded file after; as the images row's first divergence says.",
             ITEM_ID_ERROR_BODIES,
         ],
         refs: &["images", "access-filtering"],
@@ -11212,7 +11418,7 @@ pub const VERIFIED: &[Verified] = &[
             item_image_upload_tail!(),
             ")"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: ITEM_IMAGE_UPLOAD_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -11230,7 +11436,7 @@ pub const VERIFIED: &[Verified] = &[
             item_image_upload_tail!(),
             ")"
         ),
-        date: "2026-12-20",
+        date: "2026-12-21",
         divergences: ITEM_IMAGE_UPLOAD_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -11244,32 +11450,33 @@ pub const VERIFIED: &[Verified] = &[
                {imageType} by parse_image_type, newIndex, the action's only query member, a \
                [FromQuery, Required] int through UpdateImageIndexQuery; reject_nil_item_id, \
                GetItemById(Guid.Empty)'s 400; require_item, a missing item or one a signed-in \
-               user cannot see a 404) → ferrofin-core library_manager.rs swap_images \
-               (SwapImagesAsync: a type AllowsMultipleImages refuses is the ArgumentException's \
-               400, after the item is found) → item_repository.rs swap_item_images \
+               user cannot see a 404) → the swap and the item's save on handlers.rs \
+               run_detached's task, as upstream finishes them for a client that hangs up \
+               (UpdateToRepositoryAsync is passed CancellationToken.None), and a failure a throw, \
+               answered as ExceptionMiddleware answers it, its status with text/plain \"Error \
+               processing request.\" (error.rs into_exception_response) → ferrofin-core \
+               library_manager.rs swap_images (SwapImagesAsync: a type AllowsMultipleImages \
+               refuses is the ArgumentException's 400, after the item is found; a Chapter through \
+               swap_chapter_images: GetImageInfo(Chapter, index) through chapter_repository.rs \
+               get_chapter by ChapterIndex, as ChapterManager.GetChapter reads it, a missing \
+               chapter or image path nothing to do, a URL on either side nothing to do, the two \
+               files exchanged through item_repository.rs swap_image_files_dated, and each \
+               chapter's ImageDateModified, so its tag, left as it was, since upstream dates only \
+               the infos it read, which nothing saves) → item_repository.rs swap_item_images \
                (GetImageInfo(type, index) over the type's rows in get_image_infos' order, a \
                missing or negative index nothing to do; a URL on either side nothing to do; \
-               SwapFiles through swap_image_files; both rows' Width and Height 0, the blurhash \
-               cleared, DateModified from each file) → when swapped, the local versions and \
-               provider_manager.rs update_to_repository(ImageUpdate), SwapImagesAsync's \
-               UpdateToRepositoryAsync → 204",
-        date: "2026-12-20",
+               SwapFiles through swap_image_files_dated and swap_image_files, a file or folder \
+               that is gone File.Copy's FileNotFoundException or DirectoryNotFoundException, a \
+               404; both rows' Width and Height 0, the blurhash cleared, DateModified from each \
+               file) → when swapped, the local versions and provider_manager.rs \
+               update_to_repository(ImageUpdate), SwapImagesAsync's UpdateToRepositoryAsync → 204",
+        date: "2026-12-21",
         divergences: &[
-            "A Chapter reorder looks for Chapter rows among the item's stored images, where there \
-             are none, and does nothing; upstream's GetImageInfo(Chapter, index) reads the two \
-             chapters (ChapterManager.GetChapter) and swaps their image files, leaving each \
-             chapter's ImageDateModified, so its tag, as it was. Fix path: gl-2214.",
-            "An exchange that fails on a missing file or folder is a 500, with the first file put \
-             back; upstream's File.Copy throws FileNotFoundException or \
-             DirectoryNotFoundException, which ExceptionMiddleware answers 404 (fix path: \
-             gl-2214), and nothing puts a file it already overwrote back (a Jellyfin bug not \
-             ported).",
-            "The exchange runs on the request's task, so a client that hangs up while the files \
-             are copied leaves them exchanged with the rows' sizes, blurhashes and dates, so the \
-             tags, unchanged and the item not saved; upstream finishes. Fix path: gl-2214.",
-            "The 400 (the route's binder, newIndex, a nil item id, a type that does not allow \
-             several images) and 404 bodies are Ferrofin's error shape, not upstream's. Fix \
-             path: gl-666.",
+            "An exchange that fails part-way puts the first file back (and keeps its temporary \
+             copy, named in the error, when that fails too); upstream's SwapFiles leaves a file \
+             it already overwrote as it is. Jellyfin bug not ported.",
+            "The 400 (the route's binder, newIndex, a nil item id) and the missing item's 404 \
+             bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &["images", "access-filtering", "query-binding"],
     },
@@ -11362,30 +11569,22 @@ pub const VERIFIED: &[Verified] = &[
                RequiresElevation; reject_nil_item_id, GetItemById(Guid.Empty)'s 400; \
                require_visible_item and is_video for GetItemById<Video>(itemId, \
                User.GetUserId()): a missing item, one a signed-in user cannot see, or one that is \
-               not a video is a 404) → ferrofin-core library_manager.rs remove_alternate_sources \
-               (an item with no linked versions of its own and a PrimaryVersionId stands for its \
-               primary; item_repository.rs get_merged_version_ids for \
+               not a video is a 404) → run_detached, as CancellationToken.None → ferrofin-core \
+               library_manager.rs remove_alternate_sources (an item with no linked versions of \
+               its own and a PrimaryVersionId stands for its primary, and a primary that is \
+               missing or not a video is GetItemById<Video>'s null, a 404 before anything \
+               changes; item_repository.rs get_merged_version_ids for \
                GetLinkedAlternateVersions, the primary's LinkedAlternateVersion rows and any \
                other video naming it as PrimaryVersionId that is not one of its local versions; \
                each, then the primary, through item_persistence_service.rs \
                set_primary_version_id(None): SetPrimaryVersionId(null)'s PresentationUniqueKey \
-               and the version's link rows removed; local versions stay grouped) → 204",
+               and the version's link rows removed; local versions stay grouped; each, then the \
+               primary, saved with UpdateToRepositoryAsync(MetadataEdit) as \
+               ProviderManager::update_to_repository: the metadata savers, DateLastSaved, \
+               UpdateImagesAsync and ItemUpdated, which LibraryChangedNotifier sends as \
+               ItemsUpdated) → 204",
         date: "2026-12-20",
-        divergences: &[
-            "Nothing is saved through the repository: each version's and the primary's \
-             PrimaryVersionId, PresentationUniqueKey and link rows are written alone, where \
-             upstream saves each with UpdateToRepositoryAsync(MetadataEdit): the metadata \
-             savers, DateLastSaved, UpdateImagesAsync, the save and ItemUpdated, which \
-             LibraryChangedNotifier sends to clients as ItemsUpdated. No client is told the \
-             versions split. Fix path: gl-2215.",
-            "A version whose PrimaryVersionId names an item that is missing or not a video is a \
-             204 that changes nothing; upstream's GetItemById<Video> of that id is null, a 404. \
-             Fix path: gl-2215.",
-            "The writes run on the request's task, so a client that hangs up can stop them part \
-             way, some versions split and the rest not; upstream passes CancellationToken.None \
-             and finishes. Fix path: gl-2215.",
-            ITEM_ID_ERROR_BODIES,
-        ],
+        divergences: &[ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
 ];

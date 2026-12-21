@@ -37,6 +37,22 @@ pub const PROVISIONED_KINDS: &[BaseItemKind] = &[
     BaseItemKind::MusicArtist,
 ];
 
+/// The `CreationTimeUtc` and `LastWriteTimeUtc` of the directory
+/// `CreateItemByName` just made, its new row's `DateCreated` and
+/// `DateModified`.
+///
+/// # Errors
+///
+/// Returns an error if the directory's metadata cannot be read.
+pub(crate) async fn directory_dates(
+    path: &str,
+) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), ServiceError> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ServiceError::backend(format!("read by-name directory dates: {e}")))?;
+    Ok(crate::library_scan::created_and_modified(&meta))
+}
+
 /// Creates by-name item rows (`Genre`, `MusicGenre`, `Studio`, `MusicArtist`).
 #[derive(Clone)]
 pub struct ByNameStore {
@@ -102,8 +118,8 @@ impl ByNameStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be created or the row cannot be
-    /// written.
+    /// Returns an error if the row cannot be looked up or written, or the
+    /// directory cannot be created or its dates read.
     pub async fn ensure(
         &self,
         kind: BaseItemKind,
@@ -113,19 +129,19 @@ impl ByNameStore {
         let Some(path) = self.path_of(kind, name).filter(|_| !name.is_empty()) else {
             return Ok(None);
         };
-        let id = self
-            .persistence
-            .ensure_by_name_item(kind, name, &path)
-            .await?;
-        if id.is_some() {
-            // `Directory.CreateDirectory(path)` — the C# does it before the
-            // write; doing it after keeps a filesystem failure from being the
-            // reason a lookup 404s.
-            tokio::fs::create_dir_all(&path)
-                .await
-                .map_err(|e| ServiceError::backend(format!("create by-name directory: {e}")))?;
+        if let Some(id) = self.persistence.by_name_item_id(kind, name).await? {
+            return Ok(Some(id));
         }
-        Ok(id)
+        // `Directory.CreateDirectory(path)` before `CreateItem`, as the C#
+        // does: a directory that cannot be made stores no row, so every
+        // lookup of the name fails, not only the first.
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("create by-name directory: {e}")))?;
+        let (created, modified) = directory_dates(&path).await?;
+        self.persistence
+            .ensure_by_name_item(kind, name, &path, created, modified)
+            .await
     }
 
     /// Fills in the metadata `Path` of by-name rows that have none.
@@ -300,6 +316,70 @@ mod tests {
                 .expect("ensure"),
             Some(scanned)
         );
+        // `CreateItemByName` makes the directory only for a new item.
+        assert!(!tmp.path().join("metadata/Genre").exists());
+    }
+
+    /// `CreateItemByName`'s new row takes its dates from the directory it
+    /// made (`CreationTimeUtc`, `LastWriteTimeUtc`), here one left behind by
+    /// a row the dead by-name sweep removed.
+    #[tokio::test]
+    async fn a_new_row_takes_its_directorys_dates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (db, store) = store(&tmp).await;
+        let dir = tmp.path().join("metadata/Studio/Pixar");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let written = chrono::DateTime::parse_from_rfc3339("2020-01-02T03:04:05Z")
+            .expect("date")
+            .with_timezone(&chrono::Utc);
+        std::fs::File::open(&dir)
+            .expect("open dir")
+            .set_modified(written.into())
+            .expect("set mtime");
+
+        let id = store
+            .ensure(BaseItemKind::Studio, "Pixar")
+            .await
+            .expect("ensure")
+            .expect("a row");
+        let row = fetch_item(&db, id).await;
+        assert_eq!(row.date_modified, Some(written), "LastWriteTimeUtc");
+        assert_eq!(
+            row.date_created,
+            Some(written),
+            "CreationTimeUtc: the older of ctime and mtime"
+        );
+    }
+
+    /// `CreateItemByName` makes the directory before it writes the row, so a
+    /// directory that cannot be made stores nothing and fails every lookup of
+    /// the name, not only the first.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_made_stores_no_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (db, store) = store(&tmp).await;
+        // A file where the MusicGenre directory belongs.
+        std::fs::create_dir_all(tmp.path().join("metadata")).expect("metadata");
+        std::fs::write(tmp.path().join("metadata/MusicGenre"), b"").expect("blocker");
+
+        for attempt in 1..=2 {
+            assert!(
+                store
+                    .ensure(BaseItemKind::MusicGenre, "Jazz")
+                    .await
+                    .is_err(),
+                "attempt {attempt} fails"
+            );
+        }
+        let rows = crate::test_support::item_repository_over(db)
+            .get_item_list(&ferrofin_traits::options::InternalItemsQuery {
+                names: vec!["Jazz".to_owned()],
+                include_item_types: vec![BaseItemKind::MusicGenre],
+                ..ferrofin_traits::options::InternalItemsQuery::default()
+            })
+            .await
+            .expect("rows");
+        assert!(rows.is_empty(), "no row without its directory");
     }
 
     #[tokio::test]

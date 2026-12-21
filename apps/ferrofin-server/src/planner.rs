@@ -8487,15 +8487,16 @@ mod tests {
         );
     }
 
-    /// An ASS track burned in on the GPU, for the software encoder and for
-    /// VideoToolbox's own, which takes the overlay's output where it is.
+    /// An ASS track burned in on the GPU, for the software encoder, which
+    /// takes the frames back behind the overlay, and for VideoToolbox's own,
+    /// which takes the overlay's output where it is.
     #[rstest]
-    #[case::software_encoder(false, "scale_vt=w=1280:h=720,hwdownload,format=nv12")]
-    #[case::videotoolbox_encoder(true, "scale_vt=w=1280:h=720")]
+    #[case::software_encoder(false, ",hwdownload,format=nv12")]
+    #[case::videotoolbox_encoder(true, "")]
     #[tokio::test]
     async fn videotoolbox_burns_a_text_subtitle_in_on_the_gpu(
         #[case] hardware_encoding: bool,
-        #[case] main: &str,
+        #[case] download: &str,
     ) {
         let mut req = videotoolbox_request();
         req.subtitle_stream_index = Some(2);
@@ -8515,16 +8516,16 @@ mod tests {
         )
         .await
         .arguments;
-        // Upstream's shape, `hwdownload` included ahead of the overlay with a
-        // software encoder; whether jellyfin-ffmpeg's `overlay_videotoolbox`
-        // takes that downloaded main input is part of the Mac check.
+        // Upstream downloads ahead of the overlay with a software encoder,
+        // which jellyfin-ffmpeg refuses on a Mac: `overlay_videotoolbox` takes
+        // VideoToolbox frames only. The download follows it here.
         assert_eq!(
             without_temp_dir(argument_after(&arguments, "-filter_complex")),
             format!(
                 "alphasrc=s=1280x720:r=25:start='0',format=bgra,\
                  subtitles=f='/media/movie.mkv':si=0:alpha=1:sub2video=1,hwupload[sub];\
-                 [0:0]{main}[main];\
-                 [main][sub]overlay_videotoolbox=eof_action=pass:repeatlast=0"
+                 [0:0]scale_vt=w=1280:h=720[main];\
+                 [main][sub]overlay_videotoolbox=eof_action=pass:repeatlast=0{download}"
             ),
             "{arguments:?}"
         );

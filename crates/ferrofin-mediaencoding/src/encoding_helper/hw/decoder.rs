@@ -635,7 +635,14 @@ fn videotoolbox_decoder(
     let fmt = stream.pixel_format.as_deref();
     let codec = match stream.codec.as_deref()? {
         c if is_8bit(fmt) && eq(c, "vp8") => "vp8",
-        c if is_8_10bit(fmt) && eq_any(c, &["avc", "h264"]) => "h264",
+        // Departs from upstream, which decodes interlaced H.264 here too.
+        // Apple's decoder gets it wrong without a word: every field-coded
+        // picture (PAFF and field streams from the H.264 conformance suite,
+        // Main and High), and libx264's interlaced streams, come out shifted,
+        // smeared or recoloured (M2 Pro, macOS 15.7.7, 2026-12-21; AVFoundation
+        // shows the same frames, so it is not ffmpeg's). Such a source decodes
+        // in software; VideoToolbox still filters and encodes it.
+        c if is_8_10bit(fmt) && eq_any(c, &["avc", "h264"]) && !stream.is_interlaced => "h264",
         c if is_8_10bit(fmt) && eq(c, "vp9") => "vp9",
         c if is_8_10_12bit_422_444(fmt) && eq_any(c, &["hevc", "h265"]) => "hevc",
         c if is_8_10_12bit_422_444(fmt)
@@ -1524,6 +1531,28 @@ mod tests {
             hardware_video_decoder(&ctx(&build(false), &options, &s)),
             None
         );
+    }
+
+    /// Apple's decoder garbles interlaced H.264, so it decodes in software;
+    /// progressive H.264 and interlaced HEVC are untouched.
+    #[test]
+    fn videotoolbox_leaves_interlaced_h264_to_software() {
+        let options = options_for(HardwareAccelerationType::videotoolbox);
+        let caps = FfmpegCapabilities::builder()
+            .platform(Platform::MacOs)
+            .hwaccels(["videotoolbox"])
+            .filters(crate::encoder::REQUIRED_FILTERS)
+            .all_filter_options(true)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build();
+        let mut h264 = stream("h264", "yuv420p");
+        assert!(hardware_video_decoder(&ctx(&caps, &options, &h264)).is_some());
+        h264.is_interlaced = true;
+        assert_eq!(hardware_video_decoder(&ctx(&caps, &options, &h264)), None);
+
+        let mut hevc = stream("hevc", "yuv420p");
+        hevc.is_interlaced = true;
+        assert!(hardware_video_decoder(&ctx(&caps, &options, &hevc)).is_some());
     }
 
     #[test]

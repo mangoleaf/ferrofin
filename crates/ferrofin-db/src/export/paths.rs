@@ -381,7 +381,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{moved, moved_json, moves, program_data_of, rewrite};
-    use crate::export::layout::{DOCKER, SourceDirs};
+    use crate::export::layout::{DEBIAN, DOCKER, SourceDirs};
 
     /// A document's string values under a source directory move, Jellyfin's
     /// escapes past the directory kept; keys, other strings and every other
@@ -479,6 +479,49 @@ mod tests {
             ("%MetadataPath%/People/A", None),
         ] {
             assert_eq!(moved(path, &moves).as_deref(), to, "{path}");
+        }
+    }
+
+    /// The Debian layout moves the configuration, kept apart or in the data
+    /// directory, to `/etc/jellyfin`, and the rest of program data to
+    /// `/var/lib/jellyfin` (gl-1900).
+    #[test]
+    fn the_debian_layout_moves_the_configuration_to_etc() {
+        let dirs = SourceDirs {
+            config: "/etc/ferrofin".into(),
+            ..SourceDirs::new(Path::new("/data"))
+        };
+        let moves = moves(&[], &dirs, &DEBIAN);
+        for (from, to) in [
+            ("/etc/ferrofin", "/etc/jellyfin"),
+            ("/data/config", "/etc/jellyfin"),
+            ("/data/metadata", "/var/lib/jellyfin/metadata"),
+            ("/data", "/var/lib/jellyfin"),
+        ] {
+            assert!(
+                moves.contains(&(from.to_owned(), to.to_owned())),
+                "{from}: {moves:?}"
+            );
+        }
+        for (path, to) in [
+            (
+                "/etc/ferrofin/users/a/profile.png",
+                "/etc/jellyfin/users/a/profile.png",
+            ),
+            (
+                "/data/config/users/a/profile.png",
+                "/etc/jellyfin/users/a/profile.png",
+            ),
+            (
+                "/data/metadata/library/ab/poster.jpg",
+                "/var/lib/jellyfin/metadata/library/ab/poster.jpg",
+            ),
+            (
+                "/data/root/default/Movies",
+                "/var/lib/jellyfin/root/default/Movies",
+            ),
+        ] {
+            assert_eq!(moved(path, &moves).as_deref(), Some(to), "{path}");
         }
     }
 

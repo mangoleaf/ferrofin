@@ -11,12 +11,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use ferrofin_core::event_manager::consumer_done;
 use ferrofin_core::file_system::FerrofinFileSystem;
 use ferrofin_core::item_type_lookup::{ItemTypeLookup, derive_item_id, stored_type_name};
+use ferrofin_core::library_changed_notifier::LibraryChangedNotifier;
 use ferrofin_core::{
-    FerrofinItemCountService, FerrofinItemPersistenceService, FerrofinItemRepository,
-    FerrofinLibraryManager, FerrofinLinkedChildrenService, FerrofinPeopleRepository,
-    FerrofinVirtualFolderManager, LibraryScanner,
+    FerrofinEventManager, FerrofinItemCountService, FerrofinItemPersistenceService,
+    FerrofinItemRepository, FerrofinLibraryManager, FerrofinLinkedChildrenService,
+    FerrofinPeopleRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
@@ -24,6 +26,8 @@ use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
+use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::events::EventManager;
 use ferrofin_traits::library::{LibraryManager as _, VirtualFolderManager};
 use ferrofin_traits::persistence::{
     ItemPersistenceService as _, ItemRepository, LocalVersionGroup,
@@ -528,6 +532,126 @@ async fn split_keeps_the_local_versions() {
         links_under(&db, primary).await,
         vec![(local, 2, 0), (adopted, 2, 1)]
     );
+}
+
+/// `DeleteAlternateSources` saves each version, then the primary, with
+/// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+/// (`VideosController.cs:160-171`): each save stamps `DateLastSaved` and is
+/// announced, so open clients are told the versions split (`ItemsUpdated`).
+#[tokio::test]
+async fn split_saves_and_announces_each_version_and_the_primary() {
+    let db = test_db().await;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+    let events = FerrofinEventManager::new();
+    let changes = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = Arc::clone(&changes);
+    events.subscribe(
+        "LibraryChanged",
+        Arc::new(move |payload: &str| {
+            sink.lock()
+                .expect("sink")
+                .push(serde_json::from_str(payload).expect("json"));
+            consumer_done()
+        }),
+    );
+    // Its window never closes on its own: the test flushes it.
+    let notifier = Arc::new(LibraryChangedNotifier::new(
+        Arc::new(events) as Arc<dyn EventManager>,
+        std::time::Duration::from_secs(3600),
+    ));
+    persistence.set_change_notifier(Arc::clone(&notifier));
+    let library = FerrofinLibraryManager::new(
+        Arc::new(FerrofinItemRepository::new(
+            db.clone(),
+            Arc::new(ItemTypeLookup::new()),
+        )),
+        Arc::new(FerrofinItemCountService::new(db.clone())),
+        persistence.clone(),
+        Arc::new(FerrofinPeopleRepository::new(db.clone())),
+    )
+    .with_providers(Arc::new(
+        ferrofin_providers::LocalProviderManager::default()
+            .with_image_store(persistence.clone(), tmp.path().join("metadata")),
+    ));
+    let (primary, merged) = (Uuid::new_v4(), Uuid::new_v4());
+    movie(&db, primary, PRIMARY_PATH, None, None).await;
+    movie(&db, merged, "/movies/Elsewhere/Movie.mkv", None, None).await;
+
+    // Asked of the version, which stands for its primary, or of the primary.
+    for asked in [merged, primary] {
+        persistence
+            .set_primary_version_id(merged, Some(primary))
+            .await
+            .expect("merge");
+        sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00'"#)
+            .execute(db.writer())
+            .await
+            .expect("age");
+
+        library
+            .remove_alternate_sources(asked)
+            .await
+            .expect("split");
+
+        assert_eq!(version_of(&db, merged).await, (None, Some(key(merged))));
+        for id in [merged, primary] {
+            let saved: String =
+                sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+                    .bind(guid_to_db(id))
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("row");
+            assert_ne!(saved, "2000-01-01 00:00:00", "{asked}: {id} was not saved");
+        }
+        notifier.flush().await;
+        let updated: Vec<String> = std::mem::take(&mut *changes.lock().expect("changes"))
+            .iter()
+            .flat_map(|c| c["ItemsUpdated"].as_array().cloned().unwrap_or_default())
+            .map(|v| v.as_str().unwrap_or_default().to_owned())
+            .collect();
+        for id in [merged, primary] {
+            assert!(
+                updated.contains(&key(id)),
+                "{asked}: {id} not in {updated:?}"
+            );
+        }
+    }
+}
+
+/// `GetItemById<Video>(item.PrimaryVersionId.Value)` is null for a version
+/// whose primary is gone or is no video, and the controller answers `404`
+/// before it changes anything (`VideosController.cs:150-158`).
+#[tokio::test]
+async fn split_of_a_version_whose_primary_is_no_video_is_not_found() {
+    let db = test_db().await;
+    let library = library_manager(&db);
+    let folder = Uuid::new_v4();
+    FerrofinItemPersistenceService::new(db.clone())
+        .save_items(&[BaseItemEntity {
+            id: guid_to_db(folder),
+            type_: stored_type_name(BaseItemKind::Folder)
+                .expect("folder type")
+                .to_owned(),
+            name: Some("Folder".to_owned()),
+            path: Some("/movies/Folder".to_owned()),
+            is_folder: true,
+            ..BaseItemEntity::default()
+        }])
+        .await
+        .expect("save folder");
+    for primary in [Uuid::new_v4(), folder] {
+        let version = Uuid::new_v4();
+        movie(&db, version, VERSION_PATH, None, Some(primary)).await;
+
+        let split = library.remove_alternate_sources(version).await;
+
+        assert!(
+            matches!(split, Err(ServiceError::NotFound(_))),
+            "{primary}: {split:?}"
+        );
+        assert_eq!(version_of(&db, version).await.0, Some(primary));
+    }
 }
 
 /// `POST /Videos/MergeVersions` picks the first video (by id) that already

@@ -1841,10 +1841,12 @@ const AGGREGATE_VIRTUAL_CHILD_TYPES: [&str; 3] = [
 /// there is the concatenated set (`UserRootFolder.cs:96-102`), so the candidates
 /// are BOTH groups:
 ///
-/// 1. the user root's own children, the `CollectionFolder` views, whose
-///    `PhysicalLocations` are the library's configured locations — a physical
-///    library root under the aggregate (as in a database scanned by Jellyfin) is
-///    therefore shown as the view containing it;
+/// 1. the user root's own children, the `CollectionFolder` views the user may
+///    open (`Folder.AddChildrenFromCollection` keeps those passing
+///    `IsVisible(user)`), whose `PhysicalLocations` are the library's configured
+///    locations — a physical library root under the aggregate (as in a database
+///    scanned by Jellyfin) is therefore shown as the view containing it, and
+///    where two libraries share that path, as the one the user can open;
 /// 2. the aggregate's virtual children, whose `PhysicalLocations` is `[Path]` —
 ///    such a folder matches itself, so the walk continues THROUGH it. Ferrofin
 ///    used to leave that group out of the candidate set entirely, and a
@@ -1860,6 +1862,7 @@ async fn translate_parent_item(
     state: &AppState,
     item: &BaseItemEntity,
     grandparent: Option<&BaseItemEntity>,
+    user: &UserEntity,
 ) -> Result<Option<BaseItemEntity>, ApiError> {
     if grandparent.is_none_or(|g| short_type(g) != "AggregateFolder") {
         return Ok(Some(item.clone()));
@@ -1874,20 +1877,28 @@ async fn translate_parent_item(
     }
     // Candidate group 1: the `CollectionFolder` views.
     let folders = state.virtual_folders.library_folders().await?;
-    // `GetChildren(user, true).FirstOrDefault(…)`: the first by `SortName`,
-    // not by the listing, which comes in the file system's order.
-    let Some(view_id) = folders
+    let mut candidates: Vec<_> = folders
         .iter()
         .filter(|vf| vf.locations.iter().any(|loc| loc == path))
-        .min_by_key(|vf| {
-            ferrofin_util::sort_name::create_sort_name(vf.name.as_deref().unwrap_or_default())
-        })
-        .and_then(|vf| vf.item_id.as_deref())
-        .and_then(|id| Uuid::parse_str(id).ok())
-    else {
-        return Ok(None);
-    };
-    Ok(state.library.get_item_by_id(view_id).await?)
+        .collect();
+    // `GetChildren(user, true).FirstOrDefault(…)`: by `SortName`, not by the
+    // listing, which comes in the file system's order, the first view that
+    // passes `IsVisible(user)`.
+    candidates.sort_by_cached_key(|vf| {
+        ferrofin_util::sort_name::create_sort_name(vf.name.as_deref().unwrap_or_default())
+    });
+    for view_id in candidates
+        .iter()
+        .filter_map(|vf| vf.item_id.as_deref())
+        .filter_map(|id| Uuid::parse_str(id).ok())
+    {
+        if let Some(view) = state.library.get_item_by_id(view_id).await?
+            && state.library.is_item_visible(&view, user).await?
+        {
+            return Ok(Some(view));
+        }
+    }
+    Ok(None)
 }
 
 /// `GET /Items/{itemId}/Ancestors` — an item's parents, nearest first.
@@ -1927,8 +1938,8 @@ async fn get_ancestors(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut index = 0;
     while let Some(parent) = chain.get(index) {
-        let parent = if user.is_some() {
-            match translate_parent_item(&state, parent, chain.get(index + 1)).await? {
+        let parent = if let Some(user) = user.as_deref() {
+            match translate_parent_item(&state, parent, chain.get(index + 1), user).await? {
                 Some(translated) => translated,
                 None => break,
             }

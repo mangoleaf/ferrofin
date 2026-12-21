@@ -254,11 +254,12 @@ EOS
   run ! grep -q '^run ' state/calls
 }
 
-@test "run.sh: a route record names a data directory, a configuration directory and a kind it knows" {
+@test "run.sh: a route record names a data directory, a configuration directory, a kind and a return layout it knows" {
   mkdir -p repo/gates
   gates=$(cd "$ROUNDTRIP/.." && pwd)
   scratch_repo "$gates"
-  for record in 'x|f|g|s|data|-|path' 'x|f|g|s|/data|etc|path' 'x|f|g|s|/data|-|odd'; do
+  for record in 'x|f|g|s|data|-|path|docker' 'x|f|g|s|/data|etc|path|docker' 'x|f|g|s|/data|-|odd|docker' \
+      'x|f|g|s|/data|-|path|windows' 'x|f|g|s|/data|-|path'; do
     echo "ROUNDTRIP_ROUTES=('$record')" > repo/gates/roundtrip/routes.sh
     run --separate-stderr repo/gates/roundtrip/run.sh --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
       --fixtures "$TMP/fixtures" --work "$TMP/w"
@@ -283,6 +284,47 @@ EOS
   grep -q '^Exported /var/lib/ferrofin into /route/jellyfin$' "$TMP/w/12.4-debian/export.log"
   [ -f fixtures/jellyfin-12.4-debian/config/system.xml ]   # moved in the copy, never in the fixture
   [ ! -e "$TMP/w/12.4-debian/ferrofin-config" ]   # a passed route keeps no copy
+}
+
+@test "run.sh: a route returning to the Debian layout exports for it, moves the configuration out and starts Jellyfin in the package's directories" {
+  mkdir -p repo/gates
+  gates=$(cd "$ROUNDTRIP/.." && pwd)
+  scratch_repo "$gates"
+  echo "ROUNDTRIP_ROUTES=('12.4-debian-to-debian|jellyfin-12.4-debian|12.2.0|jellyfin-12.4-debian|/var/lib/ferrofin|/etc/ferrofin|path|debian')" \
+    > repo/gates/roundtrip/routes.sh
+  fake_fixture jellyfin-12.4-debian 12.2.0 jellyfin-12.4-debian
+  mkdir fixtures/jellyfin-12.4-debian/config
+  printf '<NetworkConfiguration>\n  <InternalHttpPort>8097</InternalHttpPort>\n</NetworkConfiguration>\n' \
+    > fixtures/jellyfin-12.4-debian/config/network.xml
+  run repo/gates/roundtrip/run.sh --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test --fixtures "$TMP/fixtures" \
+    --work "$TMP/w" --run-id dd
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS  12.4-debian-to-debian"* ]]
+  [ "$(jq -r 'select(.event == "check" and .verdict != "PASS") | .check' "$TMP/w/results.jsonl")" = "" ]
+  jq -e 'select(.event == "check" and .stage == "Export" and (.check | startswith("every stored path")))' \
+    "$TMP/w/results.jsonl" >/dev/null
+  debian_dir=$TMP/w/12.4-debian-to-debian
+  grep -qE -- "--name rt-dd-12.4-debian-to-debian-export .* export-jellyfin --layout debian --out /route/jellyfin$" state/calls
+  # both of Jellyfin's starts: the package's four directories, each named in its variable, the configuration the one
+  # moved out of the export, never mounted inside the program data, and the port its network.xml names
+  dirs="-v $debian_dir/jellyfin:/var/lib/jellyfin -v $debian_dir/jellyfin-config:/etc/jellyfin"
+  dirs+=" -v $debian_dir/jellyfin-cache:/var/cache/jellyfin -v $debian_dir/jellyfin-log:/var/log/jellyfin"
+  dirs+=" -e JELLYFIN_DATA_DIR=/var/lib/jellyfin -e JELLYFIN_CONFIG_DIR=/etc/jellyfin"
+  dirs+=" -e JELLYFIN_CACHE_DIR=/var/cache/jellyfin -e JELLYFIN_LOG_DIR=/var/log/jellyfin -e XDG_CACHE_HOME=/var/cache/jellyfin"
+  for role in jellyfin jellyfin-again; do
+    grep -qF -- "--name rt-dd-12.4-debian-to-debian-$role --user $(id -u):$(id -g) -p 127.0.0.1::8097 " state/calls
+    grep -E -- "^run .*--name rt-dd-12.4-debian-to-debian-$role " state/calls | grep -qF -- " $dirs -v $debian_dir/livetv:/livetv:ro "
+  done
+  run ! grep -E -- "^run .*--name rt-dd-12.4-debian-to-debian-jellyfin.* -v [^ ]*:/(config|cache) " state/calls
+  [ ! -e "$debian_dir/jellyfin-config" ]   # a passed route keeps no copy
+  [ ! -e "$debian_dir/jellyfin-log" ]
+  # a failed route keeps its copies: the configuration was moved out of the export, not copied
+  FAKE_JELLYFIN=loses run repo/gates/roundtrip/run.sh --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
+    --fixtures "$TMP/fixtures" --work "$TMP/w2"
+  [ "$status" -eq 1 ]
+  [ ! -e "$TMP/w2/12.4-debian-to-debian/jellyfin/config" ]
+  [ -f "$TMP/w2/12.4-debian-to-debian/jellyfin-config/network.xml" ]
+  [ -d "$TMP/w2/12.4-debian-to-debian/jellyfin-log" ]
 }
 
 @test "run.sh: a messy route mounts its own media tree, and fails without it" {

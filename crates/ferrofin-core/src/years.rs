@@ -105,8 +105,8 @@ impl YearStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if a directory cannot be created or a row cannot be
-    /// written.
+    /// Returns an error if a directory cannot be created or its dates read, or
+    /// a row cannot be written.
     pub async fn ensure_missing(&self, years: &[i32]) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let mut created = Vec::new();
         for &year in years {
@@ -131,11 +131,15 @@ impl YearStore {
             {
                 continue;
             }
-            let entity = self.entity(id, year);
+            let mut entity = self.entity(id, year);
             if let Some(path) = entity.path.as_deref() {
                 tokio::fs::create_dir_all(path)
                     .await
                     .map_err(|e| ServiceError::backend(format!("create year directory: {e}")))?;
+                let (date_created, date_modified) =
+                    crate::by_name_store::directory_dates(path).await?;
+                entity.date_created = Some(date_created);
+                entity.date_modified = Some(date_modified);
             }
             self.persistence
                 .save_items(std::slice::from_ref(&entity))
@@ -209,6 +213,16 @@ mod tests {
     async fn ensure_missing_creates_year_rows_with_path_derived_ids() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (db, store) = store(&tmp).await;
+        // A directory a removed 2004 row left behind: its dates are the new row's.
+        let dir_2004 = tmp.path().join("metadata/Year/2004");
+        std::fs::create_dir_all(&dir_2004).expect("dir");
+        let written = chrono::DateTime::parse_from_rfc3339("2020-01-02T03:04:05Z")
+            .expect("date")
+            .with_timezone(&Utc);
+        std::fs::File::open(&dir_2004)
+            .expect("open dir")
+            .set_modified(written.into())
+            .expect("set mtime");
         let created = store
             .ensure_missing(&[1999, 0, -5, 2004])
             .await
@@ -231,6 +245,12 @@ mod tests {
         assert_eq!(row.sort_name.as_deref(), Some("0000001999"));
         assert!(!row.is_folder);
         assert_eq!(row.clean_name.as_deref(), Some("1999"));
+        let row_2004 = fetch_item(&db, store.id_of(2004).expect("id")).await;
+        assert_eq!(
+            (row_2004.date_created, row_2004.date_modified),
+            (Some(written), Some(written)),
+            "CreationTimeUtc (the older of ctime and mtime) and LastWriteTimeUtc"
+        );
         // Idempotent: nothing new for years that already have rows.
         let again = store.ensure_missing(&[1999, 2004]).await.expect("again");
         assert!(again.is_empty(), "{again:?}");

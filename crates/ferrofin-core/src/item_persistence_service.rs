@@ -282,7 +282,9 @@ fn item_value_ids_sql(count: usize) -> String {
 /// a `MusicArtist` is `IsAccessedByName` (`MusicArtist.cs:30-33`,
 /// `IsFolder => !IsAccessedByName`).
 fn by_name_insert_sql(count: usize) -> String {
-    // `DateCreated` is `CreateItemByName`'s (`LibraryManager.cs:1374-1381`).
+    // `DateCreated` is set as `CreateItemByName` sets it
+    // (`LibraryManager.cs:1374-1381`), but at the scan's time: the scan
+    // makes no directory to take it from (gl-2235).
     // Its `DateModified` is not stored: the validator's refresh of the new row
     // restats its path, a directory, which has none (D2), and the post-scan
     // pass that ports that refresh stamps the rest.
@@ -1184,6 +1186,24 @@ async fn set_container_path<'e>(
         .await
         .map_err(db_err)?;
     Ok(())
+}
+
+/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`.
+/// An existing row wins, whatever id it carries: Jellyfin's own on an adopted
+/// database, or the one a scan materialized (gl-1597, gl-1624).
+async fn existing_by_name_id<'e>(
+    conn: impl sqlx::SqliteExecutor<'e>,
+    type_name: &str,
+    clean: &str,
+) -> Result<Option<String>, ServiceError> {
+    sqlx::query_scalar(
+        r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
+    )
+    .bind(type_name)
+    .bind(clean)
+    .fetch_optional(conn)
+    .await
+    .map_err(db_err)
 }
 
 /// Puts the orphans an older Ferrofin created into `container`.
@@ -3733,6 +3753,8 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         kind: BaseItemKind,
         name: &str,
         path: &str,
+        date_created: chrono::DateTime<chrono::Utc>,
+        date_modified: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Uuid>, ServiceError> {
         let name = name.trim();
         let (Some(type_name), false) = (stored_type_name(kind), name.is_empty()) else {
@@ -3746,17 +3768,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        // An existing row wins, whatever id it carries — Jellyfin's own on an
-        // adopted database, or the one a scan materialized.
-        let existing: Option<String> = sqlx::query_scalar(
-            r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
-        )
-        .bind(type_name)
-        .bind(&clean)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if let Some(id) = existing {
+        if let Some(id) = existing_by_name_id(&mut *tx, type_name, &clean).await? {
             tx.rollback().await.map_err(db_err)?;
             return Ok(Uuid::parse_str(&id).ok());
         }
@@ -3822,7 +3834,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 "IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem","#,
                 unset_columns!(),
                 r#")
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,0,0,0,0,0,0,0,"#,
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,0,0,0,0,0,"#,
                 unset_values!(),
                 ")"
             ),
@@ -3841,13 +3853,30 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             None,
         ))
         .bind(self.virtual_paths.reverse(path))
-        .bind(datetime_to_db(chrono::Utc::now()))
+        .bind(datetime_to_db(date_created))
+        .bind(datetime_to_db(date_modified))
         .bind(unrated_type_name(kind))
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some(id))
+    }
+
+    async fn by_name_item_id(
+        &self,
+        kind: BaseItemKind,
+        name: &str,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        let name = name.trim();
+        let (Some(type_name), false) = (stored_type_name(kind), name.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(
+            existing_by_name_id(self.db.pool(), type_name, &get_clean_value(name))
+                .await?
+                .and_then(|id| Uuid::parse_str(&id).ok()),
+        )
     }
 
     async fn by_name_rows_without_path(
@@ -8854,8 +8883,9 @@ mod tests {
         let mut kept = expected_defaults();
         kept[3] = Some("Kept".to_owned());
         assert_eq!(stored_defaults(&db, legacy_rekeyed).await, kept);
+        let now = chrono::Utc::now();
         let artist = store
-            .ensure_by_name_item(BaseItemKind::MusicArtist, "Band", "/artists/Band")
+            .ensure_by_name_item(BaseItemKind::MusicArtist, "Band", "/artists/Band", now, now)
             .await
             .unwrap()
             .unwrap();
@@ -10989,11 +11019,14 @@ mod tests {
                 .as_deref(),
             Some("7566EE57-563D-F93E-E76C-CE4F2C4349A7")
         );
+        let now = chrono::Utc::now();
         let created = svc
             .ensure_by_name_item(
                 BaseItemKind::Genre,
                 "Comedy",
                 "/config/metadata/Genre/Comedy",
+                now,
+                now,
             )
             .await
             .expect("ensure")
@@ -11066,11 +11099,14 @@ mod tests {
             "a stored artist keeps its id"
         );
 
+        let now = chrono::Utc::now();
         let created = svc
             .ensure_by_name_item(
                 BaseItemKind::MusicArtist,
                 "Guest",
                 "/config/metadata/artists/Guest",
+                now,
+                now,
             )
             .await
             .expect("ensure");
@@ -15886,13 +15922,20 @@ mod tests {
         svc.save_item_values(gone, &[(0, "Chet Baker".to_owned())])
             .await
             .expect("values");
+        let now = chrono::Utc::now();
         let by_name = |name: &'static str| {
             let svc = &svc;
             async move {
-                svc.ensure_by_name_item(BaseItemKind::MusicArtist, name, "/metadata/artists")
-                    .await
-                    .expect("by-name artist")
-                    .expect("an id")
+                svc.ensure_by_name_item(
+                    BaseItemKind::MusicArtist,
+                    name,
+                    "/metadata/artists",
+                    now,
+                    now,
+                )
+                .await
+                .expect("by-name artist")
+                .expect("an id")
             }
         };
         let chet = by_name("Chet Baker").await;

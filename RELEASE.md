@@ -345,12 +345,17 @@ For template/values fixes with no app change:
 ```bash
 docker buildx imagetools inspect ghcr.io/mangoleaf/ferrofin:vX.Y.Z   # linux/amd64 and linux/arm64
 docker pull ghcr.io/mangoleaf/ferrofin:vX.Y.Z
+docker run --rm ghcr.io/mangoleaf/ferrofin:vX.Y.Z --version  # prints ferrofin-server vX.Y.Z
 docker run --rm -p 8096:8096 ghcr.io/mangoleaf/ferrofin:vX.Y.Z &
-curl -s localhost:8096/System/Info/Public | jq .Version      # prints vX.Y.Z
+curl -s localhost:8096/System/Info/Public | jq .Version      # the server answers; prints the Jellyfin version, not vX.Y.Z
 helm pull oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin --version X.Y.Z
 gh release list --limit 3 --json tagName,isDraft           # vX.Y.Z is a draft until published
 gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs + checksums
 ```
+
+`/System/Info/Public` reports the Jellyfin release Ferrofin emulates (`JELLYFIN_API_VERSION` in
+`crates/ferrofin-api/src/openapi.rs`) as its `Version`, because clients gate on it; the image's
+release is what `--version` prints.
 
 The Release is a draft until its notes are written and it is published (step 4 above).
 The GitLab mirror creates no Release: the GitHub Release is the only one.

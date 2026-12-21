@@ -566,7 +566,9 @@ pub trait LibraryManager: Send + Sync {
     /// [`ServiceError::InvalidInput`] (the controller's `400`). An index that is
     /// out of range is a no-op, mirroring C#'s "nothing to do" branch. The
     /// concrete manager delegates to
-    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images).
+    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images),
+    /// or for a Chapter exchanges the two chapters' image files; a file or
+    /// folder that is gone is a [`ServiceError::NotFound`].
     ///
     /// The default is a no-op so managers without a persistence seam (test
     /// doubles) compile unchanged; the concrete manager overrides it.
@@ -873,9 +875,12 @@ pub trait LibraryManager: Send + Sync {
     /// Removes the alternate-version links of a video (and of its whole group).
     ///
     /// Port of `VideosController.DeleteAlternateSources`: resolves the item's
-    /// primary version, then clears the `PrimaryVersionId` pointer on the primary
-    /// and on every item linked to it, so each becomes a standalone version again.
-    /// Returns [`ServiceError::NotFound`] when the item does not exist.
+    /// primary version, then clears the `PrimaryVersionId` pointer on every
+    /// item linked to it and on the primary, saving each with
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so each becomes a
+    /// standalone version again and clients are told.
+    /// Returns [`ServiceError::NotFound`] when the item does not exist, or when
+    /// it stands for a primary that is missing or no video.
     ///
     /// The default implementation reports the operation as unsupported (see
     /// [`merge_versions`](Self::merge_versions)); `FerrofinLibraryManager` overrides

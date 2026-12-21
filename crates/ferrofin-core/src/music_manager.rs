@@ -42,6 +42,7 @@ pub struct FerrofinMusicManager {
     items: Arc<dyn ItemRepository>,
     users: Option<Arc<dyn UserManager>>,
     by_name: Option<crate::by_name_store::ByNameStore>,
+    visibility: Option<Arc<crate::item_visibility::ItemVisibility>>,
 }
 
 impl std::fmt::Debug for FerrofinMusicManager {
@@ -84,6 +85,7 @@ impl FerrofinMusicManager {
             items,
             users: None,
             by_name: None,
+            visibility: None,
         }
     }
 
@@ -109,6 +111,18 @@ impl FerrofinMusicManager {
     #[must_use]
     pub fn with_by_name_store(mut self, store: crate::by_name_store::ByNameStore) -> Self {
         self.by_name = Some(store);
+        self
+    }
+
+    /// Attaches the `IsVisible(user)` evaluator a folder seed's walk tests each
+    /// folder it finds with (`Folder.AddChildrenFromCollection`). Without it
+    /// (unit-test composition) the walk keeps every folder.
+    #[must_use]
+    pub fn with_visibility(
+        mut self,
+        visibility: Arc<crate::item_visibility::ItemVisibility>,
+    ) -> Self {
+        self.visibility = Some(visibility);
         self
     }
 
@@ -213,16 +227,25 @@ impl FerrofinMusicManager {
     /// `GetRecursiveChildren` adds each folder's linked children at every
     /// level (`Folder.AddChildren`), so the walk is `descendant_of_id`'s
     /// physical and linked descendants, not the `AncestorIds` closure alone.
+    /// For a user it walks only the linked folders and link owners the user
+    /// can see (`AddChildrenFromCollection`'s `IsVisible(user)`).
     async fn mix_from_folder(
         &self,
         seed: &BaseItemEntity,
         seed_id: Uuid,
         user: Option<Arc<UserEntity>>,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let descendant_roots = match (&user, &self.visibility) {
+            (Some(user), Some(visibility)) => {
+                Some(visibility.descendant_roots(seed_id, user).await?)
+            }
+            _ => None,
+        };
         let children = self
             .items
             .get_item_list(&InternalItemsQuery {
                 descendant_of_id: Some(seed_id),
+                descendant_roots,
                 include_item_types: vec![BaseItemKind::Audio],
                 recursive: true,
                 user: user.clone(),
@@ -707,6 +730,137 @@ mod tests {
             .expect("mix");
         let names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
         assert_eq!(names, vec!["Rock In"]);
+    }
+
+    /// An `Audio` row in `library`, with `genre` on the row and as a genre item.
+    async fn seed_library_song(db: &Database, id: Uuid, name: &str, genre: &str, library: Uuid) {
+        crate::test_support::seed_top_parented_item(db, id, BaseItemKind::Audio, name, library)
+            .await;
+        set_genres(db, id, genre).await;
+        seed_item_genre(db, id, genre).await;
+    }
+
+    /// Saves `id`'s row with `edit` applied, through the persistence service.
+    async fn edit_row(db: &Database, id: Uuid, edit: impl FnOnce(&mut BaseItemEntity)) {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+        let mut row = crate::test_support::fetch_item(db, id).await;
+        edit(&mut row);
+        crate::FerrofinItemPersistenceService::new(db.clone())
+            .save_items(std::slice::from_ref(&row))
+            .await
+            .expect("save");
+    }
+
+    /// `GetRecursiveChildren(user, …)` keeps only the children that pass
+    /// `IsVisible(user)` and descends only into those
+    /// (`Folder.AddChildrenFromCollection`): a playlist private to another
+    /// user (`Playlist.IsVisible`: owner, shares or open access), linked into
+    /// a box set seed or under the Playlists folder seed, and a box set the
+    /// user's tag rules hide, a level down, add none of their members' genres,
+    /// though the user may open those songs, nor does what the hidden box set
+    /// links.
+    #[tokio::test]
+    async fn a_folder_seed_skips_the_folders_the_user_cannot_see() {
+        let db = test_db().await;
+        let library = Uuid::from_u128(0x501);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Music").await;
+        let [rock, jazz, blues, pop, country] =
+            [0x101, 0x102, 0x103, 0x104, 0x105].map(Uuid::from_u128);
+        for (id, genre) in [
+            (rock, "Rock"),
+            (jazz, "Jazz"),
+            (blues, "Blues"),
+            (pop, "Pop"),
+            (country, "Country"),
+        ] {
+            seed_library_song(&db, id, &format!("{genre} A"), genre, library).await;
+        }
+        let mut users = Vec::new();
+        for (id, name) in [(0x601, "owner"), (0x602, "other")] {
+            let id = Uuid::from_u128(id);
+            users.push(crate::test_support::seed_named_user(&db, id, name).await);
+            crate::test_support::grant_default_permissions(&db, id).await;
+        }
+        let [owner, other] = <[UserEntity; 2]>::try_from(users).expect("two users");
+        crate::user_entity_ext::set_preference(
+            &db,
+            &other.id,
+            ferrofin_db::enums::PreferenceKind::BlockedTags,
+            &["Hidden".to_owned()],
+        )
+        .await
+        .expect("blocked tags");
+        let playlists = Uuid::from_u128(0x301);
+        seed_folder_item(
+            &db,
+            playlists,
+            BaseItemKind::PlaylistsFolder,
+            "Playlists",
+            None,
+        )
+        .await;
+        // A private playlist each, under the Playlists folder: the owner's
+        // holds the jazz song, the other user's the rock song.
+        for (id, user, song) in [(0x302, &owner, jazz), (0x303, &other, rock)] {
+            let id = Uuid::from_u128(id);
+            seed_folder_item(&db, id, BaseItemKind::Playlist, "List", Some(playlists)).await;
+            edit_row(&db, id, |row| {
+                row.path = Some(format!("/server/data/playlists/{id}"));
+                row.data = Some(
+                    serde_json::json!({"OwnerUserId": user.id, "OpenAccess": false}).to_string(),
+                );
+            })
+            .await;
+            set_ancestors(&db, id, &[playlists]).await;
+            link(&db, id, song).await;
+        }
+        // set -> outer -> hidden_set -> deep, one level each: the tag-hidden
+        // box set at the second level hides the visible one it links.
+        let [set, outer, hidden_set, deep] = [0x201, 0x202, 0x203, 0x204].map(Uuid::from_u128);
+        for (id, name) in [
+            (set, "Set"),
+            (outer, "Outer"),
+            (hidden_set, "Tagged"),
+            (deep, "Deep"),
+        ] {
+            seed_folder_item(&db, id, BaseItemKind::BoxSet, name, None).await;
+        }
+        edit_row(&db, hidden_set, |row| row.tags = Some("Hidden".to_owned())).await;
+        link(&db, set, rock).await;
+        link(&db, set, Uuid::from_u128(0x302)).await;
+        link(&db, set, outer).await;
+        link(&db, outer, pop).await;
+        link(&db, outer, hidden_set).await;
+        link(&db, hidden_set, blues).await;
+        link(&db, hidden_set, deep).await;
+        link(&db, deep, country).await;
+        let mgr =
+            manager(&db).with_visibility(Arc::new(crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            )));
+
+        for (seed_id, user, expected) in [
+            (
+                set,
+                &owner,
+                vec!["Blues A", "Country A", "Jazz A", "Pop A", "Rock A"],
+            ),
+            (set, &other, vec!["Pop A", "Rock A"]),
+            (playlists, &owner, vec!["Jazz A"]),
+            (playlists, &other, vec!["Rock A"]),
+        ] {
+            let seed = crate::test_support::fetch_item(&db, seed_id).await;
+            let mix = mgr
+                .mix_from_folder(&seed, seed_id, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{} for {}", seed.type_, user.id);
+        }
     }
 
     /// `GetInstantMixFromGenres` catches a `GetMusicGenre` that throws and

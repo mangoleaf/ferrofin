@@ -1,6 +1,7 @@
 //! `ferrofin-server export-jellyfin`: copies a stopped data directory and a
 //! consistent snapshot of its database into a new directory in the layout of
-//! Jellyfin's docker image, leaving the source untouched, and writes
+//! Jellyfin's docker image or its Debian package (`--layout`), leaving the
+//! source untouched, and writes
 //! Ferrofin's configuration over the copy as the XML Jellyfin reads. It is the
 //! way back to Jellyfin (`docs/EXPORT.md`).
 //!
@@ -14,8 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use ferrofin_core::config_export::{self, ConfigExport, LiveTvExport};
 use ferrofin_db::export::{
-    ContainerFile, DOCKER, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT, LeftOut,
-    LibraryContainer, Preflight, SourceDirs,
+    ContainerFile, DEBIAN, DOCKER, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT,
+    Layout, LeftOut, LibraryContainer, Preflight, SourceDirs,
 };
 
 use crate::config::Config;
@@ -30,6 +31,40 @@ pub struct ExportJellyfinArgs {
     /// The directory to write the export into.
     #[arg(long = "out", value_name = "DIR")]
     pub out: PathBuf,
+
+    /// The layout of the Jellyfin the export is for: the directories the
+    /// paths it stores name.
+    #[arg(long, value_enum, default_value = "docker")]
+    pub layout: ExportLayout,
+}
+
+/// The layout `export-jellyfin` writes (`--layout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExportLayout {
+    /// Jellyfin's docker image: one volume at /config.
+    #[default]
+    Docker,
+    /// Jellyfin's Debian package: program data at /var/lib/jellyfin, the
+    /// configuration at /etc/jellyfin.
+    Debian,
+}
+
+impl ExportLayout {
+    /// The directories the stored paths name.
+    fn layout(self) -> &'static Layout {
+        match self {
+            Self::Docker => &DOCKER,
+            Self::Debian => &DEBIAN,
+        }
+    }
+
+    /// What must reach a path or a tuner for Jellyfin, in the loss report.
+    fn jellyfin(self) -> &'static str {
+        match self {
+            Self::Docker => "Jellyfin's container",
+            Self::Debian => "the Jellyfin server",
+        }
+    }
 }
 
 /// How long the check for a running server waits on a listener that accepted
@@ -55,8 +90,8 @@ const TASK_RESULTS: &str = "task_results.json";
 /// under (`CONFIG_FILE_NAME`).
 const SYSTEM_DOCUMENT: &str = "system.json";
 
-/// Exports `config`'s data directory into `args.out`, in the layout of
-/// Jellyfin's docker image ([`DOCKER`]), writes the loss report into it
+/// Exports `config`'s data directory into `args.out`, in the layout
+/// `args.layout` names ([`DOCKER`] by default), writes the loss report into it
 /// ([`LOSS_REPORT`]) and prints what it wrote and the report.
 ///
 /// Before anything is written, the export refuses to run when completing it
@@ -87,10 +122,10 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         )
     };
     let dirs = source_dirs(config);
-    let preflight =
-        ferrofin_db::export::refuse_unsafe(&dirs, &DOCKER, &config.database_path(), out)
-            .await
-            .with_context(nothing_written)?;
+    let layout = args.layout.layout();
+    let preflight = ferrofin_db::export::refuse_unsafe(&dirs, layout, &config.database_path(), out)
+        .await
+        .with_context(nothing_written)?;
     let target = preflight.target.clone();
     // Where the server would listen and mount: the Networking page's saved
     // port and base URL outrank `config.toml`'s, and a flag or variable
@@ -118,7 +153,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
     let written = async {
         let summary = ferrofin_db::export::export_data_dir(
             &dirs,
-            &DOCKER,
+            layout,
             &config.database_path(),
             &partial,
             ferrofin_health::build_version(),
@@ -127,7 +162,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);
-        let mut inputs = report_inputs(config, &dirs, &summary, &partial).await?;
+        let mut inputs = report_inputs(config, args.layout, &dirs, &summary, &partial).await?;
         live_tv_and_plugins(config, &summary, &partial, &mut configuration, &mut inputs).await?;
         write_configuration(&configuration, &partial).await?;
         let report = loss_report(&summary.edits, &configuration, &inputs);
@@ -174,7 +209,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         }
     };
     print_summary(source, out, &target, &summary, &configuration, replaced);
-    print_paths(config, &target, &summary);
+    print_paths(config, args.layout, &target, &summary);
     print!("\n{report}");
     Ok(())
 }
@@ -291,28 +326,35 @@ fn print_preflight(preflight: &Preflight, config: &Config, dirs: &SourceDirs) {
     }
 }
 
-/// Prints how the export laid out the source and rewrote the stored paths.
-fn print_paths(config: &Config, target: &Path, summary: &ExportSummary) {
-    let paths = &summary.edits.paths;
-    println!(
-        "It is in the layout of Jellyfin's docker image, for a volume mounted at {}: {} rewritten onto it{}.",
-        DOCKER.program_data,
-        count(paths.rewritten, "stored path was", "stored paths were"),
-        if paths.stored.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " from the data directory the database's root and library rows name ({})",
-                paths.stored.join(", ")
-            )
-        }
-    );
+/// Prints how the export laid out the source in `layout` and rewrote the
+/// stored paths, and for the Debian package where each tree goes (D2).
+fn print_paths(config: &Config, layout: ExportLayout, target: &Path, summary: &ExportSummary) {
+    let (paths, into) = (&summary.edits.paths, layout.layout());
+    let rewritten = count(paths.rewritten, "stored path was", "stored paths were");
+    let from = if paths.stored.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " from the data directory the database's root and library rows name ({})",
+            paths.stored.join(", ")
+        )
+    };
+    match layout {
+        ExportLayout::Docker => println!(
+            "It is in the layout of Jellyfin's docker image, for a volume mounted at {}: {rewritten} rewritten onto it{from}.",
+            into.program_data
+        ),
+        ExportLayout::Debian => println!(
+            "It is in the layout of Jellyfin's Debian package, with program data at {} and the configuration at {}: {rewritten} rewritten onto them{from}.",
+            into.program_data, into.config
+        ),
+    }
     let moved = summary.edits.art.moved.len() as u64;
     if moved > 0 {
         println!(
             "{} that earlier Ferrofin builds saved in an item's {}/library/{{ID}} or {{id}} folder moved into the item's own folder, where Jellyfin keeps its art, each under the name Jellyfin gives it.",
             count(moved, "image", "images"),
-            DOCKER.metadata()
+            into.metadata()
         );
     }
     let elsewhere = ran_elsewhere(config, summary);
@@ -323,11 +365,27 @@ fn print_paths(config: &Config, target: &Path, summary: &ExportSummary) {
             config.data_dir.display()
         );
     }
+    // In the Debian layout the configuration is read only once moved.
+    let read_there = match layout {
+        ExportLayout::Docker => ", where Jellyfin reads it",
+        ExportLayout::Debian => "",
+    };
     for (dir, place) in &summary.moved {
         println!(
-            "{} was copied to {}, where Jellyfin reads it.",
+            "{} was copied to {}{read_there}.",
             dir.display(),
             target.join(place).display()
+        );
+    }
+    if layout == ExportLayout::Debian {
+        println!(
+            "To put it in place, move {} to {}, then {} to {}, and give both to the jellyfin user: chown -R jellyfin:jellyfin {} {}",
+            target.join("config").display(),
+            into.config,
+            target.display(),
+            into.program_data,
+            into.config,
+            into.program_data
         );
     }
 }
@@ -425,14 +483,17 @@ struct ReportInputs {
     adopted_timers: (usize, usize),
     /// What the plugin export wrote and left (its files already written).
     plugins: plugins::PluginsExport,
+    /// The layout the export wrote, which names where Jellyfin runs.
+    layout: ExportLayout,
 }
 
 /// Reads what the loss report needs from the files: the size of
 /// the database exported into `partial`, the backups copied there, whether
 /// `config`'s directories keep scheduled-task state, and how the export laid
-/// out `dirs` (`summary`).
+/// out `dirs` (`summary`) in `layout`.
 async fn report_inputs(
     config: &Config,
+    layout: ExportLayout,
     dirs: &SourceDirs,
     summary: &ExportSummary,
     partial: &Path,
@@ -481,6 +542,7 @@ async fn report_inputs(
         metadata_missing: metadata_missing(config, dirs),
         container_files: summary.container_files.clone(),
         library_containers: summary.library_containers.clone(),
+        layout,
         ..ReportInputs::default()
     })
 }
@@ -612,7 +674,7 @@ fn loss_report(
     });
 
     live_tv(&mut report, edits, inputs);
-    plugin_lines(&mut report, &inputs.plugins);
+    plugin_lines(&mut report, &inputs.plugins, inputs.layout);
 
     report.push_str("\nFiles and stored paths:\n");
     for (dir, why) in &inputs.left_out {
@@ -757,6 +819,19 @@ fn live_tv(report: &mut String, edits: &DatabaseEdits, inputs: &ReportInputs) {
     use std::fmt::Write as _;
 
     let (tv, mirrored) = (&inputs.live_tv, &edits.carried.mirrored);
+    let jellyfin = inputs.layout.jellyfin();
+    let (from, at, loopback) = match inputs.layout {
+        ExportLayout::Docker => (
+            "from inside",
+            "in",
+            "which inside Jellyfin's container is the container itself: written as it is because every channel's id is derived from it, so give the container that address (host networking)",
+        ),
+        ExportLayout::Debian => (
+            "from",
+            "on",
+            "which is the Jellyfin server's own machine: written as it is because every channel's id is derived from it, so the tuner must answer there",
+        ),
+    };
     report.push_str("\nLive TV:\n");
     let _ = writeln!(
         report,
@@ -787,8 +862,9 @@ fn live_tv(report: &mut String, edits: &DatabaseEdits, inputs: &ReportInputs) {
         );
     }
     if tv.tuners > 0 {
-        report.push_str(
-            "  Before Jellyfin's first guide refresh (its schedule runs one an hour after its start at the earliest; run Refresh Guide in its scheduled tasks to have it at once), make sure every tuner answers from inside Jellyfin's container: a refresh that cannot read a tuner's channels deletes them, with their favourites, their guide and every timer on them, as Jellyfin does on any refresh. A guide it cannot read leaves the channels, the guide and the timers as they are.\n",
+        let _ = writeln!(
+            report,
+            "  Before Jellyfin's first guide refresh (its schedule runs one an hour after its start at the earliest; run Refresh Guide in its scheduled tasks to have it at once), make sure every tuner answers {from} {jellyfin}: a refresh that cannot read a tuner's channels deletes them, with their favourites, their guide and every timer on them, as Jellyfin does on any refresh. A guide it cannot read leaves the channels, the guide and the timers as they are."
         );
     }
     let (timers, series) = inputs.adopted_timers;
@@ -803,19 +879,19 @@ fn live_tv(report: &mut String, edits: &DatabaseEdits, inputs: &ReportInputs) {
     for (setting, path) in &tv.outside {
         let _ = writeln!(
             report,
-            "  {setting}: {path} is outside the data directory, so it is written as it is: Jellyfin's container must reach it at that path."
+            "  {setting}: {path} is outside the data directory, so it is written as it is: {jellyfin} must reach it at that path."
         );
     }
     for (tuner, path) in &tv.tuner_files {
         let _ = writeln!(
             report,
-            "  Tuner {tuner}: its playlist {path} is a file, written as it is because every channel's id is derived from it: make it readable at that path in Jellyfin's container, or Jellyfin's guide refresh finds no channels and deletes them."
+            "  Tuner {tuner}: its playlist {path} is a file, written as it is because every channel's id is derived from it: make it readable at that path {at} {jellyfin}, or Jellyfin's guide refresh finds no channels and deletes them."
         );
     }
     for (tuner, url) in &tv.tuner_loopback {
         let _ = writeln!(
             report,
-            "  Tuner {tuner}: it is at {url}, a loopback address, which inside Jellyfin's container is the container itself: written as it is because every channel's id is derived from it, so give the container that address (host networking), or Jellyfin's guide refresh finds no channels and deletes them."
+            "  Tuner {tuner}: it is at {url}, a loopback address, {loopback}, or Jellyfin's guide refresh finds no channels and deletes them."
         );
     }
     if !tv.unreadable.is_empty() {
@@ -827,8 +903,9 @@ fn live_tv(report: &mut String, edits: &DatabaseEdits, inputs: &ReportInputs) {
     }
 }
 
-/// The loss report's section on plugin settings (gl-1556, D7).
-fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport) {
+/// The loss report's section on plugin settings (gl-1556, D7), for an export
+/// in `layout`.
+fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport, layout: ExportLayout) {
     use std::fmt::Write as _;
 
     report.push_str("\nPlugins:\n");
@@ -867,7 +944,8 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport) {
     for setting in &plugins.host_paths {
         let _ = writeln!(
             report,
-            "  LDAP-Auth's {setting} names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path."
+            "  LDAP-Auth's {setting} names a file on Ferrofin's server, written as it is: {} must reach it at that path.",
+            layout.jellyfin()
         );
     }
     for (plugin, setting) in &plugins.rounded {
@@ -1221,7 +1299,7 @@ mod tests {
         FirstStartCounts, HistoryRewrite, LibraryContainer, MirroredLiveTv,
     };
 
-    use super::{ReportInputs, amount, loss_report, mebibytes, plugins};
+    use super::{ExportLayout, ReportInputs, amount, loss_report, mebibytes, plugins};
 
     fn table(name: &str, rows: u64) -> DroppedTable {
         DroppedTable {
@@ -1326,7 +1404,30 @@ mod tests {
     /// what an operator reads.
     #[test]
     fn the_loss_report_reads_as_its_golden_file() {
-        let edits = golden_edits();
+        assert_eq!(
+            golden_report(ExportLayout::Docker, &golden_edits()),
+            include_str!("export_cmd/testdata/loss_report.txt")
+        );
+    }
+
+    /// For the Debian package, the lines on what Jellyfin must reach name the
+    /// Jellyfin server rather than a container (gl-1900); the rest reads as
+    /// for docker.
+    #[test]
+    fn the_debian_loss_report_reads_as_its_golden_file() {
+        let mut edits = golden_edits();
+        for kept in &mut edits.art.kept {
+            *kept = kept.replacen("/config/", "/var/lib/jellyfin/", 1);
+        }
+        assert_eq!(
+            golden_report(ExportLayout::Debian, &edits),
+            include_str!("export_cmd/testdata/loss_report_debian.txt")
+        );
+    }
+
+    /// The loss report of an export in `layout` with `edits` and every kind
+    /// of line's inputs.
+    fn golden_report(layout: ExportLayout, edits: &DatabaseEdits) -> String {
         let configuration = ConfigExport {
             files: Vec::new(),
             not_exported: vec![NotExported {
@@ -1386,13 +1487,11 @@ mod tests {
                     found: true,
                 },
             ],
+            layout,
             ..ReportInputs::default()
         };
         with_live_tv_and_plugins(&mut inputs);
-        assert_eq!(
-            loss_report(&edits, &configuration, &inputs),
-            include_str!("export_cmd/testdata/loss_report.txt")
-        );
+        loss_report(edits, &configuration, &inputs)
     }
 
     /// A Ferrofin-native database is given a fresh install's history, on
