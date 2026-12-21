@@ -4191,10 +4191,11 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
     "A searchTerm is ranked and paged by the repository's search (relevance, then SortName), \
      not by the search providers' scores with their 3 × limit candidates paged in memory, and \
      explicit ids are intersected with the term rather than joined to its matches. \
-     SqlSearchProvider's predicate is followed (the trimmed term and its SortName arm), but \
-     not its exclusions (virtual items, the placeholder id, alternate versions of a matched \
-     primary), nor GetItems' fallback to TranslateQuery's predicate when no provider returns \
-     a candidate. Fix path: gl-450.",
+     SqlSearchProvider's predicate is followed (the trimmed term, cleaned for CleanName once \
+     stripped of its diacritics, and its SortName arm), but not its exclusions (virtual \
+     items, the placeholder id, alternate versions of a matched primary), nor GetItems' \
+     fallback to TranslateQuery's predicate when no provider returns a candidate. Fix path: \
+     gl-450.",
     SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
     "An API key without a userId runs at the user root, so a non-recursive request lists every \
      trailer where upstream's parent is the root folder, whose direct children hold none; a \
