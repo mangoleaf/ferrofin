@@ -4523,12 +4523,12 @@ const ITEM_DELETE_PROTECTED_DIVERGENCE: &str = "An item whose path is a library 
      DTO; upstream's Folder.CanDelete() is !IsRoot && IsFileProtocol, so the delete removes \
      that whole library, or every collection or playlist, from disk. Jellyfin bug not ported \
      (docs/UPGRADING.md).";
-/// A protected folder named by the delete's paths is refused only after the metadata goes.
+/// A protected folder named by the delete's paths is refused as the item's own would be.
 const ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE: &str = "A delete whose paths would take a \
      protected folder (a video at a library's root not counted as in a mixed folder names its \
-     containing folder, the library) fails with a 500 after the item's metadata folders are \
-     deleted, its rows and files kept, and its DTO's CanDelete does not predict it; upstream \
-     deletes the folder. Refusing it before anything is deleted is open. Fix path: gl-2217.";
+     containing folder, the library) is refused the same way, a 401 before anything is \
+     deleted, though its DTO's CanDelete, which reads the item's own path, says true; upstream \
+     deletes the folder. Jellyfin bug not ported (docs/UPGRADING.md).";
 /// Files are deleted only in a library this version has scanned in full.
 const ITEM_DELETE_UNSCANNED_DIVERGENCE: &str = "A delete of an item with a file path in a \
      library this version has not finished a full scan of (an adopted Jellyfin database until \
@@ -4547,7 +4547,7 @@ const ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE: &str = "An API key's delete of the u
 const ITEM_DELETE_API_KEY_BY_NAME_DIVERGENCE: &str = "An API key's delete of a Genre, \
      MusicGenre, Studio, Year, Person or a MusicArtist with no parent answers 401 \
      (kinds::can_delete); upstream deletes the row and its metadata folder (IsInternalItem), and \
-     the item is made again at its next lookup or scan. Fix path: gl-2217.";
+     the item is made again at its next lookup or scan. Fix path: gl-2218.";
 
 /// The code path the seven InstantMix rows share after their handler binds the seed id.
 macro_rules! instant_mix_tail {
