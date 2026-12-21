@@ -2197,28 +2197,33 @@ fn append_name_predicates(
 ///
 /// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
 /// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
-/// predicate instead: the term is trimmed, and `SortName` also matches the
-/// term put through `GetSortName(term, true, config)`, when that is not blank.
+/// predicate instead: the term is trimmed, `CleanName` matches it cleaned once
+/// stripped of its diacritics (so "¡ ¿", which strips to " ", finds the names of
+/// more than one word, where cleaned as given it would find every row), and
+/// `SortName` also matches the term put through `GetSortName(term, true,
+/// config)`, when that is not blank.
 /// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
 /// matches `OriginalTitle` with the term stripped of its diacritics; here the
 /// term with them matches too, so "élodie" finds an `OriginalTitle` "Élodie" as
 /// well as "Elodie" (a recorded divergence).
 pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provider_search: bool) {
     let raw = if provider_search { term.trim() } else { term };
+    // Upstream's `rawSearchTerm`: the provider cleans it, not the term (gl-2209).
+    let stripped = provider_search.then(|| remove_diacritics(raw));
+    let clean = get_clean_value(stripped.as_deref().unwrap_or(raw));
     let original = lower_invariant(raw);
     qb.push(r#" AND (bi."CleanName" LIKE "#)
-        .push_bind(format!("%{}%", get_clean_value(term)))
+        .push_bind(format!("%{clean}%"))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
         .push_bind(format!("%{original}%"))
         .push(")");
-    if provider_search {
-        let stripped = remove_diacritics(raw);
-        let stripped_lower = lower_invariant(&stripped);
+    if let Some(stripped) = stripped.as_deref() {
+        let stripped_lower = lower_invariant(stripped);
         if stripped_lower != original {
             qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
                 .push_bind(format!("%{stripped_lower}%"));
         }
-        let shape = create_sort_name(&stripped);
+        let shape = create_sort_name(stripped);
         if !shape.trim().is_empty() {
             qb.push(r#" OR bi."SortName" LIKE "#)
                 .push_bind(format!("%{shape}%"));
