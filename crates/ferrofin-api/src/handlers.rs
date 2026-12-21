@@ -2453,7 +2453,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    handlers/items.rs ProviderSearch::page, which runs \
                    filter_visible_items_standalone over a GET /Items search's rows before ranking \
                    them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
-                   user)); \
+                   user)); translate_query.rs build_search_provider_query over \
+                   item_repository.rs search_provider_candidates' scope_to_user_libraries \
+                   (SqlSearchProvider.ApplyUserAccessFilter: SearchQueryAccessFilter.Build, \
+                   ConfigureUserAccess, ApplyAccessFiltering), append_ancestor_predicates for \
+                   the library scope, the by-name exemption and the by-name access \
+                   (ApplyTopParentFiltering, GetExemptedItemByNameTypes, \
+                   ApplyItemByNameAccessFiltering) and push_access_filter for the parental, \
+                   alternate-version and owner rules (compared 2026-12-21); \
                    handlers/live_tv.rs query_programs_inner \
                    (LiveTvController.GetLiveTvPrograms, GetPrograms)",
         date: "2026-11-01",
@@ -4238,6 +4245,11 @@ const TRAILERS_DIVERGENCES: &[&str] = &[
     "An albums name no album has matches nothing, where upstream drops it, so a list of only \
      unknown names filters nothing there. Jellyfin bug not ported.",
     SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
+    SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE,
+    "A search asks the search providers with the types and parent the user-view builder and \
+     the playlists re-root have already rewritten; upstream asks with the request's, after its \
+     BoxSet/Playlist redirect and collection-type defaults only, so a search under a UserView \
+     or a playlists folder can be scoped differently. Fix path: gl-2238.",
     "An API key without a userId runs at the user root, so a non-recursive request lists every \
      trailer where upstream's parent is the root folder, whose direct children hold none; a \
      parentId naming an item that is not a folder stays the parent, where upstream answers at \
@@ -4832,8 +4844,10 @@ pub const VERIFIED: &[Verified] = &[
                    resolve_user_or_api_key and effective_user_id, whitelists_tags (AllowedTags \
                    adds Tags), ItemsQuery::dto_options (AddAdditionalDtoOptions), \
                    items_query_options, search_provider_candidates and ProviderSearch \
-                   (the search providers' candidates, ranked by score then SortName and \
-                   paged in memory; ferrofin-core search_manager.rs get_search_results → \
+                   (the search providers' candidates, the rows the user may not see left out \
+                   by filter_visible_items_standalone, ranked by score then SortName and \
+                   paged in memory; with none, TranslateQuery's own searchTerm predicate; \
+                   ferrofin-core search_manager.rs get_search_results → \
                    item_repository.rs search_provider_candidates, translate_query.rs \
                    build_search_provider_query: SqlSearchProvider.SearchAsync), \
                    official_rating_score, resolve_name_filters, \
@@ -4853,12 +4867,12 @@ pub const VERIFIED: &[Verified] = &[
                    user PlaylistsFolder.GetItemsInternal's own children unless the browse is \
                    typed exactly [Playlist]), apply_library_browse_defaults (recursive ??= \
                    true for a typed library browse), apply_albums_by_artist_order, \
-                   order_search_by_sort_name, the UserRootFolder and HasFilters dispatch, \
+                   the UserRootFolder and HasFilters dispatch, \
                    retain_visible_ids, sort_items_by_request (Folder.GetItems' request order) \
                    → LibraryManager query_items and DtoService get_base_item_dtos, or \
                    get_linked_children_dtos for a box set's or playlist's own non-recursive \
                    listing",
-        date: "2026-12-12",
+        date: "2026-12-21",
         divergences: TRAILERS_DIVERGENCES,
         refs: &["access-filtering", "images", "paging-sort", "user-data"],
     },

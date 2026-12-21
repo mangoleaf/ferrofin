@@ -792,8 +792,10 @@ pub(crate) async fn get_items(
     // The default order sees the final query: the resolved `artists` names and
     // the rewritten types.
     apply_albums_by_artist_order(&mut internal);
-    // After the parent and type rewrites, as upstream asks its search
-    // providers once those are made.
+    // After the parent and type rewrites. Upstream asks its providers after
+    // its BoxSet/Playlist redirect and collection-type defaults only; this one
+    // also sees the user-view builder's rewrites and the playlists re-root
+    // (gl-2238).
     let search = search_provider_candidates(&state, &query, &mut internal).await?;
     // `|| query.HasFilters` (v12.2 ItemsController.cs:592) with
     // `UserRootFolder.GetItemsInternal` (UserRootFolder.cs:77): at the user
