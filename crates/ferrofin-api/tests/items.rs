@@ -314,6 +314,9 @@ const TV_VIEW_ID: Uuid = Uuid::from_u128(0xC3F);
 const BOX_SET_ID: Uuid = Uuid::from_u128(0xB05);
 /// The physical folder's on-disk path (= one of the library's locations).
 const PHYSICAL_PATH: &str = "/media/movies-real";
+/// A second library's `CollectionFolder` on [`PHYSICAL_PATH`], named so it
+/// sorts before [`COLLECTION_FOLDER_ID`]'s.
+const TWIN_LIBRARY_ID: Uuid = Uuid::from_u128(0xC4F);
 
 /// A [`LibraryManager`] returning one item from `query_items`, and resolving a
 /// single known item id in `get_item_by_id` (any other id is `None`).
@@ -329,6 +332,8 @@ struct OkLibrary {
     last_query: Arc<std::sync::Mutex<Option<InternalItemsQuery>>>,
     /// Every id a caller names is one they may not open.
     no_visible_ids: bool,
+    /// The items `is_item_visible` and `is_item_visible_standalone` refuse.
+    hidden: Vec<Uuid>,
     /// Every `delete_item` call: the id and whether its files were asked to go
     /// (`DeleteOptions::delete_file_location`).
     deleted: Arc<std::sync::Mutex<Vec<(Uuid, bool)>>>,
@@ -419,17 +424,17 @@ impl LibraryManager for OkLibrary {
     }
     async fn is_item_visible_standalone(
         &self,
-        _item: &ferrofin_db::entities::base_items::BaseItemEntity,
-        _user: &ferrofin_db::entities::users::UserEntity,
+        item: &ferrofin_db::entities::base_items::BaseItemEntity,
+        user: &ferrofin_db::entities::users::UserEntity,
     ) -> Result<bool, ferrofin_traits::error::ServiceError> {
-        Ok(true)
+        self.is_item_visible(item, user).await
     }
     async fn is_item_visible(
         &self,
-        _item: &ferrofin_db::entities::base_items::BaseItemEntity,
+        item: &ferrofin_db::entities::base_items::BaseItemEntity,
         _user: &ferrofin_db::entities::users::UserEntity,
     ) -> Result<bool, ferrofin_traits::error::ServiceError> {
-        Ok(true)
+        Ok(!Uuid::parse_str(&item.id).is_ok_and(|id| self.hidden.contains(&id)))
     }
 
     async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
@@ -495,6 +500,7 @@ impl LibraryManager for OkLibrary {
         for (library, name, collection_type) in [
             (TV_LIBRARY_ID, "Shows", "tvshows"),
             (BOXSETS_LIBRARY_ID, "Collections", "boxsets"),
+            (TWIN_LIBRARY_ID, "Archive", "movies"),
         ] {
             if id == library {
                 let mut folder = item_entity(library, name, BaseItemKind::CollectionFolder);
@@ -839,18 +845,27 @@ impl DtoService for OkDto {
 }
 
 /// A [`VirtualFolderManager`] listing one library whose locations include
-/// [`PHYSICAL_PATH`] and whose item is [`COLLECTION_FOLDER_ID`].
-struct OneLibrary;
+/// [`PHYSICAL_PATH`] and whose item is [`COLLECTION_FOLDER_ID`]; with `twin`
+/// set, then also [`TWIN_LIBRARY_ID`] on the same path.
+#[derive(Default)]
+struct OneLibrary {
+    twin: bool,
+}
 
 #[async_trait]
 impl VirtualFolderManager for OneLibrary {
     async fn get_virtual_folders(&self) -> Result<Vec<VirtualFolderInfo>, ServiceError> {
-        Ok(vec![VirtualFolderInfo {
-            name: Some("Movies".to_owned()),
+        let library = |name: &str, id: Uuid| VirtualFolderInfo {
+            name: Some(name.to_owned()),
             locations: vec![PHYSICAL_PATH.to_owned()],
-            item_id: Some(COLLECTION_FOLDER_ID.to_string()),
+            item_id: Some(id.to_string()),
             ..VirtualFolderInfo::default()
-        }])
+        };
+        let mut folders = vec![library("Movies", COLLECTION_FOLDER_ID)];
+        if self.twin {
+            folders.push(library("Archive", TWIN_LIBRARY_ID));
+        }
+        Ok(folders)
     }
     async fn add_virtual_folder(
         &self,
@@ -2986,7 +3001,7 @@ async fn ancestors_translate_physical_root_to_the_users_view() {
         gate: None,
         ..Default::default()
     })
-    .with_virtual_folders(Arc::new(OneLibrary));
+    .with_virtual_folders(Arc::new(OneLibrary::default()));
     let router = create_router(state);
 
     for uri in [
@@ -3028,6 +3043,56 @@ async fn ancestors_translate_physical_root_to_the_users_view() {
     }
 }
 
+/// Two libraries hold the physical folder's path (Jellyfin 12.4 accepts a
+/// second library on a path another uses), listed in the opposite order to
+/// their names: `TranslateParentItem` takes the first by `SortName` of
+/// `GetUserRootFolder().GetChildren(user, true)`, which keeps only the
+/// libraries passing `IsVisible(user)`. With both visible that is the twin
+/// (whose fake chain ends there); with the twin hidden, the view the user can
+/// open, never the hidden one.
+#[tokio::test]
+async fn ancestors_translate_to_a_view_the_user_can_open() {
+    let item_id = Uuid::from_u128(0x57);
+    for (hidden, expected) in [
+        (vec![], vec![TWIN_LIBRARY_ID]),
+        (
+            vec![TWIN_LIBRARY_ID],
+            vec![COLLECTION_FOLDER_ID, USER_ROOT_ID],
+        ),
+    ] {
+        let state = ok_state_with(OkLibrary {
+            item_id,
+            adopted_tree: true,
+            hidden: hidden.clone(),
+            ..Default::default()
+        })
+        .with_virtual_folders(Arc::new(OneLibrary { twin: true }));
+        let res = create_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/Items/{item_id}/Ancestors?userId={USER_ID}"))
+                    .header("X-Emby-Token", "valid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = json_body(res).await;
+        let ids: Vec<String> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["Id"].as_str().unwrap().to_ascii_uppercase())
+            .collect();
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|id| id.simple().to_string().to_ascii_uppercase())
+            .collect();
+        assert_eq!(ids, expected, "hidden {hidden:?}: {json}");
+    }
+}
+
 /// A plug-in folder under the `AggregateFolder` survives the translation: it is
 /// a virtual child (`AddVirtualChild`), so it is IN the candidate set
 /// `TranslateParentItem` searches, and its `PhysicalLocations` is `[Path]` — the
@@ -3044,7 +3109,7 @@ async fn ancestors_keep_a_plugin_folder_and_the_physical_root() {
         gate: None,
         ..Default::default()
     })
-    .with_virtual_folders(Arc::new(OneLibrary));
+    .with_virtual_folders(Arc::new(OneLibrary::default()));
     let router = create_router(state);
 
     let res = router
