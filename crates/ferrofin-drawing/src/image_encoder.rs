@@ -483,7 +483,7 @@ impl ImageCrateEncoder {
     }
 
     /// The synchronous body of [`ImageEncoder::get_image_blur_hash`]: decode,
-    /// resize to fit 128×128, then BlurHash-encode. CPU-bound (plus the
+    /// resize to fit 128×128, then BlurHash-encode ([`crate::blur_hash`]). CPU-bound (plus the
     /// decode's file read), so it runs on the blocking pool, never inline.
     fn blur_hash_blocking(
         memory: &ImageMemory,
@@ -494,7 +494,7 @@ impl ImageCrateEncoder {
         let small = Self::blur_hash_pixels(memory, path)?;
         let x = u32::try_from(x_comp.clamp(1, 9)).unwrap_or(1);
         let y = u32::try_from(y_comp.clamp(1, 9)).unwrap_or(1);
-        blurhash::encode(x, y, small.width(), small.height(), small.as_raw())
+        crate::blur_hash::encode(x, y, small.width(), small.height(), small.as_raw())
             .map_err(|e| ServiceError::backend(e.to_string()))
     }
 
