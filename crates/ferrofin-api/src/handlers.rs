@@ -10723,7 +10723,9 @@ pub const VERIFIED: &[Verified] = &[
                MarkPlayed(user, datePlayed, resetPosition: true): container_members and \
                mark_container for a Folder (Folder.MarkPlayed, container_dto for \
                GetUserDataDto), else mark_item_played (BaseItem.MarkPlayed: mark_row_played, \
-               notify_saved with TogglePlayed, Video.PropagatePlayedState)); then \
+               notify_saved with TogglePlayed, Video.PropagatePlayedState, then saved_dto: \
+               GetUserDataDto's fill_user_data_dto_values read after the propagation, as \
+               UpdatePlayedStatus reads it)); then \
                additional_user_ids (session_ctx.rs current_session for RequestHelpers.GetSession's \
                LogSessionActivity; each AdditionalUsers entry's GetUserById, a 404 when gone) and \
                mark_played for each",
@@ -10731,12 +10733,6 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             USER_PLAYED_ITEMS_SESSION,
             USER_PLAYED_ITEMS_GUEST_ORDER,
-            "For a video that is no container, the answer is the row the mark wrote, without \
-             GetUserDataDto's GetResumeUserData(user, item)?.ApplyTo, so when another version \
-             was played more recently than the LastPlayedDate the mark kept (no datePlayed, or an \
-             earlier one) the answer's LastPlayedDate is this item's own, where upstream answers \
-             the later one; the UserDataChanged push carries the filled value. Fix path: \
-             gl-2199.",
             "A datePlayed given more than once binds its first value; LegacyDateTimeModelBinder \
              binds only a single value and leaves a repeated one null, so upstream dates the \
              play at the time of the request (measured on 12.4). Fix path: gl-2211.",
@@ -10754,7 +10750,8 @@ pub const VERIFIED: &[Verified] = &[
                mark_unplayed (UpdatePlayedStatus → MarkUnplayed(user): mark_container for a \
                Folder (Folder.MarkUnplayed), else mark_item_unplayed (BaseItem.MarkUnplayed: \
                mark_row_unplayed for ResetPlayedState, notify_saved with TogglePlayed, \
-               Video.PropagatePlayedState(user, false, true))); then additional_user_ids and \
+               Video.PropagatePlayedState(user, false, true), then saved_dto, as POST)); then \
+               additional_user_ids and \
                mark_unplayed for each, as POST",
         date: "2026-12-20",
         divergences: &[
