@@ -3,8 +3,8 @@
 //! Ports Jellyfin's `PlaystateController` (tagged `Session` / `UserData`):
 //!
 //! - `POST`/`DELETE /UserPlayedItems/{itemId}` — mark an item played / unplayed
-//!   for the caller (and every additional user on the session), returning the
-//!   refreshed [`UserItemDataDto`].
+//!   for the user (and every additional user on that user's session on the
+//!   caller's device), returning the refreshed [`UserItemDataDto`].
 //! - `POST /Sessions/Playing` — report playback start.
 //! - `POST /Sessions/Playing/Progress` — report playback progress.
 //! - `POST /Sessions/Playing/Ping` — ping a playback session.
@@ -34,7 +34,7 @@ use crate::auth::RequireAuth;
 use crate::error::ApiError;
 use crate::extract::{DotnetGuid, JsonBody, Query};
 use crate::handlers::items::{resolve_user, user_uuid};
-use crate::handlers::session_ctx::{current_session, current_session_id};
+use crate::handlers::session_ctx::{current_session_id, user_session};
 use crate::state::AppState;
 
 /// Query parameters for the mark-played route (`datePlayed` + optional `userId`).
@@ -69,9 +69,8 @@ struct UserIdQuery {
 
 /// `POST /UserPlayedItems/{itemId}` — marks an item played for the user.
 ///
-/// Port of `PlaystateController.MarkPlayedItem`: resolve the user + item, mark
-/// it played (via [`UserDataManager::mark_played`](ferrofin_traits::library::UserDataManager::mark_played)),
-/// then apply the same mark to every additional user on the caller's session.
+/// Port of `PlaystateController.MarkPlayedItem`: resolve the user + item, then
+/// [`update_played_status`].
 #[utoipa::path(
     post,
     path = "/UserPlayedItems/{itemId}",
@@ -93,22 +92,10 @@ async fn mark_played_item(
     Query(query): Query<MarkPlayedQuery>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
-    let user_id = user_uuid(&user)?;
     assert_item_exists(&state, item_id, &user).await?;
-
-    let dto = state
-        .user_data
-        .mark_played(user_id, item_id, query.date_played)
-        .await?;
-
-    for guest in additional_user_ids(&state, &auth).await? {
-        state
-            .user_data
-            .mark_played(guest, item_id, query.date_played)
-            .await?;
-    }
-
-    Ok(Json(dto))
+    update_played_status(&state, &auth, &user, item_id, true, query.date_played)
+        .await
+        .map(Json)
 }
 
 /// `DELETE /UserPlayedItems/{itemId}` — marks an item unplayed for the user.
@@ -132,16 +119,10 @@ async fn mark_unplayed_item(
     Query(query): Query<UserIdQuery>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
-    let user_id = user_uuid(&user)?;
     assert_item_exists(&state, item_id, &user).await?;
-
-    let dto = state.user_data.mark_unplayed(user_id, item_id).await?;
-
-    for guest in additional_user_ids(&state, &auth).await? {
-        state.user_data.mark_unplayed(guest, item_id).await?;
-    }
-
-    Ok(Json(dto))
+    update_played_status(&state, &auth, &user, item_id, false, None)
+        .await
+        .map(Json)
 }
 
 /// `POST /Users/{userId}/PlayedItems/{itemId}` — the legacy per-user played
@@ -153,19 +134,10 @@ async fn mark_played_for_user(
     Query(query): Query<MarkPlayedQuery>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, Some(user_id)).await?;
-    let uid = user_uuid(&user)?;
     assert_item_exists(&state, item_id, &user).await?;
-    let dto = state
-        .user_data
-        .mark_played(uid, item_id, query.date_played)
-        .await?;
-    for guest in additional_user_ids(&state, &auth).await? {
-        state
-            .user_data
-            .mark_played(guest, item_id, query.date_played)
-            .await?;
-    }
-    Ok(Json(dto))
+    update_played_status(&state, &auth, &user, item_id, true, query.date_played)
+        .await
+        .map(Json)
 }
 
 /// `DELETE /Users/{userId}/PlayedItems/{itemId}` — legacy per-user mark-unplayed.
@@ -175,13 +147,10 @@ async fn unmark_played_for_user(
     Path((DotnetGuid(user_id), DotnetGuid(item_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, Some(user_id)).await?;
-    let uid = user_uuid(&user)?;
     assert_item_exists(&state, item_id, &user).await?;
-    let dto = state.user_data.mark_unplayed(uid, item_id).await?;
-    for guest in additional_user_ids(&state, &auth).await? {
-        state.user_data.mark_unplayed(guest, item_id).await?;
-    }
-    Ok(Json(dto))
+    update_played_status(&state, &auth, &user, item_id, false, None)
+        .await
+        .map(Json)
 }
 
 /// `POST /Sessions/Playing` — reports playback has started.
@@ -632,29 +601,41 @@ async fn assert_item_exists(
     Ok(())
 }
 
-/// The ids of the additional (guest) users on the caller's current session.
-///
-/// Mirrors the `session.AdditionalUsers` iteration in C# `MarkPlayedItem` /
-/// `MarkUnplayedItem`: each guest is confirmed to still resolve (C#
-/// `GetUserById` null-check → `404`) before its id is returned.
-async fn additional_user_ids(
+/// What C# `MarkPlayedItem` / `MarkUnplayedItem` do once the user and item
+/// resolve: `RequestHelpers.GetSession` for that user (its session on the
+/// caller's device), then `UpdatePlayedStatus` for the user and for each of
+/// that session's additional users in turn, the first that no longer exists
+/// a `404` with those before it left marked. Answers the user's own mark.
+async fn update_played_status(
     state: &AppState,
     auth: &ferrofin_traits::options::AuthorizationInfo,
-) -> Result<Vec<Uuid>, ApiError> {
-    let session = current_session(state, auth).await?;
-    let Some(additional) = session.additional_users else {
-        return Ok(Vec::new());
+    user: &ferrofin_db::entities::users::UserEntity,
+    item_id: Uuid,
+    played: bool,
+    date_played: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<UserItemDataDto, ApiError> {
+    let user_id = user_uuid(user)?;
+    let session = user_session(state, auth, Some(user)).await?;
+    let mark = move |user_id: Uuid| async move {
+        if played {
+            state
+                .user_data
+                .mark_played(user_id, item_id, date_played)
+                .await
+        } else {
+            state.user_data.mark_unplayed(user_id, item_id).await
+        }
     };
-    let mut ids = Vec::with_capacity(additional.len());
-    for guest in additional {
+    let dto = mark(user_id).await?;
+    for guest in session.additional_users.unwrap_or_default() {
         state
             .users
             .get_user_by_id(guest.user_id)
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("user {}", guest.user_id)))?;
-        ids.push(guest.user_id);
+        mark(guest.user_id).await?;
     }
-    Ok(ids)
+    Ok(dto)
 }
 
 /// Registers this controller's real routes onto `router`.
@@ -691,7 +672,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 }
 
 crate::query::query_parameters! {
-    MarkPlayedQuery {} => [("post", "/UserPlayedItems/{itemId}")];
+    MarkPlayedQuery {} once ["datePlayed"] => [("post", "/UserPlayedItems/{itemId}")];
     UserIdQuery {} => [("delete", "/UserPlayedItems/{itemId}")];
     PingQuery {} => [("post", "/Sessions/Playing/Ping")];
     LegacyStartQuery {} => [("post", "/PlayingItems/{itemId}")];

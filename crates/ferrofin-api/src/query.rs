@@ -3,8 +3,9 @@
 //! Discover serde's accepted field names (including aliases) without constructing
 //! a value. Fold only those names; raw queries retain their spelling. Scalars
 //! bind the first occurrence, as ASP.NET's `SimpleTypeModelBinder.FirstValue`
-//! does. Only declared collections merge. Values remain percent-encoded until
-//! deserialization, so a comma in a scalar is never split.
+//! does, unless the DTO declares them single-valued. Only declared collections
+//! merge. Values remain percent-encoded until deserialization, so a comma in a
+//! scalar is never split.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -60,6 +61,11 @@ impl IntoResponse for QueryRejection {
 pub trait QueryParameters: DeserializeOwned {
     /// Accepted field names and their collection delimiters (comma or pipe).
     const COLLECTIONS: &'static [(&'static str, char)];
+
+    /// Scalar fields bound only when their key is given exactly once, a
+    /// repeated one binding as absent (`LegacyDateTimeModelBinder`'s
+    /// `Values.Count == 1`).
+    const SINGLE_VALUED: &'static [&'static str] = &[];
 }
 
 impl QueryParameters for Vec<(String, String)> {
@@ -70,9 +76,11 @@ impl QueryParameters for Vec<(String, String)> {
 /// the trait on the extractor makes a newly added DTO an explicit audit point.
 macro_rules! query_parameters {
     ($($ty:ident { $($field:literal => $delimiter:literal),* $(,)? }
+        $(once [$($once:literal),* $(,)?])?
         => [$($route:expr),* $(,)?];)*) => {
         $(impl $crate::query::QueryParameters for $ty {
             const COLLECTIONS: &'static [(&'static str, char)] = &[$(($field, $delimiter)),*];
+            $(const SINGLE_VALUED: &'static [&'static str] = &[$($once),*];)?
         })*
 
         #[cfg(test)]
@@ -107,7 +115,7 @@ impl<T: QueryParameters> Query<T> {
         let query = uri.query().unwrap_or_default();
         // Bind directly: adding '=' to bare parameters can grow an otherwise
         // valid request beyond http::Uri's size limit.
-        let normalized = normalize(query, fields, T::COLLECTIONS);
+        let normalized = normalize(query, fields, T::COLLECTIONS, T::SINGLE_VALUED);
         let normalized = normalized.as_deref().unwrap_or(query);
         // Raw pairs (no members) keep `serde_urlencoded`.
         if fields.is_empty() {
@@ -389,10 +397,16 @@ impl<'de> de::Deserializer<'de> for Capture {
     }
 }
 
-/// Rewrites recognized keys, keeping the first scalar and every collection value.
-/// Non-struct queries (e.g. raw pairs) remain untouched. Delimiters describe the
-/// handler's existing string representation; commas inside scalar values are data.
-fn normalize(query: &str, fields: &[&str], collections: &[(&str, char)]) -> Option<String> {
+/// Rewrites recognized keys, keeping the first scalar and every collection value,
+/// and dropping a `single_valued` key given more than once. Non-struct queries
+/// (e.g. raw pairs) remain untouched. Delimiters describe the handler's existing
+/// string representation; commas inside scalar values are data.
+fn normalize(
+    query: &str,
+    fields: &[&str],
+    collections: &[(&str, char)],
+    single_valued: &[&str],
+) -> Option<String> {
     if fields.is_empty() || query.is_empty() {
         return None;
     }
@@ -416,6 +430,7 @@ fn normalize(query: &str, fields: &[&str], collections: &[(&str, char)]) -> Opti
             if collections
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case(key))
+                || single_valued.contains(&key)
             {
                 values.push(value);
             }
@@ -427,6 +442,7 @@ fn normalize(query: &str, fields: &[&str], collections: &[(&str, char)]) -> Opti
     changed.then(|| {
         groups
             .into_iter()
+            .filter(|(key, values)| values.len() < 2 || !single_valued.contains(key))
             .map(|(key, values)| {
                 if values.is_empty() {
                     key.to_owned()
@@ -593,6 +609,13 @@ pub(crate) mod tests {
                 std::any::type_name::<T>()
             );
             assert!(matches!(delimiter, ',' | '|'));
+        }
+        for name in T::SINGLE_VALUED {
+            assert!(
+                fields.contains(name),
+                "{}: unknown single-valued {name}",
+                std::any::type_name::<T>()
+            );
         }
         for &(method, path) in routes {
             assert!(
@@ -976,7 +999,7 @@ pub(crate) mod tests {
             "flag&&",
         ] {
             assert_eq!(
-                super::normalize(query, fields, Mixed::COLLECTIONS),
+                super::normalize(query, fields, Mixed::COLLECTIONS, Mixed::SINGLE_VALUED),
                 None,
                 "{query}"
             );
@@ -984,6 +1007,24 @@ pub(crate) mod tests {
         let query = mixed("").unwrap();
         assert_eq!(query.name, None);
         assert_eq!(query.fields, None);
+    }
+
+    /// A single-valued member binds only when its key is given once
+    /// (`LegacyDateTimeModelBinder`'s `Values.Count == 1`): repeated, in any
+    /// case, it is dropped, and the other members bind as before.
+    #[test]
+    fn a_repeated_single_valued_member_is_dropped() {
+        let fields = super::fields::<Mixed>();
+        let normalize = |query| super::normalize(query, fields, Mixed::COLLECTIONS, &["name"]);
+        assert_eq!(normalize("name=a&limit=7"), None);
+        assert_eq!(
+            normalize("name=a&NAME=b&limit=7&limit=8").as_deref(),
+            Some("limit=7")
+        );
+        assert_eq!(
+            normalize("Name=a&fields=A&fields=B").as_deref(),
+            Some("name=a&fields=A,B")
+        );
     }
 
     #[test]

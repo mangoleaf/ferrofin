@@ -10,6 +10,7 @@
 //! [`SessionManager::log_session_activity_id`](ferrofin_traits::session::SessionManager::log_session_activity_id),
 //! which returns just the id.
 
+use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::dto::SessionInfoDto;
 use ferrofin_traits::options::AuthorizationInfo;
 
@@ -30,6 +31,18 @@ pub(crate) async fn current_session(
     auth: &AuthorizationInfo,
 ) -> Result<SessionInfoDto, ApiError> {
     let user = resolve_user_opt(state, auth, None).await?;
+    user_session(state, auth, user.as_deref()).await
+}
+
+/// C# `RequestHelpers.GetSession` given a `userId`, the user already resolved:
+/// `LogSessionActivity` with the request's client and device fields and
+/// `user`. A session is keyed by app, device and user, so a caller acting for
+/// another user opens or touches that user's session on its own device.
+pub(crate) async fn user_session(
+    state: &AppState,
+    auth: &AuthorizationInfo,
+    user: Option<&UserEntity>,
+) -> Result<SessionInfoDto, ApiError> {
     let caller = Caller::of(auth);
     let session = state
         .sessions
@@ -39,7 +52,7 @@ pub(crate) async fn current_session(
             caller.device_id,
             caller.device,
             caller.remote_endpoint,
-            user.as_deref(),
+            user,
         )
         .await?;
     Ok(session)
