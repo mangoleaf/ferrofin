@@ -144,7 +144,6 @@ fn compare_provider_names(a: Option<&str>, b: Option<&str>) -> std::cmp::Orderin
         .then_with(|| a.cmp(b))
 }
 
-/// Pushes `name` → `url` onto `out`.
 /// Whether an item of `kind` is a `class` in C#'s item hierarchy, which the
 /// `IExternalId.Supports` and `IExternalUrlProvider` tests (`item is Audio`)
 /// follow: an `AudioBook` is an `Audio` (`public class AudioBook : Audio.Audio`).
@@ -152,6 +151,7 @@ fn is_kind(kind: BaseItemKind, class: BaseItemKind) -> bool {
     kind == class || (kind == BaseItemKind::AudioBook && class == BaseItemKind::Audio)
 }
 
+/// Pushes `name` → `url` onto `out`.
 fn push(out: &mut Vec<ExternalUrl>, name: &str, url: String) {
     out.push(ExternalUrl {
         name: Some(name.to_owned()),
