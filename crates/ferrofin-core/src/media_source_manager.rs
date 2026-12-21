@@ -1121,10 +1121,6 @@ const LIVE_STREAM_PROBE_DELAY_MS: u32 = 3000;
 /// probe must be bounded.
 const LIVE_STREAM_ANALYZE_DURATION_MS: i32 = 3000;
 
-/// A cached probe result never expires, the way upstream's on-disk
-/// `{cache}/mediainfo/{md5(cacheKey)}.json` never does either: one entry per
-/// distinct channel source, bounded by the tuner's own lineup.
-///
 /// The MD5 of the Live TV media-source provider's C# type name, in `"N"` form.
 fn live_tv_provider_key() -> &'static str {
     static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
