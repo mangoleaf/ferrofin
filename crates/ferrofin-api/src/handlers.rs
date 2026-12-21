@@ -4570,7 +4570,12 @@ macro_rules! instant_mix_tail {
          iterated, so each level's linked children and their own descendants count, as \
          GetRecursiveChildren's AddChildren adds GetLinkedChildren(user) at every level; for a \
          user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
-         Playlist's FilterLinkedChildrenPerUser and IsVisible); anything else an empty list. \
+         Playlist's FilterLinkedChildrenPerUser and IsVisible, and the walk itself first kept to \
+         the linked folders and link owners the user can see, item_visibility.rs \
+         descendant_roots: each level's newly found folders through visible_ids, IsVisible(user) \
+         with Playlist's owner, shares or open access and a box set's rating, tag and library \
+         rules, one batch of reads per level, so a hidden one adds neither its members nor what it links, \
+         AddChildrenFromCollection's visibleChildren); anything else an empty list. \
          music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, else by_name_store.rs \
          ensure creating the row and its metadata directory, as GetMusicGenre's CreateItemByName \
          does; a create that fails leaves the name out with a warning, GetInstantMixFromGenres' \
@@ -4601,13 +4606,14 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix reads the members of folders the user cannot see.
-const INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES: &str = "A folder seed's walk applies the user's \
-     access to the songs, not to the folders between them: another user's private playlist in the \
-     Playlists folder, or a box set or folder the user's rating or tag rules hide, still feeds \
-     its members' genres into the mix; upstream's AddChildrenFromCollection keeps only children \
-     that pass IsVisible(user) (Playlist.IsVisible: owner, shares or open access) and descends \
-     only into those. Fix path: gl-2230.";
+/// InstantMix reads below a plain folder the user cannot see.
+const INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS: &str = "A folder seed's walk leaves out the \
+     linked folders and link owners the user cannot see, not the plain folders of its physical \
+     tree: a song rated within the user's limit inside an album or folder rated above it, or \
+     carrying the user's allowed tag inside a folder without it, still feeds its genre into the \
+     mix, and so do the members of a visible playlist or box set inside such a folder; \
+     upstream's AddChildrenFromCollection descends only into children that pass \
+     IsVisible(user). Fix path: gl-2236.";
 /// InstantMix when a genre's metadata directory cannot be made.
 const INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW: &str = "A genre whose metadata directory cannot be \
      made is left out of the first mix only: ByNameStore::ensure stores the row before it makes \
@@ -4624,7 +4630,7 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_HIDDEN_INTERMEDIATES,
+    INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS,
     INSTANT_MIX_GENRE_DIRECTORY_AFTER_ROW,
     INSTANT_MIX_ERROR_BODIES,
 ];

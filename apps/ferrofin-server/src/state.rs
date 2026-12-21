@@ -1828,7 +1828,8 @@ pub async fn build_app_state(
     let music: Arc<dyn ferrofin_traits::library::MusicManager> = Arc::new(
         FerrofinMusicManager::new(Arc::clone(&item_repository))
             .with_users(Arc::clone(&users))
-            .with_by_name_store(by_name_store.clone()),
+            .with_by_name_store(by_name_store.clone())
+            .with_visibility(Arc::clone(&item_visibility)),
     );
     // What a deleted item leaves on disk besides its media — its metadata
     // folders and extracted data — removed before its rows by the library
