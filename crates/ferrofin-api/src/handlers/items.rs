@@ -1466,10 +1466,12 @@ async fn require_can_delete(
 
 /// What both delete endpoints ask of the library: Jellyfin's
 /// `new DeleteOptions { DeleteFileLocation = true }` — the item's files go
-/// with it.
-fn delete_with_files() -> DeleteOptions {
+/// with it. A caller [`require_can_delete`] did not ask (an API key) may
+/// delete a by-name item too, as upstream's asks it nothing (gl-2218).
+fn delete_with_files(auth: &AuthorizationInfo) -> DeleteOptions {
     DeleteOptions {
         delete_file_location: true,
+        allow_item_by_name: auth.user.is_none(),
         ..DeleteOptions::default()
     }
 }
@@ -1490,7 +1492,10 @@ async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Res
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("item {id}")))?;
     require_can_delete(state, auth, &item).await?;
-    state.library.delete_item(id, &delete_with_files()).await?;
+    state
+        .library
+        .delete_item(id, &delete_with_files(auth))
+        .await?;
     // A recording is this item upstream, so `/LiveTv/Recordings` ends with it.
     // The delete has happened, so a failure here does not undo that answer.
     let path = item.path.as_deref().filter(|path| !path.is_empty());

@@ -546,6 +546,78 @@ async fn deleting_items_over_http_checks_can_delete_and_removes_their_files() {
     }
 }
 
+/// gl-2218: an API key is asked no `CanDelete` (upstream's `user is not null
+/// && …`), so its delete of a by-name item goes through: the row and its
+/// metadata folder go, its kind's folder and the other items' stay, and the
+/// next lookup makes the item again (`CreateItemByName`). A user is still
+/// refused, an administrator too: `Genre.CanDelete()` and `Year.CanDelete()`
+/// are `false`.
+#[tokio::test]
+async fn an_api_key_deletes_a_by_name_item_and_a_lookup_makes_it_again() {
+    let h = boot().await;
+    let router = ferrofin_api::create_router(h.wired.state.clone());
+    let (admin, _) = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/Auth/Keys?app=cleaner",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (_, keys) = call(&router, "GET", "/Auth/Keys", Some(&admin), None).await;
+    let key = keys["Items"][0]["AccessToken"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    let lookup = |uri: &'static str| {
+        let router = router.clone();
+        let admin = admin.clone();
+        async move {
+            let (status, dto) = call(&router, "GET", uri, Some(&admin), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {dto}");
+            let id = dto["Id"].as_str().expect("id").to_owned();
+            let folder = PathBuf::from(dto["Path"].as_str().expect("path"));
+            (id, folder)
+        }
+    };
+    // The single delete for a genre, the batch for a year.
+    for (by_name, other, delete) in [
+        ("/Genres/Action", "/Genres/Drama", "/Items/{id}"),
+        ("/Years/1999", "/Years/2001", "/Items?ids={id}"),
+    ] {
+        let (id, folder) = lookup(by_name).await;
+        let (other_id, other_folder) = lookup(other).await;
+        touch(&folder.join("poster.jpg"), "art");
+        touch(&other_folder.join("poster.jpg"), "art");
+        let uri = delete.replace("{id}", &id);
+
+        let (status, body) = call(&router, "DELETE", &uri, Some(&admin), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{by_name}: {body}");
+        assert!(exists(&router, &admin, &id).await, "{by_name} kept");
+
+        let (status, body) = call(&router, "DELETE", &uri, Some(&key), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{by_name}: {body}");
+        assert!(
+            !exists(&router, &admin, &id).await,
+            "{by_name}'s row is gone"
+        );
+        assert!(!folder.exists(), "{} is gone", folder.display());
+        let root = folder.parent().expect("kind folder");
+        assert!(root.is_dir(), "{} stays", root.display());
+        assert!(
+            other_folder.join("poster.jpg").is_file(),
+            "{other}'s art stays"
+        );
+        assert!(exists(&router, &admin, &other_id).await, "{other} stays");
+
+        let (again, again_folder) = lookup(by_name).await;
+        assert_eq!(again, id, "{by_name} is made again under its derived id");
+        assert!(again_folder.is_dir(), "{by_name}'s folder is made again");
+    }
+}
+
 /// The administrator's own id.
 async fn admin_id(router: &axum::Router, admin: &str) -> String {
     let (status, me) = call(router, "GET", "/Users/Me", Some(admin), None).await;

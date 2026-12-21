@@ -2214,6 +2214,24 @@ impl FerrofinLibraryManager {
         Ok((libraries, protected))
     }
 
+    /// Whether a by-name row is stored at its kind's folder
+    /// ([`crate::item_deletion::BY_NAME_FOLDERS`]) or above it, as one whose
+    /// name leaves no folder name of its own (`...`) is: deleting it would
+    /// take the folder of every other item of its kind. Upstream's does
+    /// (measured on 12.4, gl-2218); here it is refused.
+    fn is_by_name_folder_root(&self, row: &BaseItemEntity) -> bool {
+        let Some(stored) = row.path.as_deref().filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let roots = crate::item_deletion::ProtectedPaths::new(
+            crate::item_deletion::BY_NAME_FOLDERS
+                .iter()
+                .flat_map(|folder| [self.expand_path(folder), (*folder).to_owned()]),
+            Vec::new(),
+        );
+        roots.covers(stored) || roots.covers(&self.expand_path(stored))
+    }
+
     /// Refuses a delete before anything is written — no row, no file:
     ///
     /// - an item whose path is a protected folder — a library location, a
@@ -3322,11 +3340,14 @@ impl LibraryManager for FerrofinLibraryManager {
         // C# `LibraryController.DeleteItem`: `!item.CanDelete(user)` is a 401
         // "Unauthorized access". `item_deletion::can_delete` is the single
         // implementation of that rule, and the handler asks it; this kind
-        // check is a backstop that only changes the outcome for an API key,
-        // where upstream would ask nothing. It keeps the user root, the
-        // aggregate root, a library's collection folder, the views and the
-        // by-name items undeletable — with `ParentId` a cascading foreign key,
-        // deleting the root would delete every library and all of its items.
+        // check is a backstop for a caller nobody asked. It keeps the user
+        // root, the aggregate root, a library's collection folder, the views
+        // and the playlists folder undeletable for every caller — with
+        // `ParentId` a cascading foreign key, deleting the root would delete
+        // every library and all of its items. A by-name item goes only when
+        // the endpoints let an API key delete it (`allow_item_by_name`), as
+        // upstream asks an API key nothing (gl-2218), and never one stored at
+        // its kind's shared folder.
         let kind = crate::item_type_lookup::kind_from_type_name(&row.type_)
             .unwrap_or(BaseItemKind::Folder);
         let has_parent = row
@@ -3334,7 +3355,10 @@ impl LibraryManager for FerrofinLibraryManager {
             .as_deref()
             .and_then(|p| Uuid::parse_str(p).ok())
             .is_some_and(|p| !p.is_nil());
-        if !crate::kinds::can_delete(kind, has_parent) {
+        let by_name = options.allow_item_by_name
+            && crate::kinds::is_item_by_name(kind)
+            && !self.is_by_name_folder_root(&row);
+        if !crate::kinds::can_delete(kind, has_parent) && !by_name {
             return Err(ServiceError::unauthorized("Unauthorized access"));
         }
         // Before anything is written: a protected folder is never deleted,
@@ -7227,6 +7251,8 @@ mod tests {
         assert!(waited, "the delete ran while the writer held the item");
     }
 
+    /// The structural rows are refused for every caller, an API key's delete
+    /// (`allow_item_by_name`) included; a by-name row for every other caller.
     #[tokio::test]
     async fn delete_item_refuses_the_structural_and_by_name_rows() {
         let db = test_db().await;
@@ -7237,11 +7263,18 @@ mod tests {
         seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Movies").await;
         let year = Uuid::from_u128(0x5003);
         seed_named_item(&db, year, BaseItemKind::Year, "1999").await;
-        for id in [root, library, year] {
-            let err = mgr
-                .delete_item(id, &DeleteOptions::default())
-                .await
-                .expect_err("refused");
+        let api_key = DeleteOptions {
+            allow_item_by_name: true,
+            ..DeleteOptions::default()
+        };
+        for (id, options) in [
+            (root, DeleteOptions::default()),
+            (library, DeleteOptions::default()),
+            (year, DeleteOptions::default()),
+            (root, api_key),
+            (library, api_key),
+        ] {
+            let err = mgr.delete_item(id, &options).await.expect_err("refused");
             assert!(matches!(err, ServiceError::Unauthorized(_)), "{err}");
             assert!(mgr.get_item_by_id(id).await.expect("read").is_some());
         }
