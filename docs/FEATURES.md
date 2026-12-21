@@ -130,7 +130,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
   its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
   recording in progress joins its library as it starts, playable while it grows, and is probed
-  when it ends. The Schedules Direct provider is a
+  when it ends. The first tune of a channel's stream after the server starts waits about 3
+  seconds for the stream to fill, then probes it for its video and audio, as Jellyfin does. Later
+  tunes of that stream (each of an HDHomeRun channel's profiles is a stream of its own) reuse
+  what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
+  on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits); it is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
