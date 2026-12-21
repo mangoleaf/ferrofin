@@ -77,7 +77,7 @@ pub struct LiveTvExport {
     pub series_timers: usize,
     /// Paths written as they are, outside every directory the export moves
     /// (`(setting, path)`), once each; for recordings, their folders.
-    /// Jellyfin's container must reach them there.
+    /// Jellyfin must reach them there.
     pub outside: Vec<(String, String)>,
     /// Tuners whose playlist is a file (`(tuner, path)`), written as it is:
     /// the channel ids derive from it, so it is not moved even when it lies
@@ -85,7 +85,8 @@ pub struct LiveTvExport {
     pub tuner_files: Vec<(String, String)>,
     /// Tuners at a loopback address (`(tuner, scheme://host:port)`, with no
     /// user, password, path or query, which may hold a credential), which
-    /// inside Jellyfin's container is the container itself.
+    /// is Jellyfin's own machine, or inside its container the container
+    /// itself.
     pub tuner_loopback: Vec<(String, String)>,
     /// Rows whose stored settings could not be read, by what they are: not
     /// written.

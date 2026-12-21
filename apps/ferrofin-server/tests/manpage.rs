@@ -47,8 +47,12 @@ fn render() -> String {
             italic("DIR"),
             roman(
                 ", run while the server is stopped, copies its data directory into \
-                 DIR for Jellyfin's docker image and leaves the source untouched. The \
-                 steps and limits are in ",
+                 DIR for Jellyfin's docker image and leaves the source untouched. ",
+            ),
+            bold("--layout debian"),
+            roman(
+                " writes it for Jellyfin's Debian package instead: the paths it stores \
+                 name /var/lib/jellyfin and /etc/jellyfin. The steps and limits are in ",
             ),
             italic("/usr/share/doc/ferrofin/EXPORT.md"),
             roman("."),
