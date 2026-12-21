@@ -461,6 +461,38 @@ async fn adding_the_primary_user_as_additional_is_rejected() {
 }
 
 #[tokio::test]
+async fn adding_a_user_that_does_not_exist_is_rejected() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary = seed_named_user(&db, Uuid::new_v4(), "primary").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    for missing in [Uuid::new_v4(), Uuid::nil()] {
+        let err = mgr
+            .add_additional_user(&session_id, missing)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::InvalidInput(_)),
+            "{missing}: {err:?}"
+        );
+    }
+    let sessions = mgr
+        .get_sessions(Uuid::nil(), None, None, None, true)
+        .await
+        .unwrap();
+    let s = sessions
+        .iter()
+        .find(|s| s.id.as_deref() == Some(&session_id))
+        .unwrap();
+    let additional_users = s.additional_users.as_ref().unwrap();
+    assert!(additional_users.is_empty(), "{additional_users:?}");
+}
+
+#[tokio::test]
 async fn report_capabilities_updates_session_and_persists() {
     let db = test_db().await;
     let mgr = manager(&db);

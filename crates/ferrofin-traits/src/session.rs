@@ -351,6 +351,8 @@ pub trait SessionManager: Send + Sync {
 
     /// Adds an additional (guest) user to a session. Request handlers must
     /// authorize session control and attachment before calling this operation.
+    /// A user that does not exist is refused with
+    /// [`ServiceError::InvalidInput`], as is the session's primary user.
     async fn add_additional_user(
         &self,
         session_id: &str,
