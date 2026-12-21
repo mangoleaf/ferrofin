@@ -716,7 +716,10 @@ mod tests {
         seed_library_over, seed_named_item, seed_named_user, seed_top_parented_item,
         seed_user_with_defaults, set_clean_name, test_db,
     };
+    use crate::user_entity_ext::{set_permission, set_preference};
     use ferrofin_db::Database;
+    use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+    use ferrofin_db::store::guid_to_db;
     use ferrofin_traits::persistence::ItemPersistenceService as _;
 
     /// `to_hint` must DROP a row whose stored `Id` is not a `Guid` rather than
@@ -1389,6 +1392,11 @@ mod tests {
         link_alternate_version(&db, version, primary).await;
         link_alternate_version(&db, kept, other_primary).await;
         update_item(&db, virtual_item, |row| row.is_virtual_item = true).await;
+        // The placeholder row every database holds (not virtual, of no kind
+        // the query filters out), given a matching `CleanName`.
+        // Literal, as upstream's `_placeholderId`: the id migration 0001 inserts.
+        let placeholder = Uuid::from_u128(1);
+        set_clean_name(&db, placeholder, "Earth Placeholder").await;
 
         let found: Vec<Uuid> = manager(&db)
             .get_search_results(&provider_query("earth"))
@@ -1554,5 +1562,87 @@ mod tests {
                 "{term:?}"
             );
         }
+    }
+
+    /// A term that strips to a space ("¡ ¿") reaches the candidate statement as
+    /// " " and finds every name of more than one word, at the 50 tier ("contains
+    /// the term"), as upstream's provider (gl-2209). The repository's predicate
+    /// for the same term is pinned in `item_repository`'s
+    /// `a_provider_term_that_strips_to_a_space_finds_multi_word_names`.
+    #[tokio::test]
+    async fn a_term_that_strips_to_a_space_finds_multi_word_names() {
+        let db = test_db().await;
+        let (single, multi) = (Uuid::from_u128(0x71), Uuid::from_u128(0x72));
+        seed_titled(&db, single, BaseItemKind::Movie, "Heat").await;
+        seed_titled(&db, multi, BaseItemKind::Movie, "Heat Wave").await;
+        let results = manager(&db)
+            .get_search_results(&provider_query("¡ ¿"))
+            .await
+            .expect("results");
+        assert_eq!(ranked(&results), vec![(multi, 50.0)]);
+    }
+
+    /// The fixture of v12.4 `SqlSearchProviderTests`: a version group merged
+    /// across two libraries, the primary "Coco" in Movies-4K and its version in
+    /// Movies, and a user who may open only the libraries `open` picks. Returns
+    /// what the provider finds for "coco" (limit 10), and
+    /// `[movies, movies_4k, primary, version]`.
+    ///
+    /// Upstream's libraries are plain `Folder`s and its test sets the user's
+    /// `TopParentIds` through a mock; here they are `CollectionFolder`s and the
+    /// user's `EnableAllFolders`/`EnabledFolders` scope them, the path a request
+    /// takes. The expected values are upstream's.
+    async fn coco_hits(open: impl FnOnce([Uuid; 2]) -> Vec<Uuid>) -> (Vec<Uuid>, [Uuid; 4]) {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (movies, movies_4k) = (id(0xaaaa), id(0xbbbb));
+        let (primary, version) = (id(0xcccc), id(0xdddd));
+        seed_named_item(&db, movies, BaseItemKind::CollectionFolder, "Movies").await;
+        seed_named_item(&db, movies_4k, BaseItemKind::CollectionFolder, "Movies-4K").await;
+        for (movie, library) in [(primary, movies_4k), (version, movies)] {
+            seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Coco", library).await;
+            set_clean_name(&db, movie, "Coco").await;
+        }
+        link_alternate_version(&db, version, primary).await;
+        let user = id(0xeeee);
+        let row = seed_user_with_defaults(&db, user).await;
+        set_permission(&db, &row.id, PermissionKind::EnableAllFolders, false)
+            .await
+            .expect("permission");
+        let enabled: Vec<String> = open([movies, movies_4k])
+            .into_iter()
+            .map(guid_to_db)
+            .collect();
+        set_preference(&db, &row.id, PreferenceKind::EnabledFolders, &enabled)
+            .await
+            .expect("preference");
+        let hits = manager(&db)
+            .get_search_results(&SearchProviderQuery {
+                user_id: Some(user),
+                limit: Some(10),
+                ..provider_query("coco")
+            })
+            .await
+            .expect("results")
+            .iter()
+            .map(|r| r.item_id)
+            .collect();
+        (hits, [movies, movies_4k, primary, version])
+    }
+
+    /// A user who may open the version's library but not its primary's finds the
+    /// version (`SearchAsync_UserWithoutThePrimarysLibrary_FindsTheVersion`).
+    #[tokio::test]
+    async fn a_user_without_the_primarys_library_finds_the_version() {
+        let (hits, [_, _, _, version]) = coco_hits(|[movies, _]| vec![movies]).await;
+        assert_eq!(hits, vec![version]);
+    }
+
+    /// A user who may open both libraries finds the primary, and not its version
+    /// as well (`SearchAsync_UserWithBothLibraries_FindsThePrimaryOnce`).
+    #[tokio::test]
+    async fn a_user_with_both_libraries_finds_the_primary_once() {
+        let (hits, [_, _, primary, _]) = coco_hits(|libraries| libraries.to_vec()).await;
+        assert_eq!(hits, vec![primary]);
     }
 }
