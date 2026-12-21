@@ -19,6 +19,7 @@
 
 use ferrofin_model::entities::HardwareAccelerationType;
 
+use super::capabilities::FfmpegCapabilities;
 use super::contains;
 use super::filters::{
     alpha_src_filter, graphical_sub_preprocess_filters, hw_deinterlace_filter, hw_scale_filter,
@@ -50,17 +51,22 @@ pub fn apple_vid_filter_chain(input: &ChainInput<'_>) -> FilterChain {
     let is_vt_decoder = contains(input.video_decoder, "videotoolbox");
     let is_vt_encoder = contains(input.video_encoder, "videotoolbox");
 
-    let is_vt_full_supported =
-        input.caps.platform().is_macos() && is_videotoolbox_full_supported(input.caps);
-
-    if !(is_vt_encoder || is_vt_decoder)
-        || !is_vt_full_supported
-        || !input.caps.supports_filter("alphasrc")
-    {
+    if !(is_vt_encoder || is_vt_decoder) || !is_preferred_chain_available(input.caps) {
         return sw_vid_filter_chain(input);
     }
 
     apple_vid_filters_preferred(input)
+}
+
+/// Whether [`apple_vid_filter_chain`] runs the VideoToolbox pipeline proper
+/// for a job that decodes or encodes on VideoToolbox: on macOS, with an ffmpeg
+/// that has the VideoToolbox filters and `alphasrc`. Otherwise it falls back
+/// to the software chain, whose frames are in system memory.
+#[must_use]
+pub fn is_preferred_chain_available(caps: &FfmpegCapabilities) -> bool {
+    caps.platform().is_macos()
+        && is_videotoolbox_full_supported(caps)
+        && caps.supports_filter("alphasrc")
 }
 
 /// The VideoToolbox and Metal pipeline proper. Port of
