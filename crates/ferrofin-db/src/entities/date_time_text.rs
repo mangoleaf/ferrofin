@@ -1,7 +1,8 @@
 //! Date columns read without sqlx's format search.
 //!
-//! Jellyfin and Ferrofin store a `DateTime` as `TEXT` in one layout,
-//! `YYYY-MM-DD HH:MM:SS` with up to seven digits of fraction. sqlx decodes a
+//! Jellyfin and Ferrofin write a `DateTime` as `TEXT` in one layout,
+//! `YYYY-MM-DD HH:MM:SS` with up to seven digits of fraction
+//! ([`datetime_to_db`](crate::store::datetime_to_db)). sqlx decodes a
 //! `DateTime<Utc>` from text by trying RFC 3339 and then a list of strftime
 //! patterns, each first with an offset and then without, and parses each
 //! pattern string again every time, so that layout, its first pattern, takes
@@ -10,11 +11,13 @@
 //!
 //! [`DateTimeText`] reads that layout directly, as the pattern that accepts it
 //! does (`NaiveDateTime::parse_from_str(text, "%F %T%.f")`, taken as UTC). Other
-//! text goes through `sqlx_text_fallback`, sqlx 0.9's own search copied (its
-//! function is private, and a copy of the value to hand sqlx's decoder would
-//! cost two allocations a column); values that are not text go to sqlx's
-//! decoder itself. `decodes_as_sqlx_does` holds all three to what sqlx's
-//! decoder returns.
+//! text goes through `sqlx_text_fallback` at sqlx's own cost, sqlx 0.9's search
+//! copied (its function is private, and a copy of the value to hand sqlx's
+//! decoder would cost two allocations a column). A column can still hold
+//! such text: migration `0050` rewrote the forms older Ferrofin releases
+//! wrote, and leaves any other text as it is. Values that are not text go to
+//! sqlx's decoder itself. `decodes_as_sqlx_does` holds all three to what
+//! sqlx's decoder returns.
 
 use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _, TimeZone as _, Utc,
@@ -102,10 +105,13 @@ fn parse_stored(text: &str) -> Option<DateTime<Utc>> {
     Some(NaiveDateTime::new(date, time).and_utc())
 }
 
-/// sqlx-sqlite 0.9.0's `decode_datetime_from_text`, verbatim: RFC 3339, then
+/// sqlx-sqlite 0.9.0's `decode_datetime_from_text` (MIT OR Apache-2.0,
+/// copyright SQLx Contributors and LaunchBadge, LLC), verbatim but for its
+/// comments (one credits Diesel's pattern list as its model): RFC 3339, then
 /// SQLite's date layouts in the order its documentation lists them, each with
 /// an offset and then as UTC. sqlx's `DateTime<Utc>` decoder reads a text
 /// value through it and fails with `invalid datetime: <text>` on `None`.
+/// Re-check this copy against that function whenever sqlx is upgraded.
 fn sqlx_text_fallback(value: &str) -> Option<DateTime<FixedOffset>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
         return Some(dt);
@@ -265,6 +271,38 @@ mod tests {
             "2026-12-20 19:44:26Z",
         ] {
             assert_eq!(parse_stored(other), None, "{other:?}");
+        }
+    }
+
+    /// What `datetime_to_db` writes takes the fast path, whatever its fraction
+    /// length once trailing zeros are cut, and reads back as the instant to the
+    /// 100 ns it keeps. A writer change that left the layout would fail here
+    /// instead of silently sending every read to the fallback.
+    #[test]
+    fn what_the_writer_stores_is_read_directly() {
+        for rfc3339 in [
+            "2026-12-20T19:44:26Z",
+            "2026-12-20T19:44:26.1Z",
+            "2026-12-20T19:44:26.12Z",
+            "2026-12-20T19:44:26.123Z",
+            "2026-12-20T19:44:26.1234Z",
+            "2026-12-20T19:44:26.12345Z",
+            "2026-12-20T19:44:26.123456Z",
+            "2026-12-20T19:44:26.1234567Z",
+            "2026-12-20T19:44:26.123456789Z",
+            "2026-12-20T19:44:26.05Z",
+            "2026-12-20T19:44:26.0000001Z",
+            "2026-12-20T19:44:26.00000005Z",
+            "0001-01-01T00:00:00Z",
+            "9999-12-31T23:59:59.9999999Z",
+        ] {
+            let instant = DateTime::parse_from_rfc3339(rfc3339)
+                .expect("instant")
+                .with_timezone(&Utc);
+            let stored = crate::store::datetime_to_db(instant);
+            let kept = instant
+                - chrono::Duration::nanoseconds(i64::from(instant.timestamp_subsec_nanos() % 100));
+            assert_eq!(parse_stored(&stored), Some(kept), "{stored:?}");
         }
     }
 
