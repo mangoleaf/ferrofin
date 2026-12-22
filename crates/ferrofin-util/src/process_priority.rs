@@ -86,12 +86,15 @@ pub fn set_process_priority(
     child: &impl ChildProcess,
     priority: ProcessPriority,
 ) -> std::io::Result<()> {
-    let Some(pid) = child.process_id() else {
+    // `id_t` is unsigned on Linux but signed on illumos, so convert rather than cast.
+    let Some(pid) = child
+        .process_id()
+        .and_then(|pid| libc::id_t::try_from(pid).ok())
+    else {
         return Ok(());
     };
     // SAFETY: setpriority only reads its scalar arguments.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::id_t::from(pid), priority.nice()) } == 0
-    {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, priority.nice()) } == 0 {
         return Ok(());
     }
     let error = std::io::Error::last_os_error();
