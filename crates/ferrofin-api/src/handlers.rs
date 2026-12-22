@@ -8377,6 +8377,22 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Environment/ParentPath",
+        upstream_file: "Jellyfin.Api/Controllers/EnvironmentController.cs",
+        upstream_method: "GetParentPath",
+        ferrofin: "handlers/environment.rs get_parent_path (FirstTimeSetupOrElevated; path \
+               [Required], so absent or blank is the query binder's 400) → ferrofin-util \
+               dotnet_path.rs get_directory_name (Path.GetDirectoryName as .NET 10 has it, \
+               under the host's rules: PathInternal.GetRootLength, GetDirectoryNameOffset, \
+               NormalizeDirectorySeparators: /a/b/ is /a/b, a bare name \"\") and the \
+               UNC-share fallback when that is null or empty; a null answer is 204, as \
+               HttpNoContentOutputFormatter writes a null string?",
+        date: "2026-12-22",
+        divergences: &[],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "get",
         path: "/System/Logs",
         upstream_file: "Jellyfin.Api/Controllers/SystemController.cs",
         upstream_method: "GetServerLogs",
