@@ -11593,6 +11593,54 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
+    Verified {
+        method: "post",
+        path: "/Videos/MergeVersions",
+        upstream_file: "Jellyfin.Api/Controllers/VideosController.cs",
+        upstream_method: "MergeVersions",
+        ferrofin: "handlers/videos.rs merge_versions (RequireAdmin, as RequiresElevation; ids \
+               through parse_csv_uuids, split, trimmed and without empty entries as \
+               CommaDelimitedCollectionModelBinder takes them; reject_nil_item_id on each, \
+               GetItemById(Guid.Empty)'s 400 wherever the nil id stands, before anything \
+               changes; get_item_by_id_for_user and is_video for GetItemById<BaseItem>(id, \
+               userId) and OfType<Video>: a missing item, one the caller cannot see and one that \
+               is no video are left out, and a repeated id is kept each time it is named; fewer \
+               than two is the 400) → run_detached, as CancellationToken.None → ferrofin-core \
+               library_manager.rs merge_versions (OrderBy(i => i.Id), counted before repeats are \
+               dropped, so one video named twice is only saved, as the primary with nothing to \
+               link; the primary is the first that has versions and is no version itself, \
+               MediaSourceCount > 1 && !PrimaryVersionId.HasValue, as \
+               get_items_by_primary_version_batch finds the rows naming it, else \
+               item_data::preferred_primary_version: plain files before 3D and disc videos, then \
+               the widest by the Width column, which the probe writes from the first video \
+               stream as FFProbeVideoInfo does, the first of equals; each other video through \
+               item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
+               saved with UpdateToRepositoryAsync(MetadataEdit) as \
+               ProviderManager::update_to_repository whether its pointer moved or not; \
+               reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
+               rows moved under the primary, and the video saved again when it had any; the \
+               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
+               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-22",
+        divergences: &[
+            "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
+         Fix path: gl-884.",
+            "A primary that is itself a version of another video leaves that group: its \
+         PrimaryVersionId is cleared. Upstream leaves it, so the videos merged into it hang off \
+         a version whose own primary does not list them. Jellyfin bug not ported.",
+            "The versions a merged video had take the new primary as their PrimaryVersionId and \
+         PresentationUniqueKey. Upstream moves their link rows under the primary but leaves both \
+         naming the video they were merged into, so they count as a title of their own in Next \
+         Up and the resume rows. Jellyfin bug not ported.",
+            "A merged video's version that is the new primary itself stays out of the primary's \
+         versions; upstream adds it (alternateVersionsOfPrimary.Add(linkedItem)), a link from \
+         the primary to itself. Jellyfin bug not ported.",
+            "The 400 bodies (a nil id, fewer than two videos) are Ferrofin's error shape, not \
+         upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering", "query-binding"],
+    },
 ];
 
 /// How a box set's collection.xml dates differ, for the rows whose save writes it.
