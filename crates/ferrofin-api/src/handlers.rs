@@ -8240,6 +8240,54 @@ pub const VERIFIED: &[Verified] = &[
         refs: &["access-filtering"],
     },
     Verified {
+        method: "delete",
+        path: "/Playlists/{itemId}/Items",
+        upstream_file: "Jellyfin.Api/Controllers/PlaylistsController.cs",
+        upstream_method: "RemoveItemFromPlaylist",
+        ferrofin: "handlers/playlists.rs remove_item_from_playlist (RequiredRouteString \
+               playlistId: a blank one is the binder's 400, before the GUID parse; the \
+               playlist id parses through DotnetGuid, Guid.Parse and GetItemById's new Guid; \
+               a caller with a user goes through get_playlist_access + require_edit: \
+               GetPlaylistForUser's 404 and the owner-or-editing-share check's 403; a nil \
+               caller is an API key, the one caller RequireAuth admits without a user, which \
+               upstream lets past (GetIsApiKey); entryIds through \
+               query_parse::parse_csv_strings, which splits on commas, drops empty entries and \
+               trims each, as CommaDelimitedCollectionModelBinder does with one value) → \
+               ferrofin-core collection_manager.rs \
+               FerrofinPlaylistManager::remove_item_from_playlist \
+               (PlaylistManager.RemoveItemFromPlaylistAsync: require_playlist_argument's \
+               InvalidInput for an id naming no playlist, which the handler answers with \
+               NotFound()'s ProblemDetails as the controller's catch (ArgumentException) does; \
+               every entry whose item id is requested in its N form goes, all occurrences, as \
+               the compare with ItemId.ToString(\"N\") does, so any other GUID spelling \
+               removes nothing; update_rating_to_items, whose rating save stamps DateLastSaved \
+               and announces ItemUpdated whatever was removed, for UpdatePlaylistInternal's \
+               UpdateToRepositoryAsync(MetadataEdit); queue_refresh with ForceSave, as \
+               QueueRefresh does)",
+        date: "2026-12-22",
+        divergences: &[
+            "An entry id names an entry in its N form in either case, as MoveItemAsync's \
+         compare ignoring case does; upstream's idList.Contains compares ordinally, so an \
+         upper-case id removes nothing there and answers 204. Jellyfin bug not ported.",
+            "A malformed playlist id is a 400; upstream's Guid.Parse (a caller with a user) and \
+         new Guid (an API key) throw FormatException, which ExceptionMiddleware answers with \
+         a 500. Jellyfin bug not ported.",
+            "The members are re-rated before the refresh is queued; upstream re-rates them in \
+         that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. A \
+         playlist folder's playlist.xml is written by the refresh's save alone, where \
+         upstream's UpdateToRepositoryAsync runs the savers once before it.",
+            "TODO(parity): open work item, not an accepted divergence: an API key removing \
+         entries from a playlist the scan read from a file (.m3u, .m3u8, .pls, .wpl, .zpl) \
+         changes its stored entries alone, where UpdatePlaylistInternal's SavePlaylistFile \
+         writes the file again with the entries left. No user reaches it on either: such a \
+         playlist has no owner and no editing share.",
+            "The 403 (no editing share) and the 404 for a caller with a user (no playlist they \
+         can see) bodies are Ferrofin's error shape, not upstream's (an empty Forbid and a \
+         \"Playlist not found\" string). Fix path: gl-666.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
         method: "post",
         path: "/Playlists/{itemId}/Items/{itemId}/Move/{newIndex}",
         upstream_file: "Jellyfin.Api/Controllers/PlaylistsController.cs",
@@ -8271,6 +8319,10 @@ pub const VERIFIED: &[Verified] = &[
             "Moving down past a member hidden from the caller lands at the index asked for; \
          upstream anchors on the list before the entry is taken out \
          (DetermineAdjustedIndex) and lands one place short. Jellyfin bug not ported.",
+            "A negative index moves the entry to the start; upstream takes it as is, anchors \
+         on the caller's first member (Math.Max(newIndex - 1, 0)) and inserts the entry \
+         after it (DetermineAdjustedIndex(0, -1) is 1), so [A, B, C] with C moved to -1 is \
+         [A, C, B] there. Jellyfin bug not ported.",
             "An index beyond the length of the caller's list goes to the end; upstream's \
          accessibleChildren[newPriorItemIndex] throws (500), as it does at any index when \
          the caller's list is empty. It throws before it looks the entry up, so an item id \
