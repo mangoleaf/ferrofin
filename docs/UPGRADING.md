@@ -53,6 +53,63 @@ database the new one has already migrated.
 
 Back up the data directory first, as for any major upgrade.
 
+## 1.6.1
+
+**If scripts or other API clients use the server**
+
+- A `400` for a bad or missing query parameter is now Jellyfin's JSON `ValidationProblemDetails`,
+  on every route, where it was `text/plain` (`Failed to deserialize query string: …`). A script
+  that reads that text must read the JSON `errors`.
+- `POST /MergeVersions/MergeMovies`, `SplitMovies`, `MergeEpisodes` and `SplitEpisodes` need an
+  administrator or an API key: other users get `403`.
+- The OpenSubtitles plugin's id is now `4b9ed42f-5185-48b5-9803-6ff2989014c4`, version `25.0.0.0`
+  (`/Plugins/{id}/25.0.0.0/Enable`); the old id `4a3f8e21-6c94-4d17-a2b8-0f5e9c3d7a10` answers
+  `404`. The first start copies the account and the enabled flag to the new id, and the second
+  removes the old copy, so a rollback after the second start needs the account entered again. On
+  Kubernetes, an OpenSubtitles setting saved on the old pod while the new one starts is not
+  carried: save it again.
+- A search on `GET /Items` ranks the search providers' candidates by score, then `SortName`, so it
+  can answer a different page than before. `TotalRecordCount` is the number of candidates (at most
+  three times `limit`, or 100 without one), as Jellyfin 12.4 reports it.
+- Intro Skipper's `ScanSeason` answers `202` and queues the scan where it answered `409`.
+
+**Monitoring and reverse proxies**
+
+- While JavaScript Injector is enabled (the default), every web-client load also requests
+  `/JavaScriptInjector/public.js` and, once signed in, `/JavaScriptInjector/private.js`, and
+  `index.html` is no longer answered with `ETag`/`Last-Modified` or `304`.
+- On Linux, resident memory as `ps`, `top` and `process_working_set_bytes` report it no longer
+  drops each time a client writes: each database connection's mapping keeps the pages it has read,
+  up to connections × database size. Container (cgroup) memory and `process_private_memory_bytes`
+  do not change. Review an alert on the working set.
+
+**Libraries**
+
+- **Merge Versions:** the first episode run unlinks episodes merged only because they share a
+  provider id, and logs how many.
+
+**After you upgrade**
+
+- **JavaScript Injector is on by default.** The web client shows Ferrofin's logo, name and version
+  in place of Jellyfin's (the API still reports 12.4.0). To keep Jellyfin's, untick **Use Ferrofin
+  branding** on Dashboard → JS Injector; to remove the loader as well, disable the plugin under
+  Dashboard → Plugins. Neither needs a restart.
+- **Intro Skipper analyses every season once more**, because every mode's analysis hash changed
+  and the keyframe analyzer is now the credits default. Cached fingerprints are reused, but a large
+  library spends CPU for a while: one keyframe scan per episode for its credits, and one ffmpeg pass
+  over the first 120 s of each episode for its recap. Fingerprints and detections are now always
+  cached, so an install that had `CacheFingerprints` off fingerprints every season again and then
+  keeps about 350 MB per 10,000 episodes. Run **Clean Intro Skipper Cache** afterwards to remove
+  the old cache files.
+- **Intro Skipper settings to check:**
+  - a legacy `ExcludeSeries` value no longer excludes anything: move those names to **Excluded
+    series**;
+  - the intro offsets apply to intros only: set **Credits Start Offset** and **Credits End Offset**
+    for credits; recaps, previews and commercials have no offsets;
+  - to keep the old black-frame credits analyzer, tick **Use legacy black frame analyzer**;
+  - a half-second **Intro Start Offset** or **Intro End Offset** saved on 1.6.0 is read rounded and
+    logged as a warning, and the page refuses to save until it is a whole number.
+
 ## 1.6.0
 
 **Before you upgrade**
