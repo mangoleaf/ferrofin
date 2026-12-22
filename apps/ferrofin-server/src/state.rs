@@ -2984,7 +2984,10 @@ pub async fn build_app_state(
         .with_media_sources(Arc::clone(&media_sources))
         // So casting an instant mix expands the seed into the mix (C#
         // `SendPlayCommand` -> `TranslateItemForInstantMix`).
-        .with_music_manager(Arc::clone(&music)),
+        .with_music_manager(Arc::clone(&music))
+        // `DisplaySpecialsWithinSeasons` for a cast continuing into a series
+        // (`SendPlayCommand` -> `Series.GetEpisodes`).
+        .with_configuration(Arc::clone(&config_trait)),
     );
     // The idle-playback and inactive-session checks (C# `StartCheckTimers`)
     // and the idle-session sweep, for this host's lifetime.

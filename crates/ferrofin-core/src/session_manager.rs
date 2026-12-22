@@ -69,8 +69,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use ferrofin_db::Database;
-use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::base_items::{BaseItemEntity, presentation_key, relation_id};
 use ferrofin_db::entities::security::DeviceEntity;
+use ferrofin_db::entities::series_episodes::series_episode_rows;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
 use ferrofin_db::store::guid_to_db;
@@ -626,6 +627,11 @@ pub struct FerrofinSessionManager {
     /// `PlayInstantMix` translation (C# `TranslateItemForInstantMix`). Without
     /// it a cast instant-mix falls back to playing the seed item itself.
     music_manager: Option<Arc<dyn MusicManager>>,
+    /// The server configuration, when wired — read for
+    /// `DisplaySpecialsWithinSeasons` when a cast continues into a series
+    /// (`SendPlayCommand`'s `Series.GetEpisodes`). Without it that setting
+    /// takes its stock default.
+    config: Option<Arc<dyn ServerConfigurationManager>>,
     /// The C# `event` fields `SessionInfoWebSocketListener` subscribes to, as
     /// one broadcast ([`SessionManager::subscribe_session_events`]). Raised by
     /// [`Self::raise`] after each state change, outside the sessions lock.
@@ -673,6 +679,7 @@ impl FerrofinSessionManager {
             user_activity: Arc::new(std::sync::Mutex::new(HashMap::new())),
             media_sources: None,
             music_manager: None,
+            config: None,
             bus: None,
             session_events: tokio::sync::broadcast::channel(SESSION_EVENT_CAPACITY).0,
         }
@@ -712,6 +719,15 @@ impl FerrofinSessionManager {
     #[must_use]
     pub fn with_music_manager(mut self, music_manager: Arc<dyn MusicManager>) -> Self {
         self.music_manager = Some(music_manager);
+        self
+    }
+
+    /// Wires the server configuration (composition root only), so a cast that
+    /// continues into a series reads `DisplaySpecialsWithinSeasons` live, as
+    /// `Series.GetSeasonEpisodes` does. Without it the stock default applies.
+    #[must_use]
+    pub fn with_configuration(mut self, config: Arc<dyn ServerConfigurationManager>) -> Self {
+        self.config = Some(config);
         self
     }
 
@@ -1675,9 +1691,15 @@ impl FerrofinSessionManager {
     }
 
     /// The episodes of `episode_id`'s series from that episode onward, or `None`
-    /// when the id is not an episode with a series (C# `SendPlayCommand`'s
-    /// `EnableNextEpisodeAutoPlay` branch, which skips to the requested episode
-    /// and takes the remainder).
+    /// when it is not an episode with a series or the list is empty: C#
+    /// `SendPlayCommand`'s `EnableNextEpisodeAutoPlay` branch,
+    /// `episode.Series.GetEpisodes(user, …, user.DisplayMissingEpisodes)
+    /// .Where(i => !i.IsVirtualItem).SkipWhile(i => !i.Id.Equals(episode.Id))`.
+    ///
+    /// `Series.GetEpisodes` reads the seasons and episodes under the series'
+    /// presentation key for `user`, and lists them season by season
+    /// ([`series_episode_rows`]). Its rows are read whole here, for their
+    /// `IsVirtualItem`.
     async fn episodes_from(
         &self,
         episode_id: Uuid,
@@ -1690,31 +1712,79 @@ impl FerrofinSessionManager {
         {
             return Ok(None);
         }
-        let Some(series_id) = item
-            .series_id
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
+        let Some(series) = self.episode_series(&item).await? else {
             return Ok(None);
         };
-        let episodes = self
+        let Some(series_id) = relation_id(Some(&series.id)) else {
+            return Ok(None);
+        };
+        let rows = self
             .library_manager
-            .get_item_ids(&InternalItemsQuery {
-                recursive: true,
-                is_folder: Some(false),
-                is_virtual_item: Some(false),
+            .get_item_list(&InternalItemsQuery {
                 user: Some(Arc::new(user.clone())),
-                ancestor_ids: vec![series_id],
-                include_item_types: vec![BaseItemKind::Episode],
+                series_presentation_unique_key: Some(presentation_key(&series).to_owned()),
+                include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Season],
                 order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+                // `if (!shouldIncludeMissingEpisodes) query.IsMissing = false`.
+                is_missing: (!user.display_missing_episodes).then_some(false),
                 ..InternalItemsQuery::default()
             })
             .await?;
-        let Some(start) = episodes.iter().position(|id| *id == episode_id) else {
-            return Ok(None);
+        let include_specials = match &self.config {
+            Some(config) => {
+                config
+                    .configuration()
+                    .await?
+                    .display_specials_within_seasons
+            }
+            None => {
+                crate::configuration_manager::default_server_configuration()
+                    .display_specials_within_seasons
+            }
         };
-        let rest = episodes[start..].to_vec();
-        Ok((rest.len() > 1).then_some(rest))
+        let library = &self.library_manager;
+        let episodes = series_episode_rows(rows, None, series_id, include_specials, |id| {
+            library.get_item_by_id(id)
+        })
+        .await?;
+        let rest: Vec<Uuid> = episodes
+            .iter()
+            .filter(|episode| !episode.is_virtual_item)
+            .filter_map(|episode| Uuid::parse_str(&episode.id).ok())
+            .skip_while(|id| *id != episode_id)
+            .collect();
+        Ok((!rest.is_empty()).then_some(rest))
+    }
+
+    /// `Episode.Series`: the row its `SeriesId` names, else
+    /// `FindParent<Series>()`'s, the first series up its `ParentId` chain;
+    /// `None` when that row is missing or not a series (`as Series`).
+    async fn episode_series(
+        &self,
+        episode: &BaseItemEntity,
+    ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        let is_series = |row: &BaseItemEntity| {
+            crate::item_type_lookup::kind_from_type_name(&row.type_) == Some(BaseItemKind::Series)
+        };
+        if let Some(id) = relation_id(episode.series_id.as_deref()) {
+            return Ok(self
+                .library_manager
+                .get_item_by_id(id)
+                .await?
+                .filter(|row| is_series(row)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut parent = relation_id(episode.parent_id.as_deref());
+        while let Some(id) = parent.filter(|id| seen.insert(*id)) {
+            let Some(row) = self.library_manager.get_item_by_id(id).await? else {
+                return Ok(None);
+            };
+            if is_series(&row) {
+                return Ok(Some(row));
+            }
+            parent = relation_id(row.parent_id.as_deref());
+        }
+        Ok(None)
     }
 
     /// The filter belongs to the requested user, which may differ from an
