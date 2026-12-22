@@ -9270,6 +9270,30 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "delete",
+        path: "/Devices",
+        upstream_file: "Jellyfin.Api/Controllers/DevicesController.cs",
+        upstream_method: "DeleteDevice",
+        ferrofin: "handlers/devices.rs delete_devices (RequireAdmin, Policies.RequiresElevation; \
+               query.rs repeated_values for [FromQuery] string[] id, which has no \
+               CommaDelimitedCollectionModelBinder: every id key matched ignoring case, each \
+               value whole and form-decoded, no id an empty list and a 204; a blank value is \
+               ConvertEmptyStringToNull's null, whose GetDevice throws ArgumentNullException, \
+               the exception middleware's 400) → ferrofin-core device_manager.rs get_device for \
+               every id before any logout (DeviceManager.GetDevice: the DeviceId's row most \
+               recently active, to_device_info as the GET /Devices row has it; one naming no \
+               device is the 400 of devices.Any(f => f is null)) → get_devices by DeviceId \
+               (GetDevices: DeviceId compared ordinally) → session_manager.rs logout_device for \
+               each (SessionManager.Logout(Device): delete_device, then report_session_ended \
+               for every session whose DeviceId matches ignoring case, an error logged)",
+        date: "2026-12-22",
+        divergences: &[
+            "The 400 (a blank or unknown id), 401 (no or bad token) and 403 (not an \
+             administrator) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
         method: "post",
         path: "/Devices/Options",
         upstream_file: "Jellyfin.Api/Controllers/DevicesController.cs",

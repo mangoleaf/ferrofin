@@ -106,6 +106,8 @@ struct StubDevices {
     /// Captured `get_devices_for_user` arguments — the id the handler *resolved*,
     /// which is what the `RequestHelpers.GetUserId` port has to get right.
     for_user: Mutex<Vec<Option<Uuid>>>,
+    /// Captured `get_device` ids, in the order they were looked up.
+    looked_up: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -127,6 +129,7 @@ impl DeviceManager for StubDevices {
         unimplemented!()
     }
     async fn get_device(&self, id: &str) -> Result<Option<DeviceInfoDto>, ServiceError> {
+        self.looked_up.lock().unwrap().push(id.to_owned());
         Ok(self
             .known
             .iter()
@@ -590,8 +593,59 @@ async fn delete_devices_success_and_unknown_is_bad_request() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // An unknown id fails the whole request.
-    let (status, _) = call(app, "DELETE", "/Devices?id=dev-1,ghost").await;
+    let (status, _) = call(app, "DELETE", "/Devices?id=dev-1&id=ghost").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// `DeleteDevice([FromQuery] string[] id)` has no comma binder: ASP.NET's
+/// array binder makes each `id` key one id, whole. So a comma is part of the
+/// id, and `?id=dev-1,dev-2` names no device. A blank id binds null, whose
+/// `GetDevice` throws `ArgumentNullException`, a 400 before any lookup. No
+/// `id` at all is no device to delete.
+#[tokio::test]
+async fn delete_takes_each_repeated_id_whole() {
+    let devices = Arc::new(StubDevices {
+        known: vec![device("dev-1"), device("dev-2")],
+        ..Default::default()
+    });
+    let app = state(
+        ok_auth(),
+        devices.clone(),
+        Arc::new(ferrofin_api::test_support::FakeApiKeys),
+        Arc::new(FakeClientEventLogger),
+        Arc::new(FakeConfig),
+    );
+    let cases: [(&str, StatusCode, &[&str]); 7] = [
+        (
+            "/Devices?id=dev-1&id=dev-2",
+            StatusCode::NO_CONTENT,
+            &["dev-1", "dev-2"],
+        ),
+        (
+            "/Devices?ID=dev-2&iD=dev-1",
+            StatusCode::NO_CONTENT,
+            &["dev-2", "dev-1"],
+        ),
+        (
+            "/Devices?id=dev-1,dev-2",
+            StatusCode::BAD_REQUEST,
+            &["dev-1,dev-2"],
+        ),
+        (
+            "/Devices?id=dev-1%2Cdev-2",
+            StatusCode::BAD_REQUEST,
+            &["dev-1,dev-2"],
+        ),
+        ("/Devices?id=%20dev-1", StatusCode::BAD_REQUEST, &[" dev-1"]),
+        ("/Devices?id=dev-1&id=+", StatusCode::BAD_REQUEST, &[]),
+        ("/Devices", StatusCode::NO_CONTENT, &[]),
+    ];
+    for (uri, expected, looked_up) in cases {
+        devices.looked_up.lock().unwrap().clear();
+        let (status, _) = call(app.clone(), "DELETE", uri).await;
+        assert_eq!(status, expected, "{uri}");
+        assert_eq!(*devices.looked_up.lock().unwrap(), looked_up, "{uri}");
+    }
 }
 
 #[tokio::test]
