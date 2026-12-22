@@ -196,20 +196,20 @@ impl Fixture {
             .unwrap_or_else(|| panic!("no aspect ratio in {dto}"))
     }
 
-    /// The `PrimaryImageAspectRatio` a search hint reports for the item.
-    async fn hinted_aspect_ratio(&self, item: &str) -> f64 {
+    /// The `PrimaryImageAspectRatio` a search hint reports for the item, or
+    /// `None` when no hint is the item.
+    async fn hinted_aspect_ratio(&self, item: &str) -> Option<f64> {
         let page = json_of(
             self.admin("GET", "/Search/Hints?searchTerm=one", None)
                 .await,
         );
         let hints = page["SearchHints"].as_array().expect("hints");
-        let hint = hints
-            .iter()
-            .find(|hint| hint["Id"] == item)
-            .unwrap_or_else(|| panic!("no hint for {item} in {page}"));
-        hint["PrimaryImageAspectRatio"]
-            .as_f64()
-            .unwrap_or_else(|| panic!("no aspect ratio in {hint}"))
+        let hint = hints.iter().find(|hint| hint["Id"] == item)?;
+        Some(
+            hint["PrimaryImageAspectRatio"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("no aspect ratio in {hint}")),
+        )
     }
 
     /// A playlist with `item` as its only member. No route adds a Live TV item
@@ -758,7 +758,9 @@ async fn a_reorder_exchanges_stored_rows_files_only_in_the_metadata_directory() 
 
 /// A row with no stored size reports its file's ratio only from the internal
 /// metadata directory. Any other file is not opened: the item reports what it
-/// reports for a file that is not there, on the DTO and on a search hint.
+/// reports for a file that is not there, on the DTO and on a search hint. A
+/// programme is no hint: Jellyfin 12.4's `SqlSearchProvider` skips virtual
+/// items, and `LiveTvProgram`'s constructor makes every programme one.
 #[tokio::test]
 async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
     let fixture = fixture().await;
@@ -774,6 +776,7 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
     let gone = owned.with_file_name("gone.png");
 
     for item in [&channel, &show] {
+        let hinted = |ratio: f64| (item == &channel).then_some(ratio);
         fixture
             .set_rows(item, &[(PRIMARY, &gone.to_string_lossy())])
             .await;
@@ -786,7 +789,7 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
             assert_eq!(fixture.aspect_ratio(item).await, no_file, "{refused}");
             assert_eq!(
                 fixture.hinted_aspect_ratio(item).await,
-                no_file,
+                hinted(no_file),
                 "{refused}"
             );
         }
@@ -796,7 +799,11 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
         ] {
             fixture.set_rows(item, &[(PRIMARY, &read)]).await;
             assert_eq!(fixture.aspect_ratio(item).await, 2.0, "{read}");
-            assert_eq!(fixture.hinted_aspect_ratio(item).await, 2.0, "{read}");
+            assert_eq!(
+                fixture.hinted_aspect_ratio(item).await,
+                hinted(2.0),
+                "{read}"
+            );
         }
 
         // A stored size is reported as it is: no file is opened for it.
