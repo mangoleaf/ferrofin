@@ -22,6 +22,7 @@ use crate::auth::RequireAdmin;
 use crate::error::ApiError;
 use crate::extract::Query;
 use crate::handlers::query_parse::get_order_by;
+use crate::query::{ENUM_DEFAULT, collection_values};
 use crate::state::AppState;
 
 /// Query parameters for `GET /System/ActivityLog/Entries`.
@@ -76,54 +77,37 @@ struct GetLogEntriesQuery {
         deserialize_with = "crate::handlers::query_parse::nullable_enum"
     )]
     severity: Option<LogLevel>,
-    /// Comma-delimited sort keys (`SortBy=Name,Type`).
-    #[serde(
-        default,
-        deserialize_with = "crate::handlers::query_parse::present_string"
-    )]
-    sort_by: Option<String>,
-    /// Comma-delimited sort directions.
-    #[serde(
-        default,
-        deserialize_with = "crate::handlers::query_parse::present_string"
-    )]
-    sort_order: Option<String>,
 }
 
 /// Binds one `[FromQuery] T[]` member the way `ArrayModelBinder` +
-/// `EnumTypeModelBinder` do: each value (repeated keys arrive comma-joined) is
-/// an enum name in any case or its C# value; an empty, unknown or undefined one
-/// is a 400.
+/// `EnumTypeModelBinder` do: each of its [`collection_values`] is an enum name
+/// in any case or its C# value; an empty, unknown or undefined one is a 400.
 ///
 /// One divergence: upstream binds a single `sortBy=Name,Type` with
 /// `Enum.Parse`'s bitwise OR (`Type`), contradicting its own documented
 /// `SortBy=Name,Type` format; here it is the documented two keys.
 fn parse_enum_array<T: serde::de::DeserializeOwned>(
     key: &str,
-    raw: Option<&str>,
+    pairs: &[(String, String)],
 ) -> Result<Vec<T>, ApiError> {
-    raw.map_or_else(
-        || Ok(Vec::new()),
-        |raw| {
-            raw.split(',')
-                .map(|value| {
-                    T::deserialize(crate::query::value::Value::nullable(value)).map_err(|_| {
-                        ApiError::BadRequest(format!("{key}: The value '{value}' is not valid."))
-                    })
-                })
-                .collect()
-        },
-    )
+    collection_values(pairs, key)
+        .into_iter()
+        .flat_map(|value| value.unwrap_or(ENUM_DEFAULT).split(','))
+        .map(|value| {
+            T::deserialize(crate::query::value::Value::nullable(value)).map_err(|_| {
+                ApiError::BadRequest(format!("{key}: The value '{value}' is not valid."))
+            })
+        })
+        .collect()
 }
 
 /// Binds `sortBy` / `sortOrder` strictly, then pairs them with
 /// [`get_order_by`] (`RequestHelpers.GetOrderBy`).
 fn build_order_by(
-    sort_by: Option<&str>,
-    sort_order: Option<&str>,
+    pairs: &[(String, String)],
 ) -> Result<Vec<(ActivityLogSortBy, SortOrder)>, ApiError> {
-    let keys: Vec<ActivityLogSortBy> = parse_enum_array("sortBy", sort_by)?;
-    let orders = parse_enum_array::<ferrofin_model::dto::SortOrder>("sortOrder", sort_order)?
+    let keys: Vec<ActivityLogSortBy> = parse_enum_array("sortBy", pairs)?;
+    let orders = parse_enum_array::<ferrofin_model::dto::SortOrder>("sortOrder", pairs)?
         .into_iter()
         .map(|order| match order {
             ferrofin_model::dto::SortOrder::Ascending => Ok(SortOrder::Ascending),
@@ -156,8 +140,9 @@ async fn get_log_entries(
     State(state): State<AppState>,
     _auth: RequireAdmin,
     Query(query): Query<GetLogEntriesQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Json<QueryResult<ActivityLogEntry>>, ApiError> {
-    let order_by = build_order_by(query.sort_by.as_deref(), query.sort_order.as_deref())?;
+    let order_by = build_order_by(&pairs)?;
     let manager_query = ActivityLogQuery {
         start_index: query.start_index,
         limit: query.limit,
@@ -182,8 +167,5 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     router.route("/System/ActivityLog/Entries", get(get_log_entries))
 }
 crate::query::query_parameters! {
-    GetLogEntriesQuery {
-        "sortBy" => ',',
-        "sortOrder" => ',',
-    } => [("get", "/System/ActivityLog/Entries")];
+    GetLogEntriesQuery {} => [("get", "/System/ActivityLog/Entries")];
 }

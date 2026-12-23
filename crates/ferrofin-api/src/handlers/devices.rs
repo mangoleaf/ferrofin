@@ -16,7 +16,7 @@
 //! returned every device row — each carrying a plaintext `AccessToken`,
 //! including an administrator's live token — to any authenticated caller.
 
-use axum::extract::{RawQuery, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::dto::{DeviceInfoDto, DeviceOptionsDto};
@@ -28,7 +28,7 @@ use crate::auth::RequireAdmin;
 use crate::error::ApiError;
 use crate::extract::{JsonBody, Query};
 use crate::handlers::items::effective_user_id;
-use crate::query::repeated_values;
+use crate::query::collection_values;
 use crate::state::AppState;
 
 /// Query parameters for `GET /Devices`.
@@ -181,9 +181,10 @@ async fn update_device_options(
 ///
 /// Port of `DevicesController.DeleteDevice`. Its `[FromQuery] string[] id` has
 /// no `CommaDelimitedCollectionModelBinder`, so the ids are every `id` key,
-/// each value whole (`?id=a&id=b` is two ids, `?id=a,b` one). Every id must
-/// resolve to an existing device (`400` otherwise, before any logout); each
-/// device's sessions are then logged out. Returns `204 No Content`.
+/// each value whole (`?id=a&id=b` is two ids, `?id=a,b` one), or the indexed
+/// keys ([`collection_values`]). Every id must resolve to an existing device
+/// (`400` otherwise, before any logout); each device's sessions are then logged
+/// out. Returns `204 No Content`.
 #[utoipa::path(
     delete,
     path = "/Devices",
@@ -197,20 +198,21 @@ async fn update_device_options(
 async fn delete_devices(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    RawQuery(query): RawQuery,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let ids = repeated_values(query.as_deref(), "id");
     // `ConvertEmptyStringToNull` binds a blank id null, and `GetDevice(null)`
     // throws `ArgumentNullException` (`_deviceOptions.TryGetValue`), which the
     // exception middleware answers 400: no device is looked up for it.
-    if ids.iter().any(|id| id.trim().is_empty()) {
-        return Err(ApiError::BadRequest("a device id is empty".to_owned()));
-    }
+    let ids = collection_values(&pairs, "id")
+        .into_iter()
+        .map(|id| id.filter(|id| !id.trim().is_empty()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError::BadRequest("a device id is empty".to_owned()))?;
 
     // Resolve every id first; a single unknown device fails the whole request
     // (C# returns `BadRequest` when `devices.Any(f => f is null)`).
     let mut resolved = Vec::with_capacity(ids.len());
-    for id in &ids {
+    for id in ids {
         match state.devices.get_device(id).await? {
             Some(info) => resolved.push(info),
             None => return Err(ApiError::BadRequest(format!("unknown device {id}"))),

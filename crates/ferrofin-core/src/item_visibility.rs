@@ -577,6 +577,42 @@ impl ItemVisibility {
             .collect())
     }
 
+    /// [`Self::hidden_playlists`] over rows the caller already holds: the ids
+    /// of the playlists among `rows` that a listing leaves out for `user`, by
+    /// the same rule. A query for named ids never runs the listing's exclusion,
+    /// so a caller that lists rows found by id applies it with this.
+    ///
+    /// # Errors
+    /// As [`Self::hidden_playlists`].
+    pub(crate) async fn hidden_playlists_among(
+        &self,
+        user: &UserEntity,
+        rows: &[BaseItemEntity],
+    ) -> Result<HashSet<Uuid>, ServiceError> {
+        let playlists: Vec<BaseItemEntity> = rows
+            .iter()
+            .filter(|row| kind(row) == BaseItemKind::Playlist)
+            .cloned()
+            .collect();
+        if playlists.is_empty()
+            || crate::user_entity_ext::cached_permission(
+                &self.db,
+                &user.id,
+                PermissionKind::IsAdministrator,
+            )
+            .await?
+        {
+            return Ok(HashSet::new());
+        }
+        let visible = self.visible(&playlists, user, true).await?;
+        Ok(playlists
+            .iter()
+            .zip(visible)
+            .filter(|(_, visible)| !visible)
+            .map(|(playlist, _)| row_id(playlist))
+            .collect())
+    }
+
     /// 12.2 `UserViewManager.HasVisibleItem` (`UserViewManager.cs:161-176`):
     /// whether `user` can see at least one `kind` item (`Playlist` or
     /// `BoxSet`) whose `TopParentId` is one of `top_parent_ids`, wherever

@@ -540,6 +540,39 @@ async fn media_segments_accepts_repeated_type_params() {
     assert_eq!(v["Items"][0]["Type"], "Intro");
 }
 
+/// Every value of the key counts, whatever its case, and without it the indexed
+/// `includeSegmentTypes[0]` filters, as Jellyfin 12.4's collection binder takes
+/// them (measured).
+#[tokio::test]
+async fn media_segments_binds_type_params_in_any_case_or_indexed() {
+    let app = state(
+        Arc::new(OneSegment),
+        Arc::new(FakeTrickplay),
+        Arc::new(FakeLyrics),
+        Arc::new(FakeSubtitles),
+    );
+    for (query, count) in [
+        ("IncludeSegmentTypes=Outro&includesegmenttypes=Intro", 1),
+        ("includeSegmentTypes[0]=Outro", 0),
+        // An index named without a value is the enum's `default`, `Unknown`.
+        ("includeSegmentTypes.index=a", 0),
+        (
+            "includeSegmentTypes[0]=Outro&includeSegmentTypes[1]=Intro",
+            1,
+        ),
+    ] {
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            &format!("/MediaSegments/{ITEM_ID}?{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["TotalRecordCount"], count, "{query}");
+    }
+}
+
 #[tokio::test]
 async fn media_segments_missing_item_is_404() {
     let app = state(

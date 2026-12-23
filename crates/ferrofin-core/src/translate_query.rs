@@ -1397,7 +1397,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        push_search_term(qb, term, filter.provider_search);
+        push_search_term(qb, term, false);
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -2205,9 +2205,9 @@ fn append_name_predicates(
 /// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
 /// difference is kept and recorded in the divergence lists.
 ///
-/// With `provider_search` (`GET /Search/Hints`' query, through
-/// [`InternalItemsQuery::provider_search`], and `GET /Items`' candidate
-/// statement, [`build_search_provider_query`]) it is v12.4
+/// With `provider_search` (the search providers' candidate statement,
+/// [`build_search_provider_query`], for `GET /Items` and `GET /Search/Hints`)
+/// it is v12.4
 /// `SqlSearchProvider.SearchAsync`'s predicate instead: the term is trimmed,
 /// `CleanName` matches it cleaned once stripped of its diacritics (so "¡ ¿",
 /// which strips to " ", finds the names of more than one word, where cleaned
@@ -4892,22 +4892,16 @@ mod tests {
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
-    /// search page took 12 ms against 8 (gl-976). The predicate with `provider_search` (`GET
-    /// /Search/Hints`, gl-2065) adds a `SortName` arm; the plan holds both ways. `GET /Items`
-    /// asks the search provider for candidates first, a statement pinned by
-    /// `a_typed_search_provider_statement_seeks_type_and_library`.
-    #[rstest::rstest]
-    #[case::translate_query(false)]
-    #[case::search_provider(true)]
+    /// search page took 12 ms against 8 (gl-976). `GET /Items` and `GET /Search/Hints` ask the
+    /// search providers for candidates first, a statement pinned by
+    /// `a_typed_search_provider_statement_seeks_type_and_library`; this is `TranslateQuery`'s
+    /// predicate, which a `GET /Items` search runs when they find none.
     #[tokio::test]
-    async fn a_search_probes_type_and_library_not_the_virtual_item_index(
-        #[case] provider_search: bool,
-    ) {
+    async fn a_search_probes_type_and_library_not_the_virtual_item_index() {
         use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             search_term: Some("crimson".to_owned()),
-            provider_search,
             is_missing: Some(false),
             recursive: true,
             include_item_types: vec![
@@ -5042,12 +5036,10 @@ mod tests {
         #[case] provider_search: bool,
         #[case] arm: bool,
     ) {
-        let filter = InternalItemsQuery {
-            search_term: Some(term.to_owned()),
-            provider_search,
-            ..InternalItemsQuery::default()
-        };
-        let sql = super::build_query(&filter, super::QueryShape::FullRows).into_sql();
+        let mut qb =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT 1 FROM \"BaseItems\" bi WHERE 1");
+        super::push_search_term(&mut qb, term, provider_search);
+        let sql = qb.into_sql();
         assert_eq!(
             sql.as_str().contains(r#"bi."SortName" LIKE"#),
             arm,

@@ -1464,7 +1464,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    /Genres, /MusicGenres, /Items/{itemId}/ThemeSongs, ThemeVideos and \
                    ThemeMedia and GET /LiveTv/Programs; get_order_by alone after POST \
                    /LiveTv/Programs' JSON body and after activity_log.rs's strict binder for \
-                   /System/ActivityLog/Entries. Compared with GetOrderBy, \
+                   /System/ActivityLog/Entries, whose plain arrays take the repeated or the \
+                   indexed keys, or with neither the same under the empty name, through query.rs \
+                   collection_values (CollectionModelBinder, measured on 12.4), an index named \
+                   without a value the enum's default. Compared with GetOrderBy, \
                    RequestHelpersTests.GetOrderBy_Success, CommaDelimitedCollectionModelBinder \
                    and the GetOrderBy calls in ItemsController (TrailersController through it), \
                    YearsController, ArtistsController, GenresController, \
@@ -1472,7 +1475,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ActivityLogController at the pinned v12.4 tag. ChannelsController's call has \
                    no counterpart: with no channel provider ported, GET \
                    /Channels/{channelId}/Items answers 400 whatever the sort, as upstream does \
-                   after pairing. A key repeated in the query is the \
+                   after pairing. On the other routes a key repeated in the query is the \
                    shared query extractor's (crate::query), and paging (startIndex, limit) is \
                    not part of this row. Of what each key sorts by, only DatePlayed is part of \
                    it; the other keys (PlayCount, IsPlayed, IsUnplayed and IsFavoriteOrLiked \
@@ -1486,11 +1489,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    have no alternate versions, so their key is their own rows' alone. \
                    Compared with OrderMapper.MapOrderByField's DatePlayed arm at the pinned \
                    v12.4 tag.",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A sortOrder with more entries than a non-empty sortBy has keys has the extra \
              entries ignored; upstream's GetOrderBy indexes past the sortBy array, which \
              throws ArgumentOutOfRangeException, and answers 400. Jellyfin bug not ported.",
+            "One /System/ActivityLog/Entries value Name,Type is the two keys upstream documents; \
+             its EnumTypeModelBinder ORs them into Type alone.",
+            "An index that /System/ActivityLog/Entries' sortBy.index or sortOrder.index names twice \
+             counts once; upstream repeats its value. Repeating it would let a short query \
+             multiply a long value.",
         ],
     },
     VerifiedSubsystem {
@@ -2453,7 +2461,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPostedPlaybackInfo); item_repository.rs \
                    resolve_views_with_parent and item_visibility.rs hidden_playlists on \
                    listings that can hold a playlist (Folder.QueryRecursive, \
-                   Folder.QueryWithPostFiltering, Playlist.IsVisible); dto_service.rs \
+                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and \
+                   hidden_playlists_among, through search_manager.rs \
+                   without_hidden_playlists, on the rows a GET /Search/Hints search reads \
+                   back by id (compared 2026-12-22); dto_service.rs \
                    get_base_item_dtos' IsVisible pass (DtoService.GetBaseItemDtos), which of \
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
@@ -2474,7 +2485,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
-             Playlist.IsVisibleStandalone, by id in its SQL, so its paging and \
+             Playlist.IsVisibleStandalone, by id in its SQL (GET /Search/Hints: from the \
+             candidates it reads back, before it counts them), so its paging and \
              TotalRecordCount stay right: GET /Items, GET /Search/Hints and the facet routes \
              over the same query. Upstream checks only a recursive query limited to BoxSet \
              and Playlist, so a mixed one lists every user's private playlists. GET \
@@ -4894,6 +4906,41 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Search/Hints",
+        upstream_file: "Jellyfin.Api/Controllers/SearchController.cs",
+        upstream_method: "GetSearchHints",
+        ferrofin: "handlers/search.rs get_search_hints (RequireAuth: [Authorize]; Query: every \
+                   member the action declares, the three kind lists split on commas with an \
+                   unknown value dropped (CommaDelimitedCollectionModelBinder), the include \
+                   toggles defaulting to true; resolve_user_opt: RequestHelpers.GetUserId, then \
+                   GetUserById; require_scope_id_visible on parentId) → ferrofin-core \
+                   search_manager.rs get_search_hints (SearchManager.GetSearchHintsAsync: \
+                   exclude_item_types and include_item_types, BuildExcludeItemTypes and \
+                   BuildIncludeItemTypes; provider_query, BuildProviderQuery, the included kinds \
+                   less the excluded and the request's Limit as the candidate window; \
+                   candidates, GetSearchResultsAsync and CollectFromProvidersAsync over \
+                   item_repository.rs search_provider_candidates and translate_query.rs \
+                   build_search_provider_query, SqlSearchProvider.SearchAsync, which skips \
+                   virtual items, so no LiveTvProgram (virtual from its constructor) is a hint; \
+                   no candidate answering an empty result; item_query, the InternalItemsQuery(user) the \
+                   candidates are read back by, through ItemRepository::get_item_list; \
+                   without_hidden_playlists; the stable sort by score; the count, then \
+                   StartIndex and Limit) → to_hint, attach_channel_names and attach_artwork \
+                   (SearchController.GetSearchHintResult, SetThumbImageInfo, \
+                   SetBackdropImageInfo, GetParentWithImage) → SearchHintResult",
+        date: "2026-12-22",
+        divergences: &[
+            "A search for MusicArtist alone (includeItemTypes=MusicArtist, or media and every \
+             other category turned off) lists the artists the providers found. Upstream reads \
+             them through GetAllArtists, which matches the candidate ids against the items \
+             that carry an artist rather than the artist rows, so it answers no hint. Jellyfin \
+             bug not ported.",
+            SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
+        ],
+        refs: &["access-filtering", "images", "query-binding"],
+    },
+    Verified {
+        method: "get",
         path: "/Trailers/{itemId}/Similar",
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
@@ -4913,10 +4960,10 @@ pub const VERIFIED: &[Verified] = &[
                (TmdbClientManager.GetClientConfiguration and EnsureClientConfigAsync: one \
                /configuration request, kept for the process once answered and tried again \
                after a failure, as HasConfig; GetConfigAsync failing when TMDb answers no \
-               configuration; the Images member, a null one answering 204) and \
+               configuration; the Images member, a null one answering 200 null) and \
                TmdbClient::settings over plugin_config.rs keep_listed_sizes \
                (ValidatePreferences once the configuration is known)",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "Only this route fetches the configuration: upstream's TMDb lookups each await \
              EnsureClientConfigAsync, so the first lookup fetches it, runs \
@@ -8275,11 +8322,26 @@ pub const VERIFIED: &[Verified] = &[
                and announces ItemUpdated whatever was removed, for UpdatePlaylistInternal's \
                UpdateToRepositoryAsync(MetadataEdit); queue_refresh with ForceSave, as \
                QueueRefresh does)",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "An entry id names an entry in its N form in either case, as MoveItemAsync's \
          compare ignoring case does; upstream's idList.Contains compares ordinally, so an \
          upper-case id removes nothing there and answers 204. Jellyfin bug not ported.",
+            "With entryIds given more than once, a value holding several ids is split like any \
+         other (entryIds=A,B&entryIds=C removes A, B and C); upstream's binder takes each \
+         repeated value whole, so A,B names no entry and only C is removed. Kept, as for DELETE \
+         /Items: matching it would remove less than the client named (owner decision \
+         2026-11-11, gl-1662).",
+            "An entry whose stored Type names no item kind (a removed plugin's item) stays unless \
+         it is named; upstream saves back GetManageableItems, whose ResolveLinkedChildren drops \
+         it whatever was named. Kept: a plugin installed again finds its items still listed \
+         (gl-1967's fix leaves stored entries alone for that reason).",
+            "When no entry is named, the linked children are not written again; upstream always \
+         saves them. Apart from the entry above, they are the same after it.",
+            "A playlist with no ownership row, or a NULL owner in it, takes every caller as its \
+         owner; upstream answers a caller who is neither its owner nor an editing share with a \
+         403, or a 404 when they cannot see it. A playlist the scan found is not one of these: \
+         its owner is the empty GUID, which is nobody's.",
             "A malformed playlist id is a 400; upstream's Guid.Parse (a caller with a user) and \
          new Guid (an API key) throw FormatException, which ExceptionMiddleware answers with \
          a 500. Jellyfin bug not ported.",
@@ -8287,11 +8349,15 @@ pub const VERIFIED: &[Verified] = &[
          that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. A \
          playlist folder's playlist.xml is written by the refresh's save alone, where \
          upstream's UpdateToRepositoryAsync runs the savers once before it.",
-            "TODO(parity): open work item, not an accepted divergence: an API key removing \
-         entries from a playlist the scan read from a file (.m3u, .m3u8, .pls, .wpl, .zpl) \
-         changes its stored entries alone, where UpdatePlaylistInternal's SavePlaylistFile \
-         writes the file again with the entries left. No user reaches it on either: such a \
-         playlist has no owner and no editing share.",
+            "An API key removing entries from a playlist the scan read from a file (.m3u, .m3u8, \
+         .pls, .wpl, .zpl) changes its stored entries alone, where UpdatePlaylistInternal's \
+         SavePlaylistFile writes the file again with the entries left, whatever the library's \
+         settings. Ferrofin leaves the media library as it is without the library's opt-in, the \
+         rule for artwork and metadata files (owner decisions 2026-10-17 and 2026-11-19). Once \
+         the file is modified, the next scan reads its entries again. No user reaches it on \
+         either: such a playlist has no owner and no editing share. Whether a library that \
+         opted in gets the file written is open: \
+         https://github.com/mangoleaf/ferrofin/issues/1703.",
             "The 403 (no editing share) and the 404 for a caller with a user (no playlist they \
          can see) bodies are Ferrofin's error shape, not upstream's (an empty Forbid and a \
          \"Playlist not found\" string). Fix path: gl-666.",
@@ -8330,10 +8396,12 @@ pub const VERIFIED: &[Verified] = &[
             "Moving down past a member hidden from the caller lands at the index asked for; \
          upstream anchors on the list before the entry is taken out \
          (DetermineAdjustedIndex) and lands one place short. Jellyfin bug not ported.",
-            "A negative index moves the entry to the start; upstream takes it as is, anchors \
-         on the caller's first member (Math.Max(newIndex - 1, 0)) and inserts the entry \
-         after it (DetermineAdjustedIndex(0, -1) is 1), so [A, B, C] with C moved to -1 is \
-         [A, C, B] there. Jellyfin bug not ported.",
+            "A negative index moves the entry to the start; upstream anchors on the caller's \
+         first member (Math.Max(newIndex - 1, 0)) and, with every member visible, inserts the \
+         entry at 1 (DetermineAdjustedIndex(0, -1)) once it is out of the list. So in \
+         [A, B, C], C moved to -1 gives [A, C, B] there and A gives [B, A, C]; a playlist's \
+         only entry throws (a 400), and so does the lowest int, whose newIndex - 1 wraps (a \
+         500). Jellyfin bug not ported.",
             "An index beyond the length of the caller's list goes to the end; upstream's \
          accessibleChildren[newPriorItemIndex] throws (500), as it does at any index when \
          the caller's list is empty. It throws before it looks the entry up, so an item id \
@@ -8448,9 +8516,10 @@ pub const VERIFIED: &[Verified] = &[
                dotnet_path.rs get_directory_name (Path.GetDirectoryName as .NET 10 has it, \
                under the host's rules: PathInternal.GetRootLength, GetDirectoryNameOffset, \
                NormalizeDirectorySeparators: /a/b/ is /a/b, a bare name \"\") and the \
-               UNC-share fallback when that is null or empty; a null answer is 204, as \
-               HttpNoContentOutputFormatter writes a null string?",
-        date: "2026-12-22",
+               UNC-share fallback when that is null or empty; a null answer is 200 null, \
+               measured on 12.4: its JSON profile formatters come before \
+               HttpNoContentOutputFormatter",
+        date: "2026-12-23",
         divergences: &[],
         refs: &["query-binding"],
     },
@@ -9354,18 +9423,22 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/DevicesController.cs",
         upstream_method: "DeleteDevice",
         ferrofin: "handlers/devices.rs delete_devices (RequireAdmin, Policies.RequiresElevation; \
-               query.rs repeated_values for [FromQuery] string[] id, which has no \
-               CommaDelimitedCollectionModelBinder: every id key matched ignoring case, each \
-               value whole and form-decoded, no id an empty list and a 204; a blank value is \
-               ConvertEmptyStringToNull's null, whose GetDevice throws ArgumentNullException, \
-               the exception middleware's 400) → ferrofin-core device_manager.rs get_device for \
+               query.rs collection_values for [FromQuery] string[] id, which has no \
+               CommaDelimitedCollectionModelBinder, so CollectionModelBinder: every id key \
+               matched ignoring case, each value whole and form-decoded; without one the \
+               indexed keys, id[0] up to the first index missing or those id.index names, and \
+               with nothing under id the same under the empty name (an index named twice counts \
+               once, where upstream looks the same device up again, to the same effect); no id an empty list and a \
+               204; a blank value or a named index without one is null, whose GetDevice throws \
+               ArgumentNullException, the exception middleware's 400; each form measured on \
+               12.4) → ferrofin-core device_manager.rs get_device for \
                every id before any logout (DeviceManager.GetDevice: the DeviceId's row most \
                recently active, to_device_info as the GET /Devices row has it; one naming no \
                device is the 400 of devices.Any(f => f is null)) → get_devices by DeviceId \
                (GetDevices: DeviceId compared ordinally) → session_manager.rs logout_device for \
                each (SessionManager.Logout(Device): delete_device, then report_session_ended \
                for every session whose DeviceId matches ignoring case, an error logged)",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "The 400 (a blank or unknown id), 401 (no or bad token) and 403 (not an \
              administrator) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
@@ -11598,9 +11671,12 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]; reject_nil_item_id, GetItemById(Guid.Empty)'s 400; \
                get_item_by_id_for_user, GetItemById(itemId, User.GetUserId()): a missing item or \
                one a signed-in user cannot see is a 404; includeSegmentTypes from every value of \
-               the key, matched ignoring case, through include_segment_types and \
-               parse_csv_enums_lenient, no value every type, as upstream's empty-handed binding \
-               lists every segment) → ferrofin-core media_segment_manager.rs get_item_segments \
+               the key, matched ignoring case, or its indexed keys, or with neither the same \
+               under the empty name, through query.rs collection_values (CollectionModelBinder) \
+               and parse_csv_enums_lenient; an index named without a value is the enum's default, \
+               Unknown, and no value every type, as upstream's empty-handed binding lists every \
+               segment) → \
+               ferrofin-core media_segment_manager.rs get_item_segments \
                (GetSegmentsAsync with filterByProvider: GetLibraryOptions(item) through options \
                and owning_library; the registered providers DisabledMediaSegmentProviders does \
                not name, OrdinalIgnoreCase, none an empty answer; the rows whose \
@@ -11608,7 +11684,7 @@ pub const VERIFIED: &[Verified] = &[
                StartTicks through media_segment_repository.rs ITEM_ROWS; to_dto for Map) → the \
                Intro Skipper extension's MediaSegmentsFirstEpisodeFilter (hides_intros) → \
                QueryResult(items): StartIndex 0, TotalRecordCount the count",
-        date: "2026-12-20",
+        date: "2026-12-23",
         divergences: &[
             "includeSegmentTypes is split at commas and a value that names no MediaSegmentType \
              is dropped, so ?includeSegmentTypes=Intro,Outro asks for both, and a value that \
@@ -11788,10 +11864,9 @@ const SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE: &str = "`searchTerm`'s OriginalTitl
      case from the term matches here and not upstream (a Name match folds them on both, \
      through CleanName). Jellyfin bug not ported (gl-957).";
 
-/// `searchTerm`'s `OriginalTitle` arm on the search provider's path (`GET
-/// /Items`: `translate_query::build_search_provider_query`; `GET
-/// /Search/Hints`: `translate_query::push_search_term` with `provider_search`;
-/// gl-2065).
+/// `searchTerm`'s `OriginalTitle` arm on the search provider's path
+/// (`translate_query::build_search_provider_query`, for `GET /Items` and `GET
+/// /Search/Hints`; gl-2065).
 const SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE: &str = "searchTerm's OriginalTitle arm \
      matches the term with its diacritics as well as without them, and lower-cases both sides \
      (Unicode); v12.4 SqlSearchProvider matches only the term stripped of its diacritics, with \
