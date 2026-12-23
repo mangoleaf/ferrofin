@@ -64,10 +64,37 @@ class CeilingTests(unittest.TestCase):
             with self.subTest(limit):
                 self.assertEqual(ramp.comparable({"ceiling": 45, "limit": limit, "reason": "r"})[0], expected)
 
+    def test_a_candidate_capped_above_a_client_bound_previous_side_is_judged(self):
+        previous = ramp.ceiling([step(245), step(255, dropped=47)], BOUND)
+        candidate = ramp.ceiling([step(245), step(395)], BOUND)
+        self.assertEqual(ramp.pair_problems(previous, candidate), [])
+        self.assertEqual(ramp.pair_problems(previous, {**candidate, "ceiling": 255}), [])  # the very rate it dropped at
+
+    def test_every_other_unjudgeable_pair_still_refuses(self):
+        client = ramp.ceiling([step(245), step(255, dropped=2)], BOUND)
+        capped = ramp.ceiling([step(245), step(395)], BOUND)
+        for name, previous, candidate, sides in [
+                ("cap not above the previous ceiling", client, {**capped, "ceiling": 245}, ["previous"]),
+                ("cap below the rate the previous side dropped at", client, {**capped, "ceiling": 250}, ["previous"]),
+                ("previous step unusable", ramp.ceiling([step(245), step(255, iterations=0)], BOUND), capped, ["previous"]),
+                ("previous without a passing step", ramp.ceiling([step(25, dropped=2)], BOUND), capped, ["previous"]),
+                ("previous left no ramp", {}, capped, ["previous"]),
+                ("previous without a stop rate", {"ceiling": 245, "limit": "client", "reason": "r"}, capped, ["previous"]),
+                ("candidate on the p95 bound, not the cap", client, {**capped, "limit": "p95"}, ["previous"]),
+                ("candidate capped with no step", client, ramp.ceiling([], BOUND), ["previous", "candidate"]),
+                ("candidate on the client", capped, {**client, "ceiling": 395}, ["candidate"]),
+                ("both on the client", client, {**client, "ceiling": 395}, ["previous", "candidate"])]:
+            with self.subTest(name):
+                self.assertEqual([side for side, _ in ramp.pair_problems(previous, candidate)], sides)
+
     def test_step_record_takes_the_worst_screen(self):
         self.assertEqual(ramp.step_record(25, summary([20, 80, 40], ok=0.998)),
-                         {"rate": 25, "p95": 80, "ok": 0.998, "dropped": 0, "iterations": 100})
+                         {"rate": 25, "p95": 80, "ok": 0.998, "dropped": 0, "iterations": 100, "vus": None, "vus_max": None})
         self.assertIsNone(ramp.step_record(25, {})["p95"])
+
+    def test_step_record_keeps_the_vu_peaks(self):
+        record = ramp.step_record(255, {**summary([436], dropped=47), "vus": 38, "vus_max": 187})
+        self.assertEqual((record["vus"], record["vus_max"]), (38, 187))
 
 
 class VerdictTests(unittest.TestCase):
@@ -88,7 +115,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(gate.verdict([100, 100, 100], [130, 125, 130], self.BAND)[0], "regressed")
 
     def docs(self, ceilings, **kw):
-        return [{"ceiling": c, "limit": "p95", "reason": "r", **kw} for c in ceilings]
+        return [{"ceiling": c, "limit": "p95", "reason": "r", "stopped_at": c + 10, **kw} for c in ceilings]
 
     def test_ramp_verdicts_block_on_a_regression_or_an_unjudgeable_ramp(self):
         g = report.load_gate()
@@ -97,11 +124,23 @@ class VerdictTests(unittest.TestCase):
                 ("regressed", self.docs([185] * 3), self.docs([135] * 3), "regressed", True),
                 ("improved", self.docs([135] * 3), self.docs([185] * 3), "improved", False),
                 ("client bound", self.docs([185] * 3), self.docs([185] * 3, limit="client"), "not comparable", True),
-                ("no ramp", self.docs([185] * 3), [None] * 3, "not comparable", True)]:
+                ("no ramp", self.docs([185] * 3), [None] * 3, "not comparable", True),
+                # the v1.6.1 gate: the previous release stopped on dropped iterations, the candidate on the cap
+                ("capped above a client bound", self.docs([245, 255, 245], limit="client"), self.docs([395] * 3, limit="cap"), "improved", False),
+                ("capped, not above a client bound", self.docs([395] * 3, limit="client"), self.docs([395] * 3, limit="cap"), "not comparable", True),
+                ("one pair of three still unjudgeable", self.docs([245], limit="client") + self.docs([185]) + self.docs([395], limit="client"),
+                 self.docs([395] * 3, limit="cap"), "not comparable", True),
+                ("a run short", self.docs([185] * 3), self.docs([185] * 2), "not comparable", True)]:
             with self.subTest(name):
                 rows = gate.ramp_verdicts(a, b, g)
                 self.assertEqual(rows["ramp/ceiling"]["verdict"], verdict)
                 self.assertEqual(bool(gate.blocking(rows)), blocks)
+
+    def test_only_the_pairs_still_unjudgeable_are_named(self):
+        g = report.load_gate()
+        a = self.docs([245], limit="client", reason="dropped") + self.docs([185]) + self.docs([395], limit="client", reason="dropped")
+        self.assertEqual(gate.ramp_verdicts(a, self.docs([395] * 3, limit="cap"), g)["ramp/ceiling"]["reason"], "previous run 3: dropped")
+        self.assertEqual(gate.ramp_verdicts(self.docs([185] * 3), self.docs([185] * 2), g)["ramp/ceiling"]["reason"], "missing ramps")
 
     def test_a_per_cell_band_overrides_the_row(self):
         g = {**report.load_gate(), "cells": {"ramp/ceiling": {"relative_pct": 50, "absolute": 5}}}
@@ -130,6 +169,11 @@ class PhaseFileTests(unittest.TestCase):
         self.assertEqual([s["rate"] for s in doc["steps"]], [25, 35, 45, 55])
         self.assertEqual(json.loads((d / "ramp.json").read_text())["ceiling"], 45)
         self.assertEqual(ramp.rows(doc)[-1][-1], "stopped: worst screen p95 150 ms is over the 100 ms bound")
+
+    def test_finish_keeps_each_steps_vu_peaks(self):
+        d = self.write_run(self.root / "run", {25: 20, 35: 150})
+        (d / "k6-ramp-35.json").write_text(json.dumps({**summary([150]), "vus": 38, "vus_max": 187}))
+        self.assertEqual([(s["vus"], s["vus_max"]) for s in ramp.finish(str(d))["steps"]], [(None, None), (38, 187)])
 
     def test_check_exits_nonzero_with_the_reason_for_a_failed_step(self):
         d = self.write_run(self.root / "run", {25: 20, 35: 150})
@@ -260,6 +304,17 @@ class RunReportTests(unittest.TestCase):
                 self.assertIn("ceiling 25 screens/s", page)
                 self.assertIn("stopped: worst screen p95 130 ms", page)
             self.assertEqual(report.ramp_table({"runs": [str(Path(tmp) / "none")]}), "")
+
+    def test_the_gate_per_run_table_shows_the_vus_of_the_step_that_ended_the_ramp(self):
+        steps = [{**step(245), "vus": 4, "vus_max": 50}, {**step(255, dropped=47), "vus": 38, "vus_max": 187}]
+        def stopped(**vus):
+            s = [steps[0], {**step(255, dropped=1), **vus}]
+            return {**ramp.ceiling(s, BOUND), "steps": s}
+        capped = {**ramp.ceiling(steps[:1], BOUND), "steps": steps[:1]}
+        rows = list(gate.ramp_run_rows({"a": [stopped(vus=38, vus_max=187), stopped(vus=0, vus_max=50), stopped(),
+                                              stopped(vus=4, vus_max=None), capped, None]}))
+        self.assertEqual([row[-1] for row in rows], ["38 / 187", "0 / 50", "—", "—", "—", "—"])
+        self.assertTrue(all(len(row) == len(gate.RAMP_RUN_HEAD) for row in rows))
 
 
 if __name__ == "__main__":
