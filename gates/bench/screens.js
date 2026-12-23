@@ -266,6 +266,10 @@ export function handleSummary(data) {
         image_bytes: m.image_bytes ? m.image_bytes.values.count : 0,
         url: URL, rate: __ENV.RATE || null, duration: __ENV.DURATION || null, shape: SHAPE,
         dropped_iterations: m.dropped_iterations ? m.dropped_iterations.values.count : 0,
+        // peaks over the window, both sampled once a second, of k6's VUs running an iteration and initialised
+        // (k6 adds one, up to maxVUs, only after a drop): vus_max past preAllocatedVUs = the pool ran out
+        vus: m.vus ? m.vus.values.max : null,
+        vus_max: m.vus_max ? m.vus_max.values.max : null,
         iterations: m.iterations ? m.iterations.values.count : 0,
         requests: m.requests ? m.requests.values.count : 0,
         screens: Object.fromEntries(SCREENS.map(s => [s, pick(s)]).filter(([, v]) => v)),
