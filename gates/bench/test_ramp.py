@@ -89,8 +89,12 @@ class CeilingTests(unittest.TestCase):
 
     def test_step_record_takes_the_worst_screen(self):
         self.assertEqual(ramp.step_record(25, summary([20, 80, 40], ok=0.998)),
-                         {"rate": 25, "p95": 80, "ok": 0.998, "dropped": 0, "iterations": 100})
+                         {"rate": 25, "p95": 80, "ok": 0.998, "dropped": 0, "iterations": 100, "vus": None, "vus_max": None})
         self.assertIsNone(ramp.step_record(25, {})["p95"])
+
+    def test_step_record_keeps_the_vu_peaks(self):
+        record = ramp.step_record(255, {**summary([436], dropped=47), "vus": 38, "vus_max": 187})
+        self.assertEqual((record["vus"], record["vus_max"]), (38, 187))
 
 
 class VerdictTests(unittest.TestCase):
@@ -165,6 +169,11 @@ class PhaseFileTests(unittest.TestCase):
         self.assertEqual([s["rate"] for s in doc["steps"]], [25, 35, 45, 55])
         self.assertEqual(json.loads((d / "ramp.json").read_text())["ceiling"], 45)
         self.assertEqual(ramp.rows(doc)[-1][-1], "stopped: worst screen p95 150 ms is over the 100 ms bound")
+
+    def test_finish_keeps_each_steps_vu_peaks(self):
+        d = self.write_run(self.root / "run", {25: 20, 35: 150})
+        (d / "k6-ramp-35.json").write_text(json.dumps({**summary([150]), "vus": 38, "vus_max": 187}))
+        self.assertEqual([(s["vus"], s["vus_max"]) for s in ramp.finish(str(d))["steps"]], [(None, None), (38, 187)])
 
     def test_check_exits_nonzero_with_the_reason_for_a_failed_step(self):
         d = self.write_run(self.root / "run", {25: 20, 35: 150})
@@ -295,6 +304,17 @@ class RunReportTests(unittest.TestCase):
                 self.assertIn("ceiling 25 screens/s", page)
                 self.assertIn("stopped: worst screen p95 130 ms", page)
             self.assertEqual(report.ramp_table({"runs": [str(Path(tmp) / "none")]}), "")
+
+    def test_the_gate_per_run_table_shows_the_vus_of_the_step_that_ended_the_ramp(self):
+        steps = [{**step(245), "vus": 4, "vus_max": 50}, {**step(255, dropped=47), "vus": 38, "vus_max": 187}]
+        def stopped(**vus):
+            s = [steps[0], {**step(255, dropped=1), **vus}]
+            return {**ramp.ceiling(s, BOUND), "steps": s}
+        capped = {**ramp.ceiling(steps[:1], BOUND), "steps": steps[:1]}
+        rows = list(gate.ramp_run_rows({"a": [stopped(vus=38, vus_max=187), stopped(vus=0, vus_max=50), stopped(),
+                                              stopped(vus=4, vus_max=None), capped, None]}))
+        self.assertEqual([row[-1] for row in rows], ["38 / 187", "0 / 50", "—", "—", "—", "—"])
+        self.assertTrue(all(len(row) == len(gate.RAMP_RUN_HEAD) for row in rows))
 
 
 if __name__ == "__main__":

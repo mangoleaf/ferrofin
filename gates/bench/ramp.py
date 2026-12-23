@@ -38,7 +38,8 @@ def step_record(rate, summary):
     screens = (summary.get("screens") or {}).values()
     oks = [s["ok"] for s in screens if isinstance(s.get("ok"), (int, float))]
     return {"rate": rate, "p95": worst_p95(summary), "ok": min(oks) if oks else None,
-            "dropped": summary.get("dropped_iterations") or 0, "iterations": summary.get("iterations") or 0}
+            "dropped": summary.get("dropped_iterations") or 0, "iterations": summary.get("iterations") or 0,
+            "vus": summary.get("vus"), "vus_max": summary.get("vus_max")}
 
 
 def failure(step, bound_ms):

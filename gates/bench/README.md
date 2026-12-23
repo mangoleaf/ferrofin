@@ -325,6 +325,16 @@ one `k6-ramp-<rate>.json` per step and `ramp.json` (the ceiling, what ended the 
 every step), and the run's `report.html` gets a "Throughput ramp" section with the step
 table. The decisions live in `ramp.py` and are unit-tested in `test_ramp.py`.
 
+Each step also records the peaks of k6's VUs over the step: `vus`, those running an
+iteration, and `vus_max`, those initialised. The gate's per-run table shows both for the
+step that ended the ramp. k6 counts an arrival-rate iteration dropped when no VU is free to
+start it, and initialises an extra VU, up to `maxVUs`, only after such a drop (k6's source,
+v1.1.0, the version the runs record). So an initialised peak above `screens.js`'s
+`preAllocatedVUs` says the pre-allocated pool ran out, and a peak at `maxVUs` that k6 could
+add no more. k6 samples both gauges once a second, so a burst shorter than that, or a VU
+added in a step's last second, can be missing from a peak: a peak at `preAllocatedVUs` does
+not rule out a pool that ran out.
+
 The release gate compares the candidate with the previous release in one window,
 interleaved, exactly as the latency gate does:
 
