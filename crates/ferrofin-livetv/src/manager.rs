@@ -43,8 +43,10 @@ use ferrofin_traits::library::{RecordingLibrary, SelfWrite, SelfWriteGuard, User
 use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery, ItemImageInfo};
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository, ParentalRestrictions};
-use ferrofin_traits::providers::{ParentalRatingScorer, ProviderManager};
-use ferrofin_traits::stubs::{LiveStreamFile, LiveTvChannelQuery, LiveTvManager};
+use ferrofin_traits::providers::{ItemUpdateType, ParentalRatingScorer, ProviderManager};
+use ferrofin_traits::stubs::{
+    LiveStreamFile, LiveTvChannelQuery, LiveTvManager, SchedulesDirectImages,
+};
 use ferrofin_traits::system::LocalApiAccess;
 use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
 use serde::de::DeserializeOwned;
@@ -1363,6 +1365,13 @@ impl FerrofinLiveTvManager {
         self
     }
 
+    /// Which Schedules Direct images may be asked for, for whatever downloads
+    /// them.
+    #[must_use]
+    pub fn schedules_direct_images(&self) -> Arc<dyn SchedulesDirectImages> {
+        Arc::new(self.schedules_direct.clone())
+    }
+
     /// Gives the M3U tuner host the server's local-network check
     /// (`NetworkManager.IsInLocalNetwork(string)`), which decides whether a
     /// channel's source is remote. Without it, only private IP literals count
@@ -1524,14 +1533,16 @@ impl FerrofinLiveTvManager {
         });
     }
 
-    /// Port of `GuideManager.PreCacheImages` (v12.2 GuideManager.cs:750-805):
-    /// the remote images of the programmes this refresh created or updated
-    /// and that end within [`PRE_CACHE_DAYS`] are downloaded ahead of the
-    /// first request, at most [`PRE_CACHE_PARALLELISM`] (or the core count,
-    /// when lower) at a time. A failed download only means the image is
-    /// fetched on its first request instead. The Schedules Direct daily
-    /// image limit upstream checks here has no provider to come from yet
-    /// (gl-413).
+    /// Port of `GuideManager.PreCacheImages`: the remote images of the
+    /// programmes this refresh created or updated and that end within
+    /// [`PRE_CACHE_DAYS`] are downloaded ahead of the first request, at most
+    /// [`PRE_CACHE_PARALLELISM`] (or the core count, when lower) at a time. A
+    /// failed download only means the image is fetched on its first request
+    /// instead.
+    ///
+    /// An image Schedules Direct must not be asked for again is taken off its
+    /// programmes instead ([`Self::drop_images`]), as jellyfin/jellyfin#18048
+    /// (merged after v12.4) does, so that no client is offered it.
     ///
     /// `programs` come one group per channel, and each group's images are
     /// read when its turn comes, as upstream pre-caches each channel's
@@ -1549,9 +1560,15 @@ impl FerrofinLiveTvManager {
             .map_or(1, std::num::NonZeroUsize::get)
             .min(PRE_CACHE_PARALLELISM);
         // Once per URL: many airings share a series' poster, and two downloads
-        // of one URL would race.
-        let mut seen: HashSet<String> = HashSet::new();
+        // of one URL would race. Each with the images that show it.
+        let mut shown: HashMap<String, Vec<(Uuid, ImageType)>> = HashMap::new();
+        let mut withdrawn: Vec<String> = Vec::new();
         let mut failed = 0_usize;
+        let settle = |done, withdrawn: &mut Vec<String>, failed: &mut usize| match done {
+            Ok((path, Err(ServiceError::NotFound(_)))) => withdrawn.push(path),
+            Ok((_, Err(_))) => *failed += 1,
+            Ok((_, Ok(_))) | Err(_) => {}
+        };
         let mut downloads = tokio::task::JoinSet::new();
         let mut finished = true;
         for group in programs {
@@ -1574,36 +1591,46 @@ impl FerrofinLiveTvManager {
                     break;
                 }
             };
-            let paths = rows
-                .into_values()
-                .flatten()
-                .filter(|image| !image.is_local_file())
-                .map(|image| image.path);
-            for path in paths {
-                if !seen.insert(path.clone()) {
+            let remote = rows
+                .into_iter()
+                .flat_map(|(id, images)| images.into_iter().map(move |image| (id, image)))
+                .filter(|(_, image)| !image.is_local_file());
+            for (id, image) in remote {
+                let path = image.path;
+                if let Some(known) = shown.get_mut(&path) {
+                    known.push((id, image.image_type));
                     continue;
                 }
+                shown.insert(path.clone(), vec![(id, image.image_type)]);
                 if downloads.len() >= parallelism
-                    && let Some(Ok(false)) = downloads.join_next().await
+                    && let Some(done) = downloads.join_next().await
                 {
-                    failed += 1;
+                    settle(done, &mut withdrawn, &mut failed);
                 }
                 let providers = Arc::clone(&images.providers);
                 downloads.spawn(tracing::Instrument::in_current_span(async move {
-                    providers
-                        .cached_remote_image(&path)
-                        .await
-                        .inspect_err(|error| {
-                            tracing::debug!(%error, "live tv: could not pre-cache a programme image");
-                        })
-                        .is_ok()
+                    let cached = providers.cached_remote_image(&path).await;
+                    if let Err(error) = &cached {
+                        tracing::debug!(%error, "live tv: could not pre-cache a programme image");
+                    }
+                    (path, cached)
                 }));
             }
         }
         while let Some(done) = downloads.join_next().await {
-            if matches!(done, Ok(false)) {
-                failed += 1;
-            }
+            settle(done, &mut withdrawn, &mut failed);
+        }
+        let withdrawn = withdrawn
+            .into_iter()
+            .flat_map(|path| {
+                let images = shown.remove(&path).unwrap_or_default();
+                images
+                    .into_iter()
+                    .map(move |(id, image_type)| (id, image_type, path.clone()))
+            })
+            .collect();
+        if let Err(error) = Self::drop_images(store, images, withdrawn).await {
+            tracing::warn!(%error, "live tv: could not drop the programme images Schedules Direct withdrew");
         }
         if failed > 0 {
             tracing::warn!(
@@ -1612,6 +1639,38 @@ impl FerrofinLiveTvManager {
             );
         }
         finished
+    }
+
+    /// Takes `withdrawn` (programme, image type, path) off their programmes:
+    /// the `RemoveImages` and `UpdateToRepositoryAsync(ImageUpdate)` of
+    /// `GuideManager.PreCacheImages`, one save per programme.
+    async fn drop_images(
+        store: &LiveTvItemStore,
+        images: &LiveTvImages,
+        withdrawn: Vec<(Uuid, ImageType, String)>,
+    ) -> Result<(), ServiceError> {
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(
+            images = withdrawn.len(),
+            "live tv: dropping programme images Schedules Direct must not be asked for again"
+        );
+        let mut programs = HashSet::new();
+        for (id, image_type, path) in withdrawn {
+            store
+                .persistence
+                .delete_item_image(id, image_type, &path)
+                .await?;
+            programs.insert(id);
+        }
+        for id in programs {
+            images
+                .providers
+                .update_to_repository(id, ItemUpdateType::ImageUpdate)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The `ChannelPrimaryImageTag` of each of the channels `ids` that has a
@@ -7255,11 +7314,18 @@ impl FerrofinLiveTvManager {
             // A Live TV row holds what a guide supplied, so its local file is
             // read only in the metadata directory; upstream copies any.
             let local = if !image.is_local_file() {
-                images
-                    .providers
-                    .cached_remote_image(&image.path)
-                    .await
-                    .map_err(|error| error.to_string())
+                match images.providers.cached_remote_image(&image.path).await {
+                    // Upstream's `ConvertImageToLocal` answers null here.
+                    Err(ServiceError::NotFound(_)) => {
+                        tracing::debug!(
+                            item_id = %program,
+                            image_type = ?image.image_type,
+                            "live tv: no image to save beside the recording: Schedules Direct must not be asked for it"
+                        );
+                        continue;
+                    }
+                    cached => cached.map_err(|error| error.to_string()),
+                }
             } else if ferrofin_traits::options::live_tv_image_is_internal(
                 &image.path,
                 &self.paths.metadata_dir.resolve(),
@@ -9020,6 +9086,7 @@ mod tests {
     mod channel_list;
     mod channel_rekey;
     mod guide_mirror;
+    mod image_precache;
     mod jellyfin_timers;
     mod keep_up_to;
     mod program_list;
@@ -12102,6 +12169,10 @@ mod tests {
         downloads: Option<std::path::PathBuf>,
         /// URLs the cache fails to download.
         refused: Vec<String>,
+        /// URLs Schedules Direct must not be asked for again.
+        withdrawn: Vec<String>,
+        /// The items saved after an image change.
+        updated: std::sync::Mutex<Vec<Uuid>>,
     }
 
     #[async_trait::async_trait]
@@ -12141,6 +12212,9 @@ mod tests {
             self.cached.lock().expect("cache log").push(path.to_owned());
             if self.refused.iter().any(|url| url == path) {
                 return Err(ServiceError::backend("refused"));
+            }
+            if self.withdrawn.iter().any(|url| url == path) {
+                return Err(ServiceError::not_found("withdrawn"));
             }
             let Some(folder) = &self.downloads else {
                 return Ok(format!("/cache/{}", path.len()));
@@ -12199,6 +12273,18 @@ mod tests {
         }
         async fn get_refresh_queue(&self) -> Result<Vec<Uuid>, ServiceError> {
             Ok(Vec::new())
+        }
+        async fn update_to_repository(
+            &self,
+            item_id: Uuid,
+            update_type: ferrofin_traits::providers::ItemUpdateType,
+        ) -> Result<(), ServiceError> {
+            assert_eq!(
+                update_type,
+                ferrofin_traits::providers::ItemUpdateType::ImageUpdate
+            );
+            self.updated.lock().expect("updates").push(item_id);
+            Ok(())
         }
     }
 

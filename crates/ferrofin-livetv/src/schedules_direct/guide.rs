@@ -219,7 +219,7 @@ impl SchedulesDirect {
                         .is_some_and(|id| program_id.starts_with(id))
                 })
             {
-                artwork.insert(program_id, chosen_artwork(&entry.data, &token));
+                artwork.insert(program_id, chosen_artwork(self, &entry.data, &token));
             }
 
             if let Some(program) = program(
@@ -350,9 +350,27 @@ pub(super) fn schedule_request_dates(
 ///
 /// `BackdropImage` (16:9 without text) is chosen upstream too, but
 /// `GetProgram` never copies it into `ProgramInfo`.
-fn chosen_artwork(images: &[ImageDataDto], token: &str) -> (Option<String>, Option<String>) {
-    let titled: Vec<&ImageDataDto> = images
+///
+/// An image SD said does not exist is never offered again: asking for it again
+/// is what gets an account blocked (`GetProgramImage`'s filter in
+/// jellyfin/jellyfin#18048, merged after v12.4).
+fn chosen_artwork(
+    sd: &SchedulesDirect,
+    images: &[ImageDataDto],
+    token: &str,
+) -> (Option<String>, Option<String>) {
+    let offered: Vec<&ImageDataDto> = images
         .iter()
+        .filter(|image| {
+            image
+                .uri
+                .as_deref()
+                .is_some_and(|uri| !uri.trim().is_empty() && !sd.is_rejected_image(uri))
+        })
+        .collect();
+    let titled: Vec<&ImageDataDto> = offered
+        .iter()
+        .copied()
         .filter(|image| {
             image
                 .text
@@ -360,9 +378,8 @@ fn chosen_artwork(images: &[ImageDataDto], token: &str) -> (Option<String>, Opti
                 .is_some_and(|text| eq_ordinal_ignore_case(text, "yes"))
         })
         .collect();
-    let all: Vec<&ImageDataDto> = images.iter().collect();
-    let primary =
-        program_image(&titled, 2.0 / 3.0, token).or_else(|| program_image(&all, 2.0 / 3.0, token));
+    let primary = program_image(&titled, 2.0 / 3.0, token)
+        .or_else(|| program_image(&offered, 2.0 / 3.0, token));
     // Don't supply the same image twice.
     let thumb =
         program_image(&titled, 16.0 / 9.0, token).filter(|thumb| primary.as_ref() != Some(thumb));
@@ -385,7 +402,7 @@ fn program_image(images: &[&ImageDataDto], aspect: f64, token: &str) -> Option<S
                 .then_with(|| ia.cmp(ib))
         })
         .map(|(_, image)| *image)?;
-    let uri = best.uri.as_deref().filter(|uri| !uri.trim().is_empty())?;
+    let uri = best.uri.as_deref()?;
     if uri.to_ascii_lowercase().contains("http") {
         return Some(uri.to_owned());
     }

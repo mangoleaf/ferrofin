@@ -904,6 +904,56 @@ pub trait LiveTvManager: Send + Sync {
 
 fn _assert_object_safe_live_tv_manager(_: &dyn LiveTvManager) {}
 
+/// What a caller does with an image after a failed download: upstream's
+/// `MediaBrowser.Controller.LiveTv.ImageDownloadFailureAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDownloadFailureAction {
+    /// Keep the image: a later attempt may succeed.
+    None,
+    /// Drop the image: asking for its URL again is what gets an account
+    /// blocked.
+    RemoveImage,
+}
+
+/// The image half of `MediaBrowser.Controller.LiveTv.ISchedulesDirectService`,
+/// as jellyfin/jellyfin#18048 (merged after v12.4) made it.
+///
+/// Schedules Direct counts every image request, and locks an account that goes
+/// on asking past the daily limit or for images it said do not exist. Whatever
+/// downloads one asks [`can_download_image`](Self::can_download_image) first
+/// and reports what came of it. A URL that is not Schedules Direct's
+/// ([`is_schedules_direct_url`]) is always allowed and never recorded.
+pub trait SchedulesDirectImages: Send + Sync {
+    /// `CanDownloadImage`: `false` for a Schedules Direct URL while the daily
+    /// image limit holds, or once Schedules Direct said the image does not
+    /// exist.
+    fn can_download_image(&self, image_url: &str) -> bool;
+
+    /// `ReportImageDownloadSuccess`: ends a streak of unexplained failures.
+    fn report_image_download_success(&self, image_url: &str);
+
+    /// `ReportImageDownloadFailure`: the code in `body` (the start of the
+    /// refused response, empty when there was none) decides whether image
+    /// downloads stop, whatever the `status`: Schedules Direct sends an
+    /// exhausted quota as a `200`.
+    fn report_image_download_failure(
+        &self,
+        image_url: &str,
+        status: Option<u16>,
+        body: &[u8],
+    ) -> ImageDownloadFailureAction;
+}
+
+fn _assert_object_safe_schedules_direct_images(_: &dyn SchedulesDirectImages) {}
+
+/// `SchedulesDirect.IsSchedulesDirectUrl`: whether `url` names Schedules
+/// Direct anywhere, ignoring case. That takes in the bucket its station logos
+/// are served from.
+#[must_use]
+pub fn is_schedules_direct_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("schedulesdirect")
+}
+
 #[cfg(test)]
 mod new_timer_defaults_tests {
     use super::{internal_series_timer_id, new_timer_defaults};

@@ -17,6 +17,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// the SD JSON API's error table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
+    /// 1004.
+    TokenMissing,
+    /// 1010.
+    TokenInvalid,
     /// 3000.
     ServiceOffline,
     /// 3001.
@@ -59,6 +63,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn from_code(value: i64) -> Option<Self> {
         Some(match value {
+            1004 => Self::TokenMissing,
+            1010 => Self::TokenInvalid,
             3000 => Self::ServiceOffline,
             3001 => Self::ServiceBusy,
             4001 => Self::AccountExpired,
@@ -84,6 +90,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn code(self) -> i64 {
         match self {
+            Self::TokenMissing => 1004,
+            Self::TokenInvalid => 1010,
             Self::ServiceOffline => 3000,
             Self::ServiceBusy => 3001,
             Self::AccountExpired => 4001,
@@ -103,6 +111,28 @@ impl SdErrorCode {
             Self::MaxInvalidImages => 5004,
         }
     }
+
+    /// Whether SD rejected the token itself, which a new login replaces.
+    #[must_use]
+    pub fn is_token_error(self) -> bool {
+        matches!(
+            self,
+            Self::TokenMissing | Self::TokenInvalid | Self::TokenExpired
+        )
+    }
+}
+
+/// What a whole reply says when it is a refusal (`TryGetErrorCode`,
+/// jellyfin/jellyfin#18048).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ErrorDto {
+    /// `code`.
+    #[serde(deserialize_with = "error_code")]
+    pub code: Option<i64>,
+    /// `message`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
 }
 
 /// `TokenDto`: the `/token` response.
@@ -589,6 +619,25 @@ where
     }
 }
 
+/// [`lenient_opt_i64`] for the `code` of a refusal, where `0` (`OK`) is none.
+fn error_code<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(lenient_opt_i64(deserializer)?.filter(|code| *code != 0))
+}
+
+/// The `message` of a refusal. It is only logged, so anything but a string is
+/// none: failing on it would lose the `code` beside it.
+fn error_message<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
+}
+
 /// [`lenient_opt_i64`] for a non-nullable member, where `null` is `0`.
 fn lenient_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
@@ -926,6 +975,8 @@ mod tests {
     #[test]
     fn the_error_code_table_is_v12_2s() {
         for (code, expected) in [
+            (1004, SdErrorCode::TokenMissing),
+            (1010, SdErrorCode::TokenInvalid),
             (3000, SdErrorCode::ServiceOffline),
             (3001, SdErrorCode::ServiceBusy),
             (4001, SdErrorCode::AccountExpired),

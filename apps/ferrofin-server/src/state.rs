@@ -1643,6 +1643,7 @@ pub async fn build_app_state(
                 cache_root.child("remote-images"),
                 std::time::Duration::from_secs(config.image_negative_cache_ttl_secs),
             )
+            .with_schedules_direct(live_tv_impl.schedules_direct_images())
             .with_remote_images(Arc::clone(&tmdb_client), Arc::clone(&item_repository))
             // A Chapter image's delete removes the file its chapter names.
             .with_chapters(Arc::clone(&chapter_repository))

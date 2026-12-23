@@ -34,14 +34,14 @@ fn fixture(name: &str) -> String {
 type Route = (RequestMethod, String, Vec<(u16, String)>);
 
 #[derive(Default)]
-struct FakeSd {
+pub(super) struct FakeSd {
     routes: Mutex<Vec<Route>>,
     requests: Mutex<Vec<SourceRequest>>,
 }
 
 impl FakeSd {
     /// Replaces what `method path` answers.
-    fn answer(&self, method: RequestMethod, path: &str, responses: &[(u16, &str)]) {
+    pub(super) fn answer(&self, method: RequestMethod, path: &str, responses: &[(u16, &str)]) {
         let mut routes = self.routes.lock().unwrap();
         routes.retain(|(m, p, _)| !(*m == method && p == path));
         routes.push((
@@ -54,7 +54,7 @@ impl FakeSd {
         ));
     }
 
-    fn login_ok(&self) {
+    pub(super) fn login_ok(&self) {
         self.answer(
             RequestMethod::Post,
             "/token",
@@ -63,7 +63,7 @@ impl FakeSd {
     }
 
     /// The requests sent to `path`.
-    fn sent(&self, path: &str) -> Vec<SourceRequest> {
+    pub(super) fn sent(&self, path: &str) -> Vec<SourceRequest> {
         self.requests
             .lock()
             .unwrap()
@@ -111,7 +111,7 @@ impl SourceFetcher for FakeSd {
     }
 }
 
-fn info() -> ListingsProviderInfo {
+pub(super) fn info() -> ListingsProviderInfo {
     ListingsProviderInfo {
         type_: Some("SchedulesDirect".to_owned()),
         username: Some("user".to_owned()),
@@ -120,12 +120,12 @@ fn info() -> ListingsProviderInfo {
     }
 }
 
-fn provider(fake: &Arc<FakeSd>, dir: &tempfile::TempDir) -> SchedulesDirect {
+pub(super) fn provider(fake: &Arc<FakeSd>, dir: &tempfile::TempDir) -> SchedulesDirect {
     let fetcher: Arc<dyn SourceFetcher> = fake.clone();
     SchedulesDirect::new(fetcher, dir.path())
 }
 
-fn setup() -> (Arc<FakeSd>, tempfile::TempDir, SchedulesDirect) {
+pub(super) fn setup() -> (Arc<FakeSd>, tempfile::TempDir, SchedulesDirect) {
     let fake = Arc::new(FakeSd::default());
     let dir = tempfile::tempdir().expect("tempdir");
     let sd = provider(&fake, &dir);
@@ -557,7 +557,7 @@ async fn validate_listings_adds_a_missing_lineup_to_the_account() {
 }
 
 /// A minimal `/programs` entry.
-fn details(program_id: &str, extra: &str) -> String {
+pub(super) fn details(program_id: &str, extra: &str) -> String {
     format!(
         r#"{{"programID":"{program_id}","titles":[{{"title120":"Show {program_id}"}}]{extra}}}"#
     )

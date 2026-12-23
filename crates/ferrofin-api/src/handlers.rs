@@ -1371,6 +1371,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              every listings provider and writes its airings (insert_programs) before the \
              15, and pre-caches after the 100; the fetches and the pre-cache run outside \
              the guide's write lock. Open: owner decision pending, tracked in gl-2027.",
+            "Ahead of the pin (gl-2135): the pre-cache (pre_cache_images) takes an image \
+             Schedules Direct must not be asked for off its programmes (drop_images: the row \
+             deleted, then update_to_repository with ImageUpdate), as PreCacheImages does in \
+             jellyfin/jellyfin#18048 (85fa90cb75, merged after v12.4). v12.4 leaves it on the \
+             programme. Also from #18048: an image refused with 5000 is not offered again, the \
+             next best one is (chosen_artwork); 1004 and 1010 renew the token as 4006 does; and \
+             5004 stops images for the day as 5002 does.",
         ],
     },
     VerifiedSubsystem {
@@ -1615,6 +1622,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              downloaded file (the cache's reason is on ProviderManager::cached_remote_image); \
              a row none of whose URLs gave an image stays, where removeOnFailure removes it, \
              as the images row records (owner decision 2026-10-31, gl-1095).",
+            "Ahead of the pin (gl-2135): an image Schedules Direct must not be asked for is \
+             skipped, logged at debug, as in jellyfin/jellyfin#18048 (85fa90cb75, merged after \
+             v12.4); the images row has the rule. v12.4 asks for it.",
             "A programme's local image row is copied only when its file is in the internal \
              metadata directory (live_tv_image_is_internal), the rule every other read of a \
              Live TV image row follows, since a guide supplied it; upstream copies any local \
@@ -2214,6 +2224,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
+             Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
+             after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
+             schedules_direct.rs (SchedulesDirectImages: CanDownloadImage, \
+             ReportImageDownloadSuccess, ReportImageDownloadFailure) before each download and \
+             hands it a refused response's body, whatever the status: 5002, 5003 and 5004, or \
+             ten failures in a row with no code, stop image downloads until 00:00 UTC, and an \
+             image refused with 5000 is not asked for again for at least 30 days (the list \
+             stops growing at 10,000). Where #18048's ImageController answers 404, so does the \
+             image route. v12.4 reads no image response and checks only the limit its metadata \
+             requests met, only in PreCacheImages. Unlike #18048, any image refused on a view \
+             is left alone for the negative cache's time (#18048 takes the row off on a 403 or \
+             404, and on another status asks again on every view), one image is asked for at a \
+             time, so that those waiting learn of the limit, and a cooldown that sent nothing \
+             does not count as a failure.",
             "Art an earlier build saved in the item's {metadata}/library/{ID} folder (and an \
              older scan's lower-cased {id} one), under Ferrofin's own names, stays there: the \
              scan finds it and its rows keep naming it, until a new image of its type replaces it \

@@ -106,6 +106,9 @@ use ferrofin_traits::providers::{
     GeneratedImageProvider, ItemUpdateType, MetadataRefreshMode, MetadataRefreshOptions,
     ProviderManager, RefreshPriority, RemoteSearchRequest,
 };
+use ferrofin_traits::stubs::{
+    ImageDownloadFailureAction, SchedulesDirectImages, is_schedules_direct_url,
+};
 use uuid::Uuid;
 
 use crate::error::ProvidersError;
@@ -1302,6 +1305,8 @@ pub struct LocalProviderManager {
     remote_image_cache: Option<DirectoryPath>,
     /// What those requests share, across clones of this manager.
     remote_image_requests: Arc<RemoteImageRequests>,
+    /// Which Schedules Direct images may be asked for. Absent, all of them.
+    schedules_direct: Option<Arc<dyn SchedulesDirectImages>>,
     /// The TMDB client + item store used by the remote-image ("Choose Image")
     /// methods to resolve an item and list/download its TMDB artwork.
     tmdb: Option<Arc<TmdbClient>>,
@@ -1402,6 +1407,9 @@ struct RemoteImageRequests {
     /// tries again, so nothing here hides an image. Its entries have no time
     /// to live, so they stay until it is full, then all go together.
     failed: crate::image_download::NegativeImageCache,
+    /// The turn to ask Schedules Direct for an image: one at a time, so that
+    /// those waiting learn of a limit the one before them ran into.
+    schedules_direct: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RemoteImageRequests {
@@ -1410,6 +1418,7 @@ impl RemoteImageRequests {
             downloads: ferrofin_util::keyed_locks::KeyedLocks::new(),
             negative: crate::image_download::NegativeImageCache::new(negative_ttl),
             failed: crate::image_download::NegativeImageCache::new(std::time::Duration::ZERO),
+            schedules_direct: Arc::default(),
         }
     }
 }
@@ -1420,6 +1429,11 @@ impl Default for RemoteImageRequests {
             crate::DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS,
         ))
     }
+}
+
+/// The answer for an image Schedules Direct must not be asked for (again).
+fn withdrawn_image() -> ServiceError {
+    ServiceError::not_found("Schedules Direct must not be asked for the image")
 }
 
 /// A temporary file gone when this is dropped, however the work on it ended: a
@@ -1484,6 +1498,7 @@ impl std::fmt::Debug for LocalProviderManager {
             .field("has_by_name_rebase", &self.by_name_rebase.is_some())
             .field("remote_image_cache", &self.remote_image_cache)
             .field("remote_image_requests", &self.remote_image_requests)
+            .field("schedules_direct", &self.schedules_direct.is_some())
             .field("has_tmdb", &self.tmdb.is_some())
             .field("has_items", &self.items.is_some())
             .field("has_chapters", &self.chapters.is_some())
@@ -1594,6 +1609,7 @@ impl LocalProviderManager {
             metadata_dir: None,
             remote_image_cache: None,
             remote_image_requests: Arc::default(),
+            schedules_direct: None,
             tmdb: None,
             items: None,
             chapters: None,
@@ -1903,6 +1919,14 @@ impl LocalProviderManager {
     ) -> Self {
         self.remote_image_cache = Some(dir.into());
         self.remote_image_requests = Arc::new(RemoteImageRequests::new(negative_ttl));
+        self
+    }
+
+    /// Has [`ProviderManager::cached_remote_image`] ask `images` before it
+    /// downloads a Schedules Direct image, and report what came of it.
+    #[must_use]
+    pub fn with_schedules_direct(mut self, images: Arc<dyn SchedulesDirectImages>) -> Self {
+        self.schedules_direct = Some(images);
         self
     }
 
@@ -5778,7 +5802,8 @@ impl LocalProviderManager {
 impl LocalProviderManager {
     /// `url`'s file in the cache under `root`, downloaded unless it is there
     /// already. `None` when the URL gave no image, now or within its
-    /// negative-cache entry.
+    /// negative-cache entry; [`ServiceError::NotFound`] when Schedules Direct
+    /// must not be asked for it (again).
     async fn remote_image_file(
         &self,
         root: &std::path::Path,
@@ -5791,20 +5816,68 @@ impl LocalProviderManager {
         if let Some(file) = cached_file(&folder).await {
             return Ok(Some(file));
         }
+        let schedules_direct = self
+            .schedules_direct
+            .as_ref()
+            .filter(|_| is_schedules_direct_url(url));
+        let withdrawn = || schedules_direct.is_some_and(|images| !images.can_download_image(url));
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
         if requests.negative.contains(key) {
             return Ok(None);
         }
         let arrived = std::time::Instant::now();
-        let download = requests.downloads.get(&name);
-        let _download = download.lock().await;
+        let download = requests.downloads.get(&name).lock_owned().await;
         // The download this one waited for has usually settled it.
         if let Some(file) = cached_file(&folder).await {
             return Ok(Some(file));
         }
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
         if requests.negative.contains(key) || requests.failed.inserted_since(key, arrived) {
             return Ok(None);
         }
-        let err = match Self::download_remote_image(url, &folder).await {
+        let Some(images) = schedules_direct else {
+            let opened = crate::image_download::open_image(url).await;
+            return Self::settle_remote_image(requests, key, url, &folder, opened).await;
+        };
+        let turn = Arc::clone(&requests.schedules_direct).lock_owned().await;
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
+        let (requests, images) = (Arc::clone(requests), Arc::clone(images));
+        let url = url.to_owned();
+        // On a task of its own, as upstream takes no cancellation token here:
+        // Schedules Direct counts the request even when the client that caused
+        // it has gone, so its answer must not go with that client.
+        let settled = tokio::spawn(tracing::Instrument::in_current_span(async move {
+            let _download = download;
+            let opened = Self::open_schedules_direct_image(&*images, &requests, key, &url).await;
+            drop(turn);
+            Self::settle_remote_image(&requests, key, &url, &folder, opened).await
+        }));
+        settled
+            .await
+            .unwrap_or_else(|error| Err(ServiceError::backend(error.to_string())))
+    }
+
+    /// Stores what a download of `url` opened in `folder`, or remembers why
+    /// there is nothing to store. Returns as
+    /// [`remote_image_file`](Self::remote_image_file) does.
+    async fn settle_remote_image(
+        requests: &RemoteImageRequests,
+        key: Uuid,
+        url: &str,
+        folder: &std::path::Path,
+        opened: Result<crate::image_download::RemoteImage, ImageFetchError>,
+    ) -> Result<Option<String>, ServiceError> {
+        let stored = match opened {
+            Ok(image) => Self::store_remote_image(image, folder).await,
+            Err(err) => Err(err),
+        };
+        let err = match stored {
             Ok(file) => return Ok(Some(file)),
             Err(err) => err,
         };
@@ -5814,6 +5887,7 @@ impl LocalProviderManager {
             requests.failed.insert(key);
         }
         match err {
+            ImageFetchError::Withdrawn => Err(withdrawn_image()),
             ImageFetchError::Storage(err) => Err(ServiceError::backend(format!(
                 "could not cache a remote image in {}: {err}",
                 folder.display()
@@ -5829,15 +5903,44 @@ impl LocalProviderManager {
         }
     }
 
-    /// Streams `url` into `folder` and returns the file's path. Nothing is
+    /// Opens the Schedules Direct image at `url` and tells `images` how that
+    /// went, as `SchedulesDirect.ConvertImageToLocal` and
+    /// `GuideManager.PreCacheImages` do (jellyfin/jellyfin#18048, merged after
+    /// v12.4).
+    async fn open_schedules_direct_image(
+        images: &dyn SchedulesDirectImages,
+        requests: &RemoteImageRequests,
+        key: Uuid,
+        url: &str,
+    ) -> Result<crate::image_download::RemoteImage, ImageFetchError> {
+        let (error, refusal) = match crate::image_download::open_image_once(url).await {
+            Ok(image) => {
+                images.report_image_download_success(url);
+                return Ok(image);
+            }
+            Err(failure) => failure,
+        };
+        let Some(refusal) = refusal else {
+            return Err(error);
+        };
+        // Whatever the status: ten refusals in a row stop the day's images.
+        if refusal.status.is_some() {
+            requests.negative.insert(key);
+        }
+        match images.report_image_download_failure(url, refusal.status, &refusal.body) {
+            ImageDownloadFailureAction::RemoveImage => Err(ImageFetchError::Withdrawn),
+            ImageDownloadFailureAction::None => Err(error),
+        }
+    }
+
+    /// Streams `image` into `folder` and returns the file's path. Nothing is
     /// created until the response has shown it is an image, and the file gets
     /// its name only when it is whole, so a reader never sees half of one and
     /// [`cached_file`] never finds a refused one.
-    async fn download_remote_image(
-        url: &str,
+    async fn store_remote_image(
+        image: crate::image_download::RemoteImage,
         folder: &std::path::Path,
     ) -> Result<String, ImageFetchError> {
-        let image = crate::image_download::open_image(url).await?;
         let ext = mime_types::to_extension(image.content_type()).unwrap_or(".jpg");
         let file = folder.join(format!("image{ext}"));
         let partial = PartialFile(folder.join(format!(".{}.partial", Uuid::new_v4().simple())));
@@ -12574,6 +12677,243 @@ mod tests {
         assert!(!image_request.is_finished());
         save.abort();
         image_request.abort();
+    }
+
+    use ferrofin_traits::stubs::{ImageDownloadFailureAction, SchedulesDirectImages};
+    use std::sync::Mutex;
+
+    /// Records what was reported to it. A refusal whose body names the daily
+    /// limit withdraws every image; `action` answers any refusal.
+    #[derive(Default)]
+    struct FakeSchedulesDirect {
+        succeeded: Mutex<Vec<String>>,
+        failed: Mutex<Vec<(Option<u16>, String)>>,
+        withdrawn: std::sync::atomic::AtomicBool,
+        action: Option<ImageDownloadFailureAction>,
+    }
+
+    impl SchedulesDirectImages for FakeSchedulesDirect {
+        fn can_download_image(&self, _: &str) -> bool {
+            !self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn report_image_download_success(&self, url: &str) {
+            self.succeeded.lock().expect("lock").push(url.to_owned());
+        }
+        fn report_image_download_failure(
+            &self,
+            _: &str,
+            status: Option<u16>,
+            body: &[u8],
+        ) -> ImageDownloadFailureAction {
+            let body = String::from_utf8_lossy(body).into_owned();
+            if body.contains("5002") {
+                self.withdrawn
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.failed.lock().expect("lock").push((status, body));
+            self.action.unwrap_or(ImageDownloadFailureAction::None)
+        }
+    }
+
+    const SD_LIMIT: &str = r#"{"response":"MAX_IMAGE_DOWNLOADS","code":5002}"#;
+
+    /// A raw response of `status` with an SD error body.
+    fn sd_refusal(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// `ProviderManagerTests.SaveImage_ProviderRefusesWithBody_KeepsTheBody`
+    /// and `LibraryManagerConvertImageTests`
+    /// (jellyfin/jellyfin#18048, merged after v12.4): the refused body reaches
+    /// the Schedules Direct client, whatever the status. A `429` or a `5xx`
+    /// is not asked for again to get it.
+    #[rstest::rstest]
+    #[case("200 OK", 200)]
+    #[case("403 Forbidden", 403)]
+    #[case("404 Not Found", 404)]
+    #[case("429 Too Many Requests", 429)]
+    #[case("503 Service Unavailable", 503)]
+    #[tokio::test]
+    async fn a_schedules_direct_refusal_is_reported_with_its_body(
+        #[case] line: &str,
+        #[case] status: u16,
+    ) {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal(line, SD_LIMIT)]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+
+        let url = format!("{}/schedulesdirect/image/a.jpg?token=x", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("refused");
+        assert!(matches!(err, ServiceError::Backend(_)), "{err}");
+        assert_eq!(
+            *sd.failed.lock().expect("lock"),
+            [(Some(status), SD_LIMIT.to_owned())]
+        );
+
+        // The limit now holds: another image is not asked for at all.
+        let url = format!("{}/schedulesdirect/image/b.jpg?token=x", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("withdrawn");
+        assert!(matches!(err, ServiceError::NotFound(_)), "{err}");
+        assert_eq!(server.requests(), 1);
+        assert_cache_is_empty(&dir);
+    }
+
+    /// Images wanted at once wait for each other's answer, so the limit the
+    /// first one runs into stops the rest.
+    #[tokio::test]
+    async fn the_schedules_direct_limit_stops_the_images_already_waiting() {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal("200 OK", SD_LIMIT)]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = remote_image_manager(&dir, Duration::from_hours(1))
+            .with_schedules_direct(Arc::new(FakeSchedulesDirect::default()));
+
+        let requests: Vec<_> = Vec::from_fn(10, |i| {
+            let url = format!("{}/schedulesdirect/image/{i}.jpg", server.base_url);
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.cached_remote_image(&url).await })
+        });
+        for request in requests {
+            assert!(request.await.expect("request").is_err());
+        }
+
+        assert_eq!(server.requests(), 1);
+    }
+
+    /// Schedules Direct counts a request whether or not the client that caused
+    /// it is still there, so its answer is kept, as upstream keeps it: the next
+    /// view waits for it and sends no request of its own.
+    #[rstest::rstest]
+    #[case(
+        crate::mock_http::MockServer::raw_ok("Content-Type: image/png\r\n", PNG),
+        true
+    )]
+    #[case(sd_refusal("400 Bad Request", "{}"), false)]
+    #[tokio::test]
+    async fn a_schedules_direct_answer_is_kept_after_the_client_left(
+        #[case] answer: Vec<u8>,
+        #[case] image: bool,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        crate::destination::test_support::allow_loopback_images();
+        let (listener, _ipv6) = crate::mock_http::loopback_listener().await;
+        let address = listener.local_addr().expect("address");
+        let url = format!("http://{address}/schedulesdirect/image/a.png");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+        let view = || {
+            let (mgr, url) = (mgr.clone(), url.clone());
+            tokio::spawn(async move { mgr.cached_remote_image(&url).await })
+        };
+
+        let client = view();
+        let (mut request, _) = listener.accept().await.expect("a request");
+        // Another request would be refused, and reported as a failure.
+        drop(listener);
+        let read = request.read(&mut [0; 4096]).await.expect("read");
+        assert_ne!(read, 0);
+        client.abort();
+        assert!(client.await.expect_err("aborted").is_cancelled());
+        let next = view();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        request.write_all(&answer).await.expect("answer");
+        drop(request);
+
+        assert_eq!(next.await.expect("next view").is_ok(), image);
+        assert_eq!(sd.succeeded.lock().expect("lock").len(), usize::from(image));
+        let refusal = (!image).then(|| (Some(400), "{}".to_owned()));
+        assert_eq!(*sd.failed.lock().expect("lock"), Vec::from_iter(refusal));
+    }
+
+    /// An image Schedules Direct says to drop is reported as gone, where any
+    /// other failure only means "not now". Neither is asked for again on the
+    /// next view, whatever the status: a stale token stays in the row's URL
+    /// until the next guide refresh.
+    #[rstest::rstest]
+    #[case(ImageDownloadFailureAction::RemoveImage, true)]
+    #[case(ImageDownloadFailureAction::None, false)]
+    #[tokio::test]
+    async fn a_dropped_schedules_direct_image_is_not_found(
+        #[case] action: ImageDownloadFailureAction,
+        #[case] gone: bool,
+    ) {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal("400 Bad Request", "{}")]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(
+            Arc::new(FakeSchedulesDirect {
+                action: Some(action),
+                ..FakeSchedulesDirect::default()
+            }),
+        );
+
+        let url = format!("{}/SchedulesDirect/a.jpg", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("refused");
+        assert_eq!(matches!(err, ServiceError::NotFound(_)), gone, "{err}");
+
+        assert!(mgr.cached_remote_image(&url).await.is_err());
+        assert_eq!(server.requests(), 1);
+    }
+
+    /// `ConvertImageToLocal_Blocked_DoesNotDownload`: a withdrawn image is not
+    /// asked for, but one already cached is still served, and nobody else's
+    /// images are touched or reported.
+    #[tokio::test]
+    async fn the_schedules_direct_limit_leaves_cached_and_other_images_alone() {
+        use crate::mock_http::MockServer;
+        let png = MockServer::raw_ok("Content-Type: image/png\r\n", PNG);
+        let server = MockServer::start_raw(vec![png]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+        let cached = format!("{}/schedulesdirect/image/a.jpg", server.base_url);
+        mgr.cached_remote_image(&cached).await.expect("downloaded");
+        assert_eq!(*sd.succeeded.lock().expect("lock"), [cached.as_str()]);
+
+        sd.withdrawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        mgr.cached_remote_image(&cached).await.expect("cached");
+        assert_eq!(server.requests(), 1);
+        let new = format!("{}/schedulesdirect/image/b.jpg", server.base_url);
+        assert!(mgr.cached_remote_image(&new).await.is_err());
+        assert_eq!(server.requests(), 1);
+        let other = format!("{}/image/b.jpg", server.base_url);
+        mgr.cached_remote_image(&other).await.expect("downloaded");
+        assert_eq!(server.requests(), 2);
+        assert_eq!(sd.succeeded.lock().expect("lock").len(), 1);
+        assert!(sd.failed.lock().expect("lock").is_empty());
+    }
+
+    /// Upstream counts a failed connection, and nothing that Schedules Direct
+    /// never answered for: a cooldown sends no request at all.
+    #[tokio::test]
+    async fn a_schedules_direct_cooldown_is_not_reported() {
+        crate::destination::test_support::allow_loopback_images();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", closed.local_addr().expect("addr"));
+        drop(closed);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr = remote_image_manager(&dir, Duration::ZERO).with_schedules_direct(sd.clone());
+
+        for image in ["a", "b", "c"] {
+            let url = format!("{base}/schedulesdirect/image/{image}.jpg");
+            assert!(mgr.cached_remote_image(&url).await.is_err());
+        }
+
+        assert_eq!(*sd.failed.lock().expect("lock"), [(None, String::new())]);
     }
 
     /// Each kind of answer that holds no image costs one request per lifetime
