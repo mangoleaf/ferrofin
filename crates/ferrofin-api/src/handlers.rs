@@ -4902,10 +4902,10 @@ pub const VERIFIED: &[Verified] = &[
                (TmdbClientManager.GetClientConfiguration and EnsureClientConfigAsync: one \
                /configuration request, kept for the process once answered and tried again \
                after a failure, as HasConfig; GetConfigAsync failing when TMDb answers no \
-               configuration; the Images member, a null one answering 204) and \
+               configuration; the Images member, a null one answering 200 null) and \
                TmdbClient::settings over plugin_config.rs keep_listed_sizes \
                (ValidatePreferences once the configuration is known)",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "Only this route fetches the configuration: upstream's TMDb lookups each await \
              EnsureClientConfigAsync, so the first lookup fetches it, runs \
@@ -8437,9 +8437,10 @@ pub const VERIFIED: &[Verified] = &[
                dotnet_path.rs get_directory_name (Path.GetDirectoryName as .NET 10 has it, \
                under the host's rules: PathInternal.GetRootLength, GetDirectoryNameOffset, \
                NormalizeDirectorySeparators: /a/b/ is /a/b, a bare name \"\") and the \
-               UNC-share fallback when that is null or empty; a null answer is 204, as \
-               HttpNoContentOutputFormatter writes a null string?",
-        date: "2026-12-22",
+               UNC-share fallback when that is null or empty; a null answer is 200 null, \
+               measured on 12.4: its JSON profile formatters come before \
+               HttpNoContentOutputFormatter",
+        date: "2026-12-23",
         divergences: &[],
         refs: &["query-binding"],
     },
