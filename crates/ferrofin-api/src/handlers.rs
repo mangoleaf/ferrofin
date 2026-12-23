@@ -1455,6 +1455,20 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "Schedules Direct is asked for every station a tuner channel binds, a channel an \
              earlier provider fills included; upstream asks it only for a channel no earlier \
              provider filled. The guide shows the same airings. Fix path: gl-1999.",
+            "A refusal Schedules Direct sends inside an HTTP 200 keeps the stored airings and \
+             the timers on them: a code or a null for the lineup fails the provider, and for \
+             the schedules, one day of them or a programme, the station. v12.4 reads a \
+             refused lineup or day, and a null, as no airings and deletes the stored ones. A \
+             day Schedules Direct will never have (7020, 7030, 2200, 2201) has no airings and \
+             fails nothing. Follows jellyfin/jellyfin#18048, merged after v12.4 and in no \
+             release yet, without its md5 request (which is where it learns of such a day) \
+             and schedule cache: one queued day or programme fails the \
+             station for that refresh, where upstream serves the cached copy and refreshes \
+             the other days. A null lineup fails the provider here only: #18048 still reads \
+             it as no channels. A schedules reply that leaves a requested day out without a \
+             code is read as no airings on that day, as v12.4 does; #18048 fails the station \
+             or serves the cached copy. Re-check against the release that ships it. Fix path \
+             for the cache: gl-2137.",
         ],
     },
     VerifiedSubsystem {

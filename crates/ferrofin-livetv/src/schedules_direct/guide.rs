@@ -9,8 +9,10 @@ use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Offset, TimeZone
 use ferrofin_model::live_tv::{ListingsProviderInfo, ProgramAudio};
 use ferrofin_traits::error::ServiceError;
 
-use super::dto::{ImageDataDto, ProgramDetailsDto, ProgramDto, RequestScheduleForChannelDto};
-use super::{API_URL, SchedulesDirect, SdError, SdErrorCode, SdRequest, to_json};
+use super::dto::{
+    DayDto, ImageDataDto, ProgramDetailsDto, ProgramDto, RequestScheduleForChannelDto,
+};
+use super::{API_URL, SchedulesDirect, SdError, SdErrorCode, SdRequest, null_reply, to_json};
 use crate::fetch::RequestMethod;
 use crate::mapping::eq_ordinal_ignore_case;
 
@@ -110,15 +112,17 @@ impl SchedulesDirect {
     ///
     /// `Ok(None)` is "SD gave no guide data": the metadata daily limit is in
     /// force, or SD gave no token (see [`SchedulesDirect::get_channels`]).
-    /// Upstream answers `[]` there, which its guide refresh then reads as a
+    /// v12.4 answers `[]` there, which its guide refresh then reads as a
     /// station without airings and drains; the caller here keeps the stored
     /// guide instead.
     ///
     /// # Errors
     ///
-    /// A blank `channel_id` is [`ServiceError::InvalidInput`]; a failed SD
-    /// request, or an airing whose program SD sent no details for, is a
-    /// backend error.
+    /// A blank `channel_id` is [`ServiceError::InvalidInput`]. A failed SD
+    /// request, a `null` reply, a day SD refused for now (7100 while it is
+    /// queued, say) or an airing whose program it sent no details for is a
+    /// backend error: the caller then keeps the station's stored airings,
+    /// where a partial answer would delete the missing ones.
     pub async fn get_programs(
         &self,
         info: &ListingsProviderInfo,
@@ -142,20 +146,7 @@ impl SchedulesDirect {
             Local.offset_from_utc_datetime(&at.naive_utc()).fix()
         });
         tracing::debug!(station = %channel_id, "requesting the station's schedules from Schedules Direct");
-        let body = to_json(&[RequestScheduleForChannelDto {
-            station_id: channel_id.clone(),
-            date: dates,
-        }])?;
-        let Some(days) = self
-            .request::<Vec<super::dto::DayDto>>(
-                SdRequest::new(RequestMethod::Post, "/schedules", Some(&token)).json(body),
-                true,
-                Some(info),
-            )
-            .await?
-        else {
-            return Ok(Some(Vec::new()));
-        };
+        let days = self.schedule_days(info, &token, &channel_id, dates).await?;
 
         // `.Distinct()`: first-seen order.
         let mut seen = HashSet::new();
@@ -163,9 +154,12 @@ impl SchedulesDirect {
             .iter()
             .flat_map(|day| &day.programs)
             .filter_map(|airing| airing.program_id.as_deref())
-            .filter(|id| seen.insert(*id))
+            .filter(|id| !id.is_empty() && seen.insert(*id))
             .collect();
-        let Some(details) = self
+        if program_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let details = self
             .request::<Vec<ProgramDetailsDto>>(
                 SdRequest::new(RequestMethod::Post, "/programs", Some(&token))
                     .json(to_json(&program_ids)?),
@@ -173,15 +167,22 @@ impl SchedulesDirect {
                 Some(info),
             )
             .await?
-        else {
-            return Ok(Some(Vec::new()));
-        };
+            .ok_or_else(|| null_reply("/programs"))?;
 
         let mut by_id: HashMap<&str, &ProgramDetailsDto> = HashMap::new();
         for detail in &details {
-            if let Some(id) = detail.program_id.as_deref() {
+            let id = detail.program_id.as_deref();
+            if let Some(code) = detail.code {
+                let message = detail.message.as_deref();
+                self.entry_error(code, message, "program", id.unwrap_or_default());
+            } else if let Some(id) = id {
                 by_id.entry(id).or_insert(detail);
             }
+        }
+        if let Some(id) = program_ids.iter().find(|id| !by_id.contains_key(**id)) {
+            return Err(ServiceError::backend(format!(
+                "Schedules Direct sent no details for program {id}"
+            )));
         }
         let with_artwork: Vec<String> = details
             .iter()
@@ -200,11 +201,7 @@ impl SchedulesDirect {
             let Some(program_id) = airing.program_id.as_deref().filter(|id| !id.is_empty()) else {
                 continue;
             };
-            let detail = *by_id.get(program_id).ok_or_else(|| {
-                ServiceError::backend(format!(
-                    "Schedules Direct sent no details for program {program_id}"
-                ))
-            })?;
+            let detail = by_id[program_id];
 
             // Only images that will be pre-cached, until the token in their
             // URLs can be refreshed (upstream's own note).
@@ -232,6 +229,71 @@ impl SchedulesDirect {
             }
         }
         Ok(Some(programs))
+    }
+
+    /// The station's schedule for `dates` (`DownloadSchedules`,
+    /// jellyfin/jellyfin#18048).
+    ///
+    /// A day SD will never have ([`SdErrorCode::is_definitive_schedule_error`])
+    /// holds no airings: failing on it would keep the station from ever
+    /// refreshing again. Any other refused day is an error.
+    async fn schedule_days(
+        &self,
+        info: &ListingsProviderInfo,
+        token: &str,
+        station_id: &str,
+        dates: Vec<String>,
+    ) -> Result<Vec<DayDto>, ServiceError> {
+        let body = to_json(&[RequestScheduleForChannelDto {
+            station_id: station_id.to_owned(),
+            date: dates,
+        }])?;
+        let days = self
+            .request::<Vec<DayDto>>(
+                SdRequest::new(RequestMethod::Post, "/schedules", Some(token)).json(body),
+                true,
+                Some(info),
+            )
+            .await?
+            .ok_or_else(|| null_reply("/schedules"))?;
+        let mut refused = None;
+        for day in &days {
+            let Some(code) = day.code else { continue };
+            let known = self.entry_error(code, day.message.as_deref(), "schedule", station_id);
+            if !known.is_some_and(SdErrorCode::is_definitive_schedule_error) {
+                refused = Some(code);
+            }
+        }
+        match refused {
+            Some(code) => Err(ServiceError::backend(format!(
+                "Schedules Direct has no schedule for station {station_id} yet: code {code}"
+            ))),
+            None => Ok(days),
+        }
+    }
+
+    /// `LogEntryErrors` (jellyfin/jellyfin#18048): one entry of a `200` array
+    /// that is a refusal. Its code drives the error table as a failed
+    /// response's does; returned when the table defines it.
+    fn entry_error(
+        &self,
+        code: i64,
+        message: Option<&str>,
+        kind: &str,
+        id: &str,
+    ) -> Option<SdErrorCode> {
+        tracing::debug!(
+            sd_code = code,
+            sd_message = ?message,
+            kind,
+            id,
+            "Schedules Direct refused one entry of a reply"
+        );
+        let known = SdErrorCode::from_code(code);
+        if let Some(known) = known {
+            self.apply_error_code(known);
+        }
+        known
     }
 
     /// Port of `GetImageForPrograms`: `/metadata/programs/` in batches of
@@ -278,7 +340,7 @@ impl SchedulesDirect {
                         tracing::debug!(
                             program = entry.program_id.as_deref().unwrap_or_default(),
                             code,
-                            message = entry.message.as_deref().unwrap_or_default(),
+                            sd_message = ?entry.message,
                             "Schedules Direct returned an error for a program's images"
                         );
                         if matches!(

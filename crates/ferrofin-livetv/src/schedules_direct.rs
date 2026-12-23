@@ -196,7 +196,12 @@ pub struct SdChannel {
 #[derive(Debug)]
 enum SdError {
     /// `HttpRequestException` carrying the response's status (`Request<T>`).
-    Status { status: u16, url: String },
+    Status {
+        status: u16,
+        /// The code the body carried, when it named one.
+        code: Option<i64>,
+        url: String,
+    },
     /// A transport failure or an unreadable response.
     Backend(ServiceError),
     /// `AuthenticationException` (HTTP `401`).
@@ -208,8 +213,9 @@ enum SdError {
 impl From<SdError> for ServiceError {
     fn from(error: SdError) -> Self {
         match error {
-            SdError::Status { status, url } => {
-                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}"))
+            SdError::Status { status, code, url } => {
+                let code = code.map_or_default(|code| format!(", code {code}"));
+                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}{code}"))
             }
             SdError::Backend(error) => error,
             SdError::Auth(message) => ServiceError::Unauthorized(message),
@@ -256,6 +262,14 @@ fn image_key(uri_or_url: &str) -> &str {
         .map_or(0, |at| at + SEGMENT.len());
     let key = &uri_or_url[start..];
     key.split_once('?').map_or(key, |(key, _)| key)
+}
+
+/// A `null` where SD owes guide data. It is not "no airings": the guide
+/// refresh would delete the stored ones.
+fn null_reply(path: &str) -> SdError {
+    SdError::Backend(ServiceError::backend(format!(
+        "Schedules Direct {path}: null reply"
+    )))
 }
 
 impl std::fmt::Debug for SchedulesDirect {
@@ -552,14 +566,14 @@ impl SchedulesDirect {
     /// trimmed (`GetChannelNumber`), and named by its station (or its number).
     ///
     /// `Ok(None)` is "SD gave no token": an earlier account error, the login
-    /// back-off, or no credentials. Upstream answers `[]` there; the caller
+    /// back-off, or no credentials. v12.4 answers `[]` there; the caller
     /// decides whether that is "no channels" (the mapping dialog) or "SD is
     /// unavailable" (the guide refresh, which then keeps the stored guide). A
     /// provider without a lineup id has no channels (`Ok(Some([]))`).
     ///
     /// # Errors
     ///
-    /// A failed SD request.
+    /// A failed SD request, or a `null` reply.
     pub async fn get_channels(
         &self,
         info: &ListingsProviderInfo,
@@ -571,7 +585,7 @@ impl SchedulesDirect {
             return Ok(None);
         };
 
-        let Some(root) = self
+        let root = self
             .request::<dto::ChannelDto>(
                 SdRequest::new(
                     RequestMethod::Get,
@@ -582,9 +596,7 @@ impl SchedulesDirect {
                 Some(info),
             )
             .await?
-        else {
-            return Ok(Some(Vec::new()));
-        };
+            .ok_or_else(|| null_reply("/lineups"))?;
         tracing::debug!(
             channels = root.map.len(),
             "found the lineup's channels on Schedules Direct"
@@ -887,6 +899,10 @@ impl SchedulesDirect {
     /// Port of `Request<T>`: sends `request` and reads a `2xx` body as `T`
     /// (`null` is `None`).
     ///
+    /// SD sends some refusals as a `200` whose body is an object with a
+    /// non-zero `code` (jellyfin/jellyfin#18048, merged after v12.4). Those
+    /// fail like any other status, or they would read as an empty `T`.
+    ///
     /// A failed response's SD code drives the error table
     /// ([`Self::apply_error_code`]): permanent account errors disable SD,
     /// transient login errors start the back-off, the login-attempt bans set
@@ -905,7 +921,8 @@ impl SchedulesDirect {
                 .send(request.to_source())
                 .await
                 .map_err(SdError::Backend)?;
-            if response.is_success() {
+            let dto::ErrorDto { code, message } = sd_error(&response.body);
+            if response.is_success() && code.is_none() {
                 return serde_json::from_slice::<Option<T>>(&response.body).map_err(|e| {
                     SdError::Backend(ServiceError::backend(format!(
                         "Schedules Direct {}: unreadable response: {e}",
@@ -915,7 +932,6 @@ impl SchedulesDirect {
             }
 
             let status = response.status;
-            let dto::ErrorDto { code, message } = sd_error(&response.body);
             let known = code.and_then(SdErrorCode::from_code);
             tracing::debug!(
                 url = %request.url,
@@ -942,13 +958,15 @@ impl SchedulesDirect {
             }
             return Err(SdError::Status {
                 status,
+                code,
                 url: request.url,
             });
         }
     }
 
     /// What each SD code stops, wherever it was reported: the error table of
-    /// v12.4's `Request<T>`. `false` when it has no rule for `code`.
+    /// v12.4's `Request<T>`, with 5004 as jellyfin/jellyfin#18048 added it.
+    /// `false` when it has no rule for `code`.
     fn apply_error_code(&self, code: SdErrorCode) -> bool {
         use SdErrorCode as C;
         let sd_code = code.code();
