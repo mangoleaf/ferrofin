@@ -23,11 +23,12 @@
 //! refused, as upstream's `GetUserById` does.
 //!
 //! A playlist the library scan resolved from a `.m3u`/`.pls` file is owned by
-//! nobody and open to everyone (`PlaylistResolver`), so every caller reads it
+//! nobody and open to everyone (`PlaylistResolver`), so every user reads it
 //! and none may change it — upstream's `isPermitted` is the owner or an
-//! editing share. That is why `SavePlaylistFile`, which upstream runs after
-//! each change to a playlist FILE, has no caller here: ordering lives in the
-//! linked-children rows.
+//! editing share. An API key may still remove its entries, as upstream. After
+//! that upstream's `SavePlaylistFile` writes the playlist FILE again; here only
+//! the linked-children rows change, since no file is written into a media
+//! library without the library's opt-in.
 //!
 //! A playlist entry id is its item's id as a lower-case `Guid('N')`, as v12.2's
 //! `GetPlaylistItems` and `RemoveItemFromPlaylistAsync`/`MoveItemAsync`
@@ -3816,9 +3817,10 @@ mod tests {
         assert_eq!(name_of(&db, playlist_id).await, "Roadtrip 2");
 
         // Removing the sole member leaves the playlist row intact.
-        mgr.remove_item_from_playlist(&created.id, &[track.to_string()])
+        mgr.remove_item_from_playlist(&created.id, &[track.simple().to_string()])
             .await
             .expect("remove");
+        assert_eq!(rows(&db, playlist_id).await, Vec::<Uuid>::new());
         mgr.get_playlist_access(playlist_id, owner)
             .await
             .expect("still there");
@@ -5985,12 +5987,14 @@ mod tests {
     }
 
     /// `MoveItemAsync`'s index edges, with every member visible. A negative
-    /// index moves the entry to the start: upstream takes it as is, anchors
-    /// on the first member (`Math.Max(newIndex - 1, 0)`) and puts the entry
-    /// after it (`DetermineAdjustedIndex(0, -1)` is 1), so `[A, B, C]` with C
-    /// moved to -1 is `[A, C, B]` there. An index past the end moves it to the
-    /// end, where upstream's `accessibleChildren[newIndex - 1]` throws. Both
-    /// Jellyfin bugs not ported.
+    /// index moves the entry to the start. Upstream anchors on the first
+    /// member (`Math.Max(newIndex - 1, 0)`) and inserts the entry at 1
+    /// (`DetermineAdjustedIndex(0, -1)`) once it is out of the list, so in
+    /// `[A, B, C]` C moved to -1 gives `[A, C, B]` and A gives `[B, A, C]`; at
+    /// `i32::MIN` its `newIndex - 1` wraps to the largest index and throws. An
+    /// index past the end moves it to the end, where upstream's
+    /// `accessibleChildren[newIndex - 1]` throws. Both Jellyfin bugs not
+    /// ported.
     #[rstest::rstest]
     #[case::minus_one_from_the_end(2, -1, [2, 0, 1])]
     #[case::minus_one_from_the_middle(1, -1, [1, 0, 2])]

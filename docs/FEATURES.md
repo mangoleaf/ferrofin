@@ -351,10 +351,11 @@ Wired and working, with a documented limitation or lighter verification:
   `.m3u`/`.m3u8`/`.pls`/`.wpl`/`.zpl` file in a music or untyped library and of each folder
   named `… [playlist]` or holding a `playlist.xml` (members from the file, or from the
   folder's `playlist.xml`), as Jellyfin's `PlaylistResolver` does. A playlist file belongs to
-  nobody and is open to everyone, so, as on Jellyfin, nobody may edit it and the file is never
-  rewritten. Where Jellyfin 12.2 saves XML metadata into the library (a library whose metadata
-  savers are unset), the `<name>.xml` sidecar it writes beside a playlist file hides the
-  file's entries and the playlist stays empty; Ferrofin always reads the entries and neither
+  nobody and is open to everyone, so, as on Jellyfin, no user may edit it. An API key can
+  remove its entries: Jellyfin then rewrites the file, Ferrofin never does. Where Jellyfin 12.2
+  saves XML metadata into the library (a library whose metadata savers are unset), the
+  `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
+  playlist stays empty; Ferrofin always reads the entries and neither
   reads nor writes that sidecar.
 - **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
   full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and

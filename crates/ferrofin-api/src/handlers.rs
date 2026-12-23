@@ -8264,11 +8264,26 @@ pub const VERIFIED: &[Verified] = &[
                and announces ItemUpdated whatever was removed, for UpdatePlaylistInternal's \
                UpdateToRepositoryAsync(MetadataEdit); queue_refresh with ForceSave, as \
                QueueRefresh does)",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "An entry id names an entry in its N form in either case, as MoveItemAsync's \
          compare ignoring case does; upstream's idList.Contains compares ordinally, so an \
          upper-case id removes nothing there and answers 204. Jellyfin bug not ported.",
+            "With entryIds given more than once, a value holding several ids is split like any \
+         other (entryIds=A,B&entryIds=C removes A, B and C); upstream's binder takes each \
+         repeated value whole, so A,B names no entry and only C is removed. Kept, as for DELETE \
+         /Items: matching it would remove less than the client named (owner decision \
+         2026-11-11, gl-1662).",
+            "An entry whose stored Type names no item kind (a removed plugin's item) stays unless \
+         it is named; upstream saves back GetManageableItems, whose ResolveLinkedChildren drops \
+         it whatever was named. Kept: a plugin installed again finds its items still listed \
+         (gl-1967's fix leaves stored entries alone for that reason).",
+            "When no entry is named, the linked children are not written again; upstream always \
+         saves them. Apart from the entry above, they are the same after it.",
+            "A playlist with no ownership row, or a NULL owner in it, takes every caller as its \
+         owner; upstream answers a caller who is neither its owner nor an editing share with a \
+         403, or a 404 when they cannot see it. A playlist the scan found is not one of these: \
+         its owner is the empty GUID, which is nobody's.",
             "A malformed playlist id is a 400; upstream's Guid.Parse (a caller with a user) and \
          new Guid (an API key) throw FormatException, which ExceptionMiddleware answers with \
          a 500. Jellyfin bug not ported.",
@@ -8276,11 +8291,15 @@ pub const VERIFIED: &[Verified] = &[
          that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. A \
          playlist folder's playlist.xml is written by the refresh's save alone, where \
          upstream's UpdateToRepositoryAsync runs the savers once before it.",
-            "TODO(parity): open work item, not an accepted divergence: an API key removing \
-         entries from a playlist the scan read from a file (.m3u, .m3u8, .pls, .wpl, .zpl) \
-         changes its stored entries alone, where UpdatePlaylistInternal's SavePlaylistFile \
-         writes the file again with the entries left. No user reaches it on either: such a \
-         playlist has no owner and no editing share.",
+            "An API key removing entries from a playlist the scan read from a file (.m3u, .m3u8, \
+         .pls, .wpl, .zpl) changes its stored entries alone, where UpdatePlaylistInternal's \
+         SavePlaylistFile writes the file again with the entries left, whatever the library's \
+         settings. Ferrofin leaves the media library as it is without the library's opt-in, the \
+         rule for artwork and metadata files (owner decisions 2026-10-17 and 2026-11-19). Once \
+         the file is modified, the next scan reads its entries again. No user reaches it on \
+         either: such a playlist has no owner and no editing share. Whether a library that \
+         opted in gets the file written is open: \
+         https://github.com/mangoleaf/ferrofin/issues/1703.",
             "The 403 (no editing share) and the 404 for a caller with a user (no playlist they \
          can see) bodies are Ferrofin's error shape, not upstream's (an empty Forbid and a \
          \"Playlist not found\" string). Fix path: gl-666.",
@@ -8319,10 +8338,12 @@ pub const VERIFIED: &[Verified] = &[
             "Moving down past a member hidden from the caller lands at the index asked for; \
          upstream anchors on the list before the entry is taken out \
          (DetermineAdjustedIndex) and lands one place short. Jellyfin bug not ported.",
-            "A negative index moves the entry to the start; upstream takes it as is, anchors \
-         on the caller's first member (Math.Max(newIndex - 1, 0)) and inserts the entry \
-         after it (DetermineAdjustedIndex(0, -1) is 1), so [A, B, C] with C moved to -1 is \
-         [A, C, B] there. Jellyfin bug not ported.",
+            "A negative index moves the entry to the start; upstream anchors on the caller's \
+         first member (Math.Max(newIndex - 1, 0)) and, with every member visible, inserts the \
+         entry at 1 (DetermineAdjustedIndex(0, -1)) once it is out of the list. So in \
+         [A, B, C], C moved to -1 gives [A, C, B] there and A gives [B, A, C]; a playlist's \
+         only entry throws (a 400), and so does the lowest int, whose newIndex - 1 wraps (a \
+         500). Jellyfin bug not ported.",
             "An index beyond the length of the caller's list goes to the end; upstream's \
          accessibleChildren[newPriorItemIndex] throws (500), as it does at any index when \
          the caller's list is empty. It throws before it looks the entry up, so an item id \
