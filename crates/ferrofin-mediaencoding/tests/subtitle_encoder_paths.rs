@@ -32,9 +32,6 @@ struct RecordingIo {
     files: Mutex<HashMap<String, Vec<u8>>>,
     extract_calls: Mutex<Vec<(String, Vec<String>)>>,
     cache_id_is_empty_none: bool,
-    /// When set, a path exists exactly when it is in `files` (the cache
-    /// freshness tests); otherwise the real filesystem answers, as before.
-    files_exist: bool,
     /// The `(size, .NET ticks)` stamp of each source path; a path not here
     /// does not exist as a source.
     stamps: Mutex<HashMap<String, (u64, i64)>>,
@@ -45,6 +42,9 @@ struct RecordingIo {
     /// A source path and the stamp `extract` gives it: the file changed
     /// while ffmpeg read it.
     restamp_on_extract: Option<(&'static str, (u64, i64))>,
+    /// When set, `extract` writes `track N` into the output mapped from the
+    /// input's stream `N`, over what was there.
+    writes_tracks: bool,
 }
 
 impl RecordingIo {
@@ -111,6 +111,19 @@ impl SubtitleIo for RecordingIo {
         // Simulate file creation so post-extraction checks see non-empty outputs.
         let mut files = self.files.lock().unwrap();
         for path in output_paths {
+            assert!(
+                !files.contains_key(&format!("{path}.meta")),
+                "a run cut short would leave the old sidecar vouching for {path}"
+            );
+        }
+        if self.writes_tracks {
+            let tracks = args.split(" -map 0:").skip(1);
+            for (path, mapped) in output_paths.iter().zip(tracks) {
+                let track = mapped.split(' ').next().unwrap();
+                files.insert(path.clone(), format!("track {track}").into_bytes());
+            }
+        }
+        for path in output_paths {
             files
                 .entry(path.clone())
                 .or_insert_with(|| b"extracted".to_vec());
@@ -128,19 +141,17 @@ impl SubtitleIo for RecordingIo {
     }
 
     async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), content.to_vec());
+        let mut files = self.files.lock().unwrap();
+        assert!(
+            !files.contains_key(&format!("{path}.meta")),
+            "a request would be served {path} half written"
+        );
+        files.insert(path.to_owned(), content.to_vec());
         Ok(())
     }
 
     async fn file_exists(&self, path: &str) -> bool {
-        if self.files_exist {
-            self.files.lock().unwrap().contains_key(path)
-        } else {
-            std::path::Path::new(path).is_file()
-        }
+        self.files.lock().unwrap().contains_key(path)
     }
 
     async fn open_file(&self, path: &str) -> std::io::Result<()> {
@@ -455,6 +466,30 @@ async fn extract_all_extracts_external_mks_tracks_from_their_own_file() {
         "{mks}"
     );
     assert_eq!(outputs, &["/cache/guid9/2.srt", "/cache/guid9/3.mks"]);
+}
+
+/// Two `.mks` files whose names differ only in case are two files: each
+/// one's track is extracted from it alone.
+#[tokio::test]
+async fn extract_all_tells_mks_files_apart_by_case() {
+    let streams = ["/media/movie.EN.mks", "/media/movie.en.mks"];
+    let streams = (0..)
+        .zip(streams)
+        .map(|(index, path)| sub_stream(index, "subrip", Some(path), true));
+    let source = source_with("guid19", "/media/movie.mkv", streams.collect());
+    let recorder = std::sync::Arc::new(RecordingIo::default());
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    for stream in &source.media_streams {
+        encoder.get_readable_file(&source, stream).await.unwrap();
+    }
+
+    let calls = recorder.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].0.contains("movie.EN.mks"), "{}", calls[0].0);
+    assert_eq!(calls[0].1, ["/cache/guid19/0.srt"]);
+    assert!(calls[1].0.contains("movie.en.mks"), "{}", calls[1].0);
+    assert_eq!(calls[1].1, ["/cache/guid19/1.srt"]);
 }
 
 /// File names come from the library. One built to close the quote must reach
@@ -1009,10 +1044,7 @@ async fn get_subtitles_reads_only_a_track_it_can_parse_or_return_as_is(
     #[case] expected: Result<(), &str>,
 ) {
     const BYTES: &[u8] = b"no cue here\n";
-    let recorder = std::sync::Arc::new(RecordingIo {
-        files_exist: true,
-        ..RecordingIo::default()
-    });
+    let recorder = std::sync::Arc::new(RecordingIo::default());
     recorder
         .files
         .lock()
@@ -1327,14 +1359,11 @@ async fn extract_all_no_fixup_when_no_arial_reference() {
     assert!(!text.contains("Arial Unicode MS"));
 }
 
-// -- cache freshness: `IsCachedSubtitleFresh` / `WriteCacheMeta` (v12.2) ---
+// -- cache freshness: `IsCachedSubtitleFresh` / `WriteCacheMeta` (PR 18577) -
 
 /// A recorder whose files exist only in memory, with `source` stamped.
 fn stamped(source: &str, stamp: (u64, i64)) -> std::sync::Arc<RecordingIo> {
-    let recorder = std::sync::Arc::new(RecordingIo {
-        files_exist: true,
-        ..RecordingIo::default()
-    });
+    let recorder = std::sync::Arc::new(RecordingIo::default());
     recorder
         .stamps
         .lock()
@@ -1352,9 +1381,18 @@ fn meta(recorder: &RecordingIo, cache: &str) -> Option<String> {
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// An embedded extraction records the media file's `{size}:{ticks}` beside
-/// the cache, is reused while the file is unchanged, and is redone once the
-/// file is replaced in place (same path, so same item and stream indexes).
+/// The sidecar of `/media/movie.mkv`'s stream `track` at `stamp`; the path is
+/// recorded as `Convert.ToHexString(SHA256(path))`.
+fn movie_meta(track: i32, (size, ticks): (u64, i64)) -> String {
+    format!(
+        "v2:{track}:{size}:{ticks}:255CA6B14E280F5D5CA28F4E6E010B19038627DBD263A1D17556460B7EE06E24"
+    )
+}
+
+/// An embedded extraction records its track, the media file's size and time
+/// and its path beside the cache, is reused while the file is unchanged, and
+/// is redone once the file is replaced in place (same path, so same item and
+/// stream indexes).
 #[tokio::test]
 async fn an_embedded_extraction_is_redone_when_the_media_file_changes() {
     let recorder = stamped("/media/movie.mkv", (1000, 638_000_000_000_000_000));
@@ -1369,7 +1407,7 @@ async fn an_embedded_extraction_is_redone_when_the_media_file_changes() {
     assert_eq!(recorder.calls().len(), 1);
     assert_eq!(
         meta(&recorder, "/cache/guid10/0.ass").as_deref(),
-        Some("1000:638000000000000000")
+        Some(&*movie_meta(0, (1000, 638_000_000_000_000_000)))
     );
 
     encoder.extract_all_extractable_subtitles(&source).await;
@@ -1391,7 +1429,7 @@ async fn an_embedded_extraction_is_redone_when_the_media_file_changes() {
     );
     assert_eq!(
         meta(&recorder, "/cache/guid10/0.ass").as_deref(),
-        Some("2000:638000000100000000")
+        Some(&*movie_meta(0, (2000, 638_000_000_100_000_000)))
     );
 }
 
@@ -1416,9 +1454,166 @@ async fn a_cache_without_a_sidecar_is_rebuilt_once() {
     assert_eq!(recorder.calls().len(), 1);
 }
 
-/// The media file's stamp in the freshness table, and the sidecar it gives.
+/// The media file's stamp in the freshness tests.
 const MEDIA: (u64, i64) = (1000, 638_000_000_000_000_000);
-const MEDIA_META: &str = "1000:638000000000000000";
+
+/// `SubtitleCacheMetadataTests.CreateSource`: a movie at `path` whose streams
+/// 2 and 3 are SubRip tracks; with `sidecar`, `AddSidecar`'s external
+/// subtitle listed first, which moves them to 3 and 4.
+fn two_track_movie(path: &str, sidecar: bool) -> MediaSourceInfo {
+    let other = |stream_type| MediaStream {
+        stream_type,
+        ..MediaStream::default()
+    };
+    let mut streams = vec![
+        other(MediaStreamType::Video),
+        other(MediaStreamType::Audio),
+        sub_stream(0, "subrip", None, false),
+        sub_stream(0, "subrip", None, false),
+    ];
+    if sidecar {
+        streams.insert(
+            0,
+            sub_stream(0, "subrip", Some("/media/movie.de.srt"), true),
+        );
+    }
+    for (index, stream) in (0..).zip(&mut streams) {
+        stream.index = index;
+    }
+    source_with("guid18", path, streams)
+}
+
+/// `Cache_LogicalIndexReassignedToDifferentTrack_IsRejected`, by what a
+/// request gets: a sidecar added or removed renumbers the embedded tracks
+/// without touching the media file, so a cache file's index comes to name
+/// another track, which must not be served in its place (gl-2143). The same
+/// for a `.strm`'s remote file, which has no size or time to compare.
+#[rstest::rstest]
+#[case::local_file("/media/movie.mkv", Some(MEDIA), &movie_meta(3, MEDIA))]
+#[case::remote_file(
+    "https://example.invalid/movie.mkv",
+    None,
+    "v2:3::9234ED982A92793CFD31FF85D0E7FD1835C86DAFCB2B856A94CE2B330A524E5A"
+)]
+#[tokio::test]
+async fn a_renumbered_track_is_never_served_another_tracks_cache(
+    #[case] path: &str,
+    #[case] stamp: Option<(u64, i64)>,
+    #[case] recorded: &str,
+) {
+    let recorder = std::sync::Arc::new(RecordingIo {
+        stamps: Mutex::new(
+            stamp
+                .map(|stamp| (path.to_owned(), stamp))
+                .into_iter()
+                .collect(),
+        ),
+        writes_tracks: true,
+        ..RecordingIo::default()
+    });
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    // (sidecar, [(the index asked for, the file's stream it names)])
+    for (sidecar, tracks) in [
+        (false, [(2, "track 2"), (3, "track 3")]),
+        (true, [(3, "track 2"), (4, "track 3")]),
+        (false, [(2, "track 2"), (3, "track 3")]),
+    ] {
+        let source = two_track_movie(path, sidecar);
+        for (index, track) in tracks {
+            let info = encoder
+                .get_readable_file(&source, &source.media_streams[index])
+                .await
+                .unwrap();
+            let served = recorder.files.lock().unwrap()[&info.path].clone();
+            assert_eq!(
+                String::from_utf8(served).unwrap(),
+                track,
+                "index {index}, sidecar: {sidecar}"
+            );
+        }
+    }
+    assert_eq!(
+        meta(&recorder, "/cache/guid18/3.srt").as_deref(),
+        Some(recorded)
+    );
+}
+
+/// `Cache_SourcePathChangesWithSameRevision_IsRejected`.
+#[rstest::rstest]
+#[case::local("/media/movie.mkv", "/media/other.mkv")]
+#[case::remote("https://example.invalid/a.mkv", "https://example.invalid/b.mkv")]
+#[tokio::test]
+async fn a_cache_from_another_path_with_the_same_stamp_is_redone(
+    #[case] path: &str,
+    #[case] replacement: &str,
+) {
+    let recorder = stamped("/media/movie.mkv", MEDIA);
+    recorder
+        .stamps
+        .lock()
+        .unwrap()
+        .insert("/media/other.mkv".to_owned(), MEDIA);
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    for (path, runs) in [(path, 1), (path, 1), (replacement, 2)] {
+        let source = two_track_movie(path, false);
+        encoder.extract_all_extractable_subtitles(&source).await;
+        assert_eq!(recorder.calls().len(), runs, "{path}");
+    }
+}
+
+/// An extraction that never ran (a Blu-ray rip whose playlist cannot be read)
+/// leaves the stale cache file in place: a `404`, never that file.
+#[tokio::test]
+async fn a_cache_still_stale_after_the_extraction_is_not_served() {
+    let recorder = std::sync::Arc::new(RecordingIo::default());
+    recorder
+        .files
+        .lock()
+        .unwrap()
+        .insert("/cache/guid18/2.srt".to_owned(), b"stale".to_vec());
+    let mut source = two_track_movie("/media/not-a-disc", false);
+    source.video_type = Some(ferrofin_model::entities::VideoType::BluRay);
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    let error = encoder
+        .get_readable_file(&source, &source.media_streams[2])
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, MediaEncodingError::NotFound(_)),
+        "{error:?}"
+    );
+    assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+}
+
+/// A track ffmpeg writes nothing for (one without a cue) is the only one
+/// refused: the others of its run are recorded and served, and a request for
+/// one of them does not extract the empty one again.
+#[tokio::test]
+async fn an_empty_track_does_not_take_the_others_of_its_run_with_it() {
+    let io = std::sync::Arc::new(FailableIo {
+        empty_outputs: Mutex::new(vec!["/cache/guid18/3.srt".to_owned()]),
+        ..FailableIo::default()
+    });
+    let source = two_track_movie("/media/movie.mkv", false);
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcFailable(io.clone()));
+
+    let track = |index: usize| encoder.get_readable_file(&source, &source.media_streams[index]);
+    assert_eq!(track(2).await.unwrap().path, "/cache/guid18/2.srt");
+    let error = track(3).await.unwrap_err();
+    assert!(
+        matches!(error, MediaEncodingError::NotFound(_)),
+        "{error:?}"
+    );
+    assert_eq!(meta(&io.inner, "/cache/guid18/3.srt"), None);
+
+    let runs = io.inner.calls().len();
+    track(2).await.unwrap();
+    assert_eq!(io.inner.calls().len(), runs, "track 2 is current");
+}
 
 /// A request stats each source file once, not once per track: the media
 /// file for its three embedded tracks and the `.mks` for its two, whether
@@ -1476,7 +1671,6 @@ async fn a_batch_stats_each_source_file_once() {
 #[tokio::test]
 async fn a_mixed_batch_records_the_stamp_read_after_the_run() {
     let recorder = std::sync::Arc::new(RecordingIo {
-        files_exist: true,
         restamp_on_extract: Some(("/media/movie.mkv", (2000, 638_000_000_100_000_000))),
         ..RecordingIo::default()
     });
@@ -1487,7 +1681,10 @@ async fn a_mixed_batch_records_the_stamp_read_after_the_run() {
         .insert("/media/movie.mkv".to_owned(), MEDIA);
     recorder.files.lock().unwrap().extend([
         ("/cache/guid17/0.srt".to_owned(), b"cached".to_vec()),
-        ("/cache/guid17/0.srt.meta".to_owned(), MEDIA_META.into()),
+        (
+            "/cache/guid17/0.srt.meta".to_owned(),
+            movie_meta(0, MEDIA).into(),
+        ),
     ]);
     let source = source_with(
         "guid17",
@@ -1505,7 +1702,7 @@ async fn a_mixed_batch_records_the_stamp_read_after_the_run() {
     assert_eq!(outputs, [["/cache/guid17/1.srt"]]);
     assert_eq!(
         meta(&recorder, "/cache/guid17/1.srt").as_deref(),
-        Some("2000:638000000100000000"),
+        Some(&*movie_meta(1, (2000, 638_000_000_100_000_000))),
         "the stamp read after the run"
     );
     assert_eq!(
@@ -1518,31 +1715,31 @@ async fn a_mixed_batch_records_the_stamp_read_after_the_run() {
 /// With the media file statted once for the batch, each track still gets
 /// its own answer: track 0's cache is current unless the media file changed,
 /// track 1's is in the case's state, and only the stale ones are extracted
-/// again.
+/// again. `no_meta` and `legacy_meta` are
+/// `Cache_LegacyOrMissingMetadata_IsRejected`.
 #[rstest::rstest]
-#[case::fresh(Some(MEDIA), Some(&b"cached"[..]), Some(MEDIA_META), &[])]
-#[case::stale_meta(Some(MEDIA), Some(&b"cached"[..]), Some("999:638000000000000000"), &["/cache/guid16/1.srt"])]
-#[case::no_meta(Some(MEDIA), Some(&b"cached"[..]), None, &["/cache/guid16/1.srt"])]
-#[case::missing_cache_file(Some(MEDIA), None, Some(MEDIA_META), &["/cache/guid16/1.srt"])]
-#[case::empty_cache_file(Some(MEDIA), Some(&b""[..]), Some(MEDIA_META), &["/cache/guid16/1.srt"])]
+#[case::fresh(Some(MEDIA), Some(&b"cached"[..]), Some(movie_meta(1, MEDIA)), &[])]
+#[case::stale_meta(Some(MEDIA), Some(&b"cached"[..]), Some(movie_meta(1, (999, MEDIA.1))), &["1.srt"])]
+#[case::another_tracks_meta(Some(MEDIA), Some(&b"cached"[..]), Some(movie_meta(0, MEDIA)), &["1.srt"])]
+#[case::no_meta(Some(MEDIA), Some(&b"cached"[..]), None, &["1.srt"])]
+#[case::legacy_meta(Some(MEDIA), Some(&b"cached"[..]), Some("1000:638000000000000000".to_owned()), &["1.srt"])]
+#[case::missing_cache_file(Some(MEDIA), None, Some(movie_meta(1, MEDIA)), &["1.srt"])]
+#[case::empty_cache_file(Some(MEDIA), Some(&b""[..]), Some(movie_meta(1, MEDIA)), &["1.srt"])]
 #[case::changed_media_file(
     Some((2000, 638_000_000_100_000_000)),
     Some(&b"cached"[..]),
-    Some(MEDIA_META),
-    &["/cache/guid16/0.srt", "/cache/guid16/1.srt"]
+    Some(movie_meta(1, MEDIA)),
+    &["0.srt", "1.srt"]
 )]
-#[case::missing_media_file(None, Some(&b"cached"[..]), None, &[])]
+#[case::missing_media_file(None, Some(&b"cached"[..]), Some(movie_meta(1, MEDIA)), &["0.srt", "1.srt"])]
 #[tokio::test]
 async fn each_track_of_a_batch_keeps_its_own_freshness_answer(
     #[case] media: Option<(u64, i64)>,
     #[case] cache: Option<&[u8]>,
-    #[case] cache_meta: Option<&str>,
+    #[case] cache_meta: Option<String>,
     #[case] extracted: &[&str],
 ) {
-    let recorder = std::sync::Arc::new(RecordingIo {
-        files_exist: true,
-        ..RecordingIo::default()
-    });
+    let recorder = std::sync::Arc::new(RecordingIo::default());
     if let Some(stamp) = media {
         recorder
             .stamps
@@ -1553,7 +1750,10 @@ async fn each_track_of_a_batch_keeps_its_own_freshness_answer(
     {
         let mut files = recorder.files.lock().unwrap();
         files.insert("/cache/guid16/0.srt".to_owned(), b"cached".to_vec());
-        files.insert("/cache/guid16/0.srt.meta".to_owned(), MEDIA_META.into());
+        files.insert(
+            "/cache/guid16/0.srt.meta".to_owned(),
+            movie_meta(0, MEDIA).into(),
+        );
         if let Some(cache) = cache {
             files.insert("/cache/guid16/1.srt".to_owned(), cache.to_vec());
         }
@@ -1573,36 +1773,14 @@ async fn each_track_of_a_batch_keeps_its_own_freshness_answer(
 
     encoder.extract_all_extractable_subtitles(&source).await;
 
-    let outputs: Vec<Vec<String>> = recorder.calls().into_iter().map(|(_, o)| o).collect();
-    if extracted.is_empty() {
-        assert!(outputs.is_empty(), "{outputs:?}");
-    } else {
-        assert_eq!(outputs, [extracted], "one run, of the stale tracks only");
-    }
-}
-
-/// A cache whose source is gone (or unreachable) is kept.
-#[tokio::test]
-async fn a_cache_whose_source_is_missing_is_kept() {
-    let recorder = std::sync::Arc::new(RecordingIo {
-        files_exist: true,
-        ..RecordingIo::default()
-    });
-    recorder
-        .files
-        .lock()
-        .unwrap()
-        .insert("/cache/guid12/0.ass".to_owned(), b"kept".to_vec());
-    let source = source_with(
-        "guid12",
-        "/media/gone.mkv",
-        vec![sub_stream(0, "ass", None, false)],
-    );
-    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
-
-    encoder.extract_all_extractable_subtitles(&source).await;
     let calls = recorder.calls();
-    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(calls.len(), usize::from(!extracted.is_empty()), "{calls:?}");
+    let outputs: Vec<&str> = calls
+        .iter()
+        .flat_map(|(_, outputs)| outputs)
+        .map(|path| path.strip_prefix("/cache/guid16/").unwrap())
+        .collect();
+    assert_eq!(outputs, extracted, "one run, of the stale tracks only");
 }
 
 /// `ConvertTextSubtitleToSrt`: a sidecar the parser cannot read is converted
@@ -1626,7 +1804,9 @@ async fn a_text_conversion_is_reused_until_its_sidecar_changes() {
     assert_eq!(recorder.calls().len(), 1, "converted once");
     assert_eq!(
         meta(&recorder, "/cache/guid13/3.srt").as_deref(),
-        Some("12:638000000000000000")
+        Some(
+            "v2:0:12:638000000000000000:EDE5341E1F2C57DC4F0A35A5A6528BA23C6CEC94D6A5A63C62921AB09AF25B8E"
+        )
     );
 
     recorder
@@ -1639,7 +1819,7 @@ async fn a_text_conversion_is_reused_until_its_sidecar_changes() {
 }
 
 /// The default seam stamps a file with `FileInfo.LastWriteTimeUtc.Ticks`:
-/// 100 ns intervals since 0001-01-01 UTC, so a Jellyfin 12 sidecar matches.
+/// 100 ns intervals since 0001-01-01 UTC.
 /// Only a file exists and has a stamp; a directory has a size, as
 /// `std::fs::metadata` reports it.
 #[tokio::test]
