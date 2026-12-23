@@ -946,7 +946,7 @@ mod tests {
         }
         for id in [list, beside, below] {
             edit_row(&db, id, |row| {
-                row.path = Some(format!("/music/folder/{id}.m3u"))
+                row.path = Some(format!("/music/folder/{id}.m3u"));
             })
             .await;
         }
