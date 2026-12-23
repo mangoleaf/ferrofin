@@ -791,10 +791,19 @@ pub(crate) const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 64;
 
 /// The most values SQLite binds in one statement
 /// (`SQLITE_MAX_VARIABLE_NUMBER`, left at its default in the bundled build).
-const MAX_BINDS: usize = 32_766;
+pub(crate) const MAX_BINDS: usize = 32_766;
 
-/// Whether `qb` binds more values than SQLite takes, or would have without a
-/// list [`push_in_list`] bound as JSON for want of room. A walk per top parent
+/// The most binds a statement holds once [`push_in_list`] has pushed a list a
+/// value at a time. The rest of [`MAX_BINDS`] is for what the statement binds
+/// after the list, which [`push_in_list`] cannot see: a user-data sort key, or
+/// the restrictions an `IsPlayed` one and a by-name scope repeat (gl-2142). The test
+/// `what_follows_an_id_list_fits_beside_it` counts an item query's.
+/// shortcut: a request that repeats an `IsPlayed` key can bind more than the
+/// room; dedupe the sort keys if a client ever sends one.
+pub(crate) const MAX_LIST_BINDS: usize = MAX_BINDS - 1_024;
+
+/// Whether `qb` binds more values than SQLite takes, or holds a list
+/// [`push_in_list`] bound as JSON for want of room. A walk per top parent
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
 fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
@@ -4378,10 +4387,8 @@ fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
 /// list (an empty `IN ()` is a SQL syntax error and, like C# `Contains` over an
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
-/// A list that would take the statement past [`MAX_BINDS`] binds one JSON
+/// A list that would take the statement past [`MAX_LIST_BINDS`] binds one JSON
 /// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
-/// Only the binds pushed before the list count: a statement that binds more
-/// after a list that just fits still fails.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
 /// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'a` encode bound.
@@ -4394,9 +4401,9 @@ where
         return;
     }
     let padded = ferrofin_db::padded_in_list(values);
-    // A list SQLite cannot take a bind at a time goes as one JSON array
+    // A list with no room for a bind per value goes as one JSON array
     // (gl-2226).
-    if bind_count(qb) + padded.len() > MAX_BINDS
+    if bind_count(qb) + padded.len() > MAX_LIST_BINDS
         && let Ok(json) = serde_json::to_string(values)
     {
         qb.push(column)
@@ -6012,7 +6019,7 @@ mod tests {
             "Excluded",
         )
         .await;
-        let mut excluded = filter(32_000);
+        let mut excluded = filter(31_000);
         excluded.exclude_item_ids = (1..=1_000)
             .map(|n| uuid::Uuid::from_u128(n << 64))
             .collect();
@@ -6031,10 +6038,10 @@ mod tests {
         assert_eq!(found, [super::guid_to_db(wanted)]);
     }
 
-    /// A list that exactly fits what is left of [`super::MAX_BINDS`] keeps its
-    /// binds; one value more and it goes as JSON (gl-2226).
+    /// A list that exactly fits what is left of [`super::MAX_LIST_BINDS`] keeps
+    /// its binds; one value more and it goes as JSON (gl-2226).
     #[test]
-    fn a_list_goes_as_json_only_past_the_bind_limit() {
+    fn a_list_goes_as_json_only_past_the_list_limit() {
         // Past `PADDED_LIST_MAX`, so the list is bound as it is.
         let values: Vec<i64> = (0..300).collect();
         let pushed = |before: usize| {
@@ -6042,14 +6049,67 @@ mod tests {
             super::push_in_list(&mut qb, "x", &values);
             qb.sql().as_str().contains(super::JSON_IN_LIST)
         };
-        assert!(!pushed(super::MAX_BINDS - values.len()));
-        assert!(pushed(super::MAX_BINDS - values.len() + 1));
+        assert!(!pushed(super::MAX_LIST_BINDS - values.len()));
+        assert!(pushed(super::MAX_LIST_BINDS - values.len() + 1));
 
         // A shorter list counts as padded: 129 values bind 256.
         let short: Vec<i64> = (0..129).collect();
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_BINDS - 200));
+        let mut qb =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_LIST_BINDS - 200));
         super::push_in_list(&mut qb, "x", &short);
         assert!(qb.sql().as_str().contains(super::JSON_IN_LIST));
+    }
+
+    /// The room [`super::MAX_LIST_BINDS`] leaves holds what an item query binds
+    /// after its `Ids`: the scope and series filters, the search rank and the
+    /// user-data sort keys, once each, for a user under every parental
+    /// restriction, which the by-name scope and the played keys repeat. A longer
+    /// list among them counts itself (gl-2142).
+    #[tokio::test]
+    async fn what_follows_an_id_list_fits_beside_it() {
+        use ferrofin_model::data::UnratedItem;
+        let db = crate::test_support::test_db().await;
+        let mut user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(1)).await;
+        user.max_parental_rating_score = Some(10);
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            item_ids: vec![uuid::Uuid::from_u128(2)],
+            exclude_item_ids: vec![uuid::Uuid::from_u128(3)],
+            ancestor_ids: vec![uuid::Uuid::from_u128(4)],
+            top_parent_ids: vec![uuid::Uuid::from_u128(5)],
+            include_items_by_name: Some(true),
+            user_has_content_restrictions: true,
+            series_presentation_unique_key: Some("series".to_owned()),
+            aired_during_season: Some(1),
+            search_term: Some("term".to_owned()),
+            exclude_inherited_tags: vec!["blocked".to_owned()],
+            include_inherited_tags: vec!["allowed".to_owned()],
+            block_unrated_items: vec![
+                UnratedItem::Movie,
+                UnratedItem::Trailer,
+                UnratedItem::Series,
+                UnratedItem::Music,
+                UnratedItem::Book,
+                UnratedItem::LiveTvChannel,
+                UnratedItem::LiveTvProgram,
+                UnratedItem::ChannelContent,
+                UnratedItem::Other,
+            ],
+            order_by: [
+                ItemSortBy::IsPlayed,
+                ItemSortBy::IsUnplayed,
+                ItemSortBy::DatePlayed,
+                ItemSortBy::PlayCount,
+                ItemSortBy::IsFavoriteOrLiked,
+            ]
+            .map(|by| (by, SortOrder::Ascending))
+            .to_vec(),
+            ..InternalItemsQuery::default()
+        };
+        let sql = build_query(&filter, QueryShape::FullRows).into_sql();
+        let (_, after) = sql.as_str().split_once(r#"bi."Id" IN (?)"#).expect("ids");
+        let after = after.matches('?').count();
+        assert!(after <= super::MAX_BINDS - super::MAX_LIST_BINDS, "{after}");
     }
 
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the
