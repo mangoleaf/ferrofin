@@ -2461,10 +2461,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPostedPlaybackInfo); item_repository.rs \
                    resolve_views_with_parent and item_visibility.rs hidden_playlists on \
                    listings that can hold a playlist (Folder.QueryRecursive, \
-                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and \
-                   hidden_playlists_among, through search_manager.rs \
-                   without_hidden_playlists, on the rows a GET /Search/Hints search reads \
-                   back by id (compared 2026-12-22); dto_service.rs \
+                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and through \
+                   without_hidden_playlists on the providers' candidates of a GET \
+                   /Search/Hints or GET /Items search (compared 2026-12-23); dto_service.rs \
                    get_base_item_dtos' IsVisible pass (DtoService.GetBaseItemDtos), which of \
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
@@ -2487,11 +2486,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
-             Playlist.IsVisibleStandalone, by id in its SQL (GET /Search/Hints: from the \
-             candidates it reads back, before it counts them), so its paging and \
-             TotalRecordCount stay right: GET /Items, GET /Search/Hints and the facet routes \
-             over the same query. Upstream checks only a recursive query limited to BoxSet \
-             and Playlist, so a mixed one lists every user's private playlists. GET \
+             Playlist.IsVisibleStandalone, so its paging and TotalRecordCount stay right: GET \
+             /Items and the facet routes over the same query by id in its SQL, GET \
+             /Search/Hints and a GET /Items search from the providers' candidates before they \
+             are cut to the window (gl-2251). Upstream checks only a recursive query limited \
+             to BoxSet and Playlist, so a mixed one lists every user's private playlists. GET \
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
@@ -4915,11 +4914,11 @@ pub const VERIFIED: &[Verified] = &[
                    virtual items, so no LiveTvProgram (virtual from its constructor) is a hint; \
                    no candidate answering an empty result; item_query, the InternalItemsQuery(user) the \
                    candidates are read back by, through ItemRepository::get_item_list; \
-                   without_hidden_playlists; the stable sort by score; the count, then \
+                   the stable sort by score; the count, then \
                    StartIndex and Limit) → to_hint, attach_channel_names and attach_artwork \
                    (SearchController.GetSearchHintResult, SetThumbImageInfo, \
                    SetBackdropImageInfo, GetParentWithImage) → SearchHintResult",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "A search for MusicArtist alone (includeItemTypes=MusicArtist, or media and every \
              other category turned off) lists the artists the providers found. Upstream reads \

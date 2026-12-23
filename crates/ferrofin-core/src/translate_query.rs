@@ -2248,9 +2248,11 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provid
 /// with no limit returns.
 pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
 
-/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores and
-/// their scores, best first, ties in `Id` order, at most `limit` (a negative
-/// one returns nothing, as `Take` does).
+/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores, their
+/// scores and whether each is a playlist, best first, ties in `Id` order, at
+/// most `limit`. With `access` it returns as many more as it matched playlists:
+/// the caller leaves out those the user may not see, and then cuts to `limit`
+/// (gl-2251).
 ///
 /// `clean` is the trimmed term stripped of its diacritics and put through
 /// `GetCleanValue`. The rows are the placeholder-free, non-virtual ones the
@@ -2285,7 +2287,9 @@ pub(crate) fn build_search_provider_query(
         .push_bind(clean.to_owned())
         .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
         .push_bind(format!("{clean} "))
-        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score" FROM "BaseItems" bi WHERE bi."Id" <> "#)
+        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score", bi."Type" = "#)
+        .push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .push(r#" AS "IsPlaylist" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
         // No `+`, unlike the item query's: with a type filter (jellyfin-web always
         // sends one) the planner seeks it in a `Type`-led index, not the slower
@@ -2339,9 +2343,12 @@ pub(crate) fn build_search_provider_query(
         push_access_filter(&mut qb, access, &[], TopParentTerm::Seek);
     }
     qb.push(
-        r#") SELECT m."Id", m."Score" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
+        r#") SELECT m."Id", m."Score", m."IsPlaylist" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
     )
     .push(limit.max(0));
+    if access.is_some() {
+        qb.push(r#" + (SELECT COUNT(*) FROM matched WHERE "IsPlaylist")"#);
+    }
     qb
 }
 
