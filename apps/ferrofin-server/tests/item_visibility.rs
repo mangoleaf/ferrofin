@@ -2748,24 +2748,58 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
     paged.sort();
     assert_eq!(paged, visible);
 
-    // Library-wide search reads the same rows.
-    let uri = format!("/Search/Hints?{viewer}&searchTerm=Admin");
-    let (_, hints) = call(&f.router, "GET", &uri, Some(&f.viewer), None).await;
-    let mut names: Vec<&str> = hints["SearchHints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|hint| hint["Name"].as_str())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(names, ["Admin open", "Admin shared"], "{hints}");
+    // Search hints read the providers' candidates back by id, so the listing
+    // rule runs on them: a playlist the user may not see leaves before the count.
+    // An administrator keeps Jellyfin's answer, as in a listing; an API key is
+    // checked as the user it names, and one that names no user sees every row.
+    let key = only_api_key(&f).await;
+    for (token, scope, term, expected) in [
+        (
+            &f.viewer,
+            viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin shared"][..],
+        ),
+        (&f.viewer, viewer.as_str(), "Viewer", &["Viewer own"][..]),
+        (
+            &f.admin,
+            "",
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+        (&f.admin, "", "Viewer", &["Viewer own"][..]),
+        (
+            &key,
+            viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin shared"][..],
+        ),
+        (
+            &key,
+            "",
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+    ] {
+        let uri = format!("/Search/Hints?{scope}&searchTerm={term}");
+        let (status, hints) = call(&f.router, "GET", &uri, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {hints}");
+        let mut names: Vec<&str> = hints["SearchHints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hint| hint["Name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{uri}: {hints}");
+        assert_eq!(hints["TotalRecordCount"], expected.len(), "{uri}: {hints}");
+    }
 
     // jellyfin-web's search is `GET /Items` with a term: rows the user may not
     // see leave before the count (gl-2223), an administrator's too, whose rows
     // keep upstream's `IsVisible` pass, which has no administrator arm. An API
     // key that names the viewer is checked as the viewer, as upstream's page is;
     // one that names no user sees every row.
-    let key = only_api_key(&f).await;
     for (token, scope, term, expected) in [
         (&f.viewer, "", "Admin", &["Admin open", "Admin shared"][..]),
         (&f.viewer, "", "Viewer", &["Viewer own"][..]),

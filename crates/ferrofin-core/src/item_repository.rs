@@ -3261,7 +3261,8 @@ const PLAYLIST_ITEMS_SQL: &str = r#"SELECT ch.*,
 /// - `SearchTerm` is `TranslateQuery`'s predicate
 ///   ([`crate::translate_query::push_search_term`] without `provider_search`),
 ///   as v12.4 runs `TranslateQuery` on the outer query (gl-957). Only `GET
-///   /Items` and `GET /Search/Hints` search through `SqlSearchProvider`.
+///   /Items` and `GET /Search/Hints` search through `SqlSearchProvider`
+///   ([`crate::translate_query::build_search_provider_query`]).
 /// - `NameStartsWith`, `NameStartsWithOrGreater` and `NameLessThan` are the
 ///   browse's v12.2 `ApplyNameFilters` ([`append_name_ranges`]): a literal
 ///   `SortName` prefix and full-string comparisons against the lowercased,
@@ -9998,8 +9999,8 @@ mod tests {
         assert_eq!(names, expected);
     }
 
-    /// v12.4 `SqlSearchProvider` (`GET /Items`, `GET /Search/Hints`): a search
-    /// also matches `SortName`, the term put through the same derivation.
+    /// v12.4 `SqlSearchProvider` (`GET /Items`, `GET /Search/Hints`): a search's
+    /// candidates also match `SortName`, the term put through the same derivation.
     /// `SortName` drops `-` and `'`, so a title is found typed as one word. The
     /// stored values are the ones a stock Jellyfin 12.4 writes for these titles.
     /// `TranslateQuery`'s predicate (`GetResumeItems`, by-name lists) has no
@@ -10061,35 +10062,55 @@ mod tests {
             .await
             .expect("seed the original title");
 
-        for (provider_search, found) in [(true, provider_found), (false, translate_query_found)] {
-            let rows = repo(&db)
-                .get_item_list(&InternalItemsQuery {
-                    search_term: Some(term.to_owned()),
-                    provider_search,
+        let candidates = provider_candidates(&db, term).await;
+        assert_eq!(candidates.len(), provider_found, "candidates for {term:?}");
+        let rows = repo(&db)
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                include_item_types: vec![BaseItemKind::Movie],
+                recursive: true,
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        assert_eq!(rows.len(), translate_query_found, "searching {term:?}");
+    }
+
+    /// The names of the movies the search provider's statement finds for `term`.
+    async fn provider_candidates(db: &Database, term: &str) -> Vec<String> {
+        let candidates = repo(db)
+            .search_provider_candidates(
+                &ferrofin_traits::library::SearchProviderQuery {
+                    search_term: term.to_owned(),
                     include_item_types: vec![BaseItemKind::Movie],
-                    recursive: true,
                     ..Default::default()
-                })
-                .await
-                .expect("search");
-            assert_eq!(
-                rows.len(),
-                found,
-                "searching {term:?}, provider_search {provider_search}"
-            );
-        }
+                },
+                None,
+            )
+            .await
+            .expect("candidates");
+        let ids: Vec<Uuid> = candidates.iter().map(|c| c.item_id).collect();
+        let mut names: Vec<String> = repo(db)
+            .retrieve_items(&ids)
+            .await
+            .expect("rows")
+            .into_iter()
+            .filter_map(|row| row.name)
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// v12.4 `SqlSearchProvider` cleans the term once it is trimmed and
     /// stripped of its diacritics, which drop `¡`, `¿` and U+FFFD: "¡ ¿" strips
     /// to " ", which `GetCleanValue` keeps, so the provider finds the names of
-    /// more than one word; "¡¿ " is trimmed first, strips to nothing and finds
-    /// every name. `TranslateQuery` cleans the term as given, to nothing, and
-    /// finds every name (gl-2209).
+    /// more than one word; "¡¿ " is trimmed first and strips to nothing, for
+    /// which it finds no candidate (`rawSearchTerm` empty). `TranslateQuery`
+    /// cleans the term as given, to nothing, and finds every name (gl-2209).
     #[rstest::rstest]
     #[case("¡ ¿", &["Heat Wave"])]
     #[case("\u{FFFD} \u{FFFD}", &["Heat Wave"])]
-    #[case("¡¿ ", &["Heat", "Heat Wave"])]
+    #[case("¡¿ ", &[])]
     #[tokio::test]
     async fn a_provider_term_that_strips_to_a_space_finds_multi_word_names(
         #[case] term: &str,
@@ -10101,24 +10122,23 @@ mod tests {
             set_clean_name(&db, Uuid::from_u128(id), name).await;
         }
 
-        for (provider_search, found) in [(true, provider_found), (false, &["Heat", "Heat Wave"])] {
-            let rows = repo(&db)
-                .get_item_list(&InternalItemsQuery {
-                    search_term: Some(term.to_owned()),
-                    provider_search,
-                    include_item_types: vec![BaseItemKind::Movie],
-                    recursive: true,
-                    ..Default::default()
-                })
-                .await
-                .expect("search");
-            let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
-            names.sort_unstable();
-            assert_eq!(
-                names, found,
-                "searching {term:?}, provider_search {provider_search}"
-            );
-        }
+        assert_eq!(
+            provider_candidates(&db, term).await,
+            provider_found,
+            "candidates for {term:?}"
+        );
+        let rows = repo(&db)
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                include_item_types: vec![BaseItemKind::Movie],
+                recursive: true,
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Heat", "Heat Wave"], "searching {term:?}");
     }
 
     /// `NameStartsWith` on a by-name list is v12.2 `ApplyNameFilters`, the

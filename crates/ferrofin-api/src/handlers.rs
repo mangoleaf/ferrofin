@@ -2461,7 +2461,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPostedPlaybackInfo); item_repository.rs \
                    resolve_views_with_parent and item_visibility.rs hidden_playlists on \
                    listings that can hold a playlist (Folder.QueryRecursive, \
-                   Folder.QueryWithPostFiltering, Playlist.IsVisible); dto_service.rs \
+                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and \
+                   hidden_playlists_among, through search_manager.rs \
+                   without_hidden_playlists, on the rows a GET /Search/Hints search reads \
+                   back by id (compared 2026-12-22); dto_service.rs \
                    get_base_item_dtos' IsVisible pass (DtoService.GetBaseItemDtos), which of \
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
@@ -2482,7 +2485,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
-             Playlist.IsVisibleStandalone, by id in its SQL, so its paging and \
+             Playlist.IsVisibleStandalone, by id in its SQL (GET /Search/Hints: from the \
+             candidates it reads back, before it counts them), so its paging and \
              TotalRecordCount stay right: GET /Items, GET /Search/Hints and the facet routes \
              over the same query. Upstream checks only a recursive query limited to BoxSet \
              and Playlist, so a mixed one lists every user's private playlists. GET \
@@ -4888,6 +4892,41 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-12-21",
         divergences: TRAILERS_DIVERGENCES,
         refs: &["access-filtering", "images", "paging-sort", "user-data"],
+    },
+    Verified {
+        method: "get",
+        path: "/Search/Hints",
+        upstream_file: "Jellyfin.Api/Controllers/SearchController.cs",
+        upstream_method: "GetSearchHints",
+        ferrofin: "handlers/search.rs get_search_hints (RequireAuth: [Authorize]; Query: every \
+                   member the action declares, the three kind lists split on commas with an \
+                   unknown value dropped (CommaDelimitedCollectionModelBinder), the include \
+                   toggles defaulting to true; resolve_user_opt: RequestHelpers.GetUserId, then \
+                   GetUserById; require_scope_id_visible on parentId) → ferrofin-core \
+                   search_manager.rs get_search_hints (SearchManager.GetSearchHintsAsync: \
+                   exclude_item_types and include_item_types, BuildExcludeItemTypes and \
+                   BuildIncludeItemTypes; provider_query, BuildProviderQuery, the included kinds \
+                   less the excluded and the request's Limit as the candidate window; \
+                   candidates, GetSearchResultsAsync and CollectFromProvidersAsync over \
+                   item_repository.rs search_provider_candidates and translate_query.rs \
+                   build_search_provider_query, SqlSearchProvider.SearchAsync, which skips \
+                   virtual items, so no LiveTvProgram (virtual from its constructor) is a hint; \
+                   no candidate answering an empty result; item_query, the InternalItemsQuery(user) the \
+                   candidates are read back by, through ItemRepository::get_item_list; \
+                   without_hidden_playlists; the stable sort by score; the count, then \
+                   StartIndex and Limit) → to_hint, attach_channel_names and attach_artwork \
+                   (SearchController.GetSearchHintResult, SetThumbImageInfo, \
+                   SetBackdropImageInfo, GetParentWithImage) → SearchHintResult",
+        date: "2026-12-22",
+        divergences: &[
+            "A search for MusicArtist alone (includeItemTypes=MusicArtist, or media and every \
+             other category turned off) lists the artists the providers found. Upstream reads \
+             them through GetAllArtists, which matches the candidate ids against the items \
+             that carry an artist rather than the artist rows, so it answers no hint. Jellyfin \
+             bug not ported.",
+            SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
+        ],
+        refs: &["access-filtering", "images", "query-binding"],
     },
     Verified {
         method: "get",
@@ -11814,10 +11853,9 @@ const SEARCH_TERM_ORIGINAL_TITLE_DIVERGENCE: &str = "`searchTerm`'s OriginalTitl
      case from the term matches here and not upstream (a Name match folds them on both, \
      through CleanName). Jellyfin bug not ported (gl-957).";
 
-/// `searchTerm`'s `OriginalTitle` arm on the search provider's path (`GET
-/// /Items`: `translate_query::build_search_provider_query`; `GET
-/// /Search/Hints`: `translate_query::push_search_term` with `provider_search`;
-/// gl-2065).
+/// `searchTerm`'s `OriginalTitle` arm on the search provider's path
+/// (`translate_query::build_search_provider_query`, for `GET /Items` and `GET
+/// /Search/Hints`; gl-2065).
 const SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE: &str = "searchTerm's OriginalTitle arm \
      matches the term with its diacritics as well as without them, and lower-cases both sides \
      (Unicode); v12.4 SqlSearchProvider matches only the term stripped of its diacritics, with \
