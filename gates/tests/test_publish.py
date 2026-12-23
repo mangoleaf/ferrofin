@@ -569,6 +569,10 @@ class PublishTests(unittest.TestCase):
         self.assertIn("**4 are identical**, **2 hold the same answer in another order**", readme)
         self.assertIn("| /Items | 9 | 4 | 2 | 3 | 0 | 0 | 0 |", page_of(files))
         self.assertIn(">order only<", files[next(p for p in files if p.endswith("/parity.svg"))])
+        parity["counts"].update(identical=5, order=1)
+        _, readme = publish.render(str(self.published([doc])), README, str(self.root))
+        self.assertIn("**5 are identical**, **1 holds the same answer in another order**", readme)
+        parity["counts"].update(identical=4, order=2)
         # v1.4.0's summary predates the bucket: its reorders were counted as known differences
         del parity["counts"]["order"]
         for area in parity["areas"]:
