@@ -349,9 +349,11 @@ pub(crate) async fn resolve_descendant_query(
 
 /// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
 /// read. With `visible_to`, a folder found that the user cannot see
-/// (`IsVisible(user)`) is neither a root nor walked on, as
+/// (`IsVisible(user)`), or a link owner found below a physical folder the user
+/// cannot see, is neither a root nor walked on, as
 /// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
-/// children; one batched visibility check per level.
+/// children; one batched visibility check per level. A dropped one may be
+/// found again through a root a later level adds.
 pub(crate) async fn descendant_roots(
     db: &Database,
     parent: Uuid,
@@ -374,9 +376,15 @@ pub(crate) async fn descendant_roots(
             }
         }
         if let Some((visibility, user)) = visible_to {
-            let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
-            let visible = visibility.visible_ids(&ids, user).await?;
-            found.retain(|(id, _)| visible.contains(id));
+            let walked_from = roots.link_roots.iter().copied().collect();
+            let reached = visibility.reached_ids(&found, user, &walked_from).await?;
+            found.retain(|(id, _)| {
+                let kept = reached.get(id) == Some(&true);
+                if !kept {
+                    visited.remove(id);
+                }
+                kept
+            });
         }
         frontier.clear();
         for (id, linked_folder) in found {
