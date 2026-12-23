@@ -461,6 +461,18 @@ fn normalize(
     })
 }
 
+/// Every value of the query's `name` member (its key matched ignoring case),
+/// each whole: ASP.NET's `CollectionModelBinder` over a `[FromQuery] string[]`
+/// with no delimited binder collects the repeated keys and splits no value, so
+/// `?id=a,b` is the one value `a,b` and `?id=a&ID=b` is two. Keys and values
+/// are form-decoded, as the query string's value provider decodes them.
+pub(crate) fn repeated_values(query: Option<&str>, name: &str) -> Vec<String> {
+    form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
 /// Decode form-encoded names before matching, without decoding their values.
 fn decoded_key(key: &str) -> Cow<'_, str> {
     if !key.contains(['%', '+']) {
