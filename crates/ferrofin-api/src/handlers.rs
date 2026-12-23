@@ -11501,13 +11501,13 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-12-21",
         divergences: &[
             "Width and Height are read from the file whenever update_images measures an image \
-             (fill_image_metadata), so a file replaced in place answers its new size and its \
-             blurhash is computed at it. UpdateImagesAsync measures through \
-             GetImageDimensions(item, info), which keeps a positive stored size: upstream answers \
-             the old Width and Height (measured on 12.4: 200x300 kept for a 400x600 file) and \
-             computes the blurhash at them, until a scan or an upload resets the size. Every save \
-             update_images measures differs the same way. Fix path: gl-2233, an owner decision \
-             (keep the file's size as an accepted divergence, or port the stored one).",
+             (fill_image_metadata), so a file replaced in place answers its new size at once and \
+             its blurhash is computed at it. UpdateImagesAsync measures through \
+             GetImageDimensions(item, info), which keeps a positive stored size until the item's \
+             next metadata refresh (ItemImageProvider.MergeImages resets it when the file's write \
+             time moves), so upstream answers the old Width and Height meanwhile (measured on \
+             12.4: 200x300 kept for a 400x600 file). Kept: the size shown and the card shape \
+             follow the file served (owner decision 2026-12-23, gl-2233).",
             "A remote row is not downloaded into a local file first (UpdateImagesAsync's \
              ConvertImageToLocal), so it stays listed as its URL, where upstream lists it so this \
              once and as the downloaded file after; as the images row's first divergence says.",
