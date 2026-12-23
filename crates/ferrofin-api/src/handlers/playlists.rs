@@ -443,8 +443,9 @@ impl RouteParameter for RemovedFromPlaylistId {
 /// `DELETE /Playlists/{playlistId}/Items` — removes entries from a playlist.
 ///
 /// Port of `PlaylistsController.RemoveItemFromPlaylist`: requires owner or a
-/// `CanEdit` share (`403` otherwise). A nil caller (API key) skips the check,
-/// approximating the C# API-key allowance; a missing/invisible playlist is `404`.
+/// `CanEdit` share (`403` otherwise). A nil caller skips the check: it is an
+/// API key, the one caller [`RequireAuth`] admits without a user, which the C#
+/// lets past (`GetIsApiKey`); a missing/invisible playlist is `404`.
 #[utoipa::path(
     delete,
     path = "/Playlists/{playlistId}/Items",

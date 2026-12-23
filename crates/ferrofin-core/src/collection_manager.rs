@@ -2232,21 +2232,23 @@ impl PlaylistManager for FerrofinPlaylistManager {
         playlist_id: &str,
         entry_ids: &[String],
     ) -> Result<(), ServiceError> {
-        // An entry id is the child item id (see module docs). The wire form is
-        // a lower-case `Guid('N')` (`GetPlaylistItems`' `ItemId?
-        // .ToString("N")`), but `ChildId` is stored in the canonical dashed
-        // uppercase form. Parse and re-format via `guid_to_db` to
-        // normalise back to the stored form; skip any entry id that isn't a
-        // valid GUID.
-        // C# `RemoveItemFromPlaylistAsync` (12.0): every entry whose item id
-        // is in the request goes — all occurrences, not the first.
+        // C# `RemoveItemFromPlaylistAsync`: every entry whose item id is in
+        // the request goes — all occurrences, not the first. An entry id is
+        // the child item id (see module docs), compared with each entry's
+        // `ItemId?.ToString("N")`, so only the 32-digit spelling names an
+        // entry: a hyphenated, braced or urn id removes nothing, as in
+        // `move_item`. Upstream's `List.Contains` compares ordinally, so an
+        // upper-case id removes nothing there either, where `MoveItemAsync`
+        // ignores case; here both ignore case (Jellyfin bug not ported).
+        // `ChildId` is stored in the canonical dashed uppercase form, so each
+        // id is normalised to it.
         let playlist = self.require_playlist_argument(playlist_id).await?;
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist);
         let removals: Vec<String> = entry_ids
             .iter()
-            .filter_map(|e| Uuid::parse_str(e).ok())
-            .map(guid_to_db)
+            .filter_map(|e| e.parse::<uuid::fmt::Simple>().ok())
+            .map(|id| guid_to_db(id.into_uuid()))
             .collect();
         let mut entries = read_entries(self.db.pool(), &pid).await?;
         let before = entries.len();
@@ -5936,6 +5938,34 @@ mod tests {
         assert_eq!(rows(&db, playlist).await, vec![b]);
     }
 
+    /// C# `RemoveItemFromPlaylistAsync` finds the entries by comparing each
+    /// entry id with `ItemId.ToString("N")`: only the 32-digit spelling
+    /// removes, and any other GUID spelling names no entry. Upstream compares
+    /// ordinally, so an upper-case id removes nothing there; here it removes,
+    /// as `MoveItemAsync`'s compare ignoring case moves it (Jellyfin bug not
+    /// ported).
+    #[rstest::rstest]
+    #[case::n_form(|id: Uuid| id.simple().to_string(), true)]
+    #[case::n_form_upper_case(|id: Uuid| id.simple().to_string().to_uppercase(), true)]
+    #[case::d_form(|id: Uuid| id.hyphenated().to_string(), false)]
+    #[case::d_form_upper_case(|id: Uuid| id.hyphenated().to_string().to_uppercase(), false)]
+    #[case::braced(|id: Uuid| id.braced().to_string(), false)]
+    #[case::urn(|id: Uuid| id.urn().to_string(), false)]
+    #[tokio::test]
+    async fn remove_item_from_playlist_matches_the_entry_id_as_its_n_form(
+        #[case] spell: fn(Uuid) -> String,
+        #[case] removes: bool,
+    ) {
+        let db = test_db().await;
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mgr, playlist, _, _root) = seeded_playlist(&db, &[a, b]).await;
+        mgr.remove_item_from_playlist(&playlist.to_string(), &[spell(a)])
+            .await
+            .expect("remove");
+        let expected = if removes { vec![b] } else { vec![a, b] };
+        assert_eq!(rows(&db, playlist).await, expected);
+    }
+
     /// C# `MoveItemAsync`: the FIRST entry with that item id moves; ordinals
     /// are rewritten densely.
     #[tokio::test]
@@ -5952,6 +5982,40 @@ mod tests {
         .await
         .expect("move");
         assert_eq!(rows(&db, playlist).await, vec![b, a, a]);
+    }
+
+    /// `MoveItemAsync`'s index edges, with every member visible. A negative
+    /// index moves the entry to the start: upstream takes it as is, anchors
+    /// on the first member (`Math.Max(newIndex - 1, 0)`) and puts the entry
+    /// after it (`DetermineAdjustedIndex(0, -1)` is 1), so `[A, B, C]` with C
+    /// moved to -1 is `[A, C, B]` there. An index past the end moves it to the
+    /// end, where upstream's `accessibleChildren[newIndex - 1]` throws. Both
+    /// Jellyfin bugs not ported.
+    #[rstest::rstest]
+    #[case::minus_one_from_the_end(2, -1, [2, 0, 1])]
+    #[case::minus_one_from_the_middle(1, -1, [1, 0, 2])]
+    #[case::minus_one_from_the_start(0, -1, [0, 1, 2])]
+    #[case::most_negative(2, i32::MIN, [2, 0, 1])]
+    #[case::one_past_the_end(0, 4, [1, 2, 0])]
+    #[case::most_positive(0, i32::MAX, [1, 2, 0])]
+    #[tokio::test]
+    async fn move_item_takes_an_index_outside_the_list_to_its_nearest_end(
+        #[case] moved: usize,
+        #[case] new_index: i32,
+        #[case] order: [usize; 3],
+    ) {
+        let db = test_db().await;
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let (mgr, playlist, _, _root) = seeded_playlist(&db, &ids).await;
+        mgr.move_item(
+            &playlist.to_string(),
+            &ids[moved].simple().to_string(),
+            new_index,
+            Uuid::nil(),
+        )
+        .await
+        .expect("move");
+        assert_eq!(rows(&db, playlist).await, order.map(|i| ids[i]));
     }
 
     /// C# `MoveItemAsync` finds the entry by comparing `entryId` with each
