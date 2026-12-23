@@ -1275,6 +1275,8 @@ fn config_pages_for(
             bytes: page.content.clone(),
             enable_in_main_menu: page.enable_in_main_menu,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         })
         .collect();
     if kept.is_empty() {
@@ -1346,6 +1348,8 @@ fn fallback_config_page(descriptor: &PluginDescriptor) -> PluginConfigPage {
         bytes: html.into_bytes(),
         enable_in_main_menu: false,
         content_type: None,
+        display_name: None,
+        menu_icon: None,
     }
 }
 

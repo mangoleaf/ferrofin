@@ -834,6 +834,14 @@ impl ScheduledTask for ChapterImagesTask {
                 .filter_map(|video| Uuid::parse_str(&video.id).ok())
                 .collect();
             let streams = self.extractor.streams_batch(&ids).await?;
+            // One video at a time, and one chapter at a time within it, as
+            // upstream's `foreach` loops: the task is background work, and
+            // keeps its load low rather than finish sooner.
+            // `FERROFIN_FFMPEG_IMG_EXTRACT_PERF_TRADEOFF` speeds it up by
+            // extracting from keyframes only, so an image may be less typical
+            // of its scene. Chapter extraction has no hardware decoding, and
+            // `FERROFIN_TRICKPLAY_CONCURRENCY` does not bound it: a library
+            // scan extracts in each video's own refresh, in turn.
             for video in &videos {
                 if progress.stop_requested() {
                     return Ok(());
@@ -1791,6 +1799,13 @@ impl ScheduledTask for TrickplayImagesTask {
                 .filter_map(|item| Uuid::parse_str(&item.id).ok())
                 .collect();
             let page_streams = self.streams.get_media_streams_batch(&ids).await?;
+            // One video at a time, as upstream's `foreach`: the task is
+            // background work, and keeps its load low rather than finish
+            // sooner. The settings that trade its load for speed are the
+            // Trickplay page's FFmpeg Threads (`ProcessThreads`) and Enable
+            // hardware decoding (`EnableHwAcceleration`); extraction during
+            // the library scan, at the default Non Blocking Scan Behavior,
+            // runs up to `FERROFIN_TRICKPLAY_CONCURRENCY` videos at once.
             for item in &items {
                 // `cancellationToken.ThrowIfCancellationRequested()` before each
                 // item: a stop ends the run here, as stopped (gl-1709).

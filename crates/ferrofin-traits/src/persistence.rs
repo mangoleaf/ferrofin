@@ -410,6 +410,27 @@ pub trait ItemRepository: Send + Sync {
         Err(ServiceError::backend("access filtering is not configured"))
     }
 
+    /// The database search provider's candidates for `query`, best score
+    /// first, ties in `Id` order, at most `query.limit` (100 when `None`).
+    ///
+    /// Port of `SqlSearchProvider.SearchAsync` (v12.4): items that are not
+    /// virtual whose `CleanName`, `OriginalTitle` or `SortName` holds the
+    /// term, within the query's types, media types and parent and, for a
+    /// `user`, what `SearchQueryAccessFilter.Build` lets them see; a version
+    /// whose primary also matched is left out. Scores are 100 for the whole
+    /// `CleanName`, 80 for a prefix of it, 75 for the term followed by a space
+    /// anywhere in it and 50 otherwise. Repositories must supply the query;
+    /// the default fails closed.
+    async fn search_provider_candidates(
+        &self,
+        _query: &crate::library::SearchProviderQuery,
+        _user: Option<&UserEntity>,
+    ) -> Result<Vec<crate::library::SearchResult>, ServiceError> {
+        Err(ServiceError::backend(
+            "search candidates are not implemented",
+        ))
+    }
+
     /// Returns the ids of every item whose metadata the user has **locked**
     /// (`IsLocked = 1`).
     ///
@@ -447,10 +468,10 @@ pub trait ItemRepository: Send + Sync {
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
     /// [`Self::get_item_list`]'s rows, in its order, carrying only what a
-    /// season's episode filter and the aired-order sort read: `Id`, `Type`,
-    /// `ParentId`, `SeasonId`, `ChannelId`, `Path`, `IndexNumber`,
-    /// `ParentIndexNumber`, `PremiereDate`, `PresentationUniqueKey`, and `Data`
-    /// where it names an `Airs*` member. A repository may leave every other
+    /// season's episode filter and its sorts read: `Id`, `Type`, `ParentId`,
+    /// `SeasonId`, `ChannelId`, `Path`, `IndexNumber`, `ParentIndexNumber`,
+    /// `PremiereDate`, `PresentationUniqueKey`, `SortName`, and `Data` where it
+    /// names an `Airs*` member. A repository may leave every other
     /// column at its default; this default returns the full rows.
     ///
     /// A series' episode listing reads all of its rows to place one season's,
@@ -465,10 +486,14 @@ pub trait ItemRepository: Send + Sync {
         self.get_item_list(filter).await
     }
 
-    /// Returns `(Id, CleanName)` for every row matching the query, in the same
-    /// order — and under the same predicates, ordering and paging — as
-    /// [`Self::get_item_list`]. Like the ids-only reads, the concrete projection
+    /// Returns `(Id, CleanName)` for every row matching the query, under the
+    /// same predicates and paging as [`Self::get_item_list`], ordered by the
+    /// filter's sort keys. Like the ids-only reads, the concrete projection
     /// keeps a row of an unknown stored `Type`, which `get_item_list` skips.
+    ///
+    /// Rows that tie on every sort key may come back in a different order from
+    /// `get_item_list`, so a page that ends inside such a tie can hold other
+    /// tied rows: a narrower projection can drive the query from another index.
     ///
     /// The by-name resolvers ([`crate::library::LibraryManager::get_named_item_ids`])
     /// join a page's names against `CleanName` and then read nothing but the id,
@@ -476,7 +501,7 @@ pub trait ItemRepository: Send + Sync {
     /// page that is hundreds of 72-column rows decoded and dropped. The default
     /// delegates to [`Self::get_item_list`], so every implementation keeps
     /// working; the concrete repository overrides it with a two-column
-    /// projection over the identical query.
+    /// projection of the same filter.
     async fn get_item_id_clean_names(
         &self,
         filter: &InternalItemsQuery,
@@ -1278,7 +1303,9 @@ pub trait ItemPersistenceService: Send + Sync {
     /// which is why Jellyfin never 404s one.
     ///
     /// `path` is the item's metadata path (`<T>.GetPath(name)`), persisted on
-    /// the row. An existing row under **any** id (matched on `Type` +
+    /// the row, and `date_created`/`date_modified` the new row's dates (the
+    /// C# takes them from the directory it just made: `CreationTimeUtc`,
+    /// `LastWriteTimeUtc`). An existing row under **any** id (matched on `Type` +
     /// `CleanName`) wins and is returned untouched — laying a second row beside
     /// an adopted Jellyfin row, or beside one a scan already made, is the
     /// duplicate-identity trap the by-name browses (which join on `CleanName`)
@@ -1291,8 +1318,27 @@ pub trait ItemPersistenceService: Send + Sync {
         kind: ferrofin_model::data::BaseItemKind,
         name: &str,
         path: &str,
+        date_created: chrono::DateTime<chrono::Utc>,
+        date_modified: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Uuid>, ServiceError> {
-        let _ = (kind, name, path);
+        let _ = (kind, name, path, date_created, date_modified);
+        Ok(None)
+    }
+
+    /// The id of the by-name item row for `(kind, name)`, or [`None`] when
+    /// there is none yet: the lookup of
+    /// [`ensure_by_name_item`](Self::ensure_by_name_item), with its match
+    /// (`Type` + `CleanName`, any id), and no write.
+    ///
+    /// `CreateItemByName<T>` looks first because it makes the metadata
+    /// directory of a new item before its row, and none for an existing item.
+    /// The default finds nothing.
+    async fn by_name_item_id(
+        &self,
+        kind: ferrofin_model::data::BaseItemKind,
+        name: &str,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        let _ = (kind, name);
         Ok(None)
     }
 

@@ -24,8 +24,8 @@ keeps its relative position:
   JELLYFIN_CONFIG/              -> CONFIG_DIR/              (XML configuration)
   JELLYFIN/plugins/configurations/LDAP-Auth.xml, Jellyfin.Plugin.{Tmdb,Omdb,
     MusicBrainz,AudioDb,StudioImages,ListenBrainz}.xml, IntroSkipper.xml,
-    Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles}.xml
-                                -> DATA_DIR/plugins/configurations/
+    Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles,
+    JavaScriptInjector}.xml     -> DATA_DIR/plugins/configurations/
                                    (the settings of the metadata plugins Jellyfin
                                    builds in and of the plugins Ferrofin has a
                                    counterpart of, imported on the first start)
@@ -137,13 +137,13 @@ if [[ -d "$source_config" ]]; then
 fi
 # The plugin files Ferrofin reads, each imported once on the first start: those of
 # the metadata plugins Jellyfin builds in, and of LDAP-Auth, Intro Skipper, Merge
-# Versions, File Transformation and OpenSubtitles. LDAP-Auth's holds the
+# Versions, File Transformation, OpenSubtitles and JavaScript Injector. LDAP-Auth's holds the
 # directory's bind password, OpenSubtitles' an account's and TMDb's may hold an API
 # key, so only the service user may read them.
 for plugin_xml in LDAP-Auth.xml Jellyfin.Plugin.Tmdb.xml Jellyfin.Plugin.Omdb.xml \
         Jellyfin.Plugin.MusicBrainz.xml Jellyfin.Plugin.AudioDb.xml Jellyfin.Plugin.StudioImages.xml \
         Jellyfin.Plugin.ListenBrainz.xml IntroSkipper.xml Jellyfin.Plugin.MergeVersions.xml Jellyfin.Plugin.FileTransformation.xml \
-        Jellyfin.Plugin.OpenSubtitles.xml; do
+        Jellyfin.Plugin.OpenSubtitles.xml Jellyfin.Plugin.JavaScriptInjector.xml; do
     source_xml=$source_data/plugins/configurations/$plugin_xml
     if [[ -f "$source_xml" ]]; then
         mkdir -p "$destination/plugins/configurations"

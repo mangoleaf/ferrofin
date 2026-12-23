@@ -60,9 +60,12 @@
 //!   `GetSwVidFilterChain`, which this path ports, so it keeps full chroma, the
 //!   tone-map and the conversion below. Only the filter graph differs from
 //!   the vendor chain's. Neither initialises a device for such a job, except
-//!   upstream with VAAPI or QSV when the server's hardware encoding is on, its
-//!   MJPEG encoder is available (iHD for VAAPI) and trickplay's switch is off,
-//!   which starts a device nothing uses.
+//!   upstream with VAAPI, QSV or VideoToolbox when the server's hardware
+//!   encoding is on, its MJPEG encoder is available (iHD for VAAPI) and
+//!   trickplay's switch is off, which starts a device nothing uses. With
+//!   VideoToolbox, when ffmpeg accepted the flag, upstream also gives every
+//!   such job `-hwaccel_flags +low_priority`, which nothing uses without a
+//!   hardware decoder.
 //! - The software scale converts the frame to the BT.601 matrix
 //!   (`out_color_matrix=bt601`), the one every JPEG decoder reads, the tile
 //!   packer's included. ffmpeg converts the range to the JPEG's full range
@@ -78,11 +81,18 @@
 //!   hands the software MJPEG encoder get the same conversion at the end of
 //!   the graph, from the matrix they really hold (BT.709 when tone-mapped,
 //!   else the probed colour space), not from the BT.709 the chain's
-//!   `setparams` re-tags every SDR frame with. That was measured on NVENC;
-//!   the VAAPI and QSV downloads (`nv12`, limited or full range) were measured
-//!   with CPU scalers in their formats, not on Intel or AMD hardware. Frames
-//!   for a hardware MJPEG encoder (VAAPI, QSV) keep the source's matrix, as
-//!   upstream's do: open work (gl-1169), which needs that hardware to verify.
+//!   `setparams` re-tags every SDR frame with. That was measured on NVENC
+//!   and on VideoToolbox's `nv12` download (an M2 Pro: colour bars within
+//!   2/255 of a BT.709-correct render); the VAAPI and QSV downloads (`nv12`,
+//!   limited or full range) were measured with CPU scalers in their formats,
+//!   not on Intel or AMD hardware. VideoToolbox's MJPEG encoder writes the
+//!   matrix it is handed into the BT.601 JPEG as upstream's does, up to
+//!   40/255 off on a BT.709 source and 30/255 on a tone-mapped HDR10 one, so
+//!   a last `scale_vt=color_matrix=bt470bg` converts its frames on the GPU
+//!   (within 3/255 on that Mac, SDR, both tone-maps and untone-mapped HDR).
+//!   Frames for the VAAPI and QSV MJPEG encoders keep the source's matrix,
+//!   as upstream's do: open work (gl-1169), which needs that hardware to
+//!   verify.
 //! - The tone-map of an HDR source departs twice. `tonemapx` writes BT.709,
 //!   so the BT.601 conversion above moves out of the scale, where it would
 //!   convert the BT.2020 input, into a `scale=out_color_matrix=bt601` behind
@@ -105,10 +115,11 @@
 //!   own run, so they come out the same. That holds on the software path and
 //!   on NVENC, where the split comes behind the GPU deinterlacer and ahead of
 //!   `scale_cuda`; both were compared frame by frame against one run per
-//!   width. VAAPI and QSV scale on the GPU too, so their split would share
-//!   hardware frames, which no Intel or AMD device has verified: those chains
-//!   keep one run per width until that is checked on their hardware (open
-//!   work, gl-1237). A shared run that fails, after its standard-way retry
+//!   width. VAAPI, QSV and VideoToolbox scale on the GPU too, so their split
+//!   would share hardware frames, which no Intel, AMD or Apple device has
+//!   verified: those chains keep one run per width until that is checked on
+//!   their hardware (open work: gl-1237 for VAAPI and QSV, gl-2195 for
+//!   VideoToolbox). A shared run that fails, after its standard-way retry
 //!   when it was keyframe-only, falls back to one run per width, so one
 //!   width's failure cannot cost the others their frames. One width is always
 //!   its own run, as upstream's.
@@ -864,6 +875,8 @@ fn accelerated_command(
             options,
             Some(stream),
         ),
+        vt_tonemap_available: hw::tonemap::is_videotoolbox_tonemap_available(options, Some(stream)),
+        pixel_format: stream.pixel_format.as_deref(),
         source_codec: stream.codec.as_deref(),
         requires_dovi_reshaping: hw::tonemap::requires_dovi_reshaping(Some(stream)),
         is_hevc_rext: hw::decoder::is_video_stream_hevc_rext(Some(stream)),
@@ -873,18 +886,16 @@ fn accelerated_command(
         HardwareAccelerationType::vaapi => hw::vaapi::vaapi_vid_filter_chain(&chain_input),
         HardwareAccelerationType::qsv => hw::qsv::intel_vid_filter_chain(&chain_input),
         HardwareAccelerationType::nvenc => hw::nvidia::nvidia_vid_filter_chain(&chain_input),
-        // AMF, VideoToolbox, RKMPP and V4L2M2M have no ported filter chain.
-        // That is the owner's scope decision (CLAUDE.md, "Current scope"), not
-        // an oversight, and it is why `supports_keyframe_only_decode` can say
-        // `true` for three of them while this returns `None` — that predicate
+        HardwareAccelerationType::videotoolbox => hw::apple::apple_vid_filter_chain(&chain_input),
+        // AMF, RKMPP and V4L2M2M have no ported filter chain. That is the
+        // owner's scope decision (CLAUDE.md, "Current scope"), not an
+        // oversight, and it is why `supports_keyframe_only_decode` can say
+        // `true` for two of them while this returns `None` — that predicate
         // is a faithful port of upstream's, and the chain is the part that
         // does not exist. Supporting one means porting its chain, its
         // `GetEncoderParam`/`GetVideoBitrateParam` arms, its trickplay extras
-        // (`-hwaccel_flags +low_priority` for VideoToolbox, `-allow_sw 1`, and
-        // the VideoToolbox/RKMPP arms of `mjpeg_quality`), and verifying on
-        // the real device.
+        // (the RKMPP arm of `mjpeg_quality`), and verifying on the real device.
         HardwareAccelerationType::amf
-        | HardwareAccelerationType::videotoolbox
         | HardwareAccelerationType::rkmpp
         | HardwareAccelerationType::v4l2m2m
         | HardwareAccelerationType::none
@@ -929,26 +940,51 @@ fn accelerated_command(
 
     // Frames a hardware decoder hands the software MJPEG encoder are still in
     // the source's matrix; convert them to the JPEG's BT.601, as the software
-    // path does (the module's departures). A hardware MJPEG encoder keeps them
-    // on the GPU, where nothing converts them yet (gl-1169).
-    if video_encoder == hw::encoder::DEFAULT_MJPEG_ENCODER
-        && caps
-            .ffmpeg_version()
-            .is_some_and(|v| v >= MIN_FFMPEG_JPEG_MATRIX_CONVERSION)
-        && let Some(matrix) = frame_matrix(stream, &graph)
-    {
+    // path does (the module's departures). VideoToolbox's MJPEG encoder writes
+    // the matrix it is handed too, so its frames are converted on the GPU by
+    // one more `scale_vt`, which reads the frame's own matrix (the tone-mapped
+    // BT.709 included), or in software when the chain fell back to system
+    // memory. The VAAPI and QSV MJPEG encoders keep the source's matrix, as
+    // upstream's do: open work (gl-1169), which needs that hardware to verify.
+    let is_vt_mjpeg = video_encoder.to_ascii_lowercase().contains("videotoolbox");
+    let matrix_conversion = caps
+        .ffmpeg_version()
+        .is_some_and(|v| v >= MIN_FFMPEG_JPEG_MATRIX_CONVERSION);
+    if let Some(matrix) = frame_matrix(stream, &graph) {
         use std::fmt::Write as _;
-        let _ = write!(
-            graph,
-            ",scale=in_color_matrix={matrix}:out_color_matrix=bt601"
-        );
+        if is_vt_mjpeg && hw::apple::is_preferred_chain_available(caps) {
+            graph.push_str(",scale_vt=color_matrix=bt470bg");
+        } else if matrix_conversion
+            && (is_vt_mjpeg || video_encoder == hw::encoder::DEFAULT_MJPEG_ENCODER)
+        {
+            let _ = write!(
+                graph,
+                ",scale=in_color_matrix={matrix}:out_color_matrix=bt601"
+            );
+        }
     }
 
     let (quality_option, quality) = mjpeg_quality(&video_encoder, qscale);
+    // VideoToolbox's MJPEG encoder falls back to software on some Intel Macs.
+    let allow_sw = if video_encoder.to_ascii_lowercase().contains("videotoolbox") {
+        " -allow_sw 1"
+    } else {
+        ""
+    };
+    // Upstream: VideoToolbox's low-priority decoding "is useful for trickplay".
+    let low_priority = if options.hardware_acceleration_type
+        == HardwareAccelerationType::videotoolbox
+        && caps.low_priority_hwaccel_flag()
+    {
+        " -hwaccel_flags +low_priority"
+    } else {
+        ""
+    };
     let hwaccel_args = hwaccel.args.trim();
     let separator = if hwaccel_args.is_empty() { "" } else { " " };
     // Upstream prepends `-skip_frame nokey ` to the whole input fragment, so it
-    // lands ahead of `-init_hw_device`, not between it and `-i`.
+    // lands ahead of `-hwaccel_flags` and `-init_hw_device`, not between them
+    // and `-i`.
     let skip_frame = if keyframe_only {
         " -skip_frame nokey"
     } else {
@@ -968,7 +1004,7 @@ fn accelerated_command(
     // map after the whole input argument.
     let command = TrickplayCommand {
         input: format!(
-            "-loglevel error{skip_frame}{separator}{hwaccel_args} -i file:{input}",
+            "-loglevel error{skip_frame}{low_priority}{separator}{hwaccel_args} -i file:{input}",
             input = quote(input_path),
         ),
         stream_options: noautoscale,
@@ -976,7 +1012,7 @@ fn accelerated_command(
         flag,
         graph,
         encode: format!(
-            "-threads {threads} -c:v {video_encoder} {quality_option} {quality}{sync} -f image2"
+            "-threads {threads} -c:v {video_encoder} {quality_option} {quality}{allow_sw}{sync} -f image2"
         ),
         threads,
         output: output_pattern.to_owned(),
@@ -990,16 +1026,20 @@ fn accelerated_command(
 ///
 /// A tone-mapped frame is BT.709: every tone-mapper the chains use writes it
 /// (`tonemap_cuda`, `tonemap_opencl`, `tonemap_vaapi`, `vpp_qsv`'s `tonemap=1`,
-/// libplacebo's `tonemapping=`, `tonemapx`). Otherwise the frame keeps the
-/// source's matrix whatever the chain's `setparams` re-tag says: an SD source
-/// re-tagged BT.709 still holds BT.601 values. A tone-map the driver ignores
-/// (`vpp_qsv`'s `tonemap=1` on an MSDK runtime, which upstream notes)
-/// is not detected: that frame is converted as BT.709 though it is BT.2020,
-/// and it is un-tone-mapped anyway.
+/// libplacebo's `tonemapping=`, `tonemapx`, `tonemap_videotoolbox`, and
+/// `scale_vt` given VideoToolbox's BT.709 colour arguments). Otherwise the
+/// frame keeps the source's matrix whatever the chain's `setparams` re-tag
+/// says: an SD source re-tagged BT.709 still holds BT.601 values. A tone-map
+/// the driver ignores (`vpp_qsv`'s `tonemap=1` on an MSDK runtime, which
+/// upstream notes) is not detected: that frame is converted as BT.709 though
+/// it is BT.2020, and it is un-tone-mapped anyway.
 fn frame_matrix(stream: &MediaStream, graph: &str) -> Option<&'static str> {
     // ponytail: read off the graph just built, as each name above holds
-    // `tonemap`; a flag from every vendor chain would repeat their gates.
-    if graph.contains("tonemap") {
+    // `tonemap` (`scale_vt`'s tone-map holds its colour arguments instead); a
+    // flag from every vendor chain would repeat their gates.
+    if graph.contains("tonemap")
+        || graph.contains(crate::encoding_helper::hw::apple::VT_TONEMAP_ARGS)
+    {
         return Some("bt709");
     }
     match stream.color_space.as_deref()? {
@@ -1023,14 +1063,19 @@ fn frame_matrix(stream: &MediaStream, graph: &str) -> Option<&'static str> {
 ///
 /// The `100 / 30` in the C# is **integer** division, so the step is 3 and the
 /// top of the range is 100, not 100.0 with a 3.33 step. Reproduce the integer.
+/// VideoToolbox's MJPEG encoder keeps `-qscale:v` but reads a JPEG quality
+/// scaled to `QP2LAMBDA` (118), with the integer step `118 / 30` == 3.
 ///
-/// The VideoToolbox and RKMPP arms are not ported; they belong with those
-/// vendors' filter chains, which are out of scope (see the `match` above).
+/// The RKMPP arm is not ported: it belongs with that vendor's filter chain,
+/// which is out of scope (see the `match` above).
 fn mjpeg_quality(video_encoder: &str, qscale: i32) -> (&'static str, i32) {
     let quality = qscale.clamp(1, 31);
     let encoder = video_encoder.to_ascii_lowercase();
     if encoder.contains("vaapi") || encoder.contains("qsv") {
         return ("-global_quality:v", 100 - (quality - 1) * (100 / 30));
+    }
+    if encoder.contains("videotoolbox") {
+        return ("-qscale:v", 118 - (quality - 1) * (118 / 30));
     }
     ("-qscale:v", quality)
 }
@@ -1251,10 +1296,10 @@ struct ExtractionPlan {
     /// `-init_hw_device` nor any environment, so the string does not say.
     hardware: bool,
     /// Whether this width may share its decode with other widths' in one run
-    /// ([`combined_args`]). Not on a VAAPI or QSV chain: every one of them
-    /// scales on the GPU, so the decode would be shared by splitting
-    /// hardware frames, which no Intel or AMD device has verified (the
-    /// module's departures; gl-1237).
+    /// ([`combined_args`]). Not on a VAAPI, QSV or VideoToolbox chain: every
+    /// one of them scales on the GPU, so the decode would be shared by
+    /// splitting hardware frames, which no Intel, AMD or Apple device has
+    /// verified (the module's departures; gl-1237, gl-2195).
     shares_decode: bool,
 }
 
@@ -1499,7 +1544,9 @@ impl<T: Transcoder> TrickplayFrameExtractorImpl<T> {
                 hardware: true,
                 shares_decode: !matches!(
                     options.hardware_acceleration_type,
-                    HardwareAccelerationType::vaapi | HardwareAccelerationType::qsv
+                    HardwareAccelerationType::vaapi
+                        | HardwareAccelerationType::qsv
+                        | HardwareAccelerationType::videotoolbox
                 ),
             };
         }
@@ -3812,15 +3859,21 @@ mod tests {
         assert_eq!(transcoder.recorded().len(), 1);
     }
 
-    /// The extractor of `accel` on Linux, with a hardware decoder for H.264.
+    /// The extractor of `accel`, with a hardware decoder for H.264: on macOS
+    /// for VideoToolbox, on Linux for the others.
     fn accelerated_extractor(
         transcoder: Arc<RecordingTranscoder>,
         accel: HardwareAccelerationType,
     ) -> TrickplayFrameExtractorImpl<RecordingTranscoder> {
+        let platform = if accel == HardwareAccelerationType::videotoolbox {
+            crate::encoding_helper::hw::Platform::MacOs
+        } else {
+            crate::encoding_helper::hw::Platform::Linux
+        };
         let caps = crate::encoding_helper::hw::FfmpegCapabilities::builder()
-            .platform(crate::encoding_helper::hw::Platform::Linux)
-            .encoders(["mjpeg_vaapi", "mjpeg_qsv", "mjpeg"])
-            .hwaccels(["vaapi", "qsv", "cuda"])
+            .platform(platform)
+            .encoders(["mjpeg_vaapi", "mjpeg_qsv", "mjpeg_videotoolbox", "mjpeg"])
+            .hwaccels(["vaapi", "qsv", "cuda", "videotoolbox"])
             .filters(crate::encoder::REQUIRED_FILTERS)
             .all_filter_options(true)
             .vaapi_driver(false, true, false)
@@ -3838,9 +3891,9 @@ mod tests {
             .with_hardware(Arc::new(caps), Arc::new(FixedEncoding(options)))
     }
 
-    /// NVENC widths share one GPU decode; VAAPI and QSV widths keep a run
-    /// each, unchanged, since splitting their hardware frames is not
-    /// verified (the module's departures).
+    /// NVENC widths share one GPU decode; VAAPI, QSV and VideoToolbox widths
+    /// keep a run each, unchanged, since splitting their hardware frames is
+    /// not verified (the module's departures).
     #[rstest::rstest]
     #[case::nvenc(HardwareAccelerationType::nvenc, true, false)]
     #[case::nvenc_software_encoder(HardwareAccelerationType::nvenc, false, false)]
@@ -3848,6 +3901,8 @@ mod tests {
     #[case::vaapi_software_encoder(HardwareAccelerationType::vaapi, false, true)]
     #[case::qsv(HardwareAccelerationType::qsv, true, true)]
     #[case::qsv_software_encoder(HardwareAccelerationType::qsv, false, true)]
+    #[case::videotoolbox(HardwareAccelerationType::videotoolbox, true, true)]
+    #[case::videotoolbox_software_encoder(HardwareAccelerationType::videotoolbox, false, true)]
     #[tokio::test]
     async fn only_software_and_nvenc_widths_share_a_run(
         #[case] accel: HardwareAccelerationType,
@@ -4120,9 +4175,11 @@ mod accelerated_tests {
             assert!(args.contains("-threads 1 "), "{accel:?}: {args}");
         }
 
-        // The four with no ported chain decline, whatever the keyframe gate
-        // says about them -- that predicate is a faithful port, the chain is
-        // the part that does not exist.
+        // The accelerators with no ported chain (AMF, RKMPP, V4L2M2M) decline,
+        // whatever the keyframe gate says about them -- that predicate is a
+        // faithful port, the chain is the part that does not exist.
+        // VideoToolbox's chain is ported; it declines here because these Linux
+        // caps put nothing on its GPU. On macOS it has its own tests below.
         for accel in [
             HardwareAccelerationType::amf,
             HardwareAccelerationType::videotoolbox,
@@ -4171,6 +4228,269 @@ mod accelerated_tests {
         assert_eq!(mjpeg_quality("mjpeg", 99), ("-qscale:v", 31));
         // The match is case-insensitive and substring, as upstream's is.
         assert_eq!(mjpeg_quality("MJPEG_VAAPI", 4), ("-global_quality:v", 91));
+        // VideoToolbox keeps -qscale:v but reads a quality out of 118, with
+        // C#'s integer step 118/30 == 3.
+        assert_eq!(mjpeg_quality("mjpeg_videotoolbox", 1), ("-qscale:v", 118));
+        assert_eq!(mjpeg_quality("mjpeg_videotoolbox", 4), ("-qscale:v", 109));
+        assert_eq!(mjpeg_quality("mjpeg_videotoolbox", 31), ("-qscale:v", 28));
+        assert_eq!(mjpeg_quality("mjpeg_videotoolbox", 0), ("-qscale:v", 118));
+        assert_eq!(mjpeg_quality("MJPEG_VideoToolbox", 99), ("-qscale:v", 28));
+    }
+
+    /// macOS with VideoToolbox's hwaccel, filters and MJPEG encoder, and
+    /// whether ffmpeg accepted `-hwaccel_flags +low_priority` at boot.
+    fn vt_caps(low_priority: bool) -> FfmpegCapabilities {
+        FfmpegCapabilities::builder()
+            .platform(Platform::MacOs)
+            .arm64(true)
+            .encoders(["mjpeg_videotoolbox", "mjpeg"])
+            .hwaccels(["videotoolbox"])
+            .filters(REQUIRED_FILTERS)
+            .all_filter_options(true)
+            .low_priority_hwaccel_flag(low_priority)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build()
+    }
+
+    fn vt_options() -> EncodingOptions {
+        EncodingOptions {
+            hardware_acceleration_type: HardwareAccelerationType::videotoolbox,
+            enable_hardware_encoding: true,
+            hardware_decoding_codecs: vec!["h264".to_owned()],
+            ..EncodingOptions::default()
+        }
+    }
+
+    /// The VideoToolbox arms of `ExtractVideoImagesOnIntervalAccelerated` and
+    /// `ExtractVideoImagesOnIntervalInternal`: the Apple chain, the
+    /// `+low_priority` decode when ffmpeg accepted it (after `-skip_frame
+    /// nokey`, which upstream prepends last), and for `mjpeg_videotoolbox`
+    /// the 118-based quality and `-allow_sw 1`. Hand-derived from the C#.
+    /// A source VideoToolbox does not decode is uploaded for the encoder, and
+    /// still asks for `+low_priority`: upstream reads the configured
+    /// accelerator, not the decoder.
+    #[rstest::rstest]
+    #[case::hardware_encoder(
+        true,
+        true,
+        true,
+        true,
+        "-loglevel error -skip_frame nokey -hwaccel_flags +low_priority -init_hw_device videotoolbox=vt -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -noautorotate -i file:\"/m/v.mkv\" -noautoscale -an -sn -vf \"fps=0.10000000149011612,scale_vt=w=320:h=180\" -threads 1 -c:v mjpeg_videotoolbox -qscale:v 109 -allow_sw 1 -fps_mode passthrough -f image2 \"/tmp/o/%08d.jpg\""
+    )]
+    #[case::without_low_priority(
+        false,
+        true,
+        true,
+        true,
+        "-loglevel error -skip_frame nokey -init_hw_device videotoolbox=vt -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -noautorotate -i file:\"/m/v.mkv\" -noautoscale -an -sn -vf \"fps=0.10000000149011612,scale_vt=w=320:h=180\" -threads 1 -c:v mjpeg_videotoolbox -qscale:v 109 -allow_sw 1 -fps_mode passthrough -f image2 \"/tmp/o/%08d.jpg\""
+    )]
+    #[case::software_encoder(
+        true,
+        false,
+        true,
+        true,
+        "-loglevel error -skip_frame nokey -hwaccel_flags +low_priority -init_hw_device videotoolbox=vt -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -noautorotate -i file:\"/m/v.mkv\" -noautoscale -an -sn -vf \"fps=0.10000000149011612,scale_vt=w=320:h=180,hwdownload,format=nv12\" -threads 1 -c:v mjpeg -qscale:v 4 -fps_mode passthrough -f image2 \"/tmp/o/%08d.jpg\""
+    )]
+    #[case::every_frame(
+        true,
+        true,
+        false,
+        true,
+        "-loglevel error -hwaccel_flags +low_priority -init_hw_device videotoolbox=vt -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -noautorotate -i file:\"/m/v.mkv\" -noautoscale -an -sn -vf \"fps=0.10000000149011612,scale_vt=w=320:h=180\" -threads 1 -c:v mjpeg_videotoolbox -qscale:v 109 -allow_sw 1 -fps_mode passthrough -f image2 \"/tmp/o/%08d.jpg\""
+    )]
+    #[case::software_decoder(
+        true,
+        true,
+        true,
+        false,
+        "-loglevel error -skip_frame nokey -hwaccel_flags +low_priority -init_hw_device videotoolbox=vt -i file:\"/m/v.mkv\" -an -sn -vf \"fps=0.10000000149011612,format=nv12|p010le|videotoolbox_vld,hwupload,scale_vt=w=320:h=180\" -threads 1 -c:v mjpeg_videotoolbox -qscale:v 109 -allow_sw 1 -fps_mode passthrough -f image2 \"/tmp/o/%08d.jpg\""
+    )]
+    fn videotoolbox_trickplay_runs_through_the_apple_chain(
+        #[case] low_priority: bool,
+        #[case] enable_hw_encoding: bool,
+        #[case] keyframe_only: bool,
+        #[case] hardware_decoding: bool,
+        #[case] expected: &str,
+    ) {
+        let stream = stream(1920, 1080, None);
+        let options = EncodingOptions {
+            hardware_decoding_codecs: if hardware_decoding {
+                vec!["h264".to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..vt_options()
+        };
+        let (args, env) = build_accelerated_trickplay_args(
+            &vt_caps(low_priority),
+            &options,
+            &TrickplayJob {
+                enable_hw_encoding,
+                keyframe_only,
+                ..job(&stream, "/tmp/o/%08d.jpg")
+            },
+        )
+        .expect("the Apple chain");
+        assert_eq!(args, expected);
+        assert!(env.is_empty(), "{env:?}");
+    }
+
+    /// An HDR10 source tone-mapped by `scale_vt` is BT.709 when it reaches the
+    /// software encoder, so it is converted from BT.709, not from the BT.2020
+    /// the stream is tagged with.
+    #[test]
+    fn a_videotoolbox_tone_map_is_converted_from_bt709() {
+        let hdr10 = MediaStream {
+            codec: Some("hevc".to_owned()),
+            pixel_format: Some("yuv420p10le".to_owned()),
+            bit_depth: Some(10),
+            color_transfer: Some("smpte2084".to_owned()),
+            color_primaries: Some("bt2020".to_owned()),
+            color_space: Some("bt2020nc".to_owned()),
+            ..stream(1920, 1080, None)
+        };
+        let options = EncodingOptions {
+            enable_video_toolbox_tonemapping: true,
+            enable_decoding_color_depth10_hevc: true,
+            hardware_decoding_codecs: vec!["hevc".to_owned()],
+            ..vt_options()
+        };
+        let (args, _) = build_accelerated_trickplay_args(
+            &vt_caps(true),
+            &options,
+            &TrickplayJob {
+                enable_hw_encoding: false,
+                ..job(&hdr10, "/tmp/o/%08d.jpg")
+            },
+        )
+        .expect("the Apple chain");
+        assert!(
+            args.contains(
+                "-vf \"fps=0.10000000149011612,scale_vt=w=320:h=180:format=nv12:\
+                 color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,\
+                 hwdownload,format=nv12,scale=in_color_matrix=bt709:out_color_matrix=bt601\""
+            ),
+            "{args}"
+        );
+    }
+
+    /// VideoToolbox's MJPEG encoder writes the matrix it is handed, so a
+    /// tagged source's frames are converted to the JPEG's BT.601 on the GPU,
+    /// tone-mapped ones included; an untagged one is left alone, as the
+    /// software path leaves it.
+    #[rstest::rstest]
+    #[case::bt709(
+        Some("bt709"),
+        false,
+        "scale_vt=w=320:h=180,scale_vt=color_matrix=bt470bg\""
+    )]
+    #[case::untagged(None, false, "scale_vt=w=320:h=180\"")]
+    #[case::tone_mapped(
+        Some("bt2020nc"),
+        true,
+        "color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,scale_vt=color_matrix=bt470bg\""
+    )]
+    fn videotoolbox_jpegs_are_converted_to_bt601_on_the_gpu(
+        #[case] color_space: Option<&str>,
+        #[case] hdr10: bool,
+        #[case] graph_end: &str,
+    ) {
+        let mut source = stream(1920, 1080, None);
+        source.color_space = color_space.map(str::to_owned);
+        let mut options = vt_options();
+        if hdr10 {
+            source.codec = Some("hevc".to_owned());
+            source.pixel_format = Some("yuv420p10le".to_owned());
+            source.bit_depth = Some(10);
+            source.color_transfer = Some("smpte2084".to_owned());
+            source.color_primaries = Some("bt2020".to_owned());
+            options.enable_video_toolbox_tonemapping = true;
+            options.enable_decoding_color_depth10_hevc = true;
+            options.hardware_decoding_codecs = vec!["hevc".to_owned()];
+        }
+        let (args, _) = build_accelerated_trickplay_args(
+            &vt_caps(true),
+            &options,
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the Apple chain");
+        assert!(args.contains("-c:v mjpeg_videotoolbox"), "{args}");
+        assert!(args.contains(graph_end), "{args}");
+        assert!(!args.contains("out_color_matrix"), "{args}");
+    }
+
+    /// Without the VideoToolbox filters the chain falls back to software, so
+    /// the frames reach `mjpeg_videotoolbox` in system memory and are
+    /// converted there.
+    #[test]
+    fn videotoolbox_jpegs_from_the_software_chain_are_converted_in_software() {
+        let caps = FfmpegCapabilities::builder()
+            .platform(Platform::MacOs)
+            .arm64(true)
+            .encoders(["mjpeg_videotoolbox", "mjpeg"])
+            .hwaccels(["videotoolbox"])
+            .filters(REQUIRED_FILTERS.into_iter().filter(|f| *f != "scale_vt"))
+            .all_filter_options(true)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build();
+        let mut source = stream(1920, 1080, None);
+        source.color_space = Some("bt709".to_owned());
+        let (args, _) = build_accelerated_trickplay_args(
+            &caps,
+            &vt_options(),
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the software chain behind the VideoToolbox decoder");
+        assert!(!args.contains("scale_vt"), "{args}");
+        assert!(
+            args.contains(",scale=in_color_matrix=bt709:out_color_matrix=bt601\""),
+            "{args}"
+        );
+    }
+
+    /// Interlaced H.264 is not decoded on VideoToolbox, which garbles it: the
+    /// frames are uploaded for the GPU deinterlacer, scaler and encoder.
+    #[test]
+    fn interlaced_h264_is_uploaded_not_decoded_on_videotoolbox() {
+        let mut source = stream(1920, 1080, None);
+        source.is_interlaced = true;
+        let (args, _) = build_accelerated_trickplay_args(
+            &vt_caps(true),
+            &vt_options(),
+            &job(&source, "/tmp/o/%08d.jpg"),
+        )
+        .expect("the Apple chain, for the hardware encoder");
+        assert!(!args.contains("-hwaccel videotoolbox"), "{args}");
+        assert!(
+            args.contains("format=nv12|p010le|videotoolbox_vld,hwupload,yadif_videotoolbox"),
+            "{args}"
+        );
+        assert!(args.contains("-c:v mjpeg_videotoolbox"), "{args}");
+    }
+
+    /// `+low_priority` is VideoToolbox's alone: upstream gates it on the
+    /// configured accelerator, so a VAAPI job never asks for it, whatever
+    /// ffmpeg answered the probe.
+    #[test]
+    fn only_videotoolbox_decodes_at_low_priority() {
+        let caps = FfmpegCapabilities::builder()
+            .platform(Platform::Linux)
+            .encoders(["mjpeg_vaapi", "mjpeg"])
+            .hwaccels(["vaapi"])
+            .filters(REQUIRED_FILTERS)
+            .all_filter_options(true)
+            .vaapi_driver(false, true, false)
+            .low_priority_hwaccel_flag(true)
+            .ffmpeg_version(FfmpegVersion::with_build(7, 0, 1))
+            .build();
+        let (args, _) = build_accelerated_trickplay_args(
+            &caps,
+            &vaapi_options(),
+            &job(&stream(1920, 1080, None), "/tmp/o/%08d.jpg"),
+        )
+        .expect("vaapi chain");
+        assert!(args.contains("-hwaccel vaapi"), "{args}");
+        assert!(!args.contains("low_priority"), "{args}");
     }
 
     #[test]
@@ -4596,6 +4916,17 @@ mod accelerated_tests {
     #[case::vpp_qsv(Some("bt2020nc"), "vpp_qsv=tonemap=1", Some("bt709"))]
     #[case::libplacebo(Some("bt2020nc"), "libplacebo=tonemapping=bt.2390", Some("bt709"))]
     #[case::tonemapx(Some("bt2020nc"), "tonemapx=tonemap=bt2390", Some("bt709"))]
+    #[case::tonemap_videotoolbox(
+        Some("bt2020nc"),
+        "tonemap_videotoolbox=format=nv12:p=bt709:t=bt709:m=bt709",
+        Some("bt709")
+    )]
+    #[case::scale_vt_tonemap(
+        Some("bt2020nc"),
+        "scale_vt=w=320:h=180:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=nv12",
+        Some("bt709")
+    )]
+    #[case::scale_vt(Some("bt2020nc"), "scale_vt=w=320:h=180", Some("bt2020"))]
     fn the_frame_matrix_is_what_the_frames_hold(
         #[case] color_space: Option<&str>,
         #[case] graph: &str,

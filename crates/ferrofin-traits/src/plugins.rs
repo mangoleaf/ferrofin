@@ -122,9 +122,11 @@ pub struct RegisteredPlugin {
     /// The file a runtime-loaded (WASM) plugin was loaded from, whatever its
     /// name; uninstalling the plugin deletes it. `None` for a compiled-in one.
     pub artifact: Option<PathBuf>,
-    /// Adds the members the plugin's configuration type computes from its
-    /// others (C# get-only properties, which `GET /Plugins/{id}/Configuration`
-    /// serializes and a save ignores) to every read of its configuration.
+    /// Changes every read of the plugin's configuration, not what is stored:
+    /// adds the members its configuration type computes from its others (C#
+    /// get-only properties, which `GET /Plugins/{id}/Configuration` serializes
+    /// and a save ignores), or replaces in memory what the plugin's constructor
+    /// replaces (a stored default the plugin has since changed).
     pub config_view: Option<fn(&mut serde_json::Map<String, serde_json::Value>)>,
     /// Removes what the plugin's configuration must never hold from a document
     /// posted to `POST /Plugins/{id}/Configuration`, before it is stored.
@@ -147,6 +149,12 @@ pub struct PluginConfigPage {
     /// The MIME type the page is served with, where its name's extension does
     /// not give it (upstream takes it from the embedded resource's file name).
     pub content_type: Option<&'static str>,
+    /// The label of the page's dashboard link (`PluginPageInfo.DisplayName`);
+    /// `None` or blank labels it with the plugin's name.
+    pub display_name: Option<String>,
+    /// The Material icon of the page's dashboard link
+    /// (`PluginPageInfo.MenuIcon`); `None` leaves jellyfin-web's default.
+    pub menu_icon: Option<String>,
 }
 
 impl RegisteredPlugin {

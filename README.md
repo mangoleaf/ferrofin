@@ -62,11 +62,12 @@ the clients that connect to it, and the server code it ports. Thank you.
   on 22 synthetic libraries before every release; [Export to Jellyfin](#export-to-jellyfin)
   says what it covers and what it does not.
 - **Popular plugins, built in.** Intro Skipper (intros, credits, recaps and previews), LDAP
-  sign-in and Merge Versions are ported from their Jellyfin plugins, and Single Sign-On through
-  OpenID Connect (such as Keycloak, Authentik or Pocket ID; new in v1.6.0) is Ferrofin's
-  own. All ship inside the binary, reviewed like the rest of the code, with nothing to
-  install. Single Sign-On and LDAP stay off until an administrator turns them on, and adoption
-  carries over the Jellyfin settings of Intro Skipper, LDAP-Auth and Merge Versions.
+  sign-in, Merge Versions and JavaScript Injector (your own scripts in the web client) are
+  ported from their Jellyfin plugins, and Single Sign-On through OpenID Connect (such as
+  Keycloak, Authentik or Pocket ID; new in v1.6.0) is Ferrofin's own. All ship inside the
+  binary, reviewed like the rest of the code, with nothing to install. Single Sign-On and LDAP
+  stay off until an administrator turns them on, and adoption carries over the Jellyfin
+  settings of Intro Skipper, LDAP-Auth, Merge Versions and JavaScript Injector.
 - **Every setting on one page.** The Ferrofin Settings page in the dashboard lists every
   setting with its default, its range and what sets it (`config.toml`, an environment variable
   or a flag). Change them there, save to `config.toml` and restart from the same page.
@@ -215,10 +216,10 @@ support for every 10.11.x or 12.x release.
 >    directories too.
 > 3. Copy Jellyfin's `data/jellyfin.db`, `data/playlists/`, `data/collections/`,
 >    `data/trickplay/`, `root/default/`, `metadata/`, the metadata plugins' settings
->    (`plugins/configurations/Jellyfin.Plugin.{Tmdb,Omdb,MusicBrainz,AudioDb,StudioImages}.xml`)
+>    (`plugins/configurations/Jellyfin.Plugin.{Tmdb,Omdb,MusicBrainz,AudioDb,StudioImages,ListenBrainz}.xml`)
 >    and those of the plugins Jellyfin used that Ferrofin has a counterpart of
 >    (`plugins/configurations/LDAP-Auth.xml`, `IntroSkipper.xml` and
->    `Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles}.xml`) to the same
+>    `Jellyfin.Plugin.{MergeVersions,FileTransformation,OpenSubtitles,JavaScriptInjector}.xml`) to the same
 >    relative paths under Ferrofin's data directory, and its XML configuration into
 >    Ferrofin's config directory, **before Ferrofin's first startup**.
 >    [`scripts/migrate-jellyfin.sh`](scripts/migrate-jellyfin.sh) does this for the Debian
@@ -338,12 +339,13 @@ trusting the plugin author with your machine.
 **Ferrofin's model:** third-party code never runs with the server's privileges. There are
 two tiers, and no third:
 
-- **Compiled-in extensions** are Jellyfin plugins ported into this repository, reviewed
-  like any other code and shipped inside the binary. They get full power *because* they
-  went through review. Intro Skipper, File Transformation, Merge Versions and LDAP-Auth are
-  ported today, and two are Ferrofin's own: [Single Sign-On](docs/SINGLE_SIGN_ON.md) through
-  OpenID Connect and the Ferrofin Settings page. They surface through the normal `/Plugins` API:
-  dashboard entries, settings pages, enable/disable.
+- **Compiled-in extensions** are Jellyfin plugins ported into this repository, reviewed like
+  any other code and shipped inside the binary. They get full power *because* they went
+  through review. Intro Skipper, File Transformation, Merge Versions, LDAP-Auth and
+  JavaScript Injector are ported today, and two are Ferrofin's own:
+  [Single Sign-On](docs/SINGLE_SIGN_ON.md) through OpenID Connect and the Ferrofin Settings page.
+  They surface through the normal `/Plugins` API: dashboard entries, settings pages,
+  enable/disable.
 - **Sandboxed WASM plugins** are how code this repository has never seen gets installed:
   drop a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
   repository over HTTPS, checksum-verified) and restart. A WASM plugin runs with **no
@@ -378,14 +380,14 @@ All 412 operations in the vendored Jellyfin 10.11.8 contract are implemented. Wo
 end-to-end: authentication, users and QuickConnect; Single Sign-On (OpenID Connect) and LDAP
 sign-in; library scan with live filesystem watching and the Sonarr/Radarr webhooks; browse and
 query; images; sessions, playstate and remote control; WebSocket push; playlists and
-collections; direct play and live HLS transcoding (NVENC, VAAPI and QSV hardware paths); Live
-TV with M3U and HDHomeRun tuners, XMLTV and Schedules Direct guides, and DVR; SyncPlay; 20
-scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media segments; Intro
-Skipper and Merge Versions; photo and book libraries; backup and restore; adopting a Jellyfin
-database and exporting to Jellyfin.
+collections; direct play and live HLS transcoding (NVENC, VAAPI, QSV and VideoToolbox hardware
+paths); Live TV with M3U and HDHomeRun tuners, XMLTV and Schedules Direct guides, and DVR;
+SyncPlay; 20 scheduled tasks; metrics and tracing; trickplay, chapters, lyrics and media
+segments; Intro Skipper and Merge Versions; photo and book libraries; backup and restore;
+adopting a Jellyfin database and exporting to Jellyfin.
 
 Not implemented, by design: .NET-style native plugin loading (see above), DLNA server
-discovery (SSDP), and the AMF, VideoToolbox, RKMPP and V4L2M2M hardware transcode paths
+discovery (SSDP), and the AMF, RKMPP and V4L2M2M hardware transcode paths
 (unverifiable without the hardware; selecting one falls back to software with a logged
 warning). Remote metadata providers (TMDB, TVDB, MusicBrainz, TheAudioDB, fanart) are on
 by default and gated per library exactly as in Jellyfin, including OMDb. Shared
@@ -469,9 +471,11 @@ Thank you for the consideration.
 `GPL-3.0-only`. Ferrofin follows the `GPL-3.0-only` metadata of the packages it derives from.
 See [`LICENSE`](LICENSE).
 
-The server binary is built with third-party Rust crates and C libraries that keep their own
+The server binary is built with third-party Rust crates and C libraries, and with the
+JavaScript code editor of a plugin settings page (CodeMirror and JSHint), which keep their own
 licenses. Every artifact carries their notices in `THIRD-PARTY-NOTICES.txt`, generated from
-`Cargo.lock` by [`scripts/third-party-notices.sh`](scripts/third-party-notices.sh), beside
+`Cargo.lock` and the hand-kept notices in `about.hbs` by
+[`scripts/third-party-notices.sh`](scripts/third-party-notices.sh), beside
 [`contrib/debian/copyright`](contrib/debian/copyright): in `/usr/share/doc/ferrofin/` in the
 image and the `.deb`, and at the top of a release archive. The binary links libjpeg-turbo, so
 this software is based in part on the work of the Independent JPEG Group.

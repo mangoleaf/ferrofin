@@ -1,6 +1,6 @@
 """checks_paths.py on databases shaped as Jellyfin's tables are, with an export tree beside them."""
 
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import sqlite3
 import sys
@@ -38,12 +38,50 @@ class Stored(unittest.TestCase):
         (self.out / "metadata/library/ab/poster.jpg").write_bytes(b"x")
         (self.media / "movies/a.mkv").write_bytes(b"x")
 
-    def check(self, *rows, sources=("/data",)):
+    def check(self, *rows, sources=("/data",), **layout):
         db = database(self.dir / "jellyfin.db", [
             'CREATE TABLE "BaseItems" ("Path" TEXT)',
             'CREATE TABLE "BaseItemImageInfos" ("Path" TEXT)',
             *(f"INSERT INTO \"{table}\" VALUES ('{path}')" for table, path in rows)])
-        return checks_paths.stored(db, self.out, self.media, list(sources))
+        return checks_paths.stored(db, self.out, self.media, list(sources), **layout)
+
+    def debian(self):
+        """The export put in place for the Debian package, as the gate puts it: its config/, with a profile image,
+        moved out to etc/, which Jellyfin reads at /etc/jellyfin; the rest it reads at /var/lib/jellyfin."""
+        (self.out / "config/users/a/face.png").write_bytes(b"x")
+        (self.out / "config").rename(self.dir / "etc")
+        return {"at": "/var/lib/jellyfin", "config_at": ("/etc/jellyfin", str(self.dir / "etc"))}
+
+    def test_a_debian_export_resolves_in_the_package_s_directories(self):
+        self.assertEqual(self.check(
+            ("BaseItems", "/var/lib/jellyfin/root/default/Movies"), ("BaseItems", "%AppDataPath%/playlists/Mix"),
+            ("BaseItems", "/media/movies/a.mkv"), ("BaseItemImageInfos", "%MetadataPath%/library/ab/poster.jpg"),
+            ("BaseItemImageInfos", "/var/lib/jellyfin/metadata/library/ab/poster.jpg"),
+            ("BaseItemImageInfos", "/etc/jellyfin/users/a/face.png"), **self.debian()), [])
+
+    def test_a_debian_export_s_path_left_under_the_program_data_s_config_or_in_the_image_s_layout_is_unresolved(self):
+        # the configuration moved out, so a path the export did not move with it names nothing, though the file was
+        # there as the export wrote it; nor is the image's /config a directory of the package's
+        self.assertEqual(self.check(("BaseItemImageInfos", "/var/lib/jellyfin/config/users/a/face.png"),
+                                    ("BaseItems", "/config/root/default/Movies"), **self.debian()), [
+            "BaseItems.Path: 1 of 1 path(s) not in the export, first: /config/root/default/Movies",
+            "BaseItemImageInfos.Path: 1 of 1 path(s) not in the export, first: /var/lib/jellyfin/config/users/a/face.png"])
+
+    def test_the_command_line_takes_the_package_s_directories(self):
+        layout = self.debian()
+        db = database(self.dir / "jellyfin.db", ['CREATE TABLE "BaseItems" ("Path" TEXT)',
+                                                 "INSERT INTO \"BaseItems\" VALUES ('/etc/jellyfin/users/a/face.png')"])
+        args = ["stored", "--db", str(db), "--out", str(self.out), "--media", str(self.media),
+                "--at", layout["at"], "--config-at", *layout["config_at"]]
+        with redirect_stdout(io.StringIO()) as out:
+            # a directory Jellyfin reads is not the source's though Ferrofin ran there too: a path under it belongs
+            self.assertEqual(checks_paths.main(args + ["--source", "/etc/jellyfin/"]), 0)
+        self.assertEqual(out.getvalue(), "")
+        database(db, ["INSERT INTO \"BaseItems\" VALUES ('/var/lib/jellyfin/config/users/a/face.png')"])
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(checks_paths.main(args), 1)
+        self.assertEqual(out.getvalue(), "BaseItems.Path: 1 of 2 path(s) not in the export, first: "
+                                         "/var/lib/jellyfin/config/users/a/face.png\n")
 
     def test_paths_in_the_layout_tokens_and_media_resolve(self):
         self.assertEqual(self.check(
@@ -128,6 +166,9 @@ class Stored(unittest.TestCase):
         ran = [("/var/lib/ferrofin", str(self.dir / "copy")), ("/etc/ferrofin", str(self.dir / "etc"))]
         self.assertEqual(checks_paths.source_forms("/config/config/users/x", ran),
                          {"/config/config/users/x", "/var/lib/ferrofin/config/users/x", "/etc/ferrofin/users/x"})
+        # returned to the Debian package's layout: its configuration directory, not the program data's config/
+        self.assertEqual(checks_paths.source_forms("/etc/jellyfin/users/x", ran, ("/var/lib/jellyfin", "/etc/jellyfin")),
+                         {"/etc/jellyfin/users/x", "/etc/ferrofin/users/x"})
 
     def test_before_needs_the_directories_that_place_the_source_s_paths(self):
         with self.assertRaises(SystemExit) as refused, redirect_stderr(io.StringIO()) as err:

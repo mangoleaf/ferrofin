@@ -40,7 +40,11 @@ async fn provider(
             return Json(json!({"token":"fixture","data":{"token":"fixture"}})).into_response();
         }
         "/download" => {
-            return Json(json!({"link":format!("{origin}/subtitle-file")})).into_response();
+            // The API always says how many downloads are left; without the
+            // count the provider takes the quota as spent, and its token,
+            // reused for 23 hours, would end the automated searches.
+            return Json(json!({"link":format!("{origin}/subtitle-file"),"remaining":99}))
+                .into_response();
         }
         "/subtitle-file" => {
             return (
@@ -1958,7 +1962,7 @@ async fn verify_automatic_subtitle_constraints(
 ) {
     let original = options.clone();
     api.post(
-        "/Plugins/4a3f8e216c944d17a2b80f5e9c3d7a10/Configuration",
+        "/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
         &json!({"Username":"fixture","Password":"fixture"}),
     )
     .await;
@@ -2064,6 +2068,29 @@ async fn verify_automatic_subtitle_constraints(
             .unwrap();
         assert_eq!(response.status(), expected, "{path}");
     }
+
+    // The login is reused, until a save of the plugin's settings (the same
+    // account's too) drops it (`ConfigurationChanged`, gl-2106).
+    let logins = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|uri| *uri == "/login")
+            .count()
+    };
+    let before = logins();
+    api.get(&format!("/Items/{id}/RemoteSearch/Subtitles/eng"))
+        .await;
+    assert_eq!(logins(), before, "the login is reused");
+    api.post(
+        "/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
+        &json!({"Username":"fixture","Password":"fixture"}),
+    )
+    .await;
+    api.get(&format!("/Items/{id}/RemoteSearch/Subtitles/eng"))
+        .await;
+    assert_eq!(logins(), before + 1, "a save of the settings logs in again");
 
     for (language, flag) in [
         ("fra", "SkipSubtitlesIfAudioTrackMatches"),

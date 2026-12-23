@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Generate crates/ferrofin-api/src/query/{non_nullable,required,body}.json.
 
-For every upstream API action, list the query parameters that refuse an empty
-value: a NON-nullable value type (`bool enableTotalRecordCount = true`, `int
-limit = 20`), anything `[Required]`, and a non-nullable `string` (nullable
-reference types are on upstream, so MVC treats it as implicitly required). ASP.NET's `SimpleTypeModelBinder` binds an empty or
-whitespace value to null and `CheckModel` then rejects it for exactly these
-parameters ("The value '' is invalid.", 400); a nullable parameter (`bool?
-isFavorite`) just binds null. The OpenAPI document cannot tell the two apart
+For every upstream API action, list the query parameters whose C# type is a
+NON-nullable value type (`bool enableTotalRecordCount = true`, `int limit =
+20`, `Guid itemId`, an enum), `[Required]` or not. ASP.NET's
+`SimpleTypeModelBinder` binds an empty or whitespace value to null and
+`CheckModel` then rejects it for exactly these parameters ("The value '' is
+invalid.", 400); a nullable parameter (`bool? isFavorite`) or a reference type
+(`string`) just binds null. The OpenAPI document cannot tell the two apart
 (`bool? enableImages = true` also carries `default: true`), so the C# action
 signatures are the source.
 
-`required.json` lists the subset that must also be PRESENT: `[Required]`, or a
-non-nullable `string` without a default (MVC's implicit `[Required]` under
-nullable reference types). Absent, `CheckModel` answers "The X field is
-required." (400); an absent non-nullable value type binds its default.
+`required.json` lists the parameters `[Required]` refuses when absent or bound
+to null: `[Required]`, or a non-nullable `string` without a default (MVC's
+implicit `[Required]` under nullable reference types). Absent, or a blank
+value of a type not in the first table (`[Required] string searchTerm`),
+validation answers "The X field is required." (400); an absent non-nullable
+value type binds its default.
 
 `body.json` names each action's `[FromBody]` parameter. When its body fails to
 bind, ASP.NET files a second entry beside the complaint, keyed by the C#
@@ -27,10 +29,13 @@ in a project without `<Nullable>enable</Nullable>` (not implicitly required),
 or any on a controller without `[ApiController]`, whose invalid model reaches
 the action instead of a 400.
 
-The body table also covers the plugins Ferrofin ports, read from each plugin's
-checkout beside the Jellyfin one at the revision ported (the
-`crates/ferrofin-extensions/build.rs` pins; OpenSubtitles is plugin v25). Only
-their body rows are written: the query tables are Jellyfin's alone.
+The tables also cover the plugins Ferrofin ports, read from each plugin's
+checkout beside the Jellyfin one at the revisions ported (the
+`crates/ferrofin-extensions/build.rs` pins, after any older revision whose
+removed routes Ferrofin still serves; OpenSubtitles is plugin v25), with the
+plugin's own enums and nullable context. A controller without
+`[ApiController]` has no query rows either: its invalid model reaches the
+action.
 
 Routes come from each action's own attributes — the controller's `[Route]`
 plus every `[HttpGet|Head|Post|Put|Delete|Patch("…")]`, aliases (`Name = …`)
@@ -61,14 +66,18 @@ def pin(name):
     return re.search(rf'{name}_REV: &str = "(\w+)"', BUILD_RS).group(1)
 
 
-# (checkout beside the Jellyfin one, revision, controllers, project file).
+# (checkout beside the Jellyfin one, revisions (later wins), controllers,
+# project file). Intro Skipper's `db09359` (the port before 12.0) adds the
+# routes 12.0 removed that Ferrofin still serves (`POST /Episode/{Id}/Timestamps`,
+# `POST /Intros/DisabledEpisodes/Update`).
 PLUGINS = [
-    ("intro-skipper", pin("INTRO_SKIPPER"), "IntroSkipper/Controllers", "IntroSkipper/IntroSkipper.csproj"),
-    ("jellyfin-plugin-file-transformation", pin("FILE_TRANSFORMATION"),
+    ("intro-skipper", ["db09359a520dc91cf51336e508634513d1800fa8", pin("INTRO_SKIPPER")],
+     "IntroSkipper/Controllers", "IntroSkipper/IntroSkipper.csproj"),
+    ("jellyfin-plugin-file-transformation", [pin("FILE_TRANSFORMATION")],
      "src/Jellyfin.Plugin.FileTransformation/Controller",
      "src/Jellyfin.Plugin.FileTransformation/Jellyfin.Plugin.FileTransformation.csproj"),
-    ("jellyfin-plugin-ldapauth", pin("LDAP_AUTH"), "LDAP-Auth/Api", "LDAP-Auth/LDAP-Auth.csproj"),
-    ("jellyfin-plugin-opensubtitles", "v25", "Jellyfin.Plugin.OpenSubtitles/API",
+    ("jellyfin-plugin-ldapauth", [pin("LDAP_AUTH")], "LDAP-Auth/Api", "LDAP-Auth/LDAP-Auth.csproj"),
+    ("jellyfin-plugin-opensubtitles", ["v25"], "Jellyfin.Plugin.OpenSubtitles/API",
      "Jellyfin.Plugin.OpenSubtitles/Jellyfin.Plugin.OpenSubtitles.csproj"),
 ]
 VALUE_TYPES = {
@@ -85,7 +94,11 @@ def git(repo, *args):
 
 def enum_names(repo, tag):
     """Every C# enum declared at `tag` (they are value types too)."""
-    out = git(repo, "grep", "-h", "-o", "-E", r"public enum [A-Za-z0-9_]+", tag, "--", "*.cs")
+    found = subprocess.run(["git", "-C", repo, "grep", "-h", "-o", "-E", r"public enum [A-Za-z0-9_]+",
+                            tag, "--", "*.cs"], capture_output=True, text=True)
+    if found.returncode > 1:  # 1 is "no enum"
+        sys.exit(f"git grep in {repo} at {tag}: {found.stderr}")
+    out = found.stdout
     return {line.split()[-1] for line in out.splitlines()}
 
 
@@ -106,8 +119,9 @@ def split_params(params):
     return out
 
 
-def non_nullable(params, enums):
-    """(names refusing an empty value, names that must be present)."""
+def non_nullable(params, enums, nullable=True):
+    """(non-nullable value-type names, names `[Required]` refuses null for).
+    `nullable`: the project has nullable reference types on."""
     names, present = [], []
     for param in split_params(params):
         param = " ".join(param.split())
@@ -124,18 +138,18 @@ def non_nullable(params, enums):
         ty, name = parts[-2], parts[-1]
         if ty.endswith("[]") or "<" in ty:
             continue
-        # `[Required]` makes any type refuse an empty value; with nullable
-        # reference types on (`<Nullable>enable</Nullable>`), so does a
-        # non-nullable `string` (MVC's implicit required).
+        # `[Required]` refuses null, and so, with nullable reference types on
+        # (`<Nullable>enable</Nullable>`), does a non-nullable `string`
+        # without a default (MVC's implicit required).
         required = re.search(r"\bRequired\b", lead) is not None
         nonnull_value = not ty.endswith("?") and (ty in VALUE_TYPES or ty in enums)
-        nonnull_string = ty == "string"
-        if not (required or nonnull_value or nonnull_string):
-            continue
+        nonnull_string = nullable and ty == "string"
         override = re.search(r'FromQuery\s*\(\s*Name\s*=\s*"([^"]+)"', lead)
-        names.append(override.group(1) if override else name)
+        member = override.group(1) if override else name
+        if nonnull_value:
+            names.append(member)
         if required or (nonnull_string and not has_default):
-            present.append(names[-1])
+            present.append(member)
     return names, present
 
 
@@ -210,7 +224,8 @@ def actions(repo, tag, enums, controllers="Jellyfin.Api/Controllers", nullable=T
             if not routes:
                 continue
             params = text[start:i - 1]
-            names = (*non_nullable(params, enums), body_parameter(params, nullable, api_controller))
+            query = non_nullable(params, enums, nullable) if api_controller else ([], [])
+            names = (*query, body_parameter(params, nullable, api_controller))
             for route in routes:
                 table[route] = names
     return table
@@ -232,17 +247,24 @@ def main():
         if shape in shapes and (sorted(shapes[shape][0]), sorted(shapes[shape][1]), shapes[shape][2]) != (sorted(n[0]), sorted(n[1]), n[2]):
             sys.exit(f"routes collide on shape {shape}: {shapes[shape]} vs {n}")
         shapes[shape] = n
-    for name, rev, controllers, project in PLUGINS:
+    for name, revs, controllers, project in PLUGINS:
         plugin = str(Path(repo).parent / name)
-        git(plugin, "cat-file", "-e", f"{rev}:{project}")  # a wrong path must not read as "not nullable"
-        nullable = subprocess.run(
-            ["git", "-C", plugin, "grep", "-q", "<Nullable>enable</Nullable>", rev, "--", project,
-             "Directory.Build.props"]).returncode == 0
-        for (m, p), n in actions(plugin, rev, set(), controllers, nullable).items():
+        routes = {}
+        for rev in revs:
+            git(plugin, "cat-file", "-e", f"{rev}:{project}")  # a wrong path must not read as "not nullable"
+            nullable = subprocess.run(
+                ["git", "-C", plugin, "grep", "-q", "<Nullable>enable</Nullable>", rev, "--", project,
+                 "Directory.Build.props"]).returncode == 0
+            routes.update(actions(plugin, rev, enum_names(plugin, rev), controllers, nullable))
+        for (m, p), n in routes.items():
             shape = (m, "/".join("{}" if "{" in s else s.lower() for s in p.split("/")))
             if shape in shapes:
                 sys.exit(f"{name} route {m} {p} collides on shape {shape}")
             shapes[shape] = n
+            if n[0]:
+                table[f"{m} {p}"] = sorted(set(n[0]), key=str.lower)
+            if n[1]:
+                required[f"{m} {p}"] = sorted(set(n[1]), key=str.lower)
             if n[2] is not None:
                 body[f"{m} {p}"] = n[2]
     OUT.write_text(json.dumps(dict(sorted(table.items())), indent=1) + "\n")

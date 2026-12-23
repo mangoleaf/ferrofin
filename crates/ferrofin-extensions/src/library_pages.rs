@@ -123,6 +123,13 @@ pub(crate) mod tests {
         async fn visible_library_ids(&self, user: &UserEntity) -> Result<Vec<Uuid>, ServiceError> {
             self.0.visible_library_ids(user).await
         }
+        async fn search_provider_candidates(
+            &self,
+            query: &ferrofin_traits::library::SearchProviderQuery,
+            user: Option<&UserEntity>,
+        ) -> Result<Vec<ferrofin_traits::library::SearchResult>, ServiceError> {
+            self.0.search_provider_candidates(query, user).await
+        }
         async fn locked_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
             self.0.locked_item_ids().await
         }

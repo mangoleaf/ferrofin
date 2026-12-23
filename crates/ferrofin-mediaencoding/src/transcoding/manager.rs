@@ -43,6 +43,17 @@ pub const WAIT_FOR_FILE_TIMEOUT_MS: u64 = 180_000;
 /// in `StartFfMpeg` / `GetSegmentResult`, which poll unconditionally.
 pub const SEGMENT_READY_POLL_INTERVAL_MS: u64 = 100;
 
+/// How long `start_ffmpeg` waits, once a progressive video transcode's output
+/// exists and while ffmpeg is still running, before it answers
+/// (`StartFfMpeg`'s `Task.Delay(1000)`): ffmpeg gets a head start on the
+/// stream, and one that exits non-zero meanwhile fails this start, so the
+/// request gets an error response.
+const PROGRESSIVE_START_DELAY: Duration = Duration::from_secs(1);
+
+/// The further wait after [`PROGRESSIVE_START_DELAY`] when the source is read
+/// at its native frame rate (`StartFfMpeg`'s `Task.Delay(1500)`).
+const PROGRESSIVE_NATIVE_FRAMERATE_DELAY: Duration = Duration::from_millis(1500);
+
 /// The inputs to [`TranscodeManagerImpl::start_ffmpeg`].
 ///
 /// Bundles the `StartFfMpeg` arguments (`outputPath`, `commandLineArguments`,
@@ -1532,7 +1543,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
     }
 
-    /// Performs the progressive-video buffer waits before controller enrollment.
+    /// Performs the progressive-video buffer waits before controller enrollment:
+    /// [`PROGRESSIVE_START_DELAY`], then [`PROGRESSIVE_NATIVE_FRAMERATE_DELAY`].
     async fn wait_for_progressive_buffer(
         &self,
         handle: &TranscodingJobHandle,
@@ -1542,11 +1554,11 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             && state.transcoding_type == TranscodingJobType::Progressive
             && self.with_running(handle, |running| running.child.has_exited()) == Some(false)
         {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(PROGRESSIVE_START_DELAY).await;
             if state.media_source.read_at_native_framerate
                 && self.with_running(handle, |running| running.child.has_exited()) == Some(false)
             {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tokio::time::sleep(PROGRESSIVE_NATIVE_FRAMERATE_DELAY).await;
             }
         }
     }

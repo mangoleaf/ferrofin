@@ -35,6 +35,9 @@ async-trait.workspace = true
 futures-util.workspace = true
 indexmap.workspace = true
 reqwest.workspace = true
+# The answers OpenSubtitles' rate limiter gives without sending
+# (`opensubtitles/client_side_rate_limiter.rs`).
+http.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

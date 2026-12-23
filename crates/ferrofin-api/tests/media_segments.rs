@@ -370,7 +370,7 @@ async fn media_segments_returns_query_result() {
     assert_eq!(v["Items"][0]["Type"], "Intro");
 }
 
-/// An Intro Skipper whose `SkipFirstEpisode` hides every item's intros,
+/// An Intro Skipper whose `FirstEpisodeIntroMode` hides every item's intros,
 /// counting how often it is asked.
 #[derive(Default)]
 struct HidesIntros(std::sync::atomic::AtomicUsize);
@@ -439,8 +439,8 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for HidesIntros {
     fn is_running(&self) -> bool {
         false
     }
-    async fn rescan(&self, _season_id: Uuid) -> Result<bool, ServiceError> {
-        Ok(false)
+    async fn rescan(&self, _season_id: Uuid) -> Result<(), ServiceError> {
+        Ok(())
     }
     async fn erase_cache(
         &self,
@@ -451,24 +451,12 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for HidesIntros {
     }
     async fn clear_excluded(
         &self,
+        _erase_tombstones: bool,
     ) -> Result<ferrofin_traits::intro_skipper::ExcludedClear, ServiceError> {
         Ok(ferrofin_traits::intro_skipper::ExcludedClear::default())
     }
     async fn items_changed(&self, _added: &[Uuid], _updated: &[Uuid], _removed: &[Uuid]) {}
-    async fn task_completed(&self, _key: &str, _completed: bool) {}
     async fn plugin_configuration_changed(&self, _plugin_id: Uuid) {}
-    async fn support_bundle(&self) -> String {
-        String::new()
-    }
-    fn operating_system(&self) -> String {
-        String::new()
-    }
-    async fn create_or_replace_segment(
-        &self,
-        _segment: &MediaSegmentDto,
-    ) -> Result<(), ServiceError> {
-        Ok(())
-    }
     async fn hides_intros(&self, _item_id: Uuid) -> bool {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         true

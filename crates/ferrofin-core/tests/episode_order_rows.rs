@@ -1,6 +1,7 @@
-//! The series episode listing's narrow read (gl-1259): `get_episode_order_rows`
-//! returns `get_item_list`'s rows in its order with only the columns the
-//! season filter and the aired-order sort read, under the same plan.
+//! A series' episode and season listings' reads. The episode listing's narrow
+//! read (gl-1259): `get_episode_order_rows` returns `get_item_list`'s rows in its
+//! order with only the columns the season filter and the two sorts read, under the
+//! same plan. The season listing's `IsSpecialSeason` (gl-2212).
 
 use std::sync::Arc;
 
@@ -43,8 +44,8 @@ fn series_query() -> InternalItemsQuery {
     }
 }
 
-async fn plan_of(db: &Database, shape: QueryShape) -> Vec<String> {
-    let mut builder = build_query(&series_query(), shape);
+async fn plan_of(db: &Database, filter: &InternalItemsQuery, shape: QueryShape) -> Vec<String> {
+    let mut builder = build_query(filter, shape);
     let mut query = builder.build();
     let args = query.take_arguments().expect("arguments").expect("binds");
     let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
@@ -121,6 +122,8 @@ async fn the_narrow_read_keeps_the_rows_order_and_order_columns() {
             parent_index_number: full.parent_index_number,
             premiere_date: full.premiere_date,
             presentation_unique_key: full.presentation_unique_key.clone(),
+            // Season 0's `SortName` sort (gl-2212).
+            sort_name: full.sort_name.clone(),
             // `Data` only where it names an `Airs*` member.
             data: full.data.clone().filter(|data| data.contains("\"Airs")),
             ..BaseItemEntity::default()
@@ -136,7 +139,69 @@ async fn the_narrow_read_keeps_the_rows_order_and_order_columns() {
 
     // The projection changes no access path.
     assert_eq!(
-        plan_of(&db, QueryShape::EpisodeOrder).await,
-        plan_of(&db, QueryShape::FullRows).await
+        plan_of(&db, &series_query(), QueryShape::EpisodeOrder).await,
+        plan_of(&db, &series_query(), QueryShape::FullRows).await
     );
+}
+
+/// The names of the seasons [`seasons_query`] lists, in its order.
+async fn listed_seasons(db: &Database, is_special_season: Option<bool>) -> Vec<String> {
+    FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()))
+        .get_item_list(&seasons_query(is_special_season))
+        .await
+        .expect("seasons")
+        .into_iter()
+        .map(|row| row.name.unwrap_or_default())
+        .collect()
+}
+
+/// The series' seasons query, as `GET /Shows/{id}/Seasons` runs it.
+fn seasons_query(is_special_season: Option<bool>) -> InternalItemsQuery {
+    InternalItemsQuery {
+        series_presentation_unique_key: Some(KEY.to_owned()),
+        include_item_types: vec![BaseItemKind::Season],
+        order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+        is_special_season,
+        ..InternalItemsQuery::default()
+    }
+}
+
+/// `IsSpecialSeason`: `true` lists season 0 alone; `false` every other season,
+/// one with no number among them, as EF Core keeps C#'s null semantics for
+/// `IndexNumber != 0` (12.4 lists an unnumbered "Bonus Season"). The term
+/// changes no access path.
+#[tokio::test]
+async fn is_special_season_false_keeps_a_season_with_no_number() {
+    let db = Database::connect_in_memory().await.expect("connect");
+    db.run_migrations().await.expect("migrate");
+    let season = |id: u128, name: &str, number: Option<i64>| BaseItemEntity {
+        index_number: number,
+        presentation_unique_key: Some(format!("{KEY}-{id}")),
+        is_folder: true,
+        ..row(Uuid::from_u128(id), BaseItemKind::Season, name)
+    };
+    FerrofinItemPersistenceService::new(db.clone())
+        .save_items(&[
+            season(0x5A0, "Specials", Some(0)),
+            season(0x5A1, "Season 1", Some(1)),
+            season(0x5AB, "Bonus Season", None),
+        ])
+        .await
+        .expect("save");
+
+    assert_eq!(
+        listed_seasons(&db, None).await,
+        ["Bonus Season", "Season 1", "Specials"]
+    );
+    assert_eq!(listed_seasons(&db, Some(true)).await, ["Specials"]);
+    assert_eq!(
+        listed_seasons(&db, Some(false)).await,
+        ["Bonus Season", "Season 1"]
+    );
+
+    let unfiltered = plan_of(&db, &seasons_query(None), QueryShape::FullRows).await;
+    for special in [false, true] {
+        let plan = plan_of(&db, &seasons_query(Some(special)), QueryShape::FullRows).await;
+        assert_eq!(plan, unfiltered, "IsSpecialSeason {special}");
+    }
 }

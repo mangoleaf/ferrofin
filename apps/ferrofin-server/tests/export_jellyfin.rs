@@ -928,6 +928,156 @@ async fn export_jellyfin_rewrites_from_where_the_server_ran() {
     assert_eq!(paths, ["/config/root", "/config/root/default/Collections"]);
 }
 
+/// `--layout debian` writes the layout of Jellyfin's Debian package
+/// (gl-1900), with the configuration in the data directory and kept apart
+/// (`/etc/ferrofin`-style): every path stored under the source's directories,
+/// in the five path columns and in an item's `Data`, names `/var/lib/jellyfin`
+/// or `/etc/jellyfin` and resolves in the output or its `config`, where the
+/// configuration is; the export prints the two moves and the `chown`.
+#[tokio::test]
+async fn export_jellyfin_writes_the_debian_layout() {
+    for apart in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, config) = debian_source(scratch.path(), apart).await;
+        let out = scratch.path().join("out");
+        let mut command = command(&source, &out, Some(free_port()));
+        command.arg("--layout").arg("debian");
+        if apart {
+            command.env("FERROFIN_CONFIG_DIR", &config);
+        }
+
+        let run = command.output().unwrap();
+
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success(),
+            "{}\n{stdout}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let target = std::fs::canonicalize(&out).unwrap();
+        for printed in [
+            "It is in the layout of Jellyfin's Debian package, with program data at /var/lib/jellyfin and the configuration at /etc/jellyfin: 10 stored paths were rewritten onto them".to_owned(),
+            format!(
+                "To put it in place, move {}/config to /etc/jellyfin, then {} to /var/lib/jellyfin, and give both to the jellyfin user: chown -R jellyfin:jellyfin /etc/jellyfin /var/lib/jellyfin\n",
+                target.display(),
+                target.display()
+            ),
+        ] {
+            assert!(stdout.contains(&printed), "{printed}\n{stdout}");
+        }
+        assert!(out.join("config/system.xml").exists(), "apart: {apart}");
+        let stored = stored_paths(&out).await;
+        for path in [
+            "/etc/jellyfin/users/a/profile.png",
+            "/var/lib/jellyfin/metadata/library/ab/ab12/chapters/1.jpg",
+            "/var/lib/jellyfin/root/default/Movies",
+        ] {
+            assert!(stored.iter().any(|p| p == path), "{path}: {stored:?}");
+        }
+        for path in &stored {
+            let resolved = if let Some(inside) = path.strip_prefix("/var/lib/jellyfin/") {
+                out.join(inside)
+            } else if let Some(inside) = path.strip_prefix("/etc/jellyfin/") {
+                out.join("config").join(inside)
+            } else {
+                assert!(
+                    path.starts_with("%MetadataPath%/") || path.starts_with("/media/"),
+                    "{path}"
+                );
+                continue;
+            };
+            assert!(resolved.exists(), "{path} resolves in the output");
+        }
+    }
+}
+
+/// [`source`] with its configuration in the data directory or, `apart`, at
+/// `etc/ferrofin` beside it, and a path under its directories stored in each
+/// of the five path columns and in items' `Data`, each file there:
+/// `(source, configuration directory)`.
+async fn debian_source(scratch: &Path, apart: bool) -> (PathBuf, PathBuf) {
+    let source = source(scratch).await;
+    let config = if apart {
+        let etc = scratch.join("etc/ferrofin");
+        std::fs::create_dir_all(etc.parent().unwrap()).unwrap();
+        std::fs::rename(source.join("config"), &etc).unwrap();
+        etc
+    } else {
+        source.join("config")
+    };
+    let profile = config.join("users/a/profile.png");
+    let item = source.join("metadata/library/ab/ab12");
+    let (chapter, subtitle) = (item.join("chapters/1.jpg"), item.join("a.srt"));
+    for file in [&profile, &chapter, &subtitle] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"bytes").unwrap();
+    }
+    let (data, poster) = (source.display(), item.join("poster.jpg"));
+    let statements = [
+        r#"CREATE TABLE "BaseItems" ("Type" TEXT NOT NULL, "Path" TEXT, "Data" TEXT)"#.to_owned(),
+        r#"CREATE TABLE "BaseItemImageInfos" ("Path" TEXT NOT NULL)"#.to_owned(),
+        r#"CREATE TABLE "Chapters" ("ImagePath" TEXT)"#.to_owned(),
+        r#"CREATE TABLE "MediaStreamInfos" ("Path" TEXT)"#.to_owned(),
+        r#"CREATE TABLE "ImageInfos" ("Path" TEXT)"#.to_owned(),
+        format!(
+            r#"INSERT INTO "BaseItems" VALUES
+               ('MediaBrowser.Controller.Entities.AggregateFolder', '{data}/root',
+                '{{"PhysicalLocationsList":["{data}/root","/media/movies"]}}'),
+               ('MediaBrowser.Controller.Entities.UserRootFolder', '{data}/root/default', NULL),
+               ('MediaBrowser.Controller.Entities.CollectionFolder', '{data}/root/default/Movies',
+                '{{"PhysicalLocationsList":["{data}/root/default/Movies","/media/movies"]}}'),
+               ('MediaBrowser.Controller.Entities.Person', '%MetadataPath%/People/A', NULL),
+               ('MediaBrowser.Controller.Entities.Movies.Movie', '/media/movies/a.mkv',
+                '{{"SubtitleFiles":["{}"]}}')"#,
+            subtitle.display()
+        ),
+        format!(
+            r#"INSERT INTO "BaseItemImageInfos" VALUES ('{}')"#,
+            poster.display()
+        ),
+        format!(r#"INSERT INTO "Chapters" VALUES ('{}')"#, chapter.display()),
+        format!(
+            r#"INSERT INTO "MediaStreamInfos" VALUES ('{}')"#,
+            subtitle.display()
+        ),
+        format!(
+            r#"INSERT INTO "ImageInfos" VALUES ('{}')"#,
+            profile.display()
+        ),
+    ];
+    alter(
+        &source,
+        &statements.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+    (source, config)
+}
+
+/// Every path the exported database under `out` stores in the five path
+/// columns, and every string value of an item's `Data`.
+async fn stored_paths(out: &Path) -> Vec<String> {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(out.join("data/jellyfin.db"))
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
+    let stored = sqlx::query_scalar(
+        r#"SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
+           UNION ALL SELECT "Path" FROM "BaseItemImageInfos"
+           UNION ALL SELECT "ImagePath" FROM "Chapters"
+           UNION ALL SELECT "Path" FROM "MediaStreamInfos"
+           UNION ALL SELECT "Path" FROM "ImageInfos"
+           UNION ALL SELECT j.value FROM "BaseItems", json_tree("Data") AS j
+                     WHERE "Data" IS NOT NULL AND j.type = 'text'"#,
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+    stored
+}
+
 /// Runs `statements` on `source`'s database, with foreign keys off so a test
 /// can break them.
 async fn alter(source: &Path, statements: &[&str]) {

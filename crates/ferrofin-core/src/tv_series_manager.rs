@@ -133,8 +133,8 @@ impl FerrofinTvSeriesManager {
     /// These are the 3–7 library rows, never the library's folders at large:
     /// the keys statement's `TopParentId IN (…)` is evaluated per candidate
     /// row, and asking for every folder (seasons, albums, artists — 1,975 on
-    /// the bench fixture) against the retired `CROSS JOIN` shape made that
-    /// 10 M index probes and a 1.4 s home screen. The service maps each
+    /// the bench fixture) against a `CROSS JOIN` shape without today's `+`
+    /// made that 10 M index probes and a 1.4 s home screen. The service maps each
     /// collection folder to its physical folders, and a view (a grouped view
     /// an explicit `parentId` names) to the libraries behind it, as
     /// `LibraryManager.GetNextUpSeriesKeys` does.

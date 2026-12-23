@@ -16,6 +16,9 @@ ARG WEB_IMAGE=web-build
 ARG RUNTIME_IMAGE=runtime-build
 
 # ── jellyfin-web, built from source (skipped when CI passes WEB_IMAGE) ──
+# When this moves, re-check the logo files the JavaScript Injector replaces against
+# the new build's /web listing (crates/ferrofin-extensions/src/javascript_injector/logo.rs):
+# a renamed file is no longer replaced, with no error.
 ARG JELLYFIN_WEB_VERSION=12.4
 FROM node:24-trixie AS web-source
 ARG JELLYFIN_WEB_VERSION

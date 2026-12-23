@@ -4,7 +4,8 @@
 //!
 //! The counterparts are the six metadata plugins Jellyfin builds in, which
 //! read their files at once, and LDAP-Auth, Intro Skipper, Merge Versions,
-//! File Transformation and OpenSubtitles, which read theirs once installed.
+//! File Transformation, OpenSubtitles and JavaScript Injector, which read
+//! theirs once installed.
 //! Each one's members are its `PluginConfiguration`'s, at the release
 //! `docs/PLUGINS_UPSTREAM.md` pins (the bundled six: `UPSTREAM_TAG`).
 //!
@@ -24,6 +25,8 @@ use anyhow::Context as _;
 use ferrofin_core::config_export::{
     ConfigExport, PLUGIN_CONFIGURATIONS, PluginDocument, export_plugin,
 };
+use ferrofin_core::plugin_config_adoption::AdoptedDocument;
+use ferrofin_core::plugin_manager::round_stored_fractions;
 use ferrofin_db::export::{IdentityLink, PathRewrite};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -101,20 +104,24 @@ const LDAP_AUTH: &[&str] = &[
 const LDAP_HOST_PATHS: [&str; 3] = ["LdapClientCertPath", "LdapClientKeyPath", "LdapRootCaPath"];
 
 /// `IntroSkipper/Configuration/PluginConfiguration.cs` of `intro-skipper`
-/// `db09359`, without the `[XmlIgnore]` `FileTransformationPluginEnabled`.
+/// `e29a760` (`12.0`), in its order, without the `[XmlIgnore]`
+/// `FileTransformationPluginEnabled`; the settings `12.0` removed
+/// (`ferrofin_extensions::intro_skipper::REMOVED_SETTINGS`) are not written.
 const INTRO_SKIPPER: &[&str] = &[
-    "ExcludeSeries",
     "SeriesExclusions",
     "MovieExclusions",
     "PathExclusions",
     "AutoDetectIntros",
+    "KeepExistingAnalysis",
     "ReanalyzeSettledSeasons",
+    "UseSettledSeasonChromaprintConsensus",
+    "SettledSeasonChromaprintConsensusEpisodes",
     "SettledSeasonDelayHours",
     "AnalyzeSeasonZero",
     "PreferChromaprint",
-    "CacheFingerprints",
+    "EnhanceChapterCredits",
     "CacheCompressionLevel",
-    "UseAlternativeBlackFrameAnalyzer",
+    "UseLegacyBlackFrameAnalyzer",
     "RefineCreditsBoundary",
     "DetectNonBlackCredits",
     "UpdateMediaSegments",
@@ -127,20 +134,27 @@ const INTRO_SKIPPER: &[&str] = &[
     "AnalysisLengthLimit",
     "FullLengthChapters",
     "EnableSponsorBlockChapterDetection",
+    "UseEmbeddedChaptersForAnalysis",
+    "FirstEpisodeIntroMode",
     "SkipFirstEpisode",
     "SkipFirstEpisodeAnime",
     "AnimePreviewFromCreditsEnd",
+    "EnableSubtitleRecapDetection",
+    "EnableSubtitlePreviewDetection",
     "MinimumIntroDuration",
     "MaximumIntroDuration",
     "MinimumCreditsDuration",
     "MaximumCreditsDuration",
     "MaximumMovieCreditsDuration",
     "ProbeAudioDuration",
+    "PreferredAudioLanguage",
+    "PreferAudioStreamWithMostChannels",
     "MinimumRecapDuration",
     "MaximumRecapDuration",
     "MinimumRecapDetectionDuration",
     "MaximumRecapDetectionDuration",
     "DetectRecapUsingBlackFrames",
+    "AnchorRecapToColdOpen",
     "MinimumPreviewDuration",
     "MaximumPreviewDuration",
     "MinimumCommercialDuration",
@@ -159,8 +173,15 @@ const INTRO_SKIPPER: &[&str] = &[
     "ChapterAnalyzerPreviewPattern",
     "ChapterAnalyzerRecapPattern",
     "ChapterAnalyzerCommercialPattern",
+    "SubtitleRecapPattern",
+    "SubtitlePreviewPattern",
+    "SubtitleLanguages",
     "IntroEndOffset",
+    "CreditsEndOffset",
+    "IncludeCreditsEndOffsetWhenSnapping",
     "IntroStartOffset",
+    "CreditsStartOffset",
+    "IncludeIntroStartOffsetWhenSnapping",
     "MaximumFingerprintPointDifferences",
     "MaximumTimeSkip",
     "InvertedIndexShift",
@@ -168,11 +189,32 @@ const INTRO_SKIPPER: &[&str] = &[
     "SilenceDetectionMinimumDuration",
     "MaxParallelism",
     "ProcessThreads",
+    "ScanTimeoutSeconds",
     "ProcessPriority",
+    "UseHardwareDecoding",
     "UseFileTransformationPlugin",
     "SkipbuttonHideDelay",
+    "AutoSkipIntro",
+    "AutoSkipCredits",
+    "SkipButtonVisibleSeconds",
     "EnableMainMenu",
 ];
+
+/// `Configuration/PluginConfiguration.cs` of JavaScript Injector `4.2.0.0`.
+const JAVASCRIPT_INJECTOR: &[&str] = &[
+    "CustomJavaScripts",
+    "PluginJavaScripts",
+    "DisableScriptInjectionMiddleware",
+    "AllowExternalScriptUrls",
+];
+
+/// JavaScript Injector's list of the administrator's scripts.
+const JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS: &str = "CustomJavaScripts";
+
+/// JavaScript Injector's list of the scripts plugins register at each start.
+/// Neither side runs the other's plugins, so adoption leaves it empty and the
+/// export writes it empty (gl-2097).
+const JAVASCRIPT_INJECTOR_REGISTERED: &str = "PluginJavaScripts";
 
 /// `PluginConfiguration` of `MediaBrowser.Providers/Plugins/ListenBrainz` at
 /// `v12.4`, without the get-only `AlgorithmString`.
@@ -198,7 +240,7 @@ const LDAP_IMAGE_FORMATS: &[&str] = &["Default", "Binary", "Base64", "Url"];
 
 /// Every plugin with a Jellyfin counterpart.
 #[allow(clippy::too_many_lines)] // one entry per plugin
-fn counterparts() -> [Counterpart; 11] {
+fn counterparts() -> [Counterpart; 12] {
     use ferrofin_providers::builtin_plugins as builtin;
     let document = |file, members, entries, derived| PluginDocument {
         file,
@@ -325,12 +367,25 @@ fn counterparts() -> [Counterpart; 11] {
             },
         },
         Counterpart {
+            id: ferrofin_extensions::javascript_injector::EXTENSION_ID,
+            document: document(
+                ferrofin_extensions::javascript_injector::CONFIGURATION_FILE_NAME,
+                JAVASCRIPT_INJECTOR,
+                &[
+                    (JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS, "CustomJavaScriptEntry"),
+                    (JAVASCRIPT_INJECTOR_REGISTERED, "PluginJavaScriptEntry"),
+                ],
+                &[],
+            ),
+        },
+        Counterpart {
             id: ferrofin_providers::opensubtitles::PLUGIN_ID,
             document: document(
                 ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME,
                 &["Username", "Password", "CredentialsInvalid"],
                 &[],
-                // Set by the plugin when a sign-in fails; it starts false.
+                // Set by the plugin when the API refuses the account; settings
+                // saved before Ferrofin kept it lack it, and it starts false.
                 &["CredentialsInvalid"],
             ),
         },
@@ -341,13 +396,31 @@ fn counterparts() -> [Counterpart; 11] {
 /// for adoption to import on the first start
 /// (`ferrofin_core::plugin_config_adoption`): every counterpart but LDAP-Auth,
 /// whose document also holds the uid map and has an import of its own
-/// (`ferrofin_extensions::ldap_auth::adoption`).
+/// (`ferrofin_extensions::ldap_auth::adoption`). JavaScript Injector's script
+/// entries hold flags, read as such, and its registered scripts are not
+/// imported. Nor is OpenSubtitles' `CredentialsInvalid`: the first login finds
+/// a refused account again.
 #[must_use]
-pub fn adopted_documents() -> Vec<(Uuid, &'static str)> {
+pub fn adopted_documents() -> Vec<AdoptedDocument> {
+    use ferrofin_extensions::javascript_injector::{CustomJavaScriptEntry, EXTENSION_ID};
     counterparts()
         .into_iter()
         .filter(|c| c.id != ferrofin_extensions::ldap_auth::EXTENSION_ID)
-        .map(|c| (c.id, c.document.file))
+        .map(|c| {
+            let mut document = AdoptedDocument::new(c.id, c.document.file);
+            if c.id == EXTENSION_ID {
+                // An entry at upstream's initializers; text and flags always
+                // serialize.
+                let entry =
+                    serde_json::to_value(CustomJavaScriptEntry::default()).unwrap_or_default();
+                document.entries = vec![(JAVASCRIPT_INJECTOR_ADMIN_SCRIPTS, entry)];
+                document.skipped = &[JAVASCRIPT_INJECTOR_REGISTERED];
+            }
+            if c.id == ferrofin_providers::opensubtitles::PLUGIN_ID {
+                document.skipped = &["CredentialsInvalid"];
+            }
+            document
+        })
         .collect()
 }
 
@@ -355,7 +428,7 @@ pub fn adopted_documents() -> Vec<(Uuid, &'static str)> {
 fn registered() -> Vec<(Uuid, String, Vec<u8>)> {
     let mut plugins = vec![(
         ferrofin_providers::opensubtitles::PLUGIN_ID,
-        "OpenSubtitles".to_owned(),
+        ferrofin_providers::opensubtitles::PLUGIN_NAME.to_owned(),
         crate::state::OPENSUBTITLES_DEFAULT_CONFIG.to_vec(),
     )];
     plugins.extend(ferrofin_providers::builtin_plugins::ALL.iter().map(|p| {
@@ -389,6 +462,9 @@ pub(super) struct PluginsExport {
     /// LDAP-Auth's settings that name a file outside every directory the
     /// export moves, written as they are.
     pub(super) host_paths: Vec<&'static str>,
+    /// The whole-number settings holding a fraction, written rounded, as
+    /// `(plugin name, setting)` (`round_stored_fractions`).
+    pub(super) rounded: Vec<(String, String)>,
 }
 
 /// Exports the settings of `config`'s plugins with a counterpart, with
@@ -418,9 +494,14 @@ pub(super) async fn export(
         let mut settings = defaults.clone();
         let mut holds = match tokio::fs::read(&stored).await {
             // The server's own reading of a saved document
-            // (`FerrofinPluginManager::get_plugin_configuration`).
+            // (`FerrofinPluginManager::get_plugin_configuration`), a fraction
+            // in an `int` setting rounded: `XmlSerializer` cannot read one,
+            // and the plugin would reset all of its settings (gl-2163).
             Ok(bytes) => {
-                if let Ok(Value::Object(saved)) = serde_json::from_slice(&bytes) {
+                if let Ok(Value::Object(mut saved)) = serde_json::from_slice(&bytes) {
+                    for setting in round_stored_fractions(&defaults, &mut saved) {
+                        export.rounded.push((name.clone(), setting));
+                    }
                     settings.extend(saved);
                 }
                 true
@@ -443,6 +524,19 @@ pub(super) async fn export(
                     None => {}
                 }
             }
+        }
+        // Settings 12.0 removed, which the 10.11 port may have saved: neither
+        // side has them, so they are no loss to report.
+        if counterpart.id == ferrofin_extensions::intro_skipper::EXTENSION_ID {
+            for setting in ferrofin_extensions::intro_skipper::REMOVED_SETTINGS {
+                settings.remove(setting);
+            }
+        }
+        if counterpart.id == ferrofin_extensions::javascript_injector::EXTENSION_ID {
+            settings.insert(
+                JAVASCRIPT_INJECTOR_REGISTERED.to_owned(),
+                Value::Array(Vec::new()),
+            );
         }
         let kept = out
             .join(PLUGIN_CONFIGURATIONS)
@@ -469,21 +563,33 @@ pub(super) async fn export(
 
 /// The settings files [`export`] writes as XML wherever one exists, so the
 /// copy leaves them out (gl-1949): the `config.json` of each registered
-/// plugin with a counterpart, in `config`'s plugin directory. A later adoption
-/// by Ferrofin reads a plugin's XML only while that file is absent.
+/// plugin with a counterpart, in `config`'s plugin directory, and the one
+/// OpenSubtitles may still hold under its previous id, which a start would
+/// move over the XML. A later adoption by Ferrofin reads a plugin's XML only
+/// while that file is absent.
 pub(super) fn exported_sources(config: &Config) -> Vec<PathBuf> {
     let (state, registered) = (config.config_dir.join("plugins"), registered());
     counterparts()
         .iter()
         .filter(|counterpart| registered.iter().any(|(id, ..)| *id == counterpart.id))
         .map(|counterpart| settings_file(&state, counterpart.id))
+        .chain([state
+            .join(ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID.to_string())
+            .join("config.json")])
         .collect()
 }
 
 /// The settings file the plugin manager keeps for the plugin `id` in its
 /// directory `state` (`FerrofinPluginManager::get_plugin_configuration`).
+/// OpenSubtitles' is under its previous id until a start moves it
+/// (`FerrofinPluginManager::move_plugin_state`).
 fn settings_file(state: &Path, id: Uuid) -> PathBuf {
-    state.join(id.to_string()).join("config.json")
+    use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+    let file = state.join(id.to_string()).join("config.json");
+    if id == PLUGIN_ID && file.try_exists().is_ok_and(|exists| !exists) {
+        return settings_file(state, LEGACY_PLUGIN_ID);
+    }
+    file
 }
 
 /// Applies the server settings that outrank a bundled plugin's own
@@ -560,7 +666,10 @@ async fn without_counterpart(
                 .await
                 .with_context(|| format!("could not check {}", file.display()))?;
         }
-        if !saved || counterparts.contains(&id) {
+        if !saved
+            || counterparts.contains(&id)
+            || id == ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID
+        {
             continue;
         }
         found.push(
@@ -617,7 +726,10 @@ mod tests {
                 // The uid map is kept in the identity store, and filled at export.
                 "LDAP-Auth" => (&[], &["LdapUsers"]),
                 // Ferrofin's own key, for its anonymous search.
-                "OpenSubtitles" => (&["ApiKey"], &[]),
+                "Open Subtitles" => (&["ApiKey"], &[]),
+                // Ferrofin's own branding switch: Jellyfin's plugin has no such setting
+                // (reported when off, never written).
+                "JavaScript Injector" => (&["ReplaceJellyfinLogo"], &[]),
                 _ => (&[], &[]),
             };
             assert_eq!(only_ours, ours, "{name}: settings Jellyfin's plugin lacks");
@@ -722,6 +834,265 @@ mod tests {
         assert!(!outranked(&config, STUDIO_IMAGES.id, &mut settings));
         assert_eq!(settings, saved);
         assert!(!outranked(&config, TMDB.id, &mut settings));
+    }
+
+    /// B13 (gl-2097): JavaScript Injector's settings are written with the
+    /// administrator's scripts and the registered ones left out, as an empty
+    /// `PluginJavaScripts`; a setting Jellyfin's plugin lacks is not written.
+    #[tokio::test]
+    async fn javascript_injector_writes_the_admins_scripts_only() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(ferrofin_extensions::javascript_injector::EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "CustomJavaScripts": [
+                {"Name": "Banner", "Script": "a < b && c", "Src": "", "Module": false,
+                 "Enabled": true, "RequiresAuthentication": false},
+                {"Name": "true", "Script": "", "Src": "https://cdn.example/w.js", "Module": true,
+                 "Enabled": false, "RequiresAuthentication": true},
+            ],
+            "PluginJavaScripts": [
+                {"Name": "Ours", "Script": "x()", "Src": "", "Module": false, "Enabled": true,
+                 "RequiresAuthentication": false, "Id": "ours", "PluginId": "p",
+                 "PluginName": "P", "PluginVersion": "1"},
+            ],
+            "DisableScriptInjectionMiddleware": true,
+            "AllowExternalScriptUrls": true,
+            "ReplaceJellyfinLogo": false,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("Jellyfin.Plugin.JavaScriptInjector.xml"))
+            .expect("written");
+        assert_eq!(
+            file.contents,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <CustomJavaScripts>
+    <CustomJavaScriptEntry>
+      <Enabled>true</Enabled>
+      <Module>false</Module>
+      <Name>Banner</Name>
+      <RequiresAuthentication>false</RequiresAuthentication>
+      <Script>a &lt; b &amp;&amp; c</Script>
+      <Src />
+    </CustomJavaScriptEntry>
+    <CustomJavaScriptEntry>
+      <Enabled>false</Enabled>
+      <Module>true</Module>
+      <Name>true</Name>
+      <RequiresAuthentication>true</RequiresAuthentication>
+      <Script />
+      <Src>https://cdn.example/w.js</Src>
+    </CustomJavaScriptEntry>
+  </CustomJavaScripts>
+  <PluginJavaScripts />
+  <DisableScriptInjectionMiddleware>true</DisableScriptInjectionMiddleware>
+  <AllowExternalScriptUrls>true</AllowExternalScriptUrls>
+</PluginConfiguration>"#
+        );
+        assert!(
+            export
+                .files
+                .not_exported
+                .iter()
+                .all(|n| n.setting != "PluginJavaScripts"),
+            "{:?}",
+            export.files.not_exported
+        );
+        // Ferrofin's own switch, off its default: reported, never written.
+        assert!(
+            export
+                .files
+                .not_exported
+                .iter()
+                .any(|n| n.setting == "ReplaceJellyfinLogo"),
+            "{:?}",
+            export.files.not_exported
+        );
+    }
+
+    /// Intro Skipper's settings are written as Intro Skipper `12.0.8.0` on
+    /// `jellyfin/jellyfin:12.4` wrote them (`testdata/IntroSkipper.xml`, every
+    /// setting saved away from its default; `testdata/IntroSkipper.json`, what
+    /// it served back), byte for byte, with `KeepExistingAnalysis`, which
+    /// `c92605a` added after `12.0.8.0`, where `e29a760` declares it.
+    #[test]
+    fn intro_skipper_settings_have_the_shape_jellyfin_writes() {
+        let export = export_defaults(
+            ferrofin_extensions::intro_skipper::EXTENSION_ID,
+            include_str!("testdata/IntroSkipper.json"),
+        );
+        let auto_detect = "  <AutoDetectIntros>false</AutoDetectIntros>\n";
+        let theirs = include_str!("testdata/IntroSkipper.xml").replacen(
+            auto_detect,
+            &format!("{auto_detect}  <KeepExistingAnalysis>false</KeepExistingAnalysis>\n"),
+            1,
+        );
+        assert_eq!(export.files[0].contents, theirs);
+        assert!(export.not_exported.is_empty(), "{:?}", export.not_exported);
+    }
+
+    /// Intro Skipper settings the `10.11` port saved and `12.0` removed are
+    /// neither written nor reported as lost (gl-2131); the others are written.
+    #[tokio::test]
+    async fn intro_skipper_settings_12_0_removed_are_no_loss() {
+        use ferrofin_extensions::intro_skipper::{EXTENSION_ID, REMOVED_SETTINGS};
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "CacheFingerprints": false,
+            "ExcludeSeries": "Old Show",
+            "UseAlternativeBlackFrameAnalyzer": true,
+            "MaximumIntroDuration": 90,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/IntroSkipper.xml"))
+            .expect("written");
+        let written = members(&file.contents);
+        assert_eq!(written["MaximumIntroDuration"], "90");
+        for setting in REMOVED_SETTINGS {
+            assert!(!written.contains_key(setting), "{setting}");
+        }
+        assert!(
+            export.files.not_exported.is_empty(),
+            "{:?}",
+            export.files.not_exported
+        );
+    }
+
+    /// A fraction v1.6.0 or v1.6.1 saved for an Intro Skipper offset, an `int`
+    /// that `XmlSerializer` cannot read a fraction into, is written rounded to
+    /// the nearest whole number, halves away from zero, and reported by name
+    /// (gl-2163); the other settings are written as saved.
+    #[tokio::test]
+    async fn intro_skipper_fractional_offsets_are_written_rounded() {
+        use ferrofin_extensions::intro_skipper::EXTENSION_ID;
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let dir = config
+            .config_dir
+            .join("plugins")
+            .join(EXTENSION_ID.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        let saved = serde_json::json!({
+            "IntroStartOffset": 1.5,
+            "IntroEndOffset": 0.5,
+            "MaximumIntroDuration": 90,
+        });
+        std::fs::write(dir.join("config.json"), saved.to_string()).expect("write");
+
+        let export = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+
+        let file = export
+            .files
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/IntroSkipper.xml"))
+            .expect("written");
+        let written = members(&file.contents);
+        assert_eq!(written["IntroStartOffset"], "2");
+        assert_eq!(written["IntroEndOffset"], "1");
+        assert_eq!(written["MaximumIntroDuration"], "90");
+        let rounded: Vec<(&str, &str)> = export
+            .rounded
+            .iter()
+            .map(|(plugin, setting)| (plugin.as_str(), setting.as_str()))
+            .collect();
+        assert_eq!(
+            rounded,
+            [
+                ("Intro Skipper", "IntroEndOffset"),
+                ("Intro Skipper", "IntroStartOffset")
+            ]
+        );
+    }
+
+    /// OpenSubtitles' settings under its previous id (gl-2109), on a data
+    /// directory no start has moved them on, are the ones written, and its
+    /// old directory is no plugin without a counterpart; once moved, the new
+    /// id's are written, and neither file is copied as it is.
+    #[tokio::test]
+    async fn opensubtitles_settings_under_the_previous_id_are_exported() {
+        use ferrofin_providers::opensubtitles::{LEGACY_PLUGIN_ID, PLUGIN_ID};
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_stub(scratch.path());
+        let state = config.config_dir.join("plugins");
+        let write = |id: Uuid, user: &str| {
+            std::fs::create_dir_all(state.join(id.to_string())).expect("dir");
+            std::fs::write(
+                state.join(id.to_string()).join("config.json"),
+                serde_json::json!({ "Username": user }).to_string(),
+            )
+            .expect("write");
+        };
+        let exported_user = |export: &PluginsExport| {
+            let file = export
+                .files
+                .files
+                .iter()
+                .find(|f| f.path.ends_with("Jellyfin.Plugin.OpenSubtitles.xml"))
+                .expect("written");
+            members(&file.contents)["Username"].clone()
+        };
+
+        write(LEGACY_PLUGIN_ID, "before the move");
+        let before = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+        assert_eq!(exported_user(&before), "before the move");
+        assert!(
+            before.without_counterpart.is_empty(),
+            "{:?}",
+            before.without_counterpart
+        );
+
+        write(PLUGIN_ID, "after the move");
+        let after = export(&config, &[], &PathRewrite::default(), scratch.path())
+            .await
+            .expect("exports");
+        assert_eq!(exported_user(&after), "after the move");
+        assert!(
+            after.without_counterpart.is_empty(),
+            "{:?}",
+            after.without_counterpart
+        );
+        let skipped = exported_sources(&config);
+        for id in [PLUGIN_ID, LEGACY_PLUGIN_ID] {
+            let file = state.join(id.to_string()).join("config.json");
+            assert!(skipped.contains(&file), "{}", file.display());
+        }
     }
 
     /// MusicBrainz's settings are written with the server setting in effect,

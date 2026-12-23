@@ -1,8 +1,8 @@
 # Feature status
 
-**Parity: 76 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-13 compared against v12.2 and owed a re-check, 10 subsystem rows (as of 2026-11-11; the
-`contract_superset` test prints the current line).
+**Parity: 225 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+2 compared against an earlier release and owed a re-check, 32 subsystem rows (as of 2026-12-21;
+the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
 the root README's [Results](../README.md#answering-like-jellyfin), and every API area on the release's page there.
@@ -110,13 +110,17 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
     size: asked for a bitrate at or above the source's with no size, it shrinks a
     1080x1920 video to 606x1080, and its playlist `RESOLUTION` reads landscape (720x405
     for a 720x1280 encode). Ferrofin keeps the 1080x1920 and reports the size it encodes.
-- **Hardware transcoding** — **NVENC, VAAPI and QSV**. Decode, scale, deinterlace, rotate,
+- **Hardware transcoding** — **NVENC, VAAPI, QSV and VideoToolbox**. Decode, scale, deinterlace, rotate,
   HDR→SDR tonemap and subtitle compositing all run on the GPU where the driver supports
   it, with the pipeline chosen from a runtime probe of the device rather than from
   configuration. NVENC is verified on real hardware; VAAPI and QSV are verified against
   the upstream argument shapes (except QSV's HLS keyframes, forced as IDR frames like
-  NVENC's) but **have not yet been run on an Intel or AMD GPU**.
-  **AMF, VideoToolbox, RKMPP and V4L2M2M are not supported** — see the note in
+  NVENC's) but **have not yet been run on an Intel or AMD GPU**. VideoToolbox (macOS)
+  follows Jellyfin's Apple chain, verified against the upstream argument shapes but
+  **not yet run on a Mac**, and encodes H.264 and HEVC with `h264_videotoolbox` and
+  `hevc_videotoolbox`. It decodes AV1 on Apple Silicon newer than M1 and M2 and makes
+  trickplay frames on the GPU; Intro Skipper's scans decode on it too.
+  **AMF, RKMPP and V4L2M2M are not supported** — see the note in
   `CLAUDE.md`; selecting one falls back to a software transcode and logs a warning.
   - **Accepted divergence (a fix, not a gap):** Jellyfin puts the configured VAAPI device
     path into the `-init_hw_device` string unquoted, so a path with a space or quote breaks
@@ -126,7 +130,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
   its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
   recording in progress joins its library as it starts, playable while it grows, and is probed
-  when it ends. The Schedules Direct provider is a
+  when it ends. The first tune of a channel's stream after the server starts waits about 3
+  seconds for the stream to fill, then probes it for its video and audio, as Jellyfin does. Later
+  tunes of that stream (each of an HDHomeRun channel's profiles is a stream of its own) reuse
+  what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
+  on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits); it is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
@@ -227,6 +235,21 @@ Wired and working, with a documented limitation or lighter verification:
   divergences (off by default, an outage not counted toward lockout, the last administrator
   never demoted, timeouts, a blank reset refused, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#ldap-auth).
+- **JavaScript Injector** — the community JavaScript Injector plugin (4.2.0.0), compiled in and on
+  by default ([`EXTENSIONS.md`](EXTENSIONS.md#javascript-injector)). Administrators add JavaScript
+  that runs in jellyfin-web, on upstream's settings page with its code editor (Dashboard → JS
+  Injector): scripts for everyone or only after sign-in, inline or from a URL, exported and imported
+  as a file, applied at the next page load. Ferrofin adds its own logo in place of Jellyfin's square
+  one, its name where the web client names this server, and its own release version on Dashboard →
+  Server and in the drawer (the API still reports 12.4.0), with one checkbox to turn them off; the
+  two wide banners stay Jellyfin's. An adopted Jellyfin's
+  scripts come across, and the export writes the administrator's scripts into Jellyfin's settings
+  file for the plugin; Jellyfin's plugin reading them is not tested ([`EXPORT.md`](EXPORT.md)).
+  Compared against the plugin's C# and run from jellyfin-web 12.4; apps with their own interface
+  never load the scripts, as on Jellyfin. The accepted divergences (nothing written to the web directory,
+  `DisableScriptInjectionMiddleware` stored with no effect, registration as a trait for compiled-in
+  extensions, among others) are listed in
+  [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
 - **Single Sign-On (OpenID Connect)** — Ferrofin's own internal plugin, compiled in and off
   until an administrator enables it under Dashboard → Plugins ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md)).
   Jellyfin has no counterpart, so there is nothing to compare against. A "Sign in with" button on

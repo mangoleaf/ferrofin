@@ -598,7 +598,6 @@ mod tests {
             "out.m3u8",
             "out.log",
             "OTHER0.ts",
-            "OUT0.ts",
             "out9223372036854775808.ts",
             "out\u{00a0}1.ts",
         ];
@@ -614,6 +613,13 @@ mod tests {
             assert!(dir.path().join(name).exists(), "{name}");
         }
         assert!(dir.path().join("out1.dir").is_dir());
+        // The stem is matched ordinally, so `OUT0.ts` is another job's. It has
+        // a directory of its own: a case-insensitive filesystem (APFS, macOS's
+        // default) cannot hold it beside `out0.ts`.
+        let other_case = tempfile::tempdir().unwrap();
+        std::fs::write(other_case.path().join("OUT0.ts"), b"segment").unwrap();
+        delete_segments(&other_case.path().join("out.m3u8"), 2).unwrap();
+        assert!(other_case.path().join("OUT0.ts").exists());
         assert!(delete_segments(&dir.path().join("missing/out.m3u8"), 2).is_err());
         assert!(delete_segments(Path::new("/"), 2).is_err());
         assert!(delete_segments(Path::new("."), 2).is_err());

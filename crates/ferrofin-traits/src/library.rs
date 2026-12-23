@@ -184,6 +184,34 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// What the search providers are asked for.
+///
+/// Port of `MediaBrowser.Controller.Library.SearchProviderQuery` (v12.4): the
+/// term with the type, media type and parent scope a caller searches in, and
+/// the user whose access bounds the candidates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchProviderQuery {
+    /// The term as the caller sent it (`SearchTerm`); the providers trim it
+    /// and strip its diacritics.
+    pub search_term: String,
+    /// The user whose libraries and restrictions bound the candidates
+    /// (`UserId`); `None`, or an id no user has, bounds nothing.
+    pub user_id: Option<Uuid>,
+    /// Only items of these kinds (`IncludeItemTypes`); empty for any.
+    pub include_item_types: Vec<BaseItemKind>,
+    /// No items of these kinds (`ExcludeItemTypes`), read only when
+    /// `include_item_types` is empty.
+    pub exclude_item_types: Vec<BaseItemKind>,
+    /// Only items of these media types (`MediaTypes`); empty for any.
+    pub media_types: Vec<ferrofin_model::data::MediaType>,
+    /// The most candidates to return (`Limit`); `None` asks for the
+    /// provider's default of 100.
+    pub limit: Option<i32>,
+    /// Only items whose parent or ancestor this is (`ParentId`); `None` or the
+    /// nil id for any.
+    pub parent_id: Option<Uuid>,
+}
+
 /// A recommendation category derived from a baseline item.
 ///
 /// Port of `MediaBrowser.Controller.Library.SimilarItemsRecommendation`; the
@@ -438,7 +466,10 @@ pub trait LibraryManager: Send + Sync {
     /// the rating, unrated and blocked-tag rules with no allowed-tags, folder
     /// or library access check. The DTO service filters a page's cast through
     /// it, as `AttachPeople` does with `Person.IsVisible(user)`, which always
-    /// skips the allowed-tags check. The default applies the stricter
+    /// skips the allowed-tags check. For a user none of those rules applies to
+    /// (no blocked tag, rating limit or blocked unrated category) an
+    /// implementation may return `ids` unread, so an id naming no item is
+    /// dropped only when a rule applies. The default applies the stricter
     /// standalone check ([`Self::get_visible_item_ids`]), so an
     /// implementation that does not override it never shows a person the user
     /// may not see.
@@ -535,7 +566,9 @@ pub trait LibraryManager: Send + Sync {
     /// [`ServiceError::InvalidInput`] (the controller's `400`). An index that is
     /// out of range is a no-op, mirroring C#'s "nothing to do" branch. The
     /// concrete manager delegates to
-    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images).
+    /// [`ItemRepository::swap_item_images`](crate::persistence::ItemRepository::swap_item_images),
+    /// or for a Chapter exchanges the two chapters' image files; a file or
+    /// folder that is gone is a [`ServiceError::NotFound`].
     ///
     /// The default is a no-op so managers without a persistence seam (test
     /// doubles) compile unchanged; the concrete manager overrides it.
@@ -689,7 +722,7 @@ pub trait LibraryManager: Send + Sync {
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
     /// [`Self::get_item_list`]'s rows with only the columns a season's episode
-    /// filter and the aired-order sort read
+    /// filter and its sorts read
     /// ([`ItemRepository::get_episode_order_rows`](crate::persistence::ItemRepository::get_episode_order_rows));
     /// this default returns the full rows.
     ///
@@ -842,9 +875,12 @@ pub trait LibraryManager: Send + Sync {
     /// Removes the alternate-version links of a video (and of its whole group).
     ///
     /// Port of `VideosController.DeleteAlternateSources`: resolves the item's
-    /// primary version, then clears the `PrimaryVersionId` pointer on the primary
-    /// and on every item linked to it, so each becomes a standalone version again.
-    /// Returns [`ServiceError::NotFound`] when the item does not exist.
+    /// primary version, then clears the `PrimaryVersionId` pointer on every
+    /// item linked to it and on the primary, saving each with
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so each becomes a
+    /// standalone version again and clients are told.
+    /// Returns [`ServiceError::NotFound`] when the item does not exist, or when
+    /// it stands for a primary that is missing or no video.
     ///
     /// The default implementation reports the operation as unsupported (see
     /// [`merge_versions`](Self::merge_versions)); `FerrofinLibraryManager` overrides
@@ -2464,7 +2500,8 @@ pub trait UserDataManager: Send + Sync {
     }
 
     /// Sets — or clears, when `likes` is `None` — a user's like flag for an item,
-    /// returning the refreshed data DTO.
+    /// returning the item's user data as [`Self::get_user_data_dto`] reads it
+    /// (C# `GetUserDataDto`: played numbers and version resume filled in).
     ///
     /// Unlike [`Self::save_user_data`]'s merge semantics (an absent field is left
     /// unchanged), a `None` here **explicitly clears** the stored like, matching
@@ -2584,7 +2621,8 @@ pub trait UserDataManager: Send + Sync {
         Ok(())
     }
 
-    /// Marks an item as played for a user, returning the refreshed data DTO.
+    /// Marks an item as played for a user, returning its user data as
+    /// [`Self::get_user_data_dto`] reads it once the mark is saved.
     ///
     /// Port of `BaseItem.MarkPlayed`: sets `Played`, resets the resume position,
     /// stamps `LastPlayedDate` (defaulting to now), and — when `date_played` is
@@ -2600,7 +2638,8 @@ pub trait UserDataManager: Send + Sync {
         date_played: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<UserItemDataDto, ServiceError>;
 
-    /// Marks an item as unplayed for a user, returning the refreshed data DTO.
+    /// Marks an item as unplayed for a user, returning its user data as
+    /// [`Self::get_user_data_dto`] reads it once the mark is saved.
     ///
     /// Port of `BaseItem.MarkUnplayed` / `ResetPlayedState`: clears `Played`,
     /// the play count, the resume position, and `LastPlayedDate`. A container
@@ -3109,10 +3148,14 @@ pub trait SearchManager: Send + Sync {
         query: &SearchQuery,
     ) -> Result<QueryResult<SearchHint>, ServiceError>;
 
-    /// Gets ranked (id, score) search results for a provider query.
+    /// The candidates the search providers find for `query`, best score first.
+    ///
+    /// Port of `ISearchManager.GetSearchResultsAsync` (v12.4): the providers'
+    /// results merged, each id with its best score, at most `query.limit`
+    /// (100 when `None`) of them. A provider that fails contributes nothing.
     async fn get_search_results(
         &self,
-        query: &SearchQuery,
+        query: &SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError>;
 }
 

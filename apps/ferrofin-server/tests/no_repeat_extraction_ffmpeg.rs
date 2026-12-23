@@ -478,9 +478,6 @@ async fn extraction_and_analysis_never_repeat_for_unchanged_files() {
         .get(&format!("/Plugins/{intro_skipper}/Configuration"))
         .await;
     skipper["AutoDetectIntros"] = json!(false);
-    // With cached fingerprints a repeated analysis runs no ffmpeg at all, so
-    // only an uncached engine makes a repeat visible in the log.
-    skipper["CacheFingerprints"] = json!(false);
     server
         .post(
             &format!("/Plugins/{intro_skipper}/Configuration"),
@@ -544,6 +541,11 @@ async fn extraction_and_analysis_never_repeat_for_unchanged_files() {
         );
     }
     let analysed = calls(root, &media);
+    // Fingerprints and detections are always cached (PR 966), and a repeated
+    // analysis that reads them runs no ffmpeg: with the cache gone, one would
+    // show in the log.
+    std::fs::remove_dir_all(root.join("data/cache/extensions/introskipper"))
+        .expect("the Intro Skipper cache");
 
     let mut targets: Vec<String> = server
         .get("/Library/VirtualFolders")

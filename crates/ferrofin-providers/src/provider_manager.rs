@@ -3732,7 +3732,8 @@ impl LocalProviderManager {
 
     /// `LibraryManager.UpdateImagesAsync`, which upstream runs on every save of
     /// an item (`RunMetadataSavers`), here on `update_to_repository` (the
-    /// metadata editor's save among them) and a refresh's save: each local
+    /// metadata editor's save among them), a refresh's save and, not forced,
+    /// before the image list answers (`update_outdated_images`): each local
     /// image whose size or blurhash is missing or whose file changed or is gone
     /// (`ImageNeedsRefresh`), or every one for a save from `ImageUpdate` up (an
     /// image, download or edit save, in upstream's order), is measured and
@@ -3744,15 +3745,16 @@ impl LocalProviderManager {
     ///
     /// The measuring reads files, so the rows are read again before they are
     /// written, and only the measured and dropped ones still as they were read
-    /// change: an image saved before that second read stays.
+    /// change: an image saved before that second read stays. Returns whether
+    /// the rows were saved.
     async fn update_images(
         &self,
         item_id: Uuid,
         update_type: ItemUpdateType,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         use crate::image_metadata::{fill_image_metadata, image_needs_refresh};
         let (Some(processor), Some(store)) = (&self.image_processor, &self.image_store) else {
-            return Ok(());
+            return Ok(false);
         };
         let force = matches!(
             update_type,
@@ -3761,14 +3763,20 @@ impl LocalProviderManager {
                 | ItemUpdateType::MetadataEdit
         );
         let Some(images) = self.stored_images(item_id).await else {
-            return Ok(());
+            return Ok(false);
         };
-        let outdated: Vec<ItemImageInfo> = images
-            .into_iter()
-            .filter(|image| image.is_local_file() && (force || image_needs_refresh(image)))
-            .collect();
+        // A stat per image, on the blocking pool: the image list runs this on
+        // every read, and a cold stat on network-backed media can take seconds.
+        let outdated: Vec<ItemImageInfo> = tokio::task::spawn_blocking(move || {
+            images
+                .into_iter()
+                .filter(|image| image.is_local_file() && (force || image_needs_refresh(image)))
+                .collect()
+        })
+        .await
+        .map_err(|error| ServiceError::backend(error.to_string()))?;
         if outdated.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let kind = match &self.items {
             Some(items) => items
@@ -3778,7 +3786,7 @@ impl LocalProviderManager {
             None => None,
         };
         if kind == Some(BaseItemKind::LiveTvProgram) {
-            return Ok(());
+            return Ok(false);
         }
         // Each row as read, with what it becomes: measured, or none when its
         // file is gone.
@@ -3800,12 +3808,12 @@ impl LocalProviderManager {
             changes.push((original, Some(image)));
         }
         if changes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // A row saved meanwhile, or changed since it was read, is not one
         // measured here: it stays as it is now.
         let Some(stored) = self.stored_images(item_id).await else {
-            return Ok(());
+            return Ok(false);
         };
         let images: Vec<ItemImageInfo> = stored
             .iter()
@@ -3816,10 +3824,11 @@ impl LocalProviderManager {
                     .map_or_else(|| Some(row.clone()), |(_, new)| new.clone())
             })
             .collect();
-        if images != stored {
-            store.save_item_images(item_id, &images).await?;
+        if images == stored {
+            return Ok(false);
         }
-        Ok(())
+        store.save_item_images(item_id, &images).await?;
+        Ok(true)
     }
 
     /// [`remove_images`](crate::local_images::remove_images) over the item's
@@ -6008,6 +6017,14 @@ impl ProviderManager for LocalProviderManager {
         image_type: ImageType,
         image_index: Option<i32>,
     ) -> Result<(), ServiceError> {
+        // `ImageSaver.SaveImage` counts `GetImages(Chapter)` for a save without
+        // an index, which throws before anything is written: a chapter's image
+        // is its chapter's, never one of the item's.
+        if image_type == ImageType::Chapter && image_index.is_none() {
+            return Err(ServiceError::invalid_input(
+                "No image info for chapter images",
+            ));
+        }
         let store = self
             .image_store
             .as_ref()
@@ -6209,6 +6226,10 @@ impl ProviderManager for LocalProviderManager {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn update_outdated_images(&self, item_id: Uuid) -> Result<bool, ServiceError> {
+        self.update_images(item_id, ItemUpdateType::None).await
     }
 
     async fn get_external_id_infos(

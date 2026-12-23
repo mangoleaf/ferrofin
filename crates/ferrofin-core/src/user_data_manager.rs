@@ -1230,6 +1230,24 @@ impl FerrofinUserDataManager {
         }
     }
 
+    /// `GetUserDataDto(item, user)` (UserDataManager.cs:411-427): the row read
+    /// by the item's current keys, with [`Self::fill_user_data_dto_values`]'
+    /// played numbers and version resume. The rating and played writes answer
+    /// it read after the save (UserLibraryController.cs:721,
+    /// PlaystateController.cs:524), not the row they saved, which can be one
+    /// under a retired key.
+    async fn read_dto(
+        &self,
+        item_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<UserItemDataDto, ServiceError> {
+        let row = self.read_or_unwritten_row(item_id, user_id).await?;
+        let mut dto = to_dto(row, item_id);
+        self.fill_user_data_dto_values(&mut dto, item_id, user_id)
+            .await?;
+        Ok(dto)
+    }
+
     /// [`UserDataManager::get_user_data_dto`] for each of `items`, read
     /// together for the `UserDataChanged` push: the rows and keys in one
     /// batch ([`UserDataManager::get_user_data_dtos_for_rows`], provider ids
@@ -1387,15 +1405,15 @@ impl FerrofinUserDataManager {
         item_id: Uuid,
         date_played: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<UserItemDataDto, ServiceError> {
-        let (row, ()) = self
-            .mutate_row(item_id, user_id, |row| mark_row_played(row, date_played))
+        self.mutate_row(item_id, user_id, |row| mark_row_played(row, date_played))
             .await?;
         self.notify_saved(user_id, item_id, UserDataSaveReason::TogglePlayed)
             .await;
         // `Video.MarkPlayed` → `PropagatePlayedState(user, true, resetPosition)`.
         self.propagate_played_state(user_id, item_id, true, true)
             .await?;
-        Ok(to_dto(row, item_id))
+        // Read after the propagation, as `UpdatePlayedStatus` reads it.
+        self.read_dto(item_id, user_id).await
     }
 
     /// Port of `BaseItem.MarkUnplayed` → `ResetPlayedState` for one item
@@ -1405,13 +1423,13 @@ impl FerrofinUserDataManager {
         user_id: Uuid,
         item_id: Uuid,
     ) -> Result<UserItemDataDto, ServiceError> {
-        let (row, ()) = self.mutate_row(item_id, user_id, mark_row_unplayed).await?;
+        self.mutate_row(item_id, user_id, mark_row_unplayed).await?;
         self.notify_saved(user_id, item_id, UserDataSaveReason::TogglePlayed)
             .await;
         // `Video.MarkUnplayed` → `PropagatePlayedState(user, false, true)`.
         self.propagate_played_state(user_id, item_id, false, true)
             .await?;
-        Ok(to_dto(row, item_id))
+        self.read_dto(item_id, user_id).await
     }
 }
 
@@ -1900,11 +1918,7 @@ impl UserDataManager for FerrofinUserDataManager {
         item_id: Uuid,
         user_id: Uuid,
     ) -> Result<Option<UserItemDataDto>, ServiceError> {
-        let row = self.read_or_unwritten_row(item_id, user_id).await?;
-        let mut dto = to_dto(row, item_id);
-        self.fill_user_data_dto_values(&mut dto, item_id, user_id)
-            .await?;
-        Ok(Some(dto))
+        self.read_dto(item_id, user_id).await.map(Some)
     }
 
     async fn get_user_data_dtos(
@@ -2016,15 +2030,15 @@ impl UserDataManager for FerrofinUserDataManager {
         // Assign the like directly (including `None`) so a clear persists — the
         // merge path in `save_user_data` can only ever *set* a like. Port of C#
         // `UpdateUserItemRatingInternal` (`userData.Likes = likes; Save(...)`).
-        let (row, ()) = self
-            .mutate_row(item_id, user_id, |row| {
-                row.likes = likes;
-                row.rating = likes.map(|likes| if likes { 10.0 } else { 1.0 });
-            })
-            .await?;
+        self.mutate_row(item_id, user_id, |row| {
+            row.likes = likes;
+            row.rating = likes.map(|likes| if likes { 10.0 } else { 1.0 });
+        })
+        .await?;
         self.notify_saved(user_id, item_id, UserDataSaveReason::UpdateUserRating)
             .await;
-        Ok(to_dto(row, item_id))
+        // `return _userDataRepository.GetUserDataDto(item, user)`.
+        self.read_dto(item_id, user_id).await
     }
 
     async fn update_play_state(
@@ -3263,7 +3277,7 @@ mod tests {
         assert_eq!(batch[&episode].key, "343498001002");
     }
 
-    /// The writes that answer with the saved row's DTO.
+    /// The single-item writes that answer `GetUserDataDto` read after them.
     #[derive(Debug, Clone, Copy)]
     enum FirstWrite {
         MarkPlayed,
@@ -3301,6 +3315,48 @@ mod tests {
             .expect("read")
             .expect("dto");
         assert_eq!(read.key, answered.key, "the write and the read agree");
+    }
+
+    /// A write whose user's only row is under a key the item no longer
+    /// reports answers the first current key, as upstream's `GetUserDataDto`
+    /// re-reads it after `SaveUserData` (UserLibraryController.cs:721,
+    /// PlaystateController.cs:524), not the retired row it updated.
+    #[rstest::rstest]
+    #[case::mark_played(FirstWrite::MarkPlayed)]
+    #[case::mark_unplayed(FirstWrite::MarkUnplayed)]
+    #[case::set_likes(FirstWrite::SetLikes)]
+    #[tokio::test]
+    async fn a_write_over_a_retired_key_row_answers_the_current_key(#[case] write: FirstWrite) {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        let item = Uuid::from_u128(2);
+        seed_user(&db, user).await;
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        seed_provider_id(&db, item, "Tmdb", "700391").await;
+        sqlx::query(
+            r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite",
+                   "PlayCount","PlaybackPositionTicks","Played")
+               VALUES (?1, ?2, 'Old Key', 0, 0, 111, 0)"#,
+        )
+        .bind(guid_to_db(item))
+        .bind(guid_to_db(user))
+        .execute(db.writer())
+        .await
+        .expect("seed retired row");
+        let mgr = FerrofinUserDataManager::new(db.clone(), config());
+
+        let answered = match write {
+            FirstWrite::MarkPlayed => mgr.mark_played(user, item, None).await,
+            FirstWrite::MarkUnplayed => mgr.mark_unplayed(user, item).await,
+            FirstWrite::SetLikes => mgr.set_likes(user, item, Some(true)).await,
+        }
+        .expect("write");
+        assert_eq!(answered.key, "700391");
+        assert_eq!(
+            answered,
+            data(&mgr, item, user).await,
+            "the write answers the read"
+        );
     }
 
     /// A row written by Jellyfin under a provider key alone must be readable.
@@ -4341,7 +4397,11 @@ mod tests {
         .await
         .expect("seed");
 
-        let when = chrono::Utc::now();
+        // Whole seconds: the answer is read back from the stored row, which
+        // keeps .NET's 100 ns ticks, not `Utc::now()`'s nanoseconds.
+        let when = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let dto = mgr.mark_played(user, item, Some(when)).await.expect("mark");
         assert!(dto.played);
         assert_eq!(dto.play_count, 1);
@@ -6353,6 +6413,102 @@ mod tests {
             .unwrap();
         resume_at(&mgr, ep2, user, 250).await;
         assert_eq!(data(&mgr, ep2, user).await.played_percentage, Some(25.0));
+    }
+
+    /// The rating routes answer `GetUserDataDto(item, user)`
+    /// (UserLibraryController.cs:709-721), not the row they saved: a like on
+    /// a series carries its episodes' counts, one on an episode its resume
+    /// percentage, as a read of each shows them.
+    #[tokio::test]
+    async fn a_rating_answers_the_user_data_a_read_shows() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let (series, season) = (Uuid::from_u128(0x5E0), Uuid::from_u128(0x5E1));
+        let (ep1, ep2) = (Uuid::from_u128(0xE1), Uuid::from_u128(0xE2));
+        seed_show(
+            &db,
+            series,
+            season,
+            &[(ep1, false, None), (ep2, false, None)],
+        )
+        .await;
+        sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1000 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(ep2))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let (mgr, _library) = container_manager(&db);
+        mgr.mark_played(user, ep1, None).await.unwrap();
+        resume_at(&mgr, ep2, user, 250).await;
+
+        let liked = mgr.set_likes(user, series, Some(true)).await.unwrap();
+        assert_eq!(liked.likes, Some(true));
+        assert_eq!(
+            liked.unplayed_item_count,
+            Some(1),
+            "one episode of two is unplayed"
+        );
+        assert_eq!(liked.played_percentage, Some(50.0));
+        assert_eq!(liked, data(&mgr, series, user).await);
+
+        let cleared = mgr.set_likes(user, series, None).await.unwrap();
+        assert_eq!(cleared.likes, None);
+        assert_eq!(cleared.unplayed_item_count, Some(1));
+        assert_eq!(cleared, data(&mgr, series, user).await);
+
+        let disliked = mgr.set_likes(user, ep2, Some(false)).await.unwrap();
+        assert_eq!(disliked.likes, Some(false));
+        assert_eq!(disliked.played_percentage, Some(25.0), "250 of 1000 ticks");
+        assert_eq!(disliked, data(&mgr, ep2, user).await);
+    }
+
+    /// Marking a video played answers `GetUserDataDto(item, user)` read after
+    /// `PropagatePlayedState` (PlaystateController.cs:524): a primary marked
+    /// with a date older than the one its 4K version was finished on answers
+    /// that later date (`VersionResumeData.ApplyTo`), as a read of the movie
+    /// shows it, not its own row's. Marking it unplayed resets every version,
+    /// so its answer is its own reset row again.
+    #[tokio::test]
+    async fn marking_a_primary_answers_with_the_version_played_last() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let (primary, _alt1, alt2) = version_group(&db).await;
+        let (mgr, _library) = container_manager(&db);
+        let finished = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        mgr.save_user_data(
+            user,
+            alt2,
+            &UpdateUserItemDataDto {
+                played: Some(true),
+                last_played_date: Some(finished),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let marked_on = finished - chrono::Duration::days(30);
+        let played = mgr
+            .mark_played(user, primary, Some(marked_on))
+            .await
+            .unwrap();
+        assert_eq!(played.item_id, primary);
+        assert!(played.played);
+        assert_eq!(
+            played.last_played_date,
+            Some(finished),
+            "the 4K version was played last"
+        );
+        assert_eq!(played, data(&mgr, primary, user).await);
+
+        let unplayed = mgr.mark_unplayed(user, primary).await.unwrap();
+        assert!(!unplayed.played);
+        assert_eq!(unplayed.last_played_date, None);
+        assert_eq!(unplayed, data(&mgr, primary, user).await);
     }
 
     /// `Folder.MarkPlayed` on a season, through `Season.GetItemsInternal`:

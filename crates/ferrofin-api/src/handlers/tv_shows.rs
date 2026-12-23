@@ -21,9 +21,8 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use ferrofin_db::entities::base_items::{
-    BaseItemEntity, aired_episode_order, is_virtual_location, presentation_key, relation_id,
-};
+use ferrofin_db::entities::base_items::{is_virtual_location, presentation_key, relation_id};
+use ferrofin_db::entities::series_episodes::series_episode_rows;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, SortOrder};
@@ -73,81 +72,6 @@ pub(crate) fn build_dto_options(
         options.image_types = requested_types;
     }
     options
-}
-
-/// One episode of the series: its aired position, its row, and the season it
-/// resolves to, as an index into the request's seasons.
-type SeasonEpisodeRow = (
-    ferrofin_model::entities_media::AiredEpisodeOrder,
-    BaseItemEntity,
-    Option<usize>,
-);
-
-/// `FilterEpisodesBySeason` for `season`, in aired order: the indexes into
-/// `episodes` of the ones it lists. An episode's season is its index into
-/// `seasons`.
-fn season_episode_rows(
-    episodes: &[SeasonEpisodeRow],
-    seasons: &[BaseItemEntity],
-    season: &BaseItemEntity,
-    include_specials: bool,
-    require_ancestry: bool,
-) -> Vec<usize> {
-    let number = season.index_number;
-    let season_key = presentation_key(season);
-    let support_specials = include_specials && number.is_some_and(|number| number != 0);
-    let mut matches: Vec<_> = episodes
-        .iter()
-        .enumerate()
-        .filter(|(_, (order, item, item_season))| {
-            let item_season = item_season.and_then(|index| seasons.get(index));
-            let same_season = item_season
-                .is_some_and(|known| presentation_key(known).eq_ignore_ascii_case(season_key));
-            if require_ancestry && !same_season {
-                return false;
-            }
-            let current = if support_specials {
-                order
-                    .airs_after_season
-                    .or(order.airs_before_season)
-                    .or(item.parent_index_number)
-            } else {
-                item.parent_index_number
-            };
-            if current.is_some() && number.is_some() && current == number {
-                return true;
-            }
-            if current.is_none() && number.is_none() && is_virtual_location(season) {
-                return item_season.is_none_or(is_virtual_location);
-            }
-            same_season
-        })
-        .collect();
-    if number != Some(0) {
-        // `LibraryManager.Sort`'s LINQ `OrderBy`: stable, and the aired-order
-        // comparer is not a total order, on which `sort_by` may panic.
-        ferrofin_util::stable_sort::stable_sort_by(
-            &mut matches,
-            |(_, (left, _, _)), (_, (right, _, _))| left.compare(right),
-        );
-    }
-    // Stable input SortName order remains for season zero and comparator ties.
-    matches.into_iter().map(|(index, _)| index).collect()
-}
-
-/// Moves the rows at `indexes` out of `episodes`, in that order. An index
-/// is taken once; [`season_episode_rows`] and the all-seasons dedup never
-/// repeat one.
-fn take_episode_rows(episodes: Vec<SeasonEpisodeRow>, indexes: Vec<usize>) -> Vec<BaseItemEntity> {
-    let mut rows: Vec<_> = episodes.into_iter().map(|(_, row, _)| Some(row)).collect();
-    indexes
-        .into_iter()
-        .filter_map(|index| {
-            let row = rows.get_mut(index).and_then(Option::take);
-            debug_assert!(row.is_some(), "episode row {index} missing or listed twice");
-            row
-        })
-        .collect()
 }
 
 /// The query parameters honoured by `GET /Shows/NextUp`.
@@ -436,13 +360,14 @@ struct EpisodesParams {
 /// Port of `TvShowsController.GetEpisodes`. The season-id / season-number /
 /// all-episodes branches mirror C#, but instead of walking the OOP tree the
 /// episodes are queried from `BaseItems` by the series' presentation key plus the
-/// season filter, ordered by aired-episode order.
+/// season filter, ordered by aired-episode order (season 0 by sort name).
 #[utoipa::path(
     get,
     path = "/Shows/{itemId}/Episodes",
     params(("itemId" = String, Path, description = "The series id")),
     responses(
         (status = 200, description = "Episodes returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil series, season or start item id"),
         (status = 404, description = "Series or season not found")
     ),
     tag = "ferrofin"
@@ -465,18 +390,26 @@ async fn get_episodes(
     // Source admits missing rows before applying the explicit request filter.
     let include_missing =
         auth.is_api_key || user.as_ref().is_some_and(|u| u.display_missing_episodes);
+    let episodes_missing = (!include_missing).then_some(false);
     let include_specials = state
         .config
         .configuration()
         .await?
         .display_specials_within_seasons;
     let (series_key, selected_season, actual_series_id) = if let Some(season_id) = query.season_id {
+        // `GetItemById(Guid.Empty)` throws, a 400; only the id the branch reads.
+        super::user_library::reject_nil_item_id(season_id)?;
         let (season, chain) = state
             .library
             .get_item_by_id_for_user_with_chain(season_id, user.as_deref())
             .await?
             .filter(|(item, _)| item.type_.ends_with("Season"))
             .ok_or_else(|| ApiError::NotFound(format!("No season exists with Id {season_id}")))?;
+        // `GetItemById<Video>(startItemId)` throws for `Guid.Empty`: a 400 after the
+        // season's 404, and also when no episode is listed (the returns below).
+        query
+            .start_item_id
+            .map_or(Ok(()), super::user_library::reject_nil_item_id)?;
         // Season.GetEpisodes follows its actual Series, even when the route's
         // series id names another row. An orphan season has no episodes.
         let actual_series = relation_id(season.series_id.as_deref())
@@ -508,12 +441,17 @@ async fn get_episodes(
         let key = presentation_key(&series).to_owned();
         (key, Some(season), actual_series)
     } else {
+        super::user_library::reject_nil_item_id(series_id)?;
         let series = state
             .library
             .get_item_by_id_for_user(series_id, user.as_deref())
             .await?
             .filter(|item| item.type_.ends_with("Series"))
             .ok_or_else(|| ApiError::NotFound("Series not found".to_owned()))?;
+        // As in the season branch: after the series' 404, before any early return.
+        query
+            .start_item_id
+            .map_or(Ok(()), super::user_library::reject_nil_item_id)?;
         (presentation_key(&series).to_owned(), None, series_id)
     };
     // Fetch visible rows in source SortName order. Parse aired metadata once, then
@@ -524,34 +462,44 @@ async fn get_episodes(
         .library
         .get_episode_order_rows(&InternalItemsQuery {
             user: user.clone(),
-            series_presentation_unique_key: Some(series_key),
+            series_presentation_unique_key: Some(series_key.clone()),
             include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Season],
             order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
-            is_missing: (!include_missing).then_some(false),
+            is_missing: episodes_missing,
             dto_options: Arc::clone(&options),
             ..Default::default()
         })
         .await?;
-    // The series' seasons, then any season an episode names that the query
-    // did not return. Episodes refer to them by index, so no row is copied
-    // per episode (gl-1003).
-    let mut seasons = Vec::new();
-    let mut episode_items = Vec::new();
-    for row in rows {
-        if row.type_.ends_with("Season") {
-            seasons.push(row);
-        } else if row.type_.ends_with("Episode") {
-            episode_items.push(row);
-        }
-    }
     let selected = if query.season_id.is_some() {
         selected_season
     } else if let Some(number) = query.season {
-        let Some(season) = seasons
-            .iter()
-            .find(|season| season.index_number == Some(i64::from(number)))
-            .cloned()
-        else {
+        let number = Some(i64::from(number));
+        // `Series.GetSeasons(user)` reads under `SetSeasonQueryOptions`' missing
+        // rule. The query above shares it, so its seasons serve, unless an API key
+        // names a user who hides missing episodes or no user is found.
+        let seasons_missing = season_is_missing(user.as_deref(), None);
+        let found = if seasons_missing == episodes_missing {
+            rows.iter()
+                .filter(|row| row.type_.ends_with("Season"))
+                .find(|season| season.index_number == number)
+                .cloned()
+        } else {
+            state
+                .library
+                .get_item_list(&InternalItemsQuery {
+                    user: user.clone(),
+                    series_presentation_unique_key: Some(series_key),
+                    include_item_types: vec![BaseItemKind::Season],
+                    order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+                    is_missing: seasons_missing,
+                    dto_options: Arc::clone(&options),
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .find(|season| season.index_number == number)
+        };
+        let Some(season) = found else {
             return Ok(Json(QueryResult::new(
                 query.start_index,
                 Some(0),
@@ -562,85 +510,12 @@ async fn get_episodes(
     } else {
         None
     };
-    if let Some(season) = &selected
-        && !seasons
-            .iter()
-            .any(|known| known.id.eq_ignore_ascii_case(&season.id))
-    {
-        seasons.push(season.clone());
-    }
-    // The seasons listed when none is selected: those read for an episode
-    // alone follow them.
-    let listed = seasons.len();
-    let mut known_seasons: std::collections::HashMap<Uuid, Option<usize>> = seasons
-        .iter()
-        .enumerate()
-        .filter_map(|(index, season)| Uuid::parse_str(&season.id).ok().map(|id| (id, Some(index))))
-        .collect();
-    let mut episode_rows = Vec::with_capacity(episode_items.len());
-    for row in episode_items {
-        let season_id =
-            relation_id(row.season_id.as_deref()).or_else(|| relation_id(row.parent_id.as_deref()));
-        let episode_season = if let Some(id) = season_id {
-            if let Some(season) = known_seasons.get(&id) {
-                *season
-            } else {
-                let season = state
-                    .library
-                    .get_item_by_id(id)
-                    .await?
-                    .filter(|item| item.type_.ends_with("Season"))
-                    .map(|season| {
-                        seasons.push(season);
-                        seasons.len() - 1
-                    });
-                known_seasons.insert(id, season);
-                season
-            }
-        } else {
-            None
-        };
-        // Episode.FindSeasonId also resolves episodes stored directly under
-        // the series by their physical season number when SeasonId is empty.
-        let episode_season = episode_season.or_else(|| {
-            (relation_id(row.parent_id.as_deref()) == Some(actual_series_id))
-                .then(|| {
-                    seasons[..listed]
-                        .iter()
-                        .position(|season| season.index_number == row.parent_index_number)
-                })
-                .flatten()
-        });
-        episode_rows.push((aired_episode_order(&row), row, episode_season));
-    }
-    let listed_rows = if let Some(season) = selected {
-        season_episode_rows(
-            &episode_rows,
-            &seasons,
-            &season,
-            include_specials,
-            !include_specials,
-        )
-    } else {
-        // Series.GetEpisodes keeps the last appearance of a positioned special,
-        // placing it in its aired season rather than duplicating season zero.
-        let mut flattened = Vec::new();
-        for season in &seasons[..listed] {
-            flattened.extend(season_episode_rows(
-                &episode_rows,
-                &seasons,
-                season,
-                include_specials,
-                false,
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        flattened.reverse();
-        flattened.retain(|&index| seen.insert(episode_rows[index].1.id.as_str()));
-        flattened.reverse();
-        flattened
-    };
-    let mut episodes = take_episode_rows(episode_rows, listed_rows);
+    let library = &state.library;
+    let mut episodes =
+        series_episode_rows(rows, selected, actual_series_id, include_specials, |id| {
+            library.get_item_by_id(id)
+        })
+        .await?;
     if let Some(missing) = query.is_missing {
         episodes.retain(|item| is_virtual_location(item) == missing);
     }
@@ -775,6 +650,7 @@ struct SeasonsParams {
     params(("itemId" = String, Path, description = "The series id")),
     responses(
         (status = 200, description = "Seasons returned (QueryResult<BaseItemDto>)"),
+        (status = 400, description = "A nil series id"),
         (status = 404, description = "Series not found")
     ),
     tag = "ferrofin"
@@ -786,6 +662,8 @@ async fn get_seasons(
     Query(query): Query<SeasonsParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
+    // `GetItemById<Series>(Guid.Empty)` throws, a 400.
+    super::user_library::reject_nil_item_id(series_id)?;
     let series = state
         .library
         .get_item_by_id_for_user(series_id, user.as_deref())
@@ -842,10 +720,9 @@ fn paginate<T>(items: Vec<T>, start_index: Option<i32>, limit: Option<i32>) -> V
         .and_then(|s| usize::try_from(s).ok())
         .unwrap_or(0);
     let mut page: Vec<T> = items.into_iter().skip(start).collect();
-    if let Some(limit) = limit
-        && limit >= 0
-    {
-        page.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    if let Some(limit) = limit {
+        // `Take` of a negative count takes nothing.
+        page.truncate(usize::try_from(limit).unwrap_or(0));
     }
     page
 }
@@ -875,160 +752,6 @@ crate::query::query_parameters! {
         "fields" => ',',
         "enableImageTypes" => ',',
     } => [("get", "/Shows/{seriesId}/Seasons")];
-}
-
-#[cfg(test)]
-mod episode_season_tests {
-    use super::{SeasonEpisodeRow, season_episode_rows};
-    use ferrofin_db::entities::base_items::{BaseItemEntity, aired_episode_order};
-
-    fn season(number: Option<i64>, key: &str, physical: bool) -> BaseItemEntity {
-        BaseItemEntity {
-            type_: "Season".to_owned(),
-            index_number: number,
-            presentation_unique_key: Some(key.to_owned()),
-            path: physical.then(|| "/media/season".to_owned()),
-            ..Default::default()
-        }
-    }
-    /// An episode whose season is `parent`, an index into the test's seasons.
-    fn row(
-        name: &str,
-        number: Option<i64>,
-        index: i64,
-        air: &serde_json::Value,
-        parent: Option<usize>,
-    ) -> SeasonEpisodeRow {
-        let item = BaseItemEntity {
-            name: Some(name.to_owned()),
-            type_: "Episode".to_owned(),
-            parent_index_number: number,
-            index_number: Some(index),
-            data: Some(air.to_string()),
-            path: Some("/media/episode.mkv".to_owned()),
-            ..Default::default()
-        };
-        (aired_episode_order(&item), item, parent)
-    }
-    /// The names of the episodes [`season_episode_rows`] lists for `season`.
-    fn listed(
-        rows: &[SeasonEpisodeRow],
-        seasons: &[BaseItemEntity],
-        season: &BaseItemEntity,
-        include_specials: bool,
-        require_ancestry: bool,
-    ) -> Vec<String> {
-        season_episode_rows(rows, seasons, season, include_specials, require_ancestry)
-            .into_iter()
-            .map(|index| rows[index].1.name.clone().unwrap())
-            .collect()
-    }
-    #[test]
-    fn season_special_policy_and_aired_order_preserve_the_physical_specials_season() {
-        let seasons = [season(Some(0), "zero", true), season(Some(1), "one", true)];
-        let [zero, one] = [&seasons[0], &seasons[1]];
-        // Input is SortName order; special's title deliberately sorts last.
-        let rows = vec![
-            row("One", Some(1), 1, &serde_json::json!({}), Some(1)),
-            row("Two", Some(1), 2, &serde_json::json!({}), Some(1)),
-            row(
-                "Z Special",
-                Some(0),
-                4,
-                &serde_json::json!({"AirsBeforeSeasonNumber":1,"AirsBeforeEpisodeNumber":2}),
-                Some(0),
-            ),
-        ];
-        assert_eq!(listed(&rows, &seasons, one, false, true), ["One", "Two"]);
-        assert_eq!(
-            listed(&rows, &seasons, one, true, false),
-            ["One", "Z Special", "Two"]
-        );
-        assert_eq!(listed(&rows, &seasons, zero, true, false), ["Z Special"]);
-        assert_eq!(listed(&rows, &seasons, one, false, false), ["One", "Two"]);
-    }
-    #[test]
-    fn unknown_virtual_season_and_presentation_fallback_follow_source_rules() {
-        let unknown = season(None, "unknown", false);
-        let seasons = [
-            season(Some(8), "elsewhere", false),
-            season(Some(8), "physical", true),
-            season(Some(99), "UNKNOWN", true),
-        ];
-        let rows = vec![
-            row("No parent", None, 1, &serde_json::json!({}), None),
-            row("Virtual parent", None, 2, &serde_json::json!({}), Some(0)),
-            row("Physical parent", None, 3, &serde_json::json!({}), Some(1)),
-            row("Key fallback", Some(8), 4, &serde_json::json!({}), Some(2)),
-        ];
-        assert_eq!(
-            listed(&rows, &seasons, &unknown, true, false),
-            ["No parent", "Virtual parent", "Key fallback"]
-        );
-        assert_eq!(
-            listed(&rows, &seasons, &unknown, false, true),
-            ["Key fallback"]
-        );
-        let physical_unknown = season(None, "unknown", true);
-        assert_eq!(
-            listed(&rows, &seasons, &physical_unknown, true, false),
-            ["Key fallback"]
-        );
-    }
-    #[test]
-    fn specials_zero_keeps_sort_name_and_negative_seasons_use_airs_after_precedence() {
-        let seasons = [season(Some(0), "zero", true)];
-        let zero = &seasons[0];
-        let negative = season(Some(-1), "negative", true);
-        let rows = vec![
-            row(
-                "Alpha",
-                Some(0),
-                7,
-                &serde_json::json!({"AirsAfterSeasonNumber":-1,"AirsBeforeSeasonNumber":2}),
-                Some(0),
-            ),
-            row(
-                "Beta",
-                Some(0),
-                1,
-                &serde_json::json!({"AirsBeforeSeasonNumber":-1}),
-                Some(0),
-            ),
-        ];
-        assert_eq!(
-            listed(&rows, &seasons, zero, true, false),
-            ["Alpha", "Beta"]
-        );
-        assert_eq!(
-            listed(&rows, &seasons, &negative, true, false),
-            ["Beta", "Alpha"]
-        );
-        let found = listed(&rows, &seasons, &negative, false, true);
-        assert!(found.is_empty(), "{found:?}");
-    }
-    #[test]
-    fn regular_episode_aired_season_numbers_are_used_and_bad_data_is_neutral() {
-        let one = season(Some(1), "one", true);
-        let seasons = [season(Some(2), "two", true)];
-        let rows = vec![row(
-            "Moved",
-            Some(2),
-            1,
-            &serde_json::json!({"AirsAfterSeasonNumber":1,"AirsBeforeSeasonNumber":3}),
-            Some(0),
-        )];
-        assert_eq!(listed(&rows, &seasons, &one, true, false), ["Moved"]);
-        let found = listed(&rows, &seasons, &one, false, true);
-        assert!(found.is_empty(), "{found:?}");
-        let item = BaseItemEntity {
-            parent_index_number: Some(3),
-            data: Some("broken".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(aired_episode_order(&item).airs_before_season, None);
-        assert_eq!(aired_episode_order(&item).season, Some(3));
-    }
 }
 
 #[cfg(test)]

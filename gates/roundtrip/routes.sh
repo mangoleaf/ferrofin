@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The round trip's routes, sourced by run.sh. A route is one record, everything that makes it differ from the
 # others in its own fields:
-#   1. its name, the fixture's without "jellyfin-"
+#   1. its name, the fixture's without "jellyfin-", then -to-<layout> when it returns to another layout than
+#      Jellyfin's image's (8.), so a fixture can have a route for each
 #   2. the fixture directory: one gates/adoption/build-fixtures.sh builds
 #   3. the generation Ferrofin adopts it as (the boot log's, as in gates/adoption/run.sh's FIXTURE_TABLE)
 #   4. the build log, as <it>.server.log under the fixtures, of that Jellyfin release's own first start on the
@@ -22,30 +23,34 @@
 #      fixture and no generation ("-"), its source built by Ferrofin's first start (stage_ferrofin.sh), and the
 #      first start of the fresh install whose history its export records, on which Jellyfin runs nothing; its
 #      route also runs the version-drift guard, stage_drift.sh)
-# A route is named for its source, and every route returns to the same Jellyfin release (rt_jellyfin_image),
-# always at /config: a route whose Ferrofin runs elsewhere is one whose stored paths the export must rewrite.
+#   8. the layout Jellyfin returns to: docker, its image's (/config, with the cache at /cache), or debian, the
+#      Debian package's four directories (lib.sh RT_DEBIAN_*), for which the export is run with --layout debian,
+#      its config/ moved out to a directory of its own, as an operator moves it (stage_export.sh), and each
+#      directory mounted and named in its JELLYFIN_*_DIR variable (run.sh)
+# Every route returns to the same Jellyfin release (rt_jellyfin_image): a route whose Ferrofin runs elsewhere than
+# Jellyfin is one whose stored paths the export must rewrite.
 # shellcheck disable=SC2034  # read by run.sh
 ROUNDTRIP_ROUTES=(
-  "10.11.8|jellyfin-10.11.8|10.11.8|jellyfin-12.4-from-10|/data|-|path"
-  "10.11.9|jellyfin-10.11.9|10.11.8|oracle/first-start-12.4/jellyfin-10.11.9|/data|-|path"
-  "10.11.10|jellyfin-10.11.10|10.11.11|oracle/first-start-12.4/jellyfin-10.11.10|/data|-|path"
-  "10.11.11|jellyfin-10.11.11|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|path"
-  "12.0|jellyfin-12.0|12.0.0|oracle/first-start-12.4/jellyfin-12.0|/data|-|path"
-  "12.1-from-10|jellyfin-12.1-from-10|12.1.0|oracle/first-start-12.4/jellyfin-12.1-from-10|/data|-|path"
-  "12.1-from-12|jellyfin-12.1-from-12|12.1.0|oracle/first-start-12.4/jellyfin-12.1-from-12|/data|-|path"
-  "12.2-from-10|jellyfin-12.2-from-10|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-10|/data|-|path"
-  "12.2-from-12|jellyfin-12.2-from-12|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-12|/data|-|path"
-  "12.2-from-121|jellyfin-12.2-from-121|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-121|/data|-|path"
-  "12.2-fresh|jellyfin-12.2-fresh|12.2.0|oracle/first-start-12.4/jellyfin-12.2-fresh|/data|-|path"
-  "12.3-from-122|jellyfin-12.3-from-122|12.2.0|jellyfin-12.4-from-123|/data|-|path"
-  "12.3-from-10|jellyfin-12.3-from-10|12.2.0|oracle/first-start-12.4/jellyfin-12.3-from-10|/data|-|path"
-  "12.3-fresh|jellyfin-12.3-fresh|12.2.0|oracle/first-start-12.4/jellyfin-12.3-fresh|/data|-|path"
-  "12.4-from-123|jellyfin-12.4-from-123|12.2.0|jellyfin-12.4-from-123|/config|-|path"
-  "12.4-from-10|jellyfin-12.4-from-10|12.2.0|jellyfin-12.4-from-10|/data|-|path"
-  "12.4-fresh|jellyfin-12.4-fresh|12.2.0|jellyfin-12.4-fresh|/data|-|path"
-  "12.4-debian|jellyfin-12.4-debian|12.2.0|jellyfin-12.4-debian|/var/lib/ferrofin|/etc/ferrofin|path"
-  "native|-|-|jellyfin-12.4-fresh|/data|-|native"
-  "10.11.11-messy|jellyfin-10.11.11-messy|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|messy"
-  "12.4-messy|jellyfin-12.4-messy|12.2.0|jellyfin-12.4-from-123|/data|-|messy"
-  "10.11.11-scale|jellyfin-10.11.11-scale|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|scale"
+  "10.11.8|jellyfin-10.11.8|10.11.8|jellyfin-12.4-from-10|/data|-|path|docker"
+  "10.11.9|jellyfin-10.11.9|10.11.8|oracle/first-start-12.4/jellyfin-10.11.9|/data|-|path|docker"
+  "10.11.10|jellyfin-10.11.10|10.11.11|oracle/first-start-12.4/jellyfin-10.11.10|/data|-|path|docker"
+  "10.11.11|jellyfin-10.11.11|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|path|docker"
+  "12.0|jellyfin-12.0|12.0.0|oracle/first-start-12.4/jellyfin-12.0|/data|-|path|docker"
+  "12.1-from-10|jellyfin-12.1-from-10|12.1.0|oracle/first-start-12.4/jellyfin-12.1-from-10|/data|-|path|docker"
+  "12.1-from-12|jellyfin-12.1-from-12|12.1.0|oracle/first-start-12.4/jellyfin-12.1-from-12|/data|-|path|docker"
+  "12.2-from-10|jellyfin-12.2-from-10|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-10|/data|-|path|docker"
+  "12.2-from-12|jellyfin-12.2-from-12|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-12|/data|-|path|docker"
+  "12.2-from-121|jellyfin-12.2-from-121|12.2.0|oracle/first-start-12.4/jellyfin-12.2-from-121|/data|-|path|docker"
+  "12.2-fresh|jellyfin-12.2-fresh|12.2.0|oracle/first-start-12.4/jellyfin-12.2-fresh|/data|-|path|docker"
+  "12.3-from-122|jellyfin-12.3-from-122|12.2.0|jellyfin-12.4-from-123|/data|-|path|docker"
+  "12.3-from-10|jellyfin-12.3-from-10|12.2.0|oracle/first-start-12.4/jellyfin-12.3-from-10|/data|-|path|docker"
+  "12.3-fresh|jellyfin-12.3-fresh|12.2.0|oracle/first-start-12.4/jellyfin-12.3-fresh|/data|-|path|docker"
+  "12.4-from-123|jellyfin-12.4-from-123|12.2.0|jellyfin-12.4-from-123|/config|-|path|docker"
+  "12.4-from-10|jellyfin-12.4-from-10|12.2.0|jellyfin-12.4-from-10|/data|-|path|docker"
+  "12.4-fresh|jellyfin-12.4-fresh|12.2.0|jellyfin-12.4-fresh|/data|-|path|docker"
+  "12.4-debian|jellyfin-12.4-debian|12.2.0|jellyfin-12.4-debian|/var/lib/ferrofin|/etc/ferrofin|path|docker"
+  "native|-|-|jellyfin-12.4-fresh|/data|-|native|docker"
+  "10.11.11-messy|jellyfin-10.11.11-messy|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|messy|docker"
+  "12.4-messy|jellyfin-12.4-messy|12.2.0|jellyfin-12.4-from-123|/data|-|messy|docker"
+  "10.11.11-scale|jellyfin-10.11.11-scale|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|scale|docker"
 )

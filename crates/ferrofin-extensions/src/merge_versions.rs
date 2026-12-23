@@ -1,7 +1,7 @@
 //! The **Merge Versions** extension — a compiled-in port of
 //! [`jellyfin-plugin-mergeversions`](https://github.com/danieladov/jellyfin-plugin-mergeversions)
-//! (GUID `f21bbed8-3a97-4d8b-88b2-48aaa65427cb`), faithful to upstream 12.0
-//! (`e6f58d6`).
+//! (GUID `f21bbed8-3a97-4d8b-88b2-48aaa65427cb`), faithful to upstream
+//! 12.0.1 (`49ae79e`).
 //!
 //! Groups multiple video files of the same movie/episode into one item with
 //! selectable versions by pointing each alternate's `PrimaryVersionId` at a
@@ -9,9 +9,11 @@
 //! place:
 //! - [`MergeVersionsService`] — the bulk scans (upstream
 //!   `MergeVersionsManager`): movies grouped by `Tmdb` id, episodes by the
-//!   provider-first merge key, with the config-driven excluded-locations and
-//!   inactive-library eligibility filters and the transitive version-group
-//!   expansion of `GetAllAlternateVersions`;
+//!   numbers-first merge key, with the config-driven excluded-locations and
+//!   inactive-library eligibility filters. As upstream calls the server's
+//!   `VideosController`, each group is merged by the core merge behind
+//!   `POST /Videos/MergeVersions` and each item split by the core split behind
+//!   `DELETE /Videos/{itemId}/AlternateSources`;
 //! - [`MergeVersionsExtension`] — the `/Plugins` presentation, the vendored
 //!   upstream settings page, and the two dashboard tasks (upstream
 //!   `MergeMoviesTask`/`MergeEpisodesTask`, 24-hour interval);
@@ -24,13 +26,13 @@
 //!   groups movies by `Tmdb` id alone, which merges the same film across two
 //!   libraries (e.g. hot/cold storage tiers) and hides one copy behind the
 //!   other. The bulk movie task self-heals existing cross-library links
-//!   between `Tmdb`-carrying movies, and a group's expansion drops any
-//!   member it reaches outside the group's library — unlinking it only when
-//!   it points back *into* that library, never breaking a group that lives
-//!   wholly elsewhere. Two consequences to know: the separate-4K-library
-//!   setup, where upstream's `Tmdb`-only key deliberately offered both
-//!   copies as versions of one item, is no longer served (there is no
-//!   opt-out — `LocationsExcluded` is the only knob the settings page has);
+//!   between `Tmdb`-carrying movies, and before a group is merged, a merged
+//!   version of one of its members that sits in another library is unlinked
+//!   (the core merge would move it to the group's primary). Two consequences
+//!   to know: the separate-4K-library setup, where upstream's `Tmdb`-only key
+//!   deliberately offered both copies as versions of one item, is no longer
+//!   served (there is no opt-out — `LocationsExcluded` is the only knob the
+//!   settings page has);
 //!   and a cross-library group made by hand through
 //!   `POST /Videos/MergeVersions` is undone by the next nightly run when
 //!   both copies carry a `Tmdb` id, which logs what it unlinked.
@@ -63,14 +65,13 @@
 //!   key, or of two unnumbered, undated episodes whose file names differ; the
 //!   playlist and collection entries that merge rerouted to the primary stay
 //!   on it.
-//! - Ferrofin models a version group solely by the `PrimaryVersionId` pointer;
-//!   the upstream `OwnerId`/`LocalAlternateVersions`/`LinkedAlternateVersions`
-//!   columns and the linked-child reroute are Jellyfin-internal representation
-//!   with no Ferrofin equivalent.
-//! - The upstream movie loops run their async merges inside `Parallel.ForEach`
-//!   fire-and-forget lambdas (dropping errors); Ferrofin awaits sequentially.
+//! - The four bulk operations run one at a time (see
+//!   [`MergeVersionsService`]); upstream has no lock.
+//! - A group with fewer than two videos left when it is merged (deleted since
+//!   the scan read it) is skipped; upstream's run fails on the controller's
+//!   `400`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -129,7 +130,7 @@ impl Extension for MergeVersionsExtension {
             name: "Merge Versions".to_owned(),
             // The upstream plugin version the port (and its vendored settings
             // page) tracks.
-            version: "12.0.0.0".to_owned(),
+            version: "12.0.1.0".to_owned(),
             description: "Automatically groups multiple files of the same movie or episode \
                           into one item with selectable versions."
                 .to_owned(),
@@ -157,6 +158,8 @@ impl Extension for MergeVersionsExtension {
             .to_vec(),
             enable_in_main_menu: false,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         }]
     }
 
@@ -239,8 +242,7 @@ impl ScheduledTask for MergeMoviesTask {
             tracing::debug!("merge versions disabled; skipping movie merge");
             return Ok(());
         }
-        let report = |p: f64| progress.report(p);
-        self.service.merge_movies(Some(&report)).await
+        self.service.merge_movies(Some(progress)).await
     }
 }
 
@@ -273,8 +275,7 @@ impl ScheduledTask for MergeEpisodesTask {
             tracing::debug!("merge versions disabled; skipping episode merge");
             return Ok(());
         }
-        let report = |p: f64| progress.report(p);
-        self.service.merge_episodes(Some(&report)).await
+        self.service.merge_episodes(Some(progress)).await
     }
 }
 
@@ -363,8 +364,7 @@ impl MergeVersionsService {
             // The general query hides merged alternates (`PrimaryVersionId
             // IS NULL`); the bulk scans must see them — upstream's query
             // does — or already-linked versions are invisible to the
-            // existing-primary probe, the movies' any-unmerged filter, and
-            // the episode self-heal pass.
+            // duplicate filters and the self-heal passes.
             include_owned_items: true,
             ..Default::default()
         };
@@ -388,184 +388,71 @@ impl MergeVersionsService {
         Ok(kept)
     }
 
-    /// Expands a set of items to the union of their existing version groups —
-    /// port of `GetAllAlternateVersions`: from each item, follow its
-    /// `PrimaryVersionId` pointer up and every row pointing at it down, to
-    /// fixpoint. Merging into an already-merged item thus re-groups the whole
-    /// family instead of nesting groups.
-    ///
-    /// An owned row (a stacked part or a local alternate,
-    /// [`is_owned_version`]) is never a member — upstream's
-    /// `GetAllAlternateVersions` lists linked versions only — but the
-    /// members it is a version of are returned as the second set: a video
-    /// with local versions has `MediaSourceCount > 1`, which the primary
-    /// choice reads. The walk goes on through an owned row, up and down: a
-    /// merge left on a version a scan later grouped under another primary
-    /// points at that local version, one level below the group's primary.
-    /// Each row is walked once, so a pointer chain that loops ends.
-    async fn expand_group(
-        &self,
-        seed: &[BaseItemEntity],
-    ) -> Result<(HashMap<String, BaseItemEntity>, HashSet<String>), ServiceError> {
-        let mut group: HashMap<String, BaseItemEntity> = HashMap::new();
-        let mut local: HashSet<String> = HashSet::new();
-        let mut walked: HashSet<String> = HashSet::new();
-        let mut pending: VecDeque<BaseItemEntity> = seed.iter().cloned().collect();
-        while let Some(item) = pending.pop_front() {
-            if !walked.insert(item.id.clone()) {
-                continue;
-            }
-            if let Some(pid) = item.primary_version_id.as_deref()
-                && !walked.contains(pid)
-                && let Ok(pid) = Uuid::parse_str(pid)
-                && let Some(primary) = self.items.retrieve_item(pid).await?
-            {
-                pending.push_back(primary);
-            }
-            let owned = is_owned_version(&item);
-            if let Ok(id) = Uuid::parse_str(&item.id) {
-                for alt in self.items.get_items_by_primary_version(id).await? {
-                    if is_owned_version(&alt) && !owned {
-                        local.insert(item.id.clone());
-                    }
-                    if !walked.contains(&alt.id) {
-                        pending.push_back(alt);
-                    }
-                }
-            }
-            if !owned {
-                group.insert(item.id.clone(), item);
-            }
-        }
-        Ok((group, local))
-    }
-
-    /// Merges one duplicate group — port of the upstream private
-    /// `MergeVersions`: resolve + order by id, expand to the full existing
-    /// groups, pick the primary, and point every other member's
-    /// `PrimaryVersionId` at it. Fewer than two resolvable items is a silent
-    /// no-op (the C# returns), unlike the strict `POST /Videos/MergeVersions`
-    /// route.
+    /// Merges one duplicate group through the core merge
+    /// ([`LibraryManager::merge_versions`], the port of
+    /// `VideosController.MergeVersions`, which upstream calls since
+    /// `23eee6a`): it picks the primary, links every other member to it, and
+    /// moves their playlist and collection entries and their own merged
+    /// versions to it. A group with fewer than two videos left (deleted since
+    /// the scan read it) is skipped, where upstream's run fails on the
+    /// controller's `400`.
     ///
     /// `scope`, when given, is the library ([`library_key`], read against
-    /// the configured libraries) the group belongs to: expansion can walk a
-    /// stale pointer out of that library, and any member it drags in from
-    /// elsewhere is unlinked and dropped instead of re-merged. Callers with no
-    /// library scope (episodes, whose merge key is already series-scoped) pass
-    /// `None` for upstream's semantics.
+    /// the configured libraries) the group belongs to: a merged version of a
+    /// member that sits in another library is unlinked first, or the core
+    /// merge would move it to the primary. Callers with no library scope
+    /// (episodes, whose merge key is already series-scoped) pass `None`.
     async fn merge_group(
         &self,
         ids: &[Uuid],
         scope: Option<(&str, &[VirtualFolderInfo])>,
     ) -> Result<(), ServiceError> {
-        let mut items = Vec::new();
-        for &id in ids {
-            if let Some(row) = self.items.retrieve_item(id).await? {
-                items.push(row);
-            }
-        }
-        items.retain(|item| !is_owned_version(item));
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        items.dedup_by(|a, b| a.id == b.id);
-        if items.len() < 2 {
-            return Ok(());
-        }
-
-        let (mut group, local) = self.expand_group(&items).await?;
         if let Some((scope, folders)) = scope {
-            let foreign: Vec<BaseItemEntity> = group
-                .values()
+            let versions = self.items.get_items_by_primary_version_batch(ids).await?;
+            for version in versions.values().flatten() {
                 // The empty scope is the unscoped bucket: it matches exactly
-                // the movies in no library, the same way grouping keys them.
-                .filter(|item| library_key(folders, item) != scope)
-                .cloned()
-                .collect();
-            for item in &foreign {
-                group.remove(&item.id);
-            }
-            for item in &foreign {
-                // Only the links that reach *into* this library are ours to
-                // cut: leaving one there would keep the foreign copy hidden
-                // in its own library, and unlinked its own scan regroups it.
-                // A foreign item pointing at another foreign item is a group
-                // in that library — expansion merely walked through it, and
-                // breaking it would strand rows this scan can never repair.
-                if let Some(pid) = item.primary_version_id.as_deref()
-                    && group.contains_key(pid)
-                    && let Ok(id) = Uuid::parse_str(&item.id)
+                // the movies in no library, as grouping keys them. A local
+                // version is the scan's, in its primary's folder.
+                if !is_owned_version(version)
+                    && library_key(folders, version) != scope
+                    && let Ok(version) = Uuid::parse_str(&version.id)
                 {
-                    self.persistence.set_primary_version_id(id, None).await?;
+                    self.persistence
+                        .set_primary_version_id(version, None)
+                        .await?;
                 }
             }
-            items.retain(|item| group.contains_key(&item.id));
-            if items.len() < 2 {
-                return Ok(());
-            }
         }
-
-        // Primary selection: the first supplied item (id order) that already
-        // owns alternates and is not itself an alternate — the C#
-        // `MediaSourceCount > 1 && !PrimaryVersionId.HasValue` probe — else
-        // plain files before 3D and disc videos, then the widest.
-        let owns_alternates = |item: &BaseItemEntity| {
-            local.contains(&item.id)
-                || group
-                    .values()
-                    .any(|other| other.primary_version_id.as_deref() == Some(item.id.as_str()))
-        };
-        let primary = items
-            .iter()
-            .find(|i| i.primary_version_id.is_none() && owns_alternates(i))
-            .unwrap_or_else(|| &items[ferrofin_db::item_data::preferred_primary_version(&items)]);
-        let primary_id = primary.id.clone();
-
-        // Targeted single-column writes: the group rows were loaded to decide
-        // the linkage, and a full-row save would write every other column back
-        // stale — a scan or metadata refresh running concurrently (the bulk
-        // tasks share the nightly window with RefreshLibrary) would have its
-        // writes for these rows silently reverted.
-        let Ok(primary_uuid) = Uuid::parse_str(&primary_id) else {
-            return Ok(());
-        };
-        for item in group.values() {
-            let Ok(id) = Uuid::parse_str(&item.id) else {
-                continue;
-            };
-            if item.id == primary_id {
-                if item.primary_version_id.is_some() {
-                    self.persistence.set_primary_version_id(id, None).await?;
-                }
-            } else if item.primary_version_id.as_deref() != Some(primary_id.as_str()) {
-                self.persistence
-                    .set_primary_version_id(id, Some(primary_uuid))
-                    .await?;
+        // One per group, which scales with the library: debug (LOGGING.md).
+        tracing::debug!(members = ids.len(), "merge versions: merging a group");
+        match self.library.merge_versions(ids).await {
+            Err(ServiceError::InvalidInput(reason)) => {
+                tracing::debug!(%reason, "merge versions: group skipped");
+                Ok(())
             }
+            merged => merged,
         }
-        // One per group, and the episode merge passes merged groups again on
-        // every run: the scan's line counts them at info (LOGGING.md rule 1).
-        tracing::debug!(
-            merged = group.len() - 1,
-            primary = %primary_id,
-            "merge versions: merged alternate versions into primary"
-        );
-        Ok(())
     }
 
     /// Splits every item in `ids` from its version group, tolerating items
-    /// that vanished mid-scan (the C# null-checks `GetItemById`).
+    /// that vanished mid-scan (the C# null-checks `GetItemById`), and stops
+    /// between two items once the run is asked to.
     async fn split_each(
         &self,
         ids: &[Uuid],
         progress: Option<MergeProgress<'_>>,
     ) -> Result<(), ServiceError> {
         for (index, &id) in ids.iter().enumerate() {
-            report(progress, percent(index, ids.len()));
+            if stop_requested(progress) {
+                return Ok(());
+            }
             match self.library.remove_alternate_sources(id).await {
                 Ok(()) | Err(ServiceError::NotFound(_)) => {}
                 Err(err) => return Err(err),
             }
+            report(progress, percent(index, ids.len()));
         }
-        report(progress, 100.0);
+        finish(progress);
         Ok(())
     }
 }
@@ -614,6 +501,9 @@ impl MergeVersionsManager for MergeVersionsService {
     async fn merge_movies(&self, progress: Option<MergeProgress<'_>>) -> Result<(), ServiceError> {
         self.ensure_enabled().await?;
         let _bulk_run = self.bulk_run.lock().await;
+        if stop_requested(progress) {
+            return Ok(());
+        }
         tracing::info!("merge versions: scanning for repeated movies");
         // The owning library per movie ([`library_key`]) — the merge scope. A
         // movie in no library (never scanned into one) is "unscoped": it
@@ -643,9 +533,10 @@ impl MergeVersionsManager for MergeVersionsService {
 
         // Self-heal before grouping: unlink any alternate whose library
         // differs from its primary's (groups created before merging was
-        // library-scoped). Without this pass those links never converge —
-        // `expand_group` re-accretes them into every new group, and the
-        // foreign copy stays hidden behind a primary in the other library.
+        // library-scoped). Without this pass those links never converge: the
+        // foreign copy stays hidden behind a primary in the other library,
+        // and the core merge moves it to the primary of any group that
+        // primary joins.
         // Scoped to the Tmdb-carrying movies, the set this task manages: a
         // link between two movies it would never merge is not its to cut.
         // The primary may be outside the eligible set (excluded location,
@@ -693,36 +584,7 @@ impl MergeVersionsManager for MergeVersionsService {
             );
         }
 
-        // Group the Tmdb-carrying movies by (library, that id), tracking
-        // whether each group still has a member that is not already an
-        // alternate (the upstream duplicate filter) — a movie the heal just
-        // unlinked counts as unmerged, or its group would sit out until the
-        // next run a day later. Scoping the key to the owning library is a
-        // deliberate divergence from upstream, which groups by Tmdb id alone:
-        // the same movie held in two libraries (e.g. a slow archive plus a
-        // fast local copy) is two intentionally separate entries, and merging
-        // them hides one behind the other.
-        let mut groups: HashMap<(&str, &str), (Vec<Uuid>, bool)> = HashMap::new();
-        for movie in &movies {
-            let Ok(id) = Uuid::parse_str(&movie.id) else {
-                continue;
-            };
-            let Some(value) = tmdb.get(&id) else {
-                continue; // no Tmdb id → skipped (`ProviderIds.ContainsKey`)
-            };
-            let library = library_of
-                .get(movie.id.as_str())
-                .copied()
-                .unwrap_or_default();
-            let entry = groups.entry((library, value.as_str())).or_default();
-            entry.0.push(id);
-            entry.1 |= movie.primary_version_id.is_none() || healed.contains(&id);
-        }
-        let duplicates: Vec<(&str, Vec<Uuid>)> = groups
-            .into_iter()
-            .filter(|(_, (ids, any_unmerged))| ids.len() > 1 && *any_unmerged)
-            .map(|((library, _), (ids, _))| (library, ids))
-            .collect();
+        let duplicates = movie_duplicates(&movies, &tmdb, &library_of, &healed);
         tracing::info!(
             movies = movies.len(),
             duplicate_groups = duplicates.len(),
@@ -730,10 +592,13 @@ impl MergeVersionsManager for MergeVersionsService {
         );
 
         for (index, (library, ids)) in duplicates.iter().enumerate() {
-            report(progress, percent(index, duplicates.len()));
+            if stop_requested(progress) {
+                return Ok(());
+            }
             self.merge_group(ids, Some((library, &folders))).await?;
+            report(progress, percent(index, duplicates.len()));
         }
-        report(progress, 100.0);
+        finish(progress);
         Ok(())
     }
 
@@ -765,6 +630,9 @@ impl MergeVersionsManager for MergeVersionsService {
     ) -> Result<(), ServiceError> {
         self.ensure_enabled().await?;
         let _bulk_run = self.bulk_run.lock().await;
+        if stop_requested(progress) {
+            return Ok(());
+        }
         tracing::info!("merge versions: scanning for repeated episodes");
 
         // The provider-id maps the merge key consults, in precedence order.
@@ -780,7 +648,7 @@ impl MergeVersionsManager for MergeVersionsService {
             ));
         }
 
-        // The (case-insensitive) merge key per episode — the upstream 12.0 key
+        // The (case-insensitive) merge key per episode — the upstream key
         // scoped to the series row (see `episode_merge_key`).
         let episodes = self
             .eligible_items(BaseItemKind::Episode, |ep| {
@@ -806,11 +674,13 @@ impl MergeVersionsManager for MergeVersionsService {
 
         // Self-heal before grouping: unlink any alternate whose key no longer
         // matches its primary's (e.g. groups created by the old name-scoped
-        // key, which merged episodes across the series rows of two libraries).
-        // Without this pass those links never converge — `expand_group`
-        // re-accretes them into every new group, and a fully-linked stale
-        // group has nothing left to merge, so it is never revisited.
-        let mut healed = 0usize;
+        // key, which merged episodes across the series rows of two libraries,
+        // or by the provider-first key, which merged two episodes sharing a
+        // provider id). Without this pass those links never converge: a
+        // fully-linked stale group has nothing left to merge, so it is never
+        // revisited, and the core merge moves a member's versions to the
+        // primary of any group it joins.
+        let mut healed: HashSet<Uuid> = HashSet::new();
         for ep in &episodes {
             let Some(pid) = ep.primary_version_id else {
                 continue;
@@ -819,23 +689,38 @@ impl MergeVersionsManager for MergeVersionsService {
                 && key != primary_key
             {
                 self.persistence.set_primary_version_id(ep.id, None).await?;
-                healed += 1;
+                healed.insert(ep.id);
             }
         }
-        if healed > 0 {
+        if !healed.is_empty() {
             tracing::info!(
-                healed,
+                healed = healed.len(),
                 "merge versions: unlinked episode versions whose merge key no longer matches"
             );
         }
 
-        let mut groups: HashMap<&str, Vec<Uuid>> = HashMap::new();
+        // Upstream `a2cd6b3`: a group is merged only while one member is
+        // neither a version nor has versions of its own, as the movies' (a
+        // link the heal just cut is gone).
+        let with_versions: HashSet<Uuid> = episodes
+            .iter()
+            .filter(|ep| !healed.contains(&ep.id))
+            .filter_map(|ep| ep.primary_version_id)
+            .collect();
+        let mut groups: HashMap<&str, (Vec<Uuid>, bool)> = HashMap::new();
         for ep in &episodes {
             if let Some(&key) = key_of.get(&ep.id) {
-                groups.entry(key).or_default().push(ep.id);
+                let entry = groups.entry(key).or_default();
+                entry.0.push(ep.id);
+                entry.1 |= (ep.primary_version_id.is_none() || healed.contains(&ep.id))
+                    && !with_versions.contains(&ep.id);
             }
         }
-        let duplicates: Vec<Vec<Uuid>> = groups.into_values().filter(|ids| ids.len() > 1).collect();
+        let duplicates: Vec<Vec<Uuid>> = groups
+            .into_values()
+            .filter(|(ids, any_unmerged)| ids.len() > 1 && *any_unmerged)
+            .map(|(ids, _)| ids)
+            .collect();
         tracing::info!(
             episodes = episodes.len(),
             duplicate_groups = duplicates.len(),
@@ -843,10 +728,13 @@ impl MergeVersionsManager for MergeVersionsService {
         );
 
         for (index, ids) in duplicates.iter().enumerate() {
-            report(progress, percent(index, duplicates.len()));
+            if stop_requested(progress) {
+                return Ok(());
+            }
             self.merge_group(ids, None).await?;
+            report(progress, percent(index, duplicates.len()));
         }
-        report(progress, 100.0);
+        finish(progress);
         Ok(())
     }
 
@@ -864,10 +752,72 @@ impl MergeVersionsManager for MergeVersionsService {
     }
 }
 
-/// Reports `pct` to the progress sink, if any.
+/// Groups the Tmdb-carrying movies by (library, that id) and keeps each group
+/// of two or more that still has a member that is neither a version nor has
+/// versions of its own (the upstream duplicate filter,
+/// `PrimaryVersionId == null && !LinkedAlternateVersions.Any()`): a group
+/// without one is merged already. A link the heal just cut (`healed`) is
+/// gone, or the group would sit out until the next run a day later.
+///
+/// Scoping the key to the owning library is a deliberate divergence from
+/// upstream, which groups by Tmdb id alone: the same movie held in two
+/// libraries (e.g. a slow archive plus a fast local copy) is two
+/// intentionally separate entries, and merging them hides one behind the
+/// other.
+fn movie_duplicates<'a>(
+    movies: &'a [EligibleMovie],
+    tmdb: &'a HashMap<Uuid, String>,
+    library_of: &HashMap<&'a str, &'a str>,
+    healed: &HashSet<Uuid>,
+) -> Vec<(&'a str, Vec<Uuid>)> {
+    let with_versions: HashSet<&str> = movies
+        .iter()
+        .filter(|m| Uuid::parse_str(&m.id).is_ok_and(|id| !healed.contains(&id)))
+        .filter_map(|m| m.primary_version_id.as_deref())
+        .collect();
+    let mut groups: HashMap<(&str, &str), (Vec<Uuid>, bool)> = HashMap::new();
+    for movie in movies {
+        let Ok(id) = Uuid::parse_str(&movie.id) else {
+            continue;
+        };
+        let Some(value) = tmdb.get(&id) else {
+            continue; // no Tmdb id → skipped (`ProviderIds.ContainsKey`)
+        };
+        let library = library_of
+            .get(movie.id.as_str())
+            .copied()
+            .unwrap_or_default();
+        let entry = groups.entry((library, value.as_str())).or_default();
+        entry.0.push(id);
+        entry.1 |= (movie.primary_version_id.is_none() || healed.contains(&id))
+            && !with_versions.contains(movie.id.as_str());
+    }
+    groups
+        .into_iter()
+        .filter(|(_, (ids, any_unmerged))| ids.len() > 1 && *any_unmerged)
+        .map(|((library, _), (ids, _))| (library, ids))
+        .collect()
+}
+
+/// Reports `pct` to the run's progress, if any.
 fn report(progress: Option<MergeProgress<'_>>, pct: f64) {
     if let Some(p) = progress {
-        p(pct);
+        p.report(pct);
+    }
+}
+
+/// Whether the run was asked to stop (upstream's
+/// `ThrowIfCancellationRequested`); a run that then returns is recorded
+/// `Cancelled`. A route's run has no token and always finishes.
+fn stop_requested(progress: Option<MergeProgress<'_>>) -> bool {
+    progress.is_some_and(TaskProgress::stop_requested)
+}
+
+/// Reports a run's completion, unless it was asked to stop (upstream checks
+/// the token once more before `Report(100)`).
+fn finish(progress: Option<MergeProgress<'_>>) {
+    if !stop_requested(progress) {
+        report(progress, 100.0);
     }
 }
 
@@ -877,11 +827,11 @@ fn percent(index: usize, total: usize) -> f64 {
     100.0 * (index + 1) as f64 / total.max(1) as f64
 }
 
-/// The upstream 12.0 `GetEpisodeMergeKey`: the first non-blank provider id
-/// (`Tvdb` → `Tmdb` → `Imdb`), else season/episode numbers, else title
-/// fields and — unlike upstream — the file name's version key (its air date,
-/// or its season and episode numbers), or the file name when it has neither.
-/// The caller lowercases the key (`StringComparer.OrdinalIgnoreCase`).
+/// The upstream `GetEpisodeMergeKey` (`f834b34`): season/episode numbers,
+/// else the first non-blank provider id (`Tvdb` → `Tmdb` → `Imdb`), else
+/// title fields and — unlike upstream — the file name's version key (its air
+/// date, or its season and episode numbers), or the file name when it has
+/// neither. The caller lowercases the key (`StringComparer.OrdinalIgnoreCase`).
 fn episode_merge_key(ep: &BaseItemEntity, provider_id: impl Fn(&str) -> Option<String>) -> String {
     // Every branch is scoped to the series *identity* (presentation key), not
     // the series name — a deliberate divergence from upstream, which groups by
@@ -891,20 +841,14 @@ fn episode_merge_key(ep: &BaseItemEntity, provider_id: impl Fn(&str) -> Option<S
     // series showed missing episodes and undercounted seasons, while players
     // offered every library's copy as a "version". Scoping to the series row
     // keeps merging within one library's series, where a version list of the
-    // same series' releases is what the user expects.
+    // same series' releases is what the user expects. (Upstream's provider
+    // branch carries the series name too, since `f834b34`.)
     let series = ep
         .series_presentation_unique_key
         .as_deref()
         .or(ep.series_id.as_deref())
         .or(ep.series_name.as_deref())
         .unwrap_or_default();
-    for provider in ["Tvdb", "Tmdb", "Imdb"] {
-        if let Some(value) = provider_id(provider)
-            && !value.trim().is_empty()
-        {
-            return format!("{series}|provider:{provider}:{value}");
-        }
-    }
     if let (Some(parent), Some(index)) = (ep.parent_index_number, ep.index_number) {
         // `IndexNumberEnd` lives in the `Data` blob; a null renders as
         // nothing, as in the C# interpolation.
@@ -914,6 +858,13 @@ fn episode_merge_key(ep: &BaseItemEntity, provider_id: impl Fn(&str) -> Option<S
         )
         .map_or_default(|end| end.to_string());
         return format!("{series}|number:{parent}:{index}:{end}");
+    }
+    for provider in ["Tvdb", "Tmdb", "Imdb"] {
+        if let Some(value) = provider_id(provider)
+            && !value.trim().is_empty()
+        {
+            return format!("{series}|provider:{provider}:{value}");
+        }
     }
     // The title fallback also carries the file name's version key — a second
     // deliberate divergence. Upstream keys it on (series, season, name, year)
@@ -1009,11 +960,12 @@ mod tests {
     use super::*;
     use ferrofin_core::{
         FerrofinItemCountService, FerrofinItemPersistenceService, FerrofinItemRepository,
-        FerrofinLibraryManager, FerrofinPeopleRepository,
+        FerrofinLibraryManager, FerrofinLinkedChildrenService, FerrofinPeopleRepository,
     };
     use ferrofin_db::Database;
-    use ferrofin_db::store::{guid_to_db, opt_guid_to_db};
+    use ferrofin_db::store::guid_to_db;
     use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
+    use ferrofin_traits::persistence::LinkedChildrenService;
     use ferrofin_traits::plugins::PluginImage;
 
     // ---- fakes -------------------------------------------------------------
@@ -1197,12 +1149,15 @@ mod tests {
             Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
         let items = Arc::new(FerrofinItemRepository::new(db.clone(), lookup));
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
-        let library = Arc::new(FerrofinLibraryManager::new(
-            items.clone(),
-            Arc::new(FerrofinItemCountService::new(db.clone())),
-            persistence.clone(),
-            Arc::new(FerrofinPeopleRepository::new(db.clone())),
-        ));
+        let library = Arc::new(
+            FerrofinLibraryManager::new(
+                items.clone(),
+                Arc::new(FerrofinItemCountService::new(db.clone())),
+                persistence.clone(),
+                Arc::new(FerrofinPeopleRepository::new(db.clone())),
+            )
+            .with_linked_children(Arc::new(FerrofinLinkedChildrenService::new(db.clone()))),
+        );
         MergeVersionsService::new(items, persistence, library, folders, plugins)
     }
 
@@ -1217,12 +1172,15 @@ mod tests {
                 FerrofinItemRepository::new(db.clone(), lookup),
             )));
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
-        let library = Arc::new(FerrofinLibraryManager::new(
-            items.clone(),
-            Arc::new(FerrofinItemCountService::new(db.clone())),
-            persistence.clone(),
-            Arc::new(FerrofinPeopleRepository::new(db.clone())),
-        ));
+        let library = Arc::new(
+            FerrofinLibraryManager::new(
+                items.clone(),
+                Arc::new(FerrofinItemCountService::new(db.clone())),
+                persistence.clone(),
+                Arc::new(FerrofinPeopleRepository::new(db.clone())),
+            )
+            .with_linked_children(Arc::new(FerrofinLinkedChildrenService::new(db.clone()))),
+        );
         MergeVersionsService::new(
             items,
             persistence,
@@ -1369,8 +1327,8 @@ mod tests {
     }
 
     #[test]
-    fn episode_merge_key_prefers_provider_ids_in_order() {
-        let ep = episode("Show", "Season 1", "Pilot", Some((1, 1)));
+    fn episode_merge_key_takes_provider_ids_in_order_without_numbers() {
+        let ep = episode("Show", "Season 1", "Pilot", None);
         // Tvdb outranks Tmdb outranks Imdb.
         let key = episode_merge_key(&ep, |p| match p {
             "Tvdb" => Some("111".to_owned()),
@@ -1390,9 +1348,15 @@ mod tests {
     }
 
     #[test]
-    fn episode_merge_key_falls_back_to_numbers_then_title() {
+    fn episode_merge_key_prefers_numbers_then_provider_ids_then_title() {
         let ep = episode("Show", "Season 1", "Pilot", Some((1, 2)));
         assert_eq!(episode_merge_key(&ep, |_| None), "Show|number:1:2:");
+        // `f834b34`: the numbers outrank a provider id, which a show's
+        // episodes can share.
+        assert_eq!(
+            episode_merge_key(&ep, |p| (p == "Tvdb").then(|| "111".to_owned())),
+            "Show|number:1:2:"
+        );
         // A multi-episode file's range end is the last component, as the C#
         // renders `IndexNumberEnd`: a double episode is not a version of
         // its first half.
@@ -1528,6 +1492,8 @@ mod tests {
             episode_merge_key(&cold, |_| None)
         );
         // Even a shared Tvdb episode id must not merge across series rows.
+        hot.index_number = None;
+        cold.index_number = None;
         let tvdb = |p: &str| (p == "Tvdb").then(|| "999".to_owned());
         assert_ne!(
             episode_merge_key(&hot, tvdb),
@@ -1808,7 +1774,8 @@ mod tests {
         let hot = Uuid::from_u128(0x8047);
         // The cold library is excluded from the scan, so its rows never reach
         // the grouping pass — but the stale pointers in both directions still
-        // drag them into the hot group through `expand_group`.
+        // tie them to the hot group: the core merge would move a version of a
+        // member to the group's primary.
         let cold_primary = Uuid::from_u128(0x501);
         let cold_alt = Uuid::from_u128(0x502);
         let hot_a = Uuid::from_u128(0x503);
@@ -1817,7 +1784,7 @@ mod tests {
         // nothing but the heal can ever free it.
         let cold_solo = Uuid::from_u128(0x505);
         let hot_solo = Uuid::from_u128(0x506);
-        // A purely intra-cold link that expansion only walks *through*.
+        // A purely intra-cold link, hanging below a cold version of a member.
         let cold_chain = Uuid::from_u128(0x507);
         seed_in_library(&db, cold_primary, cold, Some("/media/cold/a.mkv"), 3840).await;
         seed_in_library(&db, cold_alt, cold, Some("/media/cold/b.mkv"), 2160).await;
@@ -1995,91 +1962,6 @@ mod tests {
         assert_eq!(points_at(primary_of(&db, &svc, local).await), Some(primary));
     }
 
-    /// A copy merged onto a version that a scan later grouped as another
-    /// video's local version sits two levels below that video: the group
-    /// walk reaches the video through the owned version, which stays no
-    /// member, from either end.
-    #[tokio::test]
-    async fn expand_group_walks_through_an_owned_version() {
-        let db = test_db().await;
-        let (head, local, copy) = (
-            Uuid::from_u128(0x45a),
-            Uuid::from_u128(0x45b),
-            Uuid::from_u128(0x45c),
-        );
-        seed(&db, head, BaseItemKind::Episode, None, 1920).await;
-        for (id, owner, primary) in [(local, Some(head), head), (copy, None, local)] {
-            FerrofinItemPersistenceService::new(db.clone())
-                .save_items(&[BaseItemEntity {
-                    id: guid_to_db(id),
-                    type_: stored_type(BaseItemKind::Episode).to_owned(),
-                    width: Some(1280),
-                    owner_id: opt_guid_to_db(owner),
-                    primary_version_id: Some(guid_to_db(primary)),
-                    ..BaseItemEntity::default()
-                }])
-                .await
-                .expect("seed version");
-        }
-        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
-        let row = |id: Uuid| {
-            let svc = &svc;
-            async move { svc.items.retrieve_item(id).await.unwrap().unwrap() }
-        };
-        for seed_id in [copy, head] {
-            let (group, owners) = svc.expand_group(&[row(seed_id).await]).await.unwrap();
-            let mut members: Vec<Uuid> = group
-                .keys()
-                .map(|id| Uuid::parse_str(id).unwrap())
-                .collect();
-            members.sort();
-            assert_eq!(members, vec![head, copy], "from {seed_id}");
-            let owners: Vec<Uuid> = owners
-                .iter()
-                .map(|id| Uuid::parse_str(id).unwrap())
-                .collect();
-            assert_eq!(owners, vec![head]);
-        }
-    }
-
-    #[tokio::test]
-    async fn merge_group_regroups_nested_families() {
-        let db = test_db().await;
-        // Two established pairs: (a1←a2) and (b1←b2). Merging a2+b2 must
-        // re-group the whole family under one primary, not nest pointers.
-        let a1 = Uuid::from_u128(0x421);
-        let a2 = Uuid::from_u128(0x422);
-        let b1 = Uuid::from_u128(0x423);
-        let b2 = Uuid::from_u128(0x424);
-        for (id, w) in [(a1, 1920), (a2, 640), (b1, 1280), (b2, 480)] {
-            seed(&db, id, BaseItemKind::Movie, None, w).await;
-        }
-        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
-        svc.merge_group(&[a1, a2], None).await.expect("group a");
-        svc.merge_group(&[b1, b2], None).await.expect("group b");
-
-        svc.merge_group(&[a2, b2], None).await.expect("regroup");
-
-        // One primary; every other member points straight at it.
-        let mut primaries = Vec::new();
-        for id in [a1, a2, b1, b2] {
-            if primary_of(&db, &svc, id).await.is_none() {
-                primaries.push(id);
-            }
-        }
-        assert_eq!(primaries.len(), 1, "exactly one primary after regroup");
-        let top = guid_to_db(primaries[0]);
-        for id in [a1, a2, b1, b2] {
-            if id != primaries[0] {
-                assert_eq!(
-                    primary_of(&db, &svc, id).await.as_deref(),
-                    Some(top.as_str()),
-                    "{id} must point at the single primary"
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn split_movies_clears_every_group() {
         let db = test_db().await;
@@ -2193,26 +2075,18 @@ mod tests {
     #[tokio::test]
     async fn merge_episodes_prefers_provider_ids_over_titles() {
         let db = test_db().await;
-        // Same Tvdb id but different titles → still one group. A third
-        // episode with a different Tvdb id stays out even with equal titles.
+        // No episode numbers: same Tvdb id but different titles → still one
+        // group. A third episode with a different Tvdb id stays out even
+        // with equal titles.
         let a = Uuid::from_u128(0x441);
         let b = Uuid::from_u128(0x442);
         let other = Uuid::from_u128(0x443);
         seed(&db, a, BaseItemKind::Episode, None, 1920).await;
         seed(&db, b, BaseItemKind::Episode, None, 640).await;
         seed(&db, other, BaseItemKind::Episode, None, 640).await;
-        set_episode_fields(&db, a, "Show", "Season 1", "Pilot", Some((1, 1)), 2020).await;
-        set_episode_fields(
-            &db,
-            b,
-            "Show",
-            "Season 1",
-            "Pilot (Extended)",
-            Some((1, 1)),
-            2020,
-        )
-        .await;
-        set_episode_fields(&db, other, "Show", "Season 1", "Pilot", Some((1, 1)), 2020).await;
+        set_episode_fields(&db, a, "Show", "Season 1", "Pilot", None, 2020).await;
+        set_episode_fields(&db, b, "Show", "Season 1", "Pilot (Extended)", None, 2020).await;
+        set_episode_fields(&db, other, "Show", "Season 1", "Pilot", None, 2020).await;
         set_provider_id(&db, a, "Tvdb", "555").await;
         set_provider_id(&db, b, "Tvdb", "555").await;
         set_provider_id(&db, other, "Tvdb", "556").await;
@@ -2249,6 +2123,178 @@ mod tests {
             "one of a/b is the primary, the other the alternate"
         );
         assert_eq!(primary_of(&db, &svc, other).await, None);
+    }
+
+    /// Upstream `EpisodesWithDifferentNumbersDoNotMergeEvenWithSameProviderId`
+    /// (`f834b34`): a series whose episodes all carry one Tvdb id merges each
+    /// episode's copies, never two episodes. A link the provider-first key
+    /// made between two episodes is undone by the next run.
+    #[tokio::test]
+    async fn merge_episodes_does_not_merge_episodes_with_different_numbers_even_if_provider_ids_match()
+     {
+        let db = test_db().await;
+        let (ep1_hd, ep1_4k) = (Uuid::from_u128(0x4a01), Uuid::from_u128(0x4a02));
+        let (ep2_hd, ep2_4k) = (Uuid::from_u128(0x4a03), Uuid::from_u128(0x4a04));
+        for (id, number, width) in [
+            (ep1_hd, 1, 1920),
+            (ep1_4k, 1, 3840),
+            (ep2_hd, 2, 1920),
+            (ep2_4k, 2, 3840),
+        ] {
+            seed(&db, id, BaseItemKind::Episode, None, width).await;
+            set_episode_fields(
+                &db,
+                id,
+                "Chumbak",
+                "Season 1",
+                "Episode",
+                Some((1, number)),
+                2020,
+            )
+            .await;
+            set_provider_id(&db, id, "Tvdb", "473585").await;
+        }
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+        // The provider-first key merged the second episode into the first.
+        svc.merge_group(&[ep1_4k, ep2_4k], None)
+            .await
+            .expect("provider-id merge");
+
+        svc.merge_episodes(None).await.expect("merge episodes");
+
+        for (alternate, primary) in [(ep1_hd, ep1_4k), (ep2_hd, ep2_4k)] {
+            assert_eq!(primary_of(&db, &svc, primary).await, None, "{primary}");
+            assert_eq!(
+                primary_of(&db, &svc, alternate).await.as_deref(),
+                Some(guid_to_db(primary).as_str()),
+                "{alternate}"
+            );
+        }
+    }
+
+    /// Upstream `AlreadyMergedEpisodesAreNotReMerged` (`a2cd6b3`): a group
+    /// whose members are all merged is not merged again, so nothing is
+    /// written: a playlist entry naming the alternate stays on it, where a
+    /// merge would move it to the primary.
+    #[tokio::test]
+    async fn merge_episodes_skips_groups_merged_already() {
+        let db = test_db().await;
+        let (primary, secondary, playlist) = (
+            Uuid::from_u128(0x4b01),
+            Uuid::from_u128(0x4b02),
+            Uuid::from_u128(0x4b03),
+        );
+        for (id, width) in [(primary, 1920), (secondary, 640)] {
+            seed(&db, id, BaseItemKind::Episode, None, width).await;
+            set_episode_fields(
+                &db,
+                id,
+                "Chumbak",
+                "Season 1",
+                "Episode",
+                Some((1, 1)),
+                2020,
+            )
+            .await;
+        }
+        seed(&db, playlist, BaseItemKind::Playlist, None, 0).await;
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+        svc.merge_episodes(None).await.expect("first merge");
+        assert_eq!(
+            primary_of(&db, &svc, secondary).await.as_deref(),
+            Some(guid_to_db(primary).as_str())
+        );
+        let links = FerrofinLinkedChildrenService::new(db.clone());
+        links
+            .upsert_linked_child(playlist, secondary, 0)
+            .await
+            .expect("playlist entry");
+
+        svc.merge_episodes(None).await.expect("second merge");
+
+        assert_eq!(
+            links
+                .get_linked_children_ids(playlist, None)
+                .await
+                .expect("entries"),
+            [secondary]
+        );
+    }
+
+    /// A movie group whose members are all merged is not merged again either
+    /// (the upstream filter, which the plugin's own owned-version merges never
+    /// tripped): a playlist entry naming the alternate stays on it.
+    #[tokio::test]
+    async fn merge_movies_skips_groups_merged_already() {
+        let db = test_db().await;
+        let (wide, narrow, playlist) = (
+            Uuid::from_u128(0x4e01),
+            Uuid::from_u128(0x4e02),
+            Uuid::from_u128(0x4e03),
+        );
+        for (id, width) in [(wide, 1920), (narrow, 640)] {
+            seed(&db, id, BaseItemKind::Movie, None, width).await;
+            set_provider_id(&db, id, "Tmdb", "603").await;
+        }
+        seed(&db, playlist, BaseItemKind::Playlist, None, 0).await;
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+        svc.merge_movies(None).await.expect("first merge");
+        assert_eq!(
+            primary_of(&db, &svc, narrow).await.as_deref(),
+            Some(guid_to_db(wide).as_str())
+        );
+        let links = FerrofinLinkedChildrenService::new(db.clone());
+        links
+            .upsert_linked_child(playlist, narrow, 0)
+            .await
+            .expect("playlist entry");
+
+        svc.merge_movies(None).await.expect("second merge");
+
+        assert_eq!(
+            links
+                .get_linked_children_ids(playlist, None)
+                .await
+                .expect("entries"),
+            [narrow]
+        );
+    }
+
+    /// A bulk merge merges as `POST /Videos/MergeVersions` does (`23eee6a`):
+    /// the merged copy's playlist entry moves to the primary.
+    #[tokio::test]
+    async fn merge_movies_moves_playlist_entries_to_the_primary() {
+        let db = test_db().await;
+        let (wide, narrow, playlist) = (
+            Uuid::from_u128(0x4c01),
+            Uuid::from_u128(0x4c02),
+            Uuid::from_u128(0x4c03),
+        );
+        for (id, width) in [(wide, 1920), (narrow, 640)] {
+            seed(&db, id, BaseItemKind::Movie, None, width).await;
+            set_provider_id(&db, id, "Tmdb", "603").await;
+        }
+        seed(&db, playlist, BaseItemKind::Playlist, None, 0).await;
+        let links = FerrofinLinkedChildrenService::new(db.clone());
+        links
+            .upsert_linked_child(playlist, narrow, 0)
+            .await
+            .expect("playlist entry");
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+
+        svc.merge_movies(None).await.expect("merge movies");
+
+        assert_eq!(
+            primary_of(&db, &svc, narrow).await.as_deref(),
+            Some(guid_to_db(wide).as_str())
+        );
+        assert_eq!(
+            links
+                .get_linked_children_ids(playlist, None)
+                .await
+                .expect("entries"),
+            [wide]
+        );
     }
 
     /// Sets an episode's stored air date, an RFC 3339 instant
@@ -2572,13 +2618,52 @@ mod tests {
         }
         let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
 
-        let reported = std::sync::Mutex::new(Vec::new());
-        let sink = |p: f64| reported.lock().unwrap().push(p);
-        svc.merge_movies(Some(&sink)).await.expect("merge");
+        let progress = TaskProgress::default();
+        svc.merge_movies(Some(&progress)).await.expect("merge");
 
-        let reported = reported.into_inner().unwrap();
-        assert!(!reported.is_empty(), "{reported:?}");
-        assert_eq!(reported.last().copied(), Some(100.0));
+        assert_eq!(progress.reported(), Some(100.0));
+        assert!(!progress.was_stopped());
+    }
+
+    /// A run asked to stop (Stop, its max runtime, shutdown) merges or splits
+    /// no further group, reports no completion, and is recorded stopped
+    /// (upstream's `ThrowIfCancellationRequested` before each group).
+    #[tokio::test]
+    async fn a_stopped_run_stops_before_the_next_group() {
+        let db = test_db().await;
+        let movies = [Uuid::from_u128(0x4d01), Uuid::from_u128(0x4d02)];
+        let episodes = [Uuid::from_u128(0x4d03), Uuid::from_u128(0x4d04)];
+        for (id, width) in [(movies[0], 1920), (movies[1], 640)] {
+            seed(&db, id, BaseItemKind::Movie, None, width).await;
+            set_provider_id(&db, id, "Tmdb", "603").await;
+        }
+        for (id, width) in [(episodes[0], 1920), (episodes[1], 640)] {
+            seed(&db, id, BaseItemKind::Episode, None, width).await;
+            set_episode_fields(&db, id, "Show", "Season 1", "Pilot", Some((1, 1)), 2020).await;
+        }
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+        svc.merge_group(&movies, None).await.expect("merged movies");
+
+        for run in ["merge movies", "merge episodes", "split movies"] {
+            let progress = TaskProgress::default();
+            progress.cancel_token().cancel();
+            match run {
+                "merge movies" => svc.merge_movies(Some(&progress)).await,
+                "merge episodes" => svc.merge_episodes(Some(&progress)).await,
+                _ => svc.split_movies(Some(&progress)).await,
+            }
+            .expect(run);
+            assert!(progress.was_stopped(), "{run}");
+            assert_eq!(progress.reported(), None, "{run}");
+        }
+        assert_eq!(
+            primary_of(&db, &svc, movies[1]).await.as_deref(),
+            Some(guid_to_db(movies[0]).as_str()),
+            "the split stopped before the movie"
+        );
+        for id in episodes {
+            assert_eq!(primary_of(&db, &svc, id).await, None, "{id}");
+        }
     }
 
     #[tokio::test]
@@ -2624,6 +2709,9 @@ mod tests {
                 ferrofin_traits::stubs::virtual_folders::DisabledVirtualFolderManager,
             ),
             chapters: Arc::new(crate::tests::NoChapters),
+            localization: Arc::new(ferrofin_core::LocalizationManager::default()),
+            server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
+            paths: None,
             users: Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone())),
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
@@ -2634,6 +2722,9 @@ mod tests {
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),
             ),
             media_segment_scan: Arc::new(crate::tests::NoScan),
+            javascript_injector: Arc::new(
+                crate::javascript_injector::JavaScriptInjectorService::new(FakePlugins::disabled()),
+            ),
         };
 
         let tasks = MergeVersionsExtension.tasks(&cx);

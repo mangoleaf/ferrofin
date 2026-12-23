@@ -1268,7 +1268,7 @@ async fn remote_lyric_routes_refuse_a_blank_lyric_id(#[case] method: &str, #[cas
     assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
     let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        problem,
+        ferrofin_api::test_support::without_trace_id(problem),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
             "title": "One or more validation errors occurred.",

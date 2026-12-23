@@ -51,8 +51,10 @@ pub struct UserEntity {
     /// The number of consecutive failed logins (`InvalidLoginAttemptCount`).
     pub invalid_login_attempt_count: i64,
     /// When the user was last active (`LastActivityDate`), if ever.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub last_activity_date: Option<DateTime<Utc>>,
     /// When the user last logged in (`LastLoginDate`), if ever.
+    #[sqlx(try_from = "crate::entities::date_time_text::DateTimeText")]
     pub last_login_date: Option<DateTime<Utc>>,
     /// The lockout threshold (`LoginAttemptsBeforeLockout`), if set.
     pub login_attempts_before_lockout: Option<i64>,

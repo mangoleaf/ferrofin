@@ -50,6 +50,7 @@ use crate::state::AppState;
     path = "/Items/{itemId}/ExternalIdInfos",
     params(("itemId" = String, Path, description = "The item id")),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 200, description = "External id info retrieved", body = Vec<ExternalIdInfo>),
         (status = 404, description = "Item not found")
     ),
@@ -60,6 +61,7 @@ async fn get_external_id_infos(
     RequireAdminWithDefault(auth): RequireAdminWithDefault,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
 ) -> Result<Json<Vec<ExternalIdInfo>>, ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     if state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())

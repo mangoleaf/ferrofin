@@ -1,0 +1,49 @@
+              <!-- Ferrofin's own: build.rs inserts this after the "Allow external script URLs" block. -->
+              <div class="checkboxContainer checkboxContainer-withDescription" style="margin-bottom: 1.5em">
+                <label class="emby-checkbox-label">
+                  <input is="emby-checkbox" type="checkbox" id="ferrofinReplaceLogoCheckbox" checked />
+                  <span>Use Ferrofin branding</span>
+                </label>
+                <div class="fieldDescription checkboxFieldDescription">
+                  Shows Ferrofin's logo in the web client in place of Jellyfin's, Ferrofin's name where the web
+                  client names this server, and Ferrofin's version on the dashboard and in the menu. Saved when
+                  changed; applies at the next page load.
+                </div>
+              </div>
+              <script type="text/javascript">
+                (function () {
+                  // Reads and saves ReplaceJellyfinLogo by itself, so the page's own save
+                  // code is untouched (it keeps the members it does not edit).
+                  // The page's scripts run again at each visit: listen once.
+                  if (window.ferrofinReplaceLogoSetting) {
+                    return;
+                  }
+                  window.ferrofinReplaceLogoSetting = true;
+                  var pluginId = "f5a34f7b-2e8a-4e6a-a722-3a216a81b374";
+                  document.addEventListener("pageshow", function (e) {
+                    if (e.target.id !== "JavaScriptInjectorConfigPage") {
+                      return;
+                    }
+                    var box = e.target.querySelector("#ferrofinReplaceLogoCheckbox");
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                      box.checked = config.ReplaceJellyfinLogo !== false;
+                    });
+                    if (box.dataset.ferrofinBound) {
+                      return;
+                    }
+                    box.dataset.ferrofinBound = "true";
+                    box.addEventListener("change", function () {
+                      Dashboard.showLoadingMsg();
+                      ApiClient.getPluginConfiguration(pluginId)
+                        .then(function (config) {
+                          config.ReplaceJellyfinLogo = box.checked;
+                          return ApiClient.updatePluginConfiguration(pluginId, config);
+                        })
+                        .then(Dashboard.processPluginConfigurationUpdateResult, function () {
+                          Dashboard.hideLoadingMsg();
+                          box.checked = !box.checked;
+                        });
+                    });
+                  });
+                })();
+              </script>

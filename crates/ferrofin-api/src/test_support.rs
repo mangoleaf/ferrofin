@@ -554,17 +554,12 @@ impl AuthorizationContext for FixedAuth {
 /// Implements [`LibraryManager`] for a library fake: the methods given, then
 /// every other required one, which INFRA-level tests never reach.
 macro_rules! fake_library_manager {
-    ($fake:ty { $($given:tt)* }) => {
+    // The fake gives the two item lookups itself, with its other methods.
+    (@lookups $fake:ty { $($given:tt)* }) => {
         #[async_trait]
         impl LibraryManager for $fake {
             $($given)*
 
-            async fn get_item_by_id(
-                &self,
-                _id: Uuid,
-            ) -> Result<Option<BaseItemEntity>, ServiceError> {
-                unimplemented!("fake")
-            }
             async fn query_items(
                 &self,
                 _query: &InternalItemsQuery,
@@ -575,12 +570,6 @@ macro_rules! fake_library_manager {
                 &self,
                 _query: &InternalItemsQuery,
             ) -> Result<Vec<Uuid>, ServiceError> {
-                unimplemented!("fake")
-            }
-            async fn get_item_list(
-                &self,
-                _query: &InternalItemsQuery,
-            ) -> Result<Vec<BaseItemEntity>, ServiceError> {
                 unimplemented!("fake")
             }
             async fn get_latest_item_list(
@@ -670,6 +659,24 @@ macro_rules! fake_library_manager {
             }
         }
     };
+    ($fake:ty { $($given:tt)* }) => {
+        fake_library_manager!(@lookups $fake {
+            $($given)*
+
+            async fn get_item_by_id(
+                &self,
+                _id: Uuid,
+            ) -> Result<Option<BaseItemEntity>, ServiceError> {
+                unimplemented!("fake")
+            }
+            async fn get_item_list(
+                &self,
+                _query: &InternalItemsQuery,
+            ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+                unimplemented!("fake")
+            }
+        });
+    };
 }
 
 /// A fake [`LibraryManager`]; every method is unused by INFRA-level tests.
@@ -730,6 +737,40 @@ fake_library_manager!(CountingRefusals {
     ) -> Result<bool, ServiceError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(false)
+    }
+});
+
+/// [`FakeLibrary`] over a fixed set of items, for the routes that resolve
+/// one: `get_item_by_id` finds it by id, `get_item_list` returns those whose
+/// `SeasonId` is among the query's `ancestor_ids`.
+pub struct ItemsLibrary(pub Vec<BaseItemEntity>);
+
+fake_library_manager!(@lookups ItemsLibrary {
+    async fn queue_library_scan(&self) -> Result<(), ServiceError> {
+        unimplemented!("fake")
+    }
+    async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
+        Ok(self
+            .0
+            .iter()
+            .find(|item| Uuid::parse_str(&item.id).ok() == Some(id))
+            .cloned())
+    }
+    async fn get_item_list(
+        &self,
+        query: &InternalItemsQuery,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|item| {
+                item.season_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_some_and(|season| query.ancestor_ids.contains(&season))
+            })
+            .cloned()
+            .collect())
     }
 });
 
@@ -1798,7 +1839,9 @@ impl SimilarItemsManager for FakeSimilarItems {
     }
 }
 
-/// A fake [`SearchManager`]; every method is unused by INFRA-level tests.
+/// A fake [`SearchManager`]: the search providers find no candidates, so a
+/// `GET /Items` search falls back to the repository's own; hints are unused by
+/// INFRA-level tests.
 pub struct FakeSearch;
 
 #[async_trait]
@@ -1811,9 +1854,9 @@ impl SearchManager for FakeSearch {
     }
     async fn get_search_results(
         &self,
-        _query: &SearchQuery,
+        _query: &ferrofin_traits::library::SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError> {
-        unimplemented!("fake")
+        Ok(Vec::new())
     }
 }
 
@@ -3320,6 +3363,53 @@ pub fn elevated_state_with_library_and_providers(
         Arc::new(FakeFileSystem),
         Arc::new(FakeTasks),
     )
+}
+
+/// `document` without its `traceId`, once that is checked to be the W3C trace
+/// id every problem document carries (`00-<trace>-<span>-<flags>`), so a test
+/// can compare the rest exactly.
+///
+/// # Panics
+///
+/// When `document` has no such `traceId`.
+#[must_use]
+pub fn without_trace_id(mut document: serde_json::Value) -> serde_json::Value {
+    let trace_id = document
+        .as_object_mut()
+        .and_then(|members| members.remove("traceId"));
+    let parts: Vec<usize> = trace_id
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .split('-')
+        .map(str::len)
+        .collect();
+    assert_eq!(parts, [2, 32, 16, 2], "traceId {trace_id:?} in {document}");
+    document
+}
+
+/// The `errors` of the query binder's `400` in `body`, once the rest of the
+/// document is checked to be ASP.NET's `ValidationProblemDetails`: its `type`,
+/// `title` and `status`, and a W3C `traceId` ([`without_trace_id`]).
+///
+/// # Panics
+///
+/// When `body` is not that document.
+#[must_use]
+pub fn query_problem_errors(body: &str) -> serde_json::Value {
+    let document = without_trace_id(
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}")),
+    );
+    assert_eq!(
+        document["type"], "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+        "{body}"
+    );
+    assert_eq!(
+        document["title"], "One or more validation errors occurred.",
+        "{body}"
+    );
+    assert_eq!(document["status"], 400, "{body}");
+    document["errors"].clone()
 }
 
 /// `name=value` pairs for every query member upstream requires on `method`

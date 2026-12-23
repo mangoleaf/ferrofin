@@ -210,9 +210,11 @@ fn num_cpus_for_analysis() -> usize {
 const PACKAGE_NAME: &str = "ferrofin-server";
 
 /// The OpenSubtitles plugin's settings before an admin saves them; the export
-/// reads them too.
+/// reads them too. `CredentialsInvalid` is the plugin's own: the provider sets
+/// it when the API refuses the account, and clears it when a login check of
+/// that account works; a save that leaves it out clears it too.
 pub(crate) const OPENSUBTITLES_DEFAULT_CONFIG: &[u8] =
-    br#"{"ApiKey":"","Username":"","Password":""}"#;
+    br#"{"ApiKey":"","Username":"","Password":"","CredentialsInvalid":false}"#;
 
 /// The assembled application state plus the handles the composition root still
 /// needs after wiring (the concrete host, to flip its startup flag and drive
@@ -925,18 +927,24 @@ pub async fn build_app_state(
         // enabled flag, with its configuration): those ids are refused at
         // load, before any surface is wired. Extensions are reserved even
         // with `disable_extensions`, so the outcome never depends on it.
+        // The id OpenSubtitles had before is reserved too: its directory
+        // holds the account until the boot after the move removes it.
         .with_reserved_ids(
-            std::iter::once(ferrofin_providers::opensubtitles::PLUGIN_ID)
-                .chain(
-                    ferrofin_providers::builtin_plugins::ALL
-                        .iter()
-                        .map(|p| p.id),
-                )
-                .chain(
-                    ferrofin_extensions::builtin_extensions()
-                        .iter()
-                        .map(|extension| extension.id()),
-                ),
+            [
+                ferrofin_providers::opensubtitles::PLUGIN_ID,
+                ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID,
+            ]
+            .into_iter()
+            .chain(
+                ferrofin_providers::builtin_plugins::ALL
+                    .iter()
+                    .map(|p| p.id),
+            )
+            .chain(
+                ferrofin_extensions::builtin_extensions()
+                    .iter()
+                    .map(|extension| extension.id()),
+            ),
         );
         let wasm_dir = config.data_dir.join("plugins");
         let plugin_state_dir = plugin_state_dir.clone();
@@ -1820,7 +1828,8 @@ pub async fn build_app_state(
     let music: Arc<dyn ferrofin_traits::library::MusicManager> = Arc::new(
         FerrofinMusicManager::new(Arc::clone(&item_repository))
             .with_users(Arc::clone(&users))
-            .with_by_name_store(by_name_store.clone()),
+            .with_by_name_store(by_name_store.clone())
+            .with_visibility(Arc::clone(&item_visibility)),
     );
     // What a deleted item leaves on disk besides its media — its metadata
     // folders and extracted data — removed before its rows by the library
@@ -2269,14 +2278,17 @@ pub async fn build_app_state(
     // The Tier-1 plugin manager is built here (ahead of its `with_plugins`
     // injection) so the OpenSubtitles subtitle provider can read its
     // dashboard-managed credentials through it. The OpenSubtitles plugin is
-    // registered so it appears in the dashboard and its `{ApiKey,Username,
-    // Password}` config is settable via `POST /Plugins/{id}/Configuration`.
+    // registered so it appears in the dashboard with the plugin's own
+    // settings page, which reads and saves its `{ApiKey,Username,Password,
+    // CredentialsInvalid}` config through `/Plugins/{id}/Configuration`.
+    let [opensubtitles_page, opensubtitles_script] =
+        ferrofin_providers::opensubtitles::config_pages();
     let mut registered_plugins = vec![
         ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
                 id: ferrofin_providers::opensubtitles::PLUGIN_ID,
-                name: "OpenSubtitles".to_owned(),
-                version: "1.0.0".to_owned(),
+                name: ferrofin_providers::opensubtitles::PLUGIN_NAME.to_owned(),
+                version: ferrofin_providers::opensubtitles::PLUGIN_VERSION.to_owned(),
                 description: "Download subtitles from opensubtitles.com".to_owned(),
                 enabled: true,
                 has_image: false,
@@ -2287,7 +2299,9 @@ pub async fn build_app_state(
             },
             None,
         )
-        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec()),
+        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec())
+        .with_config_page(opensubtitles_page)
+        .with_config_page(opensubtitles_script),
     ];
     // Jellyfin's six IN-TREE provider plugins (TMDb, Studio Images, OMDb,
     // MusicBrainz, ListenBrainz, AudioDB). They are compiled into
@@ -2328,6 +2342,8 @@ pub async fn build_app_state(
             bytes: p.config_page.to_vec(),
             enable_in_main_menu: false,
             content_type: None,
+            display_name: None,
+            menu_icon: None,
         });
         // ListenBrainz's second page, `Name + "Notice"`, served with the type
         // its resource's name gives (`MimeTypes.GetMimeType`).
@@ -2337,6 +2353,8 @@ pub async fn build_app_state(
                 bytes: notice.to_vec(),
                 enable_in_main_menu: false,
                 content_type: Some(ferrofin_model::net::mime_types::get_mime_type("NOTICE.md")),
+                display_name: None,
+                menu_icon: None,
             }),
             None => plugin,
         };
@@ -2414,6 +2432,13 @@ pub async fn build_app_state(
             db.clone(),
         ),
     );
+    // OpenSubtitles took upstream's id (gl-2109): its account and enabled flag
+    // come across from the id it had before.
+    let opensubtitles_moved = ferrofin_core::FerrofinPluginManager::move_plugin_state(
+        &plugin_state_dir,
+        ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID,
+        ferrofin_providers::opensubtitles::PLUGIN_ID,
+    );
     let plugins: Arc<dyn ferrofin_traits::plugins::PluginManager> = Arc::new(
         ferrofin_core::FerrofinPluginManager::new(registered_plugins, plugin_state_dir.clone())
             .with_offered_items(Arc::clone(&plugin_offered_items))
@@ -2453,8 +2478,10 @@ pub async fn build_app_state(
     if let Some(endpoint) = &config.provider_endpoints.opensubtitles {
         opensubtitles = opensubtitles.with_base_url(endpoint);
     }
+    let opensubtitles = Arc::new(opensubtitles);
+    subscribe_opensubtitles(&event_bus, &opensubtitles);
     let subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
-        vec![Arc::new(opensubtitles)];
+        vec![opensubtitles];
     let subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> = Arc::new(
         FerrofinSubtitleManager::new(
             db.clone(),
@@ -2530,21 +2557,49 @@ pub async fn build_app_state(
             Arc::clone(&media_segments),
         ),
     );
+    // The JavaScript Injector extension's service behind the
+    // `/JavaScriptInjector/*` routes, gated on its plugin's enabled flag, and
+    // where the other extensions register their scripts (so built before
+    // their context).
+    let javascript_injector_service = Arc::new(
+        ferrofin_extensions::javascript_injector::JavaScriptInjectorService::new(Arc::clone(
+            &plugins,
+        )),
+    );
+    // A save of the scripts is served from the next request.
+    ferrofin_extensions::javascript_injector::subscribe(&event_bus, &javascript_injector_service);
+    let javascript_injector: Arc<
+        dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager,
+    > = javascript_injector_service;
+    // What the Intro Skipper's hardware decode reads when a scan starts; the
+    // sessions join once they are built, below.
+    let hardware_gates = Arc::new(
+        ferrofin_extensions::ffmpeg::hardware::ServerHardwareGates::new(
+            Arc::clone(&config_trait),
+            Arc::new(ffmpeg.capabilities.clone()),
+        ),
+    );
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
         plugins: Arc::clone(&plugins),
         fingerprinter,
-        ffmpeg: Arc::new(ferrofin_extensions::ffmpeg::Ffmpeg::new(
-            ffmpeg.ffmpeg.to_string_lossy(),
-            ffmpeg.ffprobe.to_string_lossy(),
-        )),
+        ffmpeg: Arc::new(
+            ferrofin_extensions::ffmpeg::Ffmpeg::new(
+                ffmpeg.ffmpeg.to_string_lossy(),
+                ffmpeg.ffprobe.to_string_lossy(),
+            )
+            .with_hardware_decode(Arc::clone(&hardware_gates) as _),
+        ),
         cache_dir: cache_root.child("extensions"),
         merge_versions: Arc::clone(&merge_versions),
         intro_skipper: Arc::clone(&intro_skipper),
         intro_skipper_runtime: Arc::default(),
         virtual_folders: Arc::clone(&virtual_folders),
         chapters: Arc::clone(&chapters),
+        localization: Arc::clone(&localization),
+        server_config: Arc::clone(&config_trait),
+        paths: Some(Arc::clone(&path_manager)),
         users: Arc::clone(&users),
         external_identities: Arc::new(
             ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
@@ -2555,6 +2610,7 @@ pub async fn build_app_state(
         // the destination policy and size limit set above.
         remote_images: Arc::new(ferrofin_providers::remote_images::LimitedImageFetcher),
         media_segment_scan: Arc::clone(&media_segment_scan),
+        javascript_injector: Arc::clone(&javascript_injector),
     };
     // The user manager was built long before the extensions: their
     // authentication and password-reset providers fill its late slots now,
@@ -2579,12 +2635,18 @@ pub async fn build_app_state(
     // from their `PluginConfiguration` documents, so an adopted server does not
     // come up with them at the defaults: the metadata plugins Jellyfin builds
     // in (gl-1574), Intro Skipper, Merge Versions, File Transformation and
-    // OpenSubtitles (gl-1935), under the file names the export writes.
+    // OpenSubtitles (gl-1935), and JavaScript Injector (gl-2097), under the
+    // file names the export writes. Not OpenSubtitles' while its settings
+    // still wait under its previous id: the next boot would remove them.
+    let adopted: Vec<_> = crate::export_cmd::plugins::adopted_documents()
+        .into_iter()
+        .filter(|d| opensubtitles_moved || d.id != ferrofin_providers::opensubtitles::PLUGIN_ID)
+        .collect();
     ferrofin_core::plugin_config_adoption::import_adopted_plugin_configs(
         &std::path::Path::new(&paths.plugins_path()).join("configurations"),
         &plugin_state_dir,
         plugins.as_ref(),
-        &crate::export_cmd::plugins::adopted_documents(),
+        &adopted,
     )
     .await;
     let intro_skipper_analysis = ferrofin_extensions::intro_skipper::analysis(&extension_cx);
@@ -2922,7 +2984,10 @@ pub async fn build_app_state(
         .with_media_sources(Arc::clone(&media_sources))
         // So casting an instant mix expands the seed into the mix (C#
         // `SendPlayCommand` -> `TranslateItemForInstantMix`).
-        .with_music_manager(Arc::clone(&music)),
+        .with_music_manager(Arc::clone(&music))
+        // `DisplaySpecialsWithinSeasons` for a cast continuing into a series
+        // (`SendPlayCommand` -> `Series.GetEpisodes`).
+        .with_configuration(Arc::clone(&config_trait)),
     );
     // The idle-playback and inactive-session checks (C# `StartCheckTimers`)
     // and the idle-session sweep, for this host's lifetime.
@@ -2939,6 +3004,7 @@ pub async fn build_app_state(
         ),
     )));
     let sessions: Arc<dyn ferrofin_traits::session::SessionManager> = sessions_impl;
+    hardware_gates.set_sessions(Arc::clone(&sessions));
     // Every user-data save but a progress report reaches the user's sessions
     // as a batched `UserDataChanged` (upstream's `UserDataChangeNotifier`).
     user_data_impl.set_user_data_changed_sink(Arc::new(
@@ -3614,9 +3680,25 @@ pub async fn build_app_state(
         .with_file_transformations(Arc::clone(&file_transformations))
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
+        .with_javascript_injector(javascript_injector)
         .with_sso(sso)
         .with_backup(backup)
         .with_playback_metrics(playback_metrics);
+
+    // Intro Skipper's projection worker (12.0's hosted `SegmentChange`):
+    // publishes the segment changes journaled before this start, then what
+    // later publishes leave pending. Boot never waits for it, and it never
+    // ends, so it starts with the other endless tasks at the end.
+    let projections = Arc::clone(&state.intro_skipper_analysis);
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move { projections.run_projections().await },
+        tracing::info_span!(
+            parent: None,
+            "intro_skipper_projections",
+            task = "intro_skipper_projections",
+            trigger = "startup"
+        ),
+    )));
 
     // Establishing the watches is a FILESYSTEM WALK, not a registration: an
     // inotify recursive watch adds one kernel watch per directory under every
@@ -3811,11 +3893,33 @@ fn parallel_image_encoding_limit(setting: i32, processors: u32) -> usize {
         .unwrap_or_else(|| usize::try_from(processors).unwrap_or(1).max(1))
 }
 
+/// Tells the OpenSubtitles provider of every save of its plugin's settings,
+/// as `OpenSubtitlesPlugin`'s `ConfigurationChanged` handler tells the
+/// downloader: its login and login backoff are dropped.
+fn subscribe_opensubtitles(
+    bus: &FerrofinEventManager,
+    provider: &Arc<ferrofin_providers::OpenSubtitlesProvider>,
+) {
+    let provider = Arc::clone(provider);
+    bus.subscribe(
+        ferrofin_core::plugin_manager::PLUGIN_CONFIGURATION_CHANGED,
+        Arc::new(move |payload: &str| {
+            let id = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|v| uuid::Uuid::parse_str(v.get("Id")?.as_str()?).ok());
+            if id == Some(ferrofin_providers::opensubtitles::PLUGIN_ID) {
+                provider.configuration_changed();
+            }
+            ferrofin_core::event_manager::consumer_done()
+        }),
+    );
+}
+
 /// Feeds the Intro Skipper's automatic analysis from the event bus (its
 /// `Entrypoint` subscribes to `ILibraryManager.ItemAdded`/`ItemUpdated`/
-/// `ItemRemoved`, `ITaskManager.TaskCompleted` and the plugin's
-/// `ConfigurationChanged`). Each event is handed over on its own task, so the
-/// publisher never waits on analysis bookkeeping.
+/// `ItemRemoved`, and the plugin to its `ConfigurationChanged`). Each event is
+/// handed over on its own task, so the publisher never waits on analysis
+/// bookkeeping.
 fn subscribe_intro_skipper(
     bus: &FerrofinEventManager,
     analysis: &Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperAnalysis>,
@@ -3843,26 +3947,6 @@ fn subscribe_intro_skipper(
                 );
                 tokio::spawn(tracing::Instrument::in_current_span(async move {
                     analysis.items_changed(&added, &updated, &removed).await;
-                }));
-            }
-            ferrofin_core::event_manager::consumer_done()
-        }),
-    );
-    let tasks = Arc::clone(analysis);
-    bus.subscribe(
-        "TaskCompleted",
-        Arc::new(move |payload: &str| {
-            let result = serde_json::from_str::<ferrofin_model::tasks::TaskResult>(payload);
-            if let Err(err) = &result {
-                tracing::debug!(%err, "intro skipper: unreadable TaskCompleted payload");
-            }
-            if let Ok(result) = result {
-                let analysis = Arc::clone(&tasks);
-                let completed =
-                    result.status == ferrofin_model::tasks::TaskCompletionStatus::Completed;
-                let key = result.key.unwrap_or_default();
-                tokio::spawn(tracing::Instrument::in_current_span(async move {
-                    analysis.task_completed(&key, completed).await;
                 }));
             }
             ferrofin_core::event_manager::consumer_done()
@@ -4020,6 +4104,149 @@ mod tests {
     use std::sync::Arc;
 
     use ferrofin_core::system_manager::LibraryStorageProvider as _;
+
+    /// Each compiled-in plugin's number members as `(doubles, ints)`, from its
+    /// `PluginConfiguration.cs`: Jellyfin v12.4's
+    /// `MediaBrowser.Providers/Plugins/*/Configuration`, intro-skipper 12.0 at
+    /// `e29a760` and jellyfin-plugin-ldapauth at `d11c86a`.
+    const NUMBER_MEMBERS: &[(&str, &[&str], &[&str])] = &[
+        ("LDAP-Auth", &[], &["LdapPort"]),
+        (
+            "TMDb",
+            &[],
+            &[
+                "MaxCastMembers",
+                "MaxCrewMembers",
+                "MissingEpisodeRefreshIntervalDays",
+                "SimilarItemsCacheDays",
+                "UpcomingEpisodeGracePeriodDays",
+            ],
+        ),
+        ("MusicBrainz", &["RateLimit"], &[]),
+        (
+            "ListenBrainz Similarity Provider",
+            &["RateLimit"],
+            &["SimilarItemsCacheDays"],
+        ),
+        (
+            "Intro Skipper",
+            &[
+                "AdjustWindowInward",
+                "AdjustWindowOutward",
+                "CreditsEndOffset",
+                "CreditsStartOffset",
+                "EndSnapThreshold",
+                "MaximumTimeSkip",
+                "SilenceDetectionMinimumDuration",
+            ],
+            &[
+                "AnalysisLengthLimit",
+                "AnalysisPercent",
+                "BlackFrameMinimumPercentage",
+                "BlackFrameThreshold",
+                "IntroEndOffset",
+                "IntroStartOffset",
+                "InvertedIndexShift",
+                "MaxParallelism",
+                "MaximumCommercialDuration",
+                "MaximumCreditsDuration",
+                "MaximumFingerprintPointDifferences",
+                "MaximumIntroDuration",
+                "MaximumMovieCreditsDuration",
+                "MaximumPreviewDuration",
+                "MaximumRecapDetectionDuration",
+                "MaximumRecapDuration",
+                "MinimumCommercialDuration",
+                "MinimumCreditsDuration",
+                "MinimumIntroDuration",
+                "MinimumPreviewDuration",
+                "MinimumRecapDetectionDuration",
+                "MinimumRecapDuration",
+                "ProcessThreads",
+                "ScanTimeoutSeconds",
+                "SettledSeasonChromaprintConsensusEpisodes",
+                "SettledSeasonDelayHours",
+                "SilenceDetectionMaximumNoise",
+                "SkipButtonVisibleSeconds",
+                "SkipbuttonHideDelay",
+            ],
+        ),
+    ];
+
+    /// Every number in a compiled-in plugin's default configuration is written
+    /// as its C# member is declared: a `double` with a fraction (`1.0`), an
+    /// `int` without. A save refuses a fraction where the default is an integer
+    /// (`plugin_manager::bind_number`, gl-2159), so a `double` written `1` would
+    /// refuse a valid value, and an `int` written `1.0` would store one its
+    /// reader and Jellyfin's plugin cannot read. A number member this list does
+    /// not name fails until it is checked against the plugin's C#.
+    #[test]
+    fn compiled_in_defaults_write_a_double_with_a_fraction() {
+        fn numbers(value: &serde_json::Value, path: &str, out: &mut Vec<(String, bool)>) {
+            match value {
+                serde_json::Value::Number(n) => out.push((path.to_owned(), n.is_f64())),
+                serde_json::Value::Object(members) => {
+                    for (key, value) in members {
+                        let path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        numbers(value, &path, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        numbers(item, &format!("{path}[]"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut plugins = vec![(
+            "OpenSubtitles".to_owned(),
+            super::OPENSUBTITLES_DEFAULT_CONFIG.to_vec(),
+        )];
+        plugins.extend(
+            ferrofin_providers::builtin_plugins::ALL
+                .iter()
+                .map(|p| (p.name.to_owned(), p.default_config.as_bytes().to_vec())),
+        );
+        plugins.extend(
+            ferrofin_extensions::builtin_extensions()
+                .iter()
+                .map(|e| (e.descriptor().name, e.default_config())),
+        );
+        let mut written = Vec::new();
+        for (name, defaults) in plugins {
+            let defaults: serde_json::Value =
+                serde_json::from_slice(&defaults).expect("a JSON default");
+            let mut found = Vec::new();
+            numbers(&defaults, "", &mut found);
+            written.extend(
+                found
+                    .into_iter()
+                    .map(|(path, fraction)| (name.clone(), path, fraction)),
+            );
+        }
+        let mut declared: Vec<(String, String, bool)> = NUMBER_MEMBERS
+            .iter()
+            .flat_map(|(name, doubles, ints)| {
+                let kind =
+                    |fraction| move |m: &&str| ((*name).to_owned(), (*m).to_owned(), fraction);
+                doubles
+                    .iter()
+                    .map(kind(true))
+                    .chain(ints.iter().map(kind(false)))
+            })
+            .collect();
+        written.sort();
+        declared.sort();
+        assert_eq!(
+            written, declared,
+            "(plugin, member, written with a fraction)"
+        );
+    }
 
     /// gl-554: before the configuration manager seeds `network.json` on an
     /// adopted install's first boot, the listeners bound first read
@@ -4209,8 +4436,8 @@ mod tests {
         async fn rescan(
             &self,
             _season_id: uuid::Uuid,
-        ) -> Result<bool, ferrofin_traits::error::ServiceError> {
-            Ok(false)
+        ) -> Result<(), ferrofin_traits::error::ServiceError> {
+            Ok(())
         }
         async fn erase_cache(
             &self,
@@ -4221,6 +4448,7 @@ mod tests {
         }
         async fn clear_excluded(
             &self,
+            _erase_tombstones: bool,
         ) -> Result<
             ferrofin_traits::intro_skipper::ExcludedClear,
             ferrofin_traits::error::ServiceError,
@@ -4238,29 +4466,11 @@ mod tests {
                 .expect("lock")
                 .push(format!("items {added:?} {updated:?} {removed:?}"));
         }
-        async fn task_completed(&self, key: &str, completed: bool) {
-            self.0
-                .lock()
-                .expect("lock")
-                .push(format!("task {key} {completed}"));
-        }
         async fn plugin_configuration_changed(&self, plugin_id: uuid::Uuid) {
             self.0
                 .lock()
                 .expect("lock")
                 .push(format!("settings {plugin_id}"));
-        }
-        async fn support_bundle(&self) -> String {
-            String::new()
-        }
-        fn operating_system(&self) -> String {
-            String::new()
-        }
-        async fn create_or_replace_segment(
-            &self,
-            _segment: &ferrofin_model::media_segments::MediaSegmentDto,
-        ) -> Result<(), ferrofin_traits::error::ServiceError> {
-            Ok(())
         }
         async fn hides_intros(&self, _item_id: uuid::Uuid) -> bool {
             false
@@ -4288,18 +4498,6 @@ mod tests {
         )
         .await
         .expect("items");
-        let result = ferrofin_model::tasks::TaskResult {
-            key: Some("RefreshLibrary".to_owned()),
-            status: ferrofin_model::tasks::TaskCompletionStatus::Completed,
-            ..serde_json::from_str(r#"{"StartTimeUtc":"2026-10-08T00:00:00Z","EndTimeUtc":"2026-10-08T00:00:01Z","Status":"Failed"}"#)
-                .expect("task result")
-        };
-        bus.publish(
-            "TaskCompleted",
-            &serde_json::to_string(&result).expect("json"),
-        )
-        .await
-        .expect("task");
         bus.publish(
             ferrofin_core::plugin_manager::PLUGIN_CONFIGURATION_CHANGED,
             &format!(r#"{{"Id":"{}"}}"#, id.simple()),
@@ -4307,7 +4505,7 @@ mod tests {
         .await
         .expect("settings");
         for _ in 0..50 {
-            if heard.0.lock().expect("lock").len() == 3 {
+            if heard.0.lock().expect("lock").len() == 2 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4316,11 +4514,7 @@ mod tests {
         heard.sort();
         assert_eq!(
             heard,
-            [
-                format!("items [{id}] [] []"),
-                format!("settings {id}"),
-                "task RefreshLibrary true".to_owned(),
-            ]
+            [format!("items [{id}] [] []"), format!("settings {id}")]
         );
     }
 

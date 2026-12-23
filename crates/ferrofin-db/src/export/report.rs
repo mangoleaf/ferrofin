@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 21] = [
+const TABLE_NOTES: [(&str, &str); 26] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -17,16 +17,36 @@ const TABLE_NOTES: [(&str, &str); 21] = [
         "the links from LDAP-Auth and Single Sign-On identities to users. LDAP-Auth's are written into its settings for Jellyfin's LDAP-Auth plugin (LdapUsers in plugins/configurations/LDAP-Auth.xml). Jellyfin does not know Single Sign-On's provider, so an account Single Sign-On created cannot sign in there until it has the default provider, which saving its profile page in Jellyfin's dashboard gives it; from then on it signs in with a password an administrator sets after saving (one set before is ignored), and with no other, an empty one included",
     ),
     (
+        "FerrofinIntroSkipperAnalyzedItems",
+        "which episodes Intro Skipper analysed, and under which settings; Jellyfin's Intro Skipper plugin analyses again",
+    ),
+    (
         "FerrofinIntroSkipperDisabledEpisodes",
         "the episodes Intro Skipper was told to skip",
     ),
     (
+        "FerrofinIntroSkipperProjectionOperations",
+        "the deletes of published media segments Intro Skipper still owed: another provider's segment deleted in its segment editor while publishing was off or failing stays in Jellyfin's MediaSegments",
+    ),
+    (
+        "FerrofinIntroSkipperProjectionQueue",
+        "the items whose Intro Skipper segments were not yet published; Jellyfin's MediaSegments keeps what was last published, until Jellyfin's Intro Skipper plugin publishes them again",
+    ),
+    (
+        "FerrofinIntroSkipperSeasonOverrides",
+        "Intro Skipper's analysis overrides per season; Jellyfin's Intro Skipper plugin starts its seasons at the plugin-wide settings",
+    ),
+    (
         "FerrofinIntroSkipperSeasonStates",
-        "Intro Skipper's analysis state per season; Jellyfin's Intro Skipper plugin analyses again",
+        "Intro Skipper's analyzer actions and settled-season reanalysis per season; Jellyfin's Intro Skipper plugin analyses again",
     ),
     (
         "FerrofinIntroSkipperSegments",
         "Intro Skipper's segments as detected and edited; those it published stay in Jellyfin's MediaSegments",
+    ),
+    (
+        "FerrofinIntroSkipperTombstones",
+        "the detected Intro Skipper segments a user deleted, which kept analysis from finding them again; Jellyfin's Intro Skipper plugin can detect them again",
     ),
     (
         "FerrofinLiveTvChannels",

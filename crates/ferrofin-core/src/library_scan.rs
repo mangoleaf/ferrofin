@@ -21905,7 +21905,7 @@ fn held_by_unscanned(
                     .any(|scanned| scanned.item_id.is_some() && scanned.item_id == f.item_id)
         })
         .flat_map(|f| &f.locations)
-        .any(|location| path_is_under(path, location.trim_end_matches('/')))
+        .any(|location| path_is_under(path, location.trim_end_matches(std::path::is_separator)))
 }
 
 /// Whether `dir` (listed this pass) holds more than one file, every kind
@@ -23010,12 +23010,25 @@ impl<'a> PathRoots<'a> {
 /// (`GetCollectionFolders`, `series_key_scope`) — and it is computed over
 /// every configured library in both a full and a scoped plan, so the two
 /// cannot disagree about it.
+///
+/// A component boundary is any separator of the platform
+/// ([`std::path::is_separator`]): `/` everywhere, and `\` as well on Windows,
+/// where the library locations and the paths the filesystem watcher reports
+/// (`D:\Video\Movies\a.mkv`) use it. That is upstream's
+/// `ManagedFileSystem.ContainsSubPath` (`IsDirectorySeparator`), less its
+/// case-insensitive comparison on Windows (gl-1450).
 pub(crate) fn path_is_under(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('/');
+    path_is_under_with(path, root, std::path::is_separator)
+}
+
+/// [`path_is_under`] with the separators `is_separator` names, so that the
+/// Windows rule is tested on every host.
+fn path_is_under_with(path: &str, root: &str, is_separator: fn(char) -> bool) -> bool {
+    let root = root.trim_end_matches(is_separator);
     path == root
         || path
             .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
+            .is_some_and(|rest| rest.starts_with(is_separator))
 }
 
 /// What an episode's numbers are read from: `path` below the deepest of
@@ -23046,14 +23059,14 @@ fn library_locations(folders: &[VirtualFolderInfo]) -> impl Iterator<Item = &str
 }
 
 /// The deepest of `libraries` that is `path` or holds it below it, without a
-/// trailing slash.
+/// trailing separator.
 fn library_holding<'l>(
     path: &str,
     libraries: impl IntoIterator<Item = &'l str>,
 ) -> Option<&'l str> {
     libraries
         .into_iter()
-        .map(|root| root.trim_end_matches('/'))
+        .map(|root| root.trim_end_matches(std::path::is_separator))
         .filter(|root| !root.is_empty() && path_is_under(path, root))
         .max_by_key(|root| root.len())
 }
@@ -45588,6 +45601,57 @@ mod tests {
         assert!(super::path_is_under("/media/tv/Show/e.mkv", "/media/tv/"));
         assert!(!super::path_is_under("/media/tv2/e.mkv", "/media/tv"));
         assert!(!super::path_is_under("/media", "/media/tv"));
+    }
+
+    /// Upstream's `ContainsSubPath_Unix_ReturnsExpected` and
+    /// `ContainsSubPath_Windows_ReturnsExpected` (`ManagedFileSystemTests.cs`),
+    /// as `(path, root)`: a path equal to its root is under it here
+    /// (`AreEqual || ContainsSubPath`), and Windows' `C:\MEDIA` row is left out,
+    /// as the comparison stays case-sensitive. Then the watcher's Windows paths:
+    /// a changed file under a library location is found under it, or the
+    /// scoped scan matches no library and adds nothing.
+    #[rstest::rstest]
+    #[case::unix("/media/tv", "/media", false, true)]
+    #[case::unix("/media/tv/show/episode.mkv", "/media", false, true)]
+    #[case::unix("/media/tv", "/media/", false, true)]
+    #[case::unix("/media", "/", false, true)]
+    #[case::unix("/media", "/media", false, true)]
+    #[case::unix("/media/", "/media", false, true)]
+    #[case::unix("/data/media/tv", "/media", false, false)]
+    #[case::unix("/mediastuff/tv", "/media", false, false)]
+    #[case::unix("/data/media/tv", "/data/media", false, true)]
+    #[case::unix("/media", "/media/tv", false, false)]
+    #[case::unix("/media/tv", "/MEDIA", false, false)]
+    #[case::windows(r"C:\media\tv", r"C:\media", true, true)]
+    #[case::windows(r"C:\media\tv", r"C:\media\", true, true)]
+    #[case::windows(r"C:\media", r"C:\", true, true)]
+    #[case::windows(r"C:\media", r"C:\media", true, true)]
+    #[case::windows(r"C:\data\media\tv", r"C:\media", true, false)]
+    #[case::windows(r"C:\mediastuff\tv", r"C:\media", true, false)]
+    #[case::windows(r"C:\media/tv", r"C:\media", true, true)]
+    #[case::windows(r"D:\Video\Movies\a.mkv", r"D:\Video\Movies", true, true)]
+    #[case::windows(r"D:\Video\Movies\Dir\a.mkv", r"D:\Video\Movies\", true, true)]
+    #[case::windows(r"D:\Video\Movies2\a.mkv", r"D:\Video\Movies", true, false)]
+    #[case::windows(r"D:\Video", r"D:\Video\Movies", true, false)]
+    fn path_is_under_follows_contains_sub_path(
+        #[case] path: &str,
+        #[case] root: &str,
+        #[case] windows: bool,
+        #[case] under: bool,
+    ) {
+        let is_separator: fn(char) -> bool = if windows {
+            |c| matches!(c, '/' | '\\')
+        } else {
+            |c| c == '/'
+        };
+        assert_eq!(super::path_is_under_with(path, root, is_separator), under);
+    }
+
+    /// Off Windows a backslash is an ordinary file-name character, not a separator.
+    #[cfg(not(windows))]
+    #[test]
+    fn path_is_under_keeps_backslash_a_name_character_off_windows() {
+        assert!(!super::path_is_under(r"/media/tv\Show/e.mkv", "/media/tv"));
     }
 
     #[rstest::rstest]

@@ -46,9 +46,9 @@ use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
-    PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
-    build_latest_music_albums_query, build_query, media_type_name, non_blank, push_in_list,
-    to_guid_strings,
+    PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
+    build_latest_music_albums_query, build_query, media_type_name, non_blank, page_carries_total,
+    pages_movie_keys, push_in_list, to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
@@ -81,6 +81,7 @@ struct EpisodeOrderRow {
     parent_index_number: Option<i64>,
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
+    sort_name: Option<String>,
     data: Option<String>,
 }
 
@@ -97,6 +98,7 @@ impl From<EpisodeOrderRow> for BaseItemEntity {
             parent_index_number: row.parent_index_number,
             premiere_date: row.premiere_date,
             presentation_unique_key: row.presentation_unique_key,
+            sort_name: row.sort_name,
             data: row.data,
             ..Self::default()
         }
@@ -340,6 +342,21 @@ pub(crate) async fn resolve_descendant_query(
     {
         return Ok(None);
     }
+    let mut resolved = filter.clone();
+    resolved.descendant_roots = Some(descendant_roots(db, parent, None).await?);
+    Ok(Some(resolved))
+}
+
+/// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
+/// read. With `visible_to`, a folder found that the user cannot see
+/// (`IsVisible(user)`) is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
+/// children; one batched visibility check per level.
+pub(crate) async fn descendant_roots(
+    db: &Database,
+    parent: Uuid,
+    visible_to: Option<(&ItemVisibility, &UserEntity)>,
+) -> Result<DescendantQueryRoots, ServiceError> {
     let mut roots = DescendantQueryRoots {
         parent_id: parent,
         closure_roots: vec![parent],
@@ -348,23 +365,29 @@ pub(crate) async fn resolve_descendant_query(
     let mut visited = std::collections::HashSet::from([parent]);
     let mut frontier = vec![parent];
     while !frontier.is_empty() {
-        let discovered = discover_linked_roots(db, &frontier).await?;
-        frontier.clear();
-        for (id, linked_folder) in discovered {
+        let mut found = Vec::new();
+        for (id, linked_folder) in discover_linked_roots(db, &frontier).await? {
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
-                frontier.push(id);
-                roots.link_roots.push(id);
-                if linked_folder {
-                    roots.closure_roots.push(id);
-                }
+                found.push((id, linked_folder));
+            }
+        }
+        if let Some((visibility, user)) = visible_to {
+            let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+            let visible = visibility.visible_ids(&ids, user).await?;
+            found.retain(|(id, _)| visible.contains(id));
+        }
+        frontier.clear();
+        for (id, linked_folder) in found {
+            frontier.push(id);
+            roots.link_roots.push(id);
+            if linked_folder {
+                roots.closure_roots.push(id);
             }
         }
     }
-    let mut resolved = filter.clone();
-    resolved.descendant_roots = Some(roots);
-    Ok(Some(resolved))
+    Ok(roots)
 }
 
 /// Whether `parent` has any `LinkedChildren` row: C# `folder.LinkedChildren.Length > 0`,
@@ -467,12 +490,14 @@ impl FerrofinItemRepository {
     /// the first of each presentation key until `limit` keys are read
     /// (`DistinctBy(PresentationUniqueKey).Take(limit)`, lazy, so the read
     /// stops there), then load those rows newest first (`LoadLatestByIds`,
-    /// `DateCreated DESC, Id DESC`). Stopping early saves reading and decoding
-    /// the rest, not the sort: no index orders the libraries' rows by date, so
-    /// SQLite sorts every matching `(Id, key, date)` before the first row
-    /// streams, as it does for upstream's same `ORDER BY`. The read is a
-    /// `fetch` stream for that reason; dropping it mid-way resets the
-    /// statement.
+    /// `DateCreated DESC, Id DESC`). The read is a `fetch` stream, so stopping
+    /// early saves reading and decoding the rest; dropping it mid-way resets
+    /// the statement. Over a few libraries it saves the sort too: each
+    /// library's rows come newest first off an index and are merged
+    /// (`build_latest_movies_query`). Over more, or past the bind limit, no
+    /// index orders the rows by date, and SQLite sorts every matching `(Id,
+    /// key, date)` before the first row streams, as it does for upstream's
+    /// same `ORDER BY`.
     ///
     /// The newest row of a key stands for it, not the primary version: an
     /// alternate in the primary's library is already hidden by the caller's
@@ -1927,13 +1952,53 @@ impl FerrofinItemRepository {
         Ok(rows)
     }
 
+    /// [`Self::fetch_rows_resolved`] for the page `get_items` returns: the
+    /// rows, and their total when the statement carries it. A grouped movie
+    /// page always does ([`PAGE_TOTAL`]), and any other grouped page or
+    /// box-set collapse does when it is `counted` ([`page_carries_total`]),
+    /// in every row, so an empty page has none.
+    async fn fetch_page_resolved(
+        &self,
+        filter: &InternalItemsQuery,
+        counted: bool,
+    ) -> Result<(Vec<BaseItemEntity>, Option<i32>), ServiceError> {
+        // A movie page in its default order is one of `page_carries_total`'s.
+        if !(page_carries_total(filter) && (counted || pages_movie_keys(filter))) {
+            let rows = self
+                .fetch_rows_resolved(filter, QueryShape::FullRows)
+                .await?;
+            return Ok((rows, None));
+        }
+        let mut qb = build_query(filter, QueryShape::CountedRows);
+        let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
+        let total = rows
+            .first()
+            .map(|row| row.try_get::<i64, _>(PAGE_TOTAL))
+            .transpose()
+            .map_err(db_err)?
+            .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
+        let rows = rows
+            .iter()
+            .map(BaseItemEntity::from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok((rows, total))
+    }
+
     /// Runs a translated query returning only the id and clean-name columns.
     ///
-    /// Same statement as [`Self::fetch_rows`] but for the projection, so the
-    /// rows — and their order — are identical to what `get_item_list` would
-    /// have returned, except that a row of an unknown stored `Type` is kept, as
-    /// the ids-only reads keep it. An `AdjacentTo` window (a few rows) is read
-    /// as whole rows, as `fetch_rows` reads it.
+    /// The same predicates and paging as [`Self::fetch_rows`], ordered by the
+    /// filter's sort keys, except that a row of an unknown stored `Type` is
+    /// kept, as the ids-only reads keep it. Rows that tie on every sort key may
+    /// come back in a different order from `get_item_list`, so a page that ends
+    /// inside such a tie can hold other tied rows: ties come back in the order
+    /// of the statement's driving loop, and SQLite costs a sort by the number of
+    /// columns it carries, so this two-column projection can choose another
+    /// driving index than the full-row read (`BASE_ITEMS_COLUMNS` in
+    /// `translate_query`), as some pages filtered on `is_folder` do. gl-861 asks
+    /// whether to order ties by `Id`, which would make the two orders match. An
+    /// `AdjacentTo` window (a few rows) is read as whole rows, as `fetch_rows`
+    /// reads it.
     async fn fetch_id_clean_names(
         &self,
         filter: &InternalItemsQuery,
@@ -2050,7 +2115,7 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildItemCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:324-409` at v12.2): one [`ItemCounts`] per
+    /// (`BaseItemRepository.ByName.cs:324-409` at v12.4): one [`ItemCounts`] per
     /// `CleanName` of the page, each field the number of in-scope content
     /// items of that kind carrying the value.
     ///
@@ -2061,6 +2126,8 @@ impl FerrofinItemRepository {
     /// counts, the series each value is written on, and the episodes under
     /// those series. Each drives off an index; the single-statement form
     /// left SQLite free to scan every episode in the library (`:418-419`).
+    /// The second runs only for the values the raw counts found on an
+    /// in-scope series, which are the only ones it can return.
     async fn item_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
@@ -2074,20 +2141,12 @@ impl FerrofinItemRepository {
         let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `rawCounts` (`:360-368`): grouped by `(CleanName, Type, SeriesId)`,
-        // counting distinct items, so an item linked to one clean name through
-        // two value rows (two spellings, or Artist and AlbumArtist) counts once.
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
-        );
-        push_value_links(&mut qb, scope, clean_names);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
-        let raw_counts: Vec<(String, String, Option<String>, i64)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        let raw_counts: Vec<(String, String, Option<String>, i64)> =
+            raw_counts_statement(scope, clean_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?;
 
         // Only studios and genres pass down from a series to its episodes; an
         // artist credit does not (`:371`).
@@ -2100,7 +2159,16 @@ impl FerrofinItemRepository {
             .map(|(name, _, series, count)| (name.as_str(), series.as_deref(), *count))
             .collect();
         let episode_counts: HashMap<String, i64> = if inherits_to_episodes {
-            self.episode_counts_by_clean_name(scope, clean_names, &tagged_episodes)
+            // A value has an in-scope series exactly when its raw counts have a
+            // series row: `tagged_series_statement` reads the same join and scope.
+            let mut series_names: Vec<String> = raw_counts
+                .iter()
+                .filter(|(_, ty, _, _)| ty == series_type)
+                .map(|(name, _, _, _)| name.clone())
+                .collect();
+            series_names.sort_unstable();
+            series_names.dedup();
+            self.episode_counts_by_clean_name(scope, &series_names, &tagged_episodes)
                 .await?
         } else {
             let mut direct = HashMap::new();
@@ -2172,31 +2240,30 @@ impl FerrofinItemRepository {
     }
 
     /// Port of v12 `BuildEpisodeCountsByCleanName`
-    /// (`BaseItemRepository.ByName.cs:415-464`): every in-scope episode under a
+    /// (`BaseItemRepository.ByName.cs:411-460`): every in-scope episode under a
     /// series that carries the value counts, plus the episodes that carry it
-    /// themselves under a series that does not.
+    /// themselves under a series that does not. `series_names` are the values
+    /// some in-scope series carries.
     async fn episode_counts_by_clean_name(
         &self,
         scope: &ByNameScope<'_>,
-        clean_names: &[String],
+        series_names: &[String],
         tagged_episodes: &[(&str, Option<&str>, i64)],
     ) -> Result<HashMap<String, i64>, ServiceError> {
-        let series_type = stored_type_name(BaseItemKind::Series).unwrap_or_default();
         let episode_type = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
 
-        // `taggedSeries` (`:424-430`): the in-scope series each value is on.
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new(r#"SELECT iv."CleanValue", ci."Id" FROM "#);
-        push_value_links(&mut qb, scope, clean_names);
-        qb.push(r#" AND ci."Type" = "#).push_bind(series_type);
-        push_content_scope(&mut qb, scope, InnerScope::Counts);
-        let tagged_series: Vec<(String, String)> = qb
-            .build_query_as()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
+        // `taggedSeries` (`:420-426`): the in-scope series each value is on.
+        let tagged_series: Vec<(String, String)> = if series_names.is_empty() {
+            Vec::new()
+        } else {
+            tagged_series_statement(scope, series_names)
+                .build_query_as()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?
+        };
 
-        // `episodesPerSeries` (`:432-440`): in-scope episodes per tagged series.
+        // `episodesPerSeries` (`:428-437`): in-scope episodes per tagged series.
         let mut series_ids: Vec<String> = tagged_series.iter().map(|(_, id)| id.clone()).collect();
         series_ids.sort_unstable();
         series_ids.dedup();
@@ -2401,7 +2468,8 @@ impl FerrofinItemRepository {
         // changes no plan.
         qb.push(r#", bi."Id" ASC"#);
         if let Some(limit) = filter.limit {
-            qb.push(" LIMIT ").push_bind(i64::from(limit));
+            // A literal, as in `translate_query`'s `append_paging`.
+            qb.push(" LIMIT ").push(limit);
             let offset = filter.start_index.unwrap_or(0);
             if offset > 0 {
                 qb.push(" OFFSET ").push_bind(i64::from(offset));
@@ -2550,6 +2618,54 @@ fn push_value_links(
     push_in_list(qb, r#"iv."Type""#, scope.type_ints);
     qb.push(" AND ");
     push_in_list(qb, r#"iv."CleanValue""#, clean_names);
+}
+
+/// The statement behind upstream's `rawCounts` (`ByName.cs:361-369`): per
+/// `(CleanValue, Type, SeriesId)`, the in-scope items carrying one of
+/// `clean_names`, counted distinct, so an item linked to one clean name through
+/// two value rows (two spellings, or Artist and AlbumArtist) counts once.
+fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
+    );
+    push_value_links(&mut qb, scope, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb.push(r#" GROUP BY iv."CleanValue", ci."Type", ci."SeriesId""#);
+    qb
+}
+
+/// The statement behind upstream's `taggedSeries` (`ByName.cs:420-426`): the
+/// in-scope series carrying one of `clean_names`, as `(CleanValue, series id)`.
+///
+/// `CROSS JOIN` pins the join order to ci → ivm → iv: every series by
+/// `IX_BaseItems_Type_…` (`Type=?`), the scope on each, its map rows by
+/// `IX_ItemValuesMap_ItemId`, each value by its primary key. Left to itself
+/// the planner pairs every page value with every series and probes the map
+/// once per pair: 590,411 VM steps for the TV studios list of the benchmark
+/// corpus (250 series, 167 studios), 111,373 for its genres (32); pinned, it
+/// reads each series' own map rows, 16,188 and 18,918. That walk does not
+/// shrink with the page: one genre costs 13,634 where the pairs cost 4,851.
+/// Reading the series in the raw counts' walk instead (a series id as a fifth
+/// group key) cost 4 steps on every in-scope value link, 36,005 more on the
+/// movie genres list, which has no series.
+/// `tagged_series_statement_walks_series_then_their_map_rows` pins the plan.
+fn tagged_series_statement(
+    scope: &ByNameScope<'_>,
+    clean_names: &[String],
+) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."CleanValue", ci."Id" FROM "BaseItems" ci
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = ci."Id"
+           CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE ci."Type" = "#,
+    );
+    qb.push_bind(stored_type_name(BaseItemKind::Series).unwrap_or_default())
+        .push(" AND ");
+    push_in_list(&mut qb, r#"iv."Type""#, scope.type_ints);
+    qb.push(" AND ");
+    push_in_list(&mut qb, r#"iv."CleanValue""#, clean_names);
+    push_content_scope(&mut qb, scope, InnerScope::Counts);
+    qb
 }
 
 /// Which of v12's two inner filters a content-row predicate set is.
@@ -3380,7 +3496,8 @@ async fn scope_to_user_libraries_prepared(
 
 /// Whether `filter`'s rows can hold a playlist its user may not see, and no one
 /// else checks: a query limited to kinds or leaves that leave `Playlist` out pays
-/// nothing. Named ids stop at their own check (`retain_visible_ids`), and a plain
+/// nothing. Named ids stop at their own check (`retain_visible_ids`), a search's
+/// candidates at `ProviderSearch::page` (gl-2223), and a plain
 /// folder's direct children at `Folder.GetChildren`'s.
 ///
 /// TODO(gl-1127): box sets `BoxSet.IsVisible` hides are still listed.
@@ -4008,6 +4125,32 @@ fn swap_image_files(first: &std::path::Path, second: &std::path::Path) -> std::i
     Err(error)
 }
 
+/// [`swap_image_files`] on the blocking pool, then each file's write time, which
+/// `SwapImagesAsync` reads back. A file or folder that is gone is a
+/// [`ServiceError::NotFound`], as `File.Copy`'s `FileNotFoundException` and
+/// `DirectoryNotFoundException` are `ExceptionMiddleware`'s 404.
+pub(crate) async fn swap_image_files_dated(
+    path1: String,
+    path2: String,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), ServiceError> {
+    tokio::task::spawn_blocking(move || {
+        let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
+        swap_image_files(path1, path2)?;
+        Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
+    })
+    .await
+    .map_err(|error| ServiceError::backend(error.to_string()))?
+    .map_err(|error| {
+        let message = format!("swap image files: {error}");
+        match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                ServiceError::not_found(message)
+            }
+            _ => ServiceError::backend(message),
+        }
+    })
+}
+
 /// `!ItemImageInfo.IsLocalFile`: upstream's case-insensitive `StartsWith("http")`.
 fn is_remote_image_path(path: &str) -> bool {
     path.get(..4)
@@ -4063,6 +4206,71 @@ impl ItemRepository for FerrofinItemRepository {
             .await?
             .unwrap_or(filter),
         ))
+    }
+
+    async fn search_provider_candidates(
+        &self,
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        user: Option<&UserEntity>,
+    ) -> Result<Vec<ferrofin_traits::library::SearchResult>, ServiceError> {
+        // `rawSearchTerm = SearchTerm.Trim().RemoveDiacritics()` and its
+        // `GetCleanValue`: a term that is empty either way finds nothing.
+        let raw = ferrofin_util::string_extensions::remove_diacritics(query.search_term.trim());
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clean = crate::text_util::get_clean_value(&raw);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `ApplyUserAccessFilter`: `SearchQueryAccessFilter.Build`, an
+        // `InternalItemsQuery(user)` with the query's types and by-name items
+        // unless a parent scopes the search, through `ConfigureUserAccess`.
+        let access = match user {
+            Some(user) => {
+                let mut filter = InternalItemsQuery {
+                    include_item_types: query.include_item_types.clone(),
+                    exclude_item_types: query.exclude_item_types.clone(),
+                    include_items_by_name: Some(query.parent_id.is_none_or(|id| id.is_nil())),
+                    ..InternalItemsQuery::default()
+                };
+                filter.set_user(Arc::new(user.clone()));
+                Some(
+                    scope_to_user_libraries(
+                        &self.db,
+                        &self.virtual_paths,
+                        self.visibility().as_deref(),
+                        &self.user_views,
+                        &filter,
+                    )
+                    .await?
+                    .unwrap_or(filter),
+                )
+            }
+            None => None,
+        };
+        let limit = query
+            .limit
+            .unwrap_or(crate::translate_query::DEFAULT_SEARCH_LIMIT);
+        let rows: Vec<(String, i64)> = crate::translate_query::build_search_provider_query(
+            query,
+            &clean,
+            access.as_ref(),
+            limit,
+        )
+        .build_query_as()
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, score)| {
+                Some(ferrofin_traits::library::SearchResult {
+                    item_id: Uuid::parse_str(&id).ok()?,
+                    score: f32::from(i16::try_from(score).ok()?),
+                })
+            })
+            .collect())
     }
 
     async fn retrieve_item(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
@@ -4185,9 +4393,12 @@ impl ItemRepository for FerrofinItemRepository {
             };
             return Ok(QueryResult::new(Some(start_index), Some(total), items));
         }
-        let rows = self
-            .fetch_rows_resolved(filter, QueryShape::FullRows)
-            .await?;
+        // Counted when asked for and paged; otherwise (`GetItemList`, or
+        // unpaged) `GetItems` answers the page and its length (v12.4
+        // `BaseItemRepository.Querying.cs:34-40`).
+        let counted =
+            filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0);
+        let (rows, page_total) = self.fetch_page_resolved(filter, counted).await?;
         // What SQL produced, before `mapped_rows` drops a row of an unknown
         // type: that is what tells a short page, as upstream counts in SQL.
         let sql_len = i32::try_from(rows.len()).unwrap_or(i32::MAX);
@@ -4214,18 +4425,16 @@ impl ItemRepository for FerrofinItemRepository {
         // by-name path.)
         let count_is_known =
             filter.limit.is_some_and(|limit| sql_len < limit) && (sql_len > 0 || start_index == 0);
-        let total =
-            if filter.enable_total_record_count && (filter.limit.is_some() || start_index > 0) {
-                if count_is_known {
-                    sql_len + start_index
-                } else {
-                    self.fetch_count_resolved(filter).await?
-                }
-            } else {
-                // Uncounted or unpaged: `GetItems` answers `GetItemList`'s page and
-                // its length (v12.4 `BaseItemRepository.Querying.cs:34-40`).
-                page_len
-            };
+        let total = if !counted {
+            page_len
+        } else if count_is_known {
+            sql_len + start_index
+        } else if let Some(page_total) = page_total {
+            // The page statement counted its own groups.
+            page_total
+        } else {
+            self.fetch_count_resolved(filter).await?
+        };
         Ok(QueryResult::new(Some(start_index), Some(total), items))
     }
 
@@ -4683,14 +4892,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `SwapImagesAsync` swaps the CONTENTS of the two files — the rows keep
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
-        let modified = tokio::task::spawn_blocking(move || {
-            let (path1, path2) = (std::path::Path::new(&path1), std::path::Path::new(&path2));
-            swap_image_files(path1, path2)?;
-            Ok::<_, std::io::Error>((file_date_modified(path1), file_date_modified(path2)))
-        })
-        .await
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .map_err(|error| ServiceError::backend(format!("swap image files: {error}")))?;
+        let modified = swap_image_files_dated(path1, path2).await?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
@@ -4861,14 +5063,11 @@ impl ItemRepository for FerrofinItemRepository {
         // giant `IN` per facet. The old "resolve every matching id in the app, then
         // re-send them as a thousand-parameter IN, four times" round-trip dominated the
         // Filters/Filters2/Years CPU under load. Years and ratings come from the
-        // same rows, so one statement reads both.
+        // same rows, so one statement reads both; the genres and the tags come
+        // from those rows' map rows, so a second statement reads both (two
+        // under an ancestor scope, `distinct_genres_and_tags`).
         let (years, official_ratings) = self.distinct_years_and_ratings(filter).await?;
-        let genres = self
-            .distinct_item_values(filter, ItemValueType::Genre)
-            .await?;
-        let tags = self
-            .distinct_item_values(filter, ItemValueType::Tags)
-            .await?;
+        let (genres, tags) = self.distinct_genres_and_tags(filter).await?;
 
         Ok(QueryFiltersLegacy {
             genres,
@@ -4898,7 +5097,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `BaseItemRepository.GetTagNames` (v12.2 `ByName.cs:121-147`) takes the
         // `Tags` values of the items `TranslateQuery` matches, grouped by
         // `CleanValue`, `MIN(Value)` per group, ordered by that value: the
-        // legacy facet's own statement. `LibraryManager.GetTagNames` applies
+        // legacy facets' grouping, for one type. `LibraryManager.GetTagNames` applies
         // `AddUserToQuery` and `SetTopParentOrAncestorIds` first: here
         // `top_parent_or_ancestor_scope`, then the view resolution, which
         // applies the user's libraries as the other facets do.
@@ -5117,6 +5316,43 @@ impl FerrofinItemRepository {
         ))
     }
 
+    /// [`Self::distinct_item_values`] of `Genre` and of `Tags`: upstream's two
+    /// facet queries over one `baseQuery`, read in one walk of the matching
+    /// items ([`genres_and_tags_statement`]) unless `filter` has an ancestor
+    /// scope.
+    async fn distinct_genres_and_tags(
+        &self,
+        filter: &InternalItemsQuery,
+    ) -> Result<(Vec<String>, Vec<String>), ServiceError> {
+        // An ancestor scope (a folder or a series; a library or a view was
+        // rewritten to its top parents) is an `EXISTS` on `AncestorIds` per
+        // item, which no `BaseItems` index serves: a walk of the items reads
+        // every item on the server, where the per-type statements test it on
+        // their links only (bench corpus, a series: 850,703 VM steps against
+        // 347,362).
+        if !filter.ancestor_ids.is_empty() {
+            return Ok((
+                self.distinct_item_values(filter, ItemValueType::Genre)
+                    .await?,
+                self.distinct_item_values(filter, ItemValueType::Tags)
+                    .await?,
+            ));
+        }
+        let rows: Vec<(i64, String)> = genres_and_tags_statement(filter)
+            .build_query_as()
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_err)?;
+        // Each type's rows are already in its own order; the statement reads
+        // no type but these two.
+        let genre = i64::from(i32::from(ItemValueType::Genre));
+        let (genres, tags): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(t, _)| *t == genre);
+        Ok((
+            genres.into_iter().map(|(_, value)| value).collect(),
+            tags.into_iter().map(|(_, value)| value).collect(),
+        ))
+    }
+
     /// Distinct display values of one `ItemValues` type over the filter's matching items.
     async fn distinct_item_values(
         &self,
@@ -5190,6 +5426,39 @@ fn item_values_statement(
     qb.push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
     qb.push(r#" GROUP BY iv."CleanValue" ORDER BY MIN(iv."Value")"#);
+    qb
+}
+
+/// The statement [`FerrofinItemRepository::distinct_genres_and_tags`] runs:
+/// `(Type, MIN("Value"))` per `(Type, CleanValue)` of the genres and the tags
+/// of the items `filter` matches, ordered by type and then by that value, so
+/// each type's rows are [`item_values_statement`]'s for it.
+///
+/// `CROSS JOIN` pins the join order to bi → ivm → iv: the matching items,
+/// reached as [`years_and_ratings_statement`] reaches them, then each item's
+/// map rows by `IX_ItemValuesMap_ItemId` and each value by its primary key.
+/// [`item_values_statement`]'s order walks every map row of its type on the
+/// server and probes each one's item for the scope, so its cost follows the
+/// server's links, not the scope; this one reads the scope's items once, and
+/// their map rows of every type once, for both facets (bench corpus, the
+/// movies library's dialog: 375,909 VM steps against 753,192; the TV shows':
+/// 25,607 against 536,316). `filter` has no ancestor scope (see
+/// [`FerrofinItemRepository::distinct_genres_and_tags`]).
+/// `genres_and_tags_statement_walks_items_then_map_then_values` pins it.
+fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        r#"SELECT iv."Type", MIN(iv."Value") FROM "BaseItems" AS bi
+           CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = bi."Id"
+           CROSS JOIN "ItemValues" AS iv ON iv."ItemValueId" = ivm."ItemValueId"
+           WHERE iv."Type" IN ("#,
+    );
+    qb.push_bind(i64::from(i32::from(ItemValueType::Genre)));
+    qb.push(", ");
+    qb.push_bind(i64::from(i32::from(ItemValueType::Tags)));
+    qb.push(r#") AND bi."Id" <> "#);
+    qb.push_bind(PLACEHOLDER_ID);
+    append_predicates(&mut qb, filter);
+    qb.push(r#" GROUP BY iv."Type", iv."CleanValue" ORDER BY iv."Type", MIN(iv."Value")"#);
     qb
 }
 
@@ -5592,6 +5861,114 @@ mod tests {
         assert!(rows.iter().all(|child| !child.linked));
     }
 
+    /// A folder's children are found through `IX_BaseItems_ParentId` and the
+    /// links' parent index, never a scan of every `BaseItems` row: a folder
+    /// with no physical folders of its own (a box set, a playlist) and a
+    /// library root over several, with and without links (gl-2149).
+    #[tokio::test]
+    async fn folder_children_seek_the_parent_index_never_scan_every_item() {
+        let db = test_db().await;
+        let folders = [Uuid::from_u128(0xB1), Uuid::from_u128(0xB2)];
+        for (physical, include_linked) in [
+            (&[][..], true),
+            (&[][..], false),
+            (&folders[..], true),
+            (&folders[..], false),
+        ] {
+            let plan = crate::latest_tv_repository::explain(
+                &db,
+                crate::translate_query::build_folder_children_query(
+                    Uuid::from_u128(0xB0),
+                    physical,
+                    include_linked,
+                ),
+            )
+            .await;
+            assert!(
+                plan.contains("SEARCH bi USING INDEX IX_BaseItems_ParentId (ParentId=?)"),
+                "{plan}"
+            );
+            // `linked` is the materialized set of this one parent's links.
+            assert!(
+                !plan
+                    .split(" | ")
+                    .any(|step| step.starts_with("SCAN") && step != "SCAN linked"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// The children's rows and order do not depend on the plan: physical
+    /// children by `SortName` with ties in the order the rows were stored
+    /// (as the former scan of `BaseItems` returned them, not by id), and a
+    /// playlist's links in their saved order (gl-2149).
+    #[tokio::test]
+    async fn folder_children_order_physical_only_and_linked_only() {
+        use ferrofin_traits::persistence::LinkedChildrenService;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let user = Arc::new(seed_user_with_defaults(&db, Uuid::new_v4()).await);
+        let folder = Uuid::from_u128(0xC0);
+        let playlist = Uuid::from_u128(0xD0);
+        seed_folder_item(&db, folder, BaseItemKind::Folder, "Folder", None).await;
+        seed_named_item(&db, playlist, BaseItemKind::Playlist, "Playlist").await;
+        // The tied pair is stored higher id first.
+        for (id, name, sort_name) in [
+            (0xC4, "Zulu", "zulu"),
+            (0xC3, "Tie stored first", "tie"),
+            (0xC1, "Tie stored second", "tie"),
+            (0xC2, "Alpha", "alpha"),
+        ] {
+            let id = Uuid::from_u128(id);
+            seed_named_item(&db, id, BaseItemKind::Movie, name).await;
+            let mut row = repository.retrieve_item(id).await.unwrap().unwrap();
+            row.sort_name = Some(sort_name.to_owned());
+            row.parent_id = Some(guid_to_db(folder));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let links = crate::linked_children_service::FerrofinLinkedChildrenService::new(db.clone());
+        for id in [0xC4, 0xC2, 0xC1] {
+            links
+                .upsert_linked_child(playlist, Uuid::from_u128(id), 0)
+                .await
+                .unwrap();
+        }
+        let children = |parent_id| {
+            let query = InternalItemsQuery {
+                parent_id,
+                user: Some(Arc::clone(&user)),
+                ..Default::default()
+            };
+            let repository = &repository;
+            async move {
+                repository
+                    .get_folder_children(&query)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|child| (child.item.name.unwrap_or_default(), child.linked))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            children(folder).await,
+            [
+                ("Alpha".to_owned(), false),
+                ("Tie stored first".to_owned(), false),
+                ("Tie stored second".to_owned(), false),
+                ("Zulu".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            children(playlist).await,
+            [
+                ("Zulu".to_owned(), true),
+                ("Alpha".to_owned(), true),
+                ("Tie stored second".to_owned(), true),
+            ]
+        );
+    }
+
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
@@ -5900,6 +6277,8 @@ mod tests {
     /// Plan pin for the resumable roll-up's played arm: driven from the
     /// materialized played-leaf list through the leaf's primary key, then its
     /// closure by `ItemId` — never a scan of every leaf or every closure row.
+    /// The same list, each leaf's closure read by its key, also feeds the
+    /// statement's candidates (`push_resume_candidates`).
     #[tokio::test]
     async fn resumable_played_arm_drives_from_the_played_leaf_list() {
         use sqlx::{Execute, Row};
@@ -5921,14 +6300,19 @@ mod tests {
             .iter()
             .map(|row| row.get::<String, _>("detail"))
             .collect::<Vec<_>>();
-        let pl = plan
+        let after_pl: Vec<&str> = plan
             .iter()
-            .position(|d| d == "SCAN pl")
-            .unwrap_or_else(|| panic!("the played leaves drive the arm: {plan:#?}"));
+            .zip(plan.iter().skip(1))
+            .filter(|(d, _)| *d == "SCAN pl")
+            .map(|(_, next)| next.as_str())
+            .collect();
         assert_eq!(
-            plan[pl + 1],
-            "SEARCH l USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
-            "{plan:#?}"
+            after_pl,
+            [
+                "SEARCH a USING COVERING INDEX sqlite_autoindex_AncestorIds_1 (ItemId=?)",
+                "SEARCH l USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
+            ],
+            "the played leaves drive the candidates and the arm: {plan:#?}"
         );
         assert!(
             !plan
@@ -5938,7 +6322,7 @@ mod tests {
         );
         assert!(
             plan.iter()
-                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl"),
+                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl" || d == "SCAN resumed"),
             "{plan:#?}"
         );
     }
@@ -7340,6 +7724,48 @@ mod tests {
         assert_eq!(confined.items[0].id, guid_to_db(visible));
     }
 
+    /// An InstantMix folder seed's walk (`music_manager.rs` `mix_from_folder`:
+    /// Audio rows below a `descendant_of_id`) seeks the Audio rows by type and
+    /// probes them against a descendant set built once: no table scan, no
+    /// per-row correlated walk.
+    #[tokio::test]
+    async fn an_audio_walk_below_a_descendant_seed_reads_the_set_once() {
+        use sqlx::{Execute as _, Row as _};
+        let db = test_db().await;
+        let seed = Uuid::from_u128(0x201);
+        let query = InternalItemsQuery {
+            descendant_of_id: Some(seed),
+            descendant_roots: Some(DescendantQueryRoots {
+                parent_id: seed,
+                closure_roots: vec![seed],
+                link_roots: vec![seed],
+            }),
+            include_item_types: vec![BaseItemKind::Audio],
+            recursive: true,
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = crate::translate_query::build_query(
+            &query,
+            crate::translate_query::QueryShape::FullRows,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(plan.contains("SEARCH bi USING INDEX"), "{plan}");
+        assert!(plan.contains("(Type=?"), "{plan}");
+        assert!(!plan.contains("SCAN bi"), "{plan}");
+        assert!(plan.contains("MATERIALIZE all_descendants"), "{plan}");
+        assert!(!plan.contains("CORRELATED LIST SUBQUERY"), "{plan}");
+    }
+
     #[tokio::test]
     async fn explicit_descendant_seed_can_be_nonfolder_and_counts_reuse_root_resolution() {
         use ferrofin_traits::persistence::ItemCountService as _;
@@ -8185,10 +8611,11 @@ mod tests {
         }
     }
 
-    // The two-column projection is only safe because it runs the SAME statement
-    // as `get_item_list` — same predicates, same ordering, same paging — so its
-    // rows must line up with the full-row form one for one. If the two ever
-    // drift, the by-name resolvers silently resolve the wrong id.
+    // The two-column projection is only safe because it applies the same
+    // predicates, sort keys and paging as `get_item_list`, so, with no two rows
+    // tying on every key, its rows must line up with the full-row form one for
+    // one. If the two ever drift, the by-name resolvers silently resolve the
+    // wrong id.
     #[tokio::test]
     async fn id_clean_name_projection_matches_the_full_row_query() {
         let db = test_db().await;
@@ -8805,8 +9232,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&only).unwrap(), "ONLY");
     }
 
-    /// A row whose file is gone fails the swap, as `File.Copy` throws, and the
-    /// rows and the other file stay as they were.
+    /// A row whose file is gone fails the swap with a not-found, as `File.Copy`
+    /// throws `FileNotFoundException` (upstream's 404), and the rows and the
+    /// other file stay as they were.
     #[tokio::test]
     async fn swap_item_images_fails_cleanly_when_a_file_is_missing() {
         let db = test_db().await;
@@ -8829,12 +9257,11 @@ mod tests {
             .await
             .expect("insert backdrop");
         }
-        assert!(
-            repository
-                .swap_item_images(item, ImageType::Backdrop, 0, 1)
-                .await
-                .is_err()
-        );
+        let error = repository
+            .swap_item_images(item, ImageType::Backdrop, 0, 1)
+            .await
+            .expect_err("the swap fails");
+        assert!(matches!(error, ServiceError::NotFound(_)), "{error}");
         assert_eq!(std::fs::read_to_string(&present).unwrap(), "PRESENT");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let images = repository.get_image_infos(item).await.expect("images");
@@ -9648,6 +10075,47 @@ mod tests {
             assert_eq!(
                 rows.len(),
                 found,
+                "searching {term:?}, provider_search {provider_search}"
+            );
+        }
+    }
+
+    /// v12.4 `SqlSearchProvider` cleans the term once it is trimmed and
+    /// stripped of its diacritics, which drop `¡`, `¿` and U+FFFD: "¡ ¿" strips
+    /// to " ", which `GetCleanValue` keeps, so the provider finds the names of
+    /// more than one word; "¡¿ " is trimmed first, strips to nothing and finds
+    /// every name. `TranslateQuery` cleans the term as given, to nothing, and
+    /// finds every name (gl-2209).
+    #[rstest::rstest]
+    #[case("¡ ¿", &["Heat Wave"])]
+    #[case("\u{FFFD} \u{FFFD}", &["Heat Wave"])]
+    #[case("¡¿ ", &["Heat", "Heat Wave"])]
+    #[tokio::test]
+    async fn a_provider_term_that_strips_to_a_space_finds_multi_word_names(
+        #[case] term: &str,
+        #[case] provider_found: &[&str],
+    ) {
+        let db = test_db().await;
+        for (id, name) in [(0x5C1, "Heat"), (0x5C2, "Heat Wave")] {
+            seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
+            set_clean_name(&db, Uuid::from_u128(id), name).await;
+        }
+
+        for (provider_search, found) in [(true, provider_found), (false, &["Heat", "Heat Wave"])] {
+            let rows = repo(&db)
+                .get_item_list(&InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    provider_search,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    recursive: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("search");
+            let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names, found,
                 "searching {term:?}, provider_search {provider_search}"
             );
         }
@@ -10869,8 +11337,8 @@ mod tests {
         }
     }
 
-    /// Plan pin for the tag facet (`/Items/Filters2`; the legacy facet set's
-    /// genres and tags run the same statement): the `CROSS JOIN` order holds,
+    /// Plan pin for the tag facet (`/Items/Filters2`) and the legacy facets'
+    /// genres and tags under an ancestor scope: the `CROSS JOIN` order holds,
     /// the type's values first, then their map rows, then each item by a point
     /// probe on its `Id` (the primary key, or under a user scope
     /// `IX_BaseItems_Type_TopParentId_Id` ending in `Id=?`).
@@ -11452,6 +11920,527 @@ mod tests {
         assert_eq!(latest(3).await, [ids(7), ids(5), ids(4)], "limit caps keys");
     }
 
+    /// The movies arm over two libraries reads each one newest first and
+    /// merges them (`push_newest_first_arms`): the rows of both in one
+    /// `DateCreated DESC, Id DESC` order, a tie across the libraries included,
+    /// a library listed twice read once and a third library not at all.
+    #[tokio::test]
+    async fn latest_movie_items_merge_the_libraries_newest_first() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD300 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [
+            (ids(1), a, 3),
+            (ids(2), b, 5),
+            (ids(3), a, 5),
+            (ids(4), b, 1),
+            (ids(5), ids(0x12), 9),
+        ] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b, a],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(2), ids(1), ids(4)]);
+    }
+
+    /// Each library's walk hides what the user played, tested one row at a
+    /// time (`append_predicates_played_per_row`).
+    #[tokio::test]
+    async fn latest_movie_items_hide_the_played_in_each_library() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let ids = |n: u128| Uuid::from_u128(0xD400 + n);
+        let (a, b) = (ids(0x10), ids(0x11));
+        for (id, library, created) in [(ids(1), a, 3), (ids(2), b, 5), (ids(3), a, 5)] {
+            seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+                .bind(guid_to_db(library))
+                .bind(guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("set library");
+        }
+        let user = seed_user_with_defaults(&db, ids(0x20)).await;
+        seed_user_data(&db, ids(0x20), ids(2), true, None).await;
+        let latest: Vec<Uuid> = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    user: Some(Arc::new(user)),
+                    is_played: Some(false),
+                    limit: Some(10),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![a, b],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::movies,
+            )
+            .await
+            .expect("latest movies")
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(latest, [ids(3), ids(1)]);
+    }
+
+    /// A grouped page carries its own total, so `get_items` sends no count
+    /// statement for it: a movie page in its default order always, any other
+    /// grouped page or box-set collapse when it is counted. A page past the
+    /// end has no row to carry one, and an uncounted page in another order
+    /// never has one: the caller counts.
+    #[tokio::test]
+    async fn a_grouped_page_carries_its_total() {
+        use ferrofin_model::dto::SortOrder;
+        use ferrofin_model::live_tv::ItemSortBy;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9D00 + n);
+        let library = id(0x10);
+        for n in 1..=3 {
+            let name = format!("Movie {n}");
+            seed_top_parented_item(&db, id(n), BaseItemKind::Movie, &name, library).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let page = |start_index: i32, kind: BaseItemKind| InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            recursive: true,
+            top_parent_ids: vec![library],
+            include_item_types: vec![kind],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            limit: Some(2),
+            start_index: Some(start_index),
+            ..InternalItemsQuery::default()
+        };
+        let newest = |start_index: i32| InternalItemsQuery {
+            order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+            ..page(start_index, BaseItemKind::Movie)
+        };
+        for (filter, counted, expected) in [
+            (page(0, BaseItemKind::Movie), false, (2, Some(3))),
+            (page(2, BaseItemKind::Movie), true, (1, Some(3))),
+            (page(3, BaseItemKind::Movie), true, (0, None)),
+            (newest(0), true, (2, Some(3))),
+            (newest(0), false, (2, None)),
+            (newest(3), true, (0, None)),
+        ] {
+            let (rows, total) = repository
+                .fetch_page_resolved(&filter, counted)
+                .await
+                .expect("page");
+            assert_eq!((rows.len(), total), expected, "{filter:?}, {counted}");
+        }
+        let collapsed = InternalItemsQuery {
+            collapse_box_set_items: Some(true),
+            ..page(0, BaseItemKind::Movie)
+        };
+        for (counted, expected) in [(true, (2, Some(3))), (false, (2, None))] {
+            let (rows, total) = repository
+                .fetch_page_resolved(&collapsed, counted)
+                .await
+                .expect("collapsed page");
+            assert_eq!((rows.len(), total), expected, "counted: {counted}");
+        }
+    }
+
+    /// A resume query that names its media types is read from the user's
+    /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
+    /// same query with `Unknown` among its media types lists (which also lets
+    /// a series in progress through, and which
+    /// `untyped_resume_lists_what_the_row_by_row_statement_lists` compares
+    /// with the statement that tests every row):
+    /// an item with two in-progress `UserData` rows once, and nothing another
+    /// user is watching, nothing without progress, nothing outside the
+    /// library. The total behind a capped page counts the same rows.
+    #[tokio::test]
+    async fn resume_by_media_type_lists_the_leaves_the_untyped_query_lists() {
+        use crate::test_support::{fetch_item, save_item, seed_named_user};
+        use ferrofin_model::data::MediaType;
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9E00 + n);
+        let (library, elsewhere) = (id(0x10), id(0x11));
+        let (twice, theirs, stopped, outside) = (id(1), id(2), id(3), id(4));
+        for (movie, top) in [
+            (twice, library),
+            (theirs, library),
+            (stopped, library),
+            (outside, elsewhere),
+        ] {
+            seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Movie", top).await;
+            let mut row = fetch_item(&db, movie).await;
+            row.media_type = Some("Video".to_owned());
+            save_item(&db, &row).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let other = seed_named_user(&db, id(0x21), "other").await;
+        set_playback_position(&db, twice, &user.id, 42).await;
+        // The same item again, under another custom data key.
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'another key', 0, 0, 7, 0)"#,
+        )
+        .bind(guid_to_db(twice))
+        .bind(&user.id)
+        .execute(db.writer())
+        .await
+        .expect("second row");
+        set_playback_position(&db, theirs, &other.id, 42).await;
+        set_playback_position(&db, stopped, &user.id, 0).await;
+        set_playback_position(&db, outside, &user.id, 42).await;
+        // A series part-way through an episode: a folder `IsResumable` lets
+        // through, with no media type of its own.
+        let (series, episode) = (id(5), id(6));
+        seed_top_parented_item(&db, series, BaseItemKind::Series, "Series", library).await;
+        seed_top_parented_item(&db, episode, BaseItemKind::Episode, "Episode", library).await;
+        for (item, is_folder, media_type) in [(series, true, "Unknown"), (episode, false, "Video")]
+        {
+            let mut row = fetch_item(&db, item).await;
+            row.is_folder = is_folder;
+            row.media_type = Some(media_type.to_owned());
+            save_item(&db, &row).await;
+        }
+        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            .bind(guid_to_db(episode))
+            .bind(guid_to_db(series))
+            .execute(db.writer())
+            .await
+            .expect("ancestor");
+        set_playback_position(&db, episode, &user.id, 42).await;
+
+        for (media_types, expected) in [
+            (vec![MediaType::Video], vec![twice, episode]),
+            (
+                vec![MediaType::Video, MediaType::Unknown],
+                vec![twice, series, episode],
+            ),
+            // No item has this media type (`has_media` is empty).
+            (vec![MediaType::Book], vec![]),
+        ] {
+            let filter = InternalItemsQuery {
+                user: Some(Arc::new(user.clone())),
+                recursive: true,
+                is_resumable: Some(true),
+                top_parent_ids: vec![library],
+                media_types: media_types.clone(),
+                ..InternalItemsQuery::default()
+            };
+            let mut ids: Vec<String> = repository
+                .get_item_list(&filter)
+                .await
+                .expect("resume")
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+            ids.sort();
+            let expected: Vec<String> = expected.into_iter().map(guid_to_db).collect();
+            assert_eq!(ids, expected, "{media_types:?}");
+            // Past the first row, so that even an empty page is counted.
+            let page = repository
+                .get_items(&InternalItemsQuery {
+                    start_index: Some(1),
+                    limit: Some(1),
+                    ..filter
+                })
+                .await
+                .expect("page");
+            assert_eq!(
+                (
+                    page.items.len(),
+                    usize::try_from(page.total_record_count).ok()
+                ),
+                (
+                    expected.len().saturating_sub(1).min(1),
+                    Some(expected.len())
+                ),
+                "{media_types:?}"
+            );
+        }
+    }
+
+    /// A resume query that can match a series or a season (no media type,
+    /// `Unknown` among them, kinds instead of media types) is read from the
+    /// candidates its user's history lists (`push_resume_candidates`), and
+    /// lists the rows, in the order, and to the total, of the statement that
+    /// tests every row of the library: an in-progress item once however many
+    /// rows it has, the most recently played of two in-progress versions, a
+    /// series and its season through an episode in progress, through a played
+    /// and an unplayed episode, and through a play recorded on a hidden
+    /// alternate version that has no `AncestorIds` of its own; nothing a fully
+    /// played series, another user's history, a stopped item or another
+    /// library holds. The three seasons tie on every sort key (no played date
+    /// of their own, `SortName` "0001"), and are stored in one order, created
+    /// in another, and have ids in a third: they keep the order the library's
+    /// walk gave them (`RESUME_CANDIDATE_TIES`). Asked by kind, the old
+    /// statement walked another index, which ordered them its own way, so
+    /// there only those ties may differ.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
+    async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
+        use crate::test_support::{fetch_item, link_alternate_version, save_item, seed_named_user};
+        use ferrofin_model::data::MediaType;
+        use ferrofin_model::dto::SortOrder;
+        use ferrofin_model::live_tv::ItemSortBy;
+        async fn ids(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Vec<String> {
+            qb.build()
+                .fetch_all(db.pool())
+                .await
+                .expect("ids")
+                .iter()
+                .map(|row| row.get("Id"))
+                .collect()
+        }
+        let db = test_db().await;
+        let repository = repo(&db);
+        let id = |n: u128| Uuid::from_u128(0x9F00 + n);
+        let (library, elsewhere) = (id(0x10), id(0x11));
+        let user = seed_user_with_defaults(&db, id(0x20)).await;
+        let other = seed_named_user(&db, id(0x21), "other").await;
+        // Seasons first, in falling id order, so that the order the library's
+        // rows are stored in is not their id order, nor the order they were
+        // created in.
+        let (watching, partway, through_version, done, others) =
+            (id(1), id(2), id(3), id(4), id(5));
+        let seasons = [
+            (id(0x0E), through_version),
+            (id(0x0D), partway),
+            (id(0x0C), watching),
+        ];
+        let created = HashMap::from([(id(0x0D), day(1)), (id(0x0E), day(2)), (id(0x0C), day(3))]);
+        let mut rows = Vec::new();
+        for (season, series) in seasons {
+            rows.push((
+                season,
+                BaseItemKind::Season,
+                "0001".to_owned(),
+                library,
+                Some(series),
+            ));
+        }
+        for (series, name) in [
+            (watching, "watching"),
+            (partway, "partway"),
+            (through_version, "through a version"),
+            (done, "done"),
+            (others, "others"),
+        ] {
+            rows.push((series, BaseItemKind::Series, name.to_owned(), library, None));
+        }
+        let leaves = [
+            // (leaf, kind, top parent, season or series above it)
+            (id(0x31), BaseItemKind::Episode, library, Some(id(0x0C))),
+            (id(0x32), BaseItemKind::Episode, library, Some(id(0x0D))),
+            (id(0x33), BaseItemKind::Episode, library, Some(id(0x0D))),
+            (id(0x34), BaseItemKind::Episode, library, Some(id(0x0E))),
+            (id(0x35), BaseItemKind::Episode, library, None),
+            (id(0x36), BaseItemKind::Episode, library, Some(id(0x0E))),
+            (id(0x37), BaseItemKind::Episode, library, Some(done)),
+            (id(0x38), BaseItemKind::Episode, library, Some(others)),
+            (id(0x39), BaseItemKind::Episode, library, Some(others)),
+            (id(0x41), BaseItemKind::Movie, library, None),
+            (id(0x42), BaseItemKind::Movie, library, None),
+            (id(0x43), BaseItemKind::Movie, library, None),
+            (id(0x44), BaseItemKind::Movie, library, None),
+            (id(0x45), BaseItemKind::Movie, library, None),
+            (id(0x46), BaseItemKind::Movie, elsewhere, None),
+        ];
+        for (leaf, kind, top, parent) in leaves {
+            rows.push((leaf, kind, format!("leaf {leaf}"), top, parent));
+        }
+        for (item, kind, sort_name, top, _) in &rows {
+            seed_top_parented_item(&db, *item, *kind, sort_name, *top).await;
+            let mut row = fetch_item(&db, *item).await;
+            row.is_folder = matches!(kind, BaseItemKind::Season | BaseItemKind::Series);
+            row.media_type = Some(if row.is_folder { "Unknown" } else { "Video" }.to_owned());
+            row.sort_name = Some(sort_name.clone());
+            row.date_created = created.get(item).copied();
+            save_item(&db, &row).await;
+        }
+        // `0x35` is the hidden alternate of `0x34`, with no closure of its
+        // own; `0x42` and `0x43` are two versions of one movie.
+        link_alternate_version(&db, id(0x35), id(0x34)).await;
+        link_alternate_version(&db, id(0x43), id(0x42)).await;
+        let season_series: HashMap<Uuid, Uuid> = seasons.into_iter().collect();
+        for (item, _, _, _, parent) in &rows {
+            let Some(parent) = parent else { continue };
+            for ancestor in [Some(*parent), season_series.get(parent).copied()]
+                .into_iter()
+                .flatten()
+            {
+                sqlx::query(
+                    r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
+                )
+                .bind(guid_to_db(*item))
+                .bind(guid_to_db(ancestor))
+                .execute(db.writer())
+                .await
+                .expect("ancestor");
+            }
+        }
+        let user_data = [
+            // (item, user, position, played, day of the last play)
+            (id(0x31), &user, 42, false, 3),
+            (id(0x32), &user, 0, true, 1),
+            (id(0x35), &user, 0, true, 1),
+            (id(0x37), &user, 0, true, 1),
+            (id(0x38), &other, 42, false, 6),
+            (id(0x39), &other, 0, true, 6),
+            (id(0x41), &user, 42, false, 5),
+            (id(0x42), &user, 42, false, 2),
+            (id(0x43), &user, 42, false, 4),
+            (id(0x44), &other, 42, false, 6),
+            (id(0x45), &user, 0, false, 6),
+            (id(0x46), &user, 42, false, 6),
+        ];
+        for (item, who, position, played, last_played) in user_data {
+            let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
+            sqlx::query(
+                r#"INSERT INTO "UserData"
+                   ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                    "PlaybackPositionTicks", "Played", "LastPlayedDate")
+                   VALUES (?1, ?2, ?1, 0, 0, ?3, ?4, ?5)"#,
+            )
+            .bind(guid_to_db(item))
+            .bind(&who.id)
+            .bind(position)
+            .bind(played)
+            .bind(last_played)
+            .execute(db.writer())
+            .await
+            .expect("user data");
+        }
+        // `0x41` again, under another custom data key.
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                "PlaybackPositionTicks", "Played")
+               VALUES (?1, ?2, 'another key', 0, 0, 7, 0)"#,
+        )
+        .bind(guid_to_db(id(0x41)))
+        .bind(&user.id)
+        .execute(db.writer())
+        .await
+        .expect("second row");
+
+        let resume = InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            recursive: true,
+            is_resumable: Some(true),
+            is_virtual_item: Some(false),
+            include_owned_items: true,
+            top_parent_ids: vec![library],
+            order_by: vec![(ItemSortBy::DatePlayed, SortOrder::Descending)],
+            ..InternalItemsQuery::default()
+        };
+        let folders = [
+            watching,
+            partway,
+            through_version,
+            id(0x0C),
+            id(0x0D),
+            id(0x0E),
+        ];
+        for (why, same_walk, filter, mut expected) in [
+            (
+                "no media type",
+                true,
+                resume.clone(),
+                [&folders[..], &[id(0x31), id(0x41), id(0x43)]].concat(),
+            ),
+            (
+                "Unknown",
+                true,
+                InternalItemsQuery {
+                    media_types: vec![MediaType::Video, MediaType::Unknown],
+                    ..resume.clone()
+                },
+                [&folders[..], &[id(0x31), id(0x41), id(0x43)]].concat(),
+            ),
+            (
+                "kinds",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Season, BaseItemKind::Episode],
+                    ..resume.clone()
+                },
+                vec![id(0x0C), id(0x0D), id(0x0E), id(0x31)],
+            ),
+        ] {
+            expected.sort();
+            for limit in [None, Some(4), Some(12)] {
+                let filter = InternalItemsQuery {
+                    limit,
+                    ..filter.clone()
+                };
+                let mut every_row =
+                    QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
+                every_row.push_bind(PLACEHOLDER_ID);
+                append_predicates(&mut every_row, &filter);
+                crate::translate_query::append_order_by(&mut every_row, &filter);
+                if !same_walk {
+                    every_row.push(crate::translate_query::RESUME_CANDIDATE_TIES);
+                }
+                if let Some(limit) = limit {
+                    every_row.push(" LIMIT ").push(limit);
+                }
+                let every_row = ids(&db, every_row).await;
+                assert_eq!(
+                    ids(&db, build_query(&filter, QueryShape::IdsOnly)).await,
+                    every_row,
+                    "{why}, {limit:?}"
+                );
+                let page = repository.get_items(&filter).await.expect("page");
+                assert_eq!(
+                    page.items.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                    every_row,
+                    "{why}, {limit:?}"
+                );
+                let mut all = ids(
+                    &db,
+                    build_query(
+                        &InternalItemsQuery {
+                            limit: None,
+                            ..filter.clone()
+                        },
+                        QueryShape::IdsOnly,
+                    ),
+                )
+                .await;
+                all.sort();
+                assert_eq!(
+                    all,
+                    expected.iter().copied().map(guid_to_db).collect::<Vec<_>>(),
+                    "{why}"
+                );
+                assert_eq!(
+                    usize::try_from(page.total_record_count).ok(),
+                    Some(expected.len()),
+                    "{why}, {limit:?}"
+                );
+            }
+        }
+    }
+
     /// A season's id and its episodes' `(id, DateCreated)`.
     type ShowSeason<'a> = (Uuid, &'a [(Uuid, chrono::DateTime<Utc>)]);
 
@@ -11906,6 +12895,24 @@ mod tests {
             vec![high, low],
             "the higher id wins the DateCreated tie"
         );
+
+        // Two libraries (one of them listed twice) are one newest-first order.
+        let both = repository
+            .get_latest_item_list(
+                &InternalItemsQuery {
+                    limit: Some(10),
+                    top_parent_ids: vec![library, Uuid::from_u128(0xD2FE), library],
+                    ..InternalItemsQuery::default()
+                },
+                CollectionType::music,
+            )
+            .await
+            .expect("latest music albums of two libraries");
+        let ids: Vec<Uuid> = both
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        assert_eq!(ids, vec![Uuid::from_u128(0xD214), high, low]);
     }
 
     /// A library with no albums answers empty rather than widening: the top
@@ -15728,18 +16735,26 @@ mod tests {
             Uuid::from_u128(0xE402),
             Uuid::from_u128(0xE403),
         );
-        for id in [primary, alternate, other] {
+        // A second group, watched through its primary, and a film by itself.
+        let (primary_2, alternate_2) = (Uuid::from_u128(0xE404), Uuid::from_u128(0xE405));
+        let watched = Uuid::from_u128(0xE406);
+        let everything = [primary, alternate, other, primary_2, alternate_2, watched];
+        for id in everything {
             seed_item(&db, id, BaseItemKind::Movie).await;
         }
-        seed_library_over(&db, &[primary, alternate, other]).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
-            .bind(ferrofin_db::store::guid_to_db(alternate))
-            .bind(ferrofin_db::store::guid_to_db(primary))
-            .execute(db.writer())
-            .await
-            .expect("link");
+        seed_library_over(&db, &everything).await;
+        for (version, of) in [(alternate, primary), (alternate_2, primary_2)] {
+            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+                .bind(ferrofin_db::store::guid_to_db(version))
+                .bind(ferrofin_db::store::guid_to_db(of))
+                .execute(db.writer())
+                .await
+                .expect("link");
+        }
         // Only the ALTERNATE was watched.
         seed_user_data(&db, user_id, alternate, true, None).await;
+        seed_user_data(&db, user_id, primary_2, true, None).await;
+        seed_user_data(&db, user_id, watched, true, None).await;
 
         let ids = |items: Vec<ferrofin_db::entities::base_items::BaseItemEntity>| {
             let mut v: Vec<Uuid> = items
@@ -15760,7 +16775,7 @@ mod tests {
             .expect("played");
         assert_eq!(
             ids(played),
-            vec![primary],
+            vec![primary, primary_2, watched],
             "the primary is played through its version"
         );
         let unplayed = repository
@@ -15773,6 +16788,34 @@ mod tests {
             .await
             .expect("unplayed");
         assert_eq!(ids(unplayed), vec![other]);
+        // Listed ids take the per-row test. With the versions shown and
+        // ungrouped, each of its arms decides a row by itself (`watched` by
+        // its own row, `primary` by a played version, `alternate_2` by a
+        // played primary), and the list form gives the same rows.
+        for (want, expected) in [
+            (
+                true,
+                vec![primary, alternate, primary_2, alternate_2, watched],
+            ),
+            (false, vec![other]),
+        ] {
+            for item_ids in [everything.to_vec(), Vec::new()] {
+                let listed = !item_ids.is_empty();
+                let got = repository
+                    .get_item_list(&InternalItemsQuery {
+                        user: Some(Arc::new(user.clone())),
+                        include_item_types: vec![BaseItemKind::Movie],
+                        include_owned_items: true,
+                        group_by_presentation_unique_key: false,
+                        item_ids,
+                        is_played: Some(want),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("versions shown");
+                assert_eq!(ids(got), expected, "played = {want}, listed = {listed}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -17758,3 +18801,11 @@ mod folder_sql_order_tests;
 #[cfg(test)]
 #[path = "item_repository/unknown_type_tests.rs"]
 mod unknown_type_tests;
+
+#[cfg(test)]
+#[path = "item_repository/by_name_count_tests.rs"]
+mod by_name_count_tests;
+
+#[cfg(test)]
+#[path = "item_repository/query_filter_facet_tests.rs"]
+mod query_filter_facet_tests;

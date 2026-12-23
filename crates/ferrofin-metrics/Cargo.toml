@@ -17,6 +17,9 @@ axum.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+# `sysconf` for the `/proc` metrics, registered on Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

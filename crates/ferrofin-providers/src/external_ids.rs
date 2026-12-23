@@ -144,6 +144,13 @@ fn compare_provider_names(a: Option<&str>, b: Option<&str>) -> std::cmp::Orderin
         .then_with(|| a.cmp(b))
 }
 
+/// Whether an item of `kind` is a `class` in C#'s item hierarchy, which the
+/// `IExternalId.Supports` and `IExternalUrlProvider` tests (`item is Audio`)
+/// follow: an `AudioBook` is an `Audio` (`public class AudioBook : Audio.Audio`).
+fn is_kind(kind: BaseItemKind, class: BaseItemKind) -> bool {
+    kind == class || (kind == BaseItemKind::AudioBook && class == BaseItemKind::Audio)
+}
+
 /// Pushes `name` → `url` onto `out`.
 fn push(out: &mut Vec<ExternalUrl>, name: &str, url: String) {
     out.push(ExternalUrl {
@@ -261,7 +268,7 @@ fn musicbrainz_urls(item: &ExternalIdItem<'_>, out: &mut Vec<ExternalUrl>) {
             );
         }
     }
-    if item.kind == BaseItemKind::Audio
+    if is_kind(item.kind, BaseItemKind::Audio)
         && let Some(id) = item.id("MusicBrainzTrack")
     {
         push(out, "MusicBrainz Track", format!("{mb}/track/{id}"));
@@ -525,7 +532,7 @@ const EXTERNAL_IDS: &[ExternalIdDescriptor] = {
 pub fn external_id_infos(kind: BaseItemKind) -> Vec<ExternalIdInfo> {
     let mut out: Vec<ExternalIdInfo> = EXTERNAL_IDS
         .iter()
-        .filter(|d| d.kinds.contains(&kind))
+        .filter(|d| d.kinds.iter().any(|class| is_kind(kind, *class)))
         .map(|d| ExternalIdInfo::new(d.name.to_owned(), d.key.to_owned(), d.media_type))
         .collect();
     // `ProviderManager` stores `externalIds.OrderBy(i => i.ProviderName)`, so
@@ -720,6 +727,30 @@ mod tests {
                     "https://www.theaudiodb.com/album/999".into()
                 ),
             ]
+        );
+    }
+
+    /// `AudioBook : Audio`, so every `Supports(item) => item is Audio`
+    /// descriptor and the `item is Audio` track link apply to an audiobook.
+    #[test]
+    fn an_audiobook_takes_the_audio_ids_and_track_link() {
+        let keys = |kind| -> Vec<(Option<String>, Option<ExternalIdMediaType>)> {
+            external_id_infos(kind)
+                .into_iter()
+                .map(|i| (i.key, i.type_))
+                .collect()
+        };
+        let audio = keys(BaseItemKind::Audio);
+        assert_eq!(audio.len(), 8, "{audio:?}");
+        assert_eq!(keys(BaseItemKind::AudioBook), audio);
+
+        let map = ids(&[("MusicBrainzTrack", "t-1")]);
+        assert_eq!(
+            urls(&ExternalIdItem::new(BaseItemKind::AudioBook, &map)),
+            vec![(
+                "MusicBrainz Track".into(),
+                "https://musicbrainz.org/track/t-1".into()
+            )]
         );
     }
 

@@ -572,7 +572,7 @@ impl SearchManager for StubSearch {
     }
     async fn get_search_results(
         &self,
-        _query: &SearchQuery,
+        _query: &ferrofin_traits::library::SearchProviderQuery,
     ) -> Result<Vec<SearchResult>, ServiceError> {
         unimplemented!()
     }

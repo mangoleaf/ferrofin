@@ -2214,6 +2214,24 @@ impl FerrofinLibraryManager {
         Ok((libraries, protected))
     }
 
+    /// Whether a by-name row is stored at its kind's folder
+    /// ([`crate::item_deletion::BY_NAME_FOLDERS`]) or above it, as one whose
+    /// name leaves no folder name of its own (`...`) is: deleting it would
+    /// take the folder of every other item of its kind. Upstream's does
+    /// (measured on 12.4, gl-2218); here it is refused.
+    fn is_by_name_folder_root(&self, row: &BaseItemEntity) -> bool {
+        let Some(stored) = row.path.as_deref().filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let roots = crate::item_deletion::ProtectedPaths::new(
+            crate::item_deletion::BY_NAME_FOLDERS
+                .iter()
+                .flat_map(|folder| [self.expand_path(folder), (*folder).to_owned()]),
+            Vec::new(),
+        );
+        roots.covers(stored) || roots.covers(&self.expand_path(stored))
+    }
+
     /// Refuses a delete before anything is written — no row, no file:
     ///
     /// - an item whose path is a protected folder — a library location, a
@@ -2233,7 +2251,13 @@ impl FerrofinLibraryManager {
     ///   (account policy), neither of which says "scan, then retry".
     ///   Collections and playlists are the server's own containers, never
     ///   scanned, and an item outside every library (a recording) is not
-    ///   held back.
+    ///   held back;
+    /// - with `delete_file_location`, an item whose delete paths
+    ///   ([`crate::item_deletion::delete_paths`]) name a protected folder —
+    ///   a video wrongly stored as not mixed at a library's root names the
+    ///   library's own folder — is refused as an item whose own path is one
+    ///   (`401`), here rather than at the file delete, which runs after the
+    ///   metadata folders are gone.
     async fn check_delete_allowed(
         &self,
         row: &BaseItemEntity,
@@ -2248,24 +2272,50 @@ impl FerrofinLibraryManager {
         if protected.covers(stored) || protected.covers(&path) {
             return Err(ServiceError::unauthorized("Unauthorized access"));
         }
-        if !options.delete_file_location
-            || matches!(kind, BaseItemKind::BoxSet | BaseItemKind::Playlist)
-            || !crate::media_info_resolver::is_file_protocol(&path)
-        {
+        if !options.delete_file_location || !crate::media_info_resolver::is_file_protocol(&path) {
             return Ok(());
         }
-        let unscanned = libraries.iter().find(|library| {
-            library.scanned_by.as_deref() != Some(crate::library_scan::LIBRARY_LAYOUT_GENERATION)
-                && library.locations.iter().any(|location| {
-                    crate::library_scan::path_is_under(&path, &self.expand_path(location))
-                })
-        });
-        if let Some(library) = unscanned {
-            return Err(ServiceError::Conflict(format!(
-                "library {} has not been scanned by this version of the server yet; \
-                 scan it, then delete the item again",
-                library.id
-            )));
+        if !matches!(kind, BaseItemKind::BoxSet | BaseItemKind::Playlist) {
+            let unscanned = libraries.iter().find(|library| {
+                library.scanned_by.as_deref()
+                    != Some(crate::library_scan::LIBRARY_LAYOUT_GENERATION)
+                    && library.locations.iter().any(|location| {
+                        crate::library_scan::path_is_under(&path, &self.expand_path(location))
+                    })
+            });
+            if let Some(library) = unscanned {
+                return Err(ServiceError::Conflict(format!(
+                    "library {} has not been scanned by this version of the server yet; \
+                     scan it, then delete the item again",
+                    library.id
+                )));
+            }
+        }
+        // A channel item has no files to delete (`delete_item_files`).
+        let channel = row
+            .channel_id
+            .as_deref()
+            .and_then(|c| Uuid::parse_str(c).ok())
+            .is_some_and(|c| !c.is_nil());
+        if channel {
+            return Ok(());
+        }
+        let listing_failed = |e: &dyn std::fmt::Display| {
+            ServiceError::Backend(format!("listing item {}'s delete paths: {e}", row.id))
+        };
+        let owned = row.clone();
+        let names_protected = tokio::task::spawn_blocking(move || {
+            crate::item_deletion::delete_paths(&owned, kind, &path).map(|paths| {
+                paths
+                    .iter()
+                    .any(|target| protected.covers(&target.path.to_string_lossy()))
+            })
+        })
+        .await
+        .map_err(|e| listing_failed(&e))?
+        .map_err(|e| listing_failed(&e))?;
+        if names_protected {
+            return Err(ServiceError::unauthorized("Unauthorized access"));
         }
         Ok(())
     }
@@ -2504,10 +2554,63 @@ async fn containing_folder_path(item: &BaseItemEntity, path: &str) -> Option<Str
 }
 
 impl FerrofinLibraryManager {
+    /// `SwapImagesAsync` for chapters: `GetImageInfo(Chapter, index)` reads each
+    /// chapter's image (`ChapterManager.GetChapter`, by `ChapterIndex`), and the
+    /// two files are exchanged. Each chapter keeps its `ImageDateModified`, so
+    /// its tag: upstream dates only the infos it read, which nothing saves.
+    /// Returns whether the files were exchanged.
+    async fn swap_chapter_images(
+        &self,
+        item_id: Uuid,
+        index1: i32,
+        index2: i32,
+    ) -> Result<bool, ServiceError> {
+        let Some(chapters) = &self.chapters else {
+            return Ok(false);
+        };
+        let image_path = |chapter: Option<ferrofin_db::entities::base_items::ChapterEntity>| {
+            chapter
+                .and_then(|chapter| chapter.image_path)
+                .filter(|path| !path.is_empty())
+        };
+        let (Some(path1), Some(path2)) = (
+            image_path(chapters.get_chapter(item_id, index1).await?),
+            image_path(chapters.get_chapter(item_id, index2).await?),
+        ) else {
+            return Ok(false);
+        };
+        // `!info.IsLocalFile` on either side: "Not supported yet". One file
+        // under both has nothing to exchange, as for the item's own images.
+        if !ferrofin_traits::options::ItemImageInfo::is_local_path(&path1)
+            || !ferrofin_traits::options::ItemImageInfo::is_local_path(&path2)
+            || path1 == path2
+        {
+            return Ok(false);
+        }
+        crate::item_repository::swap_image_files_dated(path1, path2).await?;
+        Ok(true)
+    }
+
     /// Tells the running scan, if any, that `ids` were just edited, so it
     /// reads them again before it saves them ([`ScanQueue::record_edited`]).
     fn edited(&self, ids: impl IntoIterator<Item = Uuid>) {
         lock_queue(&self.scan_queue).record_edited(ids);
+    }
+
+    /// `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)` through the
+    /// provider manager. Nothing without one (unit tests).
+    async fn save_metadata_edit(&self, id: Uuid) -> Result<(), ServiceError> {
+        match &self.providers {
+            Some(providers) => {
+                providers
+                    .update_to_repository(
+                        id,
+                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
+                    )
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
@@ -2816,10 +2919,20 @@ impl LibraryManager for FerrofinLibraryManager {
             .visibility
             .as_ref()
             .ok_or_else(|| ServiceError::backend("item visibility is not configured"))?;
+        // `Person.IsVisible` skips the allowed tags.
+        let skip_allowed_tags = true;
+        // No rule of the check is on for this user, so every row would pass: read none.
+        if !service.parental_can_reject(user, skip_allowed_tags).await? {
+            return Ok(ids.to_vec());
+        }
         let rows = self.items.retrieve_items(ids).await?;
         let allowed: std::collections::HashSet<Uuid> = rows
             .iter()
-            .zip(service.parentally_allowed(&rows, user, true).await?)
+            .zip(
+                service
+                    .parentally_allowed(&rows, user, skip_allowed_tags)
+                    .await?,
+            )
             .filter(|(_, allowed)| *allowed)
             .filter_map(|(row, _)| Uuid::parse_str(&row.id).ok())
             .collect();
@@ -2921,10 +3034,13 @@ impl LibraryManager for FerrofinLibraryManager {
                 "The change index operation is only applicable to backdrops and chapters",
             ));
         }
-        let swapped = self
-            .items
-            .swap_item_images(item_id, image_type, index1, index2)
-            .await?;
+        let swapped = if image_type == ImageType::Chapter {
+            self.swap_chapter_images(item_id, index1, index2).await?
+        } else {
+            self.items
+                .swap_item_images(item_id, image_type, index1, index2)
+                .await?
+        };
         // `SwapImagesAsync` saves the item (`UpdateToRepositoryAsync`), which
         // gives a primary's local versions its reordered images.
         if swapped {
@@ -3084,12 +3200,15 @@ impl LibraryManager for FerrofinLibraryManager {
         kind: BaseItemKind,
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
-        // Same resolution as `get_named_items` — same predicates, same ordering,
-        // same first-match-wins — over a two-column projection, because the
-        // caller wants the id and nothing else. On a cast-heavy page this is the
-        // difference between decoding one 72-column row per credited name and
-        // decoding two columns. A `Person` is read by its derived id
-        // (`GetPerson`), never by clean name.
+        // Same resolution as `get_named_items` — same predicates, same sort
+        // keys, same first-match-wins — over a two-column projection, because the
+        // caller wants the id and nothing else. Which of two rows sharing a clean
+        // name and a `SortName` wins rests on their tie order, which a narrower
+        // projection can change (`get_item_id_clean_names`); this query (names,
+        // one kind, no page, no user) plans alike under both. On a cast-heavy
+        // page this is the difference between decoding one 72-column row per
+        // credited name and decoding two columns. A `Person` is read by its
+        // derived id (`GetPerson`), never by clean name.
         if kind == BaseItemKind::Person {
             return self.people.find_person_item_ids(names).await;
         }
@@ -3280,11 +3399,14 @@ impl LibraryManager for FerrofinLibraryManager {
         // C# `LibraryController.DeleteItem`: `!item.CanDelete(user)` is a 401
         // "Unauthorized access". `item_deletion::can_delete` is the single
         // implementation of that rule, and the handler asks it; this kind
-        // check is a backstop that only changes the outcome for an API key,
-        // where upstream would ask nothing. It keeps the user root, the
-        // aggregate root, a library's collection folder, the views and the
-        // by-name items undeletable — with `ParentId` a cascading foreign key,
-        // deleting the root would delete every library and all of its items.
+        // check is a backstop for a caller nobody asked. It keeps the user
+        // root, the aggregate root, a library's collection folder, the views
+        // and the playlists folder undeletable for every caller — with
+        // `ParentId` a cascading foreign key, deleting the root would delete
+        // every library and all of its items. A by-name item goes only when
+        // the endpoints let an API key delete it (`allow_item_by_name`), as
+        // upstream asks an API key nothing (gl-2218), and never one stored at
+        // its kind's shared folder.
         let kind = crate::item_type_lookup::kind_from_type_name(&row.type_)
             .unwrap_or(BaseItemKind::Folder);
         let has_parent = row
@@ -3292,7 +3414,10 @@ impl LibraryManager for FerrofinLibraryManager {
             .as_deref()
             .and_then(|p| Uuid::parse_str(p).ok())
             .is_some_and(|p| !p.is_nil());
-        if !crate::kinds::can_delete(kind, has_parent) {
+        let by_name = options.allow_item_by_name
+            && crate::kinds::is_item_by_name(kind)
+            && !self.is_by_name_folder_root(&row);
+        if !crate::kinds::can_delete(kind, has_parent) && !by_name {
             return Err(ServiceError::unauthorized("Unauthorized access"));
         }
         // Before anything is written: a protected folder is never deleted,
@@ -3467,18 +3592,35 @@ impl LibraryManager for FerrofinLibraryManager {
         {
             primary_id = Uuid::parse_str(pid)
                 .map_err(|_| ServiceError::invalid_input("malformed PrimaryVersionId"))?;
+            // `GetItemById<Video>(item.PrimaryVersionId.Value)`: a primary
+            // that is gone or is no video is a 404, before anything changes.
+            let is_video = self
+                .items
+                .retrieve_item(primary_id)
+                .await?
+                .is_some_and(|row| {
+                    crate::item_type_lookup::kind_from_type_name(&row.type_)
+                        .is_some_and(crate::kinds::is_video)
+                });
+            if !is_video {
+                return Err(ServiceError::not_found(format!("video {primary_id}")));
+            }
             merged = self.items.get_merged_version_ids(primary_id).await?;
         }
 
         // Clear the pointer of every merged version
         // (`GetLinkedAlternateVersions`), then the primary's own, so each
-        // becomes a standalone version again. Only merged versions split:
+        // becomes a standalone version again, and save each with
+        // `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`: the
+        // metadata savers, `DateLastSaved`, the images and `ItemUpdated`,
+        // which tells clients the versions split. Only merged versions split:
         // the files the scan grouped with the primary (its local versions)
         // stay in the group. Targeted single-column writes — a full-row save
         // of the loaded copies would revert any column another writer
         // changed since the load.
         for id in merged {
             self.persistence.set_primary_version_id(id, None).await?;
+            self.save_metadata_edit(id).await?;
         }
         if let Some(primary) = self.items.retrieve_item(primary_id).await?
             && primary.primary_version_id.is_some()
@@ -3487,7 +3629,7 @@ impl LibraryManager for FerrofinLibraryManager {
                 .set_primary_version_id(primary_id, None)
                 .await?;
         }
-        Ok(())
+        self.save_metadata_edit(primary_id).await
     }
 
     async fn update_people(
@@ -6845,29 +6987,41 @@ mod tests {
         assert!(mgr.get_visible_item_ids(&[id], &user).await.is_err());
     }
 
-    /// The parental check over ids keeps the input order and drops what it
-    /// rejects or cannot find: a person carrying a blocked tag, an unknown id.
-    /// Without a visibility service it refuses rather than allow every id.
+    /// The parental check over ids keeps the input order and drops what each
+    /// rule rejects: a person carrying a blocked tag, a person rated above the
+    /// user's limit, and an unrated movie of a blocked unrated category (a
+    /// person is never blocked unrated); with a rule on, an unknown id too.
+    /// With none on, allowed tags included (a person skips them), it reads no
+    /// row, so even the unknown id comes back. Without a visibility service it
+    /// refuses rather than allow every id.
     #[tokio::test]
-    async fn parentally_allowed_ids_keep_the_order_and_drop_a_blocked_person() {
+    async fn parentally_allowed_ids_keep_the_order_and_drop_what_a_limit_rejects() {
+        use ferrofin_db::enums::PreferenceKind;
+
         let db = test_db().await;
         let data = tempfile::tempdir().unwrap();
         let base = manager(&db);
-        let user = crate::test_support::seed_user_with_defaults(&db, Uuid::from_u128(0x7301)).await;
-        let [shown, hidden, missing] = [0x7302, 0x7303, 0x7304].map(Uuid::from_u128);
+        let mut user =
+            crate::test_support::seed_user_with_defaults(&db, Uuid::from_u128(0x7301)).await;
+        let [shown, tagged, rated, movie, missing] =
+            [0x7302, 0x7303, 0x7304, 0x7305, 0x7306].map(Uuid::from_u128);
         seed_named_item(&db, shown, BaseItemKind::Person, "Shown").await;
-        seed_named_item(&db, hidden, BaseItemKind::Person, "Hidden").await;
-        let mut row = crate::test_support::fetch_item(&db, hidden).await;
+        seed_named_item(&db, tagged, BaseItemKind::Person, "Tagged").await;
+        seed_named_item(&db, rated, BaseItemKind::Person, "Rated").await;
+        seed_named_item(&db, movie, BaseItemKind::Movie, "Unrated").await;
+        let mut row = crate::test_support::fetch_item(&db, tagged).await;
         row.tags = Some("Private".into());
         crate::test_support::save_item(&db, &row).await;
-        crate::user_entity_ext::set_preference(
-            &db,
-            &user.id,
-            ferrofin_db::enums::PreferenceKind::BlockedTags,
-            &["private".to_owned()],
-        )
-        .await
-        .unwrap();
+        let mut row = crate::test_support::fetch_item(&db, rated).await;
+        row.official_rating = Some("R".into());
+        crate::test_support::save_item(&db, &row).await;
+        let user_id = user.id.clone();
+        let prefer = async |kind, values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|&v| v.to_owned()).collect();
+            crate::user_entity_ext::set_preference(&db, &user_id, kind, &values)
+                .await
+                .unwrap();
+        };
         assert!(
             base.get_parentally_allowed_item_ids(&[shown], &user)
                 .await
@@ -6882,13 +7036,37 @@ mod tests {
             data.path().to_string_lossy().into_owned(),
         ));
         let library = base.with_visibility(visibility);
-        assert_eq!(
+        let ids = [tagged, missing, rated, movie, shown];
+        let allowed = async |user: &ferrofin_db::entities::users::UserEntity| {
             library
-                .get_parentally_allowed_item_ids(&[hidden, missing, shown], &user)
+                .get_parentally_allowed_item_ids(&ids, user)
                 .await
-                .unwrap(),
-            [shown]
+                .unwrap()
+        };
+        assert_eq!(allowed(&user).await, ids, "no limit");
+        prefer(PreferenceKind::AllowedTags, &["kids"]).await;
+        assert_eq!(allowed(&user).await, ids, "allowed tags only");
+
+        prefer(PreferenceKind::BlockedTags, &["private"]).await;
+        assert_eq!(allowed(&user).await, [rated, movie, shown], "a blocked tag");
+        prefer(PreferenceKind::BlockedTags, &[]).await;
+
+        // R scores 17, above PG-13's 13.
+        user.max_parental_rating_score = Some(13);
+        assert_eq!(
+            allowed(&user).await,
+            [tagged, movie, shown],
+            "a rating limit"
         );
+        user.max_parental_rating_score = None;
+
+        prefer(PreferenceKind::BlockUnratedItems, &["Movie"]).await;
+        assert_eq!(
+            allowed(&user).await,
+            [tagged, rated, shown],
+            "unrated movies"
+        );
+
         let parentally_allowed_item_ids = library
             .get_parentally_allowed_item_ids(&[], &user)
             .await
@@ -7149,6 +7327,8 @@ mod tests {
         assert!(waited, "the delete ran while the writer held the item");
     }
 
+    /// The structural rows are refused for every caller, an API key's delete
+    /// (`allow_item_by_name`) included; a by-name row for every other caller.
     #[tokio::test]
     async fn delete_item_refuses_the_structural_and_by_name_rows() {
         let db = test_db().await;
@@ -7159,11 +7339,18 @@ mod tests {
         seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Movies").await;
         let year = Uuid::from_u128(0x5003);
         seed_named_item(&db, year, BaseItemKind::Year, "1999").await;
-        for id in [root, library, year] {
-            let err = mgr
-                .delete_item(id, &DeleteOptions::default())
-                .await
-                .expect_err("refused");
+        let api_key = DeleteOptions {
+            allow_item_by_name: true,
+            ..DeleteOptions::default()
+        };
+        for (id, options) in [
+            (root, DeleteOptions::default()),
+            (library, DeleteOptions::default()),
+            (year, DeleteOptions::default()),
+            (root, api_key),
+            (library, api_key),
+        ] {
+            let err = mgr.delete_item(id, &options).await.expect_err("refused");
             assert!(matches!(err, ServiceError::Unauthorized(_)), "{err}");
             assert!(mgr.get_item_by_id(id).await.expect("read").is_some());
         }

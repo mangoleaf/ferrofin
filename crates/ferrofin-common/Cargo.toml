@@ -17,6 +17,8 @@ pbkdf2.workspace = true
 rand.workspace = true
 sha2.workspace = true
 sha1.workspace = true
+# `extensions`: `get_md5` ids, plugin checksums, avatar hashes.
+md-5.workspace = true
 # `config_import`: Jellyfin's XML configuration over a serialized default.
 quick-xml.workspace = true
 serde.workspace = true
@@ -24,6 +26,10 @@ serde_json.workspace = true
 # `config_import`: the path of the member a configuration type rejects.
 serde_path_to_error.workspace = true
 tracing.workspace = true
+
+# md-5's library is named `md5`, which cargo-machete cannot map back to it.
+[package.metadata.cargo-machete]
+ignored = ["md-5"]
 
 [dev-dependencies]
 rstest.workspace = true

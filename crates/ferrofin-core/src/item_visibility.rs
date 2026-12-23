@@ -248,6 +248,52 @@ impl ItemVisibility {
         Ok(Some((item, kept)))
     }
 
+    /// The ids among `ids` that `user` may see as a folder's children
+    /// (`IsVisible(user)`), from one read of their rows and the chain above them.
+    ///
+    /// # Errors
+    /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
+    pub(crate) async fn visible_ids(
+        &self,
+        ids: &[Uuid],
+        user: &UserEntity,
+    ) -> Result<HashSet<Uuid>, ServiceError> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let chain = repository::reachable(&self.db, ids).await?;
+        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
+        let items: Vec<&BaseItemEntity> = chain
+            .iter()
+            .filter(|row| wanted.contains(&row_id(row)))
+            .collect();
+        let libraries = self.rating_libraries().await?;
+        let context = self
+            .load_known(items.iter().copied(), &chain, Some(user), &libraries.set)
+            .await?;
+        let mut visible = HashSet::new();
+        for item in items {
+            if context.visible(context.row(item), false)? {
+                visible.insert(row_id(item));
+            }
+        }
+        Ok(visible)
+    }
+
+    /// `Folder.GetRecursiveChildren(user, …)`'s walk below `parent`: the
+    /// descendant query's roots without the folders `user` cannot see
+    /// ([`crate::item_repository::descendant_roots`]).
+    ///
+    /// # Errors
+    /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
+    pub(crate) async fn descendant_roots(
+        &self,
+        parent: Uuid,
+        user: &UserEntity,
+    ) -> Result<ferrofin_traits::options::DescendantQueryRoots, ServiceError> {
+        crate::item_repository::descendant_roots(&self.db, parent, Some((self, user))).await
+    }
+
     /// `BaseItem.IsParentalAllowed(user, skipAllowedTagsCheck)` for each row,
     /// preserving input order: the rating, unrated and tag rules with no
     /// folder or library access check. `Person.IsVisible(user)` is this with
@@ -273,6 +319,42 @@ impl ItemVisibility {
                 context.parental(item, skip_allowed_tags)
             })
             .collect()
+    }
+
+    /// Whether [`Self::parentally_allowed`] with the same `skip_allowed_tags`
+    /// can reject any row for `user`. Only these of [`Context::parental`]'s
+    /// rules can: a blocked tag, a rating above the user's limit (the sub-score
+    /// is read only under one), a blocked unrated category
+    /// ([`Context::block_unrated`]), and, unless skipped, the allowed tags.
+    /// When none is set every row passes, so a caller may keep its ids without
+    /// reading a row. Any stored entry in those preferences counts, even one
+    /// the rule would ignore (blank or unparsable).
+    ///
+    /// # Errors
+    /// Propagates a failed policy read.
+    pub(crate) async fn parental_can_reject(
+        &self,
+        user: &UserEntity,
+        skip_allowed_tags: bool,
+    ) -> Result<bool, ServiceError> {
+        if user.max_parental_rating_score.is_some() {
+            return Ok(true);
+        }
+        let mut kinds = vec![
+            PreferenceKind::BlockedTags,
+            PreferenceKind::BlockUnratedItems,
+        ];
+        if !skip_allowed_tags {
+            kinds.push(PreferenceKind::AllowedTags);
+        }
+        // Split as `load_known` splits each preference for `Context::preference`.
+        Ok(repository::preferences(&self.db, &user.id)
+            .await?
+            .iter()
+            .any(|(kind, value)| {
+                kinds.iter().any(|k| i32::from(*k) == *kind)
+                    && value.split(',').any(|v| !v.is_empty())
+            }))
     }
 
     /// Drops the libraries whose options disable them (`LibraryOptions.Enabled`),
@@ -1891,6 +1973,21 @@ mod tests {
                 .unwrap(),
             [false, false]
         );
+    }
+
+    /// Allowed tags alone can reject a row only when they are not skipped, so
+    /// they keep the full check for the full check's callers alone.
+    #[tokio::test]
+    async fn allowed_tags_can_reject_only_when_not_skipped() {
+        let f = Fixture::new().await;
+        let can_reject = async |skip| f.service.parental_can_reject(&f.user, skip).await.unwrap();
+        assert!(
+            !can_reject(false).await && !can_reject(true).await,
+            "no rule"
+        );
+        f.pref(PreferenceKind::AllowedTags, &["Kids"]).await;
+        assert!(can_reject(false).await, "allowed tags, applied");
+        assert!(!can_reject(true).await, "allowed tags, skipped");
     }
 
     #[tokio::test]

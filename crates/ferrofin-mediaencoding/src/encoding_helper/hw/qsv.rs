@@ -780,6 +780,8 @@ mod tests {
             do_hw_tonemap: false,
             vulkan_tonemap_available: false,
             vpp_tonemap_available: false,
+            vt_tonemap_available: false,
+            pixel_format: Some("yuv420p"),
             source_codec: Some("h264"),
             requires_dovi_reshaping: false,
             is_hevc_rext: false,

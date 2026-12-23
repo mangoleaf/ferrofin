@@ -52,6 +52,7 @@ fn include_segment_types(pairs: &[(String, String)]) -> Option<String> {
         ("includeSegmentTypes" = Option<String>, Query, description = "Optional filter of requested segment types (comma-delimited)")
     ),
     responses(
+        (status = 400, description = "A nil item id"),
         (status = 200, description = "Segments returned", body = QueryResult<MediaSegmentDto>),
         (status = 404, description = "Item not found")
     ),
@@ -63,6 +64,7 @@ async fn get_item_segments(
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Json<QueryResult<MediaSegmentDto>>, ApiError> {
+    super::user_library::reject_nil_item_id(item_id)?;
     let Some(item) = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
@@ -83,7 +85,7 @@ async fn get_item_segments(
         .media_segments
         .get_item_segments(&item, type_filter, true)
         .await?;
-    // The Intro Skipper's `MediaSegmentsFirstEpisodeFilter` (`SkipFirstEpisode`).
+    // The Intro Skipper's `MediaSegmentsFirstEpisodeFilter` (`FirstEpisodeIntroMode`).
     if segments.iter().any(|s| s.type_ == MediaSegmentType::Intro)
         && state.intro_skipper_analysis.hides_intros(item_id).await
     {

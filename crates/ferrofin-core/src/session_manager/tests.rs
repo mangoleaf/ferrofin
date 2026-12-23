@@ -461,6 +461,79 @@ async fn adding_the_primary_user_as_additional_is_rejected() {
 }
 
 #[tokio::test]
+async fn adding_a_user_that_does_not_exist_is_rejected() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary = seed_named_user(&db, Uuid::new_v4(), "primary").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    for missing in [Uuid::new_v4(), Uuid::nil()] {
+        let err = mgr
+            .add_additional_user(&session_id, missing)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::InvalidInput(_)),
+            "{missing}: {err:?}"
+        );
+    }
+    let sessions = mgr
+        .get_sessions(Uuid::nil(), None, None, None, true)
+        .await
+        .unwrap();
+    let s = sessions
+        .iter()
+        .find(|s| s.id.as_deref() == Some(&session_id))
+        .unwrap();
+    let additional_users = s.additional_users.as_ref().unwrap();
+    assert!(additional_users.is_empty(), "{additional_users:?}");
+}
+
+/// `AddAdditionalUser` checks the session's own user and the users already
+/// attached before it reads the user (`GetUserById`), and reads it only for a
+/// user not attached yet: with the database closed, attaching an attached
+/// guest again still succeeds and the primary user is still refused.
+#[tokio::test]
+async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let primary_id = Uuid::new_v4();
+    let primary = seed_named_user(&db, primary_id, "primary").await;
+    let guest_id = Uuid::new_v4();
+    seed_named_user(&db, guest_id, "guest").await;
+    let dto = mgr
+        .log_session_activity("Web", "1.0", "dev-1", "TV", "e", Some(&primary))
+        .await
+        .unwrap();
+    let session_id = dto.id.unwrap();
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    // Every read fails from here on, as a database error would.
+    db.pool().close().await;
+    mgr.add_additional_user(&session_id, guest_id)
+        .await
+        .unwrap();
+    let err = mgr
+        .add_additional_user(&session_id, primary_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
+    // Attached once, not twice: read from memory, since the pool is closed.
+    let sessions = mgr.sessions.lock().await;
+    let session = sessions.values().find(|s| s.id == session_id).unwrap();
+    let names: Vec<_> = session
+        .additional_users
+        .iter()
+        .map(|u| u.user_name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("guest")]);
+}
+
+#[tokio::test]
 async fn report_capabilities_updates_session_and_persists() {
     let db = test_db().await;
     let mgr = manager(&db);
@@ -3478,6 +3551,46 @@ async fn casting_a_nonexistent_id_contributes_nothing() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// Both translators start with `GetItemById(id)`, which throws
+/// `ArgumentException` ("Guid can't be empty") for the nil id: a cast naming
+/// it is refused, after `GetSessionToRemoteControl`'s 404, and nothing is sent.
+#[tokio::test]
+async fn casting_the_nil_id_is_refused_after_the_session_lookup() {
+    let db = test_db().await;
+    let (mgr, bus) = cast_manager(&db);
+    let user = seed_named_user(&db, Uuid::new_v4(), "alice").await;
+
+    let missing = mgr
+        .send_play_command("", "no-such-session", &play_now(vec![Uuid::nil()]))
+        .await;
+    assert!(
+        matches!(missing, Err(ServiceError::NotFound(_))),
+        "{missing:?}"
+    );
+
+    let (session_id, received) = cast_target(&mgr, bus.as_ref(), &user, "dev-cast").await;
+    for play_command in [
+        ferrofin_model::session::PlayCommand::PlayNow,
+        ferrofin_model::session::PlayCommand::PlayInstantMix,
+    ] {
+        let refused = mgr
+            .send_play_command(
+                "",
+                &session_id,
+                &ferrofin_model::session::PlayRequest {
+                    play_command,
+                    ..play_now(vec![Uuid::new_v4(), Uuid::nil()])
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ServiceError::InvalidInput(_))),
+            "{play_command:?}: {refused:?}"
+        );
+    }
+    assert!(received.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn play_shuffle_becomes_play_now_over_the_expanded_list() {
     let db = test_db().await;
@@ -3705,49 +3818,45 @@ async fn casting_to_a_user_without_playback_permission_is_rejected() {
     );
 }
 
+/// `Series.GetEpisodes` lists episodes season by season, so an episode no
+/// season takes is not queued, and `episodes.Count > 0` leaves the cast alone.
+/// An episode stored directly under the series takes the season with its
+/// season number (`Episode.FindSeasonId`).
 #[tokio::test]
-async fn casting_one_episode_queues_the_rest_of_the_series() {
+async fn casting_one_episode_queues_the_rest_of_its_season() {
     let db = test_db().await;
     let (mgr, bus) = cast_manager(&db);
-    let user_id = Uuid::new_v4();
-    let mut user = seed_named_user(&db, user_id, "alice").await;
+    let mut user = seed_named_user(&db, Uuid::new_v4(), "alice").await;
     allow_playback(&db, &user).await;
     // Through the real user writer, so the fixture exercises the same column
     // mapping production does.
     user.enable_next_episode_auto_play = true;
-    let users = FerrofinUserManager::new(db.clone());
-    users.update_user(&user).await.expect("update user");
+    FerrofinUserManager::new(db.clone())
+        .update_user(&user)
+        .await
+        .expect("update user");
 
+    let key = "show-key";
     let series = Uuid::new_v4();
-    crate::test_support::seed_folder_item(
-        &db,
-        series,
-        ferrofin_model::data::BaseItemKind::Series,
-        "Show",
-        None,
-    )
+    crate::test_support::seed_folder_item(&db, series, BaseItemKind::Series, "Show", None).await;
+    place_tv_row(&db, series, |row| {
+        row.presentation_unique_key = Some(key.to_owned());
+    })
     .await;
-    let library = library_manager(&db);
     let mut episodes = Vec::new();
-    for n in 0..3 {
+    for n in 1..=3 {
         let id = Uuid::new_v4();
-        crate::test_support::seed_named_item(
-            &db,
-            id,
-            ferrofin_model::data::BaseItemKind::Episode,
-            &format!("Ep {n}"),
-        )
+        crate::test_support::seed_named_item(&db, id, BaseItemKind::Episode, &format!("Ep {n}"))
+            .await;
+        place_tv_row(&db, id, |row| {
+            row.parent_id = Some(guid_to_db(series));
+            row.series_id = Some(guid_to_db(series));
+            row.series_presentation_unique_key = Some(key.to_owned());
+            row.parent_index_number = Some(1);
+            row.index_number = Some(n);
+            row.sort_name = Some(format!("001 - {n:04} - Ep {n}"));
+        })
         .await;
-        let mut row = library
-            .get_item_by_id(id)
-            .await
-            .expect("load episode")
-            .expect("episode present");
-        row.series_id = Some(guid_to_db(series));
-        library
-            .update_items(std::slice::from_ref(&row), Some(series))
-            .await
-            .expect("set series id");
         seed_ancestor(&db, id, series).await;
         episodes.push(id);
     }
@@ -3756,12 +3865,169 @@ async fn casting_one_episode_queues_the_rest_of_the_series() {
     mgr.send_play_command("", &session_id, &play_now(vec![episodes[1]]))
         .await
         .unwrap();
+    assert_eq!(
+        pushed_item_ids(&only_pushed_data(&received)),
+        vec![episodes[1]],
+        "no season lists the episodes, so the cast plays alone"
+    );
+    received.lock().unwrap().clear();
 
+    let season = Uuid::new_v4();
+    crate::test_support::seed_folder_item(
+        &db,
+        season,
+        BaseItemKind::Season,
+        "Season 1",
+        Some(series),
+    )
+    .await;
+    place_tv_row(&db, season, |row| {
+        row.index_number = Some(1);
+        row.series_id = Some(guid_to_db(series));
+        row.series_presentation_unique_key = Some(key.to_owned());
+        row.sort_name = Some("0001".to_owned());
+    })
+    .await;
+    mgr.send_play_command("", &session_id, &play_now(vec![episodes[1]]))
+        .await
+        .unwrap();
     assert_eq!(
         pushed_item_ids(&only_pushed_data(&received)),
         vec![episodes[1], episodes[2]],
-        "auto-play queues from the cast episode to the end of the series"
+        "auto-play queues from the cast episode to the end of its season"
     );
+    received.lock().unwrap().clear();
+
+    // Without a SeriesId, `Episode.Series` is `FindParent<Series>()`: up the
+    // ParentId chain, through the season to the series.
+    for &id in &episodes {
+        place_tv_row(&db, id, |row| {
+            row.series_id = None;
+            row.parent_id = Some(guid_to_db(season));
+            row.season_id = Some(guid_to_db(season));
+        })
+        .await;
+    }
+    mgr.send_play_command("", &session_id, &play_now(vec![episodes[1]]))
+        .await
+        .unwrap();
+    assert_eq!(
+        pushed_item_ids(&only_pushed_data(&received)),
+        vec![episodes[1], episodes[2]],
+        "the series is found up the parent chain"
+    );
+}
+
+/// Saves a TV row's relations, numbers and sort key through the production
+/// repository save, which keeps them as given.
+async fn place_tv_row(db: &Database, id: Uuid, edit: impl FnOnce(&mut BaseItemEntity)) {
+    let mut row = library_manager(db)
+        .get_item_by_id(id)
+        .await
+        .expect("load row")
+        .expect("row present");
+    edit(&mut row);
+    FerrofinItemPersistenceService::new(db.clone())
+        .save_items(std::slice::from_ref(&row))
+        .await
+        .expect("place row");
+}
+
+/// `SendPlayCommand` continues a lone episode with `Series.GetEpisodes`: the
+/// seasons under the series' presentation key, a second series row sharing it
+/// included, in `SortName` order, each in aired order, with a special that
+/// aired inside a season (`DisplaySpecialsWithinSeasons`, on by default)
+/// listed there and not in season 0.
+#[tokio::test]
+async fn casting_one_episode_continues_through_the_seasons_in_aired_order() {
+    let db = test_db().await;
+    let (mgr, bus) = cast_manager(&db);
+    let mut user = seed_named_user(&db, Uuid::new_v4(), "alice").await;
+    allow_playback(&db, &user).await;
+    user.enable_next_episode_auto_play = true;
+    FerrofinUserManager::new(db.clone())
+        .update_user(&user)
+        .await
+        .expect("update user");
+
+    let key = "show-key";
+    let [series, other_series] = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in [series, other_series] {
+        crate::test_support::seed_folder_item(&db, id, BaseItemKind::Series, "Show", None).await;
+        place_tv_row(&db, id, |row| {
+            row.presentation_unique_key = Some(key.to_owned());
+        })
+        .await;
+    }
+    // (season id, its series, its number)
+    let seasons = [
+        (Uuid::new_v4(), series, 0),
+        (Uuid::new_v4(), series, 1),
+        (Uuid::new_v4(), other_series, 2),
+    ];
+    for (id, parent, number) in seasons {
+        crate::test_support::seed_folder_item(
+            &db,
+            id,
+            BaseItemKind::Season,
+            &format!("Season {number}"),
+            Some(parent),
+        )
+        .await;
+        place_tv_row(&db, id, |row| {
+            row.index_number = Some(number);
+            row.series_id = Some(guid_to_db(parent));
+            row.series_presentation_unique_key = Some(key.to_owned());
+            row.sort_name = Some(format!("{number:04}"));
+            row.presentation_unique_key = Some(format!("{key}-{number}"));
+        })
+        .await;
+        seed_ancestor(&db, id, parent).await;
+    }
+    // (name, season index, season number, episode number, aired position)
+    let episodes = [
+        ("E1", 1, 1, 1, None),
+        ("E2", 1, 1, 2, None),
+        ("E3", 1, 1, 3, None),
+        (
+            "Special",
+            0,
+            0,
+            1,
+            Some(r#"{"AirsBeforeSeasonNumber":1,"AirsBeforeEpisodeNumber":3}"#),
+        ),
+        ("E4", 2, 2, 1, None),
+    ];
+    let mut ids = std::collections::HashMap::new();
+    for (name, season, season_number, number, aired) in episodes {
+        let id = Uuid::new_v4();
+        let (season_id, series_id, _) = seasons[season];
+        crate::test_support::seed_named_item(&db, id, BaseItemKind::Episode, name).await;
+        place_tv_row(&db, id, |row| {
+            row.parent_id = Some(guid_to_db(season_id));
+            row.season_id = Some(guid_to_db(season_id));
+            row.series_id = Some(guid_to_db(series_id));
+            row.series_presentation_unique_key = Some(key.to_owned());
+            row.parent_index_number = Some(season_number);
+            row.index_number = Some(number);
+            row.sort_name = Some(format!("{season_number:03} - {number:04} - {name}"));
+            row.data = aired.map(str::to_owned);
+        })
+        .await;
+        seed_ancestor(&db, id, series_id).await;
+        ids.insert(name, id);
+    }
+
+    let (session_id, received) = cast_target(&mgr, bus.as_ref(), &user, "dev-cast").await;
+    mgr.send_play_command("", &session_id, &play_now(vec![ids["E1"]]))
+        .await
+        .unwrap();
+
+    let expected: Vec<Uuid> = ["E1", "E2", "Special", "E3", "E4"]
+        .iter()
+        .map(|name| ids[name])
+        .collect();
+    assert_eq!(pushed_item_ids(&only_pushed_data(&received)), expected);
 }
 
 /// `MaxActiveSessions` is a check-then-act: the count is read from the live

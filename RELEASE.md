@@ -137,9 +137,11 @@ from.
      records the oracle pin the same way, although it never boots Jellyfin. A self-A/B
      of v1.3.2 took 20 minutes from start to report on the shared host. Output goes to
      `$FERROFIN_GATES_DIR/runs/bench-gate-scan-<date>-<time>/` with the same session files (`verdict.json`,
-     `report.md`, `report.html`), and it exits `1` when it blocks. Its runs hold `scan.json`
-     and no `run.json`, so `report.py --serve` does not list them: open the session's
-     `report.html` from disk.
+     `report.md`, `report.html`), and it exits `1` when it blocks. The report also splits each
+     run's migration wall time into the migration chain, its largest migration and the rest of
+     the boot, and each run's `scan.json` times every migration and boot step, so a stall can be
+     told from a slower chain. Its runs hold `scan.json` and no `run.json`, so `report.py --serve` does not
+     list them: open the session's `report.html` from disk.
 
    **Thresholds.** A cell regressed when the median of the candidate's runs exceeds the
    median of the previous release's runs by more than **both** thresholds of its row **and**
@@ -158,9 +160,9 @@ from.
 
    A `[cells."…"]` entry in `gate.toml` overrides its row for a single cell. Change the table
    only by a reviewed commit, after re-measuring the noise floor with
-   `python3 gates/bench/gate.py aa <image>` (six runs of one image), and keep this table in step
-   with it. The `ramp` row has no A/A: its values are re-derived after the first two ramps
-   (see *Throughput ceiling*).
+   `python3 gates/bench/gate.py aa <image>` (six runs of one image; `gate.py scan-aa <image>` for
+   the scan session's four cells), and keep this table in step with it. The `ramp` row has no
+   A/A: its values are re-derived after the first two ramps (see *Throughput ceiling*).
 
    **What blocks.** A gated cell that *regressed*, or one that is *not comparable* because a
    side's evidence is flagged, a side has missing values, or the candidate's responses
@@ -343,12 +345,17 @@ For template/values fixes with no app change:
 ```bash
 docker buildx imagetools inspect ghcr.io/mangoleaf/ferrofin:vX.Y.Z   # linux/amd64 and linux/arm64
 docker pull ghcr.io/mangoleaf/ferrofin:vX.Y.Z
+docker run --rm ghcr.io/mangoleaf/ferrofin:vX.Y.Z --version  # prints ferrofin-server vX.Y.Z
 docker run --rm -p 8096:8096 ghcr.io/mangoleaf/ferrofin:vX.Y.Z &
-curl -s localhost:8096/System/Info/Public | jq .Version      # prints vX.Y.Z
+curl -s localhost:8096/System/Info/Public | jq .Version      # the server answers; prints the Jellyfin version, not vX.Y.Z
 helm pull oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin --version X.Y.Z
 gh release list --limit 3 --json tagName,isDraft           # vX.Y.Z is a draft until published
 gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs + checksums
 ```
+
+`/System/Info/Public` reports the Jellyfin release Ferrofin emulates (`JELLYFIN_API_VERSION` in
+`crates/ferrofin-api/src/openapi.rs`) as its `Version`, because clients gate on it; the image's
+release is what `--version` prints.
 
 The Release is a draft until its notes are written and it is published (step 4 above).
 The GitLab mirror creates no Release: the GitHub Release is the only one.

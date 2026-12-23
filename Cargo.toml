@@ -95,6 +95,9 @@ axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.7.1", features = ["fs", "trace", "cors", "compression-gzip", "compression-br"] }
 httpdate = "1.0.3"
+# The version reqwest and axum already lock: an answer OpenSubtitles' rate
+# limiter gives without sending is a `reqwest::Response` built from `http`'s.
+http = "1.5"
 # zlib/gzip: the response-compression tests' decoders (the server never decodes
 # a response it just encoded), gzipped Live TV guides (ferrofin-livetv), a
 # PDF's compressed cross-reference and object streams (ferrofin-providers books),
@@ -106,6 +109,7 @@ sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["bzip
 # A PDF book's Standard security handler with the empty user password
 # (ferrofin-providers books page counts): AES-128/256 and MD5 key derivation.
 aes = "0.9.4"
+# Also ferrofin-common's MD5 helpers: `get_md5` ids, plugin checksums, avatar hashes.
 md-5 = "0.11.0"
 brotli = "9.1.1"
 tokio = { version = "1", features = ["full"] }
@@ -214,7 +218,7 @@ prometheus = { version = "0.14", default-features = false }
 # so the list is the sandbox's grant (`threads`, `gc` with exceptions,
 # `component-model-async` and `stack-switching` stay off, and so do the
 # profiling, cache, coredump and pooling extras). Only WASIp2 is linked.
-wasmtime = { version = "50.0.4", default-features = false, features = [
+wasmtime = { version = "50.0.5", default-features = false, features = [
     "addr2line",
     "anyhow",
     "backtrace",
@@ -226,7 +230,7 @@ wasmtime = { version = "50.0.4", default-features = false, features = [
     "std",
 ] }
 # Locked-down empty WASI ctx (no preopens/sockets) so std guests link.
-wasmtime-wasi = { version = "50.0.4", default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "50.0.5", default-features = false, features = ["p2"] }
 wat = "1.263.0"            # dev-only in practice: inline-WAT test fixtures (no committed .wasm)
 
 # ── domain helpers ─────────────────────────────────────────────────
@@ -236,7 +240,7 @@ url = "2.5.9"
 # on it with no chrono-free release: deny.toml ignores that advisory, and gl-1860 tracks removing it.
 chrono = { version = "0.4", features = ["serde"] }
 unicode-normalization = "0.1.26"
-rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core)
+rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core), Intro Skipper's filter instance tokens (ferrofin-extensions)
 # Legacy text encodings (subtitles, playlist files) — C# `UtfUnknown`.
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
@@ -259,7 +263,7 @@ kamadak-exif = "0.6.2"                                      # photo EXIF (ferrof
 webp = { version = "0.3", default-features = false }  # LOSSY WebP encode via libwebp (BSD-3) — image-webp is lossless-only; Skia parity needs Google's encoder
 turbojpeg = { version = "1.5.1", default-features = false }  # JPEG decode and encode with libjpeg-turbo, the codec inside Skia. No features: turbojpeg-sys then builds nothing itself (the libjpeg-turbo it vendors is older) and links, statically, the library in TURBOJPEG_LIB_DIR (.cargo/config.toml), which scripts/libjpeg-turbo.sh builds from the pinned official release (no pkg-config, no runtime library)
 jpeg-encoder = "0.7"     # tests only: writes JPEGs in the layouts cameras and other encoders use (a scan per component, progressive, 4:2:2, CMYK), which the decode tests read
-blurhash = "0.2"         # ImageBlurHashes — functionally-valid hashes (not byte-identical to Jellyfin's Skia)
+blurhash = "0.2"         # tests only: ferrofin-drawing's one-pass BlurHash encoder must give its hashes bit for bit (neither is byte-identical to Jellyfin's Skia)
 fast_image_resize = { version = "6.1.0", features = ["image"] }  # SIMD (SSE4.1/AVX2/NEON, picked at runtime) Lanczos3 and bilinear resampling, 8-12x the `image` crate's scalar resize for the same output
 config = { version = "0.15.27", default-features = false, features = ["toml"] }   # config.toml is TOML only
 clap = { version = "4.6.7", features = ["derive"] }

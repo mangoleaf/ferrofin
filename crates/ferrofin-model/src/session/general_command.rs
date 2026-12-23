@@ -13,6 +13,9 @@ use super::GeneralCommandType;
 #[serde(rename_all = "PascalCase")]
 pub struct GeneralCommand {
     /// Gets or sets the command name.
+    ///
+    /// A plain C# enum property: a body without it binds `MoveUp` (0).
+    #[serde(default)]
     pub name: GeneralCommandType,
 
     /// Gets or sets the controlling user identifier.
@@ -25,8 +28,12 @@ pub struct GeneralCommand {
     pub controlling_user_id: Uuid,
 
     /// Gets the command arguments.
-    #[serde(default)]
-    pub arguments: HashMap<String, String>,
+    ///
+    /// A `null` map binds empty (the `[JsonConstructor]`'s `arguments ?? new()`),
+    /// and a `null` value is kept and written back as `null`, as
+    /// System.Text.Json binds it to the map's `string`.
+    #[serde(default, deserialize_with = "crate::json::value::null_as_default")]
+    pub arguments: HashMap<String, Option<String>>,
 }
 
 #[cfg(test)]
@@ -41,5 +48,15 @@ mod tests {
         assert_eq!(cmd.name, GeneralCommandType::DisplayMessage);
         assert_eq!(cmd.controlling_user_id, Uuid::nil());
         assert!(cmd.arguments.is_empty());
+    }
+
+    #[test]
+    fn a_null_argument_value_round_trips_as_null() {
+        let cmd: GeneralCommand =
+            serde_json::from_str(r#"{"Name":"DisplayMessage","Arguments":{"Header":null}}"#)
+                .unwrap();
+        assert_eq!(cmd.arguments.get("Header"), Some(&None));
+        let written = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(written["Arguments"], serde_json::json!({ "Header": null }));
     }
 }

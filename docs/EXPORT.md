@@ -134,11 +134,15 @@ was left behind and what to do about it:
   A guide refresh that cannot read a tuner's channels deletes them, with their favourites,
   their guide and every timer on them, as Jellyfin does on any refresh.
 - **Plugins**: the settings written for each plugin with a Jellyfin counterpart (the metadata
-  plugins Jellyfin builds in, LDAP-Auth, Intro Skipper, Merge Versions, File Transformation and
-  OpenSubtitles), where the plugin reads them; those not built into Jellyfin read them only
-  once installed from Jellyfin's catalogue. Ferrofin's own plugins (Single Sign-On, WASM
+  plugins Jellyfin builds in, LDAP-Auth, Intro Skipper, Merge Versions, File Transformation,
+  OpenSubtitles and JavaScript Injector, the administrator's scripts only: those Ferrofin's
+  extensions registered are not written), where the plugin reads them; those not built into
+  Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
+  plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
   plugins) have no counterpart, and their settings are not carried. Ferrofin never ran
-  Jellyfin's .NET plugins: install the ones you use again.
+  Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that holds a
+  fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
+  nearest whole number and named here.
 - **Files and stored paths**: what was left out of the copy (Ferrofin's cache, logs and web
   client) and why.
 - **Backups and scheduled tasks**: Ferrofin's backup archives, which Jellyfin cannot restore,

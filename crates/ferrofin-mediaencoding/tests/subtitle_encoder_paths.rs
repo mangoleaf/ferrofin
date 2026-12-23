@@ -40,6 +40,11 @@ struct RecordingIo {
     stamps: Mutex<HashMap<String, (u64, i64)>>,
     /// Every path `read_file` was asked for, in order.
     reads: Mutex<Vec<String>>,
+    /// Every path `file_stamp` was asked for, in order.
+    stamped: Mutex<Vec<String>>,
+    /// A source path and the stamp `extract` gives it: the file changed
+    /// while ffmpeg read it.
+    restamp_on_extract: Option<(&'static str, (u64, i64))>,
 }
 
 impl RecordingIo {
@@ -49,6 +54,14 @@ impl RecordingIo {
 
     fn reads(&self) -> Vec<String> {
         self.reads.lock().unwrap().clone()
+    }
+
+    /// How many times `file_stamp` was asked for `path`, since the last call.
+    fn take_stamps_of(&self, path: &str) -> usize {
+        let mut stamped = self.stamped.lock().unwrap();
+        let count = stamped.iter().filter(|p| *p == path).count();
+        stamped.retain(|p| p != path);
+        count
     }
 }
 
@@ -92,6 +105,9 @@ impl SubtitleIo for RecordingIo {
             .lock()
             .unwrap()
             .push((args.to_owned(), output_paths.to_vec()));
+        if let Some((source, stamp)) = self.restamp_on_extract {
+            self.stamps.lock().unwrap().insert(source.to_owned(), stamp);
+        }
         // Simulate file creation so post-extraction checks see non-empty outputs.
         let mut files = self.files.lock().unwrap();
         for path in output_paths {
@@ -102,16 +118,16 @@ impl SubtitleIo for RecordingIo {
         Ok(String::new())
     }
 
-    fn file_size(&self, path: &str) -> Option<u64> {
+    async fn file_size(&self, path: &str) -> Option<u64> {
         self.files.lock().unwrap().get(path).map(|v| v.len() as u64)
     }
 
-    fn delete_file(&self, path: &str) -> Result<(), String> {
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
 
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
         self.files
             .lock()
             .unwrap()
@@ -119,7 +135,7 @@ impl SubtitleIo for RecordingIo {
         Ok(())
     }
 
-    fn file_exists(&self, path: &str) -> bool {
+    async fn file_exists(&self, path: &str) -> bool {
         if self.files_exist {
             self.files.lock().unwrap().contains_key(path)
         } else {
@@ -135,7 +151,8 @@ impl SubtitleIo for RecordingIo {
         }
     }
 
-    fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
+    async fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
+        self.stamped.lock().unwrap().push(path.to_owned());
         self.stamps.lock().unwrap().get(path).copied()
     }
 }
@@ -529,23 +546,23 @@ impl SubtitleIo for ArcIo {
     async fn extract(&self, args: &str, output_paths: &[String]) -> Result<String, String> {
         self.0.extract(args, output_paths).await
     }
-    fn file_size(&self, path: &str) -> Option<u64> {
-        self.0.file_size(path)
+    async fn file_size(&self, path: &str) -> Option<u64> {
+        self.0.file_size(path).await
     }
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        self.0.delete_file(path)
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        self.0.delete_file(path).await
     }
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        self.0.write_file(path, content)
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        self.0.write_file(path, content).await
     }
-    fn file_exists(&self, path: &str) -> bool {
-        self.0.file_exists(path)
+    async fn file_exists(&self, path: &str) -> bool {
+        self.0.file_exists(path).await
     }
     async fn open_file(&self, path: &str) -> std::io::Result<()> {
         self.0.open_file(path).await
     }
-    fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
-        self.0.file_stamp(path)
+    async fn file_stamp(&self, path: &str) -> Option<(u64, i64)> {
+        self.0.file_stamp(path).await
     }
 }
 
@@ -1081,17 +1098,17 @@ impl SubtitleIo for FailableIo {
         }
         Ok(self.stderr.clone())
     }
-    fn file_exists(&self, path: &str) -> bool {
-        self.inner.file_exists(path)
+    async fn file_exists(&self, path: &str) -> bool {
+        self.inner.file_exists(path).await
     }
-    fn file_size(&self, path: &str) -> Option<u64> {
-        self.inner.file_size(path)
+    async fn file_size(&self, path: &str) -> Option<u64> {
+        self.inner.file_size(path).await
     }
-    fn delete_file(&self, path: &str) -> Result<(), String> {
-        self.inner.delete_file(path)
+    async fn delete_file(&self, path: &str) -> Result<(), String> {
+        self.inner.delete_file(path).await
     }
-    fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
-        self.inner.write_file(path, content)
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, content).await
     }
 }
 
@@ -1116,17 +1133,17 @@ impl SubtitleIo for ArcFailable {
     async fn extract(&self, a: &str, o: &[String]) -> Result<String, String> {
         self.0.extract(a, o).await
     }
-    fn file_exists(&self, p: &str) -> bool {
-        self.0.file_exists(p)
+    async fn file_exists(&self, p: &str) -> bool {
+        self.0.file_exists(p).await
     }
-    fn file_size(&self, p: &str) -> Option<u64> {
-        self.0.file_size(p)
+    async fn file_size(&self, p: &str) -> Option<u64> {
+        self.0.file_size(p).await
     }
-    fn delete_file(&self, p: &str) -> Result<(), String> {
-        self.0.delete_file(p)
+    async fn delete_file(&self, p: &str) -> Result<(), String> {
+        self.0.delete_file(p).await
     }
-    fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
-        self.0.write_file(p, c)
+    async fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
+        self.0.write_file(p, c).await
     }
 }
 
@@ -1163,17 +1180,17 @@ impl SubtitleIo for ContentIo {
         }
         Ok(String::new())
     }
-    fn file_exists(&self, p: &str) -> bool {
-        self.inner.file_exists(p)
+    async fn file_exists(&self, p: &str) -> bool {
+        self.inner.file_exists(p).await
     }
-    fn file_size(&self, p: &str) -> Option<u64> {
-        self.inner.file_size(p)
+    async fn file_size(&self, p: &str) -> Option<u64> {
+        self.inner.file_size(p).await
     }
-    fn delete_file(&self, p: &str) -> Result<(), String> {
-        self.inner.delete_file(p)
+    async fn delete_file(&self, p: &str) -> Result<(), String> {
+        self.inner.delete_file(p).await
     }
-    fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
-        self.inner.write_file(p, c)
+    async fn write_file(&self, p: &str, c: &[u8]) -> Result<(), String> {
+        self.inner.write_file(p, c).await
     }
 }
 
@@ -1399,6 +1416,171 @@ async fn a_cache_without_a_sidecar_is_rebuilt_once() {
     assert_eq!(recorder.calls().len(), 1);
 }
 
+/// The media file's stamp in the freshness table, and the sidecar it gives.
+const MEDIA: (u64, i64) = (1000, 638_000_000_000_000_000);
+const MEDIA_META: &str = "1000:638000000000000000";
+
+/// A request stats each source file once, not once per track: the media
+/// file for its three embedded tracks and the `.mks` for its two, whether
+/// the caches are cold (the stamp recorded after the run) or warm (the
+/// stamp the checks compare). A batch with both reads it once for each
+/// (gl-2183, `a_mixed_batch_records_the_stamp_read_after_the_run`).
+#[tokio::test]
+async fn a_batch_stats_each_source_file_once() {
+    let recorder = stamped("/media/movie.mkv", MEDIA);
+    recorder
+        .stamps
+        .lock()
+        .unwrap()
+        .insert("/media/subs.mks".to_owned(), (300, 638_000_000_000_000_001));
+    let source = source_with(
+        "guid15",
+        "/media/movie.mkv",
+        vec![
+            sub_stream(0, "subrip", None, false),
+            sub_stream(1, "ass", None, false),
+            sub_stream(2, "subrip", None, false),
+            sub_stream(3, "subrip", Some("/media/subs.mks"), true),
+            sub_stream(4, "ass", Some("/media/subs.mks"), true),
+        ],
+    );
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    encoder.extract_all_extractable_subtitles(&source).await;
+    assert_eq!(recorder.calls().len(), 2, "the video file, then the .mks");
+    assert_eq!(
+        (
+            recorder.take_stamps_of("/media/movie.mkv"),
+            recorder.take_stamps_of("/media/subs.mks"),
+        ),
+        (1, 1),
+        "cold caches: stats of (media file, .mks)"
+    );
+
+    encoder.extract_all_extractable_subtitles(&source).await;
+    assert_eq!(recorder.calls().len(), 2, "every cache is fresh");
+    assert_eq!(
+        (
+            recorder.take_stamps_of("/media/movie.mkv"),
+            recorder.take_stamps_of("/media/subs.mks"),
+        ),
+        (1, 1),
+        "warm caches: stats of (media file, .mks)"
+    );
+}
+
+/// A batch with a current cache and a stale one compares against the stamp
+/// read once for the checks, but records the one read after the run: the
+/// media file changed while ffmpeg read it, so the next request extracts
+/// again rather than trusting a cache from the old revision.
+#[tokio::test]
+async fn a_mixed_batch_records_the_stamp_read_after_the_run() {
+    let recorder = std::sync::Arc::new(RecordingIo {
+        files_exist: true,
+        restamp_on_extract: Some(("/media/movie.mkv", (2000, 638_000_000_100_000_000))),
+        ..RecordingIo::default()
+    });
+    recorder
+        .stamps
+        .lock()
+        .unwrap()
+        .insert("/media/movie.mkv".to_owned(), MEDIA);
+    recorder.files.lock().unwrap().extend([
+        ("/cache/guid17/0.srt".to_owned(), b"cached".to_vec()),
+        ("/cache/guid17/0.srt.meta".to_owned(), MEDIA_META.into()),
+    ]);
+    let source = source_with(
+        "guid17",
+        "/media/movie.mkv",
+        vec![
+            sub_stream(0, "subrip", None, false),
+            sub_stream(1, "subrip", None, false),
+        ],
+    );
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    encoder.extract_all_extractable_subtitles(&source).await;
+
+    let outputs: Vec<Vec<String>> = recorder.calls().into_iter().map(|(_, o)| o).collect();
+    assert_eq!(outputs, [["/cache/guid17/1.srt"]]);
+    assert_eq!(
+        meta(&recorder, "/cache/guid17/1.srt").as_deref(),
+        Some("2000:638000000100000000"),
+        "the stamp read after the run"
+    );
+    assert_eq!(
+        recorder.take_stamps_of("/media/movie.mkv"),
+        2,
+        "once for the checks, once for the meta"
+    );
+}
+
+/// With the media file statted once for the batch, each track still gets
+/// its own answer: track 0's cache is current unless the media file changed,
+/// track 1's is in the case's state, and only the stale ones are extracted
+/// again.
+#[rstest::rstest]
+#[case::fresh(Some(MEDIA), Some(&b"cached"[..]), Some(MEDIA_META), &[])]
+#[case::stale_meta(Some(MEDIA), Some(&b"cached"[..]), Some("999:638000000000000000"), &["/cache/guid16/1.srt"])]
+#[case::no_meta(Some(MEDIA), Some(&b"cached"[..]), None, &["/cache/guid16/1.srt"])]
+#[case::missing_cache_file(Some(MEDIA), None, Some(MEDIA_META), &["/cache/guid16/1.srt"])]
+#[case::empty_cache_file(Some(MEDIA), Some(&b""[..]), Some(MEDIA_META), &["/cache/guid16/1.srt"])]
+#[case::changed_media_file(
+    Some((2000, 638_000_000_100_000_000)),
+    Some(&b"cached"[..]),
+    Some(MEDIA_META),
+    &["/cache/guid16/0.srt", "/cache/guid16/1.srt"]
+)]
+#[case::missing_media_file(None, Some(&b"cached"[..]), None, &[])]
+#[tokio::test]
+async fn each_track_of_a_batch_keeps_its_own_freshness_answer(
+    #[case] media: Option<(u64, i64)>,
+    #[case] cache: Option<&[u8]>,
+    #[case] cache_meta: Option<&str>,
+    #[case] extracted: &[&str],
+) {
+    let recorder = std::sync::Arc::new(RecordingIo {
+        files_exist: true,
+        ..RecordingIo::default()
+    });
+    if let Some(stamp) = media {
+        recorder
+            .stamps
+            .lock()
+            .unwrap()
+            .insert("/media/movie.mkv".to_owned(), stamp);
+    }
+    {
+        let mut files = recorder.files.lock().unwrap();
+        files.insert("/cache/guid16/0.srt".to_owned(), b"cached".to_vec());
+        files.insert("/cache/guid16/0.srt.meta".to_owned(), MEDIA_META.into());
+        if let Some(cache) = cache {
+            files.insert("/cache/guid16/1.srt".to_owned(), cache.to_vec());
+        }
+        if let Some(cache_meta) = cache_meta {
+            files.insert("/cache/guid16/1.srt.meta".to_owned(), cache_meta.into());
+        }
+    }
+    let source = source_with(
+        "guid16",
+        "/media/movie.mkv",
+        vec![
+            sub_stream(0, "subrip", None, false),
+            sub_stream(1, "subrip", None, false),
+        ],
+    );
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), ArcIo(recorder.clone()));
+
+    encoder.extract_all_extractable_subtitles(&source).await;
+
+    let outputs: Vec<Vec<String>> = recorder.calls().into_iter().map(|(_, o)| o).collect();
+    if extracted.is_empty() {
+        assert!(outputs.is_empty(), "{outputs:?}");
+    } else {
+        assert_eq!(outputs, [extracted], "one run, of the stale tracks only");
+    }
+}
+
 /// A cache whose source is gone (or unreachable) is kept.
 #[tokio::test]
 async fn a_cache_whose_source_is_missing_is_kept() {
@@ -1458,8 +1640,10 @@ async fn a_text_conversion_is_reused_until_its_sidecar_changes() {
 
 /// The default seam stamps a file with `FileInfo.LastWriteTimeUtc.Ticks`:
 /// 100 ns intervals since 0001-01-01 UTC, so a Jellyfin 12 sidecar matches.
-#[test]
-fn the_file_stamp_is_the_size_and_dotnet_ticks_of_the_last_write() {
+/// Only a file exists and has a stamp; a directory has a size, as
+/// `std::fs::metadata` reports it.
+#[tokio::test]
+async fn the_default_seam_stats_files_as_dotnet_does() {
     use ferrofin_mediaencoding::subtitles::encoder::NoopSubtitleIo;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("movie.srt");
@@ -1468,11 +1652,47 @@ fn the_file_stamp_is_the_size_and_dotnet_ticks_of_the_last_write() {
     file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789))
         .unwrap();
     drop(file);
+    let path = path.to_string_lossy();
     assert_eq!(
-        NoopSubtitleIo.file_stamp(&path.to_string_lossy()),
+        NoopSubtitleIo.file_stamp(&path).await,
         Some((5, 638_355_968_001_234_567))
     );
-    assert_eq!(NoopSubtitleIo.file_stamp("/no/such/file"), None);
+    assert!(NoopSubtitleIo.file_exists(&path).await);
+    assert_eq!(NoopSubtitleIo.file_size(&path).await, Some(5));
+
+    let dir = dir.path().to_string_lossy();
+    assert_eq!(NoopSubtitleIo.file_stamp(&dir).await, None);
+    assert!(!NoopSubtitleIo.file_exists(&dir).await);
+    assert!(NoopSubtitleIo.file_size(&dir).await.is_some());
+
+    assert_eq!(NoopSubtitleIo.file_stamp("/no/such/file").await, None);
+    assert!(!NoopSubtitleIo.file_exists("/no/such/file").await);
+    assert_eq!(NoopSubtitleIo.file_size("/no/such/file").await, None);
+}
+
+/// The default seam writes a file whole (replacing what was there), deletes
+/// one, counts a missing one as deleted, and reports what it cannot do.
+#[tokio::test]
+async fn the_default_seam_writes_and_deletes_files() {
+    use ferrofin_mediaencoding::subtitles::encoder::NoopSubtitleIo;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("0.srt.meta");
+    let path = path.to_string_lossy();
+
+    NoopSubtitleIo.write_file(&path, b"1000:1").await.unwrap();
+    NoopSubtitleIo.write_file(&path, b"5:2").await.unwrap();
+    assert_eq!(std::fs::read(&*path).unwrap(), b"5:2");
+
+    NoopSubtitleIo.delete_file(&path).await.unwrap();
+    assert!(!std::path::Path::new(&*path).exists());
+    NoopSubtitleIo.delete_file(&path).await.unwrap();
+
+    let dir = dir.path().to_string_lossy();
+    let error = NoopSubtitleIo.delete_file(&dir).await.unwrap_err();
+    assert!(error.starts_with(&format!("delete {dir}: ")), "{error}");
+    let missing = format!("{dir}/no/such/dir/0.srt");
+    let error = NoopSubtitleIo.write_file(&missing, b"x").await.unwrap_err();
+    assert!(error.starts_with(&format!("write {missing}: ")), "{error}");
 }
 
 // -- ffmpeg stream index: `GetSubtitleStreamIndexForFfmpeg` (v12.2) -------
@@ -1699,11 +1919,11 @@ async fn ffmpegs_stderr_is_logged_once_for_a_run_that_left_outputs_empty(
 /// A conversion ffmpeg left empty fails with what ffmpeg wrote to stderr.
 #[tokio::test]
 async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
-    let io = FailableIo {
+    let io = std::sync::Arc::new(FailableIo {
         empty_outputs: Mutex::new(vec!["/cache/guid-sami/2.srt".to_owned()]),
         stderr: NOTHING_ENCODED.to_owned(),
         ..FailableIo::default()
-    };
+    });
     io.inner
         .files
         .lock()
@@ -1712,7 +1932,7 @@ async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
     let stream = sidecar("sami", "/media/movie.en.smi");
     let source = source_with("guid-sami", "/media/movie.mkv", vec![stream.clone()]);
 
-    let error = SubtitleEncoder::new(SubtitleEditParser::new(), io)
+    let error = SubtitleEncoder::new(SubtitleEditParser::new(), ArcFailable(io.clone()))
         .get_subtitles(&source, &stream, "vtt", 0, 0, false)
         .await
         .unwrap_err()
@@ -1724,5 +1944,10 @@ async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
              {NOTHING_ENCODED}"
         )),
         "{error}"
+    );
+    let files = io.inner.files.lock().unwrap();
+    assert!(
+        !files.contains_key("/cache/guid-sami/2.srt"),
+        "the empty output is deleted"
     );
 }

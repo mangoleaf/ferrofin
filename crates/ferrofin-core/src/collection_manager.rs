@@ -2374,6 +2374,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                     let options = ferrofin_traits::options::DeleteOptions {
                         delete_file_location: false,
                         delete_from_external_provider: false,
+                        allow_item_by_name: false,
                     };
                     self.library_manager.delete_item(playlist, &options).await?;
                 }

@@ -26,9 +26,9 @@ use ferrofin_model::dto::{
     BaseItemDto, NameIdPair, SessionInfoDto, UpdateUserItemDataDto, UserItemDataDto,
 };
 use ferrofin_model::session::{
-    ClientCapabilities, GeneralCommand, MessageCommand, PlayMethod, PlayRequest,
-    PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateRequest,
-    SessionMessageType, SessionUserInfo, TranscodingInfo,
+    ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand, PlayMethod,
+    PlayRequest, PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo, PlaystateCommand,
+    PlaystateRequest, SessionMessageType, SessionUserInfo, TranscodingInfo,
 };
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{LibraryManager, UserDataManager, UserManager};
@@ -484,6 +484,9 @@ struct SessionCalls {
     logged_out: Option<String>,
     /// The user each `log_session_activity` call carried (`None` for none).
     logged_users: Vec<Option<String>>,
+    /// How many users had been marked played or unplayed when each
+    /// `log_session_activity` call came.
+    marks_at_log: Vec<usize>,
     /// The item the listed session shows as playing.
     playing: Option<Uuid>,
     /// The library item the session plays (`FullNowPlayingItem`).
@@ -491,22 +494,27 @@ struct SessionCalls {
 }
 
 /// A recording [`SessionManager`]: `log_session_activity` yields a fixed session
-/// (optionally carrying an additional guest user), every command records its
-/// arguments. Unused methods panic.
+/// (carrying `guests` as its additional users, if any), every command records
+/// its arguments. Unused methods panic.
 struct RecordingSessions {
     calls: Arc<Mutex<SessionCalls>>,
-    with_guest: bool,
+    guests: Vec<Uuid>,
+    /// The users [`RecordingUserData`] has marked, shared with it.
+    marked: Arc<Mutex<Vec<Uuid>>>,
 }
 
-fn current_session_dto(with_guest: bool) -> SessionInfoDto {
+fn current_session_dto(guests: &[Uuid]) -> SessionInfoDto {
     SessionInfoDto {
         id: Some(SESSION_ID.to_owned()),
         user_id: USER_ID,
-        additional_users: with_guest.then(|| {
-            vec![SessionUserInfo {
-                user_id: GUEST_ID,
-                user_name: Some("guest".to_owned()),
-            }]
+        additional_users: (!guests.is_empty()).then(|| {
+            guests
+                .iter()
+                .map(|&user_id| SessionUserInfo {
+                    user_id,
+                    user_name: Some("guest".to_owned()),
+                })
+                .collect()
         }),
         ..SessionInfoDto::default()
     }
@@ -531,12 +539,11 @@ impl SessionManager for RecordingSessions {
         _remote_endpoint: &str,
         user: Option<&UserEntity>,
     ) -> Result<SessionInfoDto, ServiceError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .logged_users
-            .push(user.map(|user| user.id.clone()));
-        Ok(current_session_dto(self.with_guest))
+        let marked = self.marked.lock().unwrap().len();
+        let mut calls = self.calls.lock().unwrap();
+        calls.logged_users.push(user.map(|user| user.id.clone()));
+        calls.marks_at_log.push(marked);
+        Ok(current_session_dto(&self.guests))
     }
     async fn on_playback_start(&self, i: &PlaybackStartInfo) -> Result<(), ServiceError> {
         let mut calls = self.calls.lock().unwrap();
@@ -630,7 +637,7 @@ impl SessionManager for RecordingSessions {
                 id,
                 ..BaseItemDto::default()
             }),
-            ..current_session_dto(false)
+            ..current_session_dto(&[])
         }])
     }
     async fn now_playing_library_item_id(
@@ -709,13 +716,15 @@ impl SessionManager for RecordingSessions {
 }
 
 /// A recording [`UserDataManager`]: mark-played / mark-unplayed record the users
-/// they were called for.
+/// they were called for, each in its own list and both in `marked`.
 #[derive(Default)]
 struct RecordingUserData {
     played: Arc<Mutex<Vec<Uuid>>>,
     /// The `datePlayed` each `mark_played` call received.
     dates_played: Arc<Mutex<Vec<Option<chrono::DateTime<chrono::Utc>>>>>,
     unplayed: Arc<Mutex<Vec<Uuid>>>,
+    /// Every marked user, played or unplayed, in call order.
+    marked: Arc<Mutex<Vec<Uuid>>>,
 }
 
 #[async_trait]
@@ -727,6 +736,7 @@ impl UserDataManager for RecordingUserData {
         date_played: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<UserItemDataDto, ServiceError> {
         self.played.lock().unwrap().push(user_id);
+        self.marked.lock().unwrap().push(user_id);
         self.dates_played.lock().unwrap().push(date_played);
         Ok(data_dto(item_id, true))
     }
@@ -736,6 +746,7 @@ impl UserDataManager for RecordingUserData {
         item_id: Uuid,
     ) -> Result<UserItemDataDto, ServiceError> {
         self.unplayed.lock().unwrap().push(user_id);
+        self.marked.lock().unwrap().push(user_id);
         Ok(data_dto(item_id, false))
     }
     async fn save_user_data(
@@ -1009,13 +1020,18 @@ fn state_with_hls(
 }
 
 fn recording() -> (Arc<RecordingSessions>, Arc<RecordingUserData>) {
-    (
-        Arc::new(RecordingSessions {
-            calls: Arc::new(Mutex::new(SessionCalls::default())),
-            with_guest: false,
-        }),
-        Arc::new(RecordingUserData::default()),
-    )
+    recording_with_guests(&[])
+}
+
+/// [`recording`] whose session carries `guests` as its additional users.
+fn recording_with_guests(guests: &[Uuid]) -> (Arc<RecordingSessions>, Arc<RecordingUserData>) {
+    let user_data = Arc::new(RecordingUserData::default());
+    let sessions = Arc::new(RecordingSessions {
+        calls: Arc::new(Mutex::new(SessionCalls::default())),
+        guests: guests.to_vec(),
+        marked: Arc::clone(&user_data.marked),
+    });
+    (sessions, user_data)
 }
 
 /// A canned [`SyncPlayManager`]: group ops return a fixed group, playback
@@ -1184,7 +1200,7 @@ async fn sync_play_get_group_answers_a_missing_group_with_problem_details() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        ferrofin_api::test_support::without_trace_id(serde_json::from_slice(&body).unwrap()),
         serde_json::json!({
             "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
             "title": "Not Found",
@@ -1432,7 +1448,7 @@ async fn sync_play_new_caps_the_group_name_at_200_utf16_units() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{units} units");
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            v,
+            ferrofin_api::test_support::without_trace_id(v),
             serde_json::json!({
                 "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
                 "title": "One or more validation errors occurred.",
@@ -1740,11 +1756,7 @@ async fn mark_played_binds_legacy_and_offsetless_dates_played() {
 
 #[tokio::test]
 async fn mark_played_applies_to_additional_users() {
-    let sessions = Arc::new(RecordingSessions {
-        calls: Arc::new(Mutex::new(SessionCalls::default())),
-        with_guest: true,
-    });
-    let user_data = Arc::new(RecordingUserData::default());
+    let (sessions, user_data) = recording_with_guests(&[GUEST_ID]);
     let (status, _) = send(
         state(sessions, user_data.clone()),
         "POST",
@@ -1758,6 +1770,130 @@ async fn mark_played_applies_to_additional_users() {
         user_data.played.lock().unwrap().as_slice(),
         &[USER_ID, GUEST_ID]
     );
+}
+
+/// [`state`] for an API key, which may act for any user.
+fn api_key_state(sessions: Arc<RecordingSessions>, user_data: Arc<RecordingUserData>) -> AppState {
+    state_with_auth(
+        sessions,
+        user_data,
+        Arc::new(OkUsers),
+        &OkAuth {
+            elevated: false,
+            api_key: true,
+        },
+    )
+}
+
+/// `RequestHelpers.GetSession(…, userId)` runs with the user the request
+/// names, before any mark (v12.4 `PlaystateController.cs:94`, `:160`): a
+/// caller acting for another user logs that user's session on its own device
+/// (measured on 12.4: `GET /Sessions` lists it, with its "is online" activity
+/// entry), and only that session's guests are marked with it.
+#[tokio::test]
+async fn the_played_routes_log_the_named_users_session_before_marking() {
+    for method in ["POST", "DELETE"] {
+        for uri in [
+            format!("/UserPlayedItems/{ITEM_ID}?userId={GUEST_ID}"),
+            format!("/Users/{GUEST_ID}/PlayedItems/{ITEM_ID}"),
+        ] {
+            let (sessions, user_data) = recording();
+            let (status, body) = send(
+                api_key_state(sessions.clone(), user_data.clone()),
+                method,
+                &uri,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{method} {uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let calls = sessions.calls.lock().unwrap();
+            assert_eq!(
+                calls.logged_users,
+                vec![Some(GUEST_ID.to_string())],
+                "{method} {uri}"
+            );
+            assert_eq!(calls.marks_at_log, vec![0], "{method} {uri}");
+            assert_eq!(
+                user_data.marked.lock().unwrap().as_slice(),
+                &[GUEST_ID],
+                "{method} {uri}"
+            );
+        }
+    }
+}
+
+/// The session's additional users are marked one at a time, and the first
+/// that no longer exists ends the request with a `404`, the ones before it
+/// staying marked (v12.4 `PlaystateController.cs:97-106`, `:163-172`).
+#[tokio::test]
+async fn the_played_routes_mark_guests_in_turn_up_to_a_missing_one() {
+    let missing = Uuid::from_u128(0xDEAD);
+    for method in ["POST", "DELETE"] {
+        for uri in [
+            format!("/UserPlayedItems/{ITEM_ID}"),
+            format!("/Users/{USER_ID}/PlayedItems/{ITEM_ID}"),
+        ] {
+            let (sessions, user_data) = recording_with_guests(&[GUEST_ID, missing, USER_ID]);
+            let (status, _) = send(
+                state(sessions, user_data.clone()),
+                method,
+                &uri,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+            assert_eq!(
+                user_data.marked.lock().unwrap().as_slice(),
+                &[USER_ID, GUEST_ID],
+                "{method} {uri}"
+            );
+        }
+    }
+}
+
+/// `LegacyDateTimeModelBinder` binds `datePlayed` only when the key has
+/// exactly one value (`Values.Count == 1`): given twice, in any case and even
+/// with a value that does not convert, it stays null and the play is dated
+/// the time of the request (measured on 12.4).
+#[tokio::test]
+async fn a_repeated_date_played_binds_null() {
+    for path in [
+        format!("/UserPlayedItems/{ITEM_ID}"),
+        format!("/Users/{USER_ID}/PlayedItems/{ITEM_ID}"),
+    ] {
+        for query in [
+            "datePlayed=20240101000000&datePlayed=20240102000000",
+            "datePlayed=20240101000000&DATEPLAYED=20240101000000",
+            "datePlayed=not-a-date&datePlayed=20240101000000",
+            "datePlayed=&datePlayed=20240101000000",
+        ] {
+            let (sessions, user_data) = recording();
+            let uri = format!("{path}?{query}");
+            let (status, body) = send(
+                state(sessions, user_data.clone()),
+                "POST",
+                &uri,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                user_data.dates_played.lock().unwrap().as_slice(),
+                &[None],
+                "{uri}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1776,18 +1912,39 @@ async fn mark_unplayed_returns_dto() {
     assert_eq!(user_data.unplayed.lock().unwrap().as_slice(), &[USER_ID]);
 }
 
+/// The played routes answer a missing item with a `404` and the nil id with a
+/// `400`, the contract form and the legacy one, marking nothing: `GetItemById(Guid.Empty)` throws
+/// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
+/// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
+#[rstest::rstest]
+#[case::missing(Uuid::from_u128(0xDEAD), StatusCode::NOT_FOUND)]
+#[case::nil(Uuid::nil(), StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn mark_played_missing_item_is_404() {
-    let (sessions, user_data) = recording();
-    let missing = Uuid::from_u128(0xDEAD);
-    let (status, _) = send(
-        state(sessions, user_data),
-        "POST",
-        &format!("/UserPlayedItems/{missing}"),
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+async fn mark_played_unresolved_item(#[case] item_id: Uuid, #[case] expected: StatusCode) {
+    for method in ["POST", "DELETE"] {
+        for uri in [
+            format!("/UserPlayedItems/{item_id}"),
+            format!("/Users/{USER_ID}/PlayedItems/{item_id}"),
+        ] {
+            let (sessions, user_data) = recording();
+            let (status, _) = send(
+                state(sessions, user_data.clone()),
+                method,
+                &uri,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(status, expected, "{method} {uri}");
+            assert!(
+                user_data.played.lock().unwrap().is_empty(),
+                "{method} {uri}"
+            );
+            assert!(
+                user_data.unplayed.lock().unwrap().is_empty(),
+                "{method} {uri}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2033,6 +2190,31 @@ async fn play_forwards_item_ids() {
     assert_eq!(play.item_ids, vec![ITEM_ID]);
 }
 
+/// `CommaDelimitedCollectionModelBinder` binds an absent or empty `itemIds`
+/// to an empty `Guid[]`, which `[Required]` accepts: the command goes out with
+/// an empty queue.
+#[tokio::test]
+async fn play_without_item_ids_sends_an_empty_queue() {
+    for query in ["playCommand=PlayNow", "playCommand=PlayNow&itemIds="] {
+        let (sessions, user_data) = recording();
+        let (status, body) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Playing?{query}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{query}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let play = sessions.calls.lock().unwrap().play.clone().expect(query);
+        assert!(play.item_ids.is_empty(), "{query}");
+    }
+}
+
 #[tokio::test]
 async fn send_playstate_command_parses_path_enum() {
     let (sessions, user_data) = recording();
@@ -2054,6 +2236,53 @@ async fn send_playstate_command_parses_path_enum() {
     assert_eq!(ps.seek_position_ticks, Some(5));
 }
 
+/// `[FromRoute, Required] PlaystateCommand command` binds as `EnumConverter`
+/// converts it, a name in any case or a defined number, and
+/// `EnumTypeModelBinder` refuses a number no member has (measured on Jellyfin
+/// 12.4: `stop` and `0` bind, `99` is "invalid", `Nope` "not valid").
+#[tokio::test]
+async fn the_playstate_route_command_binds_like_jellyfin() {
+    for (command, bound) in [
+        ("stop", PlaystateCommand::Stop),
+        ("0", PlaystateCommand::Stop),
+        ("%20playpause%20", PlaystateCommand::PlayPause),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().playstate.clone();
+        assert_eq!(sent.map(|p| p.command), Some(bound), "{uri}");
+    }
+    for (command, complaint) in [
+        ("99", r"The value \u002799\u0027 is invalid."),
+        ("Nope", r"The value \u0027Nope\u0027 is not valid."),
+    ] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/Playing/{command}");
+        let (status, body) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(&format!(r#""errors":{{"command":["{complaint}"]}}"#)),
+            "{uri}: {body}"
+        );
+        assert!(sessions.calls.lock().unwrap().playstate.is_none(), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn send_general_command_stamps_controlling_user() {
     let (sessions, user_data) = recording();
@@ -2073,6 +2302,52 @@ async fn send_general_command_stamps_controlling_user() {
         .clone()
         .expect("cmd");
     assert_eq!(cmd.controlling_user_id, USER_ID);
+}
+
+/// `[FromRoute, Required] GeneralCommandType command`: `EnumTypeModelBinder`
+/// refuses a number no member has before the action runs, in the model-state
+/// `400` (measured on Jellyfin 12.4, gl-2177); a defined number binds.
+#[tokio::test]
+async fn an_undefined_route_command_is_the_binders_400() {
+    for route in ["Command", "System"] {
+        let (sessions, user_data) = recording();
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/99");
+        let (status, body) = send(
+            state(sessions.clone(), user_data.clone()),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body = String::from_utf8_lossy(&body);
+        let (document, _) = body.rsplit_once(r#","traceId":"#).expect(&body);
+        assert_eq!(
+            document,
+            concat!(
+                r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","#,
+                r#""title":"One or more validation errors occurred.","status":400,"#,
+                r#""errors":{"command":["The value \u002799\u0027 is invalid."]}"#
+            ),
+            "{uri}"
+        );
+        assert!(sessions.calls.lock().unwrap().general_command.is_none());
+        let uri = format!("/Sessions/{SESSION_ID}/{route}/19");
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &uri,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        let sent = sessions.calls.lock().unwrap().general_command.clone();
+        assert_eq!(
+            sent.map(|c| c.name),
+            Some(ferrofin_model::session::GeneralCommandType::Mute),
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2102,6 +2377,70 @@ async fn send_full_general_command_is_204() {
     assert_eq!(cmd.controlling_user_id, USER_ID);
 }
 
+/// `GeneralCommand.Name` is a plain enum property, so a body without it binds
+/// `MoveUp` (0), and its `[JsonConstructor]` turns a null `Arguments` into an
+/// empty map.
+#[tokio::test]
+async fn a_full_general_command_body_takes_the_dtos_defaults() {
+    use ferrofin_model::session::GeneralCommandType;
+    for (body, name) in [
+        ("{}", GeneralCommandType::MoveUp),
+        (r#"{"Arguments":null}"#, GeneralCommandType::MoveUp),
+        (
+            r#"{"Name":"Mute","Arguments":null}"#,
+            GeneralCommandType::Mute,
+        ),
+        (r#"{"Name":999}"#, GeneralCommandType::Unrecognized(999)),
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Command"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{body}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let cmd = sessions.calls.lock().unwrap().general_command.clone();
+        let cmd = cmd.expect(body);
+        assert_eq!(cmd.name, name, "{body}");
+        assert!(cmd.arguments.is_empty(), "{body}");
+        assert_eq!(cmd.controlling_user_id, USER_ID, "{body}");
+    }
+}
+
+/// `JsonStringConverter` reads a number or bool argument as its raw text, and
+/// a `null` one stays `null` all the way to the session (measured on Jellyfin
+/// 12.4: `{"Header":null}` is pushed as `"Header":null`).
+#[tokio::test]
+async fn full_general_command_arguments_bind_like_jellyfin() {
+    let (sessions, user_data) = recording();
+    let body = r#"{"Name":"DisplayMessage","Arguments":{"Text":5,"Header":true,"TimeoutMs":null}}"#;
+    let (status, response) = send(
+        state(sessions.clone(), user_data),
+        "POST",
+        &format!("/Sessions/{SESSION_ID}/Command"),
+        Body::from(body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let cmd = sessions.calls.lock().unwrap().general_command.clone();
+    let arguments = cmd.expect("command").arguments;
+    assert_eq!(arguments.get("Text"), Some(&Some("5".to_owned())));
+    assert_eq!(arguments.get("Header"), Some(&Some("true".to_owned())));
+    assert_eq!(arguments.get("TimeoutMs"), Some(&None));
+}
+
 #[tokio::test]
 async fn send_message_defaults_header() {
     let (sessions, user_data) = recording();
@@ -2120,6 +2459,140 @@ async fn send_message_defaults_header() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let msg = sessions.calls.lock().unwrap().message.clone().expect("msg");
     assert_eq!(msg.header.as_deref(), Some("Message from Server"));
+}
+
+/// `MessageCommand.Text` is `[Required(AllowEmptyStrings = false)]`: a body
+/// that leaves it out, sends `null` or a blank text fails model validation
+/// before the action runs, and nothing is sent.
+#[tokio::test]
+async fn send_message_without_text_is_the_validation_400() {
+    for body in [
+        "{}",
+        r#"{"Text":null}"#,
+        r#"{"Text":""}"#,
+        r#"{"Header":"Hi","Text":" \t "}"#,
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Message"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.contains(r#""errors":{"Text":["The Text field is required."]}"#),
+            "{body}: {response}"
+        );
+        assert!(sessions.calls.lock().unwrap().message.is_none(), "{body}");
+    }
+}
+
+/// `SendMessageCommand` defaults a header `string.IsNullOrWhiteSpace` matches,
+/// and keeps any other.
+#[tokio::test]
+async fn send_message_defaults_a_blank_header() {
+    for (header, sent) in [
+        ("null", "Message from Server"),
+        (r#""""#, "Message from Server"),
+        (r#""  ""#, "Message from Server"),
+        (r#""Hi""#, "Hi"),
+    ] {
+        let (sessions, user_data) = recording();
+        let body = format!(r#"{{"Header":{header},"Text":"hello"}}"#);
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            &format!("/Sessions/{SESSION_ID}/Message"),
+            Body::from(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let msg = sessions.calls.lock().unwrap().message.clone().expect("msg");
+        assert_eq!(msg.header.as_deref(), Some(sent), "{body}");
+        assert_eq!(msg.text, "hello");
+    }
+}
+
+/// `SendBrowseCommand` builds its `DisplayContent` command without a
+/// controlling user and `SendGeneralCommand` stamps none, so it goes out with
+/// the nil id, unlike the `/Command` routes.
+#[tokio::test]
+async fn display_content_carries_no_controlling_user() {
+    let (sessions, user_data) = recording();
+    let (status, _) = send(
+        state(sessions.clone(), user_data),
+        "POST",
+        &format!("/Sessions/{SESSION_ID}/Viewing?itemType=Movie&itemId={ITEM_ID}&itemName=Film"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cmd = sessions
+        .calls
+        .lock()
+        .unwrap()
+        .general_command
+        .clone()
+        .expect("command");
+    assert_eq!(cmd.name, GeneralCommandType::DisplayContent);
+    assert_eq!(cmd.controlling_user_id, Uuid::nil());
+    assert_eq!(
+        cmd.arguments.get("ItemName").cloned().flatten().as_deref(),
+        Some("Film")
+    );
+}
+
+/// `RequestHelpers.GetSessionId` logs the caller's session before each of
+/// these actions, an API key's user-less one too, and that session controls
+/// the target (`AssertCanControl` lets a user-less controller through).
+#[tokio::test]
+async fn an_api_key_controls_a_session_from_its_own_user_less_session() {
+    for (uri, body) in [
+        (
+            format!("/Sessions/{SESSION_ID}/Message"),
+            r#"{"Text":"hello"}"#,
+        ),
+        (
+            format!("/Sessions/{SESSION_ID}/Viewing?itemType=Movie&itemId={ITEM_ID}&itemName=Film"),
+            "",
+        ),
+        (format!("/Sessions/{SESSION_ID}/User/{GUEST_ID}"), ""),
+        (
+            format!("/Sessions/Viewing?sessionId={SESSION_ID}&itemId={ITEM_ID}"),
+            "",
+        ),
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, response) = send(
+            state_with_auth(
+                sessions.clone(),
+                user_data,
+                Arc::new(OkUsers),
+                &OkAuth {
+                    elevated: false,
+                    api_key: true,
+                },
+            ),
+            "POST",
+            &uri,
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{uri}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(
+            sessions.calls.lock().unwrap().logged_users,
+            vec![None],
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2287,6 +2760,48 @@ async fn report_viewing_wants_an_item_first_and_reads_a_blank_session_as_the_cal
         viewing.map(|(session, _)| session).as_deref(),
         Some(SESSION_ID)
     );
+}
+
+/// `ReportNowViewingItem` reads the id with `new Guid(itemId)` and looks it
+/// up before it finds the session: a malformed id and the nil id answer 400
+/// even for a session the caller may not control, and every spelling
+/// `Guid.Parse` reads names the item.
+#[tokio::test]
+async fn report_viewing_reads_the_item_id_as_new_guid_does_before_the_session() {
+    let (sessions, user_data) = recording();
+    let app = state(sessions.clone(), user_data);
+    for item in ["not-a-guid", "00000000-0000-0000-0000-000000000000"] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?sessionId=forbidden-session&itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{item}");
+    }
+    assert!(sessions.calls.lock().unwrap().now_viewing.is_none());
+    for item in [
+        format!("%20{ITEM_ID}%20"),
+        format!("({ITEM_ID})"),
+        format!("%7B{ITEM_ID}%7D"),
+        ITEM_ID.simple().to_string().to_uppercase(),
+    ] {
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/Sessions/Viewing?itemId={item}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{item}");
+        let viewing = sessions.calls.lock().unwrap().now_viewing.take();
+        assert_eq!(
+            viewing.map(|(_, id)| id),
+            Some(ITEM_ID.to_string()),
+            "{item}"
+        );
+    }
 }
 
 #[tokio::test]
