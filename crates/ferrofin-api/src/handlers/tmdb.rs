@@ -8,7 +8,6 @@
 //! answer fails, and the next one asks again.
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -22,15 +21,15 @@ use crate::state::AppState;
 ///
 /// Port of `TmdbController.TmdbClientConfiguration`: the `Images` of TMDb's
 /// client configuration, through the provider manager's TMDb client. A
-/// configuration without images answers `204`, as ASP.NET does for a null
-/// result; TMDb answering no configuration is upstream's thrown exception
-/// (`GetConfigAsync`), answered as `ExceptionMiddleware` answers it.
+/// configuration without images answers `200` with `null`, as Jellyfin's JSON
+/// formatters write a null result; TMDb answering no configuration is
+/// upstream's thrown exception (`GetConfigAsync`), answered as
+/// `ExceptionMiddleware` answers it.
 #[utoipa::path(
     get,
     path = "/Tmdb/ClientConfiguration",
     responses(
-        (status = 200, description = "TMDb image configuration returned", body = ConfigImageTypes),
-        (status = 204, description = "TMDb's configuration has no images"),
+        (status = 200, description = "TMDb image configuration returned", body = Option<ConfigImageTypes>),
         (status = 500, description = "TMDb answered no configuration"),
     ),
     tag = "ferrofin"
@@ -40,8 +39,7 @@ async fn tmdb_client_configuration(
     RequireAuth(_auth): RequireAuth,
 ) -> Response {
     match state.providers.tmdb_image_configuration().await {
-        Ok(Some(images)) => Json(images).into_response(),
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Ok(images) => Json(images).into_response(),
         Err(err) => ApiError::from(err).into_exception_response(),
     }
 }

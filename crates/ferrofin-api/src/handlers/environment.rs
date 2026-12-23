@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::environment_dtos::{DefaultDirectoryBrowserInfoDto, ValidatePathDto};
@@ -230,22 +229,20 @@ struct ParentPathQuery {
 /// Port of `EnvironmentController.GetParentPath`: `Path.GetDirectoryName` under
 /// the host's rules (`/a/b/` is `/a/b`; a bare name is `""`), and when that is
 /// null or empty, a path starting with `\` cut at its last `\` (null when
-/// nothing but `\` and white space is left). A null answer is `204 No Content`,
-/// as ASP.NET's `HttpNoContentOutputFormatter` writes a null `string?`.
+/// nothing but `\` and white space is left). A null answer is `200` with
+/// `null`: Jellyfin's JSON formatters come before ASP.NET's
+/// `HttpNoContentOutputFormatter`, which would make it a 204.
 #[utoipa::path(
     get,
     path = "/Environment/ParentPath",
     params(("path" = String, Query, description = "The path.")),
-    responses(
-        (status = 200, description = "Parent path returned", body = String),
-        (status = 204, description = "The path has no parent")
-    ),
+    responses((status = 200, description = "Parent path returned", body = Option<String>)),
     tag = "ferrofin"
 )]
 async fn get_parent_path(
     _auth: FirstTimeSetupOrElevated,
     Query(query): Query<ParentPathQuery>,
-) -> Result<Response, ApiError> {
+) -> Result<Json<Option<String>>, ApiError> {
     let path = query
         .path
         .filter(|p| !p.is_empty())
@@ -266,10 +263,7 @@ async fn get_parent_path(
         .then(|| candidate.to_owned());
     }
 
-    Ok(match parent {
-        Some(parent) => Json(parent).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
-    })
+    Ok(Json(parent))
 }
 
 /// `GET /Environment/DefaultDirectoryBrowser` — the default browse root (none).
