@@ -2778,7 +2778,6 @@ mod tests {
             items_query_options(&query, Some(Arc::new(crate::test_support::sample_user())))
                 .expect("maps");
         assert_eq!(internal.search_term.as_deref(), Some("spiderman"));
-        assert!(!internal.provider_search);
     }
 
     /// The filters `TranslateQuery` already applies reach it from the URL

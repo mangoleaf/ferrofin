@@ -1381,7 +1381,8 @@ pub async fn build_app_state(
     let search: Arc<dyn ferrofin_traits::library::SearchManager> = Arc::new(
         FerrofinSearchManager::new(Arc::clone(&item_repository), Arc::clone(&users))
             .with_image_processor(Arc::clone(&image_processor))
-            .with_metadata_root(metadata_root.clone()),
+            .with_metadata_root(metadata_root.clone())
+            .with_visibility(Arc::clone(&item_visibility)),
     );
     // One VAAPI device probe for trickplay and playback, as upstream keeps one
     // set of device flags: each prober caches its own answers per render node.
