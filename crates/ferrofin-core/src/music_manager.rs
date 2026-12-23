@@ -945,12 +945,10 @@ mod tests {
             set_rating(&db, id, rating).await;
         }
         for id in [list, beside, below] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .bind(format!("/music/folder/{id}.m3u"))
-                .execute(db.writer())
-                .await
-                .expect("playlist file");
+            edit_row(&db, id, |row| {
+                row.path = Some(format!("/music/folder/{id}.m3u"))
+            })
+            .await;
         }
         let [rock, jazz, pop, blues, country, folk, soul] =
             [0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107].map(Uuid::from_u128);
@@ -1065,11 +1063,7 @@ mod tests {
             seed_rated_song(&db, id, name, genre, library, &[album, physical, library]).await;
         }
         for id in [tagged, rock, jazz, pop] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Tags" = 'Kids' WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .execute(db.writer())
-                .await
-                .expect("tag");
+            edit_row(&db, id, |row| row.tags = Some("Kids".to_owned())).await;
             crate::test_support::seed_item_value(
                 &db,
                 id,
@@ -1142,12 +1136,7 @@ mod tests {
         seed_item_genre(db, id, genre).await;
         set_rating(db, id, "G").await;
         if let Some(parent) = ancestors.first() {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .bind(guid_to_db(*parent))
-                .execute(db.writer())
-                .await
-                .expect("parent");
+            edit_row(db, id, |row| row.parent_id = Some(guid_to_db(*parent))).await;
             set_ancestors(db, id, ancestors).await;
         }
     }
@@ -1160,16 +1149,12 @@ mod tests {
             "PG" => 10,
             _ => 17,
         };
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "OfficialRating" = ?2, "InheritedParentalRatingValue" = ?3,
-               "InheritedParentalRatingSubValue" = 0 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(rating)
-        .bind(score)
-        .execute(db.writer())
-        .await
-        .expect("rating");
+        edit_row(db, id, |row| {
+            row.official_rating = Some(rating.to_owned());
+            row.inherited_parental_rating_value = Some(score);
+            row.inherited_parental_rating_sub_value = Some(0);
+        })
+        .await;
     }
 
     /// `GetInstantMixFromGenres` catches a `GetMusicGenre` that throws and
