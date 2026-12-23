@@ -4927,7 +4927,7 @@ pub const VERIFIED: &[Verified] = &[
              bug not ported.",
             SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
         ],
-        refs: &["access-filtering", "images", "query-binding"],
+        refs: &["access-filtering", "images", "paging-sort", "query-binding"],
     },
     Verified {
         method: "get",

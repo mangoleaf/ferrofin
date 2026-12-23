@@ -2294,7 +2294,8 @@ pub(crate) fn build_search_provider_query(
         // No `+`, unlike the item query's: with a type filter (jellyfin-web always
         // sends one) the planner seeks it in a `Type`-led index, not the slower
         // `TopParentId`-led one (gl-976).
-        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library`.
+        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library` and
+        // `an_untyped_search_provider_statement_seeks_the_libraries`.
         .push(r#" AND bi."IsVirtualItem" = 0"#);
     push_search_term(&mut qb, &query.search_term, true);
 
@@ -4956,6 +4957,31 @@ mod tests {
         );
     }
 
+    /// The search provider's statement for `query` in `access`' scope, explained.
+    async fn provider_plan(
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        access: &InternalItemsQuery,
+    ) -> Vec<String> {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let mut builder = super::build_search_provider_query(
+            query,
+            "crimson",
+            Some(access),
+            super::DEFAULT_SEARCH_LIMIT,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    }
+
     /// The search provider's statement (`GET /Items`' candidates) for
     /// jellyfin-web's typed search in a user's libraries seeks each type and
     /// library through a `Type`-led index, never the `TopParentId`-led
@@ -4972,8 +4998,6 @@ mod tests {
     async fn a_typed_search_provider_statement_seeks_type_and_library(
         #[case] kinds: Vec<BaseItemKind>,
     ) {
-        use sqlx::{Execute, Row};
-        let db = crate::test_support::test_db().await;
         let access = InternalItemsQuery {
             include_item_types: kinds.clone(),
             top_parent_ids: vec![uuid::Uuid::from_u128(0x8691), uuid::Uuid::from_u128(0x8692)],
@@ -4984,22 +5008,7 @@ mod tests {
             include_item_types: kinds,
             ..Default::default()
         };
-        let mut builder = super::build_search_provider_query(
-            &query,
-            "crimson",
-            Some(&access),
-            super::DEFAULT_SEARCH_LIMIT,
-        );
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
-            .fetch_all(db.pool())
-            .await
-            .expect("explain query plan")
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect();
+        let plan = provider_plan(&query, &access).await;
         assert!(
             plan.iter().any(|d| d
                 .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
@@ -5026,6 +5035,93 @@ mod tests {
             !plan
                 .iter()
                 .any(|d| d.starts_with("SCAN bi") || d.starts_with("SCAN p")),
+            "{plan:#?}"
+        );
+    }
+
+    /// The search provider's statement for a search that names no kind
+    /// (`/Search/Hints`, which only excludes some) seeks the user's libraries,
+    /// and beside them the by-name kinds, which belong to none; inside a library
+    /// it seeks that library alone (gl-2250).
+    #[rstest::rstest]
+    #[case::everywhere(None, &["(TopParentId=?)", "(Type=?)"])]
+    #[case::inside_a_library(Some(0x8691), &["(TopParentId=?)"])]
+    #[tokio::test]
+    async fn an_untyped_search_provider_statement_seeks_the_libraries(
+        #[case] parent: Option<u128>,
+        #[case] seeks: &[&str],
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let exclude_item_types = vec![
+            BaseItemKind::Year,
+            BaseItemKind::Folder,
+            BaseItemKind::CollectionFolder,
+        ];
+        let access = InternalItemsQuery {
+            exclude_item_types: exclude_item_types.clone(),
+            include_items_by_name: Some(parent.is_none()),
+            top_parent_ids: vec![id(0x8691), id(0x8692)],
+            ..InternalItemsQuery::default()
+        };
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "crimson".to_owned(),
+            exclude_item_types,
+            parent_id: parent.map(id),
+            ..Default::default()
+        };
+        let plan = provider_plan(&query, &access).await;
+        let mut found: Vec<&str> = plan
+            .iter()
+            .filter(|d| d.starts_with("SEARCH bi USING INDEX"))
+            .filter_map(|d| d.find('(').map(|at| &d[at..]))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, seeks, "{plan:#?}");
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+    }
+
+    /// The candidates of a hint search are read back by id, whatever scope the
+    /// search has: its library's top parents must not drive the read, which
+    /// would walk the library for a page of rows (gl-2252).
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_searchs_candidates_are_read_back_by_id(
+        #[values(1, 24, 100)] candidates: u128,
+        #[values(false, true)] inside_a_library: bool,
+    ) {
+        use sqlx::{Execute, Row};
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            item_ids: (0..candidates).map(|n| id(0x9000 + n)).collect(),
+            exclude_item_types: vec![BaseItemKind::Year, BaseItemKind::Folder],
+            include_items_by_name: Some(!inside_a_library),
+            top_parent_ids: if inside_a_library {
+                vec![id(0x8691), id(0x8692)]
+            } else {
+                Vec::new()
+            },
+            recursive: true,
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = build_query(&filter, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get("detail"))
+            .collect();
+        let mut reads = plan.iter().filter(|d| d.contains(" bi")).peekable();
+        assert!(reads.peek().is_some(), "{plan:#?}");
+        // By `(Id=?)` or `(TopParentId=? AND Id=?)`, never `(TopParentId=?)`.
+        assert!(
+            reads.all(|d| d.ends_with("(Id=?)") || d.ends_with(" AND Id=?)")),
             "{plan:#?}"
         );
     }
