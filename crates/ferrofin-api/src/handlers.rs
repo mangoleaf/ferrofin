@@ -3554,6 +3554,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              others are recorded and served; upstream throws and records none, so v12.4 \
              extracts them again on every request and PR 18577 answers them 404. A Jellyfin \
              bug, deliberately not ported.",
+            "A request for a track whose cache is current checks that track alone. Upstream \
+             first goes through every track of the file, and extracts the ones that are not \
+             current before it answers.",
             "The old .meta files go before a run starts, so one cut short leaves no new file \
              beside another track's record; upstream overwrites them after it.",
             "A track in an .mks sidecar is read from its own file; of two .mks files whose \

@@ -1590,7 +1590,8 @@ async fn a_cache_still_stale_after_the_extraction_is_not_served() {
 }
 
 /// A track ffmpeg writes nothing for (one without a cue) is the only one
-/// refused: the others of its run are recorded and served.
+/// refused: the others of its run are recorded and served, and a request for
+/// one of them does not extract the empty one again.
 #[tokio::test]
 async fn an_empty_track_does_not_take_the_others_of_its_run_with_it() {
     let io = std::sync::Arc::new(FailableIo {
@@ -1608,6 +1609,10 @@ async fn an_empty_track_does_not_take_the_others_of_its_run_with_it() {
         "{error:?}"
     );
     assert_eq!(meta(&io.inner, "/cache/guid18/3.srt"), None);
+
+    let runs = io.inner.calls().len();
+    track(2).await.unwrap();
+    assert_eq!(io.inner.calls().len(), runs, "track 2 is current");
 }
 
 /// A request stats each source file once, not once per track: the media

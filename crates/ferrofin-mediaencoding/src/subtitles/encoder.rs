@@ -335,7 +335,7 @@ fn format_cache_meta(track: i32, source_path: &str, stamp: Option<(u64, i64)>) -
 }
 
 /// The file a subtitle cache is built from, with its stamp read at most once:
-/// a request checks the cache of every track of the file, and statting it
+/// an extraction checks the cache of every track of the file, and statting it
 /// once per track gives the same answer each time (gl-2183). The stamp is the
 /// one the first freshness check read, so it serves the checks only: what an
 /// extraction records, or a check after it, reads the file again.
@@ -667,7 +667,7 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
     /// Resolves the on-disk (or extracted) path of a subtitle stream.
     ///
     /// Port of `SubtitleEncoder.GetSubtitleFilePath`: the readable-file path
-    /// (extraction runs first when the stream is embedded/`.mks`).
+    /// (an embedded or `.mks` stream without a current copy is extracted first).
     ///
     /// # Errors
     ///
@@ -743,8 +743,8 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
     ///
     /// Port of `SubtitleEncoder.GetReadableFile`, restricted to the ported
     /// (software) path: external parser-supported and PGS streams pass through;
-    /// unsupported external text is converted to `.srt` via ffmpeg; embedded /
-    /// `.mks` streams are extracted first.
+    /// unsupported external text is converted to `.srt` via ffmpeg; an embedded
+    /// or `.mks` stream without a current copy is extracted first.
     ///
     /// # Errors
     ///
@@ -761,8 +761,6 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         let stream_path = subtitle_stream.path.clone().unwrap_or_default();
 
         if !subtitle_stream.is_external || ends_with_ignore_ascii_case(&stream_path, ".mks") {
-            self.extract_all_extractable_subtitles(media_source).await;
-
             let output_file_extension = get_extractable_subtitle_file_extension(subtitle_stream);
             let output_format = get_extractable_subtitle_format(subtitle_stream);
             let output_path = self
@@ -774,21 +772,29 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
                     ))
                 })?;
 
-            // A failed extraction can leave a stale cache file behind.
             let source_path = mks_path(subtitle_stream)
                 .or(media_source.path.as_deref())
                 .unwrap_or_default();
             let track = helper::get_subtitle_stream_index_for_ffmpeg(media_source, subtitle_stream);
-            if !self
-                .is_cached_subtitle_fresh(&output_path, &CacheSource::new(source_path), track)
-                .await
-            {
-                return Err(MediaEncodingError::NotFound(format!(
-                    "Subtitle extraction did not produce a current cache for stream {} of \
-                     MediaSource {}.",
-                    subtitle_stream.index,
-                    media_source.id.as_deref().unwrap_or_default()
-                )));
+            let is_fresh = async || {
+                let source = CacheSource::new(source_path);
+                self.is_cached_subtitle_fresh(&output_path, &source, track)
+                    .await
+            };
+            // Divergence: upstream goes through every track of the file even
+            // when this one is current. A track ffmpeg writes nothing for never
+            // is, so there each request for another reads the whole file again.
+            if !is_fresh().await {
+                self.extract_all_extractable_subtitles(media_source).await;
+                // A failed extraction can leave a stale cache file behind.
+                if !is_fresh().await {
+                    return Err(MediaEncodingError::NotFound(format!(
+                        "Subtitle extraction did not produce a current cache for stream {} of \
+                         MediaSource {}.",
+                        subtitle_stream.index,
+                        media_source.id.as_deref().unwrap_or_default()
+                    )));
+                }
             }
 
             return Ok(SubtitleInfo {
