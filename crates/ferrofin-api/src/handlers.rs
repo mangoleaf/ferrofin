@@ -1464,7 +1464,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    /Genres, /MusicGenres, /Items/{itemId}/ThemeSongs, ThemeVideos and \
                    ThemeMedia and GET /LiveTv/Programs; get_order_by alone after POST \
                    /LiveTv/Programs' JSON body and after activity_log.rs's strict binder for \
-                   /System/ActivityLog/Entries. Compared with GetOrderBy, \
+                   /System/ActivityLog/Entries, whose plain arrays take the repeated or the \
+                   indexed keys, or with neither the same under the empty name, through query.rs \
+                   collection_values (CollectionModelBinder, measured on 12.4), an index named \
+                   without a value the enum's default. Compared with GetOrderBy, \
                    RequestHelpersTests.GetOrderBy_Success, CommaDelimitedCollectionModelBinder \
                    and the GetOrderBy calls in ItemsController (TrailersController through it), \
                    YearsController, ArtistsController, GenresController, \
@@ -1472,7 +1475,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ActivityLogController at the pinned v12.4 tag. ChannelsController's call has \
                    no counterpart: with no channel provider ported, GET \
                    /Channels/{channelId}/Items answers 400 whatever the sort, as upstream does \
-                   after pairing. A key repeated in the query is the \
+                   after pairing. On the other routes a key repeated in the query is the \
                    shared query extractor's (crate::query), and paging (startIndex, limit) is \
                    not part of this row. Of what each key sorts by, only DatePlayed is part of \
                    it; the other keys (PlayCount, IsPlayed, IsUnplayed and IsFavoriteOrLiked \
@@ -1486,11 +1489,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    have no alternate versions, so their key is their own rows' alone. \
                    Compared with OrderMapper.MapOrderByField's DatePlayed arm at the pinned \
                    v12.4 tag.",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A sortOrder with more entries than a non-empty sortBy has keys has the extra \
              entries ignored; upstream's GetOrderBy indexes past the sortBy array, which \
              throws ArgumentOutOfRangeException, and answers 400. Jellyfin bug not ported.",
+            "One /System/ActivityLog/Entries value Name,Type is the two keys upstream documents; \
+             its EnumTypeModelBinder ORs them into Type alone.",
+            "An index that /System/ActivityLog/Entries' sortBy.index or sortOrder.index names twice \
+             counts once; upstream repeats its value. Repeating it would let a short query \
+             multiply a long value.",
         ],
     },
     VerifiedSubsystem {
@@ -9365,18 +9373,22 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/DevicesController.cs",
         upstream_method: "DeleteDevice",
         ferrofin: "handlers/devices.rs delete_devices (RequireAdmin, Policies.RequiresElevation; \
-               query.rs repeated_values for [FromQuery] string[] id, which has no \
-               CommaDelimitedCollectionModelBinder: every id key matched ignoring case, each \
-               value whole and form-decoded, no id an empty list and a 204; a blank value is \
-               ConvertEmptyStringToNull's null, whose GetDevice throws ArgumentNullException, \
-               the exception middleware's 400) → ferrofin-core device_manager.rs get_device for \
+               query.rs collection_values for [FromQuery] string[] id, which has no \
+               CommaDelimitedCollectionModelBinder, so CollectionModelBinder: every id key \
+               matched ignoring case, each value whole and form-decoded; without one the \
+               indexed keys, id[0] up to the first index missing or those id.index names, and \
+               with nothing under id the same under the empty name (an index named twice counts \
+               once, where upstream looks the same device up again, to the same effect); no id an empty list and a \
+               204; a blank value or a named index without one is null, whose GetDevice throws \
+               ArgumentNullException, the exception middleware's 400; each form measured on \
+               12.4) → ferrofin-core device_manager.rs get_device for \
                every id before any logout (DeviceManager.GetDevice: the DeviceId's row most \
                recently active, to_device_info as the GET /Devices row has it; one naming no \
                device is the 400 of devices.Any(f => f is null)) → get_devices by DeviceId \
                (GetDevices: DeviceId compared ordinally) → session_manager.rs logout_device for \
                each (SessionManager.Logout(Device): delete_device, then report_session_ended \
                for every session whose DeviceId matches ignoring case, an error logged)",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "The 400 (a blank or unknown id), 401 (no or bad token) and 403 (not an \
              administrator) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
@@ -11609,9 +11621,12 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]; reject_nil_item_id, GetItemById(Guid.Empty)'s 400; \
                get_item_by_id_for_user, GetItemById(itemId, User.GetUserId()): a missing item or \
                one a signed-in user cannot see is a 404; includeSegmentTypes from every value of \
-               the key, matched ignoring case, through include_segment_types and \
-               parse_csv_enums_lenient, no value every type, as upstream's empty-handed binding \
-               lists every segment) → ferrofin-core media_segment_manager.rs get_item_segments \
+               the key, matched ignoring case, or its indexed keys, or with neither the same \
+               under the empty name, through query.rs collection_values (CollectionModelBinder) \
+               and parse_csv_enums_lenient; an index named without a value is the enum's default, \
+               Unknown, and no value every type, as upstream's empty-handed binding lists every \
+               segment) → \
+               ferrofin-core media_segment_manager.rs get_item_segments \
                (GetSegmentsAsync with filterByProvider: GetLibraryOptions(item) through options \
                and owning_library; the registered providers DisabledMediaSegmentProviders does \
                not name, OrdinalIgnoreCase, none an empty answer; the rows whose \
@@ -11619,7 +11634,7 @@ pub const VERIFIED: &[Verified] = &[
                StartTicks through media_segment_repository.rs ITEM_ROWS; to_dto for Map) → the \
                Intro Skipper extension's MediaSegmentsFirstEpisodeFilter (hides_intros) → \
                QueryResult(items): StartIndex 0, TotalRecordCount the count",
-        date: "2026-12-20",
+        date: "2026-12-23",
         divergences: &[
             "includeSegmentTypes is split at commas and a value that names no MediaSegmentType \
              is dropped, so ?includeSegmentTypes=Intro,Outro asks for both, and a value that \
