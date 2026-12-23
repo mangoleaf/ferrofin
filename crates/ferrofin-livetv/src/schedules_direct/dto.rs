@@ -13,10 +13,15 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The Schedules Direct error codes (`SdErrorCode.cs`, v12.2), as published in
-/// the SD JSON API's error table.
+/// The Schedules Direct error codes (`SdErrorCode.cs`, v12.4), as published in
+/// the SD JSON API's error table. 2200, 2201, 7020 and 7030 are not in v12.4:
+/// jellyfin/jellyfin#18048 added them, in no release yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
+    /// 2200.
+    StationIdNotFound,
+    /// 2201.
+    StationIdDeleted,
     /// 3000.
     ServiceOffline,
     /// 3001.
@@ -51,6 +56,10 @@ pub enum SdErrorCode {
     MaxImageDownloadsTrial,
     /// 5004.
     MaxInvalidImages,
+    /// 7020.
+    ScheduleRangeExceeded,
+    /// 7030.
+    ScheduleNotInLineup,
 }
 
 impl SdErrorCode {
@@ -59,6 +68,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn from_code(value: i64) -> Option<Self> {
         Some(match value {
+            2200 => Self::StationIdNotFound,
+            2201 => Self::StationIdDeleted,
             3000 => Self::ServiceOffline,
             3001 => Self::ServiceBusy,
             4001 => Self::AccountExpired,
@@ -76,6 +87,8 @@ impl SdErrorCode {
             5002 => Self::MaxImageDownloads,
             5003 => Self::MaxImageDownloadsTrial,
             5004 => Self::MaxInvalidImages,
+            7020 => Self::ScheduleRangeExceeded,
+            7030 => Self::ScheduleNotInLineup,
             _ => return None,
         })
     }
@@ -84,6 +97,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn code(self) -> i64 {
         match self {
+            Self::StationIdNotFound => 2200,
+            Self::StationIdDeleted => 2201,
             Self::ServiceOffline => 3000,
             Self::ServiceBusy => 3001,
             Self::AccountExpired => 4001,
@@ -101,8 +116,37 @@ impl SdErrorCode {
             Self::MaxImageDownloads => 5002,
             Self::MaxImageDownloadsTrial => 5003,
             Self::MaxInvalidImages => 5004,
+            Self::ScheduleRangeExceeded => 7020,
+            Self::ScheduleNotInLineup => 7030,
         }
     }
+
+    /// `IsDefinitiveScheduleError` (jellyfin/jellyfin#18048): SD will never
+    /// have the day asked for, as opposed to a refusal that a later request
+    /// may not meet.
+    #[must_use]
+    pub fn is_definitive_schedule_error(self) -> bool {
+        matches!(
+            self,
+            Self::ScheduleRangeExceeded
+                | Self::ScheduleNotInLineup
+                | Self::StationIdNotFound
+                | Self::StationIdDeleted
+        )
+    }
+}
+
+/// What a whole reply says when it is a refusal (`TryGetErrorCode`,
+/// jellyfin/jellyfin#18048).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ErrorDto {
+    /// `code`.
+    #[serde(deserialize_with = "error_code")]
+    pub code: Option<i64>,
+    /// `message`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
 }
 
 /// `TokenDto`: the `/token` response.
@@ -264,13 +308,20 @@ pub struct RequestScheduleForChannelDto {
     pub date: Vec<String>,
 }
 
-/// `DayDto`: one station-day of a `/schedules` response.
+/// `DayDto`: one station-day of a `/schedules` response, or the refusal SD
+/// sent in its place.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct DayDto {
     /// `stationID`.
     #[serde(rename = "stationID", deserialize_with = "lenient_string")]
     pub station_id: Option<String>,
+    /// `code`: set on an entry that is a refusal, not a schedule.
+    #[serde(deserialize_with = "error_code")]
+    pub code: Option<i64>,
+    /// `message`: what goes with `code`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
     /// `programs`.
     #[serde(deserialize_with = "list")]
     pub programs: Vec<ProgramDto>,
@@ -320,6 +371,13 @@ pub struct ProgramDetailsDto {
     /// `programID`.
     #[serde(rename = "programID", deserialize_with = "lenient_string")]
     pub program_id: Option<String>,
+    /// `code`: set on an entry that is a refusal (6001 while SD still builds
+    /// the program), not a program.
+    #[serde(deserialize_with = "error_code")]
+    pub code: Option<i64>,
+    /// `message`: what goes with `code`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
     /// `titles`.
     #[serde(deserialize_with = "list")]
     pub titles: Vec<TitleDto>,
@@ -587,6 +645,25 @@ where
             "expected an integer, found {other}"
         ))),
     }
+}
+
+/// [`lenient_opt_i64`] for the `code` of a refusal, where `0` (`OK`) is none.
+fn error_code<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(lenient_opt_i64(deserializer)?.filter(|code| *code != 0))
+}
+
+/// The `message` of a refusal. It is only logged, so anything but a string is
+/// none: failing on it would lose the `code` beside it.
+fn error_message<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
 }
 
 /// [`lenient_opt_i64`] for a non-nullable member, where `null` is `0`.
@@ -920,7 +997,7 @@ mod tests {
         assert_eq!(images[1].data[0].width.as_deref(), Some("135"));
     }
 
-    /// Every code in the v12.2 table round-trips, and an undefined one is not
+    /// Every code in the table round-trips, and an undefined one is not
     /// an `SdErrorCode` (`Enum.IsDefined`). These are jellyfin/jellyfin#16920's
     /// corrected values: 4001 is `AccountExpired`, not `InvalidUser`.
     #[test]
