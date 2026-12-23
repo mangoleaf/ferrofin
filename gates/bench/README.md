@@ -336,10 +336,16 @@ The ceiling is a higher-is-better cell, `ramp/ceiling`, judged by the `[ramp]` r
 [`gate.toml`](gate.toml) (15 % and 5 screens/s) and the same rule: the median of the
 candidate's ceilings is below the previous release's by more than both thresholds, in at
 least two of three pairs. A ramp that ended on the client or has no passing step cannot be
-judged, and an unjudgeable gated cell blocks like a regression. These are starting values,
-to be re-derived after the first two ramps. The ramp pushes the shared host harder than any
-other phase: `run.sh` still refuses to start unless the server and client cores are idle,
-and a run that fails stops the session.
+judged, and an unjudgeable gated cell blocks like a regression. The one exception is a pair
+whose previous release passed a step and then stopped on the client at a rate its candidate
+passed on the way to the cap (`ramp.pair_problems`): the candidate held that rate, and every
+one up to the cap, on the same client cores without dropping an iteration, so the drops were
+not the client's own limit. The pair is judged on the candidate's lower bound, which can only
+find it not worse. That assumes both releases make the client send the same requests per
+screen, which the ramp does not check; the A/B session's shape pass does (image sizes are only
+diagnostics there). The thresholds are starting values, to be re-derived after the first two
+ramps. The ramp pushes the shared host harder than any other phase: `run.sh` still refuses to
+start unless the server and client cores are idle, and a run that fails stops the session.
 
 ## Memory soak
 

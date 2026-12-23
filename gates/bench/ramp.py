@@ -77,6 +77,23 @@ def comparable(result):
     return True, None
 
 
+def pair_problems(previous, candidate):
+    """Why one interleaved pair's ceilings cannot be set side by side, as `(side, reason)`, or
+    [] when they can. Each side must be `comparable` on its own, but a candidate that reached
+    the cap is not worse than a previous side that passed a step and then stopped on the client
+    at a rate the candidate passed: the candidate held that rate and every one up to the cap on
+    the same load-client cores without dropping an iteration, so those drops were not the
+    client's own limit. That assumes both releases make the client send the same requests per
+    screen, which the ramp does not check; the A/B session's shape pass does (image sizes are
+    only diagnostics there)."""
+    stop = previous.get("stopped_at")
+    if (previous.get("limit") == "client" and previous.get("ceiling") is not None and stop is not None
+            and candidate.get("limit") == "cap" and candidate.get("ceiling") is not None and candidate["ceiling"] >= stop):
+        return []
+    return [(side, why) for side, doc in (("previous", previous), ("candidate", candidate))
+            for ok, why in [comparable(doc)] if not ok]
+
+
 def finish(phase_dir):
     """Collect `k6-ramp-<rate>.json` into `ramp.json` next to them and return it. The
     parameters come from `ramp-params.json`, which `run.sh` writes before the first step."""

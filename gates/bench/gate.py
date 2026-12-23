@@ -248,13 +248,15 @@ def ramp_verdicts(docs_a, docs_b, gate):
     """The one ramp cell, `ramp/ceiling`: per-run ceilings (screens/s, higher is better) of
     the previous release and the candidate, from their `ramp.json` documents (None when a
     run left none). A ramp that ended on the client or has no passing step cannot be
-    judged, and an unjudgeable gated cell blocks like a regression."""
+    judged, and an unjudgeable gated cell blocks like a regression; the one exception is a
+    previous run that passed a step and then stopped on the client at a rate its candidate
+    passed on the way to the cap (`ramp.pair_problems`)."""
     key = "ramp/ceiling"
     band = (gate.get("cells") or {}).get(key) or gate.get("ramp")
     row = {"kind": "ramp", "unit": "screens/s", "band": band, "gated": True,
            "a": [(d or {}).get("ceiling") for d in docs_a], "b": [(d or {}).get("ceiling") for d in docs_b]}
-    problems = sorted({f"{side} run {i}: {why}" for side, docs in (("previous", docs_a), ("candidate", docs_b))
-                       for i, d in enumerate(docs, 1) for ok, why in [ramp.comparable(d or {})] if not ok})
+    problems = sorted({f"{side} run {i}: {why}" for i, (a, b) in enumerate(zip(docs_a, docs_b), 1)
+                       for side, why in ramp.pair_problems(a or {}, b or {})})
     if problems or not row["a"] or len(row["a"]) != len(row["b"]):
         row.update(verdict="not comparable", reason="; ".join(problems) or "missing ramps")
     else:
