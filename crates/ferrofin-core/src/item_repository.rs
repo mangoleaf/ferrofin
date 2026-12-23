@@ -1298,6 +1298,49 @@ impl FerrofinItemRepository {
             .await
     }
 
+    /// What `user` may find in a provider search: `ApplyUserAccessFilter`'s
+    /// `SearchQueryAccessFilter.Build`, an `InternalItemsQuery(user)` with the
+    /// query's types and by-name items unless a parent scopes the search,
+    /// through `ConfigureUserAccess`.
+    ///
+    /// Inside a library the user may open, the scope is that library's top
+    /// parents alone, as a browse of it: what descends from it carries one of
+    /// them, and the statement would otherwise read every library's rows and
+    /// drop them by the parent (gl-2250).
+    async fn search_access(
+        &self,
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        user: &UserEntity,
+    ) -> Result<InternalItemsQuery, ServiceError> {
+        let parent = query.parent_id.filter(|id| !id.is_nil());
+        let mut filter = InternalItemsQuery {
+            include_item_types: query.include_item_types.clone(),
+            exclude_item_types: query.exclude_item_types.clone(),
+            include_items_by_name: Some(parent.is_none()),
+            ..InternalItemsQuery::default()
+        };
+        filter.set_user(Arc::new(user.clone()));
+        let mut access = scope_to_user_libraries(
+            &self.db,
+            &self.virtual_paths,
+            self.visibility().as_deref(),
+            &self.user_views,
+            &filter,
+        )
+        .await?
+        .unwrap_or(filter);
+        // Only a library in the scope narrows it, so it never ends up empty,
+        // which would mean no scope at all.
+        if let Some(parent) = parent.filter(|id| access.top_parent_ids.contains(id))
+            && library_ids(&self.db).await?.contains(&guid_to_db(parent))
+        {
+            let by_view = library_top_parents_by_view(&self.db, &[parent]).await?;
+            let own = top_parents_of([parent], &by_view);
+            access.top_parent_ids.retain(|id| own.contains(id));
+        }
+        Ok(access)
+    }
+
     /// [`Self::resolve_scope`], less the playlists the user cannot see
     /// ([`ItemVisibility::hidden_playlists`]), whichever statement runs next.
     async fn resolve_views_with_parent(
@@ -4224,30 +4267,8 @@ impl ItemRepository for FerrofinItemRepository {
         if clean.is_empty() {
             return Ok(Vec::new());
         }
-        // `ApplyUserAccessFilter`: `SearchQueryAccessFilter.Build`, an
-        // `InternalItemsQuery(user)` with the query's types and by-name items
-        // unless a parent scopes the search, through `ConfigureUserAccess`.
         let access = match user {
-            Some(user) => {
-                let mut filter = InternalItemsQuery {
-                    include_item_types: query.include_item_types.clone(),
-                    exclude_item_types: query.exclude_item_types.clone(),
-                    include_items_by_name: Some(query.parent_id.is_none_or(|id| id.is_nil())),
-                    ..InternalItemsQuery::default()
-                };
-                filter.set_user(Arc::new(user.clone()));
-                Some(
-                    scope_to_user_libraries(
-                        &self.db,
-                        &self.virtual_paths,
-                        self.visibility().as_deref(),
-                        &self.user_views,
-                        &filter,
-                    )
-                    .await?
-                    .unwrap_or(filter),
-                )
-            }
+            Some(user) => Some(self.search_access(query, user).await?),
             None => None,
         };
         let limit = query
@@ -14845,6 +14866,119 @@ mod tests {
         let mut ids = repo(&db).get_item_ids(&listing).await.unwrap();
         ids.sort();
         assert_eq!(ids, [mine, theirs], "no evaluator, no rule");
+    }
+
+    /// A provider search inside a library reads that library's rows alone: its
+    /// scope is the parent's own top parents, as a browse of it. A parent that is
+    /// none of the user's libraries leaves their whole scope to the parent filter,
+    /// and never opens a library they may not see.
+    #[tokio::test]
+    async fn a_search_inside_a_library_is_scoped_to_its_top_parents() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (movies, movies_folder) = (id(0xB101), id(0xB102));
+        let (shows, shows_folder) = (id(0xB103), id(0xB104));
+        let (bare, series, elsewhere) = (id(0xB108), id(0xB105), id(0xB106));
+        for (library, name, folder) in [
+            (movies, "Movies", movies_folder),
+            (shows, "Shows", shows_folder),
+        ] {
+            seed_named_item(&db, library, BaseItemKind::CollectionFolder, name).await;
+            let mut row = crate::test_support::fetch_item(&db, library).await;
+            row.data = Some(collection_folder_data(folder));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        // A library no scan has given its folder ids.
+        seed_named_item(&db, bare, BaseItemKind::CollectionFolder, "Bare").await;
+        // An adopted row carries the physical folder until a scan saves it.
+        for (n, name, library, top_parent) in [
+            (0xB111, "Earth 1", movies, movies),
+            (0xB112, "Earth 2", movies, movies_folder),
+            (0xB113, "Earth 3", shows, shows_folder),
+            (0xB114, "Earth 4", bare, bare),
+        ] {
+            seed_top_parented_item(&db, id(n), BaseItemKind::Movie, name, top_parent).await;
+            let mut row = crate::test_support::fetch_item(&db, id(n)).await;
+            row.parent_id = Some(guid_to_db(library));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0xB100)).await;
+        let repository = repo(&db);
+        let scope = async |user: &UserEntity, parent_id: Option<Uuid>| {
+            repository
+                .search_access(
+                    &ferrofin_traits::library::SearchProviderQuery {
+                        search_term: "earth".to_owned(),
+                        parent_id,
+                        ..Default::default()
+                    },
+                    user,
+                )
+                .await
+                .expect("access")
+                .top_parent_ids
+        };
+        let everything = scope(&user, None).await;
+        let mut sorted = everything.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [movies, movies_folder, shows, shows_folder, bare]);
+        assert_eq!(scope(&user, Some(movies)).await, [movies, movies_folder]);
+        assert_eq!(scope(&user, Some(shows)).await, [shows, shows_folder]);
+        assert_eq!(scope(&user, Some(bare)).await, [bare]);
+        // A library's own folder is in the scope but is no library: narrowed to
+        // it, a search would lose the rows a scan has saved.
+        for parent in [movies_folder, series, elsewhere, Uuid::nil()] {
+            assert_eq!(scope(&user, Some(parent)).await, everything, "{parent}");
+        }
+
+        let limited = crate::test_support::seed_named_user(&db, id(0xB107), "limited").await;
+        crate::test_support::grant_default_permissions(&db, id(0xB107)).await;
+        crate::user_entity_ext::set_permission(
+            &db,
+            &limited.id,
+            ferrofin_db::enums::PermissionKind::EnableAllFolders,
+            false,
+        )
+        .await
+        .unwrap();
+        crate::user_entity_ext::set_preference(
+            &db,
+            &limited.id,
+            ferrofin_db::enums::PreferenceKind::EnabledFolders,
+            &[movies.to_string()],
+        )
+        .await
+        .unwrap();
+        for parent in [None, Some(movies), Some(shows)] {
+            assert_eq!(
+                scope(&limited, parent).await,
+                [movies, movies_folder],
+                "{parent:?}"
+            );
+        }
+
+        for (user, parent_id, expected) in [
+            (&user, None, &[0xB111, 0xB112, 0xB113, 0xB114][..]),
+            (&user, Some(movies), &[0xB111, 0xB112][..]),
+            (&user, Some(shows), &[0xB113][..]),
+            (&user, Some(bare), &[0xB114][..]),
+            (&limited, Some(movies), &[0xB111, 0xB112][..]),
+            (&limited, Some(shows), &[][..]),
+        ] {
+            let query = ferrofin_traits::library::SearchProviderQuery {
+                search_term: "earth".to_owned(),
+                parent_id,
+                ..Default::default()
+            };
+            let found: Vec<u128> = repository
+                .search_provider_candidates(&query, Some(user))
+                .await
+                .expect("candidates")
+                .iter()
+                .map(|candidate| candidate.item_id.as_u128())
+                .collect();
+            assert_eq!(found, expected, "{parent_id:?}");
+        }
     }
 
     /// A `UserView` resolves through its `DisplayParentId` — C#

@@ -2473,7 +2473,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    filter_visible_items_standalone over a GET /Items search's rows before ranking \
                    them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
                    user)); translate_query.rs build_search_provider_query over \
-                   item_repository.rs search_provider_candidates' scope_to_user_libraries \
+                   item_repository.rs search_access' scope_to_user_libraries (a parent that is \
+                   one of the user's libraries narrows it to that library's top parents, which \
+                   the parent filter's rows carry) \
                    (SqlSearchProvider.ApplyUserAccessFilter: SearchQueryAccessFilter.Build, \
                    ConfigureUserAccess, ApplyAccessFiltering), append_ancestor_predicates for \
                    the library scope, the by-name exemption and the by-name access \
