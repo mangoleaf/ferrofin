@@ -722,7 +722,7 @@ def parity_sentence(parity, version, verdict=True):
     return (f"The parity gate replays the **{parity['sent']:,}** requests jellyfin-web makes against {src['oracle']} and "
             f"Ferrofin **{version}** (commit `{src['commit'][:12]}`, {src['date']}) and compares the answers. Of the "
             f"{compared:,} it could compare, **{c['identical']:,} are identical**"
-            + (f", **{c['order']:,} hold the same answer in another order** (each order recorded in the ledger)," if c["order"] else "")
+            + (f", **{c['order']:,} {'holds' if c['order'] == 1 else 'hold'} the same answer in another order** (each order recorded in the ledger)," if c["order"] else "")
             + f" and **{c['accepted']:,} are known differences**, {KNOWN_DIFFERENCES}; "
             f"**{c['filed']} {'is filed as an issue' if c['filed'] == 1 else 'are filed as issues'}** and "
             f"**{c['new']} {'is' if c['new'] == 1 else 'are'} new**. {c['oracle_failed']} "
