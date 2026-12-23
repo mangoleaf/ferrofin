@@ -197,15 +197,6 @@ where
     }
 }
 
-/// Keeps a present query value verbatim, empty included, for a `[FromQuery] T[]`
-/// member: `ArrayModelBinder` binds `?sortBy=` as one empty element (then
-/// refused), where a scalar's `ConvertEmptyStringToNull` would make it `null`.
-pub(crate) fn present_string<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
 /// Splits a pipe-delimited value into owned strings, trimming and dropping empty
 /// tokens. Mirrors Jellyfin's `PipeDelimitedCollectionModelBinder`.
 pub(crate) fn parse_pipe_strings(raw: Option<&str>) -> Vec<String> {

@@ -8,7 +8,7 @@
 //! scalar is never split.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
@@ -461,15 +461,70 @@ fn normalize(
     })
 }
 
-/// Every value of the query's `name` member (its key matched ignoring case),
-/// each whole: ASP.NET's `CollectionModelBinder` over a `[FromQuery] string[]`
-/// with no delimited binder collects the repeated keys and splits no value, so
-/// `?id=a,b` is the one value `a,b` and `?id=a&ID=b` is two. Keys and values
-/// are form-decoded, as the query string's value provider decodes them.
-pub(crate) fn repeated_values(query: Option<&str>, name: &str) -> Vec<String> {
-    form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+/// The C# value of an enum's `default(T)`, which [`collection_values`]' `None`
+/// binds in an enum array.
+pub(crate) const ENUM_DEFAULT: &str = "0";
+
+/// The elements a `[FromQuery] T[]` with no delimited binder takes from the
+/// query's decoded pairs, as ASP.NET's `CollectionModelBinder` collects them
+/// (measured on Jellyfin 12.4). Keys match ignoring case, and no value is split:
+/// - every value of the plain key (`?id=a&ID=b`), which hides the forms below;
+/// - else, when the query names its indexes (`?id.index=x&id[x]=a`), the value
+///   at each, `None` (`default(T)`) where none is given;
+/// - else `id[0]`, `id[1]`, … up to the first index not given.
+///
+/// A query with no key under `name` is read under the empty name (`?[0]=a`).
+///
+/// An index named twice counts once, where upstream repeats its value: a short
+/// query could otherwise multiply a long value thousands of times.
+pub(crate) fn collection_values<'a>(
+    pairs: &'a [(String, String)],
+    name: &str,
+) -> Vec<Option<&'a str>> {
+    let plain: Vec<_> = pairs
+        .iter()
         .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.into_owned())
+        .map(|(_, value)| Some(value.as_str()))
+        .collect();
+    if !plain.is_empty() {
+        return plain;
+    }
+    // What follows the name in a key under it: `[0]`, `.index`.
+    let under_name = |key: &'a str| {
+        let (head, rest) = key.split_at_checked(name.len())?;
+        (head.eq_ignore_ascii_case(name) && rest.starts_with(['[', '.'])).then_some(rest)
+    };
+    let named = pairs.iter().any(|(key, _)| under_name(key).is_some());
+    let mut elements = HashMap::new();
+    let mut indexes = Vec::new();
+    for (key, value) in pairs {
+        let (key, index) = if named {
+            (under_name(key), ".index")
+        } else {
+            (Some(key.as_str()), "index")
+        };
+        match key {
+            Some(key) if key.starts_with('[') => {
+                elements
+                    .entry(key.to_ascii_lowercase())
+                    .or_insert(value.as_str());
+            }
+            Some(key) if key.eq_ignore_ascii_case(index) => {
+                indexes.push(format!("[{}]", value.to_ascii_lowercase()));
+            }
+            _ => {}
+        }
+    }
+    if indexes.is_empty() {
+        return (0..elements.len())
+            .map_while(|index| elements.get(&format!("[{index}]")).copied().map(Some))
+            .collect();
+    }
+    let mut seen = HashSet::new();
+    indexes
+        .iter()
+        .filter(|index| seen.insert(*index))
+        .map(|index| elements.get(index).copied())
         .collect()
 }
 

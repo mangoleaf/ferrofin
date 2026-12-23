@@ -108,6 +108,9 @@ struct StubDevices {
     for_user: Mutex<Vec<Option<Uuid>>>,
     /// Captured `get_device` ids, in the order they were looked up.
     looked_up: Mutex<Vec<String>>,
+    /// Captured `get_devices` device ids: the delete handler asks for a
+    /// device's rows only to log them out.
+    logging_out: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -138,8 +141,12 @@ impl DeviceManager for StubDevices {
     }
     async fn get_devices(
         &self,
-        _query: &DeviceQuery,
+        query: &DeviceQuery,
     ) -> Result<QueryResult<DeviceEntity>, ServiceError> {
+        self.logging_out
+            .lock()
+            .unwrap()
+            .extend(query.device_id.clone());
         // No live sessions to log out — the delete handler's per-device loop is a
         // no-op (so the panic `FakeSessions.logout_device` is never reached).
         Ok(QueryResult::from_items(Vec::new()))
@@ -601,11 +608,13 @@ async fn delete_devices_success_and_unknown_is_bad_request() {
 /// array binder makes each `id` key one id, whole. So a comma is part of the
 /// id, and `?id=dev-1,dev-2` names no device. A blank id binds null, whose
 /// `GetDevice` throws `ArgumentNullException`, a 400 before any lookup. No
-/// `id` at all is no device to delete.
+/// `id` at all is no device to delete. Without a plain `id` key the indexed
+/// ones bind. Every answer is Jellyfin 12.4's (measured), and a 400 logs no
+/// device out.
 #[tokio::test]
-async fn delete_takes_each_repeated_id_whole() {
+async fn delete_binds_ids_as_the_collection_binder_does() {
     let devices = Arc::new(StubDevices {
-        known: vec![device("dev-1"), device("dev-2")],
+        known: vec![device("dev-1"), device("dev-2"), device("a,b")],
         ..Default::default()
     });
     let app = state(
@@ -615,36 +624,58 @@ async fn delete_takes_each_repeated_id_whole() {
         Arc::new(FakeClientEventLogger),
         Arc::new(FakeConfig),
     );
-    let cases: [(&str, StatusCode, &[&str]); 7] = [
+    let deleted = StatusCode::NO_CONTENT;
+    let refused = StatusCode::BAD_REQUEST;
+    let cases: [(&str, StatusCode, &[&str]); 32] = [
+        ("", deleted, &[]),
+        ("id=dev-1&id=dev-2", deleted, &["dev-1", "dev-2"]),
+        ("ID=dev-2&iD=dev-1", deleted, &["dev-2", "dev-1"]),
+        ("id=a,b", deleted, &["a,b"]),
+        ("id=dev-1,dev-2", refused, &["dev-1,dev-2"]),
+        ("id=dev-1%2Cdev-2", refused, &["dev-1,dev-2"]),
+        ("id=%20dev-1", refused, &[" dev-1"]),
+        ("id=dev-1&id=ghost", refused, &["dev-1", "ghost"]),
+        ("id=dev-1&id=+", refused, &[]),
+        ("id=", refused, &[]),
+        ("id", refused, &[]),
+        // Indexes count from 0, in any order, up to the first one missing.
+        ("id[0]=dev-1&id[1]=dev-2", deleted, &["dev-1", "dev-2"]),
+        ("id%5B1%5D=dev-2&ID[0]=dev-1", deleted, &["dev-1", "dev-2"]),
+        ("id[0]=dev-1&id[2]=dev-2", deleted, &["dev-1"]),
+        ("id[0]=dev-1&id[0]=dev-2", deleted, &["dev-1"]),
+        ("id[1]=dev-1", deleted, &[]),
+        ("id[00]=dev-1", deleted, &[]),
+        ("id[]=dev-1", deleted, &[]),
+        ("id[0]=dev-1&id[1]=", refused, &[]),
+        ("id[0]=dev-1,dev-2", refused, &["dev-1,dev-2"]),
+        // The plain key hides them.
+        ("id[0]=dev-1&id=dev-2", deleted, &["dev-2"]),
+        ("id=&id[0]=dev-1", refused, &[]),
+        // `id.index` names the indexes; one without a value is null.
         (
-            "/Devices?id=dev-1&id=dev-2",
-            StatusCode::NO_CONTENT,
+            "ID.Index=x&id.index=y&id[y]=dev-2&Id[X]=dev-1",
+            deleted,
             &["dev-1", "dev-2"],
         ),
-        (
-            "/Devices?ID=dev-2&iD=dev-1",
-            StatusCode::NO_CONTENT,
-            &["dev-2", "dev-1"],
-        ),
-        (
-            "/Devices?id=dev-1,dev-2",
-            StatusCode::BAD_REQUEST,
-            &["dev-1,dev-2"],
-        ),
-        (
-            "/Devices?id=dev-1%2Cdev-2",
-            StatusCode::BAD_REQUEST,
-            &["dev-1,dev-2"],
-        ),
-        ("/Devices?id=%20dev-1", StatusCode::BAD_REQUEST, &[" dev-1"]),
-        ("/Devices?id=dev-1&id=+", StatusCode::BAD_REQUEST, &[]),
-        ("/Devices", StatusCode::NO_CONTENT, &[]),
+        ("id.index=x&id[0]=dev-1", refused, &[]),
+        ("id.index=x&id.index=X&id[x]=dev-1", deleted, &["dev-1"]),
+        ("id=dev-1&id.index=x&id[x]=dev-2", deleted, &["dev-1"]),
+        // With nothing under `id` the binder falls back to the empty name.
+        ("[0]=dev-1&[1]=dev-2", deleted, &["dev-1", "dev-2"]),
+        ("idx=1&[0]=dev-1", deleted, &["dev-1"]),
+        ("index=x&[x]=dev-1", deleted, &["dev-1"]),
+        ("index=x", refused, &[]),
+        ("id.x=1&[0]=dev-1", deleted, &[]),
+        ("=dev-1", deleted, &[]),
     ];
-    for (uri, expected, looked_up) in cases {
+    for (query, expected, looked_up) in cases {
         devices.looked_up.lock().unwrap().clear();
-        let (status, _) = call(app.clone(), "DELETE", uri).await;
-        assert_eq!(status, expected, "{uri}");
-        assert_eq!(*devices.looked_up.lock().unwrap(), looked_up, "{uri}");
+        devices.logging_out.lock().unwrap().clear();
+        let (status, _) = call(app.clone(), "DELETE", &format!("/Devices?{query}")).await;
+        assert_eq!(status, expected, "{query}");
+        assert_eq!(*devices.looked_up.lock().unwrap(), looked_up, "{query}");
+        let logged_out = if expected == deleted { looked_up } else { &[] };
+        assert_eq!(*devices.logging_out.lock().unwrap(), logged_out, "{query}");
     }
 }
 
