@@ -353,7 +353,7 @@ impl Database {
     pub(crate) fn on_postgres(pools: PostgresPools) -> Self {
         Self {
             pool: Pool::Postgres(pools.read),
-            writer: Pool::Postgres(pools.write),
+            writer: Pool::PostgresWriter(pools.write),
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -563,7 +563,7 @@ impl Database {
     pub fn sqlite_pool(&self) -> Result<&SqlitePool> {
         match &self.pool {
             Pool::Sqlite(pool) => Ok(pool),
-            Pool::Postgres(_) => Err(DbError::SqliteOnly),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
         }
     }
 
@@ -574,7 +574,7 @@ impl Database {
     pub fn sqlite_writer(&self) -> Result<&SqlitePool> {
         match &self.writer {
             Pool::Sqlite(pool) => Ok(pool),
-            Pool::Postgres(_) => Err(DbError::SqliteOnly),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
         }
     }
 

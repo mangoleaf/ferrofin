@@ -255,8 +255,11 @@ pub enum Handle<'c> {
 pub enum Pool {
     /// SQLite.
     Sqlite(SqlitePool),
-    /// PostgreSQL.
+    /// PostgreSQL's reader pool.
     Postgres(PgPool),
+    /// PostgreSQL's writer pool: whatever writes through it takes the write
+    /// lock, a transaction or a single statement.
+    PostgresWriter(PgPool),
 }
 
 impl Pool {
@@ -269,12 +272,14 @@ impl Pool {
         match self {
             Self::Sqlite(pool) => pool.acquire().await.map(Conn::SqlitePooled),
             Self::Postgres(pool) => pool.acquire().await.map(Conn::PostgresPooled),
+            Self::PostgresWriter(pool) => pool.acquire().await.map(Conn::PostgresWriter),
         }
     }
 
     /// Begins a transaction on a connection of the pool, for reads that must see
     /// the same rows: `REPEATABLE READ READ ONLY` on PostgreSQL, where a write in
-    /// it is an error. One that writes begins with [`Pool::begin_write`].
+    /// it is an error. One that writes begins with [`Pool::begin_write`], which
+    /// this is on PostgreSQL's writer.
     ///
     /// # Errors
     /// As [`Pool::acquire`], or when `BEGIN` fails.
@@ -285,6 +290,7 @@ impl Pool {
                 .begin_with(postgres::BEGIN_READ)
                 .await
                 .map(Tx::on_postgres),
+            Self::PostgresWriter(_) => self.begin_write().await,
         }
     }
 
@@ -306,7 +312,9 @@ impl Pool {
                 .await
                 .map(Conn::SqliteTx)
                 .map(Tx),
-            Self::Postgres(pool) => postgres::begin_write(pool).await.map(Tx::on_postgres),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => {
+                postgres::begin_write(pool).await.map(Tx::on_postgres)
+            }
         }
     }
 
@@ -315,7 +323,7 @@ impl Pool {
     pub fn size(&self) -> u32 {
         match self {
             Self::Sqlite(pool) => pool.size(),
-            Self::Postgres(pool) => pool.size(),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => pool.size(),
         }
     }
 
@@ -324,7 +332,7 @@ impl Pool {
     pub fn num_idle(&self) -> usize {
         match self {
             Self::Sqlite(pool) => pool.num_idle(),
-            Self::Postgres(pool) => pool.num_idle(),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => pool.num_idle(),
         }
     }
 
@@ -332,7 +340,7 @@ impl Pool {
     pub async fn close(&self) {
         match self {
             Self::Sqlite(pool) => pool.close().await,
-            Self::Postgres(pool) => pool.close().await,
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => pool.close().await,
         }
     }
 
@@ -341,7 +349,7 @@ impl Pool {
     pub fn is_closed(&self) -> bool {
         match self {
             Self::Sqlite(pool) => pool.is_closed(),
-            Self::Postgres(pool) => pool.is_closed(),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => pool.is_closed(),
         }
     }
 }
@@ -351,6 +359,7 @@ impl<'c> Executor<'c> for &'c Pool {
         match self {
             Pool::Sqlite(pool) => Handle::SqlitePool(pool),
             Pool::Postgres(pool) => Handle::Postgres(On::Pool(pool)),
+            Pool::PostgresWriter(pool) => Handle::Postgres(On::Writer(pool)),
         }
     }
 }
@@ -363,8 +372,10 @@ pub enum Conn<'c> {
     SqlitePooled(PoolConnection<Sqlite>),
     /// A SQLite transaction.
     SqliteTx(Transaction<'c, Sqlite>),
-    /// A pooled PostgreSQL connection.
+    /// A connection of PostgreSQL's reader pool.
     PostgresPooled(PoolConnection<Postgres>),
+    /// A connection of PostgreSQL's writer pool ([`Pool::PostgresWriter`]).
+    PostgresWriter(PoolConnection<Postgres>),
     /// A PostgreSQL transaction.
     PostgresTx {
         /// sqlx's.
@@ -389,6 +400,7 @@ impl Conn<'_> {
                 .begin_with(postgres::BEGIN_READ)
                 .await
                 .map(Tx::on_postgres),
+            Self::PostgresWriter(conn) => postgres::begin_write_on(conn).await.map(Tx::on_postgres),
             Self::PostgresTx { tx, failed } => {
                 postgres::noted(tx.begin().await, failed).map(Tx::on_postgres)
             }
@@ -401,7 +413,9 @@ impl Conn<'_> {
         match self {
             Self::SqlitePooled(conn) => conn.cached_statements_size(),
             Self::SqliteTx(tx) => tx.cached_statements_size(),
-            Self::PostgresPooled(conn) => conn.cached_statements_size(),
+            Self::PostgresPooled(conn) | Self::PostgresWriter(conn) => {
+                conn.cached_statements_size()
+            }
             Self::PostgresTx { tx, .. } => tx.cached_statements_size(),
         }
     }
@@ -413,6 +427,7 @@ impl<'c> Executor<'c> for &'c mut Conn<'_> {
             Conn::SqlitePooled(conn) => Handle::SqliteConn(conn),
             Conn::SqliteTx(tx) => Handle::SqliteConn(tx),
             Conn::PostgresPooled(conn) => Handle::Postgres(On::Conn(conn)),
+            Conn::PostgresWriter(conn) => Handle::Postgres(On::WriterConn(conn)),
             Conn::PostgresTx { tx, failed } => Handle::Postgres(On::Tx(tx, failed)),
         }
     }
@@ -443,7 +458,9 @@ impl Tx<'_> {
         match self.0 {
             Conn::SqliteTx(tx) => tx.commit().await,
             Conn::PostgresTx { tx, failed } => postgres::commit(tx, failed).await,
-            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) => Err(not_a_transaction()),
+            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) | Conn::PostgresWriter(_) => {
+                Err(not_a_transaction())
+            }
         }
     }
 
@@ -456,7 +473,9 @@ impl Tx<'_> {
         match self.0 {
             Conn::SqliteTx(tx) => tx.rollback().await,
             Conn::PostgresTx { tx, .. } => tx.rollback().await,
-            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) => Err(not_a_transaction()),
+            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) | Conn::PostgresWriter(_) => {
+                Err(not_a_transaction())
+            }
         }
     }
 }
