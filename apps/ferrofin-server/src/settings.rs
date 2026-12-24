@@ -579,9 +579,10 @@ pub static SETTINGS: &[SettingSpec] = &[
         label: "Concurrent scan probes",
         group: Group::Library,
         kind: whole_numbers(config::SCAN_PROBE_CONCURRENCY_RANGE),
-        default: "8, capped at the cores",
-        description: "ffprobe processes a library scan keeps in flight. Keep it low on a \
-                      spinning disk or a network mount.",
+        default: "the number of cores",
+        description: "Most ffprobe processes a library scan runs at once. The Parallel library \
+                      scan tasks limit applies too, and the smaller of the two wins. Lower this \
+                      for a spinning disk or a network mount.",
         running: |c| json!(c.scan_probe_concurrency),
         ..ROW
     },
