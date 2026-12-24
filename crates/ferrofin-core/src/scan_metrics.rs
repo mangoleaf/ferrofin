@@ -48,7 +48,7 @@ pub const SCAN_LAST_COMPLETED_TIMESTAMP_SECONDS: &str =
 pub const SCAN_LAST_DURATION_SECONDS: &str = "ferrofin_library_scan_last_duration_seconds";
 /// How long each closing pass of a library validation took, by `pass`.
 pub const SCAN_PASS_DURATION_SECONDS: &str = "ferrofin_library_scan_pass_duration_seconds";
-/// Item refreshes a running scan served from its priority lane, by `result`.
+/// Refreshes a running scan served from its priority lane, by `result`.
 pub const SCAN_LANE_REFRESHES_TOTAL: &str = "ferrofin_library_scan_lane_refreshes_total";
 /// ffprobe runs of the scan's media probe, by `result`.
 pub const MEDIA_PROBE_TOTAL: &str = "ferrofin_media_probe_total";
@@ -261,7 +261,7 @@ impl ScanInstruments {
         let lane = meter
             .u64_counter(SCAN_LANE_REFRESHES_TOTAL)
             .with_description(
-                "Item refreshes (refresh, Identify) a running library scan served \
+                "Item and folder refreshes (refresh, Identify) a running library scan served \
                  between its own items, by result.",
             )
             .build();

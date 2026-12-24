@@ -2207,7 +2207,7 @@ pub enum ScanPasses {
     Touched,
 }
 
-/// The item refreshes waiting to run ahead of every queued scan — upstream's
+/// The refreshes waiting to run ahead of every queued scan — upstream's
 /// provider refresh queue, which runs alongside library validation
 /// (`ProviderManager.cs:1150-1231`). A running scan serves the lane between
 /// two of its own items, between two libraries while it plans, between its
@@ -2215,9 +2215,22 @@ pub enum ScanPasses {
 /// scanner stays the one writer, so no item is ever written by two scans at
 /// once. What the lane's refreshes touched, the running scan reads again
 /// before it goes on, so it never saves over them with what it read before.
+/// A folder one of them went over during the walk it leaves to that refresh
+/// ([`LibraryScanner::hand_over`]).
 pub trait PriorityLane: Send + Sync {
     /// Takes the next waiting item refresh off the lane, if any.
     fn next(&self) -> Option<LaneRefresh>;
+    /// Takes the next waiting refresh of a folder that goes at least as far
+    /// as one with `options` ([`refresh_covers`]). Only a plain library
+    /// validation asks, and only where the refresh can make nothing it holds
+    /// stale: between two items of its walk, which then leaves the folder
+    /// alone, and in its closing passes, which read each row again before
+    /// they act on it and pass over one that is gone. Anywhere else a
+    /// folder's refresh waits.
+    fn next_folder(&self, options: &MetadataRefreshOptions) -> Option<LaneRefresh> {
+        let _ = options;
+        None
+    }
     /// Hands back how `refresh` ended, for whoever waits for it.
     fn done(&self, refresh: LaneRefresh, outcome: &Result<ScanOutcome, ServiceError>);
     /// Takes the ids of the items edited outside the scan since the last
@@ -2335,6 +2348,23 @@ impl RefreshReach {
     }
 }
 
+/// Whether a refresh with `options` does everything one with `other` would.
+pub(crate) fn refresh_covers(
+    options: &MetadataRefreshOptions,
+    other: &MetadataRefreshOptions,
+) -> bool {
+    RefreshReach::of(options).covers(RefreshReach::of(other))
+}
+
+/// The next refresh `run` serves from its lane: an item's, or else a folder's
+/// where it may ([`ScanRun::folders`]). None once `run` is cancelled: the
+/// queue's worker runs them next.
+fn next_refresh(run: ScanRun<'_>) -> Option<LaneRefresh> {
+    let lane = run.lane.filter(|_| !run.cancel.is_cancelled())?;
+    lane.next()
+        .or_else(|| run.folders.then(|| lane.next_folder(run.options)).flatten())
+}
+
 /// The items lane refreshes served, each with the farthest refresh one of
 /// them gave it.
 type Served = HashMap<Uuid, RefreshReach>;
@@ -2440,7 +2470,7 @@ pub struct ScanRun<'a> {
     tracking: Option<&'a crate::scan_progress::ScanProgressRun>,
     /// Which closing passes it runs.
     pub passes: ScanPasses,
-    /// The item refreshes it serves while it runs, if any.
+    /// The refreshes it serves while it runs, if any.
     pub lane: Option<&'a dyn PriorityLane>,
     /// The lane whose record of edits its saves check
     /// ([`PriorityLane::edited_since`]): its own, or that of the scan serving
@@ -2448,6 +2478,13 @@ pub struct ScanRun<'a> {
     edits: Option<&'a dyn PriorityLane>,
     /// Where it records the ids it planned, for the scan serving it.
     touched: Option<&'a TouchedIds>,
+    /// Where it leaves the playlists whose files it read, for the scan
+    /// serving it from its walk: their members may not all be stored yet, so
+    /// that scan reads them again, and writes their files back, once they are.
+    playlists: Option<&'a std::sync::Mutex<Vec<playlists::DuePlaylist>>>,
+    /// Whether it may serve a folder's refresh now
+    /// ([`PriorityLane::next_folder`]).
+    folders: bool,
     /// It validates every library from the root ([`ScanTarget::All`]): a
     /// refresh of the root reaches the user root's image too.
     from_root: bool,
@@ -2494,9 +2531,21 @@ impl<'a> ScanRun<'a> {
             lane: None,
             edits: None,
             touched: None,
+            playlists: None,
+            folders: false,
             from_root: false,
             aggregate: false,
             dirs: None,
+        }
+    }
+
+    /// Records `items` as touched, for the scan serving this one.
+    fn note_touched(&self, items: impl IntoIterator<Item = (Uuid, RefreshReach)>) {
+        if let Some(touched) = self.touched {
+            touched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(items);
         }
     }
 
@@ -2871,6 +2920,16 @@ impl<'a> PathScope<'a> {
         }
     }
 
+    /// The scope of `RefreshArtist`: the children of the artist folders, and
+    /// the artist `id` itself — never the other artists of those folders.
+    fn of_artist(id: Uuid, folders: &'a [String]) -> Self {
+        Self {
+            roots_refreshed: false,
+            also: Some(id),
+            ..Self::of(folders, true)
+        }
+    }
+
     /// Whether the walk found every extra of `owner`: a whole library's walk
     /// finds every one, a path-scoped one only those of the owners it
     /// re-found extras for ([`Self::refound`]).
@@ -3051,6 +3110,61 @@ fn covered_versions(
         }
     }
     (down, up)
+}
+
+/// The folders a walk left to the refreshes its lane served
+/// ([`LibraryScanner::hand_over`]).
+#[derive(Debug, Default)]
+struct HandedOver {
+    /// The folders' paths.
+    roots: Vec<String>,
+    /// The planned items in them, with every member of a local version group
+    /// that has one there: a group is written whole or not at all.
+    ids: std::collections::HashSet<Uuid>,
+}
+
+impl HandedOver {
+    /// Adds the folder a refresh of `target` validates; whether `target` is a
+    /// folder's at all.
+    fn add(&mut self, planned: &[Planned], target: &ScanTarget) -> bool {
+        let scope = match target {
+            ScanTarget::Paths(paths) => PathScope::of(paths, true),
+            // One known only by name has no folder.
+            ScanTarget::Artist { id, path, folders } if path.is_some() || !folders.is_empty() => {
+                PathScope::of_artist(*id, folders)
+            }
+            _ => return false,
+        };
+        let pathless = covered_pathless(planned, scope);
+        let (below, beside) = covered_versions(planned, scope);
+        self.ids
+            .extend(pathless.into_iter().chain(below).chain(beside));
+        self.ids
+            .extend(planned.iter().filter(|p| scope.covers(p)).map(|p| p.id));
+        self.roots.extend(scope.roots.iter().cloned());
+        true
+    }
+}
+
+/// What a walk keeps for its end, as far as a refresh served from the lane
+/// changes it ([`LibraryScanner::serve_walk`]).
+struct WalkEnd<'w, 'p> {
+    /// The plan indices the walk skips.
+    superseded: &'w mut std::collections::HashSet<usize>,
+    /// The versions it took out of a local group.
+    released: &'w mut HashMap<Uuid, Vec<Uuid>>,
+    /// The videos that copy to what they own.
+    owners: &'w mut OwnedCopies,
+    /// The playlists whose files are read again.
+    due_playlists: &'w mut Vec<playlists::DuePlaylist>,
+    /// The items it added, not announced yet.
+    added: &'w mut Vec<&'p Planned>,
+    /// The items it updated, not announced yet.
+    updated: &'w mut Vec<&'p Planned>,
+    /// The folders it left to a refresh.
+    handed: &'w mut HandedOver,
+    /// Its count of skipped items.
+    skipped: &'w mut usize,
 }
 
 /// The file stems of the items a sidecar at `path` may belong to: its name
@@ -5913,13 +6027,7 @@ impl LibraryScanner {
                 self.scan_scoped(scope, None, paths.len(), None, run).await
             }
             ScanTarget::Artist { id, path, folders } => {
-                // `RefreshArtist`: the artist folders' children, and the
-                // artist itself — never the other artists of those folders.
-                let scope = PathScope {
-                    roots_refreshed: false,
-                    also: Some(*id),
-                    ..PathScope::of(folders, true)
-                };
+                let scope = PathScope::of_artist(*id, folders);
                 let mut outcome = if path.is_some() || !folders.is_empty() {
                     self.scan_scoped(scope, path.as_deref(), folders.len(), None, run)
                         .await?
@@ -5950,7 +6058,7 @@ impl LibraryScanner {
         Box::pin(self.scan_target(target, run))
     }
 
-    /// Runs the item refreshes waiting in `run.lane` now (none once `run` is
+    /// Runs the refreshes waiting in `run.lane` now (none once `run` is
     /// cancelled: the queue's worker runs them next); returns the ids of the
     /// items they planned, which the caller must not act on with what it
     /// read of them before.
@@ -5965,53 +6073,159 @@ impl LibraryScanner {
     /// [`serve_lane`](Self::serve_lane), with how far the refreshes it served
     /// refreshed each id.
     async fn serve_lane_reach(&self, run: ScanRun<'_>) -> Vec<(Uuid, RefreshReach)> {
-        let Some(lane) = run.lane else {
-            return Vec::new();
-        };
         let mut touched = Vec::new();
-        while let Some(refresh) = (!run.cancel.is_cancelled()).then(|| lane.next()).flatten() {
-            let planned = TouchedIds::default();
-            let served = ScanRun {
-                progress: None,
-                tracking: None,
-                lane: None,
-                edits: run.edits,
-                touched: Some(&planned),
-                ..ScanRun::new(&refresh.options, &refresh.ancestors, &refresh.cancel)
-                    .with_passes(refresh.passes)
-            };
-            tracing::debug!(
-                scope = ?refresh.target,
-                "serving an item refresh between the running scan's items"
-            );
-            // A refresh that panics fails alone: its waiters get the error
-            // and this scan goes on (the panic hook reports the panic).
-            let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                self.scan_target_boxed(&refresh.target, served),
-            ))
-            .await
-            .unwrap_or_else(|panic| {
-                Err(ServiceError::backend(format!(
-                    "item refresh panicked: {}",
-                    ferrofin_util::panic::message(panic.as_ref())
-                )))
-            });
-            // The refresh may have written anywhere under its paths (artwork,
-            // NFOs, subtitles): this run lists again what it reads next. The
-            // library monitor's changes do not come this way (they queue as a
-            // scan of their own, with its own listings), so a file the disk
-            // gains mid-run is seen by that scan, not this one.
-            if let Some(dirs) = run.dirs {
-                dirs.clear();
-            }
-            touched.extend(
-                planned
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            lane.done(refresh, &outcome);
+        while let Some(refresh) = next_refresh(run) {
+            touched.extend(Box::pin(self.serve_refresh(refresh, run, None)).await.0);
         }
         touched
+    }
+
+    /// Runs one `refresh` taken off `run.lane` inside `run`. Returns the ids
+    /// of the items it planned, each with how far it refreshed them, and how
+    /// many items it left undone (at least one when it failed or stopped).
+    /// `playlists` takes the playlists it read, for a walk to finish
+    /// ([`ScanRun::playlists`]).
+    async fn serve_refresh(
+        &self,
+        refresh: LaneRefresh,
+        run: ScanRun<'_>,
+        playlists: Option<&std::sync::Mutex<Vec<playlists::DuePlaylist>>>,
+    ) -> (Vec<(Uuid, RefreshReach)>, usize) {
+        let planned = TouchedIds::default();
+        // A folder's refresh may be as long as a scan, so it serves the item
+        // refreshes that arrive meanwhile itself, one level deep.
+        let folder = !matches!(refresh.target, ScanTarget::Items(_));
+        let served = ScanRun {
+            progress: None,
+            tracking: None,
+            lane: run.lane.filter(|_| folder && run.touched.is_none()),
+            edits: run.edits,
+            touched: Some(&planned),
+            playlists,
+            ..ScanRun::new(&refresh.options, &refresh.ancestors, &refresh.cancel)
+                .with_passes(refresh.passes)
+        };
+        tracing::debug!(
+            scope = ?refresh.target,
+            "serving a refresh between the running scan's items"
+        );
+        // A refresh that panics fails alone: its waiters get the error
+        // and this scan goes on (the panic hook reports the panic).
+        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            self.scan_target_boxed(&refresh.target, served),
+        ))
+        .await
+        .unwrap_or_else(|panic| {
+            Err(ServiceError::backend(format!(
+                "refresh panicked: {}",
+                ferrofin_util::panic::message(panic.as_ref())
+            )))
+        });
+        // The refresh may have written anywhere under its paths (artwork,
+        // NFOs, subtitles): this run lists again what it reads next. The
+        // library monitor's changes do not come this way (they queue as a
+        // scan of their own, with its own listings), so a file the disk
+        // gains mid-run is seen by that scan, not this one.
+        if let Some(dirs) = run.dirs {
+            dirs.clear();
+        }
+        let touched = planned
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run.note_touched(touched.iter().copied());
+        let undone = match &outcome {
+            Ok(outcome) if !outcome.stopped => outcome.skipped,
+            _ => 1,
+        };
+        if let Some(lane) = run.lane {
+            lane.done(refresh, &outcome);
+        }
+        (touched, undone)
+    }
+
+    /// Runs the refreshes waiting in `run.lane` between two items of a walk
+    /// over `planned`; returns what they touched, as
+    /// [`serve_lane_reach`](Self::serve_lane_reach) does. A folder's refresh
+    /// that goes at least as far as a plain library validation takes the
+    /// folder over from it ([`hand_over`](Self::hand_over)); one that did not
+    /// finish leaves its folder unscanned, so the walk counts what it left as
+    /// skipped and the next scan goes over it.
+    async fn serve_walk(
+        &self,
+        run: ScanRun<'_>,
+        planned: &[Planned],
+        mut end: WalkEnd<'_, '_>,
+    ) -> Vec<(Uuid, RefreshReach)> {
+        let mut touched = Vec::new();
+        while let Some(refresh) = next_refresh(run) {
+            let reach = RefreshReach::of(&refresh.options);
+            let handed = run.folders
+                && reach.covers(RefreshReach::of(run.options))
+                && self.hand_over(planned, &refresh.target, &mut end).await;
+            let read = std::sync::Mutex::default();
+            let (ids, undone) = Box::pin(self.serve_refresh(refresh, run, Some(&read))).await;
+            touched.extend(ids);
+            let read = read
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The refresh's reading is the later one; one it did not read
+            // again stands, unless its file is gone and its row with it.
+            end.due_playlists.retain(|due| {
+                !read.iter().any(|later| later.id == due.id)
+                    && (!end.handed.ids.contains(&due.id)
+                        || off_runtime(|| Path::new(&due.path).exists()))
+            });
+            end.due_playlists.extend(read);
+            if handed {
+                *end.skipped += undone;
+                touched.extend(end.handed.ids.iter().map(|&id| (id, reach)));
+            }
+        }
+        touched
+    }
+
+    /// Leaves the folder a refresh of `target` validates to that refresh,
+    /// about to run inside a walk over `planned`; `false` when `target` is no
+    /// folder's. The walk planned the folder before the refresh lists it
+    /// again, so from here on its plan is out of date there: it would store a
+    /// file the refresh finds gone, write an old version group back, or judge
+    /// a new item by the old listing. It therefore never touches the folder
+    /// again, as if it had been stopped there and the refresh were the next
+    /// scan: what a stopped walk writes for the items it did reach
+    /// ([`run_scan`](Self::run_scan)) is written now, the rest are skipped,
+    /// and its version groups and removal pass leave the folder out.
+    async fn hand_over(
+        &self,
+        planned: &[Planned],
+        target: &ScanTarget,
+        end: &mut WalkEnd<'_, '_>,
+    ) -> bool {
+        if !off_runtime(|| end.handed.add(planned, target)) {
+            return false;
+        }
+        let ids = &end.handed.ids;
+        self.sync_local_version_groups(&[], end.released).await;
+        end.released.clear();
+        self.copy_to_owned_videos(end.owners, |_| false).await;
+        end.owners.forget(ids);
+        // Before the refresh announces what it removes.
+        let [added, updated] = [&mut *end.added, &mut *end.updated].map(|items| {
+            let walked: Vec<&Planned> = items.extract_if(.., |p| ids.contains(&p.id)).collect();
+            walked
+        });
+        self.announce_changes(&added, &updated, &[]);
+        let handed = planned
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| ids.contains(&p.id))
+            .map(|(index, _)| index);
+        end.superseded.extend(handed);
+        tracing::debug!(
+            scope = ?target,
+            items = ids.len(),
+            "the running scan leaves the folder to its refresh"
+        );
+        true
     }
 
     /// Deletes each location `Folder` under the aggregate root whose path no
@@ -7521,16 +7735,11 @@ impl LibraryScanner {
         unmoved.extend(unfolded.iter().flat_map(|m| m.merged.iter().copied()));
         moved.extend(folded);
         let options = run.options;
-        if let Some(touched) = run.touched {
-            touched
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(planned.iter().map(|p| {
-                    let covered = scope.is_none_or(|scope| scope.covers(p));
-                    let options = if covered { run.options } else { run.ancestors };
-                    (p.id, RefreshReach::of(options))
-                }));
-        }
+        run.note_touched(planned.iter().map(|p| {
+            let covered = scope.is_none_or(|scope| scope.covers(p));
+            let options = if covered { run.options } else { run.ancestors };
+            (p.id, RefreshReach::of(options))
+        }));
         let refreshed_series: Vec<Uuid> = planned
             .iter()
             .filter(|p| {
@@ -7601,9 +7810,9 @@ impl LibraryScanner {
         for policy in fetcher_policies.values_mut() {
             policy.locale = Some(&server_locale);
         }
-        let resolved_groups = self.version_group_ids(&planned, &local_versions);
+        let mut resolved_groups = self.version_group_ids(&planned, &local_versions);
         let version_groups = VersionGroups::of(&resolved_groups);
-        let refresh = RefreshContext {
+        let mut refresh = RefreshContext {
             version_groups: &version_groups,
             scope,
             policies: &fetcher_policies,
@@ -7655,12 +7864,38 @@ impl LibraryScanner {
         let targeted = |item: &Planned| scope.is_some_and(|scope| scope.is_requested(item));
         // Whether the closing passes draw generated Primaries at all.
         let has_image_providers = self.dynamic_image_providers().is_some();
+        // The folders left to a refresh served between two items. Only a
+        // plain library validation takes a folder's refresh: a refresh that
+        // goes as far does all of its work there, and upstream's refresh
+        // queue runs beside a validation, never beside another refresh.
+        let mut handed = HandedOver::default();
+        let serves_folders = scope.is_none()
+            && run.passes == ScanPasses::Library
+            && *options == MetadataRefreshOptions::default();
         for (scanned, item) in planned.iter().enumerate() {
             report_items(&run, scanned, planned.len(), &mut reported);
             probes.pause_foreground();
-            let touched = Box::pin(self.serve_lane_between_items(
+            let touched = Box::pin(self.serve_walk(
+                ScanRun {
+                    folders: serves_folders,
+                    ..run
+                },
+                &planned,
+                WalkEnd {
+                    superseded: &mut refresh.superseded,
+                    released: &mut released,
+                    owners: &mut owners,
+                    due_playlists: &mut due_playlists,
+                    added: &mut items_added,
+                    updated: &mut items_updated,
+                    handed: &mut handed,
+                    skipped: &mut outcome.skipped,
+                },
+            ))
+            .await;
+            Box::pin(self.reread_between_items(
                 run,
-                scanned,
+                (scanned, &touched),
                 &mut stored_rows,
                 &mut probes,
                 &mut art_cache,
@@ -7701,7 +7936,8 @@ impl LibraryScanner {
                 return Ok(stop);
             }
             // An earlier copy of a repeated id: its last copy is the one
-            // refreshed (`superseded_copies`). Nothing is written for it.
+            // refreshed (`superseded_copies`). Or an item of a folder left to
+            // a refresh ([`Self::hand_over`]). Nothing is written for it.
             if refresh.superseded.contains(&scanned) {
                 outcome.unchanged += 1;
                 if let Some(tracking) = run.tracking
@@ -8109,6 +8345,11 @@ impl LibraryScanner {
         probes.abort();
         // After every row is saved, so each version is stored, and before
         // the prune, whose delete follows `OwnerId`.
+        resolved_groups.retain(|(primary, versions)| {
+            !std::iter::once(primary)
+                .chain(versions)
+                .any(|id| handed.ids.contains(id))
+        });
         self.sync_local_version_groups(&resolved_groups, &released)
             .await;
         // After the groups are linked, so each local version points at its
@@ -8119,11 +8360,20 @@ impl LibraryScanner {
             .await;
         // After every row is saved, so each entry finds its item, and before
         // the closing passes, whose collage draws the members.
-        if self.sync_playlists(&due_playlists, key_folders).await {
+        let synced = self.sync_playlists(&due_playlists, key_folders).await;
+        if let Some(playlists) = run.playlists {
+            playlists
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .append(&mut due_playlists);
+        } else if synced {
             self.save_playlist_files(&due_playlists).await;
         }
         let touched = Box::pin(self.serve_lane_reach(run)).await;
         work.served(&touched);
+        // What this scan did not go over itself it does not judge: the
+        // refresh of the folder removed what is gone there.
+        unlisted.append(&mut handed.roots);
         let removed = Box::pin(self.prune_after_scan(
             (folders, key_folders),
             &planned,
@@ -8137,6 +8387,13 @@ impl LibraryScanner {
         // clippy's `large_futures` ceiling.
         outcome.stopped = !match run.passes {
             ScanPasses::Library => {
+                // From here on the plan only names candidates: the passes
+                // read each row again and pass over one that is gone, so a
+                // folder's refresh may run between two of their items.
+                let run = ScanRun {
+                    folders: serves_folders,
+                    ..run
+                };
                 Box::pin(self.post_scan_passes(folders, &planned, &art_cache, &work, run)).await
             }
             ScanPasses::Touched => {
@@ -8481,8 +8738,9 @@ impl LibraryScanner {
             .collect()
     }
 
-    /// Between two items: the item refreshes waiting in `run`'s lane run
-    /// now, and what they touched is read again before this scan acts on it
+    /// Between two items, once the refreshes waiting in `run`'s lane ran
+    /// ([`serve_walk`](Self::serve_walk)): what they `touched` is read again
+    /// before this scan acts on it
     /// — the stored rows from item `scanned` on (the window restarts there,
     /// and its provider ids and image probes with it), and the series' ids
     /// and keys this scan cached for them
@@ -8490,22 +8748,23 @@ impl LibraryScanner {
     /// the scan since ([`PriorityLane::edited`]) are read again the same way,
     /// but keep their probes (an edit leaves the file alone), and restart the
     /// window only when the walk has read one of them ahead: one it has not
-    /// read yet is read fresh when it gets there. Returns the ids the
-    /// refreshes touched.
-    async fn serve_lane_between_items(
+    /// read yet is read fresh when it gets there.
+    async fn reread_between_items(
         &self,
         run: ScanRun<'_>,
-        scanned: usize,
+        (scanned, touched): (usize, &[(Uuid, RefreshReach)]),
         stored_rows: &mut StoredRows,
         probes: &mut ProbePipeline<'_>,
         cache: &mut ArtworkCache,
         series_keys: &mut HashMap<Uuid, String>,
-    ) -> Vec<(Uuid, RefreshReach)> {
-        let touched = Box::pin(self.serve_lane_reach(run)).await;
+    ) {
         let edited = run.lane.map_or_else(Vec::new, PriorityLane::edited);
         if touched.is_empty() && edited.is_empty() {
-            return touched;
+            return;
         }
+        // The lane tells of an edit once, so a scan serving this one hears of
+        // it here: a refresh that reached nothing.
+        run.note_touched(edited.iter().map(|&id| (id, RefreshReach::default())));
         let read_end = stored_rows
             .ahead
             .as_ref()
@@ -8519,7 +8778,11 @@ impl LibraryScanner {
         };
         let mut ids: Vec<Uuid> = touched.iter().map(|(id, _)| *id).collect();
         if !touched.is_empty() || edited_read {
-            probes.forget(&ids.iter().copied().collect());
+            // A refresh that reached nothing probed nothing either.
+            let refreshed = touched
+                .iter()
+                .filter(|(_, reach)| *reach != RefreshReach::default());
+            probes.forget(&refreshed.map(|(id, _)| *id).collect());
             *stored_rows = StoredRows {
                 start: scanned,
                 end: scanned,
@@ -8528,7 +8791,6 @@ impl LibraryScanner {
         }
         ids.extend(edited);
         Box::pin(self.reread_touched(&ids, cache, series_keys)).await;
-        touched
     }
 
     /// After a lane refresh touched the items `touched`: what this scan
@@ -25156,6 +25418,14 @@ impl OwnedCopies {
         {
             self.saved.push(owner);
         }
+    }
+
+    /// Drops what it holds of `ids`.
+    fn forget(&mut self, ids: &std::collections::HashSet<Uuid>) {
+        self.saved.retain(|id| !ids.contains(id));
+        self.stacked.retain(|id| !ids.contains(id));
+        self.extras
+            .retain(|(owner, extra, _)| !ids.contains(owner) && !ids.contains(extra));
     }
 
     /// The walk refreshed the extra `item`: it is listed under its owner.
@@ -45171,7 +45441,7 @@ mod tests {
         let served = lane.served.lock().unwrap().clone();
         assert_eq!(served.len(), 1);
         let err = served[0].as_ref().expect_err("the refresh failed");
-        assert!(err.contains("item refresh panicked"), "{err}");
+        assert!(err.contains("refresh panicked"), "{err}");
     }
 
     /// A directory that fails to list (`Folder.ValidateChildrenInternal2`
