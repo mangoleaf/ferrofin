@@ -542,11 +542,19 @@ pub fn merge_data_fields(data: Option<&str>, fields: &[(&str, Option<Value>)]) -
 
 /// `BaseItem.Container`: the container a probe stored in `data`
 /// (`FFProbeVideoInfo`/`AudioFileProber`), if any. The text is read first: a
-/// blob with no `"Container"` key is not parsed.
+/// blob with no `"Container"` key is not parsed. A list reads this for every
+/// item and every media source, so only this key is kept
+/// ([`read_series_fields`]' reason).
 #[must_use]
 pub fn stored_container(data: Option<&str>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(rename = "Container")]
+        container: Option<String>,
+    }
     let text = data.filter(|text| text.contains("\"Container\""))?;
-    read_data_string(&parse_data(Some(text)), "Container").filter(|c| !c.is_empty())
+    let stored: Stored = serde_json::from_str(text).ok()?;
+    stored.container.filter(|c| !c.is_empty())
 }
 
 /// `Video.Timestamp`: the transport stream timestamp a video probe stored in
@@ -739,7 +747,7 @@ pub(crate) async fn sync_saved_playlist_in(
     conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
-    let has_row: Option<i64> =
+    let has_row: Option<i32> =
         sql::query_scalar(r#"SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_optional(&mut *conn)

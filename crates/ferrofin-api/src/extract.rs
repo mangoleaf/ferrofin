@@ -863,7 +863,7 @@ impl StreamPattern {
     /// Whether the pattern matches all of `value`: `RegularExpressionAttribute`
     /// takes only a match that starts at 0 and spans the whole value, so the
     /// unanchored level pattern is anchored too.
-    fn matches(self, value: &str) -> bool {
+    pub(crate) fn matches(self, value: &str) -> bool {
         match self {
             Self::Container => ferrofin_model::media_info::is_valid_stream_identifier(value),
             Self::Level => {

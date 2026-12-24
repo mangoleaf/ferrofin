@@ -171,6 +171,23 @@ source in its total; the regex leaves only the crate's own files. It also drops
 `ferrofin-api`'s `src/test_support.rs`, the test doubles that crate compiles in for its
 tests: scaffolding, not code under test, so it never counts toward the 80%.
 
+For `ferrofin-db` CI adds a second run, of its PostgreSQL tests against a server, and
+gates the two together. To do the same here, start one and name it in
+`FERROFIN_TEST_DATABASE_URL`; `scripts/coverage-gate.sh rest` then measures it as CI does,
+with the other crates of that shard. The PostgreSQL tests alone:
+
+```bash
+docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
+  -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300
+FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
+  scripts/postgres-tests.sh
+```
+
+A test that needs a server lives in a test binary named `postgres*` or in a module named
+`postgres`, where the script finds it. In an ordinary run, without the variable, it passes
+without testing anything. Set the variable for these alone: `test_db()` opens PostgreSQL
+then, in every crate.
+
 Gate each crate on its own; don't pass multiple `-p` flags to one run (that
 checks the merged total and lets a weak crate hide behind a strong one).
 
@@ -264,8 +281,8 @@ creates what the SQLite chain up to `0064` leaves. From there on:
   boot tries again (`postgres/schema.rs` has the numbers). A migration keeps the locks it
   already has while it waits for the next one, so change one table per migration where you can.
   No file may start with `-- no-transaction`, so `CREATE INDEX CONCURRENTLY` is out.
-- **Run the PostgreSQL tests** with a server of your own: `src/test_support/postgres.rs` says how.
-  Without `FERROFIN_TEST_DATABASE_URL` they pass without testing anything.
+- **Run the PostgreSQL tests** (`scripts/postgres-tests.sh`, above): without a server they pass
+  without testing anything.
 
 ## Commits: Conventional Commits + sign-off
 

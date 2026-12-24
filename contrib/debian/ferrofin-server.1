@@ -52,7 +52,7 @@ PostgreSQL database\*(Aqs name (overrides `FERROFIN_DATABASE_NAME`)
 TLS to the PostgreSQL server: `disable`, `prefer`, `require`, `verify\-ca` or `verify\-full` (overrides `FERROFIN_DATABASE_SSL_MODE`)
 .TP
 \fB\-\-database\-ssl\-root\-cert\fR \fI<FILE>\fR
-Root certificate the PostgreSQL server\*(Aqs is checked against (overrides `FERROFIN_DATABASE_SSL_ROOT_CERT`)
+Certificate authority to trust for the PostgreSQL server\*(Aqs certificate, besides the system\*(Aqs (overrides `FERROFIN_DATABASE_SSL_ROOT_CERT`)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

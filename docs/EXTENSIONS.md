@@ -548,10 +548,10 @@ after the local readers. What the local readers found comes first, and a remote 
 built-in or plugin, only fills what they left: an NFO (`movie.nfo`, `tvshow.nfo`, a
 season's or episode's, `album.nfo`, `artist.nfo`) and a book's embedded metadata, as in
 Jellyfin, where they are local providers merged in before the remote ones. Ferrofin also
-puts a photo's EXIF and an audio track's tags first, where Jellyfin does not: it writes a
-track's tags onto the item before the refresh, so a remote answer for the track (only a
-plugin can give one) replaces them there, and its photo reader writes the EXIF fields
-onto the item after the providers' result merged. Both are open parity items. The order is:
+puts an audio track's tags first, where Jellyfin does not: it writes a track's tags onto
+the item before the refresh, so a remote answer for the track (only a plugin can give one)
+replaces them there. That is an open parity item. In both servers a photo's own tags are
+written last, over a provider's answer. The order is:
 
 1. the library's saved *Metadata downloaders* order for the kind (else the server-wide one);
 2. each provider's own default order: TheMovieDb 1 for movies, series and episodes, OMDb 2
