@@ -1,7 +1,7 @@
 # Feature status
 
 **Parity: 233 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 35 subsystem rows (as of 2026-12-23;
+2 compared against an earlier release and owed a re-check, 36 subsystem rows (as of 2026-12-24;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -130,11 +130,12 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
   its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
   recording in progress joins its library as it starts, playable while it grows, and is probed
-  when it ends. The first tune of a channel's stream after the server starts waits about 3
-  seconds for the stream to fill, then probes it for its video and audio, as Jellyfin does. Later
-  tunes of that stream (each of an HDHomeRun channel's profiles is a stream of its own) reuse
-  what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
-  on disk, so a restart probes each stream again. The Schedules Direct provider is a
+  when it ends. The first tune of a channel's stream waits about 3 seconds for the stream to
+  fill, then probes it for its video and audio, as Jellyfin does. Later tunes of that stream
+  (each of an HDHomeRun channel's profiles is a stream of its own) reuse what the probe found for
+  up to 30 days, also after a restart: it is kept in `mediainfo/` in the cache directory, where
+  Jellyfin keeps it too. Delete that directory to have a channel whose format changed probed
+  again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits), with what Jellyfin added after
   12.4: the pauses when SD is offline or refuses a login, the image rules (image downloads

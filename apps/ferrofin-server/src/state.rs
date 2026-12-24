@@ -2255,6 +2255,8 @@ pub async fn build_app_state(
             Arc::clone(&media_encoder),
         )
         .with_live_tv(Arc::clone(&live_tv))
+        // `LiveStreamHelper`'s probe cache.
+        .with_probe_cache_dir(cache_root.child("mediainfo"))
         // `GetPlaybackMediaSources`' forced probe of a `.strm` shortcut or an
         // item with no main stream: a full refresh of that file with the
         // remote content probe on, awaited before the sources are read again.

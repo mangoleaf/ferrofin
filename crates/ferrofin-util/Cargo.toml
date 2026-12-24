@@ -42,7 +42,7 @@ zerovec.workspace = true
 
 [features]
 # `process_priority::ChildProcess` for `tokio::process::Child`, `keyed_locks`,
-# `change_watch`, and `file_helper::read_head`.
+# `change_watch`, `file_helper::read_head` and the `file_helper` cache files.
 tokio = ["dep:tokio"]
 # `http_client::builder`.
 reqwest = ["dep:reqwest"]
