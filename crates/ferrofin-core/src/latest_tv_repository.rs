@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::sql::QueryBuilder;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
@@ -45,6 +46,7 @@ const RECENT_ADDITION_WINDOW_HOURS: i64 = 24;
 struct EpisodeRow {
     id: String,
     series_name: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::DateTimeText")]
     date_created: Option<DateTime<Utc>>,
     #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
     season_id: Option<String>,
@@ -303,11 +305,15 @@ async fn newest_series(
 ) -> Result<Vec<(String, Option<DateTime<Utc>>)>, ServiceError> {
     use futures_util::TryStreamExt;
     let Some(newest_rows) = build_newest_series_rows_query(filter) else {
-        return build_latest_tv_series_query(filter)
+        let rows: Vec<(String, DateTimeText)> = build_latest_tv_series_query(filter)
             .build_query_as()
             .fetch_all(db.pool())
             .await
-            .map_err(db_err);
+            .map_err(db_err)?;
+        return Ok(rows
+            .into_iter()
+            .map(|(name, newest)| (name, newest.into()))
+            .collect());
     };
     // The grouped statement's `LIMIT`: nothing for a limit below one.
     let limit = filter
@@ -319,12 +325,12 @@ async fn newest_series(
     }
     let mut seen: HashSet<String> = HashSet::new();
     let mut rows = newest_rows
-        .build_query_as::<(String, Option<DateTime<Utc>>)>()
+        .build_query_as::<(String, DateTimeText)>()
         .fetch(db.pool());
     while let Some((name, newest)) = rows.try_next().await.map_err(db_err)? {
         if !seen.contains(&name) {
             seen.insert(name.clone());
-            top.push((name, newest));
+            top.push((name, newest.into()));
             if top.len() >= limit {
                 break;
             }

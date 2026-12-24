@@ -12,9 +12,10 @@
 //!   (`Option<String>` where nullable); callers parse them into
 //!   `Uuid`. (SQLite has no native `Guid`, and sqlx's `Uuid` decoder expects a
 //!   16-byte `BLOB`, so the faithful storage shape here is the `TEXT` string.)
-//! - `TEXT` `DateTime` columns → [`DateTime<Utc>`](chrono::DateTime). Nullable
-//!   ones decode through [`date_time_text::DateTimeText`], which reads the
-//!   stored layout without sqlx's format search and anything else as sqlx does.
+//! - `TEXT` `DateTime` columns → [`DateTime<Utc>`](chrono::DateTime), through
+//!   [`date_time_text::DateTimeText`] where nullable and
+//!   [`date_time_text::NotNullDateTimeText`] elsewhere: sqlx cannot read text as
+//!   a `DateTime` on PostgreSQL.
 //! - `REAL` columns → [`f64`]; `INTEGER` booleans → [`bool`]. The `BaseItems`
 //!   rating and gain columns decode through [`finite_real::FiniteReal`], which
 //!   reads a non-finite value as `None` (Jellyfin 12.3's `FiniteOrNull`).

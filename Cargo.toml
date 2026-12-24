@@ -126,7 +126,8 @@ notify = "8.2"
 
 # ── persistence: sqlx + SQLite (speed-first; see plan) ─────────────
 # SQLite has no network transport, so no TLS; `macros` stays only because it carries `migrate!`.
-sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "chrono", "uuid"] }
+# No `chrono`: a date column is text, read through ferrofin-db's `DateTimeText`.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "uuid"] }
 # Direct handle on the SQLite C API, pinned to the exact version sqlx resolves so
 # cargo unifies them to ONE linked copy — a second copy would mean a second,
 # unconfigured SQLite. For what sqlx has no API for: sqlite3_config() before any

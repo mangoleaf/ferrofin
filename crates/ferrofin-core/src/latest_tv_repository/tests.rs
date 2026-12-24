@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::sql;
 use uuid::Uuid;
 
@@ -421,7 +422,7 @@ async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
                 crate::translate_query::build_newest_series_rows_query(&filter).is_some(),
                 "a capped request over two libraries streams"
             );
-            let grouped: Vec<(String, Option<DateTime<Utc>>)> =
+            let grouped: Vec<(String, DateTimeText)> =
                 crate::translate_query::build_latest_tv_series_query(&filter)
                     .build_query_as()
                     .fetch_all(db.pool())
@@ -430,6 +431,7 @@ async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
             let streamed = super::newest_series(&db, &filter)
                 .await
                 .expect("streamed step 1");
+            let grouped: Vec<_> = grouped.into_iter().map(|(n, d)| (n, d.into())).collect();
             assert_eq!(streamed, grouped, "is_played {is_played:?}, limit {limit}");
             streamed
         }
