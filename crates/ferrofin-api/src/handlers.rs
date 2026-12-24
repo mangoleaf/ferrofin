@@ -2117,9 +2117,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    envelope serializes each frame's DTOs directly, in declaration order, as \
                    WebSocketConnection.SendAsync's SerializeToUtf8Bytes does (property order \
                    compared with MediaBrowser.Model/Dto/SessionInfoDto.cs, \
-                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs)",
+                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs); the size of an inbound \
+                   message (websocket_upgrade), compared on 2026-12-23 (gl-1489) with \
+                   WebSocketConnection.ReceiveAsync, and live against Jellyfin 12.4",
         date: "2026-11-05",
         divergences: &[
+            "An inbound message over 1 MiB (MAX_MESSAGE_BYTES) closes the socket: owner decision \
+             (gl-1489, 2026-12-23). Upstream sets no limit, but never answers a message of \
+             64 KiB or more, nor anything after it on that socket: ReceiveAsync flushes it into \
+             a Pipe that pauses at 64 KiB and is read only at the end of the message. Jellyfin \
+             bug not ported.",
             "Events already queued for a socket are drained and answered with one Sessions or \
              ActivityLogEntry frame, where upstream sends one per forced event: a burst yields \
              fewer frames with the same final state.",
