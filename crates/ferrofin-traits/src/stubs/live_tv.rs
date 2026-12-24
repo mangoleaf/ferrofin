@@ -625,6 +625,10 @@ pub trait LiveTvManager: Send + Sync {
     }
 
     // ---- DVR: recording timers -------------------------------------------
+    //
+    // The implementation raises the timer events itself (`TimerCreated`,
+    // `TimerCancelled` and their series-timer siblings), for a caller of any
+    // method here: a caller pushes none of its own.
 
     /// Lists the scheduled recording timers.
     async fn get_timers(&self) -> Result<Vec<TimerInfoDto>, ServiceError>;

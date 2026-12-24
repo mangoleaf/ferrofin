@@ -7349,12 +7349,12 @@ pub const VERIFIED: &[Verified] = &[
                (LiveTvManager.CancelTimer's GetTimer: none is a 404) → ferrofin-livetv \
                manager.rs cancel_timer → cancel_timer_internal (DefaultLiveTvService.\
                CancelTimerAsync → CancelTimerInternal(id, false, true): Cancelled and manual, \
-               deleted without a SeriesTimerId, else kept; disarm_timer and cancel_recording for \
-               RecordingsManager.CancelRecording) → notify_timer_event TimerCancelled only when \
-               the status was not already Cancelled (statusChanging), to the sessions of the \
-               users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: ferrofin-core \
-               session_manager.rs send_message_to_sessions_with_permission)",
-        date: "2026-11-14",
+               deleted without a SeriesTimerId, else kept; raise_timer_event TimerCancelled only \
+               when the status was not already Cancelled (statusChanging); disarm_timer and \
+               cancel_recording for RecordingsManager.CancelRecording) → relay_timer_events, to \
+               the sessions of the users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: \
+               ferrofin-core session_manager.rs send_message_to_sessions_with_permission)",
+        date: "2026-12-24",
         divergences: &[
             "TimerCancelled carries the timer's own Id, as Ferrofin's TimerCreated does. \
          Upstream's default service relays its external id for both \

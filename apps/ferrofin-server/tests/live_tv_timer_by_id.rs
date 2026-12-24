@@ -47,6 +47,8 @@ struct Fixture {
     token: String,
     socket: ClientSocket,
     addr: std::net::SocketAddr,
+    /// The day the guide airs on: tomorrow, as of the start of the test.
+    guide_day: String,
 }
 
 /// Boots the composition root with a passwordless administrator, signs them in
@@ -103,6 +105,9 @@ async fn fixture() -> Fixture {
         token,
         socket,
         addr,
+        guide_day: (chrono::Utc::now() + chrono::Duration::days(1))
+            .format("%Y%m%d")
+            .to_string(),
     }
 }
 
@@ -312,28 +317,13 @@ impl Fixture {
     /// `one show` on it tomorrow (an episode, with an icon), refreshes the
     /// guide, and returns the channel's and the programme's ids.
     async fn guide(&self) -> (String, String) {
-        let day = (chrono::Utc::now() + chrono::Duration::days(1))
-            .format("%Y%m%d")
-            .to_string();
         let playlist = self.temp.path().join("playlist.m3u");
-        let guide = self.temp.path().join("guide.xml");
         std::fs::write(
             &playlist,
             "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\" tvg-chno=\"1\" \
              tvg-logo=\"http://art.invalid/logo.png\",one\nhttp://tuner.invalid/one\n",
         )
         .expect("playlist");
-        std::fs::write(
-            &guide,
-            format!(
-                "<tv><channel id=\"one\"><display-name>one</display-name></channel>\
-                 <programme start=\"{day}060000 +0000\" stop=\"{day}070000 +0000\" \
-                 channel=\"one\"><title>one show</title>\
-                 <episode-num system=\"xmltv_ns\">0.1.</episode-num>\
-                 <icon src=\"http://art.invalid/show.png\"/></programme></tv>"
-            ),
-        )
-        .expect("guide");
         let (status, body) = self
             .call(
                 "POST",
@@ -342,12 +332,47 @@ impl Fixture {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        self.save_listings(&[(6, 1)]).await;
+        let id = |page: Value| page["Items"][0]["Id"].as_str().expect("an id").to_owned();
+        (
+            id(self.get("/LiveTv/Channels").await),
+            id(self.get("/LiveTv/Programs").await),
+        )
+    }
+
+    /// Lists `one show` on channel `one` tomorrow at each `(hour, episode)` of
+    /// `airings`, saves the listings provider (the one configured, if any) and
+    /// waits for the guide refresh that queues.
+    async fn save_listings(&self, airings: &[(u8, u8)]) {
+        let day = &self.guide_day;
+        let programmes = airings
+            .iter()
+            .map(|(hour, episode)| {
+                format!(
+                    "<programme start=\"{day}{hour:02}0000 +0000\" stop=\"{day}{hour:02}5900 +0000\" \
+                     channel=\"one\"><title>one show</title>\
+                     <episode-num system=\"xmltv_ns\">0.{episode}.</episode-num>\
+                     <icon src=\"http://art.invalid/show.png\"/></programme>"
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let guide = self.temp.path().join("guide.xml");
+        std::fs::write(
+            &guide,
+            format!(
+                "<tv><channel id=\"one\"><display-name>one</display-name></channel>{programmes}</tv>"
+            ),
+        )
+        .expect("guide");
+        let configured = self.get("/System/Configuration/livetv").await;
         let since = chrono::Utc::now();
         let (status, body) = self
             .call(
                 "POST",
                 "/LiveTv/ListingProviders",
                 Some(json!({
+                    "Id": configured["ListingProviders"][0]["Id"],
                     "Type": "xmltv",
                     "Path": guide.to_string_lossy(),
                     "EnableAllTuners": true,
@@ -355,15 +380,10 @@ impl Fixture {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // Each save queued the "Refresh Guide" task, and the second stopped the
-        // first's run: the guide is whole once the run that started after it has
-        // completed.
+        // Every configuration save queues the "Refresh Guide" task, and a later
+        // one stops an earlier one's run: the guide is whole once the run that
+        // started after this save has completed.
         guide_refresh::guide_refreshed_since(self.wired.state.tasks.as_ref(), since).await;
-        let id = |page: Value| page["Items"][0]["Id"].as_str().expect("an id").to_owned();
-        (
-            id(self.get("/LiveTv/Channels").await),
-            id(self.get("/LiveTv/Programs").await),
-        )
     }
 
     /// Stores a library series named `name` with a Thumb, a Backdrop and a
@@ -552,11 +572,11 @@ async fn the_defaults_without_a_programme_carry_no_artwork() {
     }
 }
 
-/// The `MessageType` of each frame `socket` receives, up to and including the
-/// first of type `last` (10 s cap).
-async fn message_types_until(socket: &mut ClientSocket, last: &str) -> Vec<String> {
+/// Each frame `socket` receives, up to and including the first of type `last`
+/// (10 s cap).
+async fn frames_until(socket: &mut ClientSocket, last: &str) -> Vec<Value> {
     use futures_util::StreamExt as _;
-    let mut types = Vec::new();
+    let mut frames = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let frame = socket
@@ -568,17 +588,25 @@ async fn message_types_until(socket: &mut ClientSocket, last: &str) -> Vec<Strin
             let Ok(json) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
-            let message_type = json["MessageType"].as_str().unwrap_or_default().to_owned();
-            let done = message_type == last;
-            types.push(message_type);
+            let done = json["MessageType"] == last;
+            frames.push(json);
             if done {
                 return;
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no {last} in time: {types:?}"));
-    types
+    .unwrap_or_else(|_| panic!("no {last} in time: {frames:?}"));
+    frames
+}
+
+/// The `MessageType` of each frame of [`frames_until`].
+async fn message_types_until(socket: &mut ClientSocket, last: &str) -> Vec<String> {
+    frames_until(socket, last)
+        .await
+        .iter()
+        .map(|frame| frame["MessageType"].as_str().unwrap_or_default().to_owned())
+        .collect()
 }
 
 impl Fixture {
@@ -674,4 +702,89 @@ async fn timer_pushes_reach_only_the_users_with_live_tv_access() {
     f.save_policy(&viewer_id, &policy).await;
     let heard = message_types_until(&mut viewer, "UserUpdated").await;
     assert!(!heard.iter().any(|t| t.contains("Timer")), "{heard:?}");
+}
+
+/// The pushes follow `DefaultLiveTvService`'s own events (gl-1806):
+/// `TimerCreated` for each timer a series timer adds, on creation and on a
+/// guide refresh, a duplicate showing it adds as cancelled included;
+/// `TimerCancelled` for each timer whose cancel changes its status, the guide
+/// sweep's and a series cancel's included; and nothing for a cancelled timer
+/// recorded again, which `CreateTimer` revives without an event.
+#[tokio::test]
+async fn a_series_timer_pushes_each_timer_it_adds_and_cancels() {
+    let mut f = fixture().await;
+    let (_, program) = f.guide().await;
+    // A timer no guide programme backs: the next refresh drops it, unpushed.
+    let by_hand = f.create(json!({ "Name": "by hand" })).await;
+    let defaults = f
+        .get(&format!("/LiveTv/Timers/Defaults?programId={program}"))
+        .await;
+    let (status, body) = f.call("POST", "/LiveTv/SeriesTimers", Some(defaults)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let series = f.get("/LiveTv/SeriesTimers").await["Items"][0]["Id"].clone();
+
+    // The refresh brings a second episode, twice: the later showing is added
+    // as a cancelled timer.
+    f.save_listings(&[(6, 1), (8, 2), (10, 2)]).await;
+    let timers = f.get("/LiveTv/Timers").await["Items"].clone();
+    let timer = |at: usize| {
+        let timer = &timers[at];
+        (timer["Id"].clone(), timer["ProgramId"].clone())
+    };
+    let (first, second, duplicate) = (timer(0), timer(1), timer(2));
+    assert_eq!(first.1, program.as_str());
+    assert_eq!(timers[1]["Status"], "New", "{timers}");
+    assert_eq!(timers[2]["Status"], "Cancelled", "{timers}");
+
+    // The next one drops it: the sweep cancels the pending timer, and leaves
+    // the one already cancelled alone.
+    f.save_listings(&[(6, 1)]).await;
+
+    // The remaining timer cancelled by hand, recorded again, then cancelled
+    // with its series timer, whose own update adds no timer and pushes nothing.
+    let uri = format!("/LiveTv/Timers/{}", first.0.as_str().expect("an id"));
+    let (status, body) = f.call("DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = f
+        .call(
+            "POST",
+            "/LiveTv/Timers",
+            Some(json!({ "ProgramId": program })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(f.get(&uri).await["Status"], "New", "the timer is revived");
+    let uri = format!("/LiveTv/SeriesTimers/{}", series.as_str().expect("an id"));
+    let (status, body) = f.call("POST", &uri, Some(f.get(&uri).await)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = f.call("DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let pushed: Vec<(String, Value)> = frames_until(&mut f.socket, "SeriesTimerCancelled")
+        .await
+        .into_iter()
+        .filter_map(|frame| {
+            let message_type = frame["MessageType"].as_str()?.to_owned();
+            message_type
+                .contains("Timer")
+                .then(|| (message_type, frame["Data"].clone()))
+        })
+        .collect();
+    let created = |(id, program): &(Value, Value)| json!({ "Id": id, "ProgramId": program });
+    let expected = [
+        ("TimerCreated", json!({ "Id": by_hand })),
+        ("TimerCreated", created(&first)),
+        (
+            "SeriesTimerCreated",
+            json!({ "Id": series, "ProgramId": program }),
+        ),
+        ("TimerCreated", created(&second)),
+        ("TimerCreated", created(&duplicate)),
+        ("TimerCancelled", json!({ "Id": second.0 })),
+        ("TimerCancelled", json!({ "Id": first.0 })),
+        ("TimerCancelled", json!({ "Id": first.0 })),
+        ("SeriesTimerCancelled", json!({ "Id": series })),
+    ]
+    .map(|(message_type, data)| (message_type.to_owned(), data));
+    assert_eq!(pushed, expected);
 }
