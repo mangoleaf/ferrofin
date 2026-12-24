@@ -170,6 +170,10 @@ pub struct FerrofinLibraryManager {
     /// covers the item ([`LibraryManager::queue_item_refresh`]). Set by the
     /// composition root; `None` (unit tests) refuses such a refresh.
     providers: Option<Arc<dyn ferrofin_traits::providers::ProviderManager>>,
+    /// The files Live TV is writing right now
+    /// ([`FerrofinLibraryManager::with_recording_paths`]); `None` (unit tests)
+    /// has none.
+    recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
 }
 
 /// `Folder.QueryRecursive`'s post-filter gate (v12.2 Folder.cs:1008-1014): a
@@ -1270,6 +1274,7 @@ impl FerrofinLibraryManager {
             item_data: None,
             item_values_write_chunk: DEFAULT_ITEM_VALUES_WRITE_CHUNK as usize,
             providers: None,
+            recording_paths: None,
         }
     }
 
@@ -1754,6 +1759,17 @@ impl FerrofinLibraryManager {
         self
     }
 
+    /// Reads the files Live TV is writing right now: deleting a video leaves
+    /// its folder in place while one of them is inside it.
+    #[must_use]
+    pub fn with_recording_paths(
+        mut self,
+        read: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.recording_paths = Some(read);
+        self
+    }
+
     /// Attaches the metadata-folder and extracted-data cleanup every delete
     /// runs before the rows go, the one the scanner's removals share.
     #[must_use]
@@ -2093,7 +2109,8 @@ impl FerrofinLibraryManager {
     /// item's `GetDeletePaths`, in order, through `DeleteItemPath`. A
     /// channel item's media is its channel's (`options.DeleteFileLocation =
     /// false`, `:425-440`), and an item with no path or a streamed one has
-    /// nothing to delete.
+    /// nothing to delete. A video's folder stays while a recording is written
+    /// in it ([`Self::with_recording_paths`]).
     ///
     /// # Errors
     ///
@@ -2119,9 +2136,10 @@ impl FerrofinLibraryManager {
             return Ok(());
         }
         let (_, protected) = self.delete_guard().await?;
-        let row = row.clone();
+        let recording_paths = self.recording_paths.clone();
+        let mut row = row.clone();
         tokio::task::spawn_blocking(move || {
-            let paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
+            let mut paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
             // A delete never removes a protected folder — a video wrongly
             // stored as not mixed at a library's root would name the
             // library's own folder.
@@ -2136,6 +2154,23 @@ impl FerrofinLibraryManager {
                         target.path.display()
                     ),
                 ));
+            }
+            let recordings = recording_paths.map_or_default(|read| read());
+            // ACCEPTED DIVERGENCE (owner decision 2026-12-23, gl-1693): while
+            // Live TV records into the folder a video would take with it, the
+            // video goes as one in a mixed folder does, its own file and
+            // sidecars alone. Upstream removes the folder, recording and all.
+            if let Some(recording) =
+                crate::item_deletion::recording_beside(&paths, &path, &recordings)
+            {
+                tracing::info!(
+                    item_id = %id,
+                    path,
+                    recording,
+                    "a recording is in progress in this item's folder; deleting only the item's own files"
+                );
+                row.is_in_mixed_folder = true;
+                paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
             }
             crate::item_deletion::delete_item_paths(&paths)
         })
@@ -2333,7 +2368,8 @@ impl FerrofinLibraryManager {
     /// Promotion comes before any file is deleted, as upstream: deleting a
     /// primary not in a mixed folder then removes its whole folder — the
     /// promoted version's file included — and the next scan removes that
-    /// row, its file gone.
+    /// row, its file gone. (Not while a recording is written in that folder:
+    /// the folder stays, and the promoted version with it.)
     ///
     /// One divergence: upstream counts a version as gone when
     /// `FileExists(Path)` is false, which is also the case for a DVD or
