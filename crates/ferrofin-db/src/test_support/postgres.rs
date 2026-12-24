@@ -6,7 +6,7 @@
 //! docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
 //!     -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300
 //! FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
-//!     cargo nextest run -p ferrofin-db -E 'binary(/^postgres/)'
+//!     scripts/postgres-tests.sh
 //! ```
 //!
 //! Of the URL only the host, the port, the login (written plainly, not
@@ -16,10 +16,11 @@
 //!
 //! With the variable set, [`test_db`](super::test_db) opens a PostgreSQL
 //! database too, so a test that uses it fails until every statement it runs is
-//! ported: hence the filter above.
+//! ported: hence the script, which runs only the tests below.
 //!
-//! A test that is about PostgreSQL asks for [`TestServer::from_env`], returns
-//! early on `None`, and creates what it needs:
+//! A test that needs a server lives in a test binary named `postgres*` or in a
+//! module named `postgres`, where the script finds it. It asks for
+//! [`TestServer::from_env`], returns early on `None`, and creates what it needs:
 //!
 //! ```ignore
 //! let Some(server) = TestServer::from_env() else { return };
