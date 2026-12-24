@@ -19,6 +19,7 @@ use crate::encoding_helper::helper::segment_file_extension;
 
 use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
+use super::held_live_stream::HeldLiveStream;
 use super::limits::{StartFfmpegError, TranscodeLimits, TranscodeRefused};
 use super::segment_transcoder::{SegmentTranscoder, SpawnRequest, TranscodeChild};
 
@@ -92,6 +93,10 @@ pub struct StartFfMpegRequest<'a> {
     /// by it, and only this user's idle jobs from the same device (the state's
     /// `DeviceId`) are evicted for this job.
     pub user_id: Option<uuid::Uuid>,
+    /// The live stream opened for this start, which the job holds until its
+    /// ffmpeg exits. `None` when the request named the stream it reads, which
+    /// the session layer releases, or reads none.
+    pub live_stream: Option<HeldLiveStream>,
 }
 
 /// Records the current job's startup metadata and returns its display label.
@@ -741,9 +746,20 @@ struct RegisteredJob {
     /// ([`TranscodeManagerImpl::supersede`]): it stays as the owner of the
     /// files it wrote.
     superseded: bool,
+    /// The live stream opened for this job, held from its registration until
+    /// its ffmpeg exits (`OnFfMpegProcessExited`'s `state.Dispose()`).
+    live_stream: Option<HeldLiveStream>,
 }
 
 impl RegisteredJob {
+    /// Lets go of the live stream opened for this job, and of the source that
+    /// reads it: a later request must not read a stream nobody holds for it.
+    fn take_live_stream(&mut self) -> Option<HeldLiveStream> {
+        let held = self.live_stream.take()?;
+        self.handle.media_source = None;
+        Some(held)
+    }
+
     fn ping_timeout_for(job_type: TranscodingJobType) -> i64 {
         match job_type {
             TranscodingJobType::Progressive => PROGRESSIVE_PING_TIMEOUT_MS,
@@ -1033,7 +1049,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         Some(std::sync::Arc::new(observer))
     }
 
-    /// Pumps stderr statistics and runs due five-second throttle timers.
+    /// Pumps stderr statistics, runs due five-second throttle timers, and lets
+    /// go of the live streams whose ffmpeg has exited.
     ///
     /// Configuration read failures are logged and resume a paused encoder; they
     /// cannot leave playback stalled behind an unreadable settings document.
@@ -1046,6 +1063,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ///
     /// Panics if the registry mutex has been poisoned.
     pub async fn update_transcoding_jobs(&self) {
+        self.release_finished_live_streams();
         self.update_transcoding_jobs_with_options(None).await;
     }
 
@@ -1159,6 +1177,36 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
     }
 
+    /// Lets go of the live streams of the jobs whose ffmpeg has exited, which
+    /// can stay registered until a stop or their ping timeout.
+    fn release_finished_live_streams(&self) {
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        for job in jobs.iter_mut() {
+            let running = job.running.as_ref();
+            if running.is_some_and(|running| running.child.has_exited()) {
+                // The last hold closes on a task of its own.
+                drop(job.take_live_stream());
+            }
+        }
+    }
+
+    /// The hold a job that is `wanted` has on the live stream opened for it,
+    /// for a start that reads the same stream to take along.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn held_live_stream(
+        &self,
+        wanted: impl Fn(&TranscodingJobHandle) -> bool,
+    ) -> Option<HeldLiveStream> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter()
+            .filter(|job| wanted(&job.handle))
+            .find_map(|job| job.live_stream.clone())
+    }
+
     /// Runs the progress pump and due throttle timers until the manager drops.
     ///
     /// A weak reference prevents this composition task from retaining all jobs
@@ -1211,6 +1259,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             user_id: handle.user_id,
             encodes: false,
             superseded: false,
+            live_stream: None,
         };
         self.jobs.lock().expect("jobs lock poisoned").push(job);
         handle
@@ -1233,6 +1282,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         &self,
         handle: &TranscodingJobHandle,
         encodes: bool,
+        live_stream: Option<HeldLiveStream>,
     ) -> Result<(Option<RegisteredJob>, Vec<RegisteredJob>), TranscodeRefused> {
         let user = handle.user_id;
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
@@ -1268,6 +1318,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             user_id: user,
             encodes,
             superseded: false,
+            live_stream,
         });
         Ok((evicted, replaced))
     }
@@ -1351,14 +1402,17 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             env,
             hardware_acceleration_type,
             user_id,
+            live_stream,
         } = request;
 
+        let named = &state.base_request.live_stream_id;
         let handle = TranscodingJobHandle {
             play_session_id: state.play_session_id.clone(),
             path: output_path.to_string_lossy().into_owned(),
             job_type: state.transcoding_type,
             device_id: state.device_id.clone(),
-            live_stream_id: state.base_request.live_stream_id.clone(),
+            // Not one opened for this job, which it closes itself.
+            live_stream_id: named.clone().filter(|_| live_stream.is_none()),
             media_source: Some(std::sync::Arc::new(state.media_source.clone())),
             user_id,
         };
@@ -1373,7 +1427,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // a count that stays: a start cancelled by a client disconnect drops
         // it, so its job is still reaped.
         let (evicted, mut replaced) =
-            self.register_job_for_user(&handle, state.encodes_any_stream())?;
+            self.register_job_for_user(&handle, state.encodes_any_stream(), live_stream)?;
         let _startup = TranscodeRequestGuard {
             manager: self,
             handle: handle.clone(),
@@ -1834,7 +1888,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// yet, its start still in flight, is removed instead, files kept, as
     /// [`Self::kill_and_remove`] does.
     ///
-    /// Returns once ffmpeg has exited.
+    /// Returns once ffmpeg has exited, and the live stream opened for the job
+    /// is let go: it closes, unless the start that follows holds it too.
     ///
     /// # Panics
     ///
@@ -1858,11 +1913,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     Some((
                         std::sync::Arc::clone(&running.child),
                         std::sync::Arc::clone(&running.controller),
+                        job.take_live_stream(),
                         job.display.clone(),
                     ))
                 })
         };
-        let Some((child, controller, playing_label)) = process else {
+        let Some((child, controller, live_stream, playing_label)) = process else {
             self.kill_and_remove(handle, false, false).await;
             return;
         };
@@ -1874,6 +1930,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             "transcode job superseded by a later start; its files stay until a stop or its idle timeout"
         );
         Self::stop_process(handle, &child, &controller).await;
+        if let Some(live_stream) = live_stream {
+            live_stream.release().await;
+        }
     }
 
     /// Stops `child`: its timer under the same lock as control writes,
@@ -1921,19 +1980,26 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         files: PartialFiles,
         close_live_stream: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let (display, running) = {
+        let (display, running, live_stream) = {
             let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
             let idx = jobs.iter().position(|j| {
                 j.handle.job_type == handle.job_type
                     && j.handle.path.eq_ignore_ascii_case(&handle.path)
             });
             match idx.map(|i| jobs.remove(i)) {
-                Some(job) => (job.display, job.running),
-                None => (String::new(), None),
+                Some(job) => (job.display, job.running, job.live_stream),
+                None => (String::new(), None, None),
             }
         };
-        self.tear_down(handle, &display, running, files, close_live_stream)
-            .await
+        self.tear_down(
+            handle,
+            &display,
+            running,
+            live_stream,
+            files,
+            close_live_stream,
+        )
+        .await
     }
 
     /// Kills an idle job taken out of the registry to admit `next`, another of
@@ -1946,6 +2012,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             handle,
             display: playing_label,
             running,
+            live_stream,
             ..
         } = job;
         tracing::info!(
@@ -1963,6 +2030,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             &handle,
             &playing_label,
             running,
+            live_stream,
             PartialFiles::DeleteDetached("api"),
             !same_live_stream,
         )
@@ -1973,6 +2041,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// deletion and, unless `files` keeps it, its partial output. Returns the
     /// task deleting that output when it is detached.
     ///
+    /// Its `live_stream`, opened for the job, is let go once the process is
+    /// stopped, whatever `close_live_stream` says: that one is about the stream
+    /// the client named, which the session layer releases.
+    ///
     /// A panic while stopping the process is logged and the file and session
     /// steps still run, as upstream's `KillTranscodingJob` goes on past a
     /// failed `Stop`: no later sweep or kill would reach this job again.
@@ -1981,6 +2053,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         handle: &TranscodingJobHandle,
         playing_label: &str,
         running: Option<RunningJob>,
+        live_stream: Option<HeldLiveStream>,
         files: PartialFiles,
         close_live_stream: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
@@ -1996,6 +2069,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 "transcode job killed"
             );
             Self::stop_process(handle, &running.child, &running.controller).await;
+            if let Some(live_stream) = live_stream {
+                live_stream.release().await;
+            }
             if delete_files {
                 let stem = running
                     .playlist_path
@@ -2026,6 +2102,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     deletion.await;
                 }
             }
+        } else if let Some(live_stream) = live_stream {
+            // Its start was still in flight.
+            live_stream.release().await;
         }
         self.reporter
             .on_job_killed(handle, delete_files, close_live_stream)
@@ -2161,6 +2240,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 &job.handle,
                 &job.display,
                 job.running,
+                job.live_stream,
                 PartialFiles::Delete,
                 true,
             )
@@ -3037,8 +3117,8 @@ mod start_ffmpeg_tests {
     use crate::transcoding::segment_transcoder::{FakeScript, FakeSegmentTranscoder};
 
     use super::{
-        FileCleaner, FsFileCleaner, HLS_PING_TIMEOUT_MS, NoopSessionReporter, PartialFilesError,
-        StartFfMpegRequest, TranscodeManagerImpl, ffmpeg_log_file_name,
+        FileCleaner, FsFileCleaner, HLS_PING_TIMEOUT_MS, HeldLiveStream, NoopSessionReporter,
+        PartialFilesError, StartFfMpegRequest, TranscodeManagerImpl, ffmpeg_log_file_name,
     };
 
     /// Builds a `StartFfMpegRequest` for `state`/`output_path` with `args`,
@@ -3060,6 +3140,7 @@ mod start_ffmpeg_tests {
                 .map_or_default(std::path::Path::to_path_buf),
             working_dir: None,
             user_id: None,
+            live_stream: None,
         }
     }
 
@@ -4068,6 +4149,161 @@ mod start_ffmpeg_tests {
         );
     }
 
+    /// How a job that opened its own live stream ends.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        FfmpegExits,
+        Stopped,
+        ClientSilent,
+        Superseded,
+        ReplacedOnItsOutput,
+        ServerStops,
+    }
+
+    /// However a job ends, the live stream opened for it closes then, once,
+    /// and not while its ffmpeg runs. The session layer is never asked to: it
+    /// would release another viewer of the channel, or nothing.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_live_stream_opened_for_a_job_closes_when_its_ffmpeg_ends(
+        #[values(
+            End::FfmpegExits,
+            End::Stopped,
+            End::ClientSilent,
+            End::Superseded,
+            End::ReplacedOnItsOutput,
+            End::ServerStops
+        )]
+        end: End,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&closed);
+        let live_stream = HeldLiveStream::new("live".to_owned(), async move {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let fake = |exits_immediately| {
+            FakeSegmentTranscoder::new(FakeScript {
+                segment_files: vec!["a0.ts".to_owned()],
+                extra_files: vec!["a.m3u8".to_owned()],
+                exits_immediately,
+                ..FakeScript::default()
+            })
+        };
+        let playlist = tmp.path().join("a.m3u8");
+        let mut st = state(&playlist, Some(&playlist));
+        st.media_source.live_stream_id = Some("live".to_owned());
+        let request = StartFfMpegRequest {
+            live_stream: Some(live_stream),
+            ..ffmpeg_req(&st, &playlist, vec![])
+        };
+        let job = m
+            .start_ffmpeg(
+                &fake(matches!(end, End::FfmpegExits | End::ReplacedOnItsOutput)),
+                request,
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.live_stream_id, None, "the session layer's to release");
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        match end {
+            End::FfmpegExits => {}
+            End::Stopped => m.stop_transcoding_jobs("dev", Some("sess")).await,
+            End::ClientSilent => {
+                m.update_transcoding_jobs().await;
+                assert_eq!(closed.load(Ordering::SeqCst), 0, "ffmpeg still runs");
+                for job in m.jobs.lock().unwrap().iter_mut() {
+                    job.ping_timeout_ms = -1;
+                }
+                assert_eq!(m.reap_idle_jobs().await.len(), 1);
+            }
+            End::Superseded => m.supersede(&job).await,
+            End::ReplacedOnItsOutput => {
+                m.start_ffmpeg(&fake(false), ffmpeg_req(&st, &playlist, vec![]))
+                    .await
+                    .unwrap();
+            }
+            End::ServerStops => m.shutdown().await,
+        }
+        // An exit is noticed by the progress pump, every half second. A job
+        // replaced on its output, exited but not yet noticed, drops its hold,
+        // which closes on a task.
+        for _ in 0..1000 {
+            if end == End::FfmpegExits {
+                m.update_transcoding_jobs().await;
+            }
+            if closed.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        m.shutdown().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1, "closed twice");
+    }
+
+    /// The hold and the source that reads it go together: both are there from
+    /// the job's registration, for another start of its play session, and
+    /// neither once its ffmpeg has exited.
+    #[rstest::rstest]
+    #[case::killed_while_starting(true)]
+    #[case::ffmpeg_exits(false)]
+    #[tokio::test]
+    async fn a_jobs_source_is_read_only_while_it_holds_its_live_stream(#[case] starting: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager();
+        let closed = Arc::new(AtomicBool::new(false));
+        let close = Arc::clone(&closed);
+        let hold = HeldLiveStream::new("live".to_owned(), async move {
+            close.store(true, Ordering::SeqCst);
+        });
+        let playlist = tmp.path().join("a.m3u8");
+        let mut st = state(&playlist, Some(&playlist));
+        st.media_source.live_stream_id = Some("live".to_owned());
+        let fake = FakeSegmentTranscoder::new(FakeScript {
+            extra_files: vec!["a.m3u8".to_owned()],
+            exits_immediately: true,
+            ..FakeScript::default()
+        });
+        let request = StartFfMpegRequest {
+            live_stream: Some(hold),
+            ..ffmpeg_req(&st, &playlist, vec![])
+        };
+        let job = m.start_ffmpeg(&fake, request).await.unwrap();
+        if starting {
+            m.jobs.lock().unwrap()[0].running = None;
+        }
+        let source = async || {
+            let job = m.get_transcoding_job_by_session("sess").await.unwrap();
+            job.and_then(|job| job.media_source)
+        };
+        let held = || m.held_live_stream(|job| job.path == playlist.to_string_lossy());
+        assert!(source().await.is_some());
+        assert_eq!(held().unwrap().id(), "live");
+        assert!(m.held_live_stream(|_| false).is_none());
+
+        if starting {
+            m.supersede(&job).await;
+        } else {
+            m.update_transcoding_jobs().await;
+        }
+        assert!(held().is_none());
+        assert_eq!(source().await, None);
+        for _ in 0..1000 {
+            if closed.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the live stream was left open");
+    }
+
     /// `StopEncodingProcess` does not await `KillTranscodingJobs`: the jobs are
     /// stopped and out of the registry when it answers, and their partial files
     /// go after `DeletePartialStreamFiles`' first wait.
@@ -4947,6 +5183,7 @@ pub(super) mod throttle_tests {
                     log_dir: directory.path().join("logs"),
                     working_dir: None,
                     user_id: None,
+                    live_stream: None,
                     env: Vec::new(),
                     hardware_acceleration_type: HardwareAccelerationType::none,
                 },
@@ -5284,6 +5521,7 @@ pub(super) mod throttle_tests {
                     log_dir: directory.path().join("logs"),
                     working_dir: None,
                     user_id: None,
+                    live_stream: None,
                     env: Vec::new(),
                     hardware_acceleration_type: HardwareAccelerationType::none,
                 },
@@ -5344,6 +5582,7 @@ pub(super) mod throttle_tests {
                     log_dir: directory.path().join("logs"),
                     working_dir: None,
                     user_id: None,
+                    live_stream: None,
                     env: Vec::new(),
                     hardware_acceleration_type: HardwareAccelerationType::none,
                 },
@@ -5623,6 +5862,7 @@ pub(super) mod throttle_tests {
                     log_dir: directory.path().join("logs"),
                     working_dir: None,
                     user_id: None,
+                    live_stream: None,
                     env: Vec::new(),
                     hardware_acceleration_type: HardwareAccelerationType::none,
                 },
@@ -5743,6 +5983,7 @@ pub(super) mod throttle_tests {
                     log_dir: directory.path().join("logs"),
                     working_dir: None,
                     user_id: None,
+                    live_stream: None,
                     env: Vec::new(),
                     hardware_acceleration_type: HardwareAccelerationType::none,
                 },
