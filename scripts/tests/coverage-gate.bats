@@ -83,3 +83,25 @@ gated() { awk '{print $4}' "$BATS_TEST_TMPDIR/calls" | sort | paste -sd' '; }
   run "$SCRIPT" bogus
   [ "$status" -eq 2 ]
 }
+
+@test "with a PostgreSQL server ferrofin-db is measured over a run on each database" {
+  # shellcheck disable=SC2016  # expands when the stub runs, not here
+  printf '#!/bin/sh\necho "${FERROFIN_TEST_DATABASE_URL-sqlite} $*" >>"%s/calls"\n[ "$FAIL_STEP" != "$2$FERROFIN_TEST_DATABASE_URL" ]\n' \
+    "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/cargo"
+  FERROFIN_TEST_DATABASE_URL=postgres://here run "$SCRIPT" rest
+  [ "$status" -eq 0 ]
+  mapfile -t calls <"$BATS_TEST_TMPDIR/calls"
+  [ "${#calls[@]}" -eq 5 ]
+  [ "${calls[0]}" = "sqlite llvm-cov clean --profraw-only" ]
+  [ "${calls[1]}" = "sqlite llvm-cov nextest -p ferrofin-db --locked --no-report" ]
+  [ "${calls[2]}" = "postgres://here llvm-cov nextest -p ferrofin-db --locked --no-report -E binary(/^postgres/) | test(/(^|::)postgres::/)" ]
+  [[ "${calls[3]}" == "sqlite llvm-cov report -p ferrofin-db --fail-under-lines 80 "* ]]
+  [[ "${calls[4]}" == "sqlite llvm-cov nextest -p ferrofin-util --locked --fail-under-lines 80 "* ]]
+
+  # Any of the steps fails the crate.
+  for step in clean nextest nextestpostgres://here report; do
+    FAIL_STEP=$step FERROFIN_TEST_DATABASE_URL=postgres://here run "$SCRIPT" rest
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"failed for ferrofin-db"* ]]
+  done
+}

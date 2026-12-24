@@ -1792,7 +1792,9 @@ impl Config {
     /// always applies on a process restart). The test seams that are no
     /// setting (`discovery_bind_addr`, `provider_endpoints`) carry over
     /// without a mention. `web_dir` is served anew each lifetime, so it
-    /// follows the reload, even when it derives from a `data_dir` kept here.
+    /// follows the reload, even when it derives from a `data_dir` kept here. So
+    /// do the `[database]` settings: each lifetime connects anew, and a changed
+    /// password has to apply.
     #[must_use]
     pub fn for_restart(&self, mut next: Config) -> (Config, Vec<&'static str>) {
         let mut kept = Vec::new();
@@ -3271,6 +3273,10 @@ mod tests {
         };
         let reloaded = Config {
             server_name: "renamed".to_owned(),
+            database: DatabaseSettings {
+                password: Some(ferrofin_model::secret::Secret::from("rotated")),
+                ..DatabaseSettings::default()
+            },
             scan_probe_concurrency: Some(3),
             // A bad bucket entry (NaN) on both sides is no change.
             metrics_scan_duration_buckets: Some(vec![f64::NAN, 1.0]),
@@ -3281,6 +3287,7 @@ mod tests {
         let (next, kept) = running.for_restart(reloaded);
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(next.server_name, "renamed");
+        assert_eq!(next.database.password, Some("rotated".into()));
         assert_eq!(next.scan_probe_concurrency, Some(3));
         assert_eq!(next.discovery_bind_addr, None);
         assert_eq!(next.provider_endpoints, ProviderEndpoints::offline());

@@ -1633,7 +1633,7 @@ pub static SETTINGS: &[SettingSpec] = &[
             SettingOption {
                 value: "postgres",
                 label: "PostgreSQL",
-                note: "A server of its own; not available in this build yet",
+                note: "A server of its own, version 17 or later",
             },
         ],
         running: |c| {
@@ -1728,7 +1728,7 @@ pub static SETTINGS: &[SettingSpec] = &[
             SettingOption {
                 value: "require",
                 label: "Require",
-                note: "Always TLS",
+                note: "Always TLS; with a root certificate, as Verify CA",
             },
             SettingOption {
                 value: "verify-ca",
@@ -1751,7 +1751,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         label: "PostgreSQL root certificate",
         kind: SettingKind::Path,
         default: "none",
-        description: "Certificate the PostgreSQL server's is checked against.",
+        description: "Certificate authority to trust for the PostgreSQL server, besides the system's.",
         running: |c| json!(c.database.ssl_root_cert),
         ..DATABASE_ROW
     },

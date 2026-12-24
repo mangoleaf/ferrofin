@@ -9,27 +9,33 @@
 
 use ferrofin_util::finite::finite_or_none;
 use sqlx::error::BoxDynError;
-use sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
-use sqlx::{Decode, Type};
+use sqlx::{Database, Decode, Type};
 
-/// A nullable `REAL` column decoded through [`finite_or_none`]: NULL, NaN and
-/// the infinities read as `None`. Converts into the field's `Option<f64>`.
+/// A nullable `REAL` column (PostgreSQL's `DOUBLE PRECISION`) decoded through
+/// [`finite_or_none`]: NULL, NaN and the infinities read as `None`. Converts
+/// into the field's `Option<f64>`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FiniteReal(Option<f64>);
 
-impl Type<Sqlite> for FiniteReal {
-    fn type_info() -> SqliteTypeInfo {
-        <f64 as Type<Sqlite>>::type_info()
+impl<DB: Database> Type<DB> for FiniteReal
+where
+    f64: Type<DB>,
+{
+    fn type_info() -> DB::TypeInfo {
+        <f64 as Type<DB>>::type_info()
     }
 
-    fn compatible(ty: &SqliteTypeInfo) -> bool {
-        <f64 as Type<Sqlite>>::compatible(ty)
+    fn compatible(ty: &DB::TypeInfo) -> bool {
+        <f64 as Type<DB>>::compatible(ty)
     }
 }
 
-impl<'r> Decode<'r, Sqlite> for FiniteReal {
-    fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
-        <Option<f64> as Decode<'r, Sqlite>>::decode(value).map(|v| Self(finite_or_none(v)))
+impl<'r, DB: Database> Decode<'r, DB> for FiniteReal
+where
+    f64: Decode<'r, DB>,
+{
+    fn decode(value: DB::ValueRef<'r>) -> Result<Self, BoxDynError> {
+        <Option<f64> as Decode<'r, DB>>::decode(value).map(|v| Self(finite_or_none(v)))
     }
 }
 

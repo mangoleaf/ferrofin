@@ -354,7 +354,7 @@ fn a_limit_is_bound_only_where_listed() {
 /// derive that reads a row. (`#[sqlx(…)]`, its attribute, is no path.)
 const SQLX_ANYWHERE: &[&str] = &["Error", "FromRow"];
 
-/// The ways `ferrofin-db` hands out one of sqlx's SQLite handles.
+/// The ways `ferrofin-db` hands out one of sqlx's handles.
 const HANDED_OUT: &[&str] = &[
     "sqlite_pool()",
     "sqlite_writer()",
@@ -362,6 +362,10 @@ const HANDED_OUT: &[&str] = &[
     "Conn::Sqlite",
     "Handle::Sqlite",
     "Row::Sqlite",
+    "Pool::Postgres",
+    "Conn::Postgres",
+    "Handle::Postgres",
+    "Row::Postgres",
 ];
 
 /// The files outside `ferrofin-db` that may reach sqlx's SQLite handles, and why
@@ -432,12 +436,16 @@ fn reaches_sqlite(source: &str) -> Vec<(usize, &str)> {
 }
 
 /// The lines of `source` that begin a transaction with `begin()` on anything but
-/// the reader pool (`db.pool()`), a call chain split over lines included.
+/// the reader pool (`db.pool()`) or a transaction, known by its name, where it is
+/// a savepoint (`tx.begin()`), a call chain split over lines included.
 fn begins_deferred(source: &str) -> Vec<usize> {
     source
         .match_indices(".begin()")
         .map(|(at, _)| &source[..at])
-        .filter(|before| !before.trim_end().ends_with("pool()"))
+        .filter(|before| {
+            let on = before.trim_end();
+            !on.ends_with("pool()") && !on.ends_with(" tx")
+        })
         .filter(|before| {
             let line = before.rsplit('\n').next().unwrap_or_default();
             !line.trim_start().starts_with("//")
@@ -460,6 +468,7 @@ fn write_transactions_take_the_lock_first() {
         ("let mut tx = pool.begin().await?;", true),
         ("let mut tx = db.writer().begin_write().await?;", false),
         ("let mut tx = db.pool().begin().await?;", false),
+        ("let mut savepoint = tx.begin().await?;", false),
         ("// `.begin()` would be deferred", false),
     ] {
         assert_eq!(!begins_deferred(source).is_empty(), deferred, "{source}");
@@ -490,9 +499,9 @@ fn write_transactions_take_the_lock_first() {
         "transactions begun with `begin()`:\n  {}\n\n\
          Rule: a transaction that writes begins with `db.writer().begin_write()`, \
          which holds the write lock from its start. `begin()` is for reads that \
-         must see the same rows, on the reader pool: `db.pool().begin()`. A \
-         transaction nested in an open one is `begin()` too; nothing nests one \
-         yet, so teach `begins_deferred` its receiver.",
+         must see the same rows, on the reader pool: `db.pool().begin()`, where \
+         PostgreSQL refuses a write, and for a savepoint in an open transaction: \
+         `tx.begin()`.",
         violations.join("\n  ")
     );
 }
