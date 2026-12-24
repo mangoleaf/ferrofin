@@ -17,6 +17,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::enums::LinkedChildType;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
@@ -227,7 +228,7 @@ impl Fixture {
             .await,
         );
         let playlist = created["Id"].as_str().expect("playlist id").to_owned();
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId","ChildId","ChildType","SortOrder")
                VALUES (?1,?2,?3,0)"#,
         )
@@ -276,7 +277,7 @@ impl Fixture {
     /// Every stored image path, sorted.
     async fn stored_paths(&self) -> Vec<String> {
         let mut paths: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos""#)
+            sql::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos""#)
                 .fetch_all(self.db.pool())
                 .await
                 .expect("image rows");
@@ -288,13 +289,13 @@ impl Fixture {
     /// version may have stored them.
     async fn set_rows(&self, item: &str, rows: &[(i32, &str)]) {
         let id = guid_to_db(Uuid::parse_str(item).expect("id"));
-        sqlx::query(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
             .bind(&id)
             .execute(self.db.pool())
             .await
             .expect("clear rows");
         for (image_type, path) in rows {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos" ("Id","ItemId","ImageType","Path","Width","Height")
                    VALUES (?1,?2,?3,?4,0,0)"#,
             )
@@ -814,7 +815,7 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
         fixture
             .set_rows(item, &[(PRIMARY, &beside.to_string_lossy())])
             .await;
-        sqlx::query(r#"UPDATE "BaseItemImageInfos" SET "Width"=30,"Height"=10 WHERE "ItemId"=?1"#)
+        sql::query(r#"UPDATE "BaseItemImageInfos" SET "Width"=30,"Height"=10 WHERE "ItemId"=?1"#)
             .bind(&id)
             .execute(fixture.db.pool())
             .await
@@ -847,7 +848,7 @@ async fn a_logo_set_in_the_metadata_editor_reports_its_aspect_ratio() {
     assert_eq!(fixture.aspect_ratio(&channel).await, 2.0);
     // The same with the size unknown, as a row an earlier version saved is.
     let id = guid_to_db(Uuid::parse_str(&channel).expect("id"));
-    sqlx::query(r#"UPDATE "BaseItemImageInfos" SET "Width"=0,"Height"=0 WHERE "ItemId"=?1"#)
+    sql::query(r#"UPDATE "BaseItemImageInfos" SET "Width"=0,"Height"=0 WHERE "ItemId"=?1"#)
         .bind(&id)
         .execute(fixture.db.pool())
         .await

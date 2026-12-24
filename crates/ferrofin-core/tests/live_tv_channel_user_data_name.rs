@@ -8,6 +8,7 @@ use ferrofin_core::{
     FerrofinServerApplicationPaths, FerrofinServerConfigurationManager, FerrofinUserDataManager,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UpdateUserItemDataDto;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 /// Inserts the minimal `Users` row the user-data foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -37,7 +38,7 @@ async fn seed_user(db: &Database, id: Uuid) {
 
 /// Inserts a Live TV channel row named `name`.
 async fn seed_channel(db: &Database, id: Uuid, name: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name")
@@ -76,7 +77,7 @@ async fn set_favourite(
 
 /// `user`'s rows on `channel`: `(CustomDataKey, IsFavorite)`, sorted.
 async fn rows(db: &Database, user: Uuid, channel: Uuid) -> Vec<(String, bool)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "CustomDataKey", "IsFavorite" FROM "UserData"
            WHERE "ItemId" = ?1 AND "UserId" = ?2 ORDER BY "CustomDataKey""#,
     )

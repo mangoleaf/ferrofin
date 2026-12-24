@@ -21,6 +21,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
@@ -319,7 +320,7 @@ async fn an_uploaded_genre_primary_survives_rescans(#[case] adopted: bool) {
         "saved beside the genre, outside its internal metadata folder"
     );
     let stored: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(genre_id))
             .fetch_one(db.pool())
             .await

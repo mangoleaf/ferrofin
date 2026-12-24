@@ -21,6 +21,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_traits::library::VirtualFolderManager;
@@ -91,7 +92,7 @@ impl Library {
 
     /// The id of the season numbered `index`.
     async fn season(&self, index: i64) -> Uuid {
-        let id: String = sqlx::query_scalar(
+        let id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.Season' AND "IndexNumber" = ?1"#,
         )
         .bind(index)

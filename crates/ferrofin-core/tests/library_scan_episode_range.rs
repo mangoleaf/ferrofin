@@ -14,6 +14,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -67,7 +68,7 @@ async fn episode_library(root: &Path, file: &str, nfo: Option<&str>) -> (Library
 
 /// The scanned episode's name, `IndexNumber` and `Data.IndexNumberEnd`.
 async fn episode(db: &Database) -> (String, Option<i64>, Option<i64>) {
-    let (name, index, data): (String, Option<i64>, Option<String>) = sqlx::query_as(
+    let (name, index, data): (String, Option<i64>, Option<String>) = sql::query_as(
         r#"SELECT "Name", "IndexNumber", "Data" FROM "BaseItems" WHERE "Type" LIKE '%.Episode'"#,
     )
     .fetch_one(db.pool())
@@ -116,7 +117,7 @@ async fn a_rescan_clears_a_stored_range_ending_before_the_episode() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (scanner, db) = episode_library(tmp.path(), "Show S01E02.mkv", None).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set(COALESCE("Data", '{}'), '$.IndexNumberEnd', 1)
            WHERE "Type" LIKE '%.Episode'"#,
     )
@@ -191,7 +192,7 @@ async fn replace_all_takes_the_names_range_not_the_stored_or_the_nfos() {
                <episodenumberend>4</episodenumberend></episodedetails>";
     let (scanner, db) = episode_library(tmp.path(), "Show S01E03.mkv", Some(nfo)).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set(COALESCE("Data", '{}'), '$.IndexNumberEnd', 5)
            WHERE "Type" LIKE '%.Episode'"#,
     )

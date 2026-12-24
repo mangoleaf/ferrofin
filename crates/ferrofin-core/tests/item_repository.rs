@@ -15,6 +15,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -197,7 +198,7 @@ async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
     persist.save_items(&rows).await.expect("save");
     // The writer fills missing sort names; reproduce nullable adopted rows
     // explicitly so the regression exercises SQL's NULL ordering too.
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
         .bind(Uuid::from_u128(0xC04).to_string().to_uppercase())
         .bind(type_name(BaseItemKind::Movie))
         .execute(db.writer())
@@ -414,7 +415,7 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
         row.id = row.id.to_uppercase();
     }
     persist.save_items(&rows).await.expect("save");
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
         .bind(Uuid::from_u128(0x2203).to_string().to_uppercase())
         .bind(type_name(BaseItemKind::Audio))
         .execute(db.writer())
@@ -634,7 +635,7 @@ async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
     rows.push(box_set);
     persist.save_items(&rows).await.expect("save");
     for (order, member) in [id(0x23), id(0x24)].into_iter().enumerate() {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?, ?, 0, ?)"#,
         )
@@ -646,7 +647,7 @@ async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
         .expect("box set member");
     }
     // The writer fills a missing key; a guide airing has none.
-    sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" IN (?, ?)"#)
+    sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" IN (?, ?)"#)
         .bind(upper(id(0x29)))
         .bind(upper(id(0x2A)))
         .execute(db.writer())
@@ -1261,7 +1262,7 @@ async fn person_filters_match_each_credited_item_once() {
             .await
             .expect("credit");
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played")
            VALUES (?1,?2,?3,0,1,0,1)"#,
@@ -1281,7 +1282,7 @@ async fn person_filters_match_each_credited_item_once() {
         }])
         .await
         .expect("seed person");
-    let pat: String = sqlx::query_scalar(r#"SELECT "Id" FROM "Peoples" WHERE "Name" = ?1"#)
+    let pat: String = sql::query_scalar(r#"SELECT "Id" FROM "Peoples" WHERE "Name" = ?1"#)
         .bind("Pat Other")
         .fetch_one(db.pool())
         .await
@@ -2137,13 +2138,13 @@ async fn linked_child_ancestor_filter_finds_collections_of_a_library() {
         .await
         .expect("save");
     // The movie descends from the library; the in-library box set links it.
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(movie.to_string().to_uppercase())
         .bind(library.to_string().to_uppercase())
         .execute(db.writer())
         .await
         .expect("ancestor");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
     )
@@ -2200,7 +2201,7 @@ async fn user_data_sorts_order_by_play_state() {
         .expect("save");
     // Seed the user + play state directly (this file's fixtures are raw rows;
     // the column list mirrors test_support::seed_user).
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2218,7 +2219,7 @@ async fn user_data_sorts_order_by_play_state() {
     .expect("seed user");
     // …and the permission `create_user` grants, without which the user can see
     // no library at all.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -2233,7 +2234,7 @@ async fn user_data_sorts_order_by_play_state() {
         (often, 9_i64, "2026-08-10 00:00:00.0000000"),
         (rarely, 1, "2026-01-01 00:00:00.0000000"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","LastPlayedDate",
                 "PlayCount","PlaybackPositionTicks","Played")
@@ -2249,7 +2250,7 @@ async fn user_data_sorts_order_by_play_state() {
         .expect("user data");
     }
 
-    let user: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    let user: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(user_id.to_string().to_uppercase())
         .fetch_one(db.pool())
         .await
@@ -2277,7 +2278,7 @@ async fn user_data_sorts_order_by_play_state() {
     never.id = never.id.to_uppercase();
     never.top_parent_id = Some(library.to_string().to_uppercase());
     persist.save_items(&[maybe, never]).await.expect("save");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played")
            VALUES (?1,?2,?3,0,0,0,0)"#,
@@ -2410,7 +2411,7 @@ async fn paged_user_data_sort_with_total_count_works() {
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let user_id = Uuid::from_u128(0x9);
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2439,14 +2440,14 @@ async fn paged_user_data_sort_with_total_count_works() {
         .save_items(&[lib_row, movie_row])
         .await
         .expect("save");
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(movie.to_string().to_uppercase())
         .bind(library.to_string().to_uppercase())
         .execute(db.writer())
         .await
         .expect("ancestor");
 
-    let user: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    let user: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(user_id.to_string().to_uppercase())
         .fetch_one(db.pool())
         .await
@@ -2800,7 +2801,7 @@ async fn a_created_collection_survives_an_unscoped_user_query() {
         "a collection must not be filed into a media library"
     );
     let container: (Option<String>, Option<String>) =
-        sqlx::query_as(r#"SELECT "Name", "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "Name", "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&parent)
             .fetch_one(db.pool())
             .await
@@ -2820,7 +2821,7 @@ async fn seed_user_who_sees_everything(
     id: Uuid,
 ) -> ferrofin_db::entities::users::UserEntity {
     let key = id.to_string().to_uppercase();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2836,7 +2837,7 @@ async fn seed_user_who_sees_everything(
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -2847,7 +2848,7 @@ async fn seed_user_who_sees_everything(
     .execute(db.writer())
     .await
     .expect("grant library access");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key.clone())
         .fetch_one(db.pool())
         .await
@@ -3056,7 +3057,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
     }];
     let user = seed_user_who_sees_everything(db, Uuid::from_u128(0x83FF)).await;
     let other = Uuid::from_u128(0x83FE).to_string().to_uppercase();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -3103,7 +3104,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
         (2, &user.id, false, "2026-05-10 00:00:00.0000000"),
         (2, &other, true, "2026-06-10 00:00:00.0000000"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","LastPlayedDate",
                 "PlayCount","PlaybackPositionTicks","Played")

@@ -2,11 +2,12 @@
 //!
 //! The assertions read the table, so they live here rather than in the
 //! manager's unit tests: `crates/ferrofin-db/tests/sql_boundary.rs` ratchets the
-//! `sqlx::query` count of every file under `crates/*/src`, and those reads
+//! statement count of every file under `crates/*/src`, and those reads
 //! would have to be raw SQL.
 
 use ferrofin_core::FerrofinDisplayPreferencesManager;
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_traits::configuration::DisplayPreferencesManager;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ async fn test_db() -> Database {
 
 /// Inserts the minimal `Users` row the preferences foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -40,7 +41,7 @@ async fn seed_user(db: &Database, id: Uuid) {
 
 /// The `ItemDisplayPreferences` rows of `user`, as `(ItemId, SortBy)`.
 async fn rows(db: &Database, user: Uuid) -> Vec<(String, String)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "ItemId", "SortBy" FROM "ItemDisplayPreferences"
            WHERE "UserId" = ?1 ORDER BY "Id""#,
     )
@@ -129,7 +130,7 @@ async fn an_item_update_leaves_other_items_alone() {
 #[tokio::test]
 async fn an_empty_guid_row_is_left_alone() {
     let (db, user, mgr) = manager().await;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "ItemDisplayPreferences"
            ("Client", "ItemId", "RememberIndexing", "RememberSorting", "SortBy",
             "SortOrder", "UserId", "ViewType")

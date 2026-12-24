@@ -23,6 +23,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{CollectionTypeOptions, MetadataField};
@@ -328,7 +329,7 @@ impl Library {
 
     /// The season's stored provider ids, sorted.
     async fn season_ids(&self) -> Vec<(String, String)> {
-        let mut ids: Vec<(String, String)> = sqlx::query_as(
+        let mut ids: Vec<(String, String)> = sql::query_as(
             r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" = ?1"#,
         )
         .bind(ferrofin_db::store::guid_to_db(self.season_id))
@@ -363,7 +364,7 @@ impl Library {
 
     /// Sets one column of the season's row.
     async fn set_season(&self, assignment: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"UPDATE "BaseItems" SET {assignment} WHERE "Id" = ?1"#
         )))
         .bind(ferrofin_db::store::guid_to_db(self.season_id))
@@ -723,7 +724,7 @@ async fn a_seasons_locked_overview_stands_under_replace_all() {
     library
         .set_season(r#""Overview" = 'Mine.', "ProductionYear" = 1999"#)
         .await;
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
         .bind(ferrofin_db::enums::metadata_field::to_i32(
             MetadataField::Overview,
         ))
@@ -850,7 +851,7 @@ async fn season_zero_uses_saved_name_and_keeps_name_locks(#[case] flat: bool) {
     // A season with no folder is keyed by its series, number and name
     // (`CreateSeasonAsync`), and keeps that id through a rename.
     library.season_id = if flat {
-        let id: String = sqlx::query_scalar(
+        let id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.Season' AND "IndexNumber" = 0"#,
         )
         .fetch_one(library.db.pool())
@@ -882,7 +883,7 @@ async fn season_zero_uses_saved_name_and_keeps_name_locks(#[case] flat: bool) {
     assert_eq!(library.season().await.name.as_deref(), Some("Extras"));
 
     library.set_season(r#""Name" = 'Mine'"#).await;
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
         .bind(ferrofin_db::enums::metadata_field::to_i32(
             MetadataField::Name,
         ))
@@ -919,7 +920,7 @@ impl Library {
 
     /// Stamps the season as refreshed now: no longer its first refresh.
     async fn stamp_season_refresh(&self) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?1 WHERE "Id" = ?2"#)
             .bind(ferrofin_db::store::datetime_to_db(chrono::Utc::now()))
             .bind(ferrofin_db::store::guid_to_db(self.season_id))
             .execute(self.db.writer())
@@ -929,7 +930,7 @@ impl Library {
 
     /// How many image rows the season has stored.
     async fn season_images(&self) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(self.season_id))
             .fetch_one(self.db.pool())
             .await

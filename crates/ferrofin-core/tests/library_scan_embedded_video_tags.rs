@@ -14,6 +14,7 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::PersonKind;
 use ferrofin_model::dto::{BaseItemPerson, MediaSourceInfo};
@@ -260,7 +261,7 @@ struct Row {
 }
 
 async fn movie(db: &Database) -> Row {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id", "OfficialRating", "Genres", "Studios", "ProductionYear",
                   "PremiereDate", "Overview", "ForcedSortName", "SortName"
            FROM "BaseItems" WHERE "Type" LIKE '%.Movie'"#,
@@ -383,7 +384,7 @@ async fn a_stored_movie_keeps_its_values_and_cast_when_probed_again() {
     let library = library(None, true).await;
     library.scanner.scan_all().await.expect("first scan");
     let id = movie(&library.db).await.id;
-    sqlx::query(r#"UPDATE "BaseItems" SET "Overview" = 'Edited.' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Overview" = 'Edited.' WHERE "Id" = ?1"#)
         .bind(&id)
         .execute(library.db.writer())
         .await

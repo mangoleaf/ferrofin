@@ -15,6 +15,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -56,7 +57,7 @@ async fn names(items: &Arc<dyn ItemRepository>, kind: BaseItemKind) -> Vec<Strin
 /// Inserts a by-name row of `type_name` (parentless, as the item-values step
 /// materializes them), locked or not.
 async fn seed_by_name(db: &Database, id: &str, type_name: &str, name: &str, locked: bool) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "CleanName")
@@ -178,7 +179,7 @@ async fn refresh_stamps(
     kind: BaseItemKind,
     name: &str,
 ) -> (Option<String>, Option<String>) {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "DateLastRefreshed", "DateLastSaved" FROM "BaseItems"
            WHERE "Type" = ?1 AND "Name" = ?2"#,
     )

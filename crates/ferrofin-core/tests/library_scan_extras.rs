@@ -11,6 +11,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -122,7 +123,7 @@ impl Fixture {
     }
 
     async fn row(&self, relative: &str) -> BaseItemEntity {
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.media.join(relative).to_string_lossy().as_ref())
             .fetch_one(self.db.pool())
             .await
@@ -130,7 +131,7 @@ impl Fixture {
     }
 
     async fn ancestors(&self, id: &str) -> Vec<String> {
-        sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+        sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
             .bind(id)
             .fetch_all(self.db.pool())
             .await
@@ -231,27 +232,27 @@ async fn normal_scan_repairs_locked_unchanged_extra_relationships() {
     play(&f.db, &id).await;
     let poster = f.media.join("extra-poster.png");
     std::fs::write(&poster, b"retained image").unwrap();
-    sqlx::query(r#"INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "Path", "ImageType", "Width", "Height") VALUES (?, ?, ?, 0, 100, 150)"#)
+    sql::query(r#"INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "Path", "ImageType", "Width", "Height") VALUES (?, ?, ?, 0, 100, 150)"#)
         .bind(guid_to_db(Uuid::new_v4())).bind(&id).bind(poster.to_string_lossy().as_ref()).execute(f.db.pool()).await.unwrap();
-    sqlx::query(r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES (?, 'Imdb', 'tt12345')"#)
+    sql::query(r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES (?, 'Imdb', 'tt12345')"#)
         .bind(&id).execute(f.db.pool()).await.unwrap();
     f.scanner.scan_all().await.unwrap();
     f.assert_browse(1).await;
     let history: (i64, i64) =
-        sqlx::query_as(r#"SELECT "Played", "PlayCount" FROM "UserData" WHERE "ItemId"=?"#)
+        sql::query_as(r#"SELECT "Played", "PlayCount" FROM "UserData" WHERE "ItemId"=?"#)
             .bind(&id)
             .fetch_one(f.db.pool())
             .await
             .unwrap();
     assert_eq!(history, (1, 1));
     let image: String =
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" WHERE "ItemId"=?"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" WHERE "ItemId"=?"#)
             .bind(&id)
             .fetch_one(f.db.pool())
             .await
             .unwrap();
     assert_eq!(image, poster.to_string_lossy());
-    let provider: String = sqlx::query_scalar(r#"SELECT "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId"=? AND "ProviderId"='Imdb'"#).bind(&id).fetch_one(f.db.pool()).await.unwrap();
+    let provider: String = sql::query_scalar(r#"SELECT "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId"=? AND "ProviderId"='Imdb'"#).bind(&id).fetch_one(f.db.pool()).await.unwrap();
     assert_eq!(provider, "tt12345");
     let repaired = f.row(EXTRA).await;
     assert_eq!(repaired.id, id);
@@ -278,7 +279,7 @@ async fn scan_ignores_resource_forks_and_dot_samples_but_keeps_owned_suffix_samp
     ])
     .await;
     f.scanner.scan_all().await.unwrap();
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = sql::query_scalar(
         // Every row has a `MediaType`; a media item's is not `Unknown`.
         r#"SELECT "Path" FROM "BaseItems" WHERE "MediaType" <> 'Unknown' ORDER BY "Path""#,
     )
@@ -846,7 +847,7 @@ async fn exclusions_are_not_pruned_after_failed_listing_missing_mount_or_cancell
     assert!(f.has(&id).await);
     let folder = f.media.join("Heat (1995)").to_string_lossy().into_owned();
     let folders = || async {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             "SELECT COUNT(*) FROM BaseItems WHERE Path = ?1 AND Type LIKE '%.Folder'",
         )
         .bind(&folder)
@@ -867,7 +868,7 @@ async fn exclusions_are_not_pruned_after_failed_listing_missing_mount_or_cancell
 
 async fn play(db: &Database, item: &str) {
     let user = "0000000A-0000-0000-0000-00000000000A";
-    sqlx::query(
+    sql::query(
         r#"INSERT OR IGNORE INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -883,7 +884,7 @@ async fn play(db: &Database, item: &str) {
     .execute(db.writer())
     .await
     .expect("user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -934,7 +935,7 @@ async fn plain_space_samples_follow_multi_item_resolution() {
                 .extra_type
                 .is_none()
         );
-        let mixed_sample: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path = ?")
+        let mixed_sample: i64 = sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path = ?")
             .bind(
                 f.media
                     .join("Mixed/Bonus sample.mkv")
@@ -1024,13 +1025,13 @@ async fn series_and_season_extras_are_owned_and_legacy_episodes_are_repaired() {
         let episode = f.row("Show/Season 01/Show S01E01.mkv").await;
         assert_eq!(episode.parent_id.as_ref(), Some(&season.id));
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Type LIKE '%.Episode'")
+            sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Type LIKE '%.Episode'")
                 .fetch_one(f.db.pool())
                 .await
                 .unwrap();
         assert_eq!(count, 1);
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%ignored.mkv'")
+            sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%ignored.mkv'")
                 .fetch_one(f.db.pool())
                 .await
                 .unwrap();
@@ -1113,7 +1114,7 @@ async fn series_and_season_extras_are_owned_and_legacy_episodes_are_repaired() {
         assert!(repaired.series_presentation_unique_key.is_none());
         assert_eq!(repaired.index_number, Some(42)); // locked user metadata
         let history: (i64, i64) =
-            sqlx::query_as("SELECT Played, PlayCount FROM UserData WHERE ItemId=?")
+            sql::query_as("SELECT Played, PlayCount FROM UserData WHERE ItemId=?")
                 .bind(&planned_id)
                 .fetch_one(f.db.pool())
                 .await
@@ -1183,7 +1184,7 @@ async fn musicvideo_library_owns_extras_and_moves_an_older_movie_row() {
     f.assert_browse(1).await;
     assert_eq!(f.scanner.scan_all().await.unwrap().removed, 0);
     assert_eq!(f.row(main).await.id, derived);
-    let history: Vec<(String, i64)> = sqlx::query_as("SELECT ItemId, PlayCount FROM UserData")
+    let history: Vec<(String, i64)> = sql::query_as("SELECT ItemId, PlayCount FROM UserData")
         .fetch_all(f.db.pool())
         .await
         .unwrap();
@@ -1210,7 +1211,7 @@ async fn tv_extras_match_the_owner_after_media_specific_rule_selection() {
         "Show/Extras/theme.mp3",
         "Show/theme-music/unrelated-trailer.mkv",
     ] {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path=?")
+        let count: i64 = sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path=?")
             .bind(f.media.join(rejected).to_str().unwrap())
             .fetch_one(f.db.pool())
             .await
@@ -1317,7 +1318,7 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         (later, both, "2024-01-01 00:00:00", 2),
         (older, only, "2021-01-01 00:00:00", 4),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT OR REPLACE INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
                "IsFavorite", "LastPlayedDate", "PlayCount", "PlaybackPositionTicks", "Played")
                VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, 1)"#,
@@ -1338,12 +1339,11 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         assert!(f.repo.retrieve_item(gone).await.unwrap().is_none());
     }
     let id = Uuid::parse_str(&derived).unwrap();
-    let mut kept: Vec<(String, String, String, i64)> = sqlx::query_as(
-        r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#,
-    )
-    .fetch_all(f.db.pool())
-    .await
-    .unwrap();
+    let mut kept: Vec<(String, String, String, i64)> =
+        sql::query_as(r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#)
+            .fetch_all(f.db.pool())
+            .await
+            .unwrap();
     kept.sort();
     let mut expected = vec![
         (derived.clone(), guid_to_db(both), id.to_string(), 2),
@@ -1436,7 +1436,7 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
     let other = store_duplicate(&f, theme, BaseItemKind::Audio).await;
     let playlist = link_in_playlist(&f, other).await;
     // A fold re-points the other row's playlist entry: make that fail.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"CREATE TRIGGER "fail_fold" BEFORE UPDATE ON "LinkedChildren"
            WHEN OLD."ChildId" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
         guid_to_db(other)
@@ -1452,7 +1452,7 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
             "an unfolded row is not pruned"
         );
     }
-    sqlx::query(r#"DROP TRIGGER "fail_fold""#)
+    sql::query(r#"DROP TRIGGER "fail_fold""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -1460,14 +1460,14 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
     assert_eq!(rows_at(&f, theme).await, 1);
     assert!(f.repo.retrieve_item(other).await.unwrap().is_none());
     let linked: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+        sql::query_scalar(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_all(f.db.pool())
             .await
             .unwrap();
     assert_eq!(linked, vec![guid_to_db(watched)]);
     let kept: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "ItemId" FROM "UserData" WHERE "UserId" = ?1"#)
+        sql::query_scalar(r#"SELECT "ItemId" FROM "UserData" WHERE "UserId" = ?1"#)
             .bind(guid_to_db(user))
             .fetch_all(f.db.pool())
             .await
@@ -1500,7 +1500,7 @@ async fn store_duplicate(f: &Fixture, relative: &str, kind: BaseItemKind) -> Uui
 
 /// How many rows are stored at `relative`.
 async fn rows_at(f: &Fixture, relative: &str) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
         .bind(f.media.join(relative).to_string_lossy().as_ref())
         .fetch_one(f.db.pool())
         .await
@@ -1509,7 +1509,7 @@ async fn rows_at(f: &Fixture, relative: &str) -> i64 {
 
 /// `user` favourited and played `item` (its guid-keyed row).
 async fn play_as(db: &Database, item: Uuid, user: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES (?1, ?2, ?3, 1, 1, 0, 1)"#,
     )
@@ -1589,7 +1589,7 @@ async fn an_extras_subfolder_holding_several_files_is_a_mixed_folder() {
         assert!(!extra.is_in_mixed_folder, "{path}");
     }
     let unresolved = || async {
-        let count: i64 = sqlx::query_scalar(
+        let count: i64 = sql::query_scalar(
             "SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%three.mkv' \
              OR Path LIKE '%clip.mkv' OR Path LIKE '%/extras' OR Path LIKE '%.m2ts'",
         )
@@ -1650,7 +1650,7 @@ async fn a_movie_folder_with_a_real_subfolder_holds_a_lone_unmixed_video() {
         Some(&lone.id)
     );
     let promo: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%/Promo/%'")
+        sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%/Promo/%'")
             .fetch_one(f.db.pool())
             .await
             .unwrap();
@@ -1835,7 +1835,7 @@ async fn a_home_video_library_resolves_clips_albums_and_rips() {
         assert!(f.row(path).await.is_in_mixed_folder, "{path}");
     }
     // Neither an extras folder nor a rip holds a photo album or photos.
-    let unresolved: i64 = sqlx::query_scalar(
+    let unresolved: i64 = sql::query_scalar(
         "SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%/extras' \
          OR Path LIKE '%Still.jpg' OR Path LIKE '%/DL' OR Path LIKE '%cover.jpg'",
     )
@@ -1946,7 +1946,7 @@ async fn a_home_video_library_without_photos_has_no_albums() {
         Some(&beach.id)
     );
     let albums: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Type LIKE '%PhotoAlbum'")
+        sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Type LIKE '%PhotoAlbum'")
             .fetch_one(f.db.pool())
             .await
             .unwrap();
@@ -2024,7 +2024,7 @@ async fn photo_rows_inside_a_disc_rip_are_pruned() {
     album.is_folder = true;
     f.store.save_items(&[album]).await.unwrap();
     f.scanner.scan_all().await.unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%/DL'")
+    let left: i64 = sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path LIKE '%/DL'")
         .fetch_one(f.db.pool())
         .await
         .unwrap();
@@ -2143,7 +2143,7 @@ async fn assert_untyped_library(f: &Fixture) {
     assert_eq!(kind(&song), "Audio");
     assert!(song.is_in_mixed_folder);
     let at = f.media.join("theme.mp3").to_string_lossy().into_owned();
-    let themes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path = ?1")
+    let themes: i64 = sql::query_scalar("SELECT COUNT(*) FROM BaseItems WHERE Path = ?1")
         .bind(at)
         .fetch_one(f.db.pool())
         .await
@@ -2154,7 +2154,7 @@ async fn assert_untyped_library(f: &Fixture) {
 /// Seeds a user and returns its id.
 async fn seed_user(db: &Database) -> Uuid {
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2191,7 +2191,7 @@ async fn as_stored_kind(
     let mut row = f.row(relative).await;
     let mut list = row.clone();
     let mut owned: Vec<BaseItemEntity> =
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "OwnerId" = ?1"#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "OwnerId" = ?1"#)
             .bind(&row.id)
             .fetch_all(f.db.pool())
             .await
@@ -2216,7 +2216,7 @@ async fn as_stored_kind(
     }
     f.store.save_items(&owned).await.unwrap();
     let user = seed_user(&f.db).await;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES (?1, ?2, ?3, 1, 1, 0, 1)"#,
     )
@@ -2261,7 +2261,7 @@ async fn other_rows(
     relative: &str,
     (from, to): (Uuid, Uuid),
 ) -> Vec<[Option<String>; 5]> {
-    let rows: Vec<IdentityRow> = sqlx::query_as(
+    let rows: Vec<IdentityRow> = sql::query_as(
         r#"SELECT "Id", "Type", "Path", "OwnerId", "ParentId" FROM "BaseItems"
            WHERE "Path" IS NOT ?1"#,
     )
@@ -2307,7 +2307,7 @@ async fn assert_moved(
     );
     assert_ne!(id, from);
     assert!(f.repo.retrieve_item(from).await.unwrap().is_none());
-    let kept: Vec<(String, String, bool)> = sqlx::query_as(
+    let kept: Vec<(String, String, bool)> = sql::query_as(
         r#"SELECT "ItemId", "CustomDataKey", "IsFavorite" FROM "UserData" WHERE "UserId" = ?1"#,
     )
     .bind(guid_to_db(user))
@@ -2316,7 +2316,7 @@ async fn assert_moved(
     .unwrap();
     assert_eq!(kept, vec![(row.id.clone(), id.to_string(), true)]);
     let linked: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+        sql::query_scalar(r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_all(f.db.pool())
             .await
@@ -2523,7 +2523,7 @@ async fn a_file_that_becomes_or_stops_being_an_extra_moves() {
 impl Fixture {
     /// The `(Type, ExtraType, OwnerId)` of every row stored at `relative`.
     async fn kinds_at(&self, relative: &str) -> Vec<(String, Option<i64>, Option<String>)> {
-        sqlx::query_as(r#"SELECT "Type", "ExtraType", "OwnerId" FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_as(r#"SELECT "Type", "ExtraType", "OwnerId" FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.media.join(relative).to_string_lossy().as_ref())
             .fetch_all(self.db.pool())
             .await
@@ -2555,7 +2555,7 @@ async fn extras_in_an_episodes_own_folder_are_its_own_or_nothing() {
     f.scanner.scan_all().await.unwrap();
 
     let episode = stored_type_name(BaseItemKind::Episode).unwrap();
-    let primaries: Vec<String> = sqlx::query_scalar(
+    let primaries: Vec<String> = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "OwnerId" IS NULL
              AND "Path" LIKE '%S01E02/Show S01E02%'"#,
     )
@@ -2578,7 +2578,7 @@ async fn extras_in_an_episodes_own_folder_are_its_own_or_nothing() {
     ] {
         assert!(f.kinds_at(path).await.is_empty(), "{path}");
     }
-    let episodes: i64 = sqlx::query_scalar(
+    let episodes: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" = ?1 AND "OwnerId" IS NULL"#,
     )
     .bind(episode)
@@ -2662,7 +2662,7 @@ async fn a_loose_episodes_own_folder_extras_are_its_own() {
     )
     .await;
     f.scanner.scan_all().await.unwrap();
-    let primary: String = sqlx::query_scalar(
+    let primary: String = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "OwnerId" IS NULL"#,
     )
     .bind(stored_type_name(BaseItemKind::Episode).unwrap())
@@ -2695,7 +2695,7 @@ fn write_movie_nfo(f: &Fixture, plot: &str, year: i32) {
 
 /// The genres linked to `id` in `ItemValues`, which genre filters read.
 async fn genre_links(f: &Fixture, id: &str) -> Vec<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT v."Value" FROM "ItemValuesMap" m
            JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
            WHERE m."ItemId" = ?1 AND v."Type" = 2"#,
@@ -2790,7 +2790,7 @@ async fn an_extra_find_extras_renames_takes_the_title_metadata_again() {
     assert_eq!(f.row(TRAILER).await.name.as_deref(), Some("Trailer"));
 
     write_movie_nfo(&f, "Second plot", 1982);
-    sqlx::query(r#"UPDATE "BaseItems" SET "Name" = ? WHERE "Path" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Name" = ? WHERE "Path" = ?"#)
         .bind("Blade Runner (1982)-trailer")
         .bind(f.media.join(TRAILER).to_string_lossy().as_ref())
         .execute(f.db.pool())
@@ -2909,7 +2909,7 @@ async fn a_locked_extra_still_takes_its_owners_title_metadata() {
     let f = Fixture::new(&[BR, BR_FEATURETTE]).await;
     write_movie_nfo(&f, "First plot", 1982);
     f.scanner.scan_all().await.unwrap();
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Path" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Path" = ?"#)
         .bind(f.media.join(BR_FEATURETTE).to_string_lossy().as_ref())
         .execute(f.db.pool())
         .await
@@ -3045,7 +3045,7 @@ async fn refresh_item_with(
 
 /// The paths of the extras `owner` owns, sorted.
 async fn extra_paths(f: &Fixture, owner: &str) -> Vec<String> {
-    let mut paths: Vec<String> = sqlx::query_scalar(
+    let mut paths: Vec<String> = sql::query_scalar(
         r#"SELECT "Path" FROM "BaseItems" WHERE "OwnerId" = ? AND "ExtraType" IS NOT NULL"#,
     )
     .bind(owner)
@@ -3230,7 +3230,7 @@ async fn an_episodes_refresh_finds_the_extras_of_its_own_folder_again() {
         .await
         .owner_id
         .expect("the episode's extra");
-    let path: String = sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?"#)
+    let path: String = sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?"#)
         .bind(&primary)
         .fetch_one(f.db.pool())
         .await
@@ -3282,7 +3282,7 @@ async fn an_items_refresh_reaches_an_extra_stored_under_another_id() {
         r#"INSERT INTO "BaseItems" SELECT * FROM "Copy""#,
         r#"DROP TABLE "Copy""#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(&derived)
             .bind(&legacy)
             .execute(f.db.pool())
@@ -3319,7 +3319,7 @@ async fn an_items_refresh_renews_a_generated_extra_name() {
     let f = Fixture::new(&[BR, TRAILER]).await;
     f.scanner.scan_all().await.unwrap();
     assert_eq!(f.row(TRAILER).await.name.as_deref(), Some("Trailer"));
-    sqlx::query(r#"UPDATE "BaseItems" SET "Name" = ? WHERE "Path" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Name" = ? WHERE "Path" = ?"#)
         .bind("Blade Runner (1982)-trailer")
         .bind(f.media.join(TRAILER).to_string_lossy().as_ref())
         .execute(f.db.pool())

@@ -22,6 +22,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
@@ -69,7 +70,7 @@ async fn movie(db: &Database, id: Uuid, path: &str, owner: Option<Uuid>, primary
 
 /// Sets `id`'s `Width`, which the merge's primary choice reads.
 async fn set_width(db: &Database, id: Uuid, width: i64) {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Width" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Width" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .bind(width)
         .execute(db.writer())
@@ -79,7 +80,7 @@ async fn set_width(db: &Database, id: Uuid, width: i64) {
 
 /// Writes one `LinkedChildren` row as a database another writer left it.
 async fn link(db: &Database, parent: Uuid, child: Uuid, child_type: i64, sort: i64) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, ?2, ?3, ?4)"#,
     )
@@ -106,7 +107,7 @@ async fn sync(db: &Database, primary: Uuid, versions: &[Uuid], released: &[Uuid]
 
 /// `(PrimaryVersionId, PresentationUniqueKey)` of `id`.
 async fn version_of(db: &Database, id: Uuid) -> (Option<Uuid>, Option<String>) {
-    let (primary, key): (Option<String>, Option<String>) = sqlx::query_as(
+    let (primary, key): (Option<String>, Option<String>) = sql::query_as(
         r#"SELECT "PrimaryVersionId", "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#,
     )
     .bind(guid_to_db(id))
@@ -119,7 +120,7 @@ async fn version_of(db: &Database, id: Uuid) -> (Option<Uuid>, Option<String>) {
 /// `OwnerId` of `id`.
 async fn owner_of(db: &Database, id: Uuid) -> Option<Uuid> {
     let owner: Option<String> =
-        sqlx::query_scalar(r#"SELECT "OwnerId" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "OwnerId" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -130,7 +131,7 @@ async fn owner_of(db: &Database, id: Uuid) -> Option<Uuid> {
 /// The `LinkedChildren` rows under `parent`: `(ChildId, ChildType,
 /// SortOrder)`.
 async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i64, i64)> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(String, i64, i64)> = sql::query_as(
         r#"SELECT "ChildId", "ChildType", "SortOrder" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
@@ -144,7 +145,7 @@ async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i64, i64)> {
 }
 
 async fn link_count(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "LinkedChildren""#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "LinkedChildren""#)
         .fetch_one(db.pool())
         .await
         .expect("count")
@@ -177,7 +178,7 @@ async fn local_alternate_version_already_an_item_sets_primary_version_id() {
     // The version was scanned as a standalone movie before it became a
     // version, so it has a presentation key of its own and no primary.
     movie(&db, version, VERSION_PATH, None, None).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'standalone' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'standalone' WHERE "Id" = ?1"#)
         .bind(guid_to_db(version))
         .execute(db.writer())
         .await
@@ -614,7 +615,7 @@ impl Announcing {
 
 /// Sets every row's `DateLastSaved` back, so a save shows.
 async fn age_saves(db: &Database) {
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00'"#)
         .execute(db.writer())
         .await
         .expect("age");
@@ -623,7 +624,7 @@ async fn age_saves(db: &Database) {
 /// Whether `id` was saved since [`age_saves`].
 async fn saved(db: &Database, id: Uuid) -> bool {
     let saved: String =
-        sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -638,7 +639,7 @@ async fn log_saves(db: &Database) {
         r#"CREATE TRIGGER "log_saves" AFTER UPDATE OF "DateLastSaved" ON "BaseItems"
            BEGIN INSERT INTO "Saves" VALUES (new."Id"); END"#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .execute(db.writer())
             .await
             .expect("log saves");
@@ -647,11 +648,11 @@ async fn log_saves(db: &Database) {
 
 /// The videos saved since the last call, in order, one entry per save.
 async fn saves(db: &Database) -> Vec<Uuid> {
-    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "Saves" ORDER BY rowid"#)
+    let ids: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "Saves" ORDER BY rowid"#)
         .fetch_all(db.pool())
         .await
         .expect("saves");
-    sqlx::query(r#"DELETE FROM "Saves""#)
+    sql::query(r#"DELETE FROM "Saves""#)
         .execute(db.writer())
         .await
         .expect("clear");
@@ -666,7 +667,7 @@ async fn refuse_writes(db: &Database, column: &str, id: Option<Uuid>) {
     let when = id.map_or_else(String::new, |id| {
         format!(r#"WHEN old."Id" = '{}'"#, guid_to_db(id))
     });
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"CREATE TRIGGER "refused" BEFORE UPDATE OF "{column}" ON "BaseItems" {when}
            BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
     )))
@@ -676,7 +677,7 @@ async fn refuse_writes(db: &Database, column: &str, id: Option<Uuid>) {
 }
 
 async fn accept_writes(db: &Database) {
-    sqlx::query(r#"DROP TRIGGER "refused""#)
+    sql::query(r#"DROP TRIGGER "refused""#)
         .execute(db.writer())
         .await
         .expect("accept");
@@ -1268,7 +1269,7 @@ async fn a_tv_scan_groups_episode_versions_and_regroups_a_stored_group() {
     };
     grouped(db.clone()).await;
     // The group stored the other way round: the plain file leading.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL,
                "PresentationUniqueKey" = ?2 WHERE "Id" = ?1"#,
     )
@@ -1277,11 +1278,11 @@ async fn a_tv_scan_groups_episode_versions_and_regroups_a_stored_group() {
     .execute(db.writer())
     .await
     .expect("primary");
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(db.writer())
         .await
         .expect("links");
-    sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(primary))
         .bind(guid_to_db(version))
         .execute(db.writer())

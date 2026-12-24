@@ -24,6 +24,7 @@ use ferrofin_core::{
     LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -343,7 +344,7 @@ async fn a_multi_episode_file_is_titled_from_every_episode_in_its_range() {
     // missing one): a stored end of 1 looks up episode 1 alone, whose
     // overview "Search for missing metadata" fills in. Under "Replace all metadata"
     // the file name's end replaces it (`forceRefresh`).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Name" = NULL, "Overview" = NULL WHERE "Path" = ?1"#,
     )
@@ -552,7 +553,7 @@ async fn a_probed_multi_episode_file_looks_up_the_items_range_not_its_nfos() {
         "the file name's range, not the NFO's"
     );
 
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Overview" = NULL WHERE "Path" = ?1"#,
     )

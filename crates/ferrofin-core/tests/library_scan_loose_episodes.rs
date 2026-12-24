@@ -18,6 +18,7 @@ use ferrofin_core::{
     FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::NameValuePair;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -102,7 +103,7 @@ impl Library {
 
     /// The stored episodes and videos, sorted by path below the library.
     async fn videos(&self) -> Vec<Video> {
-        let rows: Vec<Video> = sqlx::query_as(
+        let rows: Vec<Video> = sql::query_as(
             r#"SELECT b."Type", b."Name", b."Path", p."Type", p."Name", b."IsInMixedFolder",
                       b."SeriesId", b."SeasonId", b."IndexNumber", b."ParentIndexNumber"
                FROM "BaseItems" b LEFT JOIN "BaseItems" p ON p."Id" = b."ParentId"
@@ -131,7 +132,7 @@ impl Library {
     /// The stored `(type, name, parent's name)` of every series and plain
     /// folder, sorted.
     async fn folders(&self) -> Vec<(String, String, String)> {
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>)> = sql::query_as(
             r#"SELECT b."Type", b."Name", p."Name" FROM "BaseItems" b
                LEFT JOIN "BaseItems" p ON p."Id" = b."ParentId"
                WHERE b."Type" IN ('MediaBrowser.Controller.Entities.TV.Series',
@@ -407,7 +408,7 @@ async fn versions_in_a_tv_location_group_into_one_episode() {
             && video.6.as_deref() == Some(NIL)),
         "{stored:?}"
     );
-    let primaries: i64 = sqlx::query_scalar(
+    let primaries: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "BaseItems"
            WHERE "Type" = 'MediaBrowser.Controller.Entities.TV.Episode'
              AND "PrimaryVersionId" IS NULL"#,

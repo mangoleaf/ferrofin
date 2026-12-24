@@ -20,6 +20,7 @@ use ferrofin_core::{
     LibraryScanner, LocalizationManager,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -141,7 +142,7 @@ impl Fixture {
     /// stored it, keeping its refresh stamp.
     async fn rekey_season(&self, from: Uuid, to: Uuid) {
         let refreshed: Option<String> =
-            sqlx::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(from))
                 .fetch_one(self.db.pool())
                 .await
@@ -156,7 +157,7 @@ impl Fixture {
         }];
         let done = self.persistence.rekey_items(&moves).await.expect("rekey");
         assert_eq!(done.len(), 1);
-        sqlx::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(to))
             .bind(refreshed)
             .execute(self.db.pool())
@@ -173,13 +174,13 @@ impl Fixture {
         )
         .expect("episode id");
         let (parent, season): (Option<String>, Option<String>) =
-            sqlx::query_as(r#"SELECT "ParentId", "SeasonId" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_as(r#"SELECT "ParentId", "SeasonId" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_one(self.db.pool())
                 .await
                 .expect("episode");
         let mut ancestors: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_all(self.db.pool())
                 .await
@@ -190,7 +191,7 @@ impl Fixture {
 
     /// A season's stored `(DateCreated, DateModified)`, as text.
     async fn dates(&self, id: Uuid) -> (Option<String>, Option<String>) {
-        sqlx::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(self.db.pool())
             .await
@@ -199,7 +200,7 @@ impl Fixture {
 
     /// The stored seasons' ids, sorted.
     async fn seasons(&self) -> Vec<String> {
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#)
             .bind(SEASON)
             .fetch_all(self.db.pool())
             .await
@@ -256,7 +257,7 @@ async fn a_stored_season_with_no_folder_keeps_its_id_and_episodes() {
     let fx = Fixture::scanned(tmp.path()).await;
     let adopted = fx.season(1, "Staffel 1");
     fx.rekey_season(fx.season(1, "Season 1"), adopted).await;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems"
            SET "DateModified" = NULL, "Name" = 'Staffel 1', "CleanName" = 'staffel 1'
            WHERE "Id" = ?1"#,
@@ -265,7 +266,7 @@ async fn a_stored_season_with_no_folder_keeps_its_id_and_episodes() {
     .execute(fx.db.pool())
     .await
     .expect("no stamp, its own name");
-    sqlx::query(r#"UPDATE "BaseItems" SET "SeasonName" = 'Staffel 1' WHERE "SeasonId" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SeasonName" = 'Staffel 1' WHERE "SeasonId" = ?1"#)
         .bind(guid_to_db(adopted))
         .execute(fx.db.pool())
         .await
@@ -287,7 +288,7 @@ async fn a_stored_season_with_no_folder_keeps_its_id_and_episodes() {
         "the episode stays with its season"
     );
     assert_eq!(fx.dates(adopted).await.1, None, "kept as stored");
-    let names: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+    let names: Vec<(Option<String>, Option<String>)> = sql::query_as(
         r#"SELECT "Name", "SeasonName" FROM "BaseItems" WHERE "Id" = ?1 OR "SeasonId" = ?1
            ORDER BY "Type" DESC"#,
     )
@@ -315,13 +316,13 @@ async fn a_virtual_season_real_episodes_joined_is_no_longer_virtual() {
     let fx = Fixture::scanned(tmp.path()).await;
     let season = fx.season(1, "Season 1");
     let is_virtual = || async {
-        sqlx::query_scalar::<_, bool>(r#"SELECT "IsVirtualItem" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar::<bool>(r#"SELECT "IsVirtualItem" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(season))
             .fetch_one(fx.db.pool())
             .await
             .expect("season")
     };
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
         .bind(guid_to_db(season))
         .execute(fx.db.pool())
         .await
@@ -365,7 +366,7 @@ async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode
     // watched by a user.
     fx.rekey_season(second, legacy).await;
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -381,7 +382,7 @@ async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode
     .execute(fx.db.pool())
     .await
     .expect("user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -422,7 +423,7 @@ async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode
     assert_eq!(season_id.as_deref(), Some(second_db.as_str()));
     assert!(ancestors.contains(&second_db) && !ancestors.contains(&legacy_db));
     let user_data: Vec<(String, String, bool)> =
-        sqlx::query_as(r#"SELECT "ItemId", "CustomDataKey", "IsFavorite" FROM "UserData""#)
+        sql::query_as(r#"SELECT "ItemId", "CustomDataKey", "IsFavorite" FROM "UserData""#)
             .fetch_all(fx.db.pool())
             .await
             .expect("user data");
@@ -478,7 +479,7 @@ async fn seasons_are_named_by_the_library_and_the_server_culture() {
     .await;
     let series = derive_item_id_with(&fx.mode, BaseItemKind::Series, &fx.series.to_string_lossy())
         .expect("series id");
-    let mut seasons: Vec<SeasonRow> = sqlx::query_as(
+    let mut seasons: Vec<SeasonRow> = sql::query_as(
         r#"SELECT "Id", "IndexNumber", "Name", "Path" FROM "BaseItems" WHERE "Type" = ?1"#,
     )
     .bind(SEASON)
@@ -530,13 +531,13 @@ async fn digits_above_the_library_are_no_season() {
     .await;
     let read = || async {
         let mut seasons: Vec<(Option<i64>, Option<String>)> =
-            sqlx::query_as(r#"SELECT "IndexNumber", "Name" FROM "BaseItems" WHERE "Type" = ?1"#)
+            sql::query_as(r#"SELECT "IndexNumber", "Name" FROM "BaseItems" WHERE "Type" = ?1"#)
                 .bind(SEASON)
                 .fetch_all(fx.db.pool())
                 .await
                 .expect("seasons");
         seasons.sort();
-        let bonus: Option<i64> = sqlx::query_scalar(
+        let bonus: Option<i64> = sql::query_scalar(
             r#"SELECT "ParentIndexNumber" FROM "BaseItems" WHERE "Path" LIKE '%/Making of.mkv'"#,
         )
         .fetch_one(fx.db.pool())
@@ -618,7 +619,7 @@ async fn of_two_stored_seasons_of_a_number_the_scan_keeps_the_first_by_id() {
         r#"INSERT INTO "BaseItems" SELECT * FROM "Copy""#,
         r#"DROP TABLE "Copy""#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(guid_to_db(high))
             .bind(guid_to_db(low))
             .execute(fx.db.writer())

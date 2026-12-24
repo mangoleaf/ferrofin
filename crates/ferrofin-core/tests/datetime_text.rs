@@ -12,6 +12,7 @@ use ferrofin_core::item_type_lookup::ItemTypeLookup;
 use ferrofin_core::{FerrofinItemPersistenceService, FerrofinItemRepository};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
@@ -36,7 +37,7 @@ async fn movie(db: &Database, id: Uuid, name: &str, premiere: Option<&str>, year
         }])
         .await
         .expect("save movie");
-    sqlx::query(r#"UPDATE "BaseItems" SET "PremiereDate" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "PremiereDate" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .bind(premiere)
         .execute(db.pool())
@@ -139,7 +140,7 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
         .await
         .expect("save");
     // As Jellyfin stores them: a whole second without a fraction.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "DateModified" = '2026-01-02 03:04:05',
                   "DateLastMediaAdded" = '2026-01-02 03:04:05', "DateLastSaved" = 'before'
             WHERE "Id" = ?1"#,
@@ -162,7 +163,7 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
             .expect("media added")
     );
     let saved: String =
-        sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -186,7 +187,7 @@ async fn a_by_name_row_made_on_demand_stores_jellyfins_text() {
         .expect("ensure")
         .expect("a genre row");
     let (created, modified): (String, String) =
-        sqlx::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await

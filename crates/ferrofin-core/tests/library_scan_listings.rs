@@ -20,6 +20,7 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -298,7 +299,7 @@ async fn an_unchanged_rescan_lists_a_flat_album_folder_as_often_as_a_single() {
 
 /// The subtitle streams stored from `.srt` files.
 async fn srt_streams(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "Path" LIKE '%.srt'"#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "Path" LIKE '%.srt'"#)
         .fetch_one(db.pool())
         .await
         .expect("count")

@@ -28,6 +28,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::LinkedChildType;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{SeriesStatus, TrailerType};
@@ -131,14 +132,14 @@ async fn seeded() -> Database {
         (RATED_EPISODE, CONTINUING),
         (UNRATED_EPISODE, ENDED_UNRATED),
     ] {
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item))
             .bind(guid_to_db(parent))
             .execute(db.writer())
             .await
             .expect("ancestor");
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, ?3)"#,
     )
@@ -331,13 +332,13 @@ async fn seeded_extras() -> Database {
         .save_items(&rows)
         .await
         .expect("save");
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(guid_to_db(SHOW_EPISODE))
         .bind(guid_to_db(SHOW))
         .execute(db.writer())
         .await
         .expect("ancestor");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, ?3)"#,
     )
@@ -512,7 +513,7 @@ async fn translated_all(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<
 /// A user row as the store reads it back.
 async fn stored_user(db: &Database) -> UserEntity {
     let key = guid_to_db(Uuid::from_u128(0xB0B));
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -528,7 +529,7 @@ async fn stored_user(db: &Database) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key)
         .fetch_one(db.pool())
         .await
@@ -739,7 +740,7 @@ async fn trailer_types_match_the_items_trailer_type_rows() {
         TrailerType::ComingSoonToTheaters,
         TrailerType::ComingSoonToDvd,
     ] {
-        sqlx::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (?1, ?2)"#)
             .bind(kind as i64)
             .bind(guid_to_db(STUB))
             .execute(db.writer())
@@ -826,7 +827,7 @@ async fn provider_id_maps_match_like_where_provider_match() {
         (STUB, "Imdb", "tt0133093"),
         (EMPTY_RATING, "Tmdb", "604"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                VALUES (?1, ?2, ?3)"#,
         )

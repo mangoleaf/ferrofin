@@ -20,6 +20,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -154,7 +155,7 @@ impl Fixture {
     /// The raw stored `DateLastSaved` / `DateModified` text of a row.
     async fn raw_dates(&self, kind: BaseItemKind, path: &Path) -> (Option<String>, Option<String>) {
         let id = derive_item_id(kind, &path.to_string_lossy()).expect("id");
-        sqlx::query_as(r#"SELECT "DateLastSaved", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "DateLastSaved", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .fetch_one(self.db.pool())
             .await
@@ -267,7 +268,7 @@ async fn a_locked_rows_metadata_and_data_survive_a_rescan() {
     let scanner = fx.tmdb_scanner(&base, tmp.path());
     scanner.scan_all().await.expect("first scan");
     let before = fx.row(BaseItemKind::Movie, &file).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Movies.Movie'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Movies.Movie'"#)
         .execute(fx.db.writer())
         .await
         .expect("lock");
@@ -302,7 +303,7 @@ async fn a_locked_rows_video_type_follows_the_resolver() {
     let scanner = fx.scanner();
     scanner.scan_all().await.expect("first scan");
     let id = fx.row(BaseItemKind::Movie, &file).await.id;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "IsLocked" = 1,
            "Data" = '{"VideoType":"Dvd","RemoteTrailers":[{"Url":"https://youtu.be/x"}]}'
            WHERE "Id" = ?1"#,
@@ -364,7 +365,7 @@ async fn a_folder_has_no_date_modified() {
     // The directory's mtime an older Ferrofin scan stored goes on the next
     // scan's save, and only that row is written.
     let id = derive_item_id(BaseItemKind::Series, &series.to_string_lossy()).expect("id");
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateModified" = '2001-09-09 01:46:40' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateModified" = '2001-09-09 01:46:40' WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(id))
         .execute(fx.db.pool())
         .await
@@ -570,7 +571,7 @@ async fn a_replace_that_leaves_no_values_drops_the_items_value_links(
     scanner.scan_all().await.expect("first scan");
     let id = derive_item_id(BaseItemKind::Movie, &file.to_string_lossy()).expect("id");
     let links = || async {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "ItemValuesMap" WHERE "ItemId" = ?1"#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "ItemValuesMap" WHERE "ItemId" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .fetch_one(fx.db.pool())
             .await
@@ -578,7 +579,7 @@ async fn a_replace_that_leaves_no_values_drops_the_items_value_links(
     };
     assert_eq!(links().await, 3, "genre, studio and tag are linked");
     if locked {
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(fx.db.writer())
             .await
@@ -677,7 +678,7 @@ async fn an_artist_refresh_touches_its_albums_folders_children_and_itself_only()
     let fx = Fixture::new(tmp.path(), &media, CollectionTypeOptions::music).await;
     let scanner = fx.scanner();
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00.0000000'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00.0000000'"#)
         .execute(fx.db.writer())
         .await
         .expect("age every row");

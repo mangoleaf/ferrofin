@@ -35,6 +35,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, MetadataConfiguration};
 use ferrofin_model::data::BaseItemKind;
@@ -149,7 +150,7 @@ impl Fixture {
 
     /// Every item's `DateCreated`, by id.
     async fn dates(&self) -> Vec<(String, Option<String>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Id", "DateCreated" FROM "BaseItems"
                WHERE "TopParentId" IS NOT NULL AND "TopParentId" <> '' ORDER BY "Id""#,
         )
@@ -162,7 +163,7 @@ impl Fixture {
     /// database or an NFO `<dateadded>` could have left it.
     async fn set_date_created(&self, kind: BaseItemKind, path: &Path, at: &str) {
         let id: Uuid = derive_item_id(kind, &path.to_string_lossy()).expect("id");
-        sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?1 WHERE "Id" = ?2"#)
             .bind(datetime_to_db(parse(at)))
             .bind(guid_to_db(id))
             .execute(self.db.writer())
@@ -558,7 +559,7 @@ async fn a_photos_exif_date_is_reapplied_when_its_reader_runs() {
         "a new photo is dated by its EXIF"
     );
 
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?1 WHERE "Id" = ?2"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?1 WHERE "Id" = ?2"#)
         .bind(datetime_to_db(parse("2020-01-01T00:00:00Z")))
         .bind(guid_to_db(id))
         .execute(db.writer())

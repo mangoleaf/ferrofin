@@ -25,6 +25,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
@@ -262,7 +263,7 @@ fn touch(path: &Path) {
 
 async fn movie_id(db: &Database) -> Uuid {
     let id: String =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
             .fetch_one(db.pool())
             .await
             .expect("the scanned movie row");
@@ -486,7 +487,7 @@ async fn scan_finds_sidecars_in_the_items_internal_metadata_folder() {
 /// The stored `Data` of the movie row.
 async fn movie_data(db: &Database) -> serde_json::Value {
     let data: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
+        sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
             .fetch_one(db.pool())
             .await
             .expect("the movie's data");
@@ -508,7 +509,7 @@ async fn a_locked_movies_probe_keys_follow_its_file() {
     assert_eq!(data["HasSubtitles"], true, "{data}");
     assert_eq!(data["DefaultVideoStreamIndex"], 2, "after two sidecars");
     let trailers = serde_json::json!([{ "Url": "https://example.org/trailer" }]);
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "IsLocked" = 1,
            "Data" = json_set("Data", '$.RemoteTrailers', json(?2)) WHERE "Id" = ?1"#,
     )
@@ -533,7 +534,7 @@ async fn a_locked_movies_probe_keys_follow_its_file() {
     assert_eq!(data["HasSubtitles"], false, "{data}");
     assert_eq!(data["DefaultVideoStreamIndex"], 0, "{data}");
     assert_eq!(data["RemoteTrailers"], trailers, "the user's key stays");
-    let locked: bool = sqlx::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
+    let locked: bool = sql::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(guid_to_db(movie))
         .fetch_one(h.db.pool())
         .await

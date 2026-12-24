@@ -12,6 +12,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -91,7 +92,7 @@ async fn an_nfo_that_is_not_plain_utf8_is_still_read(#[case] nfo: Vec<u8>, #[cas
     let (scanner, db) = movie_with_nfo(tmp.path(), &nfo).await;
     scanner.scan_all().await.expect("scan");
 
-    let (name, tmdb): (String, String) = sqlx::query_as(
+    let (name, tmdb): (String, String) = sql::query_as(
         r#"SELECT b."Name", p."ProviderValue" FROM "BaseItems" b
            JOIN "BaseItemProviders" p ON p."ItemId" = b."Id" AND p."ProviderId" = 'Tmdb'
            WHERE b."Type" LIKE '%.Movie'"#,

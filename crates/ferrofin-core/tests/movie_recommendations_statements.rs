@@ -25,6 +25,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::RecommendationType;
@@ -37,7 +38,7 @@ use uuid::Uuid;
 /// Inserts a `Users` row and grants it every library (`EnableAllFolders`), as
 /// a Jellyfin-created user holds.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -92,7 +93,7 @@ async fn seed_item(
 
 /// Marks `item` played by `user`.
 async fn seed_played(db: &Database, user: Uuid, item: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -108,7 +109,7 @@ async fn seed_played(db: &Database, user: Uuid, item: Uuid) {
 
 /// Marks `item` a favourite of `user`, unplayed.
 async fn seed_favourite(db: &Database, user: Uuid, item: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")

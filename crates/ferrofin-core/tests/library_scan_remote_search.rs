@@ -20,6 +20,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_providers::{OmdbClient, TmdbClient};
@@ -89,7 +90,7 @@ fn touch(root: &Path, rel: &str) {
 
 /// The provider ids stored for the item at `path`, as `Provider=Value`.
 async fn ids_of(db: &Database, path: &Path) -> Vec<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT p."ProviderId" || '=' || p."ProviderValue" FROM "BaseItemProviders" p
            JOIN "BaseItems" b ON b."Id" = p."ItemId"
            WHERE b."Path" = ?1 ORDER BY 1"#,
@@ -308,7 +309,7 @@ async fn an_imdb_id_tmdb_cannot_resolve_stops_only_a_movies_name_search(
 
 /// Whether the item at `path` has its `DateLastRefreshed` stamp.
 async fn refreshed(db: &Database, path: &Path) -> bool {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "DateLastRefreshed" IS NOT NULL FROM "BaseItems" WHERE "Path" = ?1"#,
     )
     .bind(path.to_string_lossy().into_owned())

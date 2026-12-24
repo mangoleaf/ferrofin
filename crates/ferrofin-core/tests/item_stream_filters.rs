@@ -28,6 +28,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, MediaStreamInfoEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{LinkedChildType, MediaStreamTypeEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
@@ -111,7 +112,7 @@ fn row(
 }
 
 async fn ancestor(db: &Database, item: Uuid, parent: Uuid) {
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(guid_to_db(item))
         .bind(guid_to_db(parent))
         .execute(db.writer())
@@ -120,7 +121,7 @@ async fn ancestor(db: &Database, item: Uuid, parent: Uuid) {
 }
 
 async fn link(db: &Database, parent: Uuid, child: Uuid, kind: LinkedChildType) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, ?3)"#,
     )
@@ -181,7 +182,7 @@ async fn seed_chapters_and_external_subtitle(db: &Database) {
 
 /// Stores one chapter of `item` with a picture, as chapter extraction does.
 async fn chapter_image(db: &Database, item: Uuid, path: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Chapters" ("ItemId", "ChapterIndex", "StartPositionTicks", "ImagePath")
            VALUES (?1, 0, 0, ?2)"#,
     )
@@ -1129,7 +1130,7 @@ async fn is_4k_false_alone_matches_nothing() {
 /// `false`).
 async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     let key = guid_to_db(id);
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1145,7 +1146,7 @@ async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -1156,7 +1157,7 @@ async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("grant library access");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key)
         .fetch_one(db.pool())
         .await

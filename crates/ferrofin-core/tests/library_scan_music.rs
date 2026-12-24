@@ -31,6 +31,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -1157,13 +1158,13 @@ async fn a_quiet_rescan_still_runs_the_closing_passes() {
         .with_items(items)
         .with_progress_every(0);
     let count = || async {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
             .fetch_one(db.pool())
             .await
             .expect("orphans")
     };
     scanner.scan_all().await.expect("scan");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "CleanName")
@@ -1246,7 +1247,7 @@ async fn an_album_refresh_survives_a_scan_cancelled_before_its_music_pass() {
     let fx = Fixture::new(tmp.path(), LibraryOptions::default()).await;
     fx.scan().await;
     fx.music.take();
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(fx.album_id()))
         .execute(fx.db.writer())
         .await
@@ -2603,7 +2604,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
         .expect("edit");
     // The editor saves the lists with their links; a scan save rewrites the
     // links from the lists (gl-1636).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "AlbumArtists" = 'Gil Evans|Bill Evans|Tadd Dameron',
                "Studios" = 'Blue Note|Prestige|Riverside' WHERE "Id" = ?1"#,
     )
@@ -2615,7 +2616,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
     let corrupt = |id: String| {
         let db = fx.db.clone();
         async move {
-            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
                 .bind(id)
                 .execute(db.writer())
                 .await
@@ -2626,7 +2627,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
     let first_never_refreshed = |pattern: &'static str| {
         let db = fx.db.clone();
         async move {
-            sqlx::query_scalar::<_, String>(
+            sql::query_scalar::<String>(
                 r#"SELECT "Id" FROM "BaseItems"
                    WHERE "Type" LIKE ?1 AND "DateLastRefreshed" IS NULL
                    ORDER BY "Id" LIMIT 1"#,
@@ -2653,7 +2654,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
         fx.row(sketches_id).await.date_last_refreshed > before,
         "the album after the unreadable one is refreshed"
     );
-    let stamped: Vec<(String, String, bool)> = sqlx::query_as::<_, (String, String, Option<String>)>(
+    let stamped: Vec<(String, String, bool)> = sql::query_as::<(String, String, Option<String>)>(
         r#"SELECT "Id", "Name", "DateLastRefreshed" FROM "BaseItems"
            WHERE ("Type" LIKE '%Audio.MusicArtist' AND ("TopParentId" IS NULL OR "TopParentId" = ''))
               OR "Type" LIKE '%Entities.Studio'"#,
@@ -2683,7 +2684,7 @@ async fn a_failed_write_leaves_the_album_due() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = Fixture::new(tmp.path(), LibraryOptions::default()).await;
     let album = ferrofin_db::store::guid_to_db(fx.album_id());
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"CREATE TRIGGER "test_refuse_ids" BEFORE INSERT ON "BaseItemProviders"
            WHEN NEW."ItemId" = '{album}'
            BEGIN SELECT RAISE(ABORT, 'refused'); END"#
@@ -2700,7 +2701,7 @@ async fn a_failed_write_leaves_the_album_due() {
         "the other items go on"
     );
 
-    sqlx::query(r#"DROP TRIGGER "test_refuse_ids""#)
+    sql::query(r#"DROP TRIGGER "test_refuse_ids""#)
         .execute(fx.db.writer())
         .await
         .expect("drop trigger");
@@ -2758,7 +2759,7 @@ async fn albums_under_an_undecodable_artist_still_refresh() {
     )
     .await;
     fx.scan().await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(fx.artist_id()))
         .execute(fx.db.writer())
         .await

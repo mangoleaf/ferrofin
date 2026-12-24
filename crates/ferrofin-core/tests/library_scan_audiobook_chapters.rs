@@ -12,6 +12,7 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -146,7 +147,7 @@ async fn a_scanned_audiobook_keeps_its_probed_chapters() {
     scanner.scan_all().await.expect("scan");
 
     let id: String =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.AudioBook'"#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.AudioBook'"#)
             .fetch_one(db.pool())
             .await
             .expect("the .m4b is an audiobook");

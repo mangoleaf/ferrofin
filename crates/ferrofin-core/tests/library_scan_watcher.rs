@@ -38,6 +38,7 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -408,7 +409,7 @@ impl Fixture {
 
     /// Every `BaseItems` row: its id, and the columns a write moves.
     async fn rows(&self) -> HashMap<String, Row> {
-        let rows: Vec<Row> = sqlx::query_as(
+        let rows: Vec<Row> = sql::query_as(
             r#"SELECT "Id", "Type", "ParentId", "DateLastSaved", "DateLastRefreshed",
                       "DateModified", "DateLastMediaAdded"
                  FROM "BaseItems" WHERE "TopParentId" IS NOT NULL AND "TopParentId" <> ''"#,
@@ -586,7 +587,7 @@ async fn a_removed_episode_prunes_exactly_its_rows() {
         "the sibling is untouched"
     );
     let streams: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
             .bind(id(BaseItemKind::Episode, &gone))
             .fetch_one(fx.db.pool())
             .await
@@ -710,7 +711,7 @@ async fn children_carry_the_provider_series_name_and_a_rescan_changes_nothing() 
         .await
         .scanned()
         .await;
-    let names: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let names: Vec<(String, Option<String>, Option<String>)> = sql::query_as(
         r#"SELECT "Type", "Name", "SeriesName" FROM "BaseItems"
            WHERE "TopParentId" IS NOT NULL AND "TopParentId" <> '' ORDER BY "Type""#,
     )
@@ -929,7 +930,7 @@ async fn library_wide_work_waits_for_the_next_validation() {
         .never_refreshed_ids(BaseItemKind::Studio, false)
         .await
         .expect("studios");
-    let studio: Option<String> = sqlx::query_scalar(
+    let studio: Option<String> = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.Studio' AND "Name" = 'Brand New Studio'"#,
     )
     .fetch_optional(fx.db.pool())
@@ -1183,7 +1184,7 @@ async fn a_sidecar_beside_a_movie_in_the_library_root_refreshes_that_movie() {
         (0, 1, 0),
         "the movie the sidecar belongs to: {outcome:?}"
     );
-    let external: i64 = sqlx::query_scalar(
+    let external: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "IsExternal" = 1"#,
     )
     .bind(id(BaseItemKind::Movie, &heat))
@@ -1288,7 +1289,7 @@ async fn a_removed_files_prune_leaves_the_runtime_worker_free() {
     let owner = id(BaseItemKind::Movie, &gone);
     // A version stored outside its owner's folder: no walk of that folder
     // plans it, so the prune releases it.
-    sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
         .bind(id(BaseItemKind::Movie, &version))
         .bind(&owner)
         .execute(fx.db.writer())
@@ -1327,7 +1328,7 @@ async fn a_removed_files_prune_leaves_the_runtime_worker_free() {
 
     assert!(!fx.rows().await.contains_key(&owner), "pruned");
     let owners: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "OwnerId" IS NOT NULL"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "OwnerId" IS NOT NULL"#)
             .fetch_one(fx.db.pool())
             .await
             .expect("owners");
@@ -1431,7 +1432,7 @@ async fn a_probes_sidecar_search_leaves_the_runtime_worker_free(
     .await
     .expect("the scan finished");
 
-    let found: i64 = sqlx::query_scalar(
+    let found: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "Path" = ?2"#,
     )
     .bind(id(item, &file))
@@ -1499,7 +1500,7 @@ async fn an_empty_library_location_prunes_nothing() {
 /// A user who has played `item`, the way `UserData` stores it.
 async fn play(db: &Database, item: &str) {
     let user = "0000000A-0000-0000-0000-00000000000A";
-    sqlx::query(
+    sql::query(
         r#"INSERT OR IGNORE INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1515,7 +1516,7 @@ async fn play(db: &Database, item: &str) {
     .execute(db.writer())
     .await
     .expect("user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -1529,7 +1530,7 @@ async fn play(db: &Database, item: &str) {
 }
 
 async fn user_data(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "UserData""#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "UserData""#)
         .fetch_one(db.pool())
         .await
         .expect("count")
@@ -1566,7 +1567,7 @@ async fn retention_survives_file_moves_and_restores(#[case] order: u8) {
     play(&fx.db, &old_id).await;
     // Simulate the real provider-keyed snapshot; the original-path case
     // deliberately has only the GUID key, without a provider fallback.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "UserData" SET "CustomDataKey" = ?1, "IsFavorite" = 1,
            "PlaybackPositionTicks" = 1234567 WHERE "ItemId" = ?2"#,
     )
@@ -1606,7 +1607,7 @@ async fn retention_survives_file_moves_and_restores(#[case] order: u8) {
         fx.report(&[&destination]).await;
     }
     let new_id = id(BaseItemKind::Movie, &destination);
-    let rows: Vec<(bool, bool, i64, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(bool, bool, i64, Option<String>)> = sql::query_as(
         r#"SELECT "Played", "IsFavorite", "PlaybackPositionTicks", "RetentionDate"
            FROM "UserData" WHERE "ItemId" = ?1"#,
     )
@@ -1646,13 +1647,13 @@ async fn retention_move_back_preserves_the_latest_state(#[case] destination_firs
     let a_id = id(BaseItemKind::Movie, &a);
     let b_id = id(BaseItemKind::Movie, &b);
     play(&fx.db, &a_id).await;
-    sqlx::query(r#"UPDATE "UserData" SET "CustomDataKey" = lower("ItemId") WHERE "ItemId" = ?1"#)
+    sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = lower("ItemId") WHERE "ItemId" = ?1"#)
         .bind(&a_id)
         .execute(fx.db.writer())
         .await
         .unwrap();
     // Real writes save both a GUID alias and the provider alias.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
         "IsFavorite", "PlayCount", "PlaybackPositionTicks", "Played")
         SELECT "ItemId", "UserId", '949', "IsFavorite", "PlayCount",
@@ -1665,13 +1666,13 @@ async fn retention_move_back_preserves_the_latest_state(#[case] destination_firs
     std::fs::rename(&a_dir, &b_dir).unwrap();
     fx.scanner.scan_all().await.unwrap();
     let played: bool =
-        sqlx::query_scalar(r#"SELECT "Played" FROM "UserData" WHERE "ItemId" = ?1 LIMIT 1"#)
+        sql::query_scalar(r#"SELECT "Played" FROM "UserData" WHERE "ItemId" = ?1 LIMIT 1"#)
             .bind(&b_id)
             .fetch_one(fx.db.pool())
             .await
             .unwrap();
     assert!(played);
-    sqlx::query(r#"UPDATE "UserData" SET "Played" = 0, "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
+    sql::query(r#"UPDATE "UserData" SET "Played" = 0, "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
         .bind(&b_id)
         .execute(fx.db.writer())
         .await
@@ -1687,7 +1688,7 @@ async fn retention_move_back_preserves_the_latest_state(#[case] destination_firs
         fx.report(&[&b]).await;
         fx.report(&[&a]).await;
     }
-    let rows: Vec<(bool, bool, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(bool, bool, Option<String>)> = sql::query_as(
         r#"SELECT "Played", "IsFavorite", "RetentionDate" FROM "UserData" WHERE "ItemId" = ?1"#,
     )
     .bind(&a_id)
@@ -1697,7 +1698,7 @@ async fn retention_move_back_preserves_the_latest_state(#[case] destination_firs
     assert!(!rows.is_empty(), "{rows:?}");
     assert!(rows.iter().all(|row| *row == (false, true, None)));
     let retained: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots""#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots""#)
             .fetch_one(fx.db.pool())
             .await
             .unwrap();
@@ -1801,7 +1802,7 @@ async fn a_kept_episode_keeps_its_virtual_season_and_series() {
         &media.join("Elsewhere").join("Flat S01E02.mkv"),
     );
     // The other folder's episode is filed under the flat series' season.
-    sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
         .bind(&season)
         .bind(&elsewhere)
         .execute(fx.db.writer())
@@ -1859,7 +1860,7 @@ async fn insert_row(
     path: Option<&str>,
     is_virtual: bool,
 ) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", "OwnerId", "ExtraType",
@@ -1880,7 +1881,7 @@ async fn insert_row(
 }
 
 async fn link(db: &Database, container: &str, child: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 0)"#,
     )
@@ -1893,7 +1894,7 @@ async fn link(db: &Database, container: &str, child: &str) {
 
 /// A stored row's `TopParentId`: its library.
 async fn top_parent(db: &Database, id: &str) -> Option<String> {
-    sqlx::query_scalar(r#"SELECT "TopParentId" FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query_scalar(r#"SELECT "TopParentId" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(id)
         .fetch_one(db.pool())
         .await
@@ -1901,7 +1902,7 @@ async fn top_parent(db: &Database, id: &str) -> Option<String> {
 }
 
 async fn count(db: &Database, sql: &str) -> i64 {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    sql::query_scalar(sql::AssertSqlSafe(sql))
         .fetch_one(db.pool())
         .await
         .expect("count")
@@ -2049,13 +2050,11 @@ async fn a_sibling_follows_its_season_in_and_out_of_a_mixed_folder() {
     let season = fx.media.join("Other").join("Season 1");
     let sibling = season.join("Other S01E01.mkv");
     let mixed = || async {
-        sqlx::query_scalar::<_, bool>(
-            r#"SELECT "IsInMixedFolder" FROM "BaseItems" WHERE "Id" = ?1"#,
-        )
-        .bind(id(BaseItemKind::Episode, &sibling))
-        .fetch_one(fx.db.pool())
-        .await
-        .expect("row")
+        sql::query_scalar::<bool>(r#"SELECT "IsInMixedFolder" FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(id(BaseItemKind::Episode, &sibling))
+            .fetch_one(fx.db.pool())
+            .await
+            .expect("row")
     };
     assert!(!mixed().await, "alone in its season");
 
@@ -2113,7 +2112,7 @@ async fn unnumbered_subfolders_are_seasons_holding_their_own_episodes() {
     // A file added later joins its folder's season on a changed-path scan,
     // whose scoped plan emits that season row exactly as the full plan did.
     let season_row = || async {
-        sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, Option<String>)>(
+        sql::query_as::<(Option<String>, Option<i64>, Option<String>, Option<String>)>(
             r#"SELECT "Name", "IndexNumber", "SeriesId", "Path" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(id(BaseItemKind::Season, &football))

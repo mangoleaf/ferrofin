@@ -29,6 +29,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -159,7 +160,7 @@ impl Library {
             r#"UPDATE "BaseItems" SET "TopParentId" = ?2 WHERE "TopParentId" = ?1"#,
             r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "ParentId" = ?1"#,
         ] {
-            sqlx::query(sql)
+            sql::query(sql)
                 .bind(&cf)
                 .bind(&physical)
                 .execute(self.db.writer())
@@ -174,7 +175,7 @@ impl Library {
             .iter()
             .map(|f| format!(r#""{}""#, f.simple()))
             .collect();
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(self.cf))
             .bind(format!(
                 r#"{{"CollectionType":"movies","PhysicalFolderIds":[{}]}}"#,
@@ -204,7 +205,7 @@ impl Library {
     /// Every stored row: id → (`TopParentId`, `ParentId`).
     async fn rows(&self) -> HashMap<Uuid, (Option<Uuid>, Option<Uuid>)> {
         let rows: Vec<(String, Option<String>, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Id", "TopParentId", "ParentId" FROM "BaseItems""#)
+            sql::query_as(r#"SELECT "Id", "TopParentId", "ParentId" FROM "BaseItems""#)
                 .fetch_all(self.db.pool())
                 .await
                 .expect("rows");
@@ -240,7 +241,7 @@ impl Library {
 
 /// Inserts a Jellyfin `Folder` row.
 async fn insert_folder(db: &Database, id: &str, parent: Option<&str>, top: &str, path: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", "TopParentId", "Path", "Name")
@@ -268,7 +269,7 @@ async fn insert_version(
     owner: Option<Uuid>,
     primary: Option<Uuid>,
 ) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "TopParentId", "OwnerId",
@@ -613,7 +614,7 @@ async fn a_native_library_is_read_by_its_collection_folder_and_location() {
         &lib.media.join("poster.jpg").to_string_lossy(),
     )
     .await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(stray))
         .bind(stored_type_name(BaseItemKind::BoxSet).expect("box set type"))
         .execute(lib.db.writer())

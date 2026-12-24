@@ -15,6 +15,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
@@ -731,7 +732,7 @@ impl RealLab {
 
     /// `id`'s ancestors, sorted.
     async fn ancestors(&self, id: Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1
                ORDER BY "ParentItemId""#,
         )
@@ -742,7 +743,7 @@ impl RealLab {
     }
 
     async fn tmdb_id(&self, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "ProviderValue" FROM "BaseItemProviders"
                WHERE "ItemId" = ?1 AND "ProviderId" = 'Tmdb'"#,
         )
@@ -805,7 +806,7 @@ async fn a_scan_stores_a_box_set_for_each_box_set_folder() {
         assert!(row.is_folder);
         assert_eq!(row.parent_id, Some(guid_to_db(lab.folder)));
         let stored: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_one(lab.db.pool())
                 .await

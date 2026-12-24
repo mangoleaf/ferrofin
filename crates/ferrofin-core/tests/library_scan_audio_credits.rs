@@ -17,6 +17,7 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -201,7 +202,7 @@ impl Harness {
 
     async fn track_id(&self) -> Uuid {
         let id: String =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
+            sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
                 .fetch_one(self.db.pool())
                 .await
                 .expect("the scanned track");
@@ -209,7 +210,7 @@ impl Harness {
     }
 
     async fn album_id(&self) -> Uuid {
-        let id: String = sqlx::query_scalar(
+        let id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.MusicAlbum'"#,
         )
         .fetch_one(self.db.pool())
@@ -221,7 +222,7 @@ impl Harness {
     /// The album's credit rows as Jellyfin stores them: name, type,
     /// `ListOrder`, `SortOrder` and `Role`, in `ListOrder`.
     async fn album_credits(&self) -> Vec<(String, String, i64, Option<i64>, String)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT p."Name", p."PersonType", m."ListOrder", m."SortOrder", m."Role"
                FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId"
                WHERE m."ItemId" = ?1 ORDER BY m."ListOrder""#,
@@ -300,7 +301,7 @@ async fn a_cast_lock_keeps_the_stored_credits() {
 
     // Lock Cast, then re-tag.
     let id = h.track_id().await;
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
         .bind(ferrofin_db::enums::metadata_field::to_i32(
             ferrofin_model::entities::MetadataField::Cast,
         ))
@@ -334,7 +335,7 @@ async fn audit_credit_writes(h: &Harness) {
 
 /// The writes counted since [`audit_credit_writes`].
 async fn credit_writes(h: &Harness) -> i64 {
-    sqlx::query_scalar(r#"SELECT count(*) FROM "Writes""#)
+    sql::query_scalar(r#"SELECT count(*) FROM "Writes""#)
         .fetch_one(h.db.pool())
         .await
         .unwrap()
@@ -452,7 +453,7 @@ async fn an_artist_nfo_credits_nobody() {
     )
     .unwrap();
     h.scanner.scan_all().await.unwrap();
-    let (artist, overview): (String, Option<String>) = sqlx::query_as(
+    let (artist, overview): (String, Option<String>) = sql::query_as(
         r#"SELECT "Id", "Overview" FROM "BaseItems" WHERE "Type" LIKE '%Audio.MusicArtist'"#,
     )
     .fetch_one(h.db.pool())
@@ -479,7 +480,7 @@ async fn an_artist_nfo_credits_nobody() {
         Vec::<String>::new(),
         "the artist is credited with nobody"
     );
-    let named: Vec<String> = sqlx::query_scalar(
+    let named: Vec<String> = sql::query_scalar(
         r#"SELECT "Name" FROM "Peoples" WHERE "Name" IN ('Nfo Actor', 'Nfo Director')"#,
     )
     .fetch_all(h.db.pool())

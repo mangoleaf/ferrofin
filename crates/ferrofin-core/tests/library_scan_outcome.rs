@@ -21,6 +21,7 @@ use ferrofin_core::{
     FerrofinVirtualFolderManager, LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -124,7 +125,7 @@ fn added(changes: &Mutex<Vec<serde_json::Value>>) -> Vec<String> {
 
 /// Rows of the movie type.
 async fn movie_rows(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
         .fetch_one(db.pool())
         .await
         .expect("count")
@@ -165,7 +166,7 @@ async fn an_unreadable_row_leaves_only_itself_unread() {
 
     // A stored value the row decoder rejects. The scan upsert keeps a stored
     // `DateCreated`, so the row stays unreadable scan after scan.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date', "Overview" = 'My overview'
            WHERE "Type" LIKE '%Movies.Movie' AND "Name" = 'Alien'"#,
     )
@@ -198,7 +199,7 @@ async fn an_unreadable_row_leaves_only_itself_unread() {
         "the new file is still created; the unreadable row's file facts did not \
          move, and the healthy row, re-read on its own, is found unchanged"
     );
-    let overview: Option<String> = sqlx::query_scalar(
+    let overview: Option<String> = sql::query_scalar(
         r#"SELECT "Overview" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' AND "Name" = 'Alien'"#,
     )
     .fetch_one(db.pool())
@@ -214,7 +215,7 @@ async fn an_unreadable_row_leaves_only_itself_unread() {
     std::fs::write(media.join("Alien (1979).mkv"), b"now longer").expect("grow");
     let rescan = scanner.scan_all().await.expect("rescan");
     assert_eq!(rescan.updated, 1);
-    let (size, overview): (Option<i64>, Option<String>) = sqlx::query_as(
+    let (size, overview): (Option<i64>, Option<String>) = sql::query_as(
         r#"SELECT "Size", "Overview" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' AND "Name" = 'Alien'"#,
     )
     .fetch_one(db.pool())
@@ -225,7 +226,7 @@ async fn an_unreadable_row_leaves_only_itself_unread() {
 
     // A stale ancestor closure (here: lost) is rewritten from the plan.
     let ancestors = || async {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ItemId" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(alien))
             .fetch_one(db.pool())
             .await
@@ -233,7 +234,7 @@ async fn an_unreadable_row_leaves_only_itself_unread() {
     };
     let before = ancestors().await;
     assert!(before > 0);
-    sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+    sql::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(alien))
         .execute(db.pool())
         .await
@@ -361,7 +362,7 @@ async fn a_repeated_planned_id_is_created_and_announced_once() {
     );
     assert_eq!(recorder.added().await.len(), 1, "announced once");
     let parent = || async {
-        sqlx::query_scalar::<_, Option<String>>(
+        sql::query_scalar::<Option<String>>(
             r#"SELECT "ParentId" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#,
         )
         .fetch_one(db.pool())

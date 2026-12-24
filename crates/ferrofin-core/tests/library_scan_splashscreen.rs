@@ -16,6 +16,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::drawing::{ImageDimensions, ImageFormat, ImageOrientation};
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -203,7 +204,7 @@ async fn without_thumbs_the_backdrops_stand_in_and_mature_items_are_left_out() {
     let encoder = Arc::new(RecordingEncoder::default());
     let (scanner, db) = library(tmp.path(), encoder.clone()).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 17 WHERE "Name" LIKE 'Mature%'"#,
     )
     .execute(db.writer())

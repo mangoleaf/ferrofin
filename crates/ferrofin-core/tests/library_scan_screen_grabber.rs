@@ -18,6 +18,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{ImageOption, LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::drawing::ImageFormat;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -210,7 +211,7 @@ async fn harness_with(
 
 /// `(ImageType discriminant, file name, file content)` of the movie's images.
 async fn images(h: &Harness) -> Vec<(i64, String, String)> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
+    let rows: Vec<(i64, String)> = sql::query_as(
         r#"SELECT i."ImageType", i."Path" FROM "BaseItemImageInfos" i
            JOIN "BaseItems" b ON b."Id" = i."ItemId" WHERE b."Type" LIKE '%Movies.Movie'
            ORDER BY i."ImageType""#,

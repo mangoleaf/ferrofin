@@ -19,6 +19,7 @@ use ferrofin_core::{
     LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -119,7 +120,7 @@ async fn identifying_a_book_does_not_read_its_file() {
     );
 
     // The user clears the overview, then identifies the book.
-    let cleared = sqlx::query(r#"UPDATE "BaseItems" SET "Overview" = NULL WHERE "Path" = ?1"#)
+    let cleared = sql::query(r#"UPDATE "BaseItems" SET "Overview" = NULL WHERE "Path" = ?1"#)
         .bind(&path)
         .execute(db.pool())
         .await

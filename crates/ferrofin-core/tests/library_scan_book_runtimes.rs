@@ -17,6 +17,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -85,7 +86,7 @@ fn age(path: &Path, secs: u64) {
 
 /// The stored `RunTimeTicks` of the book whose path ends in `suffix`.
 async fn runtime(db: &Database, suffix: &str) -> Option<i64> {
-    sqlx::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" LIKE '%' || ?1"#)
+    sql::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" LIKE '%' || ?1"#)
         .bind(suffix)
         .fetch_one(db.pool())
         .await
@@ -94,7 +95,7 @@ async fn runtime(db: &Database, suffix: &str) -> Option<i64> {
 
 /// The stored `DateLastSaved` of the book whose path ends in `suffix`.
 async fn saved(db: &Database, suffix: &str) -> Option<String> {
-    sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Path" LIKE '%' || ?1"#)
+    sql::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Path" LIKE '%' || ?1"#)
         .bind(suffix)
         .fetch_one(db.pool())
         .await
@@ -104,7 +105,7 @@ async fn saved(db: &Database, suffix: &str) -> Option<String> {
 /// Sets the stored runtime of the book whose path ends in `suffix`, as a
 /// release before the count left it.
 async fn set_runtime(db: &Database, suffix: &str, ticks: i64) {
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = ?2 WHERE "Path" LIKE '%' || ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = ?2 WHERE "Path" LIKE '%' || ?1"#)
         .bind(suffix)
         .bind(ticks)
         .execute(db.pool())

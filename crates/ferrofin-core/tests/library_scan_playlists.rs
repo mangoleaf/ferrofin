@@ -32,6 +32,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -164,7 +165,7 @@ impl Fixture {
     /// The playlist at `rel`'s members, by their path relative to the
     /// library, in order.
     async fn members(&self, rel: &str) -> Vec<String> {
-        let rows: Vec<Option<String>> = sqlx::query_scalar(
+        let rows: Vec<Option<String>> = sql::query_scalar(
             r#"SELECT b."Path" FROM "LinkedChildren" l
                JOIN "BaseItems" b ON b."Id" = l."ChildId"
                WHERE l."ParentId" = ?1 ORDER BY l."SortOrder""#,
@@ -251,7 +252,7 @@ async fn a_playlist_file_is_a_playlist_of_its_entries() {
     assert_eq!(lists.parent_id.as_deref(), Some(library.as_str()));
 
     // Owned by nobody, open to everyone.
-    let meta: (String, bool) = sqlx::query_as(
+    let meta: (String, bool) = sql::query_as(
         r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(&album.id)
@@ -311,7 +312,7 @@ async fn a_rescan_follows_the_file() {
     assert_eq!(f.members(ALBUM_M3U).await, [THREE, ONE, THREE]);
 
     // Unchanged: nothing is read again, so members set elsewhere stay.
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" = 2"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" = 2"#)
         .bind(guid_to_db(f.id(BaseItemKind::Playlist, ALBUM_M3U)))
         .execute(f.db.writer())
         .await
@@ -373,20 +374,20 @@ async fn a_quiet_rescan_moves_rows_under_their_new_folders() {
     // its row gone (its own chain rows go with it, by the foreign key),
     // its child under the library.
     for (child, old) in [(&top, folder("Lists")), (&band, folder("Rock"))] {
-        let moved = sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
+        let moved = sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
             .bind(&library)
             .bind(child)
             .execute(f.db.writer())
             .await
             .expect("re-parent");
         assert_eq!(moved.rows_affected(), 1, "{child}");
-        let links = sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+        let links = sql::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
             .bind(&old)
             .execute(f.db.writer())
             .await
             .expect("chain");
         assert!(links.rows_affected() > 0, "{old}");
-        let gone = sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        let gone = sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&old)
             .execute(f.db.writer())
             .await
@@ -415,7 +416,7 @@ async fn a_quiet_rescan_moves_rows_under_their_new_folders() {
 
 /// The ids in `id`'s `AncestorIds` chain.
 async fn chain(db: &Database, id: Uuid) -> Vec<String> {
-    sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+    sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_all(db.pool())
         .await
@@ -452,7 +453,7 @@ async fn scanned(collection_type: CollectionTypeOptions, media: &std::path::Path
 
 /// The row stored at `id`, when there is one.
 async fn stored(db: &Database, id: Uuid) -> Option<BaseItemEntity> {
-    sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(db.pool())
         .await
@@ -501,7 +502,7 @@ async fn an_untyped_library_plans_its_playlist_files() {
     assert_eq!(playlist.parent_id, Some(guid_to_db(folder)));
     assert_eq!(playlist.media_type.as_deref(), Some("Audio"));
     let members: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
             .bind(&playlist.id)
             .fetch_one(db.pool())
             .await
@@ -598,12 +599,12 @@ async fn a_playlist_folder_reads_its_playlist_xml_when_it_changes() {
     assert_eq!(f.members(ROAD_TRIP).await, [TWO]);
 
     // Unchanged since: not read again, so members set elsewhere stay.
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" > 0"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" > 0"#)
         .bind(&row.id)
         .execute(f.db.writer())
         .await
         .expect("trim");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 1, ?2, 0)"#,
     )
@@ -644,7 +645,7 @@ async fn a_playlist_folder_reads_its_playlist_xml_when_it_changes() {
 async fn a_full_refresh_of_an_empty_playlist_keeps_its_repeats() {
     let f = Fixture::new().await;
     f.scan().await;
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(guid_to_db(f.id(BaseItemKind::Playlist, ALBUM_M3U)))
         .execute(f.db.writer())
         .await
@@ -671,7 +672,7 @@ async fn a_rescan_keeps_what_the_file_cannot_replace() {
     f.scan().await;
     let id = guid_to_db(f.id(BaseItemKind::Playlist, ALBUM_M3U));
     let owner = guid_to_db(Uuid::new_v4());
-    sqlx::query(
+    sql::query(
         r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2, "OpenAccess" = 0
            WHERE "PlaylistId" = ?1"#,
     )
@@ -684,7 +685,7 @@ async fn a_rescan_keeps_what_the_file_cannot_replace() {
     f.rewrite(ALBUM_M3U, "notes.txt\nmissing.mp3\n");
     f.scan().await;
     assert_eq!(f.members(ALBUM_M3U).await, [THREE, ONE, THREE]);
-    let meta: (String, bool) = sqlx::query_as(
+    let meta: (String, bool) = sql::query_as(
         r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(&id)
@@ -736,7 +737,7 @@ async fn a_scanned_playlist_is_saved_with_its_ownership_row() {
         ..BaseItemEntity::default()
     };
     let meta = || async {
-        sqlx::query_as::<_, (String, bool)>(
+        sql::query_as::<(String, bool)>(
             r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
         )
         .bind(&id)
@@ -752,7 +753,7 @@ async fn a_scanned_playlist_is_saved_with_its_ownership_row() {
     assert_eq!(meta().await, Some((guid_to_db(Uuid::nil()), true)));
 
     let owner = guid_to_db(Uuid::new_v4());
-    sqlx::query(
+    sql::query(
         r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2, "OpenAccess" = 0
            WHERE "PlaylistId" = ?1"#,
     )
@@ -772,7 +773,7 @@ async fn a_scanned_playlist_is_saved_with_its_ownership_row() {
 /// of them, which must agree.
 async fn shares(f: &Fixture, rel: &str) -> Vec<(Uuid, bool)> {
     let id = guid_to_db(f.id(BaseItemKind::Playlist, rel));
-    let rows: Vec<(String, bool)> = sqlx::query_as(
+    let rows: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -785,7 +786,7 @@ async fn shares(f: &Fixture, rel: &str) -> Vec<(Uuid, bool)> {
         .map(|(user, can_edit)| (Uuid::parse_str(&user).expect("uuid"), can_edit))
         .collect();
     let data: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&id)
             .fetch_one(f.db.pool())
             .await
@@ -851,7 +852,7 @@ async fn a_playlist_folders_xml_names_describes_and_shares_it() {
     assert_eq!(row.genres.as_deref(), Some("Pop"));
     assert!(!row.is_locked);
     assert_eq!(shares(&f, ROAD_TRIP).await, [(a, true), (b, false)]);
-    let owner: (String, bool) = sqlx::query_as(
+    let owner: (String, bool) = sql::query_as(
         r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(guid_to_db(id))

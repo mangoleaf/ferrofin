@@ -19,6 +19,7 @@ use ferrofin_core::{
     FerrofinServerApplicationPaths, ItemTypeLookup,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::collections::PlaylistManager;
@@ -38,7 +39,7 @@ const SHORTCUT: i64 = 1;
 
 /// Inserts a minimal item of `kind`.
 async fn seed_item(db: &Database, id: Uuid, kind: BaseItemKind) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name")
@@ -53,7 +54,7 @@ async fn seed_item(db: &Database, id: Uuid, kind: BaseItemKind) {
 
 /// Stores one link as Jellyfin may have left it: at `order`, gaps allowed.
 async fn seed_link(db: &Database, playlist: Uuid, order: i64, child: Uuid, child_type: i64) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, ?2, ?3, ?4)"#,
     )
@@ -69,7 +70,7 @@ async fn seed_link(db: &Database, playlist: Uuid, order: i64, child: Uuid, child
 /// The playlist's rows as stored, in order: `(SortOrder, ChildId, ChildType)`,
 /// the id as its exact text. Both numbers must be stored as integers.
 async fn stored(db: &Database, playlist: Uuid) -> Vec<(i64, String, i64)> {
-    sqlx::query_as::<_, (i64, String, i64, String)>(
+    sql::query_as::<(i64, String, i64, String)>(
         r#"SELECT "SortOrder", "ChildId", "ChildType",
                   typeof("SortOrder") || ' ' || typeof("ChildType")
            FROM "LinkedChildren" WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
