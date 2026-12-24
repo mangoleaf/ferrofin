@@ -58,12 +58,16 @@ Back up the data directory first, as for any major upgrade.
 This release holds two security fixes and has no migration. Upgrade soon if anyone but
 administrators has an account.
 
-- **Only an administrator, or an API key, can reset a password now.** The web client still shows
-  users who are not administrators a **Reset Password** button on their own profile: it no longer
-  works, and the page keeps showing its loading spinner. A user who knows their password can still
-  change or remove it there, and an administrator can reset it for one who does not.
+- **Only an administrator, or an API key, can reset a password now.** A script that resets one
+  with any other token gets `403`. The web client still shows users who are not administrators a
+  **Reset Password** button on their own profile: it no longer works, and the page keeps showing
+  its loading spinner. A user who knows their password can still change or remove it there, and
+  an administrator can reset it for one who does not.
 - **An administrator's reset signs the user out on every device**, as changing their password
   already did.
+- **Signing a device out now closes its open WebSockets**, as Jellyfin does. Before, they stayed
+  connected. A client that keeps one open, such as a home-automation integration, has to sign in
+  again.
 
 ## 1.6.1
 
