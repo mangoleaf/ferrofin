@@ -473,9 +473,7 @@ fn movie_ratings_not_finite_ignored() {
 /// .NET's `float.TryParse` reads the `NaN` and `Infinity` symbols in any case
 /// and whatever the `NumberStyles`, so upstream still assigns: the setter turns
 /// the value into no value, which clears a rating an earlier element set
-/// (`BaseNfoParser.cs` v12.4 :291-293, :537-539 and :969-983). Rust's parser
-/// also reads `inf`, which .NET does not; that spelling is the parsers'
-/// accepted sets differing, not `FiniteOrNull`, so it is not a case here.
+/// (`BaseNfoParser.cs` v12.4 :291-293, :537-539 and :969-983).
 #[rstest::rstest]
 #[case::rating("<communityrating>7.5</communityrating><rating>nan</rating>")]
 #[case::criticrating(
@@ -512,6 +510,90 @@ fn a_non_finite_rating_clears_an_earlier_one(#[case] elements: &str) {
     .expect("fetch succeeds");
     assert_eq!(result.item.community_rating, None);
     assert_eq!(result.item.critic_rating, None);
+}
+
+/// The community and critic rating a movie NFO with `elements` reads as.
+fn movie_ratings(elements: &str) -> (Option<f32>, Option<f32>) {
+    let nfo = format!(r#"<?xml version="1.0" encoding="utf-8"?><movie>{elements}</movie>"#);
+    let mut result = new_result(NfoItemKind::Movie);
+    fetch_movie(
+        &mut result,
+        "Test Data/Ratings_Styles.nfo",
+        &nfo,
+        &NfoConfiguration::default(),
+        &StaticExternalIds::new(["Tmdb"]),
+        &NoDirectoryService,
+    )
+    .expect("fetch succeeds");
+    (result.item.community_rating, result.item.critic_rating)
+}
+
+/// What a stock Jellyfin 12.4 stored for each value in `<criticrating>` (the
+/// default `NumberStyles`), `<rating>`, `<communityrating>` and
+/// `<ratings><rating><value>` (`NumberStyles.AllowDecimalPoint`; the first two
+/// after `,` became `.`), scanned from one movie each.
+#[rstest::rstest]
+#[case("7.5", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
+#[case("007.50", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
+#[case(".5", Some(0.5), Some(0.5), Some(0.5), Some(0.5))]
+#[case("5.", Some(5.0), Some(5.0), Some(5.0), Some(5.0))]
+#[case("10.5", Some(10.5), Some(10.5), None, Some(10.5))]
+#[case("1,000", Some(1000.0), Some(1.0), Some(1.0), None)]
+#[case("1,000.5", Some(1000.5), None, None, None)]
+#[case("1,5", Some(15.0), Some(1.5), Some(1.5), None)]
+#[case("1,,0", Some(10.0), None, None, None)]
+#[case(",5", None, Some(0.5), Some(0.5), None)]
+#[case("-2", Some(-2.0), None, None, None)]
+#[case("+5", Some(5.0), None, None, None)]
+#[case("1e1", Some(10.0), None, None, None)]
+#[case(" 7.5 ", Some(7.5), None, None, None)]
+#[case("\n7.5\n", Some(7.5), None, None, None)]
+#[case("\u{a0}7.5", None, None, None, None)]
+#[case("7.5\u{3000}", None, None, None, None)]
+#[case("1.2.3", None, None, None, None)]
+#[case("inf", None, None, None, None)]
+#[case("", None, None, None, None)]
+fn a_rating_reads_with_its_elements_number_styles(
+    #[case] text: &str,
+    #[case] critic: Option<f32>,
+    #[case] rating: Option<f32>,
+    #[case] community: Option<f32>,
+    #[case] value: Option<f32>,
+) {
+    assert_eq!(
+        movie_ratings(&format!(
+            "<criticrating>{text}</criticrating><rating>{text}</rating>"
+        )),
+        (rating, critic)
+    );
+    assert_eq!(
+        movie_ratings(&format!("<communityrating>{text}</communityrating>")),
+        (community, None)
+    );
+    assert_eq!(
+        movie_ratings(&format!(
+            r#"<ratings><rating name="imdb"><value>{text}</value></rating>
+               <rating name="tomatometerallcritics"><value>{text}</value></rating></ratings>"#
+        )),
+        (value, value)
+    );
+}
+
+/// A value .NET refuses leaves the rating an earlier element set, as Jellyfin
+/// 12.4 did. `inf` is Rust's spelling alone. `1e39` is no `<rating>`, and in a
+/// `<criticrating>` it overflows, which clears.
+#[rstest::rstest]
+#[case("inf", Some(60.0))]
+#[case("-inf", Some(60.0))]
+#[case("1e39", None)]
+fn a_refused_rating_keeps_an_earlier_one(#[case] text: &str, #[case] critic: Option<f32>) {
+    assert_eq!(
+        movie_ratings(&format!(
+            "<criticrating>60</criticrating><rating>6</rating>\
+             <criticrating>{text}</criticrating><rating>{text}</rating>"
+        )),
+        (Some(6.0), critic)
+    );
 }
 
 // ---------------------------------------------------------------------------

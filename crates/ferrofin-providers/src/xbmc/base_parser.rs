@@ -19,6 +19,7 @@ use ferrofin_common::providers;
 use ferrofin_model::data::PersonKind;
 use ferrofin_model::entities::MetadataField;
 use ferrofin_util::finite::finite_or_none;
+use ferrofin_util::invariant_float;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use ferrofin_util::ticks::TICKS_PER_SECOND;
 
@@ -328,7 +329,7 @@ impl<'a> BaseNfoParser<'a> {
             "sortname" => result.item.sort_name = Some(read_normalized_string(reader)),
             "criticrating" => {
                 let text = reader.read_element_content_as_string();
-                if let Ok(value) = text.trim().parse::<f32>() {
+                if let Some(value) = invariant_float::parse::<f32>(&text) {
                     // The `BaseItem` setters' `FiniteOrNull`: a parsed NaN or
                     // infinity is assigned as no value.
                     result.item.critic_rating = finite_or_none(Some(value));
@@ -458,14 +459,14 @@ impl<'a> BaseNfoParser<'a> {
             }
             "rating" => {
                 let rating = reader.read_element_content_as_string().replace(',', ".");
-                if let Ok(value) = rating.trim().parse::<f32>() {
+                if let Some(value) = invariant_float::parse_decimal_point::<f32>(&rating) {
                     result.item.community_rating = finite_or_none(Some(value));
                 }
             }
             "ratings" => Self::fetch_from_ratings_node(reader, &mut result.item),
             "communityrating" => {
                 let text = reader.read_element_content_as_string().replace(',', ".");
-                if let Ok(value) = text.trim().parse::<f32>()
+                if let Some(value) = invariant_float::parse_decimal_point::<f32>(&text)
                     && (0.0..=10.0).contains(&value)
                 {
                     result.item.community_rating = Some(value);
@@ -747,7 +748,7 @@ impl<'a> BaseNfoParser<'a> {
                 match reader.name() {
                     "value" => {
                         let val = reader.read_element_content_as_string();
-                        if let Ok(rating) = val.trim().parse::<f32>() {
+                        if let Some(rating) = invariant_float::parse_decimal_point::<f32>(&val) {
                             let rating = finite_or_none(Some(rating));
                             let is_tomato = rating_name.is_some_and(|n| {
                                 n.to_ascii_lowercase().contains("tomato")
