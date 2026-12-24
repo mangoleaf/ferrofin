@@ -116,6 +116,11 @@ pub struct FerrofinLibraryManager {
     /// The scans library changes asked for that no "Scan Media Library" run
     /// has started on yet.
     requested_scans: Arc<Mutex<Vec<ScanTarget>>>,
+    /// Held by a version merge or split from its first read to its last
+    /// write: each decides from the links it read, and two at once could
+    /// leave a version of a version, or a group half split. Upstream has no
+    /// such lock.
+    version_links: Arc<tokio::sync::Mutex<()>>,
     scan_tracker: Option<crate::scan_progress::ScanProgressTracker>,
     /// Chapter rows, for serving chapter thumbnails. Set by the composition
     /// root; `None` (unit tests) means an item has no chapter images. The
@@ -1255,6 +1260,7 @@ impl FerrofinLibraryManager {
             scan_progress: Arc::new(tokio::sync::watch::Sender::new(0)),
             refresh_task: Arc::new(std::sync::OnceLock::new()),
             requested_scans: Arc::new(Mutex::new(Vec::new())),
+            version_links: Arc::default(),
             scan_tracker: None,
             chapters: None,
             linked_children: None,
@@ -2597,20 +2603,18 @@ impl FerrofinLibraryManager {
         lock_queue(&self.scan_queue).record_edited(ids);
     }
 
-    /// `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)` through the
-    /// provider manager. Nothing without one (unit tests).
-    async fn save_metadata_edit(&self, id: Uuid) -> Result<(), ServiceError> {
-        match &self.providers {
-            Some(providers) => {
-                providers
-                    .update_to_repository(
-                        id,
-                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
-                    )
-                    .await
-            }
-            None => Ok(()),
+    /// Saves the videos whose version links changed, in order: `DateLastSaved`
+    /// (the Etag) and `ItemUpdated`, not upstream's whole
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, whose metadata
+    /// savers and image measurements have nothing new to write (owner decision
+    /// 2026-12-23). One that fails keeps none of the others from being saved;
+    /// the first error is returned.
+    async fn save_relinked(&self, videos: &[Uuid]) -> Result<(), ServiceError> {
+        let mut saved = Ok(());
+        for &video in videos {
+            saved = saved.and(self.persistence.touch_item_updated(video).await.map(drop));
         }
+        saved
     }
 
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
@@ -3444,6 +3448,7 @@ impl LibraryManager for FerrofinLibraryManager {
     }
 
     async fn merge_versions(&self, ids: &[Uuid]) -> Result<(), ServiceError> {
+        let _links = self.version_links.lock().await;
         // Resolve each supplied id to a persisted row, dropping any that are
         // missing, then de-duplicate and order by id (C# `.OrderBy(i => i.Id)`).
         let mut items = Vec::new();
@@ -3466,7 +3471,7 @@ impl LibraryManager for FerrofinLibraryManager {
         if let [only] = items.as_slice() {
             let id = Uuid::parse_str(&only.id)
                 .map_err(|_| ServiceError::invalid_input("malformed item id"))?;
-            return self.save_metadata_edit(id).await;
+            return self.save_relinked(&[id]).await;
         }
 
         // Pick the primary (`VideosController.MergeVersions`): the first item,
@@ -3496,53 +3501,61 @@ impl LibraryManager for FerrofinLibraryManager {
         let primary_uuid = Uuid::parse_str(&primary_id)
             .map_err(|_| ServiceError::invalid_input("malformed item id"))?;
         let merging: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
-        for item in &items {
-            let Ok(id) = Uuid::parse_str(&item.id) else {
-                continue;
-            };
-            if item.id == primary_id {
-                if item.primary_version_id.is_some() {
-                    self.persistence.set_primary_version_id(id, None).await?;
+        let mut changed: Vec<Uuid> = Vec::new();
+        let written = async {
+            for item in &items {
+                let Ok(id) = Uuid::parse_str(&item.id) else {
+                    continue;
+                };
+                if item.id == primary_id {
+                    if item.primary_version_id.is_some() {
+                        self.persistence.set_primary_version_id(id, None).await?;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if item.primary_version_id.as_deref() != Some(primary_id.as_str()) {
-                self.persistence
-                    .set_primary_version_id(id, Some(primary_uuid))
-                    .await?;
-            }
-            // `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
-            // (`:224`), whether its pointer moved or not: the metadata savers,
-            // `DateLastSaved`, the images and `ItemUpdated`, which tells open
-            // clients the video joined the group.
-            self.save_metadata_edit(id).await?;
-            // Its playlist and collection entries now name the primary
-            // (`RerouteLinkedChildReferencesAsync`, `LinkedChildrenService.
-            // RerouteLinkedChildren`: a parent already listing the primary
-            // drops the entry instead).
-            if let Some(linked) = &self.linked_children {
-                linked.reroute_linked_children(id, primary_uuid).await?;
-            }
-            // Its own merged versions move to the primary
-            // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-244`), so
-            // no version is left behind a version.
-            let versions = self.items.get_merged_version_ids(id).await?;
-            for &version in &versions {
-                if version != primary_uuid && !merging.contains(&version) {
+                if item.primary_version_id.as_deref() != Some(primary_id.as_str()) {
                     self.persistence
-                        .set_primary_version_id(version, Some(primary_uuid))
+                        .set_primary_version_id(id, Some(primary_uuid))
                         .await?;
+                    changed.push(id);
+                }
+                // Its playlist and collection entries now name the primary
+                // (`RerouteLinkedChildReferencesAsync`, `LinkedChildrenService.
+                // RerouteLinkedChildren`: a parent already listing the primary
+                // drops the entry instead).
+                if let Some(linked) = &self.linked_children {
+                    linked.reroute_linked_children(id, primary_uuid).await?;
+                }
+                // Its own merged versions move to the primary
+                // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-244`), so
+                // no version is left behind a version.
+                for version in self.items.get_merged_version_ids(id).await? {
+                    if version != primary_uuid && !merging.contains(&version) {
+                        self.persistence
+                            .set_primary_version_id(version, Some(primary_uuid))
+                            .await?;
+                        changed.push(version);
+                        if !changed.contains(&id) {
+                            changed.push(id);
+                        }
+                    }
                 }
             }
-            // A video that had versions of its own is saved again once its
-            // list is emptied (`:246-250`).
-            if !versions.is_empty() {
-                self.save_metadata_edit(id).await?;
-            }
+            Ok(())
         }
-        // `primaryVersion.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
-        // (`:253-254`), with its versions.
-        self.save_metadata_edit(primary_uuid).await
+        .await;
+        // Saved once every link is written, or the writes failed: a retry
+        // finds what was linked before the failure linked already. A merge
+        // with nothing left to link may be that retry, after the saves
+        // failed: it saves every video, as upstream always does (`:224`),
+        // and the primary's other versions, which may have moved to it then.
+        if written.is_ok() && changed.is_empty() {
+            changed.extend(ids.iter().filter(|&&id| id != primary_uuid));
+            let versions = self.items.get_merged_version_ids(primary_uuid).await?;
+            changed.extend(versions.iter().filter(|id| !merging.contains(id)));
+        }
+        changed.push(primary_uuid);
+        written.and(self.save_relinked(&changed).await)
     }
 
     async fn get_additional_parts(
@@ -3599,6 +3612,7 @@ impl LibraryManager for FerrofinLibraryManager {
     }
 
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _links = self.version_links.lock().await;
         let Some(item) = self.items.retrieve_item(item_id).await? else {
             return Err(ServiceError::not_found(format!("item {item_id}")));
         };
@@ -3631,26 +3645,31 @@ impl LibraryManager for FerrofinLibraryManager {
 
         // Clear the pointer of every merged version
         // (`GetLinkedAlternateVersions`), then the primary's own, so each
-        // becomes a standalone version again, and save each with
-        // `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`: the
-        // metadata savers, `DateLastSaved`, the images and `ItemUpdated`,
-        // which tells clients the versions split. Only merged versions split:
+        // becomes a standalone version again, then save them all, which tells
+        // clients the versions split. The primary is saved with nothing to
+        // split too, as upstream does (`:169-171`). Only merged versions split:
         // the files the scan grouped with the primary (its local versions)
         // stay in the group. Targeted single-column writes — a full-row save
         // of the loaded copies would revert any column another writer
         // changed since the load.
-        for id in merged {
-            self.persistence.set_primary_version_id(id, None).await?;
-            self.save_metadata_edit(id).await?;
+        let mut changed: Vec<Uuid> = Vec::new();
+        let written = async {
+            for id in merged {
+                self.persistence.set_primary_version_id(id, None).await?;
+                changed.push(id);
+            }
+            if let Some(primary) = self.items.retrieve_item(primary_id).await?
+                && primary.primary_version_id.is_some()
+            {
+                self.persistence
+                    .set_primary_version_id(primary_id, None)
+                    .await?;
+            }
+            Ok(())
         }
-        if let Some(primary) = self.items.retrieve_item(primary_id).await?
-            && primary.primary_version_id.is_some()
-        {
-            self.persistence
-                .set_primary_version_id(primary_id, None)
-                .await?;
-        }
-        self.save_metadata_edit(primary_id).await
+        .await;
+        changed.push(primary_id);
+        written.and(self.save_relinked(&changed).await)
     }
 
     async fn update_people(

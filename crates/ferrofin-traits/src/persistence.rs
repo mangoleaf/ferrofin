@@ -1897,6 +1897,8 @@ pub trait ItemPersistenceService: Send + Sync {
     /// the row's `DateLastSaved` (so its Etag moves) and announces `ItemUpdated`
     /// to the library-changed notifier. Returns whether the row exists.
     ///
+    /// A version merge or split saves each video it changed this way too.
+    ///
     /// The default writes nothing (for stub/fake services).
     ///
     /// # Errors
