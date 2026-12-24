@@ -3255,8 +3255,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         upstream_file: "Emby.Photos/PhotoProvider.cs",
         upstream_method: "FetchAsync",
         ferrofin: "What a refresh reads off a photo's file onto the item, and which stored \
-                   values it clears. ferrofin-drawing photo_provider.rs fetch, read_exif and \
-                   apply_exif (TagLib.File.Create and the image.ImageTag reads) and \
+                   values it clears. ferrofin-drawing photo_provider.rs fetch, read_exif, \
+                   primary_tiff (TagLibSharp 2.3.0 IFDReader, which reads on past a damaged \
+                   IFD or entry) and apply_exif (the image.ImageTag reads) and \
                    ferrofin-core library_scan.rs enrich_photo, photo_exif_written and \
                    overlay_photo: a custom provider runs after the merge, straight on the item, \
                    so the camera, software, orientation, exposure time, focal length, ISO, \
@@ -3281,6 +3282,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A comment TagLib# garbles by its character set reads as its text (owner decision, \
              gl-1613).",
             "The rating of a WebP or an AVIF without one is kept, as TagLib# opens neither.",
+            "In a damaged EXIF block a number cut short by the end is none and a text stops \
+             there, where TagLib# makes the number up and reads the text on into the next JPEG \
+             segment; a big-endian SHORT Exif or GPS pointer is followed, where TagLib# misreads \
+             it; an entry of a type and count TagLib# does not implement (a DOUBLE) is no value, \
+             where it throws and the photo is left alone; a PNG cut short after its eXIf chunk, \
+             or lacking only its IEND, is read (gl-1973 is whether it should be).",
         ],
     },
     VerifiedSubsystem {

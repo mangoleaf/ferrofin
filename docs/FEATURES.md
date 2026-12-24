@@ -341,6 +341,12 @@ Wired and working, with a documented limitation or lighter verification:
   orientation, exposure, focal length, ISO or rating the file's XMP packet still names stays as
   well, as Ferrofin does not read it there yet. **Accepted divergence:** an overview the user
   locked stays too; Jellyfin overwrites it.
+- **Damaged photo EXIF** — of a JPEG, TIFF or CR2 whose EXIF is damaged, the fields Jellyfin
+  reads are stored: those in the IFDs and values that are whole. **Accepted divergences:** a
+  number cut short by the end of the EXIF is none, where Jellyfin makes one up, and a text
+  stops there, where Jellyfin adds what follows it in a JPEG; a photo with an EXIF field of a
+  kind Jellyfin's tag library does not implement (a double-precision number, say), and a PNG
+  cut short after its EXIF, are read, where Jellyfin leaves them alone.
 - **Photo comment character sets** — **Accepted divergence:** a photo's EXIF comment
   (its `Overview`) reads as Jellyfin reads it where Jellyfin's text is readable, and as the
   text where it is not. Jellyfin 12.4 reads a comment under the `ASCII` or the all-zero code
