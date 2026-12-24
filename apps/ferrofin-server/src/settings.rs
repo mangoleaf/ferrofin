@@ -503,8 +503,22 @@ pub static SETTINGS: &[SettingSpec] = &[
         group: Group::Network,
         kind: whole_numbers(config::QUICK_CONNECT_PENDING_PER_IP_RANGE),
         default: "10",
-        description: "Unauthorized Quick Connect requests one client IP may hold at once.",
+        description: "Unauthorized Quick Connect requests one client IP may hold at once. An IPv6 \
+                      address counts by its /64.",
         running: |c| json!(c.quick_connect_pending_per_ip),
+        ..ROW
+    },
+    SettingSpec {
+        key: "quick_connect_pending_total",
+        env: Some("FERROFIN_QUICK_CONNECT_PENDING_TOTAL"),
+        env_read: PARSED_U32,
+        label: "Pending Quick Connect requests in total",
+        group: Group::Network,
+        kind: whole_numbers(config::QUICK_CONNECT_PENDING_TOTAL_RANGE),
+        default: "128",
+        description: "Unauthorized Quick Connect requests the server holds at once, from every \
+                      address together. Past that, the oldest is dropped.",
+        running: |c| json!(c.quick_connect_pending_total),
         ..ROW
     },
     SettingSpec {
