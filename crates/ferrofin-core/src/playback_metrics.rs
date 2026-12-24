@@ -137,7 +137,7 @@ async fn drain(db: Database, mut rx: mpsc::Receiver<Event>) {
 
 /// Runs `batch` in submission order inside a single transaction.
 async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
-    let mut tx = db.writer().begin().await?;
+    let mut tx = db.writer().begin_write().await?;
     for event in batch {
         match event {
             Event::Decided(decision, at) => {

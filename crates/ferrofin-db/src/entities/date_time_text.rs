@@ -18,11 +18,15 @@
 //! wrote, and leaves any other text as it is. Values that are not text go to
 //! sqlx's decoder itself. `decodes_as_sqlx_does` holds all three to what
 //! sqlx's decoder returns.
+//!
+//! A date column is `TEXT` in the same layout on PostgreSQL, and only text is
+//! read there; sqlx's own decoder takes nothing but a `TIMESTAMPTZ`.
 
 use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _, TimeZone as _, Utc,
 };
 use sqlx::error::BoxDynError;
+use sqlx::postgres::{PgTypeInfo, PgValueRef, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
 use sqlx::{Decode, Type, TypeInfo as _, ValueRef as _};
 
@@ -50,20 +54,42 @@ impl<'r> Decode<'r, Sqlite> for DateTimeText {
         if value.type_info().name() != "TEXT" {
             return <DateTime<Utc> as Decode<'r, Sqlite>>::decode(value).map(|v| Self(Some(v)));
         }
-        let text = <&str as Decode<'r, Sqlite>>::decode(value)?;
-        let parsed = match parse_stored(text) {
-            Some(parsed) => parsed,
-            None => sqlx_text_fallback(text)
-                .ok_or_else(|| format!("invalid datetime: {text}"))?
-                .with_timezone(&Utc),
-        };
-        Ok(Self(Some(parsed)))
+        parse(<&str as Decode<'r, Sqlite>>::decode(value)?).map(|v| Self(Some(v)))
+    }
+}
+
+impl Type<Postgres> for DateTimeText {
+    fn type_info() -> PgTypeInfo {
+        <str as Type<Postgres>>::type_info()
+    }
+
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        <str as Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for DateTimeText {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        <Option<&str> as Decode<'r, Postgres>>::decode(value)?
+            .map(parse)
+            .transpose()
+            .map(Self)
     }
 }
 
 impl From<DateTimeText> for Option<DateTime<Utc>> {
     fn from(value: DateTimeText) -> Self {
         value.0
+    }
+}
+
+/// Stored text as the instant it names.
+fn parse(text: &str) -> Result<DateTime<Utc>, BoxDynError> {
+    match parse_stored(text) {
+        Some(parsed) => Ok(parsed),
+        None => Ok(sqlx_text_fallback(text)
+            .ok_or_else(|| format!("invalid datetime: {text}"))?
+            .with_timezone(&Utc)),
     }
 }
 

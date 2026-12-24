@@ -18,6 +18,7 @@ pub mod export;
 pub mod item_data;
 pub mod normalized_usernames;
 mod placeholders;
+pub mod postgres;
 pub mod presentation_key;
 pub mod repair_markers;
 pub mod row_cache;

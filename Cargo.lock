@@ -1549,12 +1549,14 @@ name = "ferrofin-db"
 version = "0.4.1"
 dependencies = [
  "chrono",
+ "ferrofin-db",
  "ferrofin-model",
  "ferrofin-util",
  "futures-util",
  "libc",
  "libsqlite3-sys",
  "proc-macro2",
+ "rcgen",
  "rstest",
  "serde_json",
  "sha2 0.11.1",
@@ -5282,6 +5284,8 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.1",

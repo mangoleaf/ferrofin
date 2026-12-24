@@ -19,6 +19,9 @@
 //! A third keeps SQLite's handles in `ferrofin-db`: the other crates run
 //! statements through `ferrofin_db::sql`, and only the tests of
 //! [`SQLITE_ONLY`] reach sqlx's.
+//!
+//! A fourth keeps `begin()` for reads on the reader pool: a write transaction
+//! begins with `begin_write()`.
 
 use std::path::{Path, PathBuf};
 
@@ -351,7 +354,7 @@ fn a_limit_is_bound_only_where_listed() {
 /// derive that reads a row. (`#[sqlx(…)]`, its attribute, is no path.)
 const SQLX_ANYWHERE: &[&str] = &["Error", "FromRow"];
 
-/// The ways `ferrofin-db` hands out one of sqlx's SQLite handles.
+/// The ways `ferrofin-db` hands out one of sqlx's handles.
 const HANDED_OUT: &[&str] = &[
     "sqlite_pool()",
     "sqlite_writer()",
@@ -359,6 +362,10 @@ const HANDED_OUT: &[&str] = &[
     "Conn::Sqlite",
     "Handle::Sqlite",
     "Row::Sqlite",
+    "Pool::Postgres",
+    "Conn::Postgres",
+    "Handle::Postgres",
+    "Row::Postgres",
 ];
 
 /// The files outside `ferrofin-db` that may reach sqlx's SQLite handles, and why
@@ -426,6 +433,72 @@ fn reaches_sqlite(source: &str) -> Vec<(usize, &str)> {
         .filter(|(_, line)| !line.starts_with("//"))
         .filter(|(_, line)| names_sqlx(line) || HANDED_OUT.iter().any(|way| line.contains(way)))
         .collect()
+}
+
+/// The lines of `source` that begin a transaction with `begin()` on anything but
+/// the reader pool (`db.pool()`), a call chain split over lines included.
+fn begins_deferred(source: &str) -> Vec<usize> {
+    source
+        .match_indices(".begin()")
+        .map(|(at, _)| &source[..at])
+        .filter(|before| !before.trim_end().ends_with("pool()"))
+        .filter(|before| {
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            !line.trim_start().starts_with("//")
+        })
+        .map(|before| before.matches('\n').count() + 1)
+        .collect()
+}
+
+/// A write transaction holds the write lock from its start, whichever writer
+/// opens it: one that takes it later fails when another process wrote after its
+/// first read ([`ferrofin_db::Database::writer`]).
+#[test]
+fn write_transactions_take_the_lock_first() {
+    for (source, deferred) in [
+        ("let mut tx = db.writer().begin().await?;", true),
+        (
+            "let mut tx = self\n    .db\n    .writer()\n    .begin()\n    .await?;",
+            true,
+        ),
+        ("let mut tx = pool.begin().await?;", true),
+        ("let mut tx = db.writer().begin_write().await?;", false),
+        ("let mut tx = db.pool().begin().await?;", false),
+        ("// `.begin()` would be deferred", false),
+    ] {
+        assert_eq!(!begins_deferred(source).is_empty(), deferred, "{source}");
+    }
+
+    let (root, files) = rust_files_of_crates("");
+    let violations: Vec<String> = files
+        .iter()
+        .map(|path| {
+            (
+                path,
+                path.trim_prefix(&root).to_string_lossy().replace('\\', "/"),
+            )
+        })
+        // Where both are defined, and the tests of them.
+        .filter(|(_, rel)| {
+            rel != "crates/ferrofin-db/src/sql.rs" && !rel.starts_with("crates/ferrofin-db/tests/")
+        })
+        .flat_map(|(path, rel)| {
+            let source = std::fs::read_to_string(path).unwrap_or_default();
+            begins_deferred(&source)
+                .into_iter()
+                .map(move |line| format!("{rel}:{line}"))
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "transactions begun with `begin()`:\n  {}\n\n\
+         Rule: a transaction that writes begins with `db.writer().begin_write()`, \
+         which holds the write lock from its start. `begin()` is for reads that \
+         must see the same rows, on the reader pool: `db.pool().begin()`. A \
+         transaction nested in an open one is `begin()` too; nothing nests one \
+         yet, so teach `begins_deferred` its receiver.",
+        violations.join("\n  ")
+    );
 }
 
 /// PostgreSQL support rests on this: a statement on sqlx's own handle runs on

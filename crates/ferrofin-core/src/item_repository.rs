@@ -4948,7 +4948,7 @@ impl ItemRepository for FerrofinItemRepository {
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
         let modified = swap_image_files_dated(path1, path2).await?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
             sql::query(

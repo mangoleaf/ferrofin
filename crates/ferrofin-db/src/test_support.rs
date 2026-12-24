@@ -11,11 +11,17 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
 use crate::Database;
 use crate::sql::Pool;
 
-/// Opens a fresh in-memory database with the head schema applied.
+pub mod postgres;
+
+/// Opens a fresh database with the head schema applied: in memory, or on the
+/// PostgreSQL server [`postgres::TEST_DATABASE_URL`] names when it is set.
 ///
 /// # Panics
 /// When the database cannot be opened or migrated.
 pub async fn test_db() -> Database {
+    if let Some(server) = postgres::TestServer::configured() {
+        return server.migrated().await.open().await;
+    }
     let db = Database::connect_in_memory()
         .await
         .expect("in-memory connect");

@@ -1652,10 +1652,11 @@ pub async fn build_app_state(
             .with_chapters(Arc::clone(&chapter_repository))
             .with_remote_search_providers(search_providers)
             .with_dynamic_fetchers(wasm_host.provider_names())
-            .with_dynamic_image_providers(wasm_host.metadata_providers())
+            .with_dynamic_providers(wasm_host.metadata_providers())
             .with_studios(Arc::clone(&studios_client))
-            // The other "Choose Image" providers: fanart.tv (movies/series/
-            // artists/albums), TheAudioDb (artists/albums) and OMDb's poster
+            // The other "Choose Image" providers: fanart.tv (movies/box sets/
+            // music videos/series/seasons/artists/albums), TheAudioDb
+            // (artists/albums) and OMDb's poster
             // (movies/trailers/episodes; shared API key by default).
             .with_fanart(Arc::clone(&fanart_client))
             .with_audiodb(Arc::clone(&audiodb_client))
@@ -2254,6 +2255,8 @@ pub async fn build_app_state(
             Arc::clone(&media_encoder),
         )
         .with_live_tv(Arc::clone(&live_tv))
+        // `LiveStreamHelper`'s probe cache.
+        .with_probe_cache_dir(cache_root.child("mediainfo"))
         // `GetPlaybackMediaSources`' forced probe of a `.strm` shortcut or an
         // item with no main stream: a full refresh of that file with the
         // remote content probe on, awaited before the sources are read again.
