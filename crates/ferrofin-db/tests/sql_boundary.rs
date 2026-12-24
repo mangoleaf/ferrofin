@@ -659,6 +659,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "a repair of an adopted SQLite file",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_boot.rs",
+        1,
+        "starts a server on PostgreSQL, and one on SQLite beside it",
+    ),
+    (
         "apps/ferrofin-server/tests/request_statements.rs",
         1,
         "matches the text of the statements SQLite runs",

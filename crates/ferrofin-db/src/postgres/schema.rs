@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
-use sqlx::migrate::{MigrateError, Migrator};
-use sqlx::postgres::{PgConnection, PgPool};
+use sqlx::migrate::{Migrate as _, MigrateError, Migrator};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool};
 use sqlx::{ConnectOptions as _, Connection as _};
 
 use crate::error::{DbError, Result};
@@ -20,14 +20,14 @@ pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations-postgres");
 /// waiting statement, plain reads too, so this is how long a previous version that
 /// is still serving stands still per try, for each lock the migration has to wait
 /// for. The wait for another server's migrations to end counts as well.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How often a boot tries, all its pending migrations together. With the other two,
 /// a boot gives up after about 75 seconds of waiting for one lock.
 const LOCK_TRIES: u32 = 10;
 
 /// The pause between two tries, in which the queries that queued run.
-const LOCK_PAUSE: Duration = Duration::from_secs(5);
+pub(super) const LOCK_PAUSE: Duration = Duration::from_secs(5);
 
 /// Shows an operator which sessions may hold the lock a migration waits for.
 const OPEN_TRANSACTIONS: &str = "SELECT pid, application_name, client_addr, state, xact_start, \
@@ -84,11 +84,8 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 async fn run(pool: &PgPool, migrator: &Migrator, timeout: Duration, pause: Duration) -> Result<()> {
     // A connection of its own for each try: the timeout stays off the pool's, and
     // closing it frees the advisory lock that sqlx keeps after a failure.
-    let options = pool
-        .connect_options()
-        .as_ref()
-        .clone()
-        .options([("lock_timeout", format!("{}ms", timeout.as_millis()))]);
+    // sqlx logs a statement that takes a second, and one here is the whole schema.
+    let options = with_lock_timeout(&pool.connect_options(), timeout).disable_statement_logging();
     for attempt in 1.. {
         let mut conn = options.connect().await?;
         refuse_foreign_tables(&mut conn).await?;
@@ -98,27 +95,71 @@ async fn run(pool: &PgPool, migrator: &Migrator, timeout: Duration, pause: Durat
         let Err(error) = result else {
             break;
         };
-        let Some(waiting) = waiting_for_a_lock(&error, migrator) else {
-            return Err(error.into());
-        };
-        if attempt == LOCK_TRIES {
-            return Err(DbError::Postgres {
-                reason: format!(
-                    "{waiting} waited for a lock {LOCK_TRIES} times, {timeout:?} each, and another \
-                     session still holds it. Start the server again once it is free: it goes on \
-                     from there. To see the sessions with an open transaction, the oldest first: \
-                     {OPEN_TRANSACTIONS}"
-                ),
-            });
-        }
-        tracing::warn!(
-            migration = waiting,
-            attempt,
-            tries = LOCK_TRIES,
-            "a migration waits for a lock that another session holds; trying again"
-        );
-        tokio::time::sleep(pause).await;
+        before_next_try(error, migrator, attempt, timeout, pause).await?;
     }
+    Ok(())
+}
+
+/// A connection that holds the lock [`migrate`] takes, until it closes: no server
+/// migrates the database meanwhile, and no copy fills it. It is tried as often as
+/// [`migrate`] tries, and ends in the same error.
+///
+/// # Errors
+/// As [`migrate`], for the lock.
+pub(super) async fn lock(
+    options: &PgConnectOptions,
+    timeout: Duration,
+    pause: Duration,
+) -> Result<PgConnection> {
+    let options = with_lock_timeout(options, timeout);
+    let mut attempt = 1;
+    loop {
+        let mut conn = super::open(&options).await?;
+        let Err(error) = conn.lock().await else {
+            return Ok(conn);
+        };
+        conn.close().await.ok();
+        before_next_try(error, &MIGRATOR, attempt, timeout, pause).await?;
+        attempt += 1;
+    }
+}
+
+/// `options`, with a statement waiting for a lock no longer than `timeout`.
+fn with_lock_timeout(options: &PgConnectOptions, timeout: Duration) -> PgConnectOptions {
+    options
+        .clone()
+        .options([("lock_timeout", format!("{}ms", timeout.as_millis()))])
+}
+
+/// Pauses after try number `attempt`, which ended in `error`. Fails when that was
+/// the last one, or when `error` is not about a lock that another session holds.
+async fn before_next_try(
+    error: MigrateError,
+    migrator: &Migrator,
+    attempt: u32,
+    timeout: Duration,
+    pause: Duration,
+) -> Result<()> {
+    let Some(waiting) = waiting_for_a_lock(&error, migrator) else {
+        return Err(error.into());
+    };
+    if attempt == LOCK_TRIES {
+        return Err(DbError::Postgres {
+            reason: format!(
+                "{waiting} waited for a lock {LOCK_TRIES} times, {timeout:?} each, and another \
+                 session still holds it. Start the server again once it is free: it goes on \
+                 from there. To see the sessions with an open transaction, the oldest first: \
+                 {OPEN_TRANSACTIONS}"
+            ),
+        });
+    }
+    tracing::warn!(
+        migration = waiting,
+        attempt,
+        tries = LOCK_TRIES,
+        "a migration waits for a lock that another session holds; trying again"
+    );
+    tokio::time::sleep(pause).await;
     Ok(())
 }
 
@@ -319,6 +360,19 @@ mod tests {
             open.contains(&pid),
             "it lists the session that holds the lock"
         );
+
+        // The same for the lock alone.
+        let mut holder = pools.write.acquire().await.expect("connection").detach();
+        holder.lock().await.expect("the migrations' lock");
+        let error = lock(&pools.read.connect_options(), short, short)
+            .await
+            .expect_err("the lock is held")
+            .to_string();
+        assert!(
+            error.contains("the start of the migrations waited for a lock"),
+            "{error}"
+        );
+        holder.close().await.expect("release");
 
         // Any other failure is no reason to try again.
         let error = run(&pools.write, &later("SELECT nothing"), short, short)

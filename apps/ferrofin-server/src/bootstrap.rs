@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
 use ferrofin_db::Database;
+use ferrofin_db::postgres::DEFAULT_PORT;
 use ferrofin_mediaencoding::encoder::{
     EncoderValidator, FfmpegVersion, bsf_option_probe, filter_option_probe,
 };
@@ -542,7 +543,7 @@ pub fn check_application_paths(config: &Config) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// Returns an error if the data directory cannot be created, the database cannot
-/// be opened, or a migration fails, and on PostgreSQL once the migrations are done.
+/// be opened, or a migration fails.
 pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     std::fs::create_dir_all(&config.data_dir).with_context(|| {
         format!(
@@ -568,14 +569,6 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     db.run_migrations()
         .await
         .context("failed to apply database migrations")?;
-    if config.database.backend == DatabaseBackend::Postgres {
-        // Not every statement of the start-up below runs there yet (gl-641).
-        anyhow::bail!(
-            "Ferrofin's tables are now in the PostgreSQL database, but this build cannot run on \
-             one yet: set {} to `sqlite` and remove the other database settings",
-            ferrofin_db::postgres::setting("backend")
-        );
-    }
     // Import the owner/open-access/shares of each playlist that has no
     // permission row yet from its BaseItems.Data JSON (12.0 serialises them), on
     // every boot, before anything is served — a playlist without its permission
@@ -606,7 +599,19 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     if repaired > 0 {
         tracing::info!(items = repaired, "backfilled missing sort names");
     }
-    tracing::info!(database = %config.database_path().display(), "database ready");
+    match config.database.backend {
+        DatabaseBackend::Sqlite => {
+            tracing::info!(database = %config.database_path().display(), "database ready");
+        }
+        // The server answered to them, so none is a connection URL pasted into
+        // the wrong setting, which would hold the password.
+        DatabaseBackend::Postgres => tracing::info!(
+            host = config.database.host,
+            port = config.database.port.unwrap_or(DEFAULT_PORT),
+            database = config.database.name,
+            "database ready"
+        ),
+    }
     spawn_pool_sampler(&db);
     Ok(db)
 }

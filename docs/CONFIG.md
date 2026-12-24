@@ -325,9 +325,9 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 ## Database
 
 Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
-below are for running it on a PostgreSQL server, version 17 or later, **which this build cannot do
-yet**: with `postgres` it connects, checks the server and the database, creates its tables there,
-then stops and says so.
+below are for running it on a PostgreSQL server, version 17 or later. Name an empty database: the
+server creates its tables there and starts as a new server. One that has been set up before does not
+start on a database without a user, and says what to do instead.
 
 ```toml
 [database]
@@ -358,6 +358,8 @@ stops while one of these variables of PostgreSQL's own clients is in its environ
 `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they would change the connection unseen.
 
 The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
+The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an
+error and does not try again, so have systemd, Docker or Kubernetes start it again.
 `FERROFIN_DB_POOL` and `FERROFIN_DB_STATEMENT_CACHE`, [below](#library--database), size the
 connection pool, which has one connection more, for writes.
 

@@ -544,6 +544,15 @@ impl Database {
         Ok(())
     }
 
+    /// Which database is open.
+    #[must_use]
+    pub fn backend(&self) -> sql::Backend {
+        match self.backend {
+            BackendParts::Sqlite(_) => sql::Backend::Sqlite,
+            BackendParts::Postgres => sql::Backend::Postgres,
+        }
+    }
+
     /// The **reader** pool, for `SELECT`-shaped queries (`fetch_*`).
     ///
     /// Writes routed here still work (WAL + busy timeout), but belong on
@@ -1199,12 +1208,15 @@ impl Database {
     }
 
     /// The adoption record, if this database was adopted from a Jellyfin
-    /// generation by a Ferrofin that wrote one (see [`AdoptionState`]).
+    /// generation by a Ferrofin that wrote one (see [`AdoptionState`]). `None` on
+    /// PostgreSQL, where nothing is adopted.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn adoption_state(&self) -> Result<Option<AdoptionState>> {
-        let pool = self.sqlite_pool()?;
+        let Pool::Sqlite(pool) = &self.pool else {
+            return Ok(None);
+        };
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'FerrofinAdoption'",
         )
@@ -1227,12 +1239,15 @@ impl Database {
     /// Whether Jellyfin's `__EFMigrationsHistory` records `migration_id`, i.e.
     /// Jellyfin already ran that routine here before Ferrofin adopted the
     /// database. Always `false` on a Ferrofin-native database, which has no
-    /// such table (adoption keeps it untouched).
+    /// such table (adoption keeps it untouched), and on PostgreSQL.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn jellyfin_migration_applied(&self, migration_id: &str) -> Result<bool> {
-        jellyfin_migration_applied(&mut *self.sqlite_pool()?.acquire().await?, migration_id).await
+        let Pool::Sqlite(pool) = &self.pool else {
+            return Ok(false);
+        };
+        jellyfin_migration_applied(&mut *pool.acquire().await?, migration_id).await
     }
 
     /// Plants an adoption record as the gate would — for tests of the boot

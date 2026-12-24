@@ -2260,7 +2260,11 @@ impl FerrofinItemPersistenceService {
         if self.repair_done(META_KEY).await? {
             return Ok(0);
         }
-        if self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await? {
+        // PostgreSQL does not need it either: a new database has no score an
+        // earlier version wrote, and a copied one comes from a server that ran it.
+        if self.db.backend() == sql::Backend::Postgres
+            || self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await?
+        {
             self.mark_repair_done(META_KEY).await?;
             return Ok(0);
         }

@@ -3,11 +3,11 @@
 //! `FERROFIN_TEST_DATABASE_URL` names (`test_support::postgres`).
 
 use ferrofin_db::DbError;
-use ferrofin_db::postgres::{PostgresPools, PostgresSettings};
+use ferrofin_db::postgres::{PostgresPools, PostgresSettings, has_users};
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_model::secret::Secret;
-use sqlx::migrate::{Migration, MigrationType, Migrator};
-use sqlx::{AssertSqlSafe, PgPool, SqlSafeStr as _};
+use sqlx::migrate::{Migrate as _, Migration, MigrationType, Migrator};
+use sqlx::{AssertSqlSafe, Connection as _, PgPool, SqlSafeStr as _};
 
 /// What a connection of `pool` has `name` set to.
 async fn show(pool: &PgPool, name: &str) -> String {
@@ -173,4 +173,51 @@ async fn test_databases_are_separate() {
         .await
         .expect("look");
     assert!(!found);
+}
+
+/// What the answer to "does it hold a user" is while a copy fills the database:
+/// it waits for the lock the copy holds, then sees what the copy left.
+#[tokio::test]
+async fn has_users_waits_for_a_copy_that_is_running() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    for (end, held) in [("COMMIT", true), ("ROLLBACK", false)] {
+        let database = server.create("").await;
+        let pools = database.connect().await;
+        let mut copy = pools.write.acquire().await.expect("connection").detach();
+        copy.lock().await.expect("the migrations' lock");
+        sqlx::raw_sql(r#"BEGIN; CREATE TABLE "Users" AS SELECT 1 AS "Id""#)
+            .execute(&mut copy)
+            .await
+            .expect("a copy half-way");
+
+        let ending = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_database d ON d.oid = database
+                     WHERE locktype = 'advisory' AND NOT granted
+                       AND d.datname = current_database())",
+                )
+                .fetch_one(&pools.read)
+                .await
+                .expect("locks");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            sqlx::raw_sql(end)
+                .execute(&mut copy)
+                .await
+                .expect("the end of the copy");
+            copy.close().await.expect("release");
+        };
+        // Without the wait it answers at once, and `ending` never ends.
+        let both = async { tokio::join!(has_users(&database.settings), ending) };
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), both)
+            .await
+            .expect("it waited for the lock");
+        assert_eq!(answer.expect("an answer"), held, "after {end}");
+    }
 }
