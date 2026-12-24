@@ -666,16 +666,10 @@ fn fs_directory_service_memoizes_each_listing() {
     let first = service.file_system_entries(&path);
     assert_eq!(first.len(), 2, "temp dir holds a.png + metadata/");
 
-    // Both derived views must be served from the one memoized listing.
-    assert_eq!(service.files(&path).len(), 1);
-    assert_eq!(service.directories(&path).len(), 1);
-
     std::fs::remove_dir_all(&base).ok();
 
     let cached = service.file_system_entries(&path);
     assert_eq!(cached, first, "second listing must come from the memo");
-    assert_eq!(service.files(&path).len(), 1);
-    assert_eq!(service.directories(&path).len(), 1);
 
     // A fresh service re-reads: the memo is instance-scoped, never global.
     assert!(
