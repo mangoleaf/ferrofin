@@ -715,6 +715,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "the copy of the SQLite file made before the work",
     ),
     (
+        "crates/ferrofin-core/src/intro_skipper_repository.rs",
+        2,
+        "compares the two databases, and stores a row only SQLite can hold",
+    ),
+    (
         "crates/ferrofin-core/src/item_persistence_service.rs",
         5,
         "one compares the two databases, the others repair ratings, which only SQLite needs",
