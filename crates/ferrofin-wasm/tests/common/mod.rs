@@ -320,6 +320,8 @@ pub struct RecordingSegments {
     /// A plugin uninstalled just before a producer's output is kept, which is
     /// after the write passed the host's installed-and-enabled check.
     pub uninstalls: Option<(Arc<dyn PluginManager>, Uuid)>,
+    /// A run stopped as a producer's output is kept, the n-th one kept here.
+    pub stops: Option<(ferrofin_core::TaskProgress, usize)>,
 }
 
 #[async_trait::async_trait]
@@ -364,6 +366,11 @@ impl MediaSegmentManager for RecordingSegments {
     ) -> Result<(), ServiceError> {
         if let Some((plugins, id)) = &self.uninstalls {
             plugins.remove_plugin(*id).await?;
+        }
+        if let Some((run, nth)) = &self.stops
+            && self.deleted.lock().unwrap().len() + 1 == *nth
+        {
+            run.cancel_token().cancel();
         }
         provider.cache_segments(item_id, segments).await?;
         let id = ferrofin_traits::media_segments::media_segment_provider_id(provider.name());

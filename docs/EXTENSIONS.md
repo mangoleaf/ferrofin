@@ -488,8 +488,10 @@ or a photo with an old EXIF date is offered like any other. An item is left for 
 pass while its library turns the plugin's segments off (Media segment providers in the
 library's settings), or when the server refused the plugin's segment write for it. When
 the plugin's circuit breaker or a lost call stops a pass, the items it did not reach are
-offered after the restart. Offers are recorded a page of items at a time, so a server that stops
+offered after the restart. Offers are recorded a page of items at a time, so a server that is killed
 partway through a page offers that page's items again: analysis must be idempotent.
+Stopping the task ends its pass at the item it is on, which the next run offers again with
+the ones after it.
 Uninstalling a plugin forgets what it was offered, so installed again it is offered the
 whole library. Servers before this record kept a watermark instead, the newest creation
 time offered; on upgrade, each plugin's first pass counts every item at or before its
@@ -680,7 +682,9 @@ has left. So do `http-fetch`, the extraction functions and the library reads: on
 waiting when the call's time is up is cut there, and the call fails as an overrun. A trap or
 overrun fails that one call
 and the instance is rebuilt; three consecutive failures trip a circuit breaker that
-sidelines the plugin until restart. A call still stuck in a host function
+sidelines the plugin until restart. A guest is not told that its task was stopped: a
+`run-task` or `scan-media` call in progress goes on to its end or its deadline, and one
+still queued is not made. A call still stuck in a host function
 `FERROFIN_WASM_CALL_GRACE_SECS` (default 10 s) past its deadline disables the plugin until
 restart at once, and its thread is abandoned; the same watch skips a plugin stuck while
 loading at startup and refuses one stuck during install validation. The server never goes
