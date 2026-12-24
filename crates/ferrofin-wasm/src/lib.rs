@@ -1990,7 +1990,8 @@ impl WasmMediaAnalysisTask {
     ///
     /// `false` when the switch cannot be noted in the plugin's state (full or
     /// unwritable): the pass then offers the plugin nothing, as an item it left
-    /// unrecorded on purpose would be recorded by the repeat.
+    /// unrecorded on purpose would be recorded by the repeat. `false` too once
+    /// the plugin was uninstalled.
     async fn switch_from_watermark(
         &self,
         plugin: &LoadedPlugin,
@@ -2039,18 +2040,28 @@ impl WasmMediaAnalysisTask {
                 &put_aside,
             )
             .await?;
+        if self.forget_if_uninstalled(plugin.descriptor.id).await? {
+            return Ok(false);
+        }
         info!(
             plugin = plugin.descriptor.name,
             recorded,
             put_aside = put_aside.len(),
             "analysis offers are now recorded per item: the items up to the old watermark count as offered"
         );
-        if let Err(error) = capabilities::set_state_capped(
-            Some(&plugin.state_path),
-            SWITCHED_WATERMARK_KEY,
-            Some(watermark.to_string().into_bytes()),
-            self.state_total_cap,
-        ) {
+        let noted = capabilities::hold_files(
+            self.plugin_manager.as_ref(),
+            &plugin.descriptor.id.to_string(),
+        )
+        .and_then(|_hold| {
+            capabilities::set_state_capped(
+                Some(&plugin.state_path),
+                SWITCHED_WATERMARK_KEY,
+                Some(watermark.to_string().into_bytes()),
+                self.state_total_cap,
+            )
+        });
+        if let Err(error) = noted {
             warn!(
                 plugin = plugin.descriptor.name,
                 %error,
@@ -2158,8 +2169,20 @@ struct OfferOutcome {
 }
 
 impl WasmMediaAnalysisTask {
+    /// Whether the plugin was uninstalled during its pass. The uninstall forgot
+    /// the plugin's offers, so the ones the pass has recorded since are
+    /// forgotten here: call it after recording.
+    async fn forget_if_uninstalled(&self, plugin_id: Uuid) -> Result<bool, ServiceError> {
+        if self.plugin_manager.get_plugin(plugin_id).await?.is_some() {
+            return Ok(false);
+        }
+        self.offered_items.forget_plugin(plugin_id).await?;
+        Ok(true)
+    }
+
     /// Offers `ids` to `plugin` a page at a time and records the ones it
-    /// offered, each page once it is done (or fails partway).
+    /// offered, each page once it is done (or fails partway). Ends with the
+    /// page during which the plugin was uninstalled.
     async fn offer(
         &self,
         cx: &capabilities::Collaborators,
@@ -2177,8 +2200,9 @@ impl WasmMediaAnalysisTask {
             self.offered_items
                 .mark_offered(plugin.descriptor.id, &offered)
                 .await?;
+            let uninstalled = self.forget_if_uninstalled(plugin.descriptor.id).await?;
             page?;
-            if outcome.refused.is_some() {
+            if uninstalled || outcome.refused.is_some() {
                 break;
             }
         }

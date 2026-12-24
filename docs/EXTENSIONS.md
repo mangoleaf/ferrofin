@@ -393,6 +393,13 @@ An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugi
 still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/state.json`, and
 each start deletes it before loading the directory and does not load it while it cannot.
 
+An uninstall takes effect at once, also while the plugin runs. A guest call in progress goes on,
+but the plugin's own storage takes nothing more from it (`set-state` and `create-collection`
+return an error), and the "Plugin media analysis" task offers the plugin no more than the page
+of items it is on. The plugin installed again starts clean after the restart. A second server on
+the same data directory (the old one during a rolling update) does not know of the uninstall:
+what its copy of the plugin stores until it stops can stay behind.
+
 **The plugin's image.** A package whose repository entry has an `imageUrl` gets that image
 as its dashboard icon, as on Jellyfin: the install downloads it into the plugin's directory
 (`{config_dir}/plugins/{id}/`), and a catalog fetch downloads it for an installed plugin

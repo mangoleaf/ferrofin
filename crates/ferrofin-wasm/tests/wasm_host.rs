@@ -2442,6 +2442,69 @@ fn policy_writer_wat() -> String {
         .replace("(component", &format!("(component{prelude}"))
 }
 
+/// gl-1653: an uninstall made while the plugin's analysis runs leaves nothing
+/// a new install would start from. The guest's segment write has passed the
+/// host's check when the uninstall runs, and the pass records the page it
+/// offered after the uninstall forgot the plugin's offers. A write made later
+/// by another holder of the plugin's segment cache leaves nothing either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uninstall_during_an_analysis_leaves_nothing_behind() {
+    use ferrofin_traits::media_segments::MediaSegmentProvider;
+    use ferrofin_traits::persistence::ItemPersistenceService;
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
+    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let item = uuid::Uuid::new_v4();
+    ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
+        .save_items(&[dated_movie(item, &dir.path().join("a.mkv"), Some(1))])
+        .await
+        .unwrap();
+    let load_dir = dir.path().to_path_buf();
+    let host = tokio::task::spawn_blocking(move || {
+        WasmPluginHost::load(&load_dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let id = host.plugins()[0].descriptor.id;
+    let plugins: Arc<dyn PluginManager> = Arc::new(
+        common::installed_plugins(dir.path(), host.registered_plugins())
+            .with_offered_items(offered_store(&db)),
+    );
+    let mut collaborators = analysis_collaborators(db_library(&db));
+    collaborators.plugins = Arc::clone(&plugins);
+    collaborators.media_segments = Arc::new(common::RecordingSegments {
+        uninstalls: Some((Arc::clone(&plugins), id)),
+        ..Default::default()
+    });
+    host.set_runtime_collaborators(collaborators);
+    let task = host.analysis_task(&plugins, offered_store(&db)).unwrap();
+    task.execute(&ferrofin_core::TaskProgress::default())
+        .await
+        .unwrap();
+
+    assert!(plugins.get_plugin(id).await.unwrap().is_none());
+    let segments = dir.path().join(format!("{id}.segments"));
+    assert!(!segments.exists(), "the segment cache is back");
+    assert_eq!(
+        offered_to(&db, id).await,
+        Vec::<uuid::Uuid>::new(),
+        "installed again, the plugin is offered the whole library"
+    );
+    ferrofin_core::CachedMediaSegmentProvider::new(
+        "Hello".to_owned(),
+        id,
+        plugins,
+        Vec::new(),
+        segments.clone(),
+    )
+    .cache_segments(item, &[])
+    .await
+    .expect("the cache is gone, which fails nobody");
+    assert!(!segments.exists(), "a later write put the cache back");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_before_reply() {
