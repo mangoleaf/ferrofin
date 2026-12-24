@@ -4090,21 +4090,16 @@ macro_rules! plugins_version_gate {
     };
 }
 
-/// How a server configuration save prepares the metadata and cache folders
-/// (`POST /System/Configuration`, `POST /Startup/Complete`).
-const SERVER_CONFIGURATION_FOLDERS: &str = "The metadata and cache folders are prepared \
-     (created, the cache folder with its .jellyfin-cache marker and CACHEDIR.TAG) before \
-     system.json is written, so one that cannot be, or a cache folder holding another kind's \
-     .jellyfin-* marker, fails the save with a 500 and nothing is saved; upstream writes \
-     system.xml first and then throws in UpdateMetadataPath or UpdateCachePath, so its 500 \
-     answers a save that stays, and the ConfigurationUpdated subscribers never run for it. \
-     Jellyfin bug not ported.";
-
-/// The default cache folder a server configuration save leaves alone.
-const SERVER_CONFIGURATION_DEFAULT_CACHE: &str = "With CachePath empty, the cache folder in \
-     use is not prepared again, so a .jellyfin-cache marker or CACHEDIR.TAG deleted from it \
-     comes back only at a restart; upstream's UpdateCachePath prepares it after every save. \
-     Fix path: gl-2057.";
+/// How a server configuration save prepares the metadata and cache folders.
+const SERVER_CONFIGURATION_FOLDERS: &str = "The metadata folder, and the folder of a CachePath \
+     the save changes, are prepared (created, the cache folder with its .jellyfin-cache marker \
+     and CACHEDIR.TAG) before system.json is written, so one that cannot be, or a changed \
+     CachePath holding another kind's .jellyfin-* marker, fails the save with a 500 and \
+     nothing is saved. The cache folder already in use is prepared after the write, and when it cannot be, \
+     the save answers its 204 and one warning is logged. Upstream writes system.xml first and \
+     then throws in UpdateMetadataPath or UpdateCachePath, so its 500 answers a save that \
+     stays (measured on 12.4 with a cache folder it may not write to), and the \
+     ConfigurationUpdated subscribers never run for it. Jellyfin bug not ported.";
 
 /// How a server configuration save handles `IsPortAuthorized` while the saved
 /// ports differ from the ports served.
@@ -7114,10 +7109,11 @@ pub const VERIFIED: &[Verified] = &[
                false while the saved ports differ from those served; prepare_metadata_path: \
                ValidateMetadataPath's 404 for a changed MetadataPath that is not a directory, \
                then UpdateMetadataPath's CreateDirectory; the same for a changed CachePath, \
-               ValidateCachePath, then UpdateCachePath's CreateAndCheckMarker and \
-               CreateCacheDirTag in prepare_cache_path; the atomic write of system.json, \
+               ValidateCachePath, then prepare_cache_path; the atomic write of system.json, \
                upstream's system.xml; the live document swapped, with publish_key_policies, \
-               set_cache_path and set_internal_metadata_path) → the listeners, for \
+               set_cache_path and set_internal_metadata_path; UpdateCachePath's \
+               CreateAndCheckMarker and CreateCacheDirTag in prepare_cache_path, on the cache \
+               folder in use, the live one when CachePath is empty) → the listeners, for \
                ConfigurationUpdated's subscribers: ApplicationHost.OnConfigurationUpdated \
                (ferrofin-server tls.rs CertificatePathCheck for ValidateSslCertificate; commit's \
                IsPortAuthorized for the port check), LibraryManager.ConfigurationUpdated and \
@@ -7131,7 +7127,7 @@ pub const VERIFIED: &[Verified] = &[
                ProviderManager.OnConfigurationUpdated (none needed: there is no provider-list \
                cache to clear, MetadataOptions are read on each call); ConfigurationUpdating \
                has no subscriber at v12.4 → 204",
-        date: "2026-12-12",
+        date: "2026-12-23",
         divergences: &[
             "A stored IsStartupWizardCompleted = true is kept whatever the body says, read \
          under the save lock so a save that raced the completion cannot clear it either: no \
@@ -7142,7 +7138,6 @@ pub const VERIFIED: &[Verified] = &[
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
             SERVER_CONFIGURATION_LISTENERS_FIRST,
             SERVER_CONFIGURATION_FOLDERS,
-            SERVER_CONFIGURATION_DEFAULT_CACHE,
             "An omitted member binds to its type's zero value (false, 0, empty), not to its C# \
          initializer (QuickConnectAvailable and EnableCaseSensitiveItemIds true, MinResumePct \
          5, MaxResumePct 90, LogFileRetentionDays 3, …), and a nested object (in \
@@ -10590,7 +10585,7 @@ pub const VERIFIED: &[Verified] = &[
                queued handler for it races TaskManager.AddTasks, logging that \
                QueueScheduledTask found no task when it runs first and scanning when it runs \
                after",
-        date: "2026-12-12",
+        date: "2026-12-23",
         divergences: &[
             "The flag is set on the document read under the save lock, so a server \
          configuration save that lands while the completion waits is kept with it; upstream's \
@@ -10598,7 +10593,6 @@ pub const VERIFIED: &[Verified] = &[
          is live, so a ReplaceConfiguration between its two statements is stored without the \
          flag. Jellyfin bug not ported.",
             SERVER_CONFIGURATION_FOLDERS,
-            SERVER_CONFIGURATION_DEFAULT_CACHE,
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
             SERVER_CONFIGURATION_LISTENERS_FIRST,
             SERVER_CONFIGURATION_RESTART_PENDING,
