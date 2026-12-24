@@ -195,6 +195,58 @@ jobs:
           df -h /
           du -sh target || true # absent when the job failed before building
 
+  # ferrofin-db's PostgreSQL tests, which return early in lint-tests for want of a server, on the
+  # oldest supported major and the newest released one.
+  postgres:
+    if: *not-release-pr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    strategy:
+      fail-fast: false # one failing major must not hide the other's result
+      matrix:
+        postgres: [17, 19] # move the second to each new major once it is released
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_PASSWORD: ferrofin-test # a throwaway server only this job reaches
+          # Without the first it trusts its own loopback, password or not. fsync=off is for a test server
+          # alone: a crash can lose the database.
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # Same master-commit pin as clippy (see the note there).
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.100.1 # = rust-toolchain.toml
+      - run: rustup toolchain uninstall stable # keeps rust-cache's key stable (see clippy)
+      # Before rust-cache and install-action, so `sccache` is on PATH for any cargo they run.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          version: v0.16.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          save-if: ${{ github.event_name == 'push' && matrix.postgres == 17 }} # both majors build the same thing
+      # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+      - env:
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
+        run: scripts/postgres-tests.sh
+      - name: sccache stats
+        if: always()
+        run: ${SCCACHE_PATH} --show-stats
+
   # The supply chain, without a build: cargo-deny checks the crates the workspace and the
   # wasm-hello guest build against the RustSec advisory database (yanked versions included) and
   # deny.toml's license, ban and source rules, cargo-machete looks for declared but unused
@@ -268,20 +320,21 @@ jobs:
     # Renamed as well as skipped in the release PR's run (see benchmark-report): a skipped
     # check named `lint` on the commit could pass for the push run's failed one.
     name: ${{ (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && 'lint (release PR, checked by its push run)' || 'lint' }}
-    needs: [clippy, lint-tests, vet]
+    needs: [clippy, lint-tests, postgres, vet]
     # always(): a failed or cancelled job must fail this check, not leave it skipped
     if: ${{ always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: clippy, every test partition and cargo vet passed
+      - name: clippy, every test partition, both PostgreSQL majors and cargo vet passed
         env:
           CLIPPY: ${{ needs.clippy.result }}
           TESTS: ${{ needs.lint-tests.result }}
+          POSTGRES: ${{ needs.postgres.result }}
           VET: ${{ needs.vet.result }}
         run: |
-          echo "clippy: $CLIPPY, lint-tests: $TESTS, vet: $VET"
-          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$VET" = success ]
+          echo "clippy: $CLIPPY, lint-tests: $TESTS, postgres: $POSTGRES, vet: $VET"
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$POSTGRES" = success ] && [ "$VET" = success ]
 
   shell-tests:
     if: *not-release-pr
@@ -316,8 +369,8 @@ jobs:
           fetch-depth: 0   # version.bats reads tags
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck sqlite3 jq curl python3-pil python3-icu python3-yaml
       - run: pip install git-cliff==2.14.2   # = mise.toml and release.yml; git-cliff.bats runs it
-      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
-      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
+      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/postgres-tests.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
+      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/postgres-tests.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
       - run: bats scripts/tests
       - run: make test-gates-offline   # the gates' own shellcheck, bats and Python tests: one list, in the Makefile
       - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -365,6 +418,17 @@ jobs:
       fail-fast: false # one failing shard must not hide another's result
       matrix:
         shard: [core, heavy, rest]
+    services: # for ferrofin-db's PostgreSQL code (coverage-gate.sh)
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ferrofin-test # a throwaway server only this job reaches
+          # Without the first it trusts its own loopback, password or not. fsync=off is for a test server
+          # alone: a crash can lose the database.
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -397,6 +461,7 @@ jobs:
       - name: coverage gate (per crate)
         env:
           SHARD: ${{ matrix.shard }}
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
         run: scripts/coverage-gate.sh "$SHARD"
       - name: sccache stats
         if: always()

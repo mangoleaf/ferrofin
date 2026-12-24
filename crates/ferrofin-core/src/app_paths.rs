@@ -220,7 +220,7 @@ impl FerrofinServerApplicationPaths {
     /// cache its `CACHEDIR.TAG` ([`Self::prepare_cache_path`]).
     ///
     /// Idempotent. The configuration manager prepares the metadata directory,
-    /// and a cache root a later configuration change selects.
+    /// and the cache root in use after each save of the server configuration.
     ///
     /// # Errors
     ///

@@ -42,6 +42,7 @@ use crate::auth::RequireAuth;
 use crate::error::ApiError;
 use crate::extract::{JsonBody, Query, RequiredRouteString, RouteParameter};
 use crate::handlers::items::effective_user_id;
+use crate::handlers::query_parse::parse_dotnet_int;
 use crate::state::AppState;
 
 /// The rewind skip length (ms) stored when the `skipBackLength` custom pref is
@@ -116,18 +117,6 @@ fn index_by_name(value: Option<i32>) -> Option<String> {
 /// `Enum.TryParse<IndexingKind>(value, true, …) ? indexBy : null` does.
 fn index_by_from_name(name: Option<&str>) -> Option<i32> {
     name.and_then(|n| enum_try_parse(n, IndexingKind::ALL))
-}
-
-/// C# `int.Parse(value, CultureInfo.InvariantCulture)` (`NumberStyles.Integer`):
-/// a sign and ASCII digits, with the white space it allows around them
-/// (U+0009–U+000D, U+0020) and the trailing NULs .NET ignores. `None` where
-/// upstream throws (a 500 not ported).
-fn parse_dotnet_int(value: &str) -> Option<i32> {
-    value
-        .trim_end_matches('\0')
-        .trim_matches(|c| matches!(c, '\t'..='\r' | ' '))
-        .parse()
-        .ok()
 }
 
 /// C# `bool.Parse`: `True` or `False` in any case, ignoring white space and

@@ -476,8 +476,11 @@ impl Database {
     /// fails to apply, and on PostgreSQL what
     /// [`migrate`](crate::postgres::schema::migrate) does.
     pub async fn run_migrations(&self) -> Result<()> {
-        if let Pool::Postgres(writer) = &self.writer {
-            return crate::postgres::schema::migrate(writer).await;
+        match &self.writer {
+            Pool::Sqlite(_) => {}
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => {
+                return crate::postgres::schema::migrate(writer).await;
+            }
         }
         // File-backed databases were already migrated on a dedicated
         // connection inside `connect_sized` (see the staleness note there);

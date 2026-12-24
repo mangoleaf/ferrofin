@@ -1,7 +1,8 @@
 //! `ferrofin_db::sql` on PostgreSQL: the write lock between two servers, what a
-//! failed statement does to its transaction, and values on the way in and out.
+//! failed statement does to its transaction, connections the server cut off, and
+//! values on the way in and out.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use ferrofin_db::{Database, DbError, sql};
@@ -236,6 +237,75 @@ async fn a_read_transaction_sees_one_state() {
         assert!(write.is_err(), "it holds no lock");
     }
     assert_eq!(number(&one, READ).await, 4);
+}
+
+/// The session of `pool`'s only connection, once that is back in the pool.
+async fn session(pool: &sql::Pool) -> i32 {
+    let pid = sql::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(pool)
+        .await
+        .expect("read");
+    let back = async {
+        while pool.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let back = tokio::time::timeout(Duration::from_secs(5), back).await;
+    back.expect("the connection is back in the pool");
+    assert_eq!(pool.size(), 1);
+    pid
+}
+
+/// Ends the session `pid`, as a restart of the database server does.
+async fn terminate(db: &Database, pid: i32) {
+    let ended: bool = sql::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+        .bind(pid)
+        .fetch_one(db.pool())
+        .await
+        .expect("terminate");
+    assert!(ended, "session {pid} is still there");
+}
+
+/// A pooled connection cut off while it was idle is replaced, and nothing fails.
+#[tokio::test]
+async fn a_connection_that_died_idle_is_replaced() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    for pool in [one.pool(), one.writer()] {
+        let died = session(pool).await;
+        terminate(&other, died).await;
+        // Longer than `PING_AFTER_IDLE`.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_ne!(session(pool).await, died);
+    }
+}
+
+/// The writer's connection cut off in use fails that write, and the next one
+/// works.
+#[tokio::test]
+async fn a_writer_that_died_in_use_fails_one_write() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let add = "UPDATE counter SET n = n + 1";
+    let mut tx = one.writer().begin_write().await.expect("begin");
+    let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read");
+    terminate(&other, pid).await;
+    let failed = sql::query(add).execute(&mut *tx).await;
+    failed.expect_err("the session is gone");
+    drop(tx);
+    assert_eq!(run(&one, add).await, 1);
+    // The same for a bare write, unless a slow host sends it so late that the
+    // connection is pinged first.
+    let idle_at_most = Instant::now();
+    terminate(&other, session(one.writer()).await).await;
+    let failed = sql::query(add).execute(one.writer()).await;
+    assert!(failed.is_err() || idle_at_most.elapsed() >= Duration::from_secs(1));
+    assert_eq!(run(&one, add).await, 1);
 }
 
 /// Reads never wait for the lock, on the writer included.
