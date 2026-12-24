@@ -26,6 +26,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_model::tasks::{TaskTriggerInfo, TaskTriggerInfoType};
 use ferrofin_traits::activity::ActivityManager;
@@ -629,7 +630,7 @@ impl ScheduledTask for OptimizeDatabaseTask {
         self.db.truncate_wal().await.map_err(ServiceError::from)?;
         // Unlike upstream, no `ANALYZE`, and no `PRAGMA optimize` either:
         // see the type's doc.
-        sqlx::query("VACUUM")
+        sql::query("VACUUM")
             .execute(self.db.writer())
             .await
             .map_err(db_err)?;
@@ -693,7 +694,7 @@ impl ScheduledTask for CleanupUserDataTask {
             return Ok(());
         }
         let detached: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
                 .bind(PLACEHOLDER_ID)
                 .fetch_one(self.db.pool())
                 .await
@@ -1732,7 +1733,7 @@ mod tests {
             let user_id = user.id.clone();
             let key = key.to_owned();
             async move {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "UserData"
                        ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                         "PlaybackPositionTicks", "Played", "RetentionDate")
@@ -1771,12 +1772,11 @@ mod tests {
         assert_eq!(task.key(), "CleanupUserDataTask");
         task.execute(&TaskProgress::default()).await.expect("run");
 
-        let remaining: Vec<String> = sqlx::query_scalar(
-            r#"SELECT "CustomDataKey" FROM "UserData" ORDER BY "CustomDataKey""#,
-        )
-        .fetch_all(db.pool())
-        .await
-        .expect("query");
+        let remaining: Vec<String> =
+            sql::query_scalar(r#"SELECT "CustomDataKey" FROM "UserData" ORDER BY "CustomDataKey""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("query");
         assert_eq!(
             remaining,
             vec!["live".to_owned(), "recent".to_owned(), "undated".to_owned()]

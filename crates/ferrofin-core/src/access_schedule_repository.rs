@@ -3,6 +3,7 @@
 //! Port of the `User.AccessSchedules` navigation `UserManager.UpdatePolicyAsync`
 //! clears and refills, and `GetUserDto` reads back.
 
+use ferrofin_db::sql;
 use ferrofin_model::users::{AccessSchedule, DynamicDayOfWeek};
 use ferrofin_traits::error::ServiceError;
 use sqlx::sqlite::SqlitePool;
@@ -24,7 +25,7 @@ pub async fn list(
     user_id: &str,
     uid: Uuid,
 ) -> Result<Vec<AccessSchedule>, ServiceError> {
-    let rows: Vec<(i64, i32, f64, f64)> = sqlx::query_as(
+    let rows: Vec<(i64, i32, f64, f64)> = sql::query_as(
         r#"SELECT "Id", "DayOfWeek", "StartHour", "EndHour"
            FROM "AccessSchedules" WHERE "UserId" = ?1"#,
     )
@@ -71,13 +72,13 @@ pub async fn replace_tx(
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#)
+    sql::query(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#)
         .bind(user_id)
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
     for schedule in schedules {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId")
                VALUES (?1, ?2, ?3, ?4)"#,
         )

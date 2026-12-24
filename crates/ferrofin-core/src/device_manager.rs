@@ -24,6 +24,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::devices::DeviceInfo;
 use ferrofin_model::dto::{ClientCapabilitiesDto, DeviceInfoDto};
@@ -116,7 +117,7 @@ impl FerrofinDeviceManager {
         &self,
         device_id: &str,
     ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceOptionsEntity>(
+        sql::query_as::<DeviceOptionsEntity>(
             r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" = ?1 LIMIT 1"#,
         )
         .bind(device_id)
@@ -332,7 +333,7 @@ pub(crate) fn client_capabilities_to_dto(caps: &ClientCapabilities) -> ClientCap
 #[async_trait]
 impl DeviceManager for FerrofinDeviceManager {
     async fn create_device(&self, device: &DeviceEntity) -> Result<DeviceEntity, ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
@@ -356,7 +357,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // next request.
         self.auth_cache.invalidate_token(&device.access_token);
 
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" DESC LIMIT 1"#,
         )
         .bind(&device.access_token)
@@ -390,7 +391,7 @@ impl DeviceManager for FerrofinDeviceManager {
     async fn get_device(&self, id: &str) -> Result<Option<DeviceInfoDto>, ServiceError> {
         // Most recently active row for this reported device id (C# orders by
         // DateLastActivity descending).
-        let device = sqlx::query_as::<_, DeviceEntity>(
+        let device = sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "DeviceId" = ?1
                ORDER BY "DateLastActivity" DESC LIMIT 1"#,
         )
@@ -424,13 +425,12 @@ impl DeviceManager for FerrofinDeviceManager {
         // C# `!userId.IsNullOrEmpty()`: the nil id (an API key's caller) filters nothing.
         let user = match user_id.filter(|id| !id.is_nil()) {
             Some(id) => {
-                let row = sqlx::query_as::<_, UserEntity>(
-                    r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#,
-                )
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+                let row =
+                    sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#)
+                        .bind(guid_to_db(id))
+                        .fetch_optional(self.db.pool())
+                        .await
+                        .map_err(db_err)?;
                 Some(row.ok_or_else(|| ServiceError::not_found("user"))?)
             }
             None => None,
@@ -470,7 +470,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // (C# `DeleteDevice` drops only `_devices`) — see the field's docs: it
         // still gates `can_access_device` for restricted users.
         let stored: Option<String> =
-            sqlx::query_scalar(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#)
+            sql::query_scalar(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#)
                 .bind(device.id)
                 .fetch_optional(self.db.writer())
                 .await
@@ -484,7 +484,7 @@ impl DeviceManager for FerrofinDeviceManager {
     }
 
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Devices" SET
                 "AccessToken" = ?2, "AppName" = ?3, "AppVersion" = ?4,
                 "DateCreated" = ?5, "DateLastActivity" = ?6, "DateModified" = ?7,
@@ -552,7 +552,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // read-then-branch let two concurrent renames of a device that has no
         // options row yet both take the insert leg, and the loser failed the
         // index (a 500 on `POST /Devices/Options`).
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DeviceOptions" ("CustomName", "DeviceId") VALUES (?2, ?1)
                ON CONFLICT("DeviceId") DO UPDATE SET "CustomName" = excluded."CustomName""#,
         )

@@ -70,6 +70,7 @@ unset_reads_as_none!(NonEmptyText, |v| !v.is_empty());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql;
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[derive(sqlx::FromRow)]
@@ -85,7 +86,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        sqlx::query_as::<_, Row>(sql)
+        sql::query_as::<Row>(sql)
             .fetch_one(&pool)
             .await
             .expect("row")

@@ -1,5 +1,6 @@
 //! Batched storage reads for request-local item visibility evaluation.
 
+use ferrofin_db::sql;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -41,7 +42,7 @@ pub(crate) async fn reachable(
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     let ids: Vec<String> = ids.iter().map(|id| guid_to_db(*id)).collect();
-    sqlx::query_as(REACHABLE_SQL)
+    sql::query_as(REACHABLE_SQL)
         .bind(serde_json::to_string(&ids).map_err(ServiceError::backend_source)?)
         .fetch_all(db.pool())
         .await
@@ -67,7 +68,7 @@ pub(crate) async fn libraries(
     db: &Database,
 ) -> Result<(Vec<BaseItemEntity>, Vec<BaseItemEntity>), ServiceError> {
     let library = stored_type_name(BaseItemKind::CollectionFolder).unwrap_or_default();
-    let rows: Vec<BaseItemEntity> = sqlx::query_as(LIBRARIES_SQL)
+    let rows: Vec<BaseItemEntity> = sql::query_as(LIBRARIES_SQL)
         .bind(library)
         .bind(stored_type_name(BaseItemKind::UserView).unwrap_or_default())
         .bind(stored_type_name(BaseItemKind::PlaylistsFolder).unwrap_or_default())
@@ -140,7 +141,7 @@ pub(crate) async fn member_ratings(
     db: &Database,
     parent_id: Uuid,
 ) -> Result<Vec<Option<String>>, ServiceError> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT bi."OfficialRating" FROM "LinkedChildren" lc
            JOIN "BaseItems" bi ON bi."Id" = lc."ChildId"
            WHERE lc."ParentId" = ?1 ORDER BY lc."SortOrder""#,
@@ -247,7 +248,7 @@ mod tests {
         assert_eq!(ids(&rows), [library]);
         assert_eq!(ids(&views), [view, playlists]);
 
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {LIBRARIES_SQL}"
         )))
         .bind("a")
@@ -299,7 +300,7 @@ mod tests {
             "the chain, not the sibling"
         );
 
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {REACHABLE_SQL}"
         )))
         .bind(r#"["x"]"#)

@@ -3,6 +3,7 @@
 //! write transaction, after metadata and provider IDs have been persisted.
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -280,7 +281,7 @@ async fn key_rows(
         return Ok(std::collections::HashMap::new());
     }
     let json = serde_json::to_string(ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let raw: Vec<RawKeyRow> = sqlx::query_as(KEY_ROWS_SQL)
+    let raw: Vec<RawKeyRow> = sql::query_as(KEY_ROWS_SQL)
         .bind(&json)
         .bind(BaseItemKind::Episode.stored_type_name())
         .bind(BaseItemKind::Season.stored_type_name())
@@ -377,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn the_key_read_joins_the_providers_by_their_key() {
         let db = test_db().await;
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {KEY_ROWS_SQL}"
         )))
         .bind(r#"["x"]"#)

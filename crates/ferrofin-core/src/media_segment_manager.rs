@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::{base_items::BaseItemEntity, playback::MediaSegmentEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::LibraryOptions;
 use ferrofin_model::entities_media::owning_library;
@@ -184,7 +185,7 @@ impl FerrofinMediaSegmentManager {
         } else {
             return Ok(Vec::new());
         };
-        sqlx::query_as::<_, MediaSegmentEntity>(sqlx::AssertSqlSafe(sql.to_owned()))
+        sql::query_as::<MediaSegmentEntity>(sql::AssertSqlSafe(sql.to_owned()))
             .bind(identifier)
             .fetch_all(self.db.pool())
             .await
@@ -308,7 +309,7 @@ impl FerrofinMediaSegmentManager {
         &self,
         segment_id: Uuid,
     ) -> Result<Option<MediaSegmentEntity>, ServiceError> {
-        sqlx::query_as::<_, MediaSegmentEntity>(
+        sql::query_as::<MediaSegmentEntity>(
             r#"DELETE FROM "MediaSegments" WHERE "Id" = ?1 RETURNING *"#,
         )
         .bind(guid_to_db(segment_id))
@@ -357,7 +358,7 @@ impl FerrofinMediaSegmentManager {
         Ok(stored)
     }
     async fn clear_stored(&self, item: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#)
+        sql::query(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item))
             .execute(self.db.writer())
             .await
@@ -823,7 +824,7 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
             .collect()
     }
     async fn has_segments(&self, item: Uuid) -> Result<bool, ServiceError> {
-        let count: i64 = sqlx::query_scalar(media_segment_repository::ITEM_ROW_COUNT)
+        let count: i64 = sql::query_scalar(media_segment_repository::ITEM_ROW_COUNT)
             .bind(guid_to_db(item))
             .fetch_one(self.db.pool())
             .await
@@ -902,6 +903,7 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
 #[cfg(test)]
 mod tests {
     use ferrofin_db::entities::playback::MediaSegmentEntity;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
     use uuid::Uuid;
@@ -1888,7 +1890,7 @@ mod tests {
             .await
             .unwrap();
         // The legacy namespace is cleared after the producer's own id: make it fail.
-        sqlx::query(
+        sql::query(
             r#"CREATE TRIGGER "FailLegacyDelete" BEFORE DELETE ON "MediaSegments"
                WHEN OLD."SegmentProviderId" = 'legacy:Producer'
                BEGIN SELECT RAISE(ABORT, 'injected'); END"#,

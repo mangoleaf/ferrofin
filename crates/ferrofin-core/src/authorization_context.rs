@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{ApiKeyEntity, DeviceEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
@@ -326,7 +327,7 @@ impl FerrofinAuthorizationContext {
 
     /// Looks up the most-recently-active device row bearing this access token.
     async fn device_by_token(&self, token: &str) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1
                ORDER BY "DateLastActivity" DESC LIMIT 1"#,
         )
@@ -338,20 +339,18 @@ impl FerrofinAuthorizationContext {
 
     /// Looks up the api-key row bearing this access token.
     async fn api_key_by_token(&self, token: &str) -> Result<Option<ApiKeyEntity>, ServiceError> {
-        sqlx::query_as::<_, ApiKeyEntity>(
-            r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        sql::query_as::<ApiKeyEntity>(r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#)
+            .bind(token)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(db_err)
     }
 
     /// Persists a device row's refreshed name/version/activity (C#
     /// `IDeviceManager.UpdateDevice`). Kept local so the context needs no
     /// `DeviceManager` handle just to write back the columns it touched.
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Devices" SET
                 "DeviceName" = ?2, "AppVersion" = ?3, "DateLastActivity" = ?4
                WHERE "Id" = ?1"#,
@@ -1405,7 +1404,7 @@ mod tests {
     /// Seeds an api-key row with the given token and key name (the name becomes
     /// the api-key branch's client fallback, so tests assert on it).
     async fn seed_api_key(db: &Database, token: &str, name: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
                VALUES (?1, ?2, ?2, ?3)"#,
         )
@@ -1431,7 +1430,7 @@ mod tests {
         last_activity: chrono::DateTime<Utc>,
         modified: chrono::DateTime<Utc>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
@@ -1646,7 +1645,7 @@ mod tests {
 
         // Delete the row OUT-OF-BAND (no manager, no invalidation): within the
         // TTL the cache still answers — proof the DB is not being consulted.
-        sqlx::query(r#"DELETE FROM "Devices""#)
+        sql::query(r#"DELETE FROM "Devices""#)
             .execute(db.writer())
             .await
             .unwrap();

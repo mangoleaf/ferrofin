@@ -2245,6 +2245,7 @@ mod tests {
     use crate::media_stream_repository::FerrofinMediaStreamRepository;
     use crate::test_support::{seed_item, test_db};
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::{IsoType, Video3DFormat, VideoType};
@@ -4109,7 +4110,7 @@ mod tests {
         // Avoid id 1 — it collides with the query translator's placeholder row.
         let id = Uuid::from_u128(0x101);
         seed_item(&db, id, BaseItemKind::Movie).await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = '/media/m.mkv', "RunTimeTicks" = 100 WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))

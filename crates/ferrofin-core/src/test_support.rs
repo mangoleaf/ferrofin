@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{guid_to_db, opt_datetime_to_db, opt_guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::drawing::{ImageDimensions, ImageFormat};
@@ -219,7 +220,7 @@ async fn insert_base_item_raw_id(
                 row.episode,
             )
         });
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "ParentId",
@@ -634,7 +635,7 @@ pub async fn link_alternate_version(db: &Database, alternate: Uuid, primary: Uui
 /// Clears an episode's `IndexNumber`, so its position inside the season is only
 /// half-known — the shape that leaves the next-up sort key incomparable.
 pub async fn clear_index_number(db: &Database, id: Uuid) {
-    sqlx::query(r#"UPDATE "BaseItems" SET "IndexNumber" = NULL WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IndexNumber" = NULL WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .execute(db.writer())
         .await
@@ -646,7 +647,7 @@ pub async fn clear_index_number(db: &Database, id: Uuid) {
 /// test exercises a name filter.
 pub async fn set_clean_name(db: &Database, id: Uuid, name: &str) {
     let clean = crate::text_util::get_clean_value(name);
-    sqlx::query(r#"UPDATE "BaseItems" SET "CleanName" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "CleanName" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .bind(clean)
         .execute(db.writer())
@@ -703,7 +704,7 @@ pub async fn seed_item_value(
 /// The `(type, value)` pairs an item's `ItemValuesMap` rows link it to, of
 /// every type.
 pub async fn item_values(db: &Database, item_id: Uuid) -> Vec<(i32, String)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT iv."Type", iv."Value"
            FROM "ItemValuesMap" m
            JOIN "ItemValues" iv ON iv."ItemValueId" = m."ItemValueId"
@@ -780,7 +781,7 @@ pub async fn seed_user_with_defaults(db: &Database, id: Uuid) -> UserEntity {
 /// [`seed_user`] with an explicit `Username`, for tests that need to tell two
 /// users apart by name.
 pub async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -799,7 +800,7 @@ pub async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEnt
     .await
     .expect("insert user");
 
-    sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_one(db.pool())
         .await
@@ -817,7 +818,7 @@ pub async fn seed_user_data(
     played: bool,
     last_played: Option<DateTime<Utc>>,
 ) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
             "PlayCount", "PlaybackPositionTicks", "Played")
@@ -839,7 +840,7 @@ pub async fn seed_user_data(
 /// This is the fixture for proving a query is NOT issued: a code path that
 /// still succeeds against the corrupted column never read it.
 pub async fn corrupt_last_played_date(db: &Database, user: Uuid, item: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "UserData" SET "LastPlayedDate" = 'not-a-timestamp'
            WHERE "UserId" = ?1 AND "ItemId" = ?2"#,
     )

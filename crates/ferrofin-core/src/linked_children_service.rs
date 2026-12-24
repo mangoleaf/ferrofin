@@ -19,6 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use uuid::Uuid;
@@ -87,7 +88,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         }
         sql.push_str(r#" ORDER BY "SortOrder""#);
         let mut query =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(guid_to_db(parent_id));
+            sql::query_scalar::<String>(sql::AssertSqlSafe(sql)).bind(guid_to_db(parent_id));
         if let Some(ct) = child_type {
             query = query.bind(i64::from(ct));
         }
@@ -126,8 +127,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
             sql.push('?');
         }
         sql.push(')');
-        let mut query =
-            sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql)).bind(artist_type);
+        let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql)).bind(artist_type);
         for name in &clean_names {
             query = query.bind(name.clone());
         }
@@ -162,7 +162,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         };
 
         let ids: Vec<String> = if let Some(type_name) = parent_type_name {
-            sqlx::query_scalar(
+            sql::query_scalar(
                 r#"SELECT DISTINCT lc."ParentId" FROM "LinkedChildren" lc
                    JOIN "BaseItems" bi ON bi."Id" = lc."ParentId"
                    WHERE lc."ChildId" = ?1 AND lc."ChildType" = ?2 AND bi."Type" = ?3"#,
@@ -174,7 +174,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
             .await
             .map_err(db_err)?
         } else {
-            sqlx::query_scalar(
+            sql::query_scalar(
                 r#"SELECT DISTINCT "ParentId" FROM "LinkedChildren"
                    WHERE "ChildId" = ?1 AND "ChildType" = ?2"#,
             )
@@ -201,7 +201,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
             .await
             .map_err(db_err)?;
 
-        let affected: Vec<String> = sqlx::query_scalar(
+        let affected: Vec<String> = sql::query_scalar(
             r#"SELECT DISTINCT "ParentId" FROM "LinkedChildren"
                WHERE "ChildId" = ?1 AND "ChildType" = ?2"#,
         )
@@ -218,7 +218,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
 
         // Delete edges whose parent already links the target (would collide on the
         // (ParentId, ChildId) primary key), then retarget the rest.
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "LinkedChildren"
                WHERE "ChildId" = ?1 AND "ChildType" = ?2
                  AND "ParentId" IN (SELECT "ParentId" FROM "LinkedChildren"
@@ -231,7 +231,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         .await
         .map_err(db_err)?;
 
-        sqlx::query(
+        sql::query(
             r#"UPDATE "LinkedChildren" SET "ChildId" = ?1
                WHERE "ChildId" = ?2 AND "ChildType" = ?3"#,
         )
@@ -265,7 +265,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         let parent = guid_to_db(parent_id);
         let child = guid_to_db(child_id);
-        let updated = sqlx::query(
+        let updated = sql::query(
             r#"UPDATE "LinkedChildren" SET "ChildType" = ?3
                WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
         )
@@ -277,7 +277,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         .map_err(db_err)?
         .rows_affected();
         if updated == 0 {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1,
                        (SELECT COALESCE(MAX("SortOrder"), -1) + 1

@@ -58,6 +58,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity};
+use ferrofin_db::sql;
 
 use crate::virtual_paths::VirtualPathExpander;
 use ferrofin_db::entities::users::UserEntity;
@@ -1446,7 +1447,7 @@ impl FerrofinDtoService {
         let mut map: HashMap<Uuid, Vec<ItemImageInfo>> = HashMap::with_capacity(item_ids.len());
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let mut query = sqlx::query_as::<_, BaseItemImageInfoEntity>(sqlx::AssertSqlSafe(
+            let mut query = sql::query_as::<BaseItemImageInfoEntity>(sql::AssertSqlSafe(
                 crate::item_repository::images_of_items_sql(&placeholders),
             ));
             for id in chunk {
@@ -3447,7 +3448,7 @@ impl FerrofinDtoService {
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN ({ph})"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -9761,7 +9762,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "Inception").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 2010, "RunTimeTicks" = 88_000_000,
                "Overview" = 'A thief', "OfficialRating" = 'PG-13' WHERE "Id" = ?1"#,
         )
@@ -9792,7 +9793,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "Inception").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Overview" = 'A thief' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Overview" = 'A thief' WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .execute(db.writer())
             .await
@@ -9816,7 +9817,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "M").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Genres" = 'Action|Sci-Fi', "Tags" = 'imax|4k'
                WHERE "Id" = ?1"#,
         )
@@ -12105,7 +12106,7 @@ mod tests {
         let db = test_db().await;
         let vid = Uuid::new_v4();
         let clean = crate::text_util::get_clean_value("Warner Bros.");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId","CleanValue","Type","Value")
                VALUES (?1, ?2, 3, 'Warner Bros.')"#,
         )
@@ -12169,7 +12170,7 @@ mod tests {
             let db = db.clone();
             async move {
                 let vid = Uuid::new_v4();
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "ItemValues" ("ItemValueId","CleanValue","Type","Value")
                        VALUES (?1, ?2, ?3, ?4)"#,
                 )
@@ -12205,7 +12206,7 @@ mod tests {
 
         let movie = Uuid::from_u128(0xA_1234);
         seed_named_item(&db, movie, BaseItemKind::Movie, "M").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Studios" = 'WARNER BROS.', "Genres" = 'sci-fi'
                WHERE "Id" = ?1"#,
         )
@@ -12215,7 +12216,7 @@ mod tests {
         .unwrap();
         let song = Uuid::from_u128(0xA_5678);
         seed_named_item(&db, song, BaseItemKind::Audio, "Song").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Artists" = 'sigur rós', "AlbumArtists" = 'Sigur ROS'
                WHERE "Id" = ?1"#,
         )
@@ -13214,7 +13215,7 @@ mod tests {
                 continue;
             }
             let vid = Uuid::new_v4();
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "ItemValues" ("ItemValueId","CleanValue","Type","Value")
                    VALUES (?1, ?2, 3, ?3)"#,
             )

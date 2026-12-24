@@ -2317,6 +2317,7 @@ mod tests {
     use super::{FerrofinVirtualFolderManager, OPTIONS_FILE, rename_outcome};
     use crate::item_persistence_service::FerrofinItemPersistenceService;
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_traits::error::ServiceError;
@@ -2954,7 +2955,7 @@ mod tests {
 
         // The persisted CollectionFolder row exists with the projected id.
         let (type_, is_folder): (String, bool) =
-            sqlx::query_as(r#"SELECT "Type", "IsFolder" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_as(r#"SELECT "Type", "IsFolder" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&db_id)
                 .fetch_one(db.pool())
                 .await
@@ -2965,7 +2966,7 @@ mod tests {
         // Removing the library deletes the row.
         mgr.remove_virtual_folder("Movies").await.expect("remove");
         let remaining: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&db_id)
                 .fetch_one(db.pool())
                 .await
@@ -3907,7 +3908,7 @@ mod tests {
 
         // Simulate a library created before CollectionFolder rows existed: the
         // on-disk folder remains but its BaseItems row is gone.
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&db_id)
             .execute(db.writer())
             .await
@@ -3917,7 +3918,7 @@ mod tests {
         // without a foreign-key failure).
         let folders = mgr.get_virtual_folders().await.expect("get");
         assert_eq!(folders[0].item_id.as_deref(), Some(item_id.as_str()));
-        let exists: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+        let exists: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&db_id)
             .fetch_one(db.pool())
             .await

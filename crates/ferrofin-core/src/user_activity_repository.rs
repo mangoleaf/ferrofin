@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_traits::error::ServiceError;
 
@@ -20,7 +21,7 @@ pub(crate) async fn stamp_last_activity(
     user_id: &str,
     at: DateTime<Utc>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Users" SET "LastActivityDate" = ?2, "RowVersion" = "RowVersion" + 1
            WHERE "Id" = ?1 AND ("LastActivityDate" IS NULL OR "LastActivityDate" < ?2)"#,
     )

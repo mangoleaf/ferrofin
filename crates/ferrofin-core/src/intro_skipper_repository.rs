@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction, SegmentSource};
 use ferrofin_model::json::enums::JsonEnum as _;
 use ferrofin_model::media_segments::MediaSegmentType;
@@ -132,7 +133,7 @@ async fn insert_segment(
     } else {
         segment.source
     };
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinIntroSkipperSegments"
            ("ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash")
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
@@ -168,7 +169,7 @@ async fn clear_records(
     ids: &str,
     mode: Option<AnalysisMode>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
            WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR "Type" = ?2)"#,
     )
@@ -185,7 +186,7 @@ async fn clear_records(
 /// version is raised and due now (a backoff is superseded; the attempt count
 /// and failure stay until a publish succeeds).
 async fn enqueue(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
            SELECT DISTINCT lower(value), 1 FROM json_each(?1) WHERE true
            ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "Version" + 1, "NextAttemptAt" = NULL"#,
@@ -207,7 +208,7 @@ async fn read_operations(
     conn: &mut sqlx::SqliteConnection,
     item_id: Uuid,
 ) -> Result<Vec<(i64, Option<PublishedDelete>)>, ServiceError> {
-    let rows: Vec<OperationRow> = sqlx::query_as(
+    let rows: Vec<OperationRow> = sql::query_as(
         r#"SELECT "Id",
                   CASE WHEN typeof("SegmentId") = 'text' THEN "SegmentId" END,
                   CASE WHEN typeof("Type") = 'integer' THEN "Type" END,
@@ -241,7 +242,7 @@ async fn read_item_rows(
     item_id: Uuid,
 ) -> Result<ItemRows, ServiceError> {
     let mut read = async |table: &str, columns: &str| {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {columns} FROM "{table}" WHERE "ItemId" = ?1"#
         )))
         .bind(item_id.to_string())
@@ -272,7 +273,7 @@ async fn for_each_range(
     segments: &[StoredSegment],
 ) -> Result<(), ServiceError> {
     for segment in segments {
-        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        sql::query(sql::AssertSqlSafe(sql.to_owned()))
             .bind(segment.item_id.to_string())
             .bind(segment.mode.value())
             .bind(true)
@@ -298,7 +299,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, AnalyzerAction>, ServiceError> {
-        let rows: Vec<(i32, i32)> = sqlx::query_as(
+        let rows: Vec<(i32, i32)> = sql::query_as(
             r#"SELECT "Type", "Action" FROM "FerrofinIntroSkipperSeasonStates"
                WHERE "SeasonId" = ?1"#,
         )
@@ -325,7 +326,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     ) -> Result<(), ServiceError> {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for (mode, action) in actions {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
                    VALUES (?1, ?2, ?3)
                    ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "Action" = excluded."Action""#,
@@ -348,7 +349,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             "FerrofinIntroSkipperSeasonOverrides",
             "FerrofinIntroSkipperDisabledEpisodes",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            sql::query(sql::AssertSqlSafe(format!(
                 r#"DELETE FROM "{table}" WHERE "SeasonId" NOT IN (SELECT value FROM json_each(?1))"#
             )))
             .bind(&ids)
@@ -369,7 +370,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             bool,
             Option<bool>,
             Option<bool>,
-        ) = sqlx::query_as(
+        ) = sql::query_as(
             r#"SELECT o."AnalysisPercent", o."AnalysisLengthLimit",
                           COALESCE(o."PreviewFromCreditsEnd",
                                    CASE WHEN EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?2)
@@ -422,7 +423,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                    "SubtitleRecapDetection" = excluded."SubtitleRecapDetection",
                    "SubtitlePreviewDetection" = excluded."SubtitlePreviewDetection""#
         };
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(season_id.to_string())
             .bind(overrides.analysis_percent)
             .bind(overrides.analysis_length_limit)
@@ -440,7 +441,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         season_id: Uuid,
         recommended: bool,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides"
                    ("SeasonId", "PreviewFromCreditsEndRecommended")
                VALUES (?1, ?2)
@@ -456,7 +457,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn preview_setting_migrated(&self) -> Result<bool, ServiceError> {
-        sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?1)"#)
+        sql::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?1)"#)
             .bind(PREVIEW_SETTING_MIGRATED)
             .fetch_one(self.db.pool())
             .await
@@ -470,7 +471,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(enabled)?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         // A choice saved meanwhile (or by an earlier run) is kept.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd")
                SELECT DISTINCT value, 1 FROM json_each(?1) WHERE true
                ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEnd" = 1
@@ -480,7 +481,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
+        sql::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
             .bind(PREVIEW_SETTING_MIGRATED)
             .execute(&mut *tx)
             .await
@@ -489,7 +490,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn segments(&self, item_id: Uuid) -> Result<Vec<StoredSegment>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1"#
         )))
         .bind(item_id.to_string())
@@ -546,7 +547,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         }
         // 12.0's `JournalExternalDeleteAsync`: one delete per published shape.
         for delete in &change.unpublish {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperProjectionOperations"
                    ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks")
                    SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
@@ -572,7 +573,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn projection_work(&self, item_id: Uuid) -> Result<Option<ProjectionWork>, ServiceError> {
         let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
-        let marker: Option<(i64, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        let marker: Option<(i64, i64, Option<i64>, Option<String>)> = sql::query_as(
             r#"SELECT "Version", "AttemptCount", "NextAttemptAt", "Failure"
                FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
         )
@@ -609,7 +610,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         if !operations.is_empty() {
             let ids = serde_json::to_string(operations)
                 .map_err(|e| ServiceError::backend(e.to_string()))?;
-            sqlx::query(
+            sql::query(
                 r#"DELETE FROM "FerrofinIntroSkipperProjectionOperations"
                    WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))"#,
             )
@@ -619,7 +620,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .await
             .map_err(db_err)?;
         }
-        let retired = sqlx::query(
+        let retired = sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1 AND "Version" = ?2"#,
         )
         .bind(item_id.to_string())
@@ -637,7 +638,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         next_attempt: i64,
         failure: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinIntroSkipperProjectionQueue"
                SET "AttemptCount" = "AttemptCount" + 1, "NextAttemptAt" = ?3, "Failure" = ?4
                WHERE "ItemId" = ?1 AND "Version" = ?2"#,
@@ -653,7 +654,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn projection_items(&self, due: Option<i64>) -> Result<Vec<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows: Vec<(String,)> = sql::query_as(
             r#"SELECT "ItemId" FROM "FerrofinIntroSkipperProjectionQueue"
                WHERE ?1 IS NULL OR "NextAttemptAt" IS NULL OR "NextAttemptAt" <= ?1
                ORDER BY "ItemId""#,
@@ -672,7 +673,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                     item_id = id,
                     "intro skipper: a journaled publish names no item; it is dropped"
                 );
-                sqlx::query(
+                sql::query(
                     r#"DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
                 )
                 .bind(&id)
@@ -688,7 +689,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<StoredSegment>>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
                  AND "End" > 0 AND "End" > "Start""#
@@ -708,7 +709,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         item_id: Uuid,
     ) -> Result<Vec<StoredSegment>, ServiceError> {
-        let rows: Vec<SegmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {SEGMENT_COLUMNS} FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" = ?1 AND ("IsUserProvided" <> 0 OR NOT EXISTS (
                    SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1))"#
@@ -744,7 +745,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             ),
             format!(r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE {RANGE_MATCH}"#),
         ] {
-            deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
+            deleted = sql::query(sql::AssertSqlSafe(sql))
                 .bind(item_id.to_string())
                 .bind(mode.value())
                 .bind(range.is_some())
@@ -776,7 +777,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         // Every item holding a row of the mode, kept ones too, so a stale
         // publish of the mode converges.
-        let held: Option<String> = sqlx::query_scalar(
+        let held: Option<String> = sql::query_scalar(
             r#"SELECT json_group_array(DISTINCT "ItemId") FROM (
                    SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1
                    UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1)"#,
@@ -787,7 +788,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?;
         // Only the credits pass makes a derived row again, so its items'
         // Credits reopen too, a kept tombstone's included.
-        let derived: Option<String> = sqlx::query_scalar(
+        let derived: Option<String> = sql::query_scalar(
             r#"SELECT json_group_array(DISTINCT "ItemId") FROM (
                    SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "Source" = ?2
                    UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1 AND "Source" = ?2)"#,
@@ -798,7 +799,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         enqueue(&mut tx, held.as_deref().unwrap_or("[]")).await?;
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1 AND "IsUserProvided" = 0"#,
         )
         .bind(mode.value())
@@ -806,20 +807,20 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         if erase_tombstones {
-            sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1"#)
+            sql::query(r#"DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = ?1"#)
                 .bind(mode.value())
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
-        sqlx::query(r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "Type" = ?1"#)
+        sql::query(r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "Type" = ?1"#)
             .bind(mode.value())
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let derived = derived.as_deref().unwrap_or("[]");
         clear_records(&mut tx, derived, Some(AnalysisMode::Credits)).await?;
-        let kept: Vec<(String,)> = sqlx::query_as(
+        let kept: Vec<(String,)> = sql::query_as(
             r#"SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = ?1"#,
         )
         .bind(mode.value())
@@ -841,7 +842,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             "FerrofinIntroSkipperSegments",
             "FerrofinIntroSkipperTombstones",
         ] {
-            removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+            removed += sql::query(sql::AssertSqlSafe(format!(
                 r#"DELETE FROM "{table}" WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#
             )))
             .bind(&ids)
@@ -857,7 +858,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn excluded_episodes(&self, season_id: Uuid) -> Result<HashSet<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows: Vec<(String,)> = sql::query_as(
             r#"SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?1"#,
         )
         .bind(season_id.to_string())
@@ -871,7 +872,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn disabled_items(&self, item_ids: &[Uuid]) -> Result<HashSet<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows: Vec<(String,)> = sql::query_as(
             r#"SELECT DISTINCT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes"
                WHERE "EpisodeId" IN (SELECT value FROM json_each(?1))"#,
         )
@@ -898,7 +899,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        let was: bool = sqlx::query_scalar(
+        let was: bool = sql::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#,
         )
         .bind(episode_id.to_string())
@@ -906,14 +907,14 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await
         .map_err(db_err)?;
         let query = if excluded {
-            sqlx::query(
+            sql::query(
                 r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
                    VALUES (?1, ?2)"#,
             )
             .bind(season_id.to_string())
         } else {
             // Enabling clears the item under every season.
-            sqlx::query(
+            sql::query(
                 r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1"#,
             )
         };
@@ -928,7 +929,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn stored_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows: Vec<(String,)> = sql::query_as(
             r#"SELECT "ItemId" FROM "FerrofinIntroSkipperSegments"
                UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones"
                UNION SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems""#,
@@ -954,7 +955,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map_err(db_err)?;
         let unreadable_segment =
             format!(r#"{UNREADABLE} OR typeof("IsUserProvided") <> 'integer'"#);
-        let unreadable: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let unreadable: i64 = sql::query_scalar(sql::AssertSqlSafe(format!(
             r#"SELECT (SELECT count(*) FROM "{SEGMENTS}" WHERE {unreadable_segment})
                     + (SELECT count(*) FROM "{TOMBSTONES}" WHERE {UNREADABLE})"#
         )))
@@ -971,7 +972,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             format!(r#"DELETE FROM "{SEGMENTS}" WHERE "Start" < 0 OR "End" <= "Start""#),
             format!(r#"DELETE FROM "{TOMBSTONES}" WHERE "Start" < 0 OR "End" <= "Start""#),
         ] {
-            removed += sqlx::query(sqlx::AssertSqlSafe(sql))
+            removed += sql::query(sql::AssertSqlSafe(sql))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?
@@ -998,7 +999,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                           AND EXISTS (SELECT 1 FROM "{TOMBSTONES}" AS b WHERE {SAME_RANGE}))"#
             ),
         ] {
-            removed += sqlx::query(sqlx::AssertSqlSafe(sql))
+            removed += sql::query(sql::AssertSqlSafe(sql))
                 .bind(SEGMENT_COMPARISON_EPSILON)
                 .execute(&mut *tx)
                 .await
@@ -1012,7 +1013,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         &self,
         season_id: Uuid,
     ) -> Result<HashMap<AnalysisMode, SeasonState>, ServiceError> {
-        let rows: Vec<(i32, i32, String)> = sqlx::query_as(
+        let rows: Vec<(i32, i32, String)> = sql::query_as(
             r#"SELECT "Type", "Action", "SettledReanalysisEpisodeIds"
                FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?1"#,
         )
@@ -1039,7 +1040,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         item_ids: &[Uuid],
     ) -> Result<HashMap<(Uuid, AnalysisMode), AnalysisRecord>, ServiceError> {
         type Row = (String, i32, String, Option<i64>, Option<String>);
-        let rows: Vec<Row> = sqlx::query_as(
+        let rows: Vec<Row> = sql::query_as(
             r#"SELECT "ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash"
                FROM "FerrofinIntroSkipperAnalyzedItems"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
@@ -1082,7 +1083,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .map(|(id, version)| (id.to_string(), *version))
             .collect();
         // One statement, one transaction: `[[id, version], …]`.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperAnalyzedItems"
                    ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash")
                SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4
@@ -1112,7 +1113,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .iter()
             .map(|(id, v)| (id.to_string(), *v))
             .collect();
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinIntroSkipperAnalyzedItems"
                SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"')
                WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))"#,
@@ -1133,7 +1134,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         }
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for confirmation in confirmations {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ?4
                    WHERE "Type" = ?1 AND "ConfigHash" = ?2
                      AND "ItemId" IN (SELECT value FROM json_each(?3))"#,
@@ -1159,7 +1160,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
                ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
         )
@@ -1170,7 +1171,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?;
         // An empty keep hash matches none, so a record no pass has confirmed
         // yet is not kept as it stands under the new request either.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ''
                WHERE "KeepHash" IS NULL"#,
         )
@@ -1195,7 +1196,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         mode: AnalysisMode,
         config_hash: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -1218,7 +1219,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // automatic row beside a user's of its mode is never analysed again
         // (an invalid one there included: no read serves it).
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        let removed: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let removed: Vec<(String,)> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
                  AND "IsUserProvided" = 0
@@ -1253,7 +1254,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction: an episode never keeps its Preview record without
         // the derived preview, so the next pass can derive or find another.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        let cleared: Vec<(String,)> = sqlx::query_as(
+        let cleared: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
                  AND "IsUserProvided" = 0 AND "Source" = ?3
@@ -1308,7 +1309,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                  AND "ConfigHash" = ?3"#
                 .to_owned(),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(sql))
+            sql::query(sql::AssertSqlSafe(sql))
                 .bind(&ids)
                 .bind(mode.value())
                 .bind(previous_hash)
@@ -1329,7 +1330,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(episode_ids)?;
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for mode in modes {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
                    ("SeasonId", "Type", "SettledReanalysisEpisodeIds") VALUES (?1, ?2, ?3)
                    ON CONFLICT ("SeasonId", "Type") DO UPDATE SET
@@ -1364,7 +1365,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // marked analysed without their segments. An automatic row beside a
         // user's of its mode is never analysed again, so it stays.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        let reset: Vec<(String,)> = sqlx::query_as(
+        let reset: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
                  AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0
@@ -1391,7 +1392,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .await?;
         // Without their records the items are analysed again, rather than
         // left as having no segments.
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
                  AND "Type" IN (SELECT value FROM json_each(?2))"#,
@@ -1425,7 +1426,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let held: Option<String> = if journal_every_item {
             Some(ids.clone())
         } else {
-            sqlx::query_scalar(
+            sql::query_scalar(
                 r#"SELECT json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments"
                    WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
             )
@@ -1434,7 +1435,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .await
             .map_err(db_err)?
         };
-        let mut removed = sqlx::query(
+        let mut removed = sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "IsUserProvided" = 0"#,
         )
@@ -1444,7 +1445,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .map_err(db_err)?
         .rows_affected();
         if erase_tombstones {
-            removed += sqlx::query(
+            removed += sql::query(
                 r#"DELETE FROM "FerrofinIntroSkipperTombstones"
                    WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
             )
@@ -1499,7 +1500,7 @@ pub(crate) async fn move_item_rows(
         r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN (?1, ?2)"#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(&to_lower)
             .bind(&to_upper)
             .execute(&mut *conn)
@@ -1585,7 +1586,7 @@ pub(crate) async fn fold_item_rows(
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides"
                          WHERE "SeasonId" IN (?3, ?4))"#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(&loser_lower)
             .bind(&loser_upper)
             .bind(&kept_lower)
@@ -1635,7 +1636,7 @@ async fn carry_rows(
            WHERE "SeasonId" = ?2"#,
         r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(&to_lower)
             .bind(&to_upper)
             .execute(&mut *conn)
@@ -1669,7 +1670,7 @@ async fn carry_rows(
         r#"UPDATE "FerrofinIntroSkipperProjectionOperations" SET "ItemId" = ?3
            WHERE "ItemId" IN (?1, ?2)"#,
     ] {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(&from_lower)
             .bind(&from_upper)
             .bind(&to_lower)
@@ -1699,7 +1700,7 @@ async fn carry_rows(
            WHERE instr(lower("SettledReanalysisEpisodeIds"), ?1) > 0"#,
         renamed("SettledReanalysisEpisodeIds"),
     );
-    sqlx::query(sqlx::AssertSqlSafe(sql))
+    sql::query(sql::AssertSqlSafe(sql))
         .bind(&from_lower)
         .bind(&to_lower)
         .execute(&mut *conn)
@@ -2616,7 +2617,7 @@ mod tests {
 
     /// Every row of the two segment tables, as `(table, start, user)`.
     async fn tier_rows(store: &FerrofinIntroSkipperStore) -> Vec<(String, f64, bool)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT 'segment', "Start", "IsUserProvided" <> 0 FROM "FerrofinIntroSkipperSegments"
                UNION ALL SELECT 'tombstone', "Start", 0 FROM "FerrofinIntroSkipperTombstones"
                ORDER BY 1, 2, 3"#,
@@ -2660,7 +2661,7 @@ mod tests {
             r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
                VALUES (900, ?1, 1, 100, 130), (901, ?1, 1, 200, 230)"#,
         ] {
-            sqlx::query(sql)
+            sql::query(sql)
                 .bind(item.to_string())
                 .execute(store.db.writer())
                 .await
@@ -2676,7 +2677,7 @@ mod tests {
             ]
         );
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
                VALUES (902, ?1, 0, 'damaged', 20)"#,
         )
@@ -2686,7 +2687,7 @@ mod tests {
         .unwrap();
         assert_eq!(store.rebuild(false).await.unwrap(), None);
         let tombstones = || async {
-            sqlx::query_scalar::<_, i64>(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
+            sql::query_scalar::<i64>(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
                 .fetch_one(store.db.pool())
                 .await
                 .unwrap()
@@ -2736,12 +2737,11 @@ mod tests {
         );
         let left = store.segments(item).await.unwrap();
         assert!(left.is_empty(), "{left:?}");
-        let tombstone: (i32, String) = sqlx::query_as(
-            r#"SELECT "Source", "ConfigHash" FROM "FerrofinIntroSkipperTombstones""#,
-        )
-        .fetch_one(store.db.pool())
-        .await
-        .unwrap();
+        let tombstone: (i32, String) =
+            sql::query_as(r#"SELECT "Source", "ConfigHash" FROM "FerrofinIntroSkipperTombstones""#)
+                .fetch_one(store.db.pool())
+                .await
+                .unwrap();
         assert_eq!(
             tombstone,
             (SegmentSource::BlackFrame.value(), "h1".to_owned())
@@ -3115,7 +3115,7 @@ mod tests {
         ] {
             store.update_timestamp(segment).await.unwrap();
         }
-        let id: i64 = sqlx::query_scalar(
+        let id: i64 = sql::query_scalar(
             r#"SELECT "Id" FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ?1 AND "Type" = 0"#,
         )
         .bind(item.to_string())
@@ -3150,7 +3150,7 @@ mod tests {
             ]
         );
         let tombstone_id: i64 =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinIntroSkipperTombstones""#)
+            sql::query_scalar(r#"SELECT "Id" FROM "FerrofinIntroSkipperTombstones""#)
                 .fetch_one(store.db.pool())
                 .await
                 .unwrap();
@@ -3188,7 +3188,7 @@ mod tests {
         use AnalysisMode::{Credits, Introduction, Preview};
         let store = FerrofinIntroSkipperStore::new(test_db().await);
         let item = Uuid::from_u128(1);
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSegments"
                ("ItemId", "Type", "Start", "End", "IsUserProvided", "ConfigHash")
                VALUES (?1, 0, 0, 30, 1, ''), (?1, 1, 900, 960, 0, 'h1')"#,
@@ -3363,7 +3363,7 @@ mod tests {
 
     /// `PRAGMA foreign_key_check` finds nothing.
     async fn foreign_keys_whole(db: &Database) {
-        let broken: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        let broken: Vec<(String, i64, String, i64)> = sql::query_as("PRAGMA foreign_key_check")
             .fetch_all(db.pool())
             .await
             .expect("check");
@@ -3372,7 +3372,7 @@ mod tests {
 
     /// Every id the Intro Skipper's tables hold, in their stored spelling.
     async fn stored_spellings(db: &Database) -> Vec<String> {
-        let mut ids: Vec<String> = sqlx::query_scalar(
+        let mut ids: Vec<String> = sql::query_scalar(
             r#"SELECT "ItemId" FROM "FerrofinIntroSkipperSegments"
                UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones"
                UNION ALL SELECT "SeasonId" FROM "FerrofinIntroSkipperDisabledEpisodes"
@@ -3406,7 +3406,7 @@ mod tests {
             r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = upper("ItemId")"#,
             r#"UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = upper("SeasonId")"#,
         ] {
-            sqlx::query(sql).execute(db.writer()).await.expect("upper");
+            sql::query(sql).execute(db.writer()).await.expect("upper");
         }
     }
 
@@ -3526,13 +3526,13 @@ mod tests {
             "the episode's own; the pruned item's recap gave way"
         );
         let tombstones: Vec<(String, i32)> =
-            sqlx::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperTombstones""#)
+            sql::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperTombstones""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
         assert_eq!(tombstones, [(to.to_string(), Recap.value())]);
         // The list keeps its order.
-        let listed: String = sqlx::query_scalar(
+        let listed: String = sql::query_scalar(
             r#"SELECT "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates"
                WHERE "Type" = 0"#,
         )
@@ -3563,7 +3563,7 @@ mod tests {
         assert_eq!(states[&Credits].action, AnalyzerAction::BlackFrame);
         // The moved record names `to`; the other episode's is untouched.
         let mut recorded: Vec<(String, i32)> =
-            sqlx::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperAnalyzedItems""#)
+            sql::query_as(r#"SELECT "ItemId", "Type" FROM "FerrofinIntroSkipperAnalyzedItems""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
@@ -3749,7 +3749,7 @@ mod tests {
 
     /// Inserts a segment row as written, `item_id` in the spelling given.
     async fn raw_segment(db: &Database, item_id: &str, mode: AnalysisMode, start: f64) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End")
                VALUES (?1, ?2, ?3, ?3 + 30)"#,
         )
@@ -3786,7 +3786,7 @@ mod tests {
         raw_segment(&db, &upper, Introduction, 99.0).await;
         raw_segment(&db, &upper, Credits, 1200.0).await;
         raw_segment(&db, &loser.to_string(), Recap, 0.0).await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
                VALUES (?1, ?2)"#,
         )
@@ -3925,7 +3925,7 @@ mod tests {
         );
         seed_item(&db, episode, BaseItemKind::Episode).await;
         let garbled = format!("[{episode}");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
                    ("SeasonId", "Type", "SettledReanalysisEpisodeIds")
                VALUES (?1, 0, ?2)"#,
@@ -3943,7 +3943,7 @@ mod tests {
         .await
         .expect("move");
         assert_eq!(done.len(), 1);
-        let listed: String = sqlx::query_scalar(
+        let listed: String = sql::query_scalar(
             r#"SELECT "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates""#,
         )
         .fetch_one(db.pool())
@@ -4291,7 +4291,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.segments(item).await.unwrap(), [other]);
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperProjectionOperations"
                ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks")
                VALUES (?1, 'not a guid', 5, 0, 1)"#,

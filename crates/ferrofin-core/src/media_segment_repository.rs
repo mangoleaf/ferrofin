@@ -6,6 +6,7 @@
 //! (migration 0052); without it each one scanned the whole table (gl-1409).
 
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
@@ -63,7 +64,7 @@ pub(crate) async fn replace_rows(
     let delete = replace_delete_sql(type_filter.is_some());
     let mut tx = db.writer().begin().await.map_err(db_err)?;
     for namespace in namespaces {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(delete.clone()))
+        let mut query = sql::query(sql::AssertSqlSafe(delete.clone()))
             .bind(guid_to_db(item))
             .bind(namespace);
         if let Some(kind) = type_filter {
@@ -72,7 +73,7 @@ pub(crate) async fn replace_rows(
         query.execute(&mut *tx).await.map_err(db_err)?;
     }
     for segment in segments {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaSegments"
                ("Id", "EndTicks", "ItemId", "SegmentProviderId", "StartTicks", "Type")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
@@ -112,7 +113,7 @@ pub(crate) async fn clear_rows(
     let mut items = Vec::new();
     for namespace in namespaces {
         let mut query =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(delete.clone())).bind(namespace);
+            sql::query_scalar::<String>(sql::AssertSqlSafe(delete.clone())).bind(namespace);
         if let Some(kind) = type_filter {
             query = query.bind(kind.json_value());
         }
@@ -130,12 +131,13 @@ pub(crate) async fn clear_rows(
 mod tests {
     use super::{ITEM_ROW_COUNT, ITEM_ROWS, replace_delete_sql};
     use crate::test_support::test_db;
+    use ferrofin_db::sql;
 
     const INDEX: &str = "FerrofinIX_MediaSegments_ItemId_StartTicks (ItemId=?)";
 
     /// `EXPLAIN QUERY PLAN` for `sql`, one `detail` per step.
     async fn query_plan(db: &ferrofin_db::Database, sql: &str) -> Vec<String> {
-        sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(format!(
+        sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {sql}"
         )))
         .fetch_all(db.pool())

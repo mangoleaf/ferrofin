@@ -788,6 +788,7 @@ async fn settle_unlink(
 #[cfg(test)]
 mod tests {
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::MediaStreamType;
     use ferrofin_traits::persistence::{ItemPersistenceService as _, MediaStreamRepository};
@@ -846,7 +847,7 @@ mod tests {
     /// so each test doesn't add its own raw query (the ferrofin-db sql_boundary
     /// ratchet counts them).
     async fn set_item_path(db: &Database, item: Uuid, media: &std::path::Path) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
             .bind(media.to_str().unwrap())
             .bind(guid_to_db(item))
             .execute(db.writer())

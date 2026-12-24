@@ -40,6 +40,7 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::SortOrder;
@@ -1782,7 +1783,7 @@ impl FerrofinPlaylistManager {
         user_id: Uuid,
     ) -> Result<PlaylistAccess, ServiceError> {
         require_user(user_id)?;
-        let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sql::query_as(
             r#"SELECT p."OwnerUserId", p."OpenAccess", s."CanEdit"
                FROM "BaseItems" bi
                LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id"
@@ -1871,7 +1872,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             // and the root (`ItemPersistenceService.cs:321-323`).
             crate::library_structure_repository::add_parent_chain_in(&mut tx, id, parent).await?;
             // The ownership meta row (C# `OwnerUserId`/`OpenAccess`).
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                    VALUES (?1, ?2, ?3)"#,
             )
@@ -1986,7 +1987,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .await?;
         }
         if let Some(public) = request.public {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "FerrofinPlaylists" SET "OpenAccess" = ?2 WHERE "PlaylistId" = ?1"#,
             )
             .bind(guid_to_db(request.id))
@@ -1997,7 +1998,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         }
         if let Some(users) = &request.users {
             // C# replaces `Shares` wholesale on update.
-            sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
+            sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
                 .bind(guid_to_db(request.id))
                 .execute(&mut *tx)
                 .await
@@ -2141,7 +2142,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .await
             .map_err(db_err)?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, playlist_id).await?;
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
         )
         .bind(guid_to_db(playlist_id))
@@ -2159,7 +2160,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         &self,
         playlist_id: Uuid,
     ) -> Result<Vec<PlaylistUserPermissions>, ServiceError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+        let rows: Vec<(String, i64)> = sql::query_as(
             r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
                WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
         )
@@ -2415,10 +2416,10 @@ type Entry = (String, i64);
 /// are positions, not a set: the same item may appear more than once (12.0's
 /// `(ParentId, SortOrder)` key); a box set lists each item once.
 async fn read_entries<'e>(
-    executor: impl sqlx::SqliteExecutor<'e>,
+    executor: impl sql::Executor<'e>,
     playlist_id: &str,
 ) -> Result<Vec<Entry>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
@@ -2453,14 +2454,14 @@ async fn write_entries_in(
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(playlist_id)
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
     let pairs = serde_json::to_string(entries)
         .map_err(|e| ServiceError::Backend(format!("serialize linked children: {e}")))?;
-    let inserted = sqlx::query(INSERT_ENTRIES_SQL)
+    let inserted = sql::query(INSERT_ENTRIES_SQL)
         .bind(playlist_id)
         .bind(pairs)
         .execute(&mut *conn)

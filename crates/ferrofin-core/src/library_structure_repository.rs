@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use ferrofin_db::sql;
 use ferrofin_db::{
     Database,
     store::{datetime_to_db, guid_to_db},
@@ -46,18 +47,17 @@ pub(crate) async fn preserve_children(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(db_err)?;
-    let children: Vec<Child> = sqlx::query_as(
-        r#"SELECT "Id" AS id, "Path" AS path FROM "BaseItems" WHERE "ParentId" = ?"#,
-    )
-    .bind(&cf)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let children: Vec<Child> =
+        sql::query_as(r#"SELECT "Id" AS id, "Path" AS path FROM "BaseItems" WHERE "ParentId" = ?"#)
+            .bind(&cf)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
     if children.is_empty() {
         return Ok(());
     }
     let (path, data): (Option<String>, Option<String>) =
-        sqlx::query_as(r#"SELECT "Path", "Data" FROM "BaseItems" WHERE "Id" = ?"#)
+        sql::query_as(r#"SELECT "Path", "Data" FROM "BaseItems" WHERE "Id" = ?"#)
             .bind(&cf)
             .fetch_one(&mut *tx)
             .await
@@ -77,7 +77,7 @@ pub(crate) async fn preserve_children(
     for child in children {
         // A pathless virtual folder belongs to the same physical location as
         // its descendants. UNION also terminates on a corrupt parent cycle.
-        let descendants: Vec<Child> = sqlx::query_as(
+        let descendants: Vec<Child> = sql::query_as(
             r#"WITH RECURSIVE tree(id) AS (
                 SELECT "Id" FROM "BaseItems" WHERE "Id" = ?
                 UNION SELECT b."Id" FROM "BaseItems" b JOIN tree t ON b."ParentId" = t.id
@@ -116,7 +116,7 @@ pub(crate) async fn preserve_children(
         let now = Utc::now();
         let stored = virtual_paths.reverse(location);
         ensure_location(&mut tx, id, Some(&aggregate), &stored, (now, now)).await?;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
             .bind(if child.id == folder {
                 &aggregate
             } else {
@@ -127,7 +127,7 @@ pub(crate) async fn preserve_children(
             .await
             .map_err(db_err)?;
         for row in descendants {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "TopParentId" = ? WHERE "Id" = ? AND "TopParentId" = ?"#,
             )
             .bind(&folder)
@@ -139,7 +139,7 @@ pub(crate) async fn preserve_children(
             if row.id == folder {
                 continue;
             }
-            sqlx::query(r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?), (?, ?)"#)
+            sql::query(r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?), (?, ?)"#)
                 .bind(&row.id).bind(&folder).bind(&row.id).bind(&aggregate)
                 .execute(&mut *tx).await.map_err(db_err)?;
         }
@@ -163,7 +163,7 @@ async fn ensure_location(
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or(location);
-    sqlx::query(
+    sql::query(
             concat!(
                 r#"INSERT INTO "BaseItems" (
                 "Id", "Type", "Name", "SortName", "CleanName", "Path", "ParentId", "TopParentId",
@@ -187,7 +187,7 @@ async fn ensure_location(
             .bind(crate::item_persistence_service::unrated_type_name(BaseItemKind::Folder))
             .execute(&mut *connection).await.map_err(db_err)?;
     if let Some(aggregate) = aggregate {
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#,
         )
         .bind(&folder)
@@ -237,7 +237,7 @@ pub(crate) async fn root_child_folders(
     db: &Database,
     aggregate: Uuid,
 ) -> Result<Vec<FolderRow>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id", "Path", "Name" FROM "BaseItems"
            WHERE "ParentId" = ?1 AND "IsFolder" = 1 AND "Type" <> ?2
            ORDER BY "SortName", rowid"#,
@@ -257,7 +257,7 @@ pub(crate) async fn folder_at(
     path: &str,
     token: &str,
 ) -> Result<Option<FolderRow>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id", "Path", "Name" FROM "BaseItems"
            WHERE "Path" IN (?1, ?2) AND "Type" = ?3 ORDER BY rowid LIMIT 1"#,
     )
@@ -275,14 +275,12 @@ pub(crate) async fn folder_of_kind(
     id: Uuid,
     kind: BaseItemKind,
 ) -> Result<Option<FolderRow>, ServiceError> {
-    sqlx::query_as(
-        r#"SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2"#,
-    )
-    .bind(guid_to_db(id))
-    .bind(stored_type_name(kind).unwrap_or_default())
-    .fetch_optional(db.pool())
-    .await
-    .map_err(db_err)
+    sql::query_as(r#"SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2"#)
+        .bind(guid_to_db(id))
+        .bind(stored_type_name(kind).unwrap_or_default())
+        .fetch_optional(db.pool())
+        .await
+        .map_err(db_err)
 }
 
 /// Records `item`'s parent chain as its ancestors: `parent`, then each
@@ -295,7 +293,7 @@ pub(crate) async fn add_parent_chain_in(
     item: Uuid,
     parent: Uuid,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"WITH RECURSIVE "chain"("ParentItemId") AS (
                SELECT ?2
                UNION
@@ -323,7 +321,7 @@ pub(crate) async fn add_ancestors_in(
     ancestors: &[Uuid],
 ) -> Result<(), ServiceError> {
     for ancestor in ancestors {
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
                SELECT ?1, "Id" FROM "BaseItems" WHERE "Id" = ?2"#,
         )
@@ -373,7 +371,7 @@ pub(crate) async fn merge_into_location(
         .await
         .map_err(db_err)?;
     for ancestor in [target.folder, target.aggregate, target.library] {
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")
                SELECT below."Id", ?2 FROM (
                    SELECT "Id" FROM "BaseItems" WHERE "ParentId" = ?1
@@ -386,26 +384,26 @@ pub(crate) async fn merge_into_location(
         .await
         .map_err(db_err)?;
     }
-    let moved = sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "ParentId" = ?1"#)
+    let moved = sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "ParentId" = ?1"#)
         .bind(&old_db)
         .bind(&folder)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?
         .rows_affected();
-    sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?2 WHERE "TopParentId" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?2 WHERE "TopParentId" = ?1"#)
         .bind(&old_db)
         .bind(&folder)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 OR "ItemId" = ?1"#)
+    sql::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 OR "ItemId" = ?1"#)
         .bind(&old_db)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
     move_user_data(&mut tx, &old_db, &library).await?;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItemImageInfos" SET "ItemId" = ?2
            WHERE "ItemId" = ?1 AND "ImageType" NOT IN
                (SELECT "ImageType" FROM "BaseItemImageInfos" WHERE "ItemId" = ?2)"#,
@@ -415,7 +413,7 @@ pub(crate) async fn merge_into_location(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(&old_db)
         .execute(&mut *tx)
         .await
@@ -428,7 +426,7 @@ pub(crate) async fn merge_into_location(
 /// Test-only: the ancestors stored for `item`, sorted.
 #[cfg(test)]
 pub(crate) async fn ancestors_of(db: &Database, item: Uuid) -> Vec<String> {
-    sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#)
+    sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#)
         .bind(guid_to_db(item))
         .fetch_all(db.pool())
         .await
@@ -444,16 +442,13 @@ pub(crate) async fn fail_item_deletes(db: &Database, on: bool) {
     } else {
         r#"DROP TRIGGER "fail_delete""#
     };
-    sqlx::query(sql)
-        .execute(db.writer())
-        .await
-        .expect("trigger");
+    sql::query(sql).execute(db.writer()).await.expect("trigger");
 }
 
 /// Test-only: the items `user` has user data on.
 #[cfg(test)]
 pub(crate) async fn user_data_items(db: &Database, user: Uuid) -> Vec<String> {
-    sqlx::query_scalar(r#"SELECT "ItemId" FROM "UserData" WHERE "UserId" = ?1 ORDER BY 1"#)
+    sql::query_scalar(r#"SELECT "ItemId" FROM "UserData" WHERE "UserId" = ?1 ORDER BY 1"#)
         .bind(guid_to_db(user))
         .fetch_all(db.pool())
         .await
@@ -469,16 +464,13 @@ pub(crate) async fn fail_item_rekeys(db: &Database, on: bool) {
     } else {
         r#"DROP TRIGGER "fail_rekey""#
     };
-    sqlx::query(sql)
-        .execute(db.writer())
-        .await
-        .expect("trigger");
+    sql::query(sql).execute(db.writer()).await.expect("trigger");
 }
 
 /// Test-only: a `LinkedChildren` row, `parent` holding `child`.
 #[cfg(test)]
 pub(crate) async fn link_child(db: &Database, parent: Uuid, child: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 0)"#,
     )
@@ -493,7 +485,7 @@ pub(crate) async fn link_child(db: &Database, parent: Uuid, child: Uuid) {
 /// `last` last.
 #[cfg(test)]
 pub(crate) async fn linked_children(db: &Database, last: Uuid) -> Vec<(String, String)> {
-    sqlx::query_as(r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" ORDER BY "ParentId" = ?1"#)
+    sql::query_as(r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" ORDER BY "ParentId" = ?1"#)
         .bind(guid_to_db(last))
         .fetch_all(db.pool())
         .await
@@ -504,7 +496,7 @@ pub(crate) async fn linked_children(db: &Database, last: Uuid) -> Vec<(String, S
 /// `SortOrder`.
 #[cfg(test)]
 pub(crate) async fn linked_children_in_order(db: &Database, parent: Uuid) -> Vec<(String, i64)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "ChildId", "SortOrder" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
@@ -517,7 +509,7 @@ pub(crate) async fn linked_children_in_order(db: &Database, parent: Uuid) -> Vec
 /// Test-only: marks every user's row of `item` a favourite.
 #[cfg(test)]
 pub(crate) async fn favourite_item(db: &Database, item: Uuid) {
-    sqlx::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
+    sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
         .bind(guid_to_db(item))
         .execute(db.writer())
         .await
@@ -528,7 +520,7 @@ pub(crate) async fn favourite_item(db: &Database, item: Uuid) {
 /// Played)`.
 #[cfg(test)]
 pub(crate) async fn user_data_row(db: &Database, item: Uuid) -> (String, bool, bool) {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "CustomDataKey", "IsFavorite", "Played" FROM "UserData" WHERE "ItemId" = ?1"#,
     )
     .bind(guid_to_db(item))
