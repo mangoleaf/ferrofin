@@ -2,10 +2,6 @@
 - PostgreSQL: column "ChildType" is of type integer but expression is of type text
   INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1, json_extract("value", '$[0]'), json_extract("value", '$[1]') FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))
 
-# crates/ferrofin-core/src/item_persistence_service.rs
-- SQLite's own table sqlite_sequence
-  SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
-
 # crates/ferrofin-core/src/item_repository.rs
 - PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
   WITH RECURSIVE chain(id, depth) AS ( SELECT ?1, 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> ?2 AND c.depth < ?3 ) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC

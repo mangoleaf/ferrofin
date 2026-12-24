@@ -5204,14 +5204,27 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // repairs) inserts its source snapshots, and the table's
         // `AUTOINCREMENT` sequence never goes back, not even when expired
         // snapshots are purged.
-        let seq: Option<i64> = sql::query_scalar(
+        //
+        // Read under the write lock: PostgreSQL's sequence moves before the
+        // detach that took the number commits, and a reader that kept that
+        // number would never look at the rows.
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let seq: Option<Option<i64>> = sql::query_scalar(
             r#"SELECT "seq" FROM "sqlite_sequence"
                WHERE "name" = 'FerrofinUserDataRetentionSnapshots'"#,
         )
-        .fetch_optional(self.db.pool())
+        // By hand: what both have, `max("SnapshotId")`, goes back when expired
+        // snapshots are purged, and a rule would have to know which column's
+        // sequence a row of `sqlite_sequence` stands for.
+        .on_postgres(
+            r#"SELECT pg_sequence_last_value(pg_get_serial_sequence(
+                 '"FerrofinUserDataRetentionSnapshots"', 'SnapshotId')::regclass)"#,
+        )
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(Some(seq.unwrap_or(0)))
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(seq.flatten().unwrap_or(0)))
     }
 
     async fn reattach_all_user_data(&self) -> Result<(), ServiceError> {

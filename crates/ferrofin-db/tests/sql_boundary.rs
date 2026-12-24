@@ -770,6 +770,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
+        "crates/ferrofin-core/tests/postgres_item_writes.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/tests/virtual_seasons.rs",
         1,
         "reads PRAGMA foreign_key_check",
