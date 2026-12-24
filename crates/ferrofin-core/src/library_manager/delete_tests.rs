@@ -801,6 +801,42 @@ async fn deleting_a_version_reroutes_it_to_its_primary() {
     }
 }
 
+/// `DeleteItem` saves the videos whose version group it changes
+/// (`UpdateToRepositoryAsync(MetadataEdit)`, `LibraryManager.cs:524, 535,
+/// 550`), so their Etags move: the primary of a deleted version, and with a
+/// deleted primary the promoted version and the ones under it.
+#[tokio::test]
+async fn a_delete_saves_the_videos_whose_version_group_changed() {
+    let f = fixture().await;
+    let g = version_group(&f).await;
+    for (deleted, saved, unsaved) in [
+        (
+            g.merged,
+            vec![g.primary],
+            vec![g.first, g.second, g.part, g.trailer],
+        ),
+        (g.primary, vec![g.first, g.second], vec![]),
+    ] {
+        let mut before = Vec::new();
+        for (ids, moved) in [(saved, true), (unsaved, false)] {
+            for id in ids {
+                let row = crate::test_support::fetch_item(&f.db, id).await;
+                before.push((id, moved, row.date_last_saved));
+            }
+        }
+
+        f.manager
+            .delete_item(deleted, &DeleteOptions::default())
+            .await
+            .expect("delete");
+
+        for (id, moved, date) in before {
+            let row = crate::test_support::fetch_item(&f.db, id).await;
+            assert_eq!(row.date_last_saved != date, moved, "{deleted}: {id}");
+        }
+    }
+}
+
 /// gl-1637: upstream saves the primary after taking a merged version out of
 /// its `LinkedAlternateVersions` (`LibraryManager.cs:545-550`), and the save
 /// writes its version rows from 0 (`ItemPersistenceService.cs:702-724`), so

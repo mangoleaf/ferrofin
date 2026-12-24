@@ -4664,7 +4664,9 @@ macro_rules! item_delete_tail {
          DeleteItem: under the item's refresh and metadata locks; the kinds::can_delete \
          backstop, which a by-name item passes only with allow_item_by_name, as upstream asks \
          an API key nothing; promote_alternate_version for a primary video's versions and \
-         detach_alternate_version for a version; delete_row: the metadata folders \
+         detach_alternate_version for a version, the promoted version and those under it, or \
+         the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
+         delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
          delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
@@ -4674,6 +4676,13 @@ macro_rules! item_delete_tail {
          recording being the item upstream"
     };
 }
+
+/// What the saves of the videos a delete regroups leave out.
+const ITEM_DELETE_VERSION_SAVE_DIVERGENCE: &str = "Deleting a version only stamps and announces \
+     its primary, and deleting a primary only the promoted version and those under it; upstream \
+     saves them with UpdateToRepositoryAsync(MetadataEdit), which also runs the metadata savers \
+     and measures every local image again. As POST /Videos/MergeVersions saves its videos (owner \
+     decision 2026-12-23 for the merge and split).";
 
 /// The divergences both item delete rows share.
 const ITEM_DELETE_PROTECTED_DIVERGENCE: &str = "An item whose path is a library location, a \
@@ -11623,13 +11632,14 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil id), 401 and 404 bodies are Ferrofin's error shape, not upstream's. \
              Fix path: gl-666.",
         ],
@@ -11649,7 +11659,7 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             "A malformed id in ids is a 400 before anything is deleted; upstream's \
              CommaDelimitedCollectionModelBinder drops it and deletes the rest. Fix path: gl-884.",
@@ -11663,6 +11673,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil or malformed id), 401 and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
         ],
@@ -11993,13 +12004,13 @@ pub const VERIFIED: &[Verified] = &[
                other video naming it as PrimaryVersionId that is not one of its local versions; \
                each, then the primary, through item_persistence_service.rs \
                set_primary_version_id(None): SetPrimaryVersionId(null)'s PresentationUniqueKey \
-               and the version's link rows removed; local versions stay grouped; each, then the \
-               primary, saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository: the metadata savers, DateLastSaved, \
-               UpdateImagesAsync and ItemUpdated, which LibraryChangedNotifier sends as \
-               ItemsUpdated) → 204",
-        date: "2026-12-20",
-        divergences: &[ITEM_ID_ERROR_BODIES],
+               and the version's link rows removed; local versions stay grouped; then each, and \
+               last the primary, also with nothing to split, through \
+               item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
+        divergences: &[VERSION_LINK_SAVE_DIVERGENCE, ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
     Verified {
@@ -12024,15 +12035,20 @@ pub const VERIFIED: &[Verified] = &[
                the widest by the Width column, which the probe writes from the first video \
                stream as FFProbeVideoInfo does, the first of equals; each other video through \
                item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
-               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
-               saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository whether its pointer moved or not; \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; \
                reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
-               rows moved under the primary, and the video saved again when it had any; the \
-               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
-               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
-        date: "2026-12-22",
+               rows moved under the primary; then each video that changed, and last the primary, \
+               through item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
         divergences: &[
+            VERSION_LINK_SAVE_DIVERGENCE,
+            "Each video is saved once: one that had versions of its own is not saved a second \
+         time, one linked to the primary already is saved only when versions move off it or \
+         when no link was left to write (then with every merged version of the primary), and the \
+         versions that move to the primary are saved too. Upstream saves every video named, one with versions of its own twice, and \
+         announces no version that moves (owner decision 2026-12-23).",
             "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
          Fix path: gl-884.",
             "A primary that is itself a version of another video leaves that group: its \
@@ -12051,6 +12067,14 @@ pub const VERIFIED: &[Verified] = &[
         refs: &["access-filtering", "query-binding"],
     },
 ];
+
+/// What the saves of a version merge and split leave out.
+const VERSION_LINK_SAVE_DIVERGENCE: &str = "The saves come after every link is written and only \
+     stamp DateLastSaved and announce the video. Upstream's UpdateToRepositoryAsync(MetadataEdit) \
+     also runs the metadata savers, opens every local image to measure and hash it again \
+     (UpdateImagesAsync), and saves the video's local versions with its details; a version link \
+     changes none of what these write, so an NFO is left as it is. Parity at the cost of speed is \
+     not the goal (owner decision 2026-12-23).";
 
 /// How a box set's collection.xml dates differ, for the rows whose save writes it.
 const BOX_SET_XML_DATES_DIVERGENCE: &str = "collection.xml writes <Added> and <PremiereDate> in \
