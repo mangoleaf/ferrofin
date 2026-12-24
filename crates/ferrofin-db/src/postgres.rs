@@ -7,6 +7,8 @@
 //! the host or the certificate file, once the one has resolved and the other
 //! been read.)
 
+pub mod schema;
+
 use std::path::PathBuf;
 use std::str::FromStr as _;
 
