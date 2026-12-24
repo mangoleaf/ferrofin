@@ -2635,15 +2635,11 @@ mod tests {
 
     /// 12.0's `RebuildDatabaseAsync` keeps only valid segments (a start not
     /// negative, an end after it), tombstones included, and of rows sharing a
-    /// range a user's, then a tombstone, then an analysed one; a row it
-    /// cannot read stops it (`409`) until `forceCleanOnBackupFailure`
-    /// discards that row.
+    /// range a user's, then a tombstone, then an analysed one.
     #[tokio::test]
     async fn a_rebuild_keeps_valid_rows_by_precedence() {
         use AnalysisMode::{Credits, Introduction, Recap};
-        // Only SQLite can hold a row that cannot be read.
-        let store =
-            FerrofinIntroSkipperStore::new(ferrofin_db::test_support::sqlite_test_db().await);
+        let store = FerrofinIntroSkipperStore::new(test_db().await);
         let item = Uuid::from_u128(2);
         for segment in [
             seg(2, Introduction, 0.0, 0.0, true),
@@ -2684,7 +2680,24 @@ mod tests {
                 ("tombstone".to_owned(), 100.0, false),
             ]
         );
+    }
 
+    /// 12.0's `RebuildDatabaseAsync`: a row it cannot read stops it (`409`)
+    /// until `forceCleanOnBackupFailure` discards that row. Always on SQLite:
+    /// PostgreSQL cannot hold such a row.
+    #[tokio::test]
+    async fn a_rebuild_stops_at_a_row_it_cannot_read() {
+        use AnalysisMode::{Credits, Introduction};
+        let store =
+            FerrofinIntroSkipperStore::new(ferrofin_db::test_support::sqlite_test_db().await);
+        let item = Uuid::from_u128(2);
+        for segment in [
+            seg(2, Introduction, 5.0, 20.0, true),
+            seg(2, Credits, 100.0, 130.0, false),
+        ] {
+            store.update_timestamp(segment).await.unwrap();
+        }
+        store.delete_timestamp(item, Credits, None).await.unwrap();
         sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
                VALUES (902, ?1, 0, 'damaged', 20)"#,
@@ -2702,7 +2715,7 @@ mod tests {
         };
         assert_eq!(tombstones().await, 2, "nothing changed");
         assert_eq!(store.rebuild(true).await.unwrap(), Some(1));
-        assert_eq!(tier_rows(&store).await.len(), 3);
+        assert_eq!(tier_rows(&store).await.len(), 2);
     }
 
     /// 12.0's tombstones (`TestSegmentTombstones`): deleting an analysed
