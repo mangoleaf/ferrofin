@@ -364,6 +364,74 @@ error and does not try again, so have systemd, Docker or Kubernetes start it aga
 connection pool, which has one connection more, for writes. The "Optimize database" task opens
 another one while it runs.
 
+### Copying the database to PostgreSQL and back
+
+`ferrofin-server database copy` copies every row of a stopped install's database to the other kind
+of database. The source is the database the server would run on, so give the command the server's
+own settings; `--to` says what to copy it to:
+
+```bash
+# From the SQLite file in the data directory to an empty PostgreSQL database.
+FERROFIN_DATABASE_TO_PASSWORD=… ferrofin-server --data-dir /var/lib/ferrofin \
+  database copy --to postgres --to-host db.example --to-user ferrofin --to-name ferrofin
+
+# From the PostgreSQL database the [database] settings name to a new file in the data directory.
+ferrofin-server --data-dir /var/lib/ferrofin database copy --to sqlite
+```
+
+| Option | Variable | The target's |
+|---|---|---|
+| `--to-host` | `FERROFIN_DATABASE_TO_HOST` | host name or address |
+| `--to-port` | `FERROFIN_DATABASE_TO_PORT` | port, `5432` when unset |
+| `--to-user` | `FERROFIN_DATABASE_TO_USER` | user, who has to be allowed to create tables |
+| `--to-name` | `FERROFIN_DATABASE_TO_NAME` | database, which has to exist and to be empty |
+| none | `FERROFIN_DATABASE_TO_PASSWORD` | password; it has no option, since every user of the host can read a command line |
+| `--to-password-file` | `FERROFIN_DATABASE_TO_PASSWORD_FILE` | file that holds the password instead |
+| `--to-ssl-mode` | `FERROFIN_DATABASE_TO_SSL_MODE` | TLS mode, as `FERROFIN_DATABASE_SSL_MODE` |
+| `--to-ssl-root-cert` | `FERROFIN_DATABASE_TO_SSL_ROOT_CERT` | root certificate, as `FERROFIN_DATABASE_SSL_ROOT_CERT` |
+
+They belong to this command alone: `config.toml` has no keys for them, and the server does not read
+them.
+
+- **The source is never changed, and the target gets everything or nothing.** PostgreSQL gets the
+  rows in one transaction; a new SQLite file has another name until it is whole. Before the copy is
+  kept, every table is read back and compared with the source, and any difference stops it. A copy
+  that stops exits with an error and leaves the target as it was.
+- **Stop the server first.** The command refuses a database that a server is using, on either side,
+  and a server that is started on the PostgreSQL database during the copy waits for it. It does not
+  wait without end: during a long copy it gives up with an error about the lock, and you start it
+  again.
+- **Start this release on the source once before you copy.** The command refuses a database that
+  this exact build has not started on, because that start is what brings the rows up to date.
+- **The target has to be empty.** The command creates the tables itself, so do not start a server on
+  the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
+  to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
+  `-shm` file beside it; move all of them away before you copy back.
+- **It refuses what the target cannot hold** before it copies anything, and names the table, the
+  column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
+  the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
+  `PRAGMA foreign_key_check` lists the rows. Correct them in the source, with the server stopped and
+  the file backed up, then copy again. This statement replaces the NUL characters in one
+  column by `U+FFFD`, the character that stands for an unreadable one (and, in the same rows, the
+  six characters `\u0000`, should they be written out in a text):
+
+  ```sql
+  UPDATE "BaseItems"
+  SET "Overview" = json_extract(replace(json_quote("Overview"), '\u0000', '\ufffd'), '$')
+  WHERE instr("Overview", char(0)) > 0;
+  ```
+
+  SQLite cannot store `-0.0` either; it becomes `0.0`, and the command says how many there were.
+- **Tables or columns that are not Ferrofin's**, such as one a Jellyfin plugin made, are left out and
+  named when they are empty. With rows in them the command refuses, and says how to go on.
+- A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
+  PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
+  copy stops and names it.
+- Run it as the user the server runs as, who then owns the new SQLite file.
+
+Only the database is copied. Everything else, such as artwork and settings files, stays in the data
+directory, which the server needs with either database.
+
 ## Library & database
 
 | Variable | Default | Purpose |

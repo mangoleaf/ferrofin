@@ -187,7 +187,7 @@ fn waiting_for_a_lock(error: &MigrateError, migrator: &Migrator) -> Option<Strin
 
 /// Refuses a database that something else put tables in before Ferrofin's first
 /// migration: the settings name the wrong one.
-async fn refuse_foreign_tables(conn: &mut PgConnection) -> Result<()> {
+pub(crate) async fn refuse_foreign_tables(conn: &mut PgConnection) -> Result<()> {
     const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
     let mut tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema() ORDER BY 1",

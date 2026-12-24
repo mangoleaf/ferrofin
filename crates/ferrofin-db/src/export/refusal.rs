@@ -10,9 +10,12 @@
 //! source: a connection to a database in WAL mode, even a read-only one, may
 //! create files beside it.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+use super::history::SourceHistory;
 use super::layout::Trees;
+use crate::copy::Side;
 use crate::{DbError, Result};
 
 /// A refusal naming its cause.
@@ -138,7 +141,7 @@ fn resolved(path: &Path) -> Result<PathBuf> {
 /// It only sees other processes: `F_GETLK` ignores the caller's own locks,
 /// and opening and closing the `-shm` here would drop them. Never call it from
 /// a process that has the database open.
-pub(super) fn not_in_use(database: &Path) -> Result<()> {
+pub(crate) fn not_in_use(database: &Path) -> Result<()> {
     let shm = super::with_suffix(database, "-shm");
     if held_by_another_process(&shm).map_err(super::failed(&shm))? {
         return Err(refused(format!(
@@ -422,7 +425,7 @@ fn is_mount_point(_dir: &Path) -> std::io::Result<bool> {
 fn held_by_another_process(_shm: &Path) -> std::io::Result<bool> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "the export cannot tell on this platform whether a server holds the database open",
+        "nothing tells on this platform whether a server holds the database open",
     ))
 }
 
@@ -453,19 +456,15 @@ pub(super) fn damaged_or(error: sqlx::Error) -> DbError {
 }
 
 /// Refuses a database the export cannot vouch for, on the staged copy the
-/// snapshot opens: one that fails `integrity_check` or `foreign_key_check`,
-/// one that is not Ferrofin's (no `_sqlx_migrations`), one a start of
-/// `build`, the exporter's version, has not left ([`started`]), an adopted
-/// one whose Jellyfin history matches no release Ferrofin adopts, so the
-/// export cannot tell which Jellyfin it came from, and an adopted one lacking
-/// the proof that Ferrofin did the work of a code migration the export
-/// records as applied ([`super::proof`]). Returns that history, for the steps
-/// that change the copy; `None` for a Ferrofin-native database, which has no
-/// Jellyfin history.
-pub(super) async fn database(
+/// snapshot opens (the database copy: on the source, opened to read only): one
+/// that fails `integrity_check` or `foreign_key_check`, and one whose own
+/// records say it is not as a start of `build` left it ([`judge`]). Returns
+/// its Jellyfin history, for the steps that change the copy; `None` for a
+/// Ferrofin-native database, which has none.
+pub(crate) async fn database(
     conn: &mut sqlx::SqliteConnection,
     build: &str,
-) -> Result<Option<super::history::SourceHistory>> {
+) -> Result<Option<SourceHistory>> {
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut *conn)
         .await
@@ -492,102 +491,147 @@ pub(super) async fn database(
             tables.join(", ")
         )));
     }
-    let table = |name: &'static str| {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        )
-        .bind(name)
-    };
-    if table("_sqlx_migrations")
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_none()
-    {
-        return Err(refused(
-            "the database is not a Ferrofin database (it has no _sqlx_migrations)".to_owned(),
-        ));
-    }
-    let has_meta = table("FerrofinMeta")
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_some();
-    started(conn, has_meta, build).await?;
-    if table("__EFMigrationsHistory")
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let ids: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "MigrationId" FROM "__EFMigrationsHistory" ORDER BY 1"#)
-            .fetch_all(&mut *conn)
-            .await?;
-    let Some(generation) = crate::database::match_generation(&ids) else {
-        return Err(refused(format!(
-            "the database's Jellyfin migration history ({} ids) matches no Jellyfin release \
-             Ferrofin adopts, so the export cannot tell which release it came from",
-            ids.len()
-        )));
-    };
-    let history = super::history::SourceHistory { generation, ids };
-    super::proof::require(conn, &history).await?;
-    Ok(Some(history))
+    let records = Records::read(&mut Side::Sqlite(conn)).await?;
+    judge(&records, build).map_err(refused)
 }
 
+/// What a database records of the starts, the adoption and the one-shot
+/// repairs it went through, read from either backend.
+#[derive(Debug, Default)]
+pub(crate) struct Records {
+    /// The last migration in `_sqlx_migrations`, `None` without that table.
+    pub(crate) head: Option<i64>,
+    /// `FerrofinMeta`.
+    pub(crate) meta: HashMap<String, String>,
+    /// The generation `FerrofinAdoption` names, and whether its membership
+    /// import is done.
+    pub(crate) adoption: Option<(String, bool)>,
+    /// The ids of `__EFMigrationsHistory`, `None` without that table.
+    pub(crate) jellyfin: Option<Vec<String>>,
+}
+
+impl Records {
+    /// Reads them from `side`.
+    pub(crate) async fn read(side: &mut Side<'_>) -> Result<Self> {
+        let mut records = Self::default();
+        if side.has_table("_sqlx_migrations").await? {
+            records.head = Some(
+                side.number("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations".to_owned())
+                    .await?,
+            );
+        }
+        if side.has_table("FerrofinMeta").await? {
+            records.meta = side
+                .pairs(r#"SELECT "Key", "Value" FROM "FerrofinMeta""#.to_owned())
+                .await?
+                .into_iter()
+                .collect();
+        }
+        if side.has_table("FerrofinAdoption").await? {
+            records.adoption = side
+                .pairs(
+                    r#"SELECT "Generation", CAST("MembershipImportDone" AS TEXT)
+                       FROM "FerrofinAdoption" LIMIT 1"#
+                        .to_owned(),
+                )
+                .await?
+                .pop()
+                .map(|(generation, imported)| (generation, imported != "0"));
+        }
+        if side.has_table("__EFMigrationsHistory").await? {
+            records.jellyfin = Some(
+                side.pairs(
+                    r#"SELECT "MigrationId", "ProductVersion" FROM "__EFMigrationsHistory" ORDER BY 1"#
+                        .to_owned(),
+                )
+                .await?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+            );
+        }
+        Ok(records)
+    }
+}
+
+/// Judges what a database records: refuses one that is not Ferrofin's (no
+/// `_sqlx_migrations`), one a start of `build` has not left ([`started`]), an
+/// adopted one whose Jellyfin history matches no release Ferrofin adopts, and
+/// an adopted one lacking the marker of a repair ([`super::proof`]). Returns
+/// the Jellyfin history, `None` for a Ferrofin-native database, or the reason
+/// for the refusal. `ferrofin-server database copy` ([`crate::copy`]) asks it
+/// of its source too, on either backend.
+pub(crate) fn judge(
+    records: &Records,
+    build: &str,
+) -> std::result::Result<Option<SourceHistory>, String> {
+    let Some(head) = records.head else {
+        return Err(NOT_FERROFINS.to_owned());
+    };
+    started(head, records.meta.get(crate::STARTED_KEY), build)?;
+    let Some(ids) = &records.jellyfin else {
+        return Ok(None);
+    };
+    let Some(generation) = crate::database::match_generation(ids) else {
+        return Err(format!(
+            "the database's Jellyfin migration history ({} ids) matches no Jellyfin release \
+             Ferrofin adopts, so it does not say which release it came from",
+            ids.len()
+        ));
+    };
+    super::proof::require(records, ids)?;
+    Ok(Some(SourceHistory {
+        generation,
+        ids: ids.clone(),
+    }))
+}
+
+/// The refusal of a database without `_sqlx_migrations`.
+pub(crate) const NOT_FERROFINS: &str =
+    "the database is not a Ferrofin database (it has no _sqlx_migrations)";
+
 /// What to do about a data directory this release has not started on (gl-1910),
-/// used by `started`'s refusals of such a database and by the configuration
-/// check in `ferrofin-server export-jellyfin` (gl-2052).
-pub const START_FIRST: &str = "start this release on the data directory once, stop it and export \
-                               again (its start runs the migrations and conversions the export \
-                               needs)";
+/// used by `started`'s and `proof`'s refusals of such a database, for the
+/// export and the database copy alike, and by the configuration check in
+/// `ferrofin-server export-jellyfin` (gl-2052).
+pub const START_FIRST: &str = "start this release on the data directory once, stop it and run the \
+                               command again (its start runs the migrations and conversions the \
+                               command needs)";
 
 /// Refuses a database this version's start has not left (gl-1910): one whose
-/// `_sqlx_migrations` stops short of or past this build's last migration
-/// ([`crate::schema_head`]), or that does not record a start of `build`, the
-/// exporter's own version ([`crate::STARTED_KEY`]; `has_meta` says whether
-/// `FerrofinMeta` exists), which only a start whose start-time conversions
-/// all succeeded records (gl-1952). The export takes the database as its last
-/// start left it and runs neither the migrations nor the start-time
-/// conversions, so an upgrade exported before the new version started would
-/// carry the older rows, and a newer version's database could hold rows this
-/// build does not know.
-async fn started(conn: &mut sqlx::SqliteConnection, has_meta: bool, build: &str) -> Result<()> {
-    let head: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
-        .fetch_one(&mut *conn)
-        .await?;
-    let (head, last) = (head.unwrap_or(0), crate::schema_head());
+/// `_sqlx_migrations` stops (at `head`) short of or past this build's last
+/// migration ([`crate::schema_head`]), or that does not record a start of
+/// `build`, the command's own version ([`crate::STARTED_KEY`]), which only a
+/// start whose start-time conversions all succeeded records (gl-1952). The
+/// export and the copy take the database as its last start left it and run
+/// neither the migrations nor the start-time conversions, so an upgrade
+/// exported before the new version started would carry the older rows, and a
+/// newer version's database could hold rows this build does not know.
+fn started(head: i64, recorded: Option<&String>, build: &str) -> std::result::Result<(), String> {
+    let last = crate::schema_head();
     if head > last {
-        return Err(refused(format!(
+        return Err(format!(
             "the database was migrated by a newer Ferrofin release (migration {head}, past this \
-             release's last, {last}): export it with that release"
-        )));
+             release's last, {last}): use that release"
+        ));
     }
     if head < last {
-        return Err(refused(format!(
+        return Err(format!(
             "an earlier Ferrofin release last started on the database (migration {head} of this \
              release's {last}): {START_FIRST}"
-        )));
+        ));
     }
-    let recorded: Option<String> = if has_meta {
-        sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-            .bind(crate::STARTED_KEY)
-            .fetch_optional(&mut *conn)
-            .await?
-    } else {
-        None
-    };
     match recorded {
         Some(recorded) if recorded == build => Ok(()),
-        Some(recorded) => Err(refused(format!(
+        Some(recorded) => Err(format!(
             "another Ferrofin build ({recorded}) last started on the database, not this one \
-             ({build}): export it with that build, or {START_FIRST}"
-        ))),
-        None => Err(refused(format!(
+             ({build}): use that build, or {START_FIRST}"
+        )),
+        None => Err(format!(
             "the database records no start of this Ferrofin release ({build}) that got \
              through its start-time conversions (one that fails warns in the server's log): \
              {START_FIRST}"
-        ))),
+        )),
     }
 }
 
@@ -603,7 +647,7 @@ async fn started(conn: &mut sqlx::SqliteConnection, has_meta: bool, build: &str)
 /// are a reused log's leftovers, which SQLite rightly ignores. The format is
 /// SQLite's "WAL file format" (`walIndexRecover` in `wal.c`); the log is read
 /// one frame at a time.
-pub(super) fn wal(path: &Path) -> Result<()> {
+pub(crate) fn wal(path: &Path) -> Result<()> {
     /// The WAL header and each frame header.
     const HEADER: usize = 32;
     const FRAME_HEADER: usize = 24;
@@ -656,9 +700,9 @@ pub(super) fn wal(path: &Path) -> Result<()> {
             Some(bad) if ours && word(&frame[4..]) != 0 => {
                 return Err(refused(format!(
                     "the database's write-ahead log is damaged at frame {bad}, and the commit in frame \
-                     {index} (and any after it) would be lost, so the export cannot fold the log in. \
+                     {index} (and any after it) would be lost, so the log cannot be read whole. \
                      Restore a backup, or accept the loss: start the server on it once and stop it \
-                     cleanly, then export again"
+                     cleanly, then run the command again"
                 )));
             }
             Some(_) => {}

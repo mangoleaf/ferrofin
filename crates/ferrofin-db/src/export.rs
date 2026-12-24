@@ -68,13 +68,13 @@ mod classify;
 mod containers;
 mod counts;
 mod data_shape;
-mod drop_objects;
+pub(crate) mod drop_objects;
 mod earlier_art;
-mod history;
+pub(crate) mod history;
 mod layout;
 mod paths;
 mod proof;
-mod refusal;
+pub(crate) mod refusal;
 mod report;
 mod shapes;
 mod snapshot;
@@ -454,7 +454,7 @@ fn database_files(database: &Path) -> Vec<PathBuf> {
 }
 
 /// `path` with `suffix` appended to its file name (`jellyfin.db` → `jellyfin.db-wal`).
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
