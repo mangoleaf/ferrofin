@@ -301,9 +301,6 @@ SELECT EXISTS(SELECT 1 FROM "UserData" WHERE "ItemId" = $1) OR EXISTS(SELECT 1 F
 SELECT "CustomDataKey" FROM "UserData" WHERE "ItemId" = $1 UNION SELECT "Key" FROM "FerrofinUserDataRetentionKeys" WHERE "Kind" = 'identity'
 SELECT "Id", ("OwnerId" IS NOT NULL AND "ExtraType" IS NULL) FROM "BaseItems" WHERE "Id" > $1 AND "Id" <> $2 ORDER BY "Id" NULLS FIRST LIMIT 500
 DELETE FROM "ItemValuesMap" WHERE "ItemValueId" IN (SELECT "ItemValueId" FROM "ItemValues" WHERE "Type" = $1)
-SAVEPOINT rekey_move
-RELEASE rekey_move
-ROLLBACK TO rekey_move
 UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "PresentationUniqueKey" = $2 AND "Id" <> $3
 UPDATE "BaseItems" SET "PrimaryVersionId" = NULL, "PresentationUniqueKey" = $2 WHERE "Id" = $1 AND "PrimaryVersionId" = $1
 UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = $1 AND "OwnerId" = $1

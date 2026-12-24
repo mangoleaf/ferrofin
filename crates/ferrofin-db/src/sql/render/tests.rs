@@ -1,4 +1,5 @@
-//! Each rule's text, and what it refuses.
+//! Each rule's text, and what it refuses. Whether PostgreSQL answers as SQLite
+//! does is `tests/postgres_answers.rs`.
 
 use rstest::rstest;
 
@@ -40,6 +41,10 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     "SELECT a FROM t INDEXED BY IX_a WHERE a = ?",
+    "SELECT a FROM t WHERE a = $1"
+)]
+#[case(
+    r#"SELECT a FROM t INDEXED BY "sqlite_autoindex_BaseItems_1" WHERE a = ?"#,
     "SELECT a FROM t WHERE a = $1"
 )]
 #[case(
@@ -327,6 +332,10 @@ fn refused(sql: &str) -> String {
     "SELECT a FROM t WHERE a NOT IN (1, $1) AND b NOT BETWEEN $2 AND 3"
 )]
 #[case(
+    "SELECT json(a -> '$.b') FROM t",
+    "SELECT ferrofin_json(a -> '$.b') FROM t"
+)]
+#[case(
     "SELECT json_array(?, NULL)",
     "SELECT CAST(ferrofin_json(json_build_array($1, NULL)) AS TEXT)"
 )]
@@ -363,7 +372,15 @@ fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
 #[case("SELECT a << 2 FROM t", "the operator <<")]
 #[case("SELECT a >> 2 FROM t", "the operator >>")]
 #[case("SELECT a ->> 'b' FROM t", "the operator ->>")]
-#[case("SELECT json(a) -> '$.b' FROM t", "-> on json(…)")]
+#[case("SELECT json(a) -> '$.b' FROM t", "-> on what json(…) makes")]
+#[case(
+    "SELECT json(json_array(1) -> '$[0]') FROM t",
+    "-> on what json(…) makes"
+)]
+#[case(
+    "SELECT json(json_object('b', 1) -> '$.b') FROM t",
+    "-> on what json(…) makes"
+)]
 #[case("SELECT name FROM sqlite_master", "SQLite's own table sqlite_master")]
 #[case(
     r#"SELECT "seq" FROM "sqlite_sequence""#,

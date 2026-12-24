@@ -561,3 +561,17 @@ async fn a_bare_placeholder_after_a_numbered_one_gets_another_value() {
     assert_eq!(row, (1, 2, 2, 3));
     assert_eq!(sql::render(below).as_deref(), Ok("SELECT $1, $2, $2, $3"));
 }
+
+/// A text written for PostgreSQL is nothing to SQLite.
+#[tokio::test]
+async fn a_text_written_for_postgres_does_not_run() {
+    const OTHER: &str = "no SQL at all";
+    let pool = pool().await;
+    let added = sql::query(r#"INSERT INTO "Things" ("Id") VALUES (?1)"#).on_postgres(OTHER);
+    added.bind(3_i64).execute(&pool).await.expect("insert");
+    let read = sql::query_as::<Thing>(r#"SELECT "Id", "Name" FROM "Things""#).on_postgres(OTHER);
+    let expected = Thing { id: 3, name: None };
+    assert_eq!(read.fetch_one(&pool).await.expect("a row"), expected);
+    let read = sql::query_scalar::<i64>(r#"SELECT "Id" FROM "Things""#).on_postgres(OTHER);
+    assert_eq!(read.fetch_all(&pool).await.expect("rows"), [3]);
+}
