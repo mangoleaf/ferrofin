@@ -671,6 +671,11 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
     let env = FakeEnv::new();
     for (key, value, range) in [
         ("quick_connect_pending_per_ip", json!(0), "from 1 to 1000"),
+        (
+            "quick_connect_pending_total",
+            json!(99),
+            "from 100 to 10000",
+        ),
         ("metrics_sample_interval", json!(0), "from 1 to 300"),
         ("wasm_call_timeout_secs", json!(0), "from 1 to 600"),
         ("wasm_call_grace_secs", json!(1), "from 2 to 600"),

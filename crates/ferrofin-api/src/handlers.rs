@@ -6600,17 +6600,19 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "InitiateQuickConnect",
         ferrofin: "handlers/quick_connect.rs initiate → ferrofin-core quick_connect_manager.rs \
                try_connect (make_room, draw_free_code, generate_code, generate_secret)",
-        date: "2026-11-11",
+        date: "2026-12-24",
         divergences: &[
             "A drawn code that a pending request already holds is drawn again; upstream \
          TryConnect's `_currentRequests[code] = result` overwrites the other device's \
          request, so authorizing that code would pair the wrong device. Jellyfin bug not \
-         ported. Once all 900,000 codes are pending, Initiate fails with 500 instead.",
+         ported. With all 900,000 codes pending, which the limits below prevent, Initiate \
+         would fail with 500.",
             "Each remote IP holds at most FERROFIN_QUICK_CONNECT_PENDING_PER_IP (default 10) \
-         unauthorized requests, and the next Initiate from that IP drops its oldest, whose \
-         poll then gets 404 as an expired one does; authorized requests are exempt. \
-         Upstream has no cap, so the anonymous endpoint can grow the map toward the whole \
-         code space.",
+         unauthorized requests, an IPv6 address counting by its /64, and the server at most \
+         FERROFIN_QUICK_CONNECT_PENDING_TOTAL (default 128). The next Initiate drops that \
+         IP's oldest, or the server's, whose poll then gets 404 as an expired one does; \
+         authorized requests are exempt. Upstream has no cap (owner decisions 2026-10-20, \
+         2026-12-23 and 2026-12-24).",
             CLIENT_STRINGS_CUT,
             "The 400 (a missing DeviceId, Device, Client or Version) and 401 (Quick Connect \
          disabled) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
