@@ -1549,11 +1549,12 @@ pub(crate) async fn fold_item_rows(
            WHERE l."ItemId" IN (?1, ?2)
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS k
                          WHERE k."ItemId" IN (?3, ?4) AND k."Type" = l."Type")"#,
-        // A season's chosen analyzer action fills the kept season's default.
+        // A season's chosen analyzer action fills the kept season's default, the
+        // lowercase row's where both spellings hold one.
         r#"UPDATE "FerrofinIntroSkipperSeasonStates" AS k
            SET "Action" = (SELECT l."Action" FROM "FerrofinIntroSkipperSeasonStates" AS l
                            WHERE l."SeasonId" IN (?1, ?2) AND l."Type" = k."Type"
-                             AND l."Action" <> 0 LIMIT 1)
+                             AND l."Action" <> 0 ORDER BY l."SeasonId" DESC LIMIT 1)
            WHERE k."SeasonId" IN (?3, ?4) AND k."Action" = 0
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS l
                          WHERE l."SeasonId" IN (?1, ?2) AND l."Type" = k."Type"
@@ -3727,6 +3728,56 @@ mod tests {
                 ((kept, Credits), "C".to_owned())
             ]
         );
+    }
+
+    /// Merges a season with an action under both spellings of its id into one with
+    /// the default action, which it returns.
+    async fn fold_two_actions(db: &Database, upper_first: bool, actions: [i32; 2]) -> Uuid {
+        let (merged, kept) = (Uuid::from_u128(0x5E1), Uuid::from_u128(0x5E9));
+        let (lower, upper) = spellings(merged);
+        let mut rows = [
+            (lower, actions[0]),
+            (upper, actions[1]),
+            (kept.to_string(), 0),
+        ];
+        if upper_first {
+            rows.swap(0, 1);
+        }
+        for (id, action) in rows {
+            sql::query(
+                r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
+                   VALUES (?1, 0, ?2)"#,
+            )
+            .bind(id)
+            .bind(action)
+            .execute(db.writer())
+            .await
+            .expect("state");
+        }
+        let mut tx = db.writer().begin_write().await.expect("begin");
+        fold_item_rows(&mut tx, merged, kept, false)
+            .await
+            .expect("fold");
+        tx.commit().await.expect("commit");
+        kept
+    }
+
+    /// The action a fold takes for the kept season's default is the lowercase
+    /// row's too.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_fold_takes_the_action_of_the_lowercase_row(
+        #[values(false, true)] upper_first: bool,
+        #[values([1, 2], [2, 1])] actions: [i32; 2],
+    ) {
+        let db = test_db().await;
+        let kept = fold_two_actions(&db, upper_first, actions).await;
+        let rows: Vec<(String, i32)> =
+            sql::query_as(r#"SELECT "SeasonId", "Action" FROM "FerrofinIntroSkipperSeasonStates""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("rows");
+        assert_eq!(rows, [(kept.to_string(), actions[0])]);
     }
 
     /// Inserts a segment row as written, `item_id` in the spelling given.
