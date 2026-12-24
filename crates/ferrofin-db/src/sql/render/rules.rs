@@ -68,7 +68,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
 fn words(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     for at in 0..statement.len() {
         let name = statement.name(at).unwrap_or_default();
-        // SQLite names the index of a primary key so: `planner_pins` drops the hint.
+        // `INDEXED BY` names an index, not a table, and `planner_pins` drops it.
         let is_hint = statement.word(at.wrapping_sub(2), "INDEXED")
             && statement.word(at.wrapping_sub(1), "BY");
         if name.to_ascii_lowercase().starts_with("sqlite_") && !is_hint {

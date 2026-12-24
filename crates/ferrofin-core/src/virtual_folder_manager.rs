@@ -2337,8 +2337,7 @@ mod tests {
     /// the `CollectionFolder` row create/delete.
     async fn manager_with_store() -> (TempDir, Database, FerrofinVirtualFolderManager) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(crate::item_type_lookup::ItemTypeLookup::new());
@@ -4139,6 +4138,14 @@ mod tests {
         ) -> Result<(), ServiceError> {
             self.write()
         }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: uuid::Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            self.write().map(|()| true)
+        }
         async fn item_exists(&self, id: uuid::Uuid) -> Result<bool, ServiceError> {
             Ok(self.saved.lock().expect("saved").contains(&id))
         }
@@ -4702,8 +4709,7 @@ mod tests {
     #[tokio::test]
     async fn without_an_item_reader_no_refresh_is_required() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = crate::test_support::test_db().await;
         let mgr = FerrofinVirtualFolderManager::new(tmp.path().join("default"))
             .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db)));
         let media = media_dir(&tmp, "movies");

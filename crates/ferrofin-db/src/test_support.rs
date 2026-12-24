@@ -40,6 +40,25 @@ pub async fn sqlite_test_db() -> Database {
     db
 }
 
+/// Opens the database whose SQLite file is `path`, with the head schema
+/// applied: for a test that needs a file on disk, opens the database twice, or
+/// opens it again. The first call creates it. On PostgreSQL it is the database
+/// that takes the file's place ([`postgres::TestServer::at`]).
+///
+/// # Panics
+/// When the database cannot be opened or migrated, and on PostgreSQL when `path`
+/// is an SQLite file.
+pub async fn file_db(path: &Path) -> Database {
+    if let Some(server) = postgres::TestServer::configured() {
+        return Database::on_postgres(postgres::connect(&server.at(path).await).await);
+    }
+    let db = Database::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .expect("open the database file");
+    db.run_migrations().await.expect("migrations apply");
+    db
+}
+
 /// Whether `db` is SQLite, for the part of a test that reads SQLite's query
 /// plan or matches its statement text. Only that part goes in the `if`, never
 /// behind an early return: a check of rows runs on both databases.

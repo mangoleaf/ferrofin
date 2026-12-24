@@ -15,9 +15,10 @@
 //! so a run of many tests at once needs the higher `max_connections`. Without
 //! `fsync`, creating a database is quick on a busy disk too.
 //!
-//! With the variable set, [`test_db`](super::test_db) opens a PostgreSQL
-//! database too, so a test that uses it fails until every statement it runs is
-//! ported: hence the script, which runs only the tests below.
+//! With the variable set, [`test_db`](super::test_db) and
+//! [`file_db`](super::file_db) open a PostgreSQL database too, so a test that
+//! uses them fails until every statement it runs is ported: hence the script,
+//! which runs only the tests below.
 //!
 //! A test that needs a server lives in a test binary named `postgres*` or in a
 //! module named `postgres`, where the script finds it. It asks for
@@ -29,6 +30,7 @@
 //! let pools = db.connect().await;
 //! ```
 
+use std::path::Path;
 use std::str::FromStr as _;
 
 use ferrofin_model::secret::Secret;
@@ -86,7 +88,11 @@ impl TestServer {
 
     /// [`from_env`](Self::from_env) without the line, for what runs on SQLite
     /// then.
-    pub(super) fn configured() -> Option<Self> {
+    ///
+    /// # Panics
+    /// When its value is no PostgreSQL URL.
+    #[must_use]
+    pub fn configured() -> Option<Self> {
         let url = std::env::var(TEST_DATABASE_URL)
             .ok()
             .filter(|url| !url.is_empty())?;
@@ -151,11 +157,64 @@ impl TestServer {
         lock(&mut admin, &name).await;
         run(&mut admin, format!("CREATE DATABASE \"{name}\" {clause}")).await;
         TestDatabase {
-            settings: PostgresSettings {
-                name,
-                ..self.settings.clone()
-            },
+            settings: self.named(name),
             _claim: admin,
+        }
+    }
+
+    /// The database that takes the place of the SQLite file `path`. Its name
+    /// comes from the path, so every process that opens `path` finds the same
+    /// one. The empty file `<path>.postgres` says that it was made. Without that
+    /// file, `at` makes a new database with the head schema and drops the one an
+    /// earlier run left under the name.
+    ///
+    /// The process that makes it claims it for as long as it runs, so no other
+    /// test drops it while a server under test is down. After that, a later test
+    /// that makes a database drops it (`drop_leftovers`). So another process may
+    /// open it only once it is made, and only while its maker runs.
+    ///
+    /// # Panics
+    /// When it cannot be created, the folder of `path` is not there, or `path` is
+    /// an SQLite file.
+    pub async fn at(&self, path: &Path) -> PostgresSettings {
+        assert!(
+            !path.exists(),
+            "this test opened SQLite while {TEST_DATABASE_URL} is set: {} is an SQLite file",
+            path.display()
+        );
+        let name = name_of(path);
+        let made = path.with_added_extension("postgres");
+        if !made.exists() {
+            let template = self.template().await;
+            let mut admin = self.admin().await;
+            drop_leftovers(&mut admin).await;
+            // The answer is not read: when a test removed that file, another
+            // connection of this process still holds the claim.
+            sqlx::query("SELECT pg_try_advisory_lock(hashtext($1))")
+                .bind(&name)
+                .execute(&mut admin)
+                .await
+                .expect("claim a test database");
+            // Left by an earlier run with the same path, or by the test that
+            // removed the file.
+            run(&mut admin, format!("DROP DATABASE IF EXISTS \"{name}\"")).await;
+            run(
+                &mut admin,
+                format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""),
+            )
+            .await;
+            std::fs::write(&made, "").expect("say that the database was made");
+            // Leaked on purpose: the claim ends with its connection.
+            std::mem::forget(admin);
+        }
+        self.named(name)
+    }
+
+    /// How to reach this server's database `name`.
+    fn named(&self, name: String) -> PostgresSettings {
+        PostgresSettings {
+            name,
+            ..self.settings.clone()
         }
     }
 
@@ -234,7 +293,18 @@ fn schema_fingerprint() -> String {
     format!("{:016x}", u64::from_be_bytes(head))
 }
 
-async fn connect(settings: &PostgresSettings) -> PostgresPools {
+/// The name of the database that takes the place of the SQLite file `path`,
+/// which need not be there.
+fn name_of(path: &Path) -> String {
+    let folder = path.parent().expect("the path of a file");
+    let folder = folder.canonicalize().expect("the folder of the database");
+    let file = folder.join(path.file_name().expect("the path of a file"));
+    let hash = Sha256::digest(file.as_os_str().as_encoded_bytes());
+    let id = uuid::Uuid::from_slice(&hash[..16]).expect("16 bytes");
+    format!("{TEST_PREFIX}{}", id.simple())
+}
+
+pub(super) async fn connect(settings: &PostgresSettings) -> PostgresPools {
     PostgresPools::connect(
         settings,
         TEST_READERS,

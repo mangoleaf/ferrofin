@@ -29,9 +29,7 @@ const ITEM: Uuid = Uuid::from_u128(2);
 /// A migrated database on disk, with the real reader pool and single writer,
 /// holding [`USER`] and the movie [`ITEM`].
 async fn file_db(dir: &tempfile::TempDir) -> Database {
-    let url = format!("sqlite://{}", dir.path().join("user-data.db").display());
-    let db = Database::connect(&url).await.expect("file connect");
-    db.run_migrations().await.expect("migrations apply");
+    let db = ferrofin_db::test_support::file_db(&dir.path().join("user-data.db")).await;
     seed_user(&db, USER).await;
     seed_movie_with_runtime(&db, ITEM, RUNTIME_TICKS).await;
     db

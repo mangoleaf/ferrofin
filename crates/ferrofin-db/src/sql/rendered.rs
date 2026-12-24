@@ -1,4 +1,4 @@
-//! PostgreSQL's text of each statement that runs, made once.
+//! PostgreSQL's text of the statements that ran, kept so that the next run has it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -10,7 +10,8 @@ use super::{AssertSqlSafe, Error, SqlSafeStr as _, SqlStr, render};
 const KEPT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest text that is kept, with SQLite's. A list of more than 256 values has
-/// a text for each length (`padded_in_list`), so a long one rarely comes again.
+/// a text for each length (`padded_in_list`), so a long one rarely comes again, and
+/// 32 of the longest fit, so none takes much of the room.
 const LONGEST_KEPT: usize = KEPT_BYTES / 32;
 
 /// The texts made so far, for every connection of the process.
@@ -27,6 +28,26 @@ struct Kept {
     bytes: usize,
 }
 
+impl Kept {
+    /// Keeps `text`, PostgreSQL's of `sql`, and returns the one kept. Together they
+    /// are no longer than [`LONGEST_KEPT`].
+    fn keep(&mut self, sql: SqlStr, text: SqlStr) -> SqlStr {
+        // Another thread may have been first.
+        if let Some(text) = self.texts.get(sql.as_str()) {
+            return text.clone();
+        }
+        let bytes = sql.as_str().len() + text.as_str().len();
+        // shortcut: a full map starts anew, which costs each statement one
+        // rendering. Drop the least used once a server is seen to do that often.
+        if self.bytes + bytes > KEPT_BYTES {
+            *self = Self::default();
+        }
+        self.bytes += bytes;
+        self.texts.insert(sql, text.clone());
+        text
+    }
+}
+
 impl Texts {
     fn get(&self, sql: SqlStr) -> Result<SqlStr, Error> {
         // Nothing in here panics halfway through a change, so what a panic left is
@@ -37,23 +58,13 @@ impl Texts {
         }
         drop(kept);
         let text = render(sql.as_str()).map_err(|error| Error::Protocol(error.to_string()))?;
-        let bytes = sql.as_str().len() + text.len();
         // Shared, so that a run does not copy it.
         let text = AssertSqlSafe(Arc::<str>::from(text)).into_sql_str();
-        if bytes > LONGEST_KEPT {
+        if sql.as_str().len() + text.as_str().len() > LONGEST_KEPT {
             return Ok(text);
         }
         let mut kept = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        // shortcut: a full map starts anew, which costs each statement one
-        // rendering. Drop the least used once a server is seen to do that often.
-        if kept.bytes + bytes > KEPT_BYTES {
-            *kept = Kept::default();
-        }
-        // Another thread may have been first.
-        if kept.texts.insert(sql, text.clone()).is_none() {
-            kept.bytes += bytes;
-        }
-        Ok(text)
+        Ok(kept.keep(sql, text))
     }
 }
 
@@ -104,11 +115,22 @@ mod tests {
             assert_eq!(texts.get(text(&sql)).expect("rendered"), sql);
             most = most.max(kept());
         }
-        assert_eq!(most, 32, "nothing is kept for long");
+        assert_eq!(most, 32, "how many of the longest fit");
         let before = kept();
         let sql = format!("SELECT '{literal}{literal}'");
         assert_eq!(texts.get(text(&sql)).expect("rendered"), sql);
         assert_eq!(kept(), before, "a text too long is kept");
+    }
+
+    /// Two threads can make the same text at once.
+    #[test]
+    fn a_text_that_is_there_already_stays() {
+        let mut kept = Kept::default();
+        let first = kept.keep(text("SELECT ?1"), text("SELECT $1"));
+        kept.bytes = KEPT_BYTES;
+        let second = kept.keep(text("SELECT ?1"), text("SELECT $1"));
+        assert!(std::ptr::eq(first.as_str(), second.as_str()));
+        assert_eq!((kept.texts.len(), kept.bytes), (1, KEPT_BYTES));
     }
 
     #[test]

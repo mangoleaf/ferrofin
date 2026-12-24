@@ -3377,10 +3377,11 @@ pub async fn build_app_state(
         Arc::new(auth_context_concrete);
 
     let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> =
-        Arc::new(FerrofinQuickConnect::with_pending_per_ip(
+        Arc::new(FerrofinQuickConnect::with_pending_limits(
             Arc::clone(&config_trait),
             Arc::clone(&sessions),
             config.quick_connect_pending_per_ip.unwrap_or(0) as usize,
+            config.quick_connect_pending_total.unwrap_or(0) as usize,
         ));
 
     // Clone the collaborators the media-encoding pair needs before they are
@@ -4725,10 +4726,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
             ffmpeg: PathBuf::from("ffmpeg"),
@@ -4776,10 +4774,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
