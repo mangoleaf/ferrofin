@@ -353,7 +353,7 @@ SELECT ch.*, p."OwnerUserId" AS "PlaylistOwnerUserId", p."OpenAccess" AS "Playli
 
 # crates/ferrofin-core/src/item_visibility_repository.rs
 WITH RECURSIVE reach("Id") AS ( SELECT value FROM ferrofin_json_each($1) UNION SELECT ref.value FROM reach JOIN "BaseItems" b ON b."Id" = reach."Id" CROSS JOIN ferrofin_json_each(json_build_array(b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId")) ref WHERE ref.value IS NOT NULL) SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)
-SELECT * FROM "BaseItems" WHERE "Type" IN ($1, $2, $3, $4)
+SELECT * FROM "BaseItems" WHERE "Type" IN ($1, $2, $3, $4) ORDER BY "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST
 SELECT bi."OfficialRating" FROM "LinkedChildren" lc JOIN "BaseItems" bi ON bi."Id" = lc."ChildId" WHERE lc."ParentId" = $1 ORDER BY lc."SortOrder" NULLS FIRST, "bi"."FerrofinSeq"
 
 # crates/ferrofin-core/src/keyframe_repository.rs

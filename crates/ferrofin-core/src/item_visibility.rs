@@ -1741,6 +1741,7 @@ mod tests {
         item_repository_over, seed_named_item, seed_user_with_defaults, test_db,
     };
     use crate::user_entity_ext::{set_permission, set_preference};
+    use ferrofin_model::configuration::LibraryOptions;
     use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
 
     struct Fixture {
@@ -2487,6 +2488,80 @@ mod tests {
             .unwrap();
         assert_eq!(child.inherited_parental_rating_value, None);
         assert_eq!(child.inherited_parental_rating_sub_value, None);
+    }
+
+    /// A movie rated PG in a folder that two libraries hold. They are added in the order given,
+    /// each `(its sort name, the country its row prefers, the country its options set)`.
+    async fn movie_in_two_libraries(
+        f: &Fixture,
+        views: &std::path::Path,
+        libraries: [(&str, Option<&str>, Option<&str>); 2],
+    ) -> (Vec<BaseItemEntity>, BaseItemEntity) {
+        let root = f
+            .item(0xc0, BaseItemKind::AggregateFolder, Some("/root"), None)
+            .await;
+        let physical = f
+            .item(0xc1, BaseItemKind::Folder, Some("/media/both"), Some(&root))
+            .await;
+        let mut rows = Vec::new();
+        for (id, (name, preferred, option)) in (0xc2..).zip(libraries) {
+            let path = views.join(id.to_string());
+            std::fs::create_dir(&path).expect("library folder");
+            let options = LibraryOptions {
+                metadata_country_code: option.map(str::to_owned),
+                ..LibraryOptions::default()
+            };
+            let options = serde_json::to_string(&options).expect("options");
+            std::fs::write(path.join("options.json"), options).expect("options file");
+            let mut row = f
+                .item(id, BaseItemKind::CollectionFolder, path.to_str(), None)
+                .await;
+            row.data = Some(locations_data(&["/media/both"]));
+            row.sort_name = Some(name.to_owned());
+            row.preferred_metadata_country_code = preferred.map(str::to_owned);
+            f.save(&row).await;
+            rows.push(row);
+        }
+        let path = Some("/media/both/a.mkv");
+        let mut movie = f
+            .item(0xc4, BaseItemKind::Movie, path, Some(&physical))
+            .await;
+        movie.official_rating = Some("PG".to_owned());
+        (rows, movie)
+    }
+
+    /// `movie`'s rating score, computed anew: PG is 8 in Canada and 10 in the United States.
+    async fn score(f: &Fixture, movie: &mut BaseItemEntity) -> Option<i64> {
+        f.service
+            .update_rating_scores(std::slice::from_mut(movie))
+            .await
+            .expect("scores");
+        movie.inherited_parental_rating_value
+    }
+
+    /// An item in two libraries that prefer different countries is rated by the country of the
+    /// first by name, whichever was added first; of two with one name, by the one added first.
+    /// Saving a library again, which moves its row on PostgreSQL, changes nothing.
+    #[rstest::rstest]
+    #[case::added_in_the_order_of_the_names(["a", "b"], 8)]
+    #[case::added_against_it(["b", "a"], 10)]
+    #[case::of_one_name(["a", "a"], 8)]
+    #[tokio::test]
+    async fn an_item_in_two_libraries_is_rated_by_the_country_of_the_first_by_name(
+        #[case] names: [&str; 2],
+        #[case] expected: i64,
+    ) {
+        let f = Fixture::new().await;
+        let views = tempfile::tempdir().expect("views");
+        let libraries = [(names[0], Some("CA"), None), (names[1], Some("US"), None)];
+        let (libraries, mut movie) = movie_in_two_libraries(&f, views.path(), libraries).await;
+
+        assert_eq!(score(&f, &mut movie).await, Some(expected));
+        for library in [0, 1, 0] {
+            f.save(&libraries[library]).await;
+            let score = score(&f, &mut movie).await;
+            assert_eq!(score, Some(expected), "library {library} saved again");
+        }
     }
 
     /// A library holding a series rated PG for Canada, one season of it and three episodes:
