@@ -139,8 +139,8 @@ fn a_password_and_a_password_file_stop_the_start(
     assert!(!message.contains("hunter2"), "{message}");
 }
 
-/// Valid PostgreSQL settings are accepted, and this build then stops: it has
-/// no connection for them. Never a start on SQLite in their place.
+/// Valid PostgreSQL settings are accepted, and are what the server connects
+/// with.
 #[rstest]
 #[case::file(COMPLETE, &[], &[])]
 #[case::every_field(
@@ -168,18 +168,47 @@ fn a_password_and_a_password_file_stop_the_start(
         "--database-name=n",
     ]
 )]
-fn valid_postgresql_settings_stop_as_not_available(
+fn valid_postgresql_settings_are_accepted(
     #[case] section: &str,
     #[case] vars: &[(&str, &str)],
     #[case] flags: &[&str],
 ) {
-    let message = refusal(section, vars, flags);
-    assert!(
-        message.contains("not available in this build yet"),
-        "{message}"
-    );
-    assert!(message.contains("database.backend"), "{message}");
-    assert!(!message.contains("hunter2"), "{message}");
+    let config = start(section, vars, flags).expect("valid");
+    assert_eq!(config.database.backend, DatabaseBackend::Postgres);
+}
+
+/// `database.password_file`: one line end is dropped, nothing else, and what is
+/// wrong with the file is said without its path or its contents.
+#[test]
+fn the_password_file_is_read_when_the_server_connects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secret-path");
+    let settings = DatabaseSettings {
+        backend: DatabaseBackend::Postgres,
+        host: Some("db".to_owned()),
+        user: Some("u".to_owned()),
+        name: Some("n".to_owned()),
+        password_file: Some(path.clone()),
+        ..DatabaseSettings::default()
+    };
+    for (written, password) in [
+        ("hunter2", "hunter2"),
+        ("hunter2\n", "hunter2"),
+        ("hunter2\r\n", "hunter2"),
+        (" hunter2 \n\n", " hunter2 \n"),
+    ] {
+        std::fs::write(&path, written).expect("write");
+        let read = settings.postgres().expect("readable");
+        assert_eq!(read.password.expect("read").expose(), password);
+    }
+    std::fs::write(&path, "\n").expect("write");
+    let empty = format!("{:#}", settings.postgres().err().expect("empty"));
+    std::fs::remove_file(&path).expect("remove");
+    let missing = format!("{:#}", settings.postgres().err().expect("missing"));
+    for message in [empty, missing] {
+        assert!(message.contains("database.password_file ("), "{message}");
+        assert!(!message.contains("secret-path"), "{message}");
+    }
 }
 
 /// Every `FERROFIN_DATABASE_*` variable set, the password with blanks around

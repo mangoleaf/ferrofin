@@ -1,7 +1,8 @@
 //! `ferrofin_db::sql` on PostgreSQL: the write lock between two servers, what a
-//! failed statement does to its transaction, and values on the way in and out.
+//! failed statement does to its transaction, connections the server cut off, and
+//! values on the way in and out.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use ferrofin_db::{Database, DbError, sql};
@@ -36,6 +37,23 @@ async fn number(db: &Database, query: &'static str) -> i64 {
         .expect(query)
 }
 
+/// Waits until a connection waits for the write lock. False when none does in
+/// five seconds: then nothing holds that statement off.
+async fn waits_for_the_lock(db: &Database) -> bool {
+    for _ in 0..500 {
+        let waiting = number(
+            db,
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        );
+        if waiting.await > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 const COUNTER: &[&str] = &[
     "CREATE TABLE counter (n BIGINT NOT NULL)",
     "INSERT INTO counter VALUES (0)",
@@ -65,6 +83,102 @@ async fn no_update_is_lost_between_two_servers() {
     };
     tokio::join!(count(one.clone()), count(other));
     assert_eq!(number(&one, "SELECT n FROM counter").await, 2 * EACH);
+}
+
+/// A single statement in no transaction, sent between another server's read and
+/// write of the row, is not undone by that write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_write_waits_for_another_servers_transaction() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let mut tx = one.writer().begin_write().await.expect("begin");
+    let n: i64 = sql::query_scalar("SELECT n FROM counter")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read");
+    let bare = tokio::spawn(async move { run(&other, "UPDATE counter SET n = n + 5").await });
+    let waited = waits_for_the_lock(&one).await;
+    sql::query("UPDATE counter SET n = $1")
+        .bind(n + 1)
+        .execute(&mut *tx)
+        .await
+        .expect("write");
+    tx.commit().await.expect("commit");
+    assert_eq!(bare.await.expect("the bare write"), 1);
+    assert_eq!(number(&one, "SELECT n FROM counter").await, 6);
+    assert!(waited, "the bare write did not wait");
+}
+
+/// The writer's other ways to write wait too: a statement or a transaction on a
+/// connection taken from it, and a transaction begun as one that reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_writes_on_the_writer_waits() {
+    async fn add_one(conn: &mut sql::Conn<'_>) {
+        sql::query("UPDATE counter SET n = n + 1")
+            .execute(conn)
+            .await
+            .expect("write");
+    }
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    for way in ["a statement", "a transaction", "the pool's transaction"] {
+        let held = one.writer().begin_write().await.expect("begin");
+        let db = other.clone();
+        let write = tokio::spawn(async move {
+            if way == "the pool's transaction" {
+                let mut tx = db.writer().begin().await.expect("begin");
+                add_one(&mut tx).await;
+                return tx.commit().await;
+            }
+            let mut conn = db.writer().acquire().await.expect("connection");
+            if way == "a statement" {
+                add_one(&mut conn).await;
+                return Ok(());
+            }
+            let mut tx = conn.begin().await.expect("begin");
+            add_one(&mut tx).await;
+            tx.commit().await
+        });
+        let waited = waits_for_the_lock(&one).await;
+        held.commit().await.expect("commit");
+        write.await.expect("the write").expect("commit");
+        assert!(waited, "{way} did not wait");
+    }
+    assert_eq!(number(&one, "SELECT n FROM counter").await, 3);
+}
+
+/// A bare statement decides on what it reads elsewhere, so it has to wait before
+/// it reads: a lock taken once it runs (a trigger's) comes too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_delete_sees_what_another_server_was_writing() {
+    let Some((_database, one, other)) = two_servers(&[
+        "CREATE TABLE parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE children (parent BIGINT NOT NULL)",
+        "INSERT INTO parents VALUES (1)",
+    ])
+    .await
+    else {
+        return;
+    };
+    let mut tx = one.writer().begin_write().await.expect("begin");
+    sql::query("INSERT INTO children VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .expect("write");
+    let bare = tokio::spawn(async move {
+        run(
+            &other,
+            "DELETE FROM parents WHERE NOT EXISTS (SELECT 1 FROM children WHERE parent = id)",
+        )
+        .await
+    });
+    let waited = waits_for_the_lock(&one).await;
+    tx.commit().await.expect("commit");
+    assert_eq!(bare.await.expect("the bare delete"), 0);
+    assert_eq!(number(&one, "SELECT count(*) FROM parents").await, 1);
+    assert!(waited, "the bare delete did not wait");
 }
 
 /// However a write transaction ends, the next server gets the lock: dropped, as
@@ -125,6 +239,75 @@ async fn a_read_transaction_sees_one_state() {
     assert_eq!(number(&one, READ).await, 4);
 }
 
+/// The session of `pool`'s only connection, once that is back in the pool.
+async fn session(pool: &sql::Pool) -> i32 {
+    let pid = sql::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(pool)
+        .await
+        .expect("read");
+    let back = async {
+        while pool.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let back = tokio::time::timeout(Duration::from_secs(5), back).await;
+    back.expect("the connection is back in the pool");
+    assert_eq!(pool.size(), 1);
+    pid
+}
+
+/// Ends the session `pid`, as a restart of the database server does.
+async fn terminate(db: &Database, pid: i32) {
+    let ended: bool = sql::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+        .bind(pid)
+        .fetch_one(db.pool())
+        .await
+        .expect("terminate");
+    assert!(ended, "session {pid} is still there");
+}
+
+/// A pooled connection cut off while it was idle is replaced, and nothing fails.
+#[tokio::test]
+async fn a_connection_that_died_idle_is_replaced() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    for pool in [one.pool(), one.writer()] {
+        let died = session(pool).await;
+        terminate(&other, died).await;
+        // Longer than `PING_AFTER_IDLE`.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_ne!(session(pool).await, died);
+    }
+}
+
+/// The writer's connection cut off in use fails that write, and the next one
+/// works.
+#[tokio::test]
+async fn a_writer_that_died_in_use_fails_one_write() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let add = "UPDATE counter SET n = n + 1";
+    let mut tx = one.writer().begin_write().await.expect("begin");
+    let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read");
+    terminate(&other, pid).await;
+    let failed = sql::query(add).execute(&mut *tx).await;
+    failed.expect_err("the session is gone");
+    drop(tx);
+    assert_eq!(run(&one, add).await, 1);
+    // The same for a bare write, unless a slow host sends it so late that the
+    // connection is pinged first.
+    let idle_at_most = Instant::now();
+    terminate(&other, session(one.writer()).await).await;
+    let failed = sql::query(add).execute(one.writer()).await;
+    assert!(failed.is_err() || idle_at_most.elapsed() >= Duration::from_secs(1));
+    assert_eq!(run(&one, add).await, 1);
+}
+
 /// Reads never wait for the lock, on the writer included.
 #[tokio::test]
 async fn reads_do_not_wait_for_the_write_lock() {
@@ -148,6 +331,8 @@ async fn reads_do_not_wait_for_the_write_lock() {
     let read = tokio::time::timeout(Duration::from_secs(5), read).await;
     assert_eq!(read.expect("no wait"), (0, vec![0]));
     tx.rollback().await.expect("rollback");
+    // `VACUUM` refuses to run in a transaction, so it gets none.
+    run(&one, "VACUUM counter").await;
 }
 
 /// A statement that failed takes the whole transaction with it, so a commit
@@ -230,7 +415,7 @@ async fn a_failure_undone_with_its_savepoint_does_not_count() {
 }
 
 /// Every kind of value goes in and comes out, NULL among them, through every way
-/// to read.
+/// to read, and a bare write on the writer returns its rows.
 #[tokio::test]
 async fn values_round_trip() {
     type Values = (bool, i32, i64, f64, String, Vec<u8>);

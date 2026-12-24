@@ -353,7 +353,7 @@ impl Database {
     pub(crate) fn on_postgres(pools: PostgresPools) -> Self {
         Self {
             pool: Pool::Postgres(pools.read),
-            writer: Pool::Postgres(pools.write),
+            writer: Pool::PostgresWriter(pools.write),
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -476,8 +476,11 @@ impl Database {
     /// fails to apply, and on PostgreSQL what
     /// [`migrate`](crate::postgres::schema::migrate) does.
     pub async fn run_migrations(&self) -> Result<()> {
-        if let Pool::Postgres(writer) = &self.writer {
-            return crate::postgres::schema::migrate(writer).await;
+        match &self.writer {
+            Pool::Sqlite(_) => {}
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => {
+                return crate::postgres::schema::migrate(writer).await;
+            }
         }
         // File-backed databases were already migrated on a dedicated
         // connection inside `connect_sized` (see the staleness note there);
@@ -558,7 +561,7 @@ impl Database {
     pub fn sqlite_pool(&self) -> Result<&SqlitePool> {
         match &self.pool {
             Pool::Sqlite(pool) => Ok(pool),
-            Pool::Postgres(_) => Err(DbError::SqliteOnly),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
         }
     }
 
@@ -569,7 +572,7 @@ impl Database {
     pub fn sqlite_writer(&self) -> Result<&SqlitePool> {
         match &self.writer {
             Pool::Sqlite(pool) => Ok(pool),
-            Pool::Postgres(_) => Err(DbError::SqliteOnly),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
         }
     }
 

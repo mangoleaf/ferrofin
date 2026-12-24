@@ -247,7 +247,7 @@ mod tests {
         }
         impl<T> NotReadable<()> for T {}
         impl<T: Type<Sqlite>> NotReadable<u8> for T {}
-        <DateTime<Utc> as NotReadable<_>>::CHECK;
+        const _: () = <DateTime<Utc> as NotReadable<_>>::CHECK;
     };
 
     /// A nullable and a `NOT NULL` date field, read as the entity structs read them.
