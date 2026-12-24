@@ -3007,6 +3007,17 @@ pub async fn build_app_state(
             trigger = "startup"
         ),
     )));
+    // Each playing session's position between its client's reports (C#
+    // `SessionInfo.StartAutomaticProgress`), for this host's lifetime.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        Arc::clone(&sessions_impl).run_automatic_progress(),
+        tracing::info_span!(
+            parent: None,
+            "automatic_progress",
+            task = "automatic_progress",
+            trigger = "startup"
+        ),
+    )));
     let sessions: Arc<dyn ferrofin_traits::session::SessionManager> = sessions_impl;
     hardware_gates.set_sessions(Arc::clone(&sessions));
     // Every user-data save but a progress report reaches the user's sessions
@@ -3466,6 +3477,7 @@ pub async fn build_app_state(
             },
         },
     );
+    subscribe_transcode_keep_alive(&event_bus, &hls);
     let state = state
         .with_media_encoding(hls, attachments)
         .with_subtitle_encoder(subtitle_encoder)
@@ -3936,6 +3948,35 @@ fn subscribe_opensubtitles(
             ferrofin_core::event_manager::consumer_done()
         }),
     );
+}
+
+/// Keeps a session's transcode alive while its position advances on its own
+/// (C# `TranscodeManager.OnPlaybackProgress` for an automated progress). A
+/// client's own report does so in its handler. Holds `hls` weakly: it reports
+/// to the sessions, which publish here.
+fn subscribe_transcode_keep_alive(
+    bus: &FerrofinEventManager,
+    hls: &Arc<dyn ferrofin_traits::media_encoding::HlsStreamManager>,
+) {
+    let hls = Arc::downgrade(hls);
+    bus.subscribe(
+        "PlaybackProgress",
+        Arc::new(move |payload: &str| {
+            let (Some(hls), Some(id)) = (hls.upgrade(), automated_play_session(payload)) else {
+                return ferrofin_core::event_manager::consumer_done();
+            };
+            // Only an unpaused session advances on its own.
+            Box::pin(async move { hls.ping_transcoding_job(&id, Some(false)).await })
+        }),
+    );
+}
+
+/// The play session a `PlaybackProgress` payload names, when the progress is
+/// automated.
+fn automated_play_session(payload: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let id = event.get("PlaySessionId")?.as_str()?;
+    (event.get("IsAutomated")?.as_bool()? && !id.trim().is_empty()).then(|| id.to_owned())
 }
 
 /// Feeds the Intro Skipper's automatic analysis from the event bus (its
@@ -4542,7 +4583,105 @@ mod tests {
     }
 
     use super::*;
+    use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::events::EventManager as _;
+    use ferrofin_traits::media_encoding::{
+        HlsStreamManager, HlsStreamRequest, ServedFile, TranscodingJobHandle,
+    };
     use std::path::PathBuf;
+
+    /// A stream manager that records which transcodes it is told to keep.
+    #[derive(Default)]
+    struct PingedHls(std::sync::Mutex<Vec<(String, Option<bool>)>>);
+
+    #[async_trait::async_trait]
+    impl HlsStreamManager for PingedHls {
+        async fn master_playlist(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn variant_playlist(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn live_playlist(&self, _: &HlsStreamRequest) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn dynamic_segment(
+            &self,
+            _: &HlsStreamRequest,
+            _: i32,
+            _: bool,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn resolve_transcode_file(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn transcode_stream(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn stop_encoding(&self, _: &HlsStreamRequest) -> Result<(), ServiceError> {
+            unimplemented!()
+        }
+        async fn ping_transcoding_job(
+            &self,
+            play_session_id: &str,
+            is_user_paused: Option<bool>,
+        ) -> Result<(), ServiceError> {
+            let mut pinged = self.0.lock().unwrap();
+            pinged.push((play_session_id.to_owned(), is_user_paused));
+            Ok(())
+        }
+        async fn get_transcoding_job(
+            &self,
+            _: &str,
+        ) -> Result<Option<TranscodingJobHandle>, ServiceError> {
+            unimplemented!()
+        }
+    }
+
+    /// An automated progress that names a play session keeps its transcode
+    /// alive; a client's report did so before it was announced. The bus does
+    /// not keep the stream manager itself alive.
+    #[tokio::test]
+    async fn only_an_automated_progress_keeps_its_transcode_alive() {
+        let bus = FerrofinEventManager::new();
+        let pinged = Arc::new(PingedHls::default());
+        let hls: Arc<dyn HlsStreamManager> = pinged.clone();
+        subscribe_transcode_keep_alive(&bus, &hls);
+        for payload in [
+            r#"{"PlaySessionId":"reported","IsAutomated":false}"#,
+            r#"{"PlaySessionId":" ","IsAutomated":true}"#,
+            r#"{"PlaySessionId":null,"IsAutomated":true}"#,
+            r#"{"PlaySessionId":"automated","IsAutomated":true}"#,
+        ] {
+            bus.publish("PlaybackProgress", payload).await.unwrap();
+        }
+        assert_eq!(
+            *pinged.0.lock().unwrap(),
+            [("automated".to_owned(), Some(false))]
+        );
+
+        let gone = Arc::downgrade(&pinged);
+        drop((pinged, hls));
+        assert!(gone.upgrade().is_none());
+    }
 
     #[test]
     fn dashboard_image_limit_matches_upstream_constructor_defaults() {
