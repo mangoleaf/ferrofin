@@ -321,7 +321,7 @@ async fn a_cast_lock_keeps_the_stored_credits() {
 /// credit row and every new `Peoples` row is counted, a delete-and-reinsert of
 /// identical rows included.
 async fn audit_credit_writes(h: &Harness) {
-    sqlx::raw_sql(
+    sql::query(
         r#"CREATE TABLE "Writes" ("TableName" TEXT);
            CREATE TRIGGER "MapInsert" AFTER INSERT ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
            CREATE TRIGGER "MapUpdate" AFTER UPDATE ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
@@ -377,7 +377,7 @@ async fn every_album_refresh_credits_its_album_artists_then_its_artists() {
     assert_eq!(h.album_credits().await, expected);
 
     // An adopted 10.11 database: no artist credit and no artist `Peoples` row.
-    sqlx::raw_sql(
+    sql::query(
         r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" IN
              (SELECT "Id" FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist'));
            DELETE FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist');"#,

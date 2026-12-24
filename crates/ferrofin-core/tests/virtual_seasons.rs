@@ -439,7 +439,7 @@ async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode
             .expect("user data");
     assert_eq!(user_data, vec![(second_db, second.to_string(), true)]);
     let broken: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
-        .fetch_all(fx.db.pool())
+        .fetch_all(fx.db.sqlite_pool().expect("SQLite"))
         .await
         .expect("check");
     assert!(broken.is_empty(), "{broken:?}");

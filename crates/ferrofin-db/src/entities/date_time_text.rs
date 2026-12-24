@@ -22,6 +22,7 @@ use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _, TimeZone as _, Utc,
 };
 use sqlx::error::BoxDynError;
+use sqlx::postgres::{PgTypeInfo, PgValueRef, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
 use sqlx::{Database, Decode, Type, TypeInfo as _, Value as _, ValueRef as _};
 
@@ -47,15 +48,8 @@ impl<'r> Decode<'r, Sqlite> for DateTimeText {
         if value.is_null() {
             return Ok(Self(None));
         }
-        let invalid = |text: &str| format!("invalid datetime: {text}");
         let parsed = if value.type_info().name() == "TEXT" {
-            let text = <&str as Decode<'r, Sqlite>>::decode(value)?;
-            match parse_stored(text) {
-                Some(parsed) => parsed,
-                None => sqlx_text_fallback(text)
-                    .ok_or_else(|| invalid(text))?
-                    .with_timezone(&Utc),
-            }
+            parse(<&str as Decode<'r, Sqlite>>::decode(value)?)?
         } else {
             // A copy, to read it as a number and, for the error, as SQLite's text.
             let number = value.try_to_owned()?;
@@ -70,6 +64,25 @@ impl<'r> Decode<'r, Sqlite> for DateTimeText {
             }
         };
         Ok(Self(Some(parsed)))
+    }
+}
+
+impl Type<Postgres> for DateTimeText {
+    fn type_info() -> PgTypeInfo {
+        <str as Type<Postgres>>::type_info()
+    }
+
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        <str as Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for DateTimeText {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        <Option<&str> as Decode<'r, Postgres>>::decode(value)?
+            .map(parse)
+            .transpose()
+            .map(Self)
     }
 }
 
@@ -114,6 +127,20 @@ impl From<NotNullDateTimeText> for DateTime<Utc> {
     fn from(value: NotNullDateTimeText) -> Self {
         value.0
     }
+}
+
+/// Stored text as the instant it names.
+fn parse(text: &str) -> Result<DateTime<Utc>, BoxDynError> {
+    match parse_stored(text) {
+        Some(parsed) => Ok(parsed),
+        None => Ok(sqlx_text_fallback(text)
+            .ok_or_else(|| invalid(text))?
+            .with_timezone(&Utc)),
+    }
+}
+
+fn invalid(text: &str) -> BoxDynError {
+    format!("invalid datetime: {text}").into()
 }
 
 /// `YYYY-MM-DD HH:MM:SS`, then optionally `.` and one to nine digits, as UTC:

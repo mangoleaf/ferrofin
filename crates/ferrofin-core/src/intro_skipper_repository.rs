@@ -125,7 +125,7 @@ fn id_set(json: &str) -> HashSet<Uuid> {
 
 /// Inserts `segment` as a new row; a user's is stored with `Source` User.
 async fn insert_segment(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     segment: &StoredSegment,
 ) -> Result<(), ServiceError> {
     let source = if segment.is_user_provided {
@@ -165,7 +165,7 @@ fn of_pass() -> String {
 /// mode, in the caller's transaction (12.0's `ClearItemAnalysisCoreAsync`):
 /// the next pass analyses them again.
 async fn clear_records(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &str,
     mode: Option<AnalysisMode>,
 ) -> Result<(), ServiceError> {
@@ -185,7 +185,7 @@ async fn clear_records(
 /// transaction (12.0's `EnqueueProjectionsAsync`): a new marker, or one whose
 /// version is raised and due now (a backoff is superseded; the attempt count
 /// and failure stay until a publish succeeds).
-async fn enqueue(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
+async fn enqueue(conn: &mut sql::Conn<'_>, ids: &str) -> Result<(), ServiceError> {
     sql::query(
         r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
            SELECT DISTINCT lower(value), 1 FROM json_each(?1) WHERE true
@@ -205,7 +205,7 @@ type OperationRow = (i64, Option<String>, Option<i32>, Option<i64>, Option<i64>)
 /// An item's journaled deletes, by journal id, in order: `None` for one that
 /// cannot be read (retired with the item's next publish, never applied).
 async fn read_operations(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item_id: Uuid,
 ) -> Result<Vec<(i64, Option<PublishedDelete>)>, ServiceError> {
     let rows: Vec<OperationRow> = sql::query_as(
@@ -237,10 +237,7 @@ async fn read_operations(
 }
 
 /// The item's segments and tombstones, read on `conn`.
-async fn read_item_rows(
-    conn: &mut sqlx::SqliteConnection,
-    item_id: Uuid,
-) -> Result<ItemRows, ServiceError> {
+async fn read_item_rows(conn: &mut sql::Conn<'_>, item_id: Uuid) -> Result<ItemRows, ServiceError> {
     let mut read = async |table: &str, columns: &str| {
         let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {columns} FROM "{table}" WHERE "ItemId" = ?1"#
@@ -268,7 +265,7 @@ async fn read_item_rows(
 /// Runs `sql`, whose `WHERE` is [`RANGE_MATCH`], for each segment's item,
 /// mode and range.
 async fn for_each_range(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     sql: &str,
     segments: &[StoredSegment],
 ) -> Result<(), ServiceError> {
@@ -324,7 +321,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         season_id: Uuid,
         actions: &[(AnalysisMode, AnalyzerAction)],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (mode, action) in actions {
             sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
@@ -343,7 +340,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError> {
         let ids = json_ids(season_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for table in [
             "FerrofinIntroSkipperSeasonStates",
             "FerrofinIntroSkipperSeasonOverrides",
@@ -469,7 +466,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         enabled: &[Uuid],
     ) -> Result<(), ServiceError> {
         let ids = json_ids(enabled)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // A choice saved meanwhile (or by an earlier run) is kept.
         sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd")
@@ -511,12 +508,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
     ) -> Result<ItemRows, ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let rows = read_item_rows(&mut tx, item_id).await?;
         let change = plan(&rows);
         // A tombstone keeps its row's id, which AUTOINCREMENT never hands out again.
@@ -578,7 +570,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
         )
         .bind(item_id.to_string())
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut conn)
         .await
         .map_err(db_err)?;
         let Some((version, attempts, next_attempt, failure)) = marker else {
@@ -733,7 +725,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let (start, end) = range.unwrap_or_default();
         // One transaction: an analysed segment is never gone without its
         // tombstone. The tombstone keeps the row's id.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // The count is the DELETE's, the second statement.
         let mut deleted = 0;
         for sql in [
@@ -774,7 +766,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     ) -> Result<Vec<Uuid>, ServiceError> {
         // One transaction: an erased mode is never left recorded as analysed,
         // which would settle its items as having no segments.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Every item holding a row of the mode, kept ones too, so a stale
         // publish of the mode converges.
         let held: Option<String> = sql::query_scalar(
@@ -836,7 +828,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
         let ids = json_ids(item_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut removed = 0;
         for table in [
             "FerrofinIntroSkipperSegments",
@@ -893,12 +885,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         excluded: bool,
     ) -> Result<bool, ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let was: bool = sql::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#,
         )
@@ -947,12 +934,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         const SEGMENTS: &str = "FerrofinIntroSkipperSegments";
         const TOMBSTONES: &str = "FerrofinIntroSkipperTombstones";
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let unreadable_segment =
             format!(r#"{UNREADABLE} OR typeof("IsUserProvided") <> 'integer'"#);
         let unreadable: i64 = sql::query_scalar(sql::AssertSqlSafe(format!(
@@ -1132,7 +1114,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         if confirmations.is_empty() {
             return Ok(());
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for confirmation in confirmations {
             sql::query(
                 r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ?4
@@ -1159,7 +1141,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
                ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
@@ -1218,7 +1200,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // A hashless row (a restored one) makes no staleness claim, and an
         // automatic row beside a user's of its mode is never analysed again
         // (an invalid one there included: no read serves it).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let removed: Vec<(String,)> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
@@ -1253,7 +1235,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(item_ids)?;
         // One transaction: an episode never keeps its Preview record without
         // the derived preview, so the next pass can derive or find another.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let cleared: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
@@ -1291,7 +1273,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             return Ok(());
         }
         let ids = json_ids(item_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // The segments first: only an item whose record still carries the
         // previous hash has its rows re-stamped.
         for sql in [
@@ -1328,7 +1310,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
         let ids = json_ids(episode_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for mode in modes {
             sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
@@ -1364,7 +1346,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, so the episodes are re-analysed rather than left
         // marked analysed without their segments. An automatic row beside a
         // user's of its mode is never analysed again, so it stays.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let reset: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
@@ -1417,7 +1399,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(item_ids)?;
         // One transaction, as `reset_items`: never left analysed without
         // its segments.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // A user's erase journals every addressed item, rows deleted or not,
         // as 12.0 does: only a publish heals stale published rows. A changed
         // file's prune journals the items holding a segment, deleted or kept
@@ -1485,7 +1467,7 @@ fn spellings(id: Uuid) -> (String, String) {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the move).
 pub(crate) async fn move_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     from: Uuid,
     to: Uuid,
     listed: bool,
@@ -1539,7 +1521,7 @@ pub(crate) fn listable_type(type_name: &str) -> bool {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the fold).
 pub(crate) async fn fold_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     loser: Uuid,
     kept: Uuid,
     listed: bool,
@@ -1605,7 +1587,7 @@ pub(crate) async fn fold_item_rows(
 /// record, an exclusion or a mode's state the target already holds) leaves
 /// the target's row, and the source's is dropped.
 async fn carry_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     from: Uuid,
     to: Uuid,
     listed: bool,
@@ -4314,5 +4296,64 @@ mod tests {
             store.item_rows(item).await.unwrap().unpublished,
             Vec::<PublishedDelete>::new()
         );
+    }
+
+    /// Erasing a mode, and forgetting a changed file, read the items they
+    /// journal before they write, so each takes the write lock first: another
+    /// process's write (the previous version in a rolling update) makes it
+    /// wait. A deferred transaction failed at once with `SQLITE_BUSY`, whatever
+    /// the busy timeout, or with `SQLITE_BUSY_SNAPSHOT` when the other
+    /// committed after the read.
+    #[rstest::rstest]
+    #[case::a_mode_erased(true)]
+    #[case::a_changed_file_forgotten(false)]
+    #[tokio::test]
+    async fn an_erase_waits_for_another_processes_write(#[case] whole_mode: bool) {
+        use AnalysisMode::Introduction;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // A file database opened twice: two processes' connections.
+        let url = format!("sqlite://{}", tmp.path().join("erase.db").display());
+        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
+        db.run_migrations().await.expect("migrations apply");
+        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let store = std::sync::Arc::new(FerrofinIntroSkipperStore::new(db));
+        let item = Uuid::from_u128(0x51);
+        store
+            .update_timestamp(seg(0x51, Introduction, 10.0, 20.0, false))
+            .await
+            .expect("a segment to erase");
+
+        let mut held = other
+            .writer()
+            .begin_write()
+            .await
+            .expect("the other process writes");
+        sql::query(r#"DELETE FROM "FerrofinIntroSkipperTombstones""#)
+            .execute(&mut *held)
+            .await
+            .expect("a write");
+        let mut erase = tokio::spawn({
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                if whole_mode {
+                    store.delete_mode(Introduction, true).await.map(drop)
+                } else {
+                    store.forget_items(&[item], false, false).await.map(drop)
+                }
+            }
+        });
+        // Long enough for a deferred erase to read and fail its first write.
+        if let Ok(early) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut erase).await
+        {
+            panic!("the erase went on while another process held the write lock: {early:?}");
+        }
+        held.commit().await.expect("commit");
+        tokio::time::timeout(std::time::Duration::from_secs(20), erase)
+            .await
+            .expect("the erase finishes")
+            .expect("join")
+            .expect("the erase waits for the other write, then removes the segment");
+        assert_eq!(store.segments(item).await.unwrap(), []);
     }
 }

@@ -221,10 +221,10 @@ impl<'q> Binds<'q> {
     }
 }
 
-/// Something a statement runs on: a pool, a connection or a transaction
-/// (`&pool`, `&mut conn`, `&mut *tx`), of [`Pool`] and [`Conn`] or of sqlx's own
-/// SQLite handles. A function that takes any of them is generic over it, as
-/// sqlx's are over `SqliteExecutor`.
+/// Something a statement runs on: a [`Pool`], a [`Conn`] or a [`Tx`] (`&pool`,
+/// `&mut conn`, `&mut *tx`). A function that takes any of them is generic over
+/// it, as sqlx's are over `SqliteExecutor`. sqlx's own handles do not implement
+/// it: what runs on one of those is written for SQLite.
 pub trait Executor<'c>: Send {
     /// The backend's own handle.
     fn handle(self) -> Handle<'c>;
@@ -240,18 +240,6 @@ pub enum Handle<'c> {
     SqlitePool(&'c SqlitePool),
     /// One SQLite connection, in a transaction or not.
     SqliteConn(&'c mut SqliteConnection),
-}
-
-impl<'c> Executor<'c> for &'c SqlitePool {
-    fn handle(self) -> Handle<'c> {
-        Handle::SqlitePool(self)
-    }
-}
-
-impl<'c> Executor<'c> for &'c mut SqliteConnection {
-    fn handle(self) -> Handle<'c> {
-        Handle::SqliteConn(self)
-    }
 }
 
 /// A connection pool, of whichever backend is open.
@@ -273,7 +261,8 @@ impl Pool {
         }
     }
 
-    /// Begins a transaction on a connection of the pool.
+    /// Begins a transaction on a connection of the pool, for reads that must see
+    /// the same rows. One that writes begins with [`Pool::begin_write`].
     ///
     /// # Errors
     /// As [`Pool::acquire`], or when `BEGIN` fails.
@@ -283,14 +272,51 @@ impl Pool {
         }
     }
 
-    /// [`Pool::begin`] with the statement that begins it (`BEGIN IMMEDIATE`).
+    /// Begins a transaction that writes, on [`Database::writer`]. It holds the
+    /// database's write lock from the start (`BEGIN IMMEDIATE`), so what it
+    /// reads is still so when it writes.
+    ///
+    /// [`Database::writer`]: crate::Database::writer
     ///
     /// # Errors
-    /// As [`Pool::begin`], and [`Error::BeginFailed`] when the statement began no
-    /// transaction.
-    pub async fn begin_with(&self, statement: impl SqlSafeStr) -> Result<Tx<'static>, Error> {
+    /// As [`Pool::begin`], and `SQLITE_BUSY` when another process kept the lock
+    /// for longer than the busy timeout.
+    pub async fn begin_write(&self) -> Result<Tx<'static>, Error> {
         match self {
-            Self::Sqlite(pool) => pool.begin_with(statement).await.map(Conn::SqliteTx).map(Tx),
+            Self::Sqlite(pool) => pool.begin_with("BEGIN IMMEDIATE").await,
+        }
+        .map(Conn::SqliteTx)
+        .map(Tx)
+    }
+
+    /// How many connections it holds, idle ones included.
+    #[must_use]
+    pub fn size(&self) -> u32 {
+        match self {
+            Self::Sqlite(pool) => pool.size(),
+        }
+    }
+
+    /// How many of them are idle.
+    #[must_use]
+    pub fn num_idle(&self) -> usize {
+        match self {
+            Self::Sqlite(pool) => pool.num_idle(),
+        }
+    }
+
+    /// Closes the pool, waiting for checked-out connections to be returned.
+    pub async fn close(&self) {
+        match self {
+            Self::Sqlite(pool) => pool.close().await,
+        }
+    }
+
+    /// Whether [`Pool::close`] was called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Sqlite(pool) => pool.is_closed(),
         }
     }
 }
@@ -325,6 +351,15 @@ impl Conn<'_> {
         }
         .map(Conn::SqliteTx)
         .map(Tx)
+    }
+
+    /// How many prepared statements it keeps, for the tests that count them.
+    #[must_use]
+    pub fn cached_statements_size(&self) -> usize {
+        match self {
+            Self::SqlitePooled(conn) => conn.cached_statements_size(),
+            Self::SqliteTx(tx) => tx.cached_statements_size(),
+        }
     }
 }
 

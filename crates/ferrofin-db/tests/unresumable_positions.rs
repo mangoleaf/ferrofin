@@ -67,7 +67,7 @@ async fn item_in_progress(
 async fn unresumable_items_lose_their_stored_position() {
     // `Database` registers the SQL functions earlier migrations call.
     let db = Database::connect_in_memory().await.expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     through(53)
         .run(&pool)
         .await

@@ -15,7 +15,6 @@ use ferrofin_traits::external_identities::{
     ConditionalLink, ExternalIdentity, ExternalIdentityKey, ExternalIdentityStore, LinkBy,
 };
 use sha2::{Digest, Sha256};
-use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -85,7 +84,7 @@ fn to_identity(row: Row) -> Option<ExternalIdentity> {
 }
 
 /// Whether a user has the stored id `user`.
-async fn user_exists(tx: &mut SqliteConnection, user: &str) -> Result<bool, ServiceError> {
+async fn user_exists(tx: &mut sql::Conn<'_>, user: &str) -> Result<bool, ServiceError> {
     let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
         .bind(user)
         .fetch_optional(tx)
@@ -96,7 +95,7 @@ async fn user_exists(tx: &mut SqliteConnection, user: &str) -> Result<bool, Serv
 
 /// Inserts the link of `identity` to `user_id` (stored as `user`).
 async fn insert(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     user_id: Uuid,
     user: &str,
     identity: ExternalIdentityKey<'_>,
@@ -132,7 +131,7 @@ async fn insert(
 /// token whose SHA-256 is `session`: a sign-out by any route deletes its
 /// device's row.
 async fn session_live(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     user: &str,
     session: &[u8; 32],
 ) -> Result<bool, ServiceError> {
@@ -215,12 +214,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // It reads before it writes: take the write lock first (CONTRIBUTING.md,
         // "Migrations and one-shot repairs"). The one transaction is what keeps
         // two first sign-ins writing at once from losing an entry.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
@@ -264,12 +258,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // The write lock first, so no other link, unlink or sign-out lands
         // between a check below and the write (CONTRIBUTING.md, "Migrations
         // and one-shot repairs"). Each refusal rolls back, changing nothing.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }

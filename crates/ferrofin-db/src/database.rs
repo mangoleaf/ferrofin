@@ -1,4 +1,4 @@
-//! The [`Database`] connection handle — a [`sqlx::SqlitePool`] wrapper.
+//! The [`Database`] handle: its connection pools and what opens them.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::entities::display_preferences::HomeSectionEntity;
 use crate::error::Result;
-use crate::sql;
+use crate::sql::{self, Pool};
 
 /// The bundled initial-schema migration set (`./migrations`).
 ///
@@ -84,12 +84,12 @@ pub struct ImageParentRow {
     pub normalization_gain: Option<f64>,
 }
 
-/// A handle to Ferrofin's SQLite database, wrapping two connection pools: a
+/// A handle to Ferrofin's database, wrapping two connection pools: a
 /// multi-connection **reader** pool ([`Database::pool`]) and a
-/// single-connection **writer** pool ([`Database::writer`]), plus private
-/// one-connection pools for [`Database::snapshot_to`] and for the WAL
-/// checkpoints, which a background task runs so that no commit on the writer
-/// waits for one.
+/// single-connection **writer** pool ([`Database::writer`]). SQLite, the only
+/// backend so far, adds private one-connection pools for
+/// [`Database::snapshot_to`] and for the WAL checkpoints, which a background
+/// task runs so that no commit on the writer waits for one.
 ///
 /// SQLite under WAL serves many concurrent readers but exactly one writer at a
 /// time. Funnelling every write through a 1-connection pool turns would-be
@@ -98,12 +98,32 @@ pub struct ImageParentRow {
 /// the reader slots the request path depends on (the standard
 /// dedicated-writer SQLite pattern).
 ///
-/// Cheaply cloneable — the inner [`SqlitePool`]s are reference-counted, so
-/// clones share the same underlying pools.
+/// Cheaply cloneable — the inner [`Pool`]s are reference-counted, so clones
+/// share the same underlying pools.
 #[derive(Debug, Clone)]
 pub struct Database {
-    pool: SqlitePool,
-    writer: SqlitePool,
+    pool: Pool,
+    writer: Pool,
+    pub(crate) backend: BackendParts,
+    /// One snapshot or one vacuum-and-checkpoint pass at a time
+    /// ([`Database::try_maintenance_turn`]), shared by every clone.
+    maintenance: Arc<tokio::sync::Mutex<()>>,
+    /// The cross-request caches of policy and library rows and of whether a tuner host exists
+    /// ([`crate::row_cache`]), shared by every clone.
+    rows: Arc<crate::row_cache::RowCache>,
+}
+
+/// What only one backend has, in that backend's arm, so that nothing reaches it
+/// through a handle to another.
+#[derive(Debug, Clone)]
+pub(crate) enum BackendParts {
+    /// SQLite's.
+    Sqlite(SqliteParts),
+}
+
+/// What a [`Database`] on SQLite has besides its two pools.
+#[derive(Debug, Clone)]
+pub(crate) struct SqliteParts {
     /// One connection, opened on first use, for [`Database::snapshot_to`], so
     /// a long `VACUUM INTO` holds neither the writer nor a reader slot and
     /// [`Database::close`] still waits for it.
@@ -115,12 +135,6 @@ pub struct Database {
     /// What the writer's WAL hook, the checkpoint task and
     /// [`Database::truncate_wal`] share.
     pub(crate) checkpoints: Arc<crate::wal_checkpoints::WalCheckpoints>,
-    /// One snapshot or one vacuum-and-checkpoint pass at a time
-    /// ([`Database::try_maintenance_turn`]), shared by every clone.
-    maintenance: Arc<tokio::sync::Mutex<()>>,
-    /// The cross-request caches of policy and library rows and of whether a tuner host exists
-    /// ([`crate::row_cache`]), shared by every clone.
-    rows: Arc<crate::row_cache::RowCache>,
     /// The on-disk database file, when file-backed (`None` for in-memory).
     /// Lets [`Database::run_migrations`] snapshot the file before a
     /// table-rebuild migration.
@@ -295,9 +309,8 @@ impl Database {
 
     /// Opens a pool against a fresh, private in-memory SQLite database.
     ///
-    /// Uses a single-connection pool so the in-memory database persists for
-    /// the lifetime of the handle (a multi-connection pool would give each
-    /// connection its own empty database). Intended for tests.
+    /// One connection serves as reader and writer, so an open transaction makes
+    /// every other statement wait for it. Intended for tests.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
@@ -314,21 +327,18 @@ impl Database {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Reader and writer are the SAME 1-connection pool: a second pool
-        // would open its own, empty in-memory database.
         // An in-memory database has no WAL, so nothing checkpoints on it.
-        let writer = pool.clone();
-        let snapshotter = pool.clone();
-        let checkpointer = pool.clone();
         Ok(Self {
-            pool,
-            writer,
-            snapshotter,
-            checkpointer,
-            checkpoints: Arc::default(),
+            pool: Pool::Sqlite(pool.clone()),
+            writer: Pool::Sqlite(pool.clone()),
+            backend: BackendParts::Sqlite(SqliteParts {
+                snapshotter: pool.clone(),
+                checkpointer: pool,
+                checkpoints: Arc::default(),
+                file_path: None,
+            }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
-            file_path: None,
         })
     }
 
@@ -391,14 +401,16 @@ impl Database {
             "database pools opened"
         );
         Ok(Self {
-            pool,
-            writer,
-            snapshotter,
-            checkpointer,
-            checkpoints,
+            pool: Pool::Sqlite(pool),
+            writer: Pool::Sqlite(writer),
+            backend: BackendParts::Sqlite(SqliteParts {
+                snapshotter,
+                checkpointer,
+                checkpoints,
+                file_path,
+            }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
-            file_path,
         })
     }
 
@@ -418,9 +430,11 @@ impl Database {
         // No foreign-key check here before the snapshot is deleted: a
         // file-backed database reaches this point already migrated and checked,
         // so it has nothing pending and gets no snapshot.
-        let snapshot = match &self.file_path {
+        let writer = self.sqlite_writer()?;
+        let BackendParts::Sqlite(SqliteParts { file_path, .. }) = &self.backend;
+        let snapshot = match file_path {
             Some(path) => {
-                let mut conn = self.writer.acquire().await?;
+                let mut conn = writer.acquire().await?;
                 backup_before_migrations(&mut conn, path).await?
             }
             None => None,
@@ -430,7 +444,7 @@ impl Database {
         // necessarily a newly-applied set.
         let head = MIGRATOR.iter().last().map(|m| m.version);
         {
-            let mut conn = self.writer.acquire().await?;
+            let mut conn = writer.acquire().await?;
             crate::normalized_usernames::preflight(&mut conn).await?;
             // Same rule as the file path above: a table rebuild (`0007`,
             // `0032`) must not cascade-delete child rows, so foreign keys go
@@ -473,8 +487,30 @@ impl Database {
     /// [`Database::writer`] so they queue on the dedicated writer connection
     /// instead of occupying a reader slot.
     #[must_use]
-    pub fn pool(&self) -> &SqlitePool {
+    pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// The reader pool as sqlx's own, for what only SQLite has: a `PRAGMA`,
+    /// `sqlite_master`, `EXPLAIN QUERY PLAN`, a trigger. Everything else runs a
+    /// [`crate::sql`] statement on [`Database::pool`]
+    /// (`tests/sql_boundary.rs` lists the files outside this crate that may
+    /// call it).
+    ///
+    /// # Errors
+    /// Returns an error when the open database is not SQLite.
+    pub fn sqlite_pool(&self) -> Result<&SqlitePool> {
+        let Pool::Sqlite(pool) = &self.pool;
+        Ok(pool)
+    }
+
+    /// [`Database::sqlite_pool`] for the writer pool.
+    ///
+    /// # Errors
+    /// Returns an error when the open database is not SQLite.
+    pub fn sqlite_writer(&self) -> Result<&SqlitePool> {
+        let Pool::Sqlite(pool) = &self.writer;
+        Ok(pool)
     }
 
     /// Turns on this handle's cross-request row caches ([`crate::row_cache`]), for every clone,
@@ -676,7 +712,7 @@ impl Database {
         display_preferences_id: i64,
         sections: &[(i32, i32)],
     ) -> Result<()> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = self.writer.begin_write().await?;
         sql::query(r#"DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = ?1"#)
             .bind(display_preferences_id)
             .execute(&mut *tx)
@@ -1101,10 +1137,11 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn adoption_state(&self) -> Result<Option<AdoptionState>> {
+        let pool = self.sqlite_pool()?;
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'FerrofinAdoption'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(pool)
         .await?;
         if exists.is_none() {
             return Ok(None);
@@ -1112,7 +1149,7 @@ impl Database {
         let row: Option<(String, i64)> = sqlx::query_as(
             r#"SELECT "Generation", "MembershipImportDone" FROM "FerrofinAdoption" LIMIT 1"#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(pool)
         .await?;
         Ok(row.map(|(generation, done)| AdoptionState {
             generation,
@@ -1128,7 +1165,7 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn jellyfin_migration_applied(&self, migration_id: &str) -> Result<bool> {
-        jellyfin_migration_applied(&mut *self.pool.acquire().await?, migration_id).await
+        jellyfin_migration_applied(&mut *self.sqlite_pool()?.acquire().await?, migration_id).await
     }
 
     /// Plants an adoption record as the gate would — for tests of the boot
@@ -1140,36 +1177,35 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
     #[doc(hidden)]
     pub async fn record_adoption(&self, generation: &str) -> Result<()> {
-        sqlx::query(ADOPTION_TABLE_DDL)
-            .execute(&self.writer)
-            .await?;
+        let writer = self.sqlite_writer()?;
+        sqlx::query(ADOPTION_TABLE_DDL).execute(writer).await?;
         sqlx::query(
             r#"INSERT INTO "FerrofinAdoption" ("Generation", "AdoptedAt", "MembershipImportDone")
                VALUES (?1, CURRENT_TIMESTAMP, 0)"#,
         )
         .bind(generation)
-        .execute(&self.writer)
+        .execute(writer)
         .await?;
         Ok(())
     }
 
     /// The single-connection **writer** pool, for `INSERT`/`UPDATE`/`DELETE`
-    /// (`.execute(...)`) and write transactions (`.begin()`).
+    /// (`.execute(...)`) and write transactions ([`Pool::begin_write`]).
     ///
     /// One connection means concurrent writes queue asynchronously in-process
     /// rather than colliding inside SQLite and burning the busy timeout. For
     /// the in-memory test database this is the same pool as
     /// [`Database::pool`].
     ///
-    /// A write transaction that reads before it writes begins with
-    /// `.begin_with("BEGIN IMMEDIATE")`. Another process (the previous version
-    /// during a rolling update) still writes the same file, and SQLite waits
-    /// out the busy timeout only for a lock taken with no transaction open: a
-    /// deferred transaction that has read fails its first write at once, with
+    /// Every write transaction begins with [`Pool::begin_write`], never
+    /// [`Pool::begin`]. Another process (the previous version during a rolling
+    /// update) still writes the same file, and SQLite waits out the busy
+    /// timeout only for a lock taken with no transaction open: a deferred
+    /// transaction that has read fails its first write at once, with
     /// `SQLITE_BUSY` while the other holds the lock, or `SQLITE_BUSY_SNAPSHOT`
     /// when it committed after the read.
     #[must_use]
-    pub fn writer(&self) -> &SqlitePool {
+    pub fn writer(&self) -> &Pool {
         &self.writer
     }
 
@@ -1198,10 +1234,11 @@ impl Database {
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
-        self.snapshotter.close().await;
+        let BackendParts::Sqlite(sqlite) = &self.backend;
+        sqlite.snapshotter.close().await;
         // After the writer, whose commits start checkpoints. It waits for a
         // running one, and the checkpoint task ends with it.
-        self.checkpointer.close().await;
+        sqlite.checkpointer.close().await;
     }
 
     /// Folds the whole write-ahead log back into the database file and empties
@@ -1223,11 +1260,12 @@ impl Database {
     /// Returns the error when the writer cannot be acquired or the checkpoint
     /// fails.
     pub async fn truncate_wal(&self) -> Result<()> {
-        let _turn = self.checkpoints.turn.lock().await;
+        let BackendParts::Sqlite(sqlite) = &self.backend;
+        let _turn = sqlite.checkpoints.turn.lock().await;
         // (busy, frames in the log, frames checkpointed)
         let (busy, log, checkpointed): (i64, i64, i64) =
             sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                .fetch_one(&self.writer)
+                .fetch_one(self.sqlite_writer()?)
                 .await?;
         if busy != 0 {
             tracing::warn!(
@@ -1263,6 +1301,7 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the statement fails
     /// (including when `dest` already exists).
     pub async fn snapshot_to(&self, dest: &std::path::Path) -> Result<()> {
+        let BackendParts::Sqlite(sqlite) = &self.backend;
         let _turn = if let Ok(turn) = Arc::clone(&self.maintenance).try_lock_owned() {
             turn
         } else {
@@ -1272,7 +1311,7 @@ impl Database {
             Arc::clone(&self.maintenance).lock_owned().await
         };
         sqlx::query(sqlx::AssertSqlSafe(vacuum_into(dest)))
-            .execute(&self.snapshotter)
+            .execute(&sqlite.snapshotter)
             .await?;
         Ok(())
     }
@@ -1311,7 +1350,8 @@ impl Database {
     /// or [`DbError::Backup`](crate::DbError::Backup) if it cannot be flushed
     /// or renamed into place.
     pub async fn snapshot_once(&self, extension: &str) -> Result<Option<std::path::PathBuf>> {
-        let Some(path) = &self.file_path else {
+        let BackendParts::Sqlite(SqliteParts { file_path, .. }) = &self.backend;
+        let Some(path) = file_path else {
             return Ok(None);
         };
         let backup = path.with_extension(extension);
@@ -2634,7 +2674,7 @@ mod tests {
             .await
             .expect("connect");
         for (name, pool) in [("writer", db.writer()), ("readers", db.pool())] {
-            let (on_disk, temp_store): (bool, i64) = sqlx::query_as(
+            let (on_disk, temp_store): (bool, i64) = sql::query_as(
                 "SELECT sqlite_compileoption_used('TEMP_STORE=1'), temp_store FROM pragma_temp_store",
             )
             .fetch_one(pool)
@@ -3026,7 +3066,7 @@ mod tests {
         let db = Database::connect_sized(&url, Some(1))
             .await
             .expect("upgrade");
-        let at: i64 = sqlx::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
+        let at: i64 = sql::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
             .fetch_one(db.pool())
             .await
             .expect("version");
@@ -3056,7 +3096,7 @@ mod tests {
         let db = Database::connect_sized(&url, Some(1))
             .await
             .expect("the upgrade goes on without the snapshot");
-        let at: i64 = sqlx::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
+        let at: i64 = sql::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
             .fetch_one(db.pool())
             .await
             .expect("version");
@@ -3068,19 +3108,6 @@ mod tests {
                 .exists(),
             "the half-written copy does not keep holding the disk"
         );
-    }
-
-    /// Runs `sql` against a database file created at `path`.
-    async fn create_with(path: &std::path::Path, sql: &'static str) {
-        use sqlx::ConnectOptions as _;
-        let mut conn = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .connect()
-            .await
-            .expect("create");
-        sqlx::raw_sql(sql).execute(&mut conn).await.expect("sql");
-        sqlx::Connection::close(conn).await.expect("close");
     }
 
     #[tokio::test]
@@ -3142,7 +3169,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("jellyfin.db");
-        create_with(&path, sql).await;
+        crate::test_support::create_sqlite_file(&path, sql).await;
         assert_eq!(
             super::inspect_migration_history(&path)
                 .await
@@ -3246,7 +3273,7 @@ mod tests {
         let url = format!("sqlite://{}", path.display());
         let db = Database::connect(&url).await.expect("connect");
 
-        let effective: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+        let effective: i64 = sql::query_scalar("PRAGMA mmap_size")
             .fetch_one(db.pool())
             .await
             .expect("read mmap_size");
@@ -3259,13 +3286,13 @@ mod tests {
             "SQLite clamps to its own maximum; asking for more must not error"
         );
 
-        sqlx::query("CREATE TABLE grow (id INTEGER PRIMARY KEY, blob TEXT)")
+        sql::query("CREATE TABLE grow (id INTEGER PRIMARY KEY, blob TEXT)")
             .execute(db.writer())
             .await
             .expect("create");
         let payload = "x".repeat(2048);
         for _ in 0..2000 {
-            sqlx::query("INSERT INTO grow (blob) VALUES (?1)")
+            sql::query("INSERT INTO grow (blob) VALUES (?1)")
                 .bind(&payload)
                 .execute(db.writer())
                 .await
@@ -3274,7 +3301,7 @@ mod tests {
 
         // The pragma was never re-applied, and the reads below must still work
         // against the now much larger file.
-        let after: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+        let after: i64 = sql::query_scalar("PRAGMA mmap_size")
             .fetch_one(db.pool())
             .await
             .expect("read mmap_size after growth");
@@ -3282,7 +3309,7 @@ mod tests {
             after, effective,
             "the ceiling must not need re-applying as the database grows"
         );
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grow")
+        let rows: i64 = sql::query_scalar("SELECT COUNT(*) FROM grow")
             .fetch_one(db.pool())
             .await
             .expect("count");
@@ -3290,7 +3317,6 @@ mod tests {
     }
 
     use super::*;
-    use sqlx::Row as _;
 
     /// The 31 head tables the migration must create.
     const EXPECTED_TABLES: &[&str] = &[
@@ -3489,7 +3515,7 @@ mod tests {
             .expect("upgrade a populated database");
 
         let head = MIGRATOR.iter().last().map_or(0, |m| m.version);
-        let at: i64 = sqlx::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
+        let at: i64 = sql::query_scalar(r#"SELECT MAX(version) FROM "_sqlx_migrations""#)
             .fetch_one(db.pool())
             .await
             .expect("version");
@@ -3502,7 +3528,7 @@ mod tests {
             ("BaseItems", 3), // seeded movie + its primary version + placeholder
             ("UserData", 1),
         ] {
-            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            let n: i64 = sql::query_scalar(sql::AssertSqlSafe(format!(
                 r#"SELECT COUNT(*) FROM "{table}""#
             )))
             .fetch_one(db.pool())
@@ -3512,7 +3538,7 @@ mod tests {
         }
         // The admin's IsAdministrator permission specifically — this is what
         // the device-access check needs, and losing it broke login.
-        let admin: i64 = sqlx::query_scalar(
+        let admin: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "Permissions" WHERE "Kind" = 2 AND "Value" = 1"#,
         )
         .fetch_one(db.pool())
@@ -3551,7 +3577,7 @@ mod tests {
                 && v.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         };
 
-        let tables: Vec<String> = sqlx::query_scalar(
+        let tables: Vec<String> = sql::query_scalar(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' \
              AND name NOT LIKE '\\_%' ESCAPE '\\'",
         )
@@ -3573,7 +3599,7 @@ mod tests {
         let mut offenders = Vec::new();
         for t in &tables {
             let cols: Vec<String> =
-                sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info(\"{t}\")")))
+                sql::query(sql::AssertSqlSafe(format!("PRAGMA table_info(\"{t}\")")))
                     .fetch_all(db.pool())
                     .await
                     .expect("cols")
@@ -3585,7 +3611,7 @@ mod tests {
                 if allowed_lowercase.contains(&(t.as_str(), c.as_str())) {
                     continue;
                 }
-                let vals: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                let vals: Vec<String> = sql::query_scalar(sql::AssertSqlSafe(format!(
                     "SELECT \"{c}\" FROM \"{t}\" WHERE \"{c}\" IS NOT NULL"
                 )))
                 .fetch_all(db.pool())
@@ -3603,7 +3629,7 @@ mod tests {
         );
 
         // And the specific links resolve: the alternate version is uppercase.
-        let pv: Option<String> = sqlx::query_scalar(
+        let pv: Option<String> = sql::query_scalar(
             r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "PrimaryVersionId" IS NOT NULL LIMIT 1"#,
         )
         .fetch_optional(db.pool())
@@ -3615,7 +3641,7 @@ mod tests {
             "PrimaryVersionId must be uppercased"
         );
         // The Live TV channel↔programme join key matches (both uppercase).
-        let joined: i64 = sqlx::query_scalar(
+        let joined: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "FerrofinLiveTvPrograms" p
                JOIN "FerrofinLiveTvChannels" c ON c."Id" = p."ChannelId""#,
         )
@@ -3776,7 +3802,7 @@ mod tests {
         db.run_migrations().await.expect("migrations apply");
 
         let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            sql::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .fetch_all(db.pool())
                 .await
                 .expect("query sqlite_master");
@@ -3805,7 +3831,7 @@ mod tests {
             .expect("in-memory connect");
         db.run_migrations().await.expect("migrations apply");
 
-        let kind: String = sqlx::query_scalar(
+        let kind: String = sql::query_scalar(
             "SELECT \"Type\" FROM \"BaseItems\" \
              WHERE \"Id\" = '00000000-0000-0000-0000-000000000001'",
         )
@@ -3830,7 +3856,7 @@ mod tests {
         for i in 0..16 {
             let db = db.clone();
             handles.push(tokio::spawn(async move {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "ActivityLogs"
                        ("Name","Type","UserId","DateCreated","LogSeverity","RowVersion")
                        VALUES (?1,'test','00000000-0000-0000-0000-000000000001',
@@ -3844,7 +3870,7 @@ mod tests {
         for h in handles {
             h.await.expect("task").expect("insert lands");
         }
-        let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "ActivityLogs""#)
+        let count: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "ActivityLogs""#)
             .fetch_one(db.pool())
             .await
             .expect("count");
@@ -3867,7 +3893,7 @@ mod tests {
             let db = db.clone();
             tokio::spawn(async move {
                 // A long JOIN-ish scan holds a reader connection a while.
-                let _: i64 = sqlx::query_scalar(
+                let _: i64 = sql::query_scalar(
                     r#"SELECT COUNT(*) FROM "BaseItems" a, "BaseItems" b, "BaseItems" c"#,
                 )
                 .fetch_one(db.pool())
@@ -3876,7 +3902,7 @@ mod tests {
                 0
             })
         });
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("Name","Type","UserId","DateCreated","LogSeverity","RowVersion")
                VALUES ('during-read','test','00000000-0000-0000-0000-000000000001',
@@ -3906,13 +3932,13 @@ mod tests {
             .await
             .expect("in-memory connect");
         if let Some(id) = recorded {
-            sqlx::query(
+            sql::query(
                 r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT)"#,
             )
             .execute(db.writer())
             .await
             .expect("history table");
-            sqlx::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '10.0.0')"#)
+            sql::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '10.0.0')"#)
                 .bind(id)
                 .execute(db.writer())
                 .await
@@ -3934,7 +3960,7 @@ mod tests {
         db.run_migrations().await.expect("migrations apply");
         // A write through the writer pool must be visible to the reader pool —
         // for in-memory they are the same single connection by construction.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("Name","Type","UserId","DateCreated","LogSeverity","RowVersion")
                VALUES ('shared','test','00000000-0000-0000-0000-000000000001',
@@ -3943,7 +3969,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("insert");
-        let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "ActivityLogs""#)
+        let count: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "ActivityLogs""#)
             .fetch_one(db.pool())
             .await
             .expect("count");
@@ -3963,7 +3989,7 @@ mod tests {
             ("00000000-0000-0000-0000-0000000000a2", "Movie"),
             ("00000000-0000-0000-0000-0000000000b1", "Episode"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItems"
                    ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie",
                     "IsRepeat","IsSeries","IsVirtualItem","Name","Type")
@@ -4034,14 +4060,14 @@ mod tests {
     }
 
     async fn recorded_versions(db: &Database) -> Vec<i64> {
-        sqlx::query_scalar(r#"SELECT version FROM "_sqlx_migrations" ORDER BY version"#)
+        sql::query_scalar(r#"SELECT version FROM "_sqlx_migrations" ORDER BY version"#)
             .fetch_all(db.pool())
             .await
             .expect("sqlx history")
     }
 
     async fn table_exists(db: &Database, name: &str) -> bool {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         )
         .bind(name)
@@ -4060,7 +4086,7 @@ mod tests {
         let url = format!("sqlite://{}", dir.path().join("ferrofin.db").display());
         let db = Database::connect(&url).await.expect("connect");
         // The placeholder `BaseItems` row gives `ANALYZE` an indexed table to sample.
-        sqlx::query("ANALYZE")
+        sql::query("ANALYZE")
             .execute(db.writer())
             .await
             .expect("analyze");
@@ -4205,7 +4231,7 @@ mod tests {
         assert!(!table_exists(&db, "sqlite_stat1").await);
 
         // Jellyfin's bookkeeping untouched; safety copy exists.
-        let ef_rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
+        let ef_rows: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
             .fetch_one(db.pool())
             .await
             .expect("ef rows");
@@ -4271,12 +4297,11 @@ mod tests {
         let db = Database::connect_sized(&url, Some(2))
             .await
             .expect("adoption succeeds");
-        let dates: Vec<(String, Option<String>)> = sqlx::query_as(
-            r#"SELECT "CustomDataKey", "LastPlayedDate" FROM "UserData" ORDER BY 1"#,
-        )
-        .fetch_all(db.pool())
-        .await
-        .expect("user data");
+        let dates: Vec<(String, Option<String>)> =
+            sql::query_as(r#"SELECT "CustomDataKey", "LastPlayedDate" FROM "UserData" ORDER BY 1"#)
+                .fetch_all(db.pool())
+                .await
+                .expect("user data");
         assert_eq!(
             dates,
             [
@@ -4289,7 +4314,7 @@ mod tests {
             "adoption dates no play Jellyfin left undated"
         );
         // Baselined rows are recorded with no execution time.
-        let ran_for: i64 = sqlx::query_scalar(
+        let ran_for: i64 = sql::query_scalar(
             r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 10"#,
         )
         .fetch_one(db.pool())
@@ -4343,7 +4368,7 @@ mod tests {
         let db = Database::connect_sized(&url, Some(2))
             .await
             .expect("adoption succeeds");
-        let position: i64 = sqlx::query_scalar(r#"SELECT "PlaybackPositionTicks" FROM "UserData""#)
+        let position: i64 = sql::query_scalar(r#"SELECT "PlaybackPositionTicks" FROM "UserData""#)
             .fetch_one(db.pool())
             .await
             .expect("user data");
@@ -4351,7 +4376,7 @@ mod tests {
             position, 2_000_000_000,
             "adoption keeps the song's position"
         );
-        let ran_for: i64 = sqlx::query_scalar(
+        let ran_for: i64 = sql::query_scalar(
             r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 54"#,
         )
         .fetch_one(db.pool())
@@ -4372,7 +4397,7 @@ mod tests {
             .await
             .expect("upgrade");
         let dated: Vec<bool> =
-            sqlx::query_scalar(r#"SELECT "LastPlayedDate" IS NOT NULL FROM "UserData""#)
+            sql::query_scalar(r#"SELECT "LastPlayedDate" IS NOT NULL FROM "UserData""#)
                 .fetch_all(db.pool())
                 .await
                 .expect("user data");
@@ -4440,7 +4465,7 @@ mod tests {
             .expect("adoption succeeds");
 
         // The normalized key and its unique index survive adoption.
-        let column: Option<i64> = sqlx::query_scalar(
+        let column: Option<i64> = sql::query_scalar(
             "SELECT 1 FROM pragma_table_info('Users') WHERE name = 'NormalizedUsername'",
         )
         .fetch_optional(db.pool())
@@ -4450,7 +4475,7 @@ mod tests {
             column.is_some(),
             "NormalizedUsername column must be retained"
         );
-        let index: Option<i64> = sqlx::query_scalar(
+        let index: Option<i64> = sql::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' \
              AND name = 'IX_Users_NormalizedUsername'",
         )
@@ -4464,12 +4489,12 @@ mod tests {
 
         // Jellyfin's own bookkeeping stays untouched (71 rows), and the
         // pre-adoption copy holds the original.
-        let ef_rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
+        let ef_rows: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
             .fetch_one(db.pool())
             .await
             .expect("ef rows");
         assert_eq!(ef_rows, if newer { 71 } else { 68 });
-        let original: (String, String, String) = sqlx::query_as(
+        let original: (String, String, String) = sql::query_as(
             "SELECT Id, Username, Password FROM Users WHERE NormalizedUsername = 'MÜNCHEN'",
         )
         .fetch_one(db.pool())
@@ -4483,7 +4508,7 @@ mod tests {
 
         // New accounts populate the normalized key and do not collide.
         for (id, name) in [("A", "alice"), ("B", "bob")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "Users" ("Id","AuthenticationProviderId","DisplayCollectionsView",
                    "DisplayMissingEpisodes","EnableAutoLogin","EnableLocalPassword",
                    "EnableNextEpisodeAutoPlay","EnableUserPreferenceAccess","HidePlayedInLatest",
@@ -4523,12 +4548,10 @@ mod tests {
     ) {
         use sqlx::ConnectOptions;
         async fn read(db: &Database) -> Vec<(String, i64)> {
-            sqlx::query_as(
-                r#"SELECT "NormalizedUsername", "RowVersion" FROM "Users" ORDER BY "Id""#,
-            )
-            .fetch_all(db.pool())
-            .await
-            .expect("users")
+            sql::query_as(r#"SELECT "NormalizedUsername", "RowVersion" FROM "Users" ORDER BY "Id""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("users")
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("jellyfin.db");
@@ -4699,7 +4722,7 @@ mod tests {
             return;
         }
         let db = opened.unwrap();
-        let checksums: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        let checksums: Vec<(i64, Vec<u8>)> = sql::query_as(
             "SELECT version, checksum FROM _sqlx_migrations WHERE version <= 29 ORDER BY version",
         )
         .fetch_all(db.pool())
@@ -4707,7 +4730,7 @@ mod tests {
         .unwrap();
         assert_eq!(checksums, previous_checksums);
         let rows: Vec<(String, String, String)> =
-            sqlx::query_as("SELECT Id, NormalizedUsername, Password FROM Users ORDER BY Id")
+            sql::query_as("SELECT Id, NormalizedUsername, Password FROM Users ORDER BY Id")
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
@@ -4719,12 +4742,12 @@ mod tests {
             ]
         );
         let permissions: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM Permissions WHERE UserId = 'a' AND Value = 1")
+            sql::query_scalar("SELECT COUNT(*) FROM Permissions WHERE UserId = 'a' AND Value = 1")
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
         assert_eq!(permissions, 1);
-        let applied: i64 = sqlx::query_scalar(
+        let applied: i64 = sql::query_scalar(
             "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 30 AND success",
         )
         .fetch_one(db.pool())
@@ -4893,7 +4916,7 @@ mod tests {
             !path.with_extension("db.pre-0032").exists(),
             "no rebuild ran"
         );
-        let owner_index: String = sqlx::query_scalar(
+        let owner_index: String = sql::query_scalar(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'IX_BaseItems_OwnerId'",
         )
         .fetch_one(db.pool())
@@ -5320,7 +5343,7 @@ mod tests {
             recorded_versions(&db).await.contains(&41),
             "0041 ran (it is never baselined)"
         );
-        let index: String = sqlx::query_scalar(
+        let index: String = sql::query_scalar(
             "SELECT sql FROM sqlite_master WHERE type = 'index' \
              AND name = 'IX_CustomItemDisplayPreferences_UserId'",
         )
@@ -5406,7 +5429,7 @@ mod tests {
         // 0033's hygiene ran on this path too, and the boot drops stat4.
         assert!(!table_exists(&db, "sqlite_stat1").await);
         assert!(!table_exists(&db, "sqlite_stat4").await);
-        let ef_rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
+        let ef_rows: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
             .fetch_one(db.pool())
             .await
             .expect("ef rows");
@@ -5414,7 +5437,7 @@ mod tests {
         // The 12.0 fixture and the converged chain must agree on the shape —
         // the conformance test proves it for a fresh database, this proves the
         // adopted one still passes the same schema-level integrity check.
-        let violations: Vec<sqlx::sqlite::SqliteRow> = sqlx::query("PRAGMA foreign_key_check")
+        let violations = sql::query("PRAGMA foreign_key_check")
             .fetch_all(db.pool())
             .await
             .expect("fk check");
@@ -5590,8 +5613,8 @@ mod tests {
     /// database (fresh ones were rescued by 0007's rename rewriting the real
     /// tables' FK texts) — the first Live TV channel INSERT then failed with
     /// `no such table: main.LiveTvTunerHosts`. 0029 rebuilds the targets.
-    async fn dangling_fk_count(pool: &SqlitePool) -> i64 {
-        sqlx::query_scalar(
+    async fn dangling_fk_count(pool: &Pool) -> i64 {
+        sql::query_scalar(
             r#"SELECT count(*) FROM sqlite_master m, pragma_foreign_key_list(m.name) f
                WHERE m.type = 'table'
                  AND f."table" NOT IN (SELECT name FROM sqlite_master WHERE type = 'table')"#,
@@ -5621,21 +5644,21 @@ mod tests {
             "no FK may dangle after adoption"
         );
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data")
                VALUES ('t-fk','http://x','m3u','{}')"#,
         )
         .execute(db.pool())
         .await
         .expect("tuner insert");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinLiveTvChannels" ("Id","TunerHostId","Name","StreamUrl")
                VALUES ('c-fk','t-fk','Ch','http://s')"#,
         )
         .execute(db.pool())
         .await
         .expect("channel insert under FK enforcement");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinLiveTvPrograms" ("Id","ChannelId","StartDate","Title")
                VALUES ('p-fk','c-fk','2026-01-01T00:00:00Z','Prog')"#,
         )
@@ -5645,11 +5668,11 @@ mod tests {
         // Deleting the tuner leaves its channel for the guide refresh to prune
         // (0046), and the programme key cascades through the CORRECT target:
         // deleting the channel clears its programme.
-        sqlx::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE "Id" = 't-fk'"#)
+        sql::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE "Id" = 't-fk'"#)
             .execute(db.pool())
             .await
             .expect("tuner delete");
-        let left: i64 = sqlx::query_scalar(
+        let left: i64 = sql::query_scalar(
             r#"SELECT (SELECT count(*) FROM "FerrofinLiveTvChannels" WHERE "Id"='c-fk')
                     + (SELECT count(*) FROM "FerrofinLiveTvPrograms" WHERE "Id"='p-fk')"#,
         )
@@ -5657,16 +5680,15 @@ mod tests {
         .await
         .expect("tuner delete audit");
         assert_eq!(left, 2, "a tuner's delete leaves its channel and programme");
-        sqlx::query(r#"DELETE FROM "FerrofinLiveTvChannels" WHERE "Id" = 'c-fk'"#)
+        sql::query(r#"DELETE FROM "FerrofinLiveTvChannels" WHERE "Id" = 'c-fk'"#)
             .execute(db.pool())
             .await
             .expect("channel delete");
-        let left: i64 = sqlx::query_scalar(
-            r#"SELECT count(*) FROM "FerrofinLiveTvPrograms" WHERE "Id"='p-fk'"#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("cascade audit");
+        let left: i64 =
+            sql::query_scalar(r#"SELECT count(*) FROM "FerrofinLiveTvPrograms" WHERE "Id"='p-fk'"#)
+                .fetch_one(db.pool())
+                .await
+                .expect("cascade audit");
         assert_eq!(left, 0, "delete must cascade channel → programme");
     }
 
@@ -5681,7 +5703,7 @@ mod tests {
             .expect("in-memory connect");
         db.run_migrations().await.expect("migrations apply");
         let tables: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table'")
+            sql::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table'")
                 .fetch_one(db.pool())
                 .await
                 .expect("table count");
@@ -5701,7 +5723,7 @@ mod tests {
         let db = Database::connect(&url).await.expect("file connect");
         db.run_migrations().await.expect("migrations apply");
 
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM \"Users\"")
+        let count: i64 = sql::query_scalar("SELECT COUNT(*) FROM \"Users\"")
             .fetch_one(db.pool())
             .await
             .expect("query Users");

@@ -18,7 +18,6 @@ use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
-use sqlx::Sqlite;
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -2563,7 +2562,7 @@ impl FerrofinLiveTvManager {
         tuner_id: &str,
         channels: &[crate::tuner_host::TunerChannel],
     ) -> Result<Vec<String>, ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
         // `DateCreated` is bound for every row, but only a NEW channel keeps
         // it: the upsert's COALESCE holds an existing channel's first-seen
@@ -3374,7 +3373,7 @@ const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRA
 /// Dropped without [`GuideWrite::finish`], the transaction rolls back: a
 /// provider whose airings could not all be read writes nothing.
 struct GuideWrite {
-    tx: sqlx::Transaction<'static, Sqlite>,
+    tx: sql::Tx<'static>,
     /// The instant a NEW airing is stamped with.
     now: String,
     /// Every airing written so far, with its listing's artwork. An id written
@@ -3387,11 +3386,7 @@ impl GuideWrite {
     async fn begin(db: &Database) -> Result<Self, ServiceError> {
         Ok(Self {
             // Reads before it writes: lock first (see `Database::writer`).
-            tx: db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(db_err)?,
+            tx: db.writer().begin_write().await.map_err(db_err)?,
             now: datetime_to_db(Utc::now()),
             written: HashMap::new(),
         })

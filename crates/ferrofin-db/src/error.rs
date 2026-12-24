@@ -25,6 +25,14 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// The PostgreSQL database cannot be used as the `[database]` settings
+    /// describe it.
+    #[error("cannot use the PostgreSQL database: {reason}")]
+    Postgres {
+        /// What is wrong and which setting to change, without any value.
+        reason: String,
+    },
+
     /// A migration failed to apply.
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
