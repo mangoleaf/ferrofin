@@ -674,6 +674,9 @@ fn _assert_object_safe_attachment_extractor(_: &dyn AttachmentExtractor) {}
 pub struct HlsStreamRequest {
     /// The item being streamed (`itemId`).
     pub item_id: Uuid,
+    /// The legacy `params` key as sent, until the handler has put its values
+    /// in the fields they name; `None` on every request the managers receive.
+    pub params: Option<String>,
     /// The chosen media source id (`mediaSourceId`), if the client pinned one.
     pub media_source_id: Option<String>,
     /// The open live stream this transcode reads (`liveStreamId`).
@@ -846,6 +849,7 @@ impl Default for HlsStreamRequest {
     fn default() -> Self {
         Self {
             item_id: Uuid::nil(),
+            params: None,
             user_id: None,
             media_source_id: None,
             live_stream_id: None,

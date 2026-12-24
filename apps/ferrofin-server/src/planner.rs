@@ -51,7 +51,9 @@ use ferrofin_mediaencoding::{
 use ferrofin_model::configuration::EncodingOptions;
 use ferrofin_model::dlna::SubtitleDeliveryMethod;
 use ferrofin_model::dto::MediaSourceInfo;
-use ferrofin_model::entities::{EncoderPreset, HardwareAccelerationType, MediaStreamType};
+use ferrofin_model::entities::{
+    EncoderPreset, HardwareAccelerationType, MediaStreamType, VideoType,
+};
 use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::media_info::LiveStreamRequest;
 use ferrofin_model::session::{TranscodeReasons, parse_transcode_reasons};
@@ -601,6 +603,22 @@ fn query_param<'a>(query_string: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// The subtitle track `request` names: its field, which the legacy `params`
+/// key sets too, else the raw query's.
+fn requested_subtitle_index(request: &HlsStreamRequest) -> Option<i32> {
+    request
+        .subtitle_stream_index
+        .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"))
+}
+
+/// The delivery method `request` names, read as [`requested_subtitle_index`].
+fn requested_subtitle_method(request: &HlsStreamRequest) -> Option<&str> {
+    request
+        .subtitle_method
+        .as_deref()
+        .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
+}
+
 /// Port of `StreamingHelpers.ParseStreamOptions`: every raw query pair whose
 /// key starts with a lower-case letter is a per-codec stream option (the
 /// generated transcode URL lower-cases e.g. `h264-profile`, `aac-profile`,
@@ -679,7 +697,13 @@ fn progressive_container(
     {
         return Ok("ts".to_owned());
     }
+    // A file asked for as `Static` reaches the encoder only when the legacy
+    // `params` key said so, and keeps its source's container. A disc folder
+    // always comes here.
+    let keeps_container =
+        request.is_static && !matches!(source.video_type, Some(VideoType::BluRay | VideoType::Dvd));
     let codec = if is_audio { audio_codec } else { video_codec };
+    let codec = codec.filter(|_| !keeps_container);
     let inferred = codec.and_then(|codec| match codec.to_ascii_lowercase().as_str() {
         "h264" if !is_audio => Some("ts"),
         "hevc" | "av1" if !is_audio => Some("mp4"),
@@ -819,9 +843,6 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
     ) -> Result<TranscodePlan, ServiceError> {
         // ---- (1) RESOLVE MEDIA SOURCE (GetStreamingState) -------------------
         let media_source = self.resolve_media_source(request).await?;
-        // `AttachMediaSourceInfo`'s `InputContainer`: the probed container;
-        // the source's own is the file's extension (gl-1861).
-        let input_container = self.media_sources.input_container(&media_source).await?;
         // `StreamingHelpers.GetStreamingState`, live branch: "cap the max
         // bitrate when it is too high. This is usually due to ffmpeg is unable
         // to probe the source liveTV streams' bitrate." A client asking for its
@@ -874,9 +895,7 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         // external/embedded track the PlaybackInfo DTO promised it, on top of
         // the burn-in. An absent method with an index means Encode (the C#
         // enum default).
-        let subtitle_index = request
-            .subtitle_stream_index
-            .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"));
+        let subtitle_index = requested_subtitle_index(request);
         // `AttachMediaSourceInfo` selects a subtitle in its video-request
         // branch alone: an audio request's index selects nothing. Its method is
         // still read, for the master playlist's subtitle group (upstream's
@@ -886,11 +905,8 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         } else {
             subtitle_stream(&media_source.media_streams, subtitle_index)
         };
-        let requested_subtitle_method = request
-            .subtitle_method
-            .as_deref()
-            .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
-            .and_then(parse_subtitle_method);
+        let requested_subtitle_method =
+            requested_subtitle_method(request).and_then(parse_subtitle_method);
         let subtitle_delivery_method = if subtitle_stream.is_some() {
             requested_subtitle_method.unwrap_or(SubtitleDeliveryMethod::Encode)
         } else {
@@ -1116,7 +1132,8 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             output_audio_channels: None,
             output_container: Some(state_output_container),
             output_file_path: String::new(),
-            input_container,
+            // `AttachMediaSourceInfo`: `InputContainer = mediaSource.Container`.
+            input_container: media_source.container.clone(),
             is_input_video,
             subtitle_delivery_method,
             trimmed_subtitle_path: None,
@@ -2597,15 +2614,20 @@ impl FerrofinStreamStatePlanner {
                 {
                     push_split(&mut args, trim);
                 }
-                if playlist_path
+                // Upstream fragments only an `.mp4`, so its `.mov` (what a
+                // stream of an MP4 file is when the request names no container
+                // and no codec) ends with its index and cannot be played while
+                // it is written.
+                if let Some(format) = playlist_path
                     .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|extension| ["mp4", "mov"].contains(extension))
                     && state.base_request.context
                         == ferrofin_model::dlna::EncodingContext::Streaming
                 {
                     push_split(
                         &mut args,
-                        "-f mp4 -movflags frag_keyframe+empty_moov+delay_moov",
+                        &format!("-f {format} -movflags frag_keyframe+empty_moov+delay_moov"),
                     );
                 }
             }
@@ -2911,8 +2933,8 @@ fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool
     // subtitled and non-subtitled transcode of the same item would collide. The
     // method keys it too: the same index with `SubtitleMethod=Encode` vs `Embed`
     // produces different video.
-    query_param_i32(&request.query_string, "SubtitleStreamIndex").hash(&mut hasher);
-    query_param(&request.query_string, "SubtitleMethod").hash(&mut hasher);
+    requested_subtitle_index(request).hash(&mut hasher);
+    requested_subtitle_method(request).hash(&mut hasher);
     request
         .always_burn_in_subtitle_when_transcoding
         .hash(&mut hasher);
@@ -3056,17 +3078,6 @@ mod tests {
         async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
             CLOSED_LIVE_STREAMS.with(|closed| closed.borrow_mut().push(id.to_owned()));
             Ok(())
-        }
-        /// The fake probe: `/media/clip.ogv` holds Ogg; any other source is
-        /// read as its own container.
-        async fn input_container(
-            &self,
-            source: &MediaSourceInfo,
-        ) -> Result<Option<String>, ServiceError> {
-            Ok(match source.path.as_deref() {
-                Some("/media/clip.ogv") => Some("ogg".to_owned()),
-                _ => source.container.clone(),
-            })
         }
     }
 
@@ -6657,6 +6668,29 @@ mod tests {
         assert_ne!(encode, embed, "burn vs no-burn must not share cache files");
     }
 
+    /// The legacy `params` key sets the fields only, so a track or a method
+    /// chosen there names another output, and one the raw query also carries
+    /// names the output it always did.
+    #[test]
+    fn output_id_keys_on_the_subtitle_fields() {
+        let mut req = request("abc");
+        req.query_string = "?params=x".to_owned();
+        let none = output_id(&req, "ts", false);
+        req.subtitle_stream_index = Some(2);
+        let track = output_id(&req, "ts", false);
+        req.subtitle_method = Some("Embed".to_owned());
+        let embed = output_id(&req, "ts", false);
+        assert_ne!(none, track);
+        assert_ne!(track, embed);
+
+        let mut raw = request("abc");
+        raw.query_string = "?SubtitleStreamIndex=2&SubtitleMethod=Embed".to_owned();
+        let from_query = output_id(&raw, "ts", false);
+        raw.subtitle_stream_index = Some(2);
+        raw.subtitle_method = Some("Embed".to_owned());
+        assert_eq!(output_id(&raw, "ts", false), from_query);
+    }
+
     #[test]
     fn escape_subtitle_filter_path_escapes_metacharacters() {
         // Port of `MediaEncoder.EscapeSubtitleFilterPath` oracle values.
@@ -8936,7 +8970,7 @@ mod tests {
             vec![nvdec_decodable_video_stream(), audio_stream("aac")],
         );
         ogv.path = Some("/media/clip.ogv".to_owned());
-        ogv.container = Some("ogv".to_owned());
+        ogv.container = Some("ogg".to_owned());
         let mut transcode = request("abc");
         transcode.video_codec = Some("h264".to_owned());
         transcode.allow_video_stream_copy = false;
@@ -10925,6 +10959,18 @@ mod tests {
             "mkv"
         );
         let mut source = source;
+        let mut fixed = request("abc");
+        fixed.is_static = true;
+        for (video_type, container) in [
+            (Some(VideoType::VideoFile), "mkv"),
+            (Some(VideoType::BluRay), "ts"),
+        ] {
+            source.video_type = video_type;
+            assert_eq!(
+                progressive_container(&fixed, false, &source, Some("h264"), None).unwrap(),
+                container
+            );
+        }
         source.is_infinite_stream = true;
         let mut request = request("abc");
         request.output_container = Some("..".to_owned());
@@ -11042,6 +11088,45 @@ mod tests {
         assert_eq!(
             hls.state.base_request.start_time_ticks,
             Some(3 * TICKS_PER_SECOND)
+        );
+    }
+
+    /// `GetOutputFileExtension`'s last fallback: a stream naming no container
+    /// and no codec is written in the first of its source's probed containers.
+    /// The QuickTime one an MP4 file gets is fragmented, so it plays while it
+    /// is written, as the `.mp4` a request names is.
+    #[rstest::rstest]
+    #[case::mp4("mov,mp4,m4a,3gp,3g2,mj2", "mov", true)]
+    #[case::webm_codecs("mkv,webm", "mkv", false)]
+    #[case::m2ts("ts", "ts", false)]
+    #[case::unprobed("MKV", "mkv", false)]
+    #[tokio::test]
+    async fn a_stream_naming_no_container_is_written_in_its_sources(
+        #[case] probed: &str,
+        #[case] extension: &str,
+        #[case] fragmented: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut movie = source("abc", vec![video_stream("h264"), audio_stream("aac")]);
+        movie.container = Some(probed.to_owned());
+        let (planner, _) = planner_with_persisted_encoding(vec![movie], root.path()).await;
+        let plan = planner
+            .plan(&request("abc"), false, None, PlaylistKind::Progressive)
+            .await
+            .unwrap();
+        assert_eq!(plan.playlist_path.extension().unwrap(), extension);
+        assert_eq!(plan.state.input_container.as_deref(), Some(probed));
+        assert_eq!(
+            plan.arguments.windows(4).any(|args| args
+                == [
+                    "-f",
+                    extension,
+                    "-movflags",
+                    "frag_keyframe+empty_moov+delay_moov"
+                ]),
+            fragmented,
+            "{:?}",
+            plan.arguments
         );
     }
 
