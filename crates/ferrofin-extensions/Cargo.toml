@@ -67,6 +67,8 @@ chardetng.workspace = true
 encoding_rs.workspace = true
 
 [dev-dependencies]
+# `test_support`: the database the tests open.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 # The concrete managers the tests run the extensions against; the extensions
 # themselves reach core only through `ferrofin-traits`.
 ferrofin-core.workspace = true

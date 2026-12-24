@@ -28653,9 +28653,8 @@ mod tests {
             .set_modified(past)
             .expect("set dir mtime");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -28761,9 +28760,8 @@ mod tests {
         // Past the file's creation: a birth time is the write above.
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -28806,8 +28804,7 @@ mod tests {
     /// the `now` of the first (what makes the folder's "Date Added" stable).
     #[tokio::test]
     async fn rescan_preserves_folder_date_created() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = FerrofinItemPersistenceService::new(db.clone());
         let id = uuid::Uuid::from_u128(0x7200);
         let first = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
@@ -29737,9 +29734,8 @@ mod tests {
         // Artwork prefixes are still excluded inside an album folder.
         std::fs::write(root.join("Holiday").join("folder.jpg"), b"x").expect("write");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -30022,8 +30018,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn metadata_locale_resolves_parents_collection_library_and_server_in_order() {
         use super::{ArtworkCache, FetcherPolicy, ResolverGuesses};
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let parent = uuid::Uuid::from_u128(71);
         let collection = uuid::Uuid::from_u128(72);
@@ -34350,9 +34345,8 @@ mod tests {
         ferrofin_db::entities::base_items::BaseItemEntity,
     ) {
         use ferrofin_db::entities::base_items::BaseItemEntity;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
                 .with_item_store(persistence.clone()),
@@ -35568,8 +35562,7 @@ mod tests {
         std::fs::create_dir_all(&album).unwrap();
         let track = album.join("01 - Song.mp3");
         std::fs::write(&track, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -38940,8 +38933,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("GoT/Season 01")).unwrap();
         std::fs::write(tv.join("GoT/Season 01/GoT S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -39634,8 +39626,7 @@ mod tests {
             let file = media.join("Heat (1995)").join("Heat (1995).mkv");
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, b"").unwrap();
-            let db = Database::connect_in_memory().await.unwrap();
-            db.run_migrations().await.unwrap();
+            let db = crate::test_support::test_db().await;
             let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
             let vf: Arc<dyn VirtualFolderManager> = Arc::new(
                 FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -40145,8 +40136,7 @@ mod tests {
         tvdb_art: &[ferrofin_model::entities::ImageType],
         tvdb_still: bool,
     ) -> (LibraryScanner, super::ArtworkCache) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("views"))
@@ -41109,8 +41099,7 @@ mod tests {
     async fn fetch_tvdb_metadata_guards_short_circuit_without_network() {
         use ferrofin_db::entities::base_items::BaseItemEntity;
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -41279,8 +41268,7 @@ mod tests {
         });
         let base = format!("http://{addr}");
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42329,8 +42317,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42424,8 +42411,7 @@ mod tests {
         let file = media.join("Evening News (2026).ts");
         std::fs::write(&file, b"recording").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42621,8 +42607,7 @@ mod tests {
         let file = dir.join("Clip (2020).m2ts");
         std::fs::write(&file, b"m2ts").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42891,8 +42876,7 @@ mod tests {
             ));
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43033,9 +43017,8 @@ mod tests {
     #[tokio::test]
     async fn probe_concurrency_defaults_to_the_cores_and_zero_clamps_to_serial() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -43099,8 +43082,7 @@ mod tests {
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap(); // flat file in root
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43192,8 +43174,7 @@ mod tests {
             )
             .unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43344,8 +43325,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Heat (1995).mkv"), b"").unwrap();
         std::fs::write(folder.join("Heat (1995)-trailer.mkv"), b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43449,8 +43429,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43780,8 +43759,7 @@ mod tests {
               <Genre>Superhero</Genre></ComicInfo>",
         )
         .unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -43863,8 +43841,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"not an archive").unwrap();
         let sidecar = media.join("Dune.opf");
         std::fs::write(&sidecar, opf("9780441013593")).unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -44090,8 +44067,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44151,8 +44127,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44202,8 +44177,7 @@ mod tests {
         // A filename-matched poster next to the movie → its Primary image.
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44259,8 +44233,7 @@ mod tests {
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44343,8 +44316,7 @@ mod tests {
             .save(media.join("The Matrix (1999)-poster.jpg"))
             .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44404,8 +44376,7 @@ mod tests {
             std::fs::write(media.join(format!("Movie {i:04} (2000).mkv")), b"").unwrap();
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44721,8 +44692,7 @@ mod tests {
         std::fs::write(media.join("Dune (2021)/Dune (2021).mkv"), b"").unwrap();
         std::fs::write(media.join("poster.jpg"), b"").unwrap(); // non-video: ignored
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44836,8 +44806,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Dollhouse/Season 01")).unwrap();
         std::fs::write(tv.join("Dollhouse/Season 01/Dollhouse S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44933,8 +44902,7 @@ mod tests {
         use ferrofin_traits::persistence::ItemRepository;
 
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45032,8 +45000,7 @@ mod tests {
         for file in [&clip, &photo] {
             std::fs::write(file, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45163,8 +45130,7 @@ mod tests {
             std::fs::create_dir_all(tv.join(show).join("Season 01")).unwrap();
             std::fs::write(tv.join(format!("{show}/Season 01/{show} S01E01.mkv")), b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -45318,8 +45284,7 @@ mod tests {
         std::fs::write(movies.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(movies.join("Dune (2021).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45432,8 +45397,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45509,8 +45473,7 @@ mod tests {
         std::fs::write(movies.join("Alien (1979).mkv"), b"").unwrap();
         std::fs::write(movies.join("Stalker (1979).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45594,8 +45557,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45851,8 +45813,7 @@ mod tests {
         media: &std::path::Path,
     ) -> (Database, LibraryScanner) {
         use ferrofin_traits::persistence::ItemRepository;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -45901,8 +45862,7 @@ mod tests {
         name: &str,
         media: &std::path::Path,
     ) -> (Database, String) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(media.parent().unwrap().join(".views"))
@@ -46163,8 +46123,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -46498,8 +46457,7 @@ mod tests {
         }
         poster.save(media.join("Heat (1995)-poster.jpg")).unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -47218,8 +47176,7 @@ mod tests {
     /// and an album the refresh removed is not written back as a ghost row.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_runtime_pass_writes_only_the_runtime_of_rows_that_still_exist() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47324,8 +47281,7 @@ mod tests {
     // One fixture, three passes over it.
     #[allow(clippy::too_many_lines)]
     async fn cumulative_run_time_ticks_sums_non_folder_recursive_children() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47459,8 +47415,7 @@ mod tests {
     /// keeps its row, exactly as it does upstream.
     #[tokio::test]
     async fn retirement_drops_only_by_name_artists_a_resolved_folder_superseded() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47574,8 +47529,7 @@ mod tests {
         media: &std::path::Path,
         root: &std::path::Path,
     ) -> Vec<(String, Option<String>)> {
-        let db2 = Database::connect_in_memory().await.unwrap();
-        db2.run_migrations().await.unwrap();
+        let db2 = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db2));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join(".plan-views"))
@@ -48824,8 +48778,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         let file = media.join("Dracula (1897).epub");
         std::fs::write(&file, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -48891,8 +48844,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"").unwrap();
         std::fs::write(media.join("Emma.epub"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -49158,8 +49110,7 @@ mod tests {
         let poster_path = media.join("poster.jpg");
         write_poster(&poster_path, width, height);
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))

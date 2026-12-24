@@ -12,6 +12,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_db::{Database, store::guid_to_db};
 use ferrofin_server::{config::Config, state::build_app_state};
 use rstest::rstest;
@@ -201,10 +202,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
     let program_data = config(root).data_dir;
     std::fs::create_dir_all(&program_data).unwrap();
     std::fs::create_dir_all(root.join("config")).unwrap();
-    let db = Database::connect(&config(root).database_url())
-        .await
-        .unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config(root).database_path()).await;
     let router = start(&db, root).await;
     let (token, admin) = login(&router).await;
     let media = root.join("media");
@@ -339,10 +337,7 @@ async fn a_box_set_and_a_playlist_follow_a_move_with_no_rewrite() {
         std::fs::create_dir_all(config(root).data_dir).unwrap();
         std::fs::create_dir_all(root.join("config")).unwrap();
     }
-    let db = Database::connect(&config(&before).database_url())
-        .await
-        .unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config(&before).database_path()).await;
     let router = start(&db, &before).await;
     let (token, admin) = login(&router).await;
 

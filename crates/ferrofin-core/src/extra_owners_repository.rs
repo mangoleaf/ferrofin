@@ -121,8 +121,7 @@ mod tests {
     use ferrofin_traits::persistence::ItemPersistenceService;
 
     async fn fixture() -> (Database, crate::FerrofinItemPersistenceService) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let store = crate::FerrofinItemPersistenceService::new(db.clone());
         (db, store)
     }

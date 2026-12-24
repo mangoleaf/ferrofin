@@ -379,10 +379,7 @@ pub(crate) mod tests {
     /// nothing.
     #[tokio::test]
     async fn a_page_keeps_the_snapshot_order_and_drops_what_no_longer_matches() {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
         let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
