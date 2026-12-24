@@ -206,7 +206,7 @@ pub(crate) async fn insert_location_folder(
     dates: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<(), ServiceError> {
     let aggregate = aggregate.map(guid_to_db);
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     ensure_location(&mut tx, id, aggregate.as_deref(), location, dates).await?;
     tx.commit().await.map_err(db_err)
 }

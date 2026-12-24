@@ -62,7 +62,7 @@ pub(crate) async fn replace_rows(
         ));
     }
     let delete = replace_delete_sql(type_filter.is_some());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for namespace in namespaces {
         let mut query = sql::query(sql::AssertSqlSafe(delete.clone()))
             .bind(guid_to_db(item))
@@ -109,7 +109,7 @@ pub(crate) async fn clear_rows(
         delete.push_str(r#" AND "Type" = ?2"#);
     }
     delete.push_str(r#" RETURNING "ItemId""#);
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut items = Vec::new();
     for namespace in namespaces {
         let mut query =

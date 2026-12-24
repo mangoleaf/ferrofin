@@ -861,7 +861,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // The row and its path commit together, so no box set is ever
         // stored without the folder it was made with.
         let written = async {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             crate::item_persistence_service::insert_named_item_in(
                 &mut tx,
                 id,
@@ -1203,7 +1203,7 @@ impl CollectionManager for FerrofinCollectionManager {
                 ..BaseItemEntity::default()
             });
             let written = async {
-                let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+                let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
                 crate::item_persistence_service::insert_named_item_in(
                     &mut tx,
                     id,
@@ -1844,7 +1844,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // row would open to every caller as its owner (`decide_access`), and
         // no boot import could repair it.
         let written = async {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             crate::item_persistence_service::insert_named_item_in(
                 &mut tx,
                 id,
@@ -2188,7 +2188,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 .min(entries.len())
         });
         entries.splice(at..at, added);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         write_entries_in(&mut tx, &pid, &entries).await?;
         crate::item_persistence_service::stamp_playlist_in(
             &mut tx,
@@ -2410,7 +2410,7 @@ async fn write_entries(
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = pool.begin_write().await.map_err(db_err)?;
     write_entries_in(&mut tx, playlist_id, entries).await?;
     tx.commit().await.map_err(db_err)
 }

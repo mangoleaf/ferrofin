@@ -3215,7 +3215,7 @@ mod tests {
         let user_id = Uuid::from_u128(0x5101);
         seed_user(&db, user_id).await;
         let user = guid_to_db(user_id);
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         crate::user_entity_ext::seed_defaults(&mut tx, &user, &[])
             .await
             .expect("permissions");
@@ -5807,7 +5807,7 @@ mod tests {
         let db = test_db().await;
         let user_id = Uuid::from_u128(0x5111);
         seed_user(&db, user_id).await;
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(user_id), &[])
             .await
             .expect("permissions");
@@ -6322,7 +6322,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let user = Uuid::from_u128(0x7821);
         seed_user(&db, user).await;
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(user), &[])
             .await
             .expect("permissions");
