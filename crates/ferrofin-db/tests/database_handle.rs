@@ -211,7 +211,7 @@ async fn snapshot_runs_while_both_pools_are_busy() {
     // long scan or a queued progress report does, and a request holds the
     // one reader. The snapshot must queue behind neither: it reads on a
     // connection of its own.
-    let mut tx = db.writer().begin().await.expect("begin");
+    let mut tx = db.writer().begin_write().await.expect("begin");
     sql::query(
         r#"UPDATE "FerrofinMeta" SET "Value" = 'uncommitted' WHERE "Key" = 'snapshot_probe'"#,
     )

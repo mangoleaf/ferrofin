@@ -996,7 +996,7 @@ pub(crate) async fn rekey_container(
     let type_name = stored_type_name(kind)
         .ok_or_else(|| ServiceError::backend(format!("no stored type name for {kind:?}")))?;
     let (legacy_db, correct_db) = (guid_to_db(legacy), guid_to_db(correct));
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sql::query(concat!(
         r#"INSERT INTO "BaseItems"
              ("Id", "Type", "Name", "SortName", "CleanName", "Path",
@@ -1579,7 +1579,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, name, stored) in &rows {
                 let want = if name.trim().is_empty() {
                     String::new()
@@ -1633,7 +1633,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in &rows {
                 let want = if value.trim().is_empty() {
                     String::new()
@@ -1711,7 +1711,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, type_name, forced, stored) in &rows {
                 // Upstream: `enableAlphaNumericSorting = Type != typeof(Person)`
                 // — every other type, known to Ferrofin or not, takes the
@@ -1802,7 +1802,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, type_, name, forced_sort_name, sort_name, parent_index_number, index_number) in
                 rows
             {
@@ -1921,7 +1921,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (
                 id,
                 type_,
@@ -2000,7 +2000,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in rows {
                 let Some((previous, want)) = refolded_clean_value(Some(&value), Some(&stored))
                 else {
@@ -2081,7 +2081,7 @@ impl FerrofinItemPersistenceService {
             rows.extend(found.into_iter().map(|row| (kind, row)));
         }
         let now = datetime_to_db(chrono::Utc::now());
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (kind, (id, name, forced)) in &rows {
             let name = name.as_deref().unwrap_or_default();
@@ -2189,7 +2189,7 @@ impl FerrofinItemPersistenceService {
             let is_dir = dir.as_ref().is_some_and(std::fs::Metadata::is_dir);
             dated.push((id, created, modified, is_dir));
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (id, created, modified, is_dir) in &dated {
             let written = sql::query(
@@ -2268,7 +2268,7 @@ impl FerrofinItemPersistenceService {
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated: u64 = 0;
         for rating in ratings {
             let result = match rating.as_deref().filter(|r| !r.is_empty()) {
@@ -2531,7 +2531,7 @@ impl FerrofinItemPersistenceService {
                 == Some(BaseItemKind::Playlist)
         });
         if let Some(playlist) = playlist {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             query.execute(&mut *tx).await.map_err(db_err)?;
             if scan {
                 // `PlaylistResolver`'s playlist is saved with its owner and
@@ -3261,7 +3261,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .unwrap_or(item_id)
             .as_simple()
             .to_string();
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1, "PresentationUniqueKey" = ?2
                WHERE "Id" = ?3"#,
@@ -3415,7 +3415,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 None => None,
             };
             let _edits = self.playlist_entry_edits.lock().await;
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             // `PlaylistResolver` creates `new Playlist { OpenAccess = true }`:
             // `OwnerUserId` is `Guid.Empty` — a user no caller is, so nobody
             // owns it, everybody reads it — and `Shares` is empty. The scan's
@@ -3535,7 +3535,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         key: &str,
     ) -> Result<u64, ServiceError> {
         let stored = guid_to_db(series_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated = sql::query(
             r#"UPDATE "BaseItems" SET "SeriesPresentationUniqueKey" = ?2
                WHERE "SeriesId" = ?1 AND "SeriesPresentationUniqueKey" IS NOT ?2"#,
@@ -3580,7 +3580,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // One transaction so the clear+rewrite is atomic on the single writer
         // connection (same shape as `set_ancestors`).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         write_provider_ids(&mut tx, item_id, ids).await?;
         tx.commit().await.map_err(db_err)
     }
@@ -3589,7 +3589,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         &self,
         items: &[(Uuid, Vec<(String, String)>)],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (item_id, ids) in items {
             write_provider_ids(&mut tx, *item_id, ids).await?;
         }
@@ -3898,7 +3898,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // otherwise the DELETE and INSERTs land on different pool connections and
         // can interleave with a concurrent rebuild, and `INSERT OR IGNORE` makes
         // a duplicate ancestor (or a lost race) a no-op instead of a UNIQUE 500.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
             .bind(&id)
             .execute(&mut *tx)
@@ -3934,7 +3934,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let ids: Vec<String> = item_ids.iter().map(|id| guid_to_db(*id)).collect();
         let ids = serde_json::to_string(&ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
         // One transaction: no reader sees an item between the two halves.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for sql in [REMOVE_STALE_PARENT_ANCESTORS_SQL, ADD_PARENT_ANCESTORS_SQL] {
             sql::query(sql)
                 .bind(&ids)
@@ -4284,7 +4284,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         if ids.is_empty() {
             return Ok(true);
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for &id in ids {
             sql::query(
                 r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL,
@@ -4521,7 +4521,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         version_path: Option<&str>,
     ) -> Result<(), ServiceError> {
         let primary_db = guid_to_db(primary);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"DELETE FROM "LinkedChildren"
                WHERE "ParentId" = ?1 AND "ChildId" = ?2 AND "ChildType" = ?3"#,
@@ -4999,7 +4999,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // Upstream rewrites an updated item's `BaseItemMetadataFields` rows
         // wholesale (`ItemPersistenceService.SaveItems`: delete, then add the
         // current set) — one transaction here, like `replace_provider_ids`.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
             .bind(&id)
             .execute(&mut *tx)
@@ -5026,7 +5026,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         field_ids: &[i32],
     ) -> Result<(), ServiceError> {
         let id = guid_to_db(item_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for field in field_ids {
             sql::query(
                 r#"INSERT OR IGNORE INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#,
@@ -5047,7 +5047,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         let item = guid_to_db(item_id);
         let disc = image_type_to_disc(image.image_type);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Replace any existing rows of this type (an uploaded image supersedes the
         // prior one of the same type).
         sql::query(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 AND "ImageType" = ?2"#)
@@ -6972,7 +6972,7 @@ pub async fn backfill_missing_sort_names(db: &Database) -> Result<usize, Service
         return Ok(0);
     }
 
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for (id, name, forced, type_name, index_number, parent_index_number) in &rows {
         // `Type` and the numbers are selected so the per-kind rules apply
         // to both the derived and the forced key: a `Person` keeps its name
