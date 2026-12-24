@@ -4592,10 +4592,10 @@ const LEGACY_HLS_AUDIO_KEEP_ALIVE: &str = "The job whose playlist's file stem pr
 macro_rules! remote_image_provider_divergences {
     ($($own:expr),* $(,)?) => {
         &[
-            "TheTVDB (series, seasons and episodes) and fanart.tv (movies, trailers, series, \
-             seasons, artists and albums) are listed and asked too: Ferrofin compiles its remote \
-             providers in (CLAUDE.md, Current scope), where stock v12.4 lists them only with \
-             jellyfin-plugin-tvdb and jellyfin-plugin-fanart installed.",
+            "TheTVDB (series, seasons and episodes) and fanart.tv (movies, box sets, music \
+             videos, series, seasons, artists and albums) are listed and asked too: Ferrofin \
+             compiles its remote providers in (CLAUDE.md, Current scope), where stock v12.4 \
+             lists them only with jellyfin-plugin-tvdb and jellyfin-plugin-fanart installed.",
             "TheTVDB's movie and person image providers (TvdbMovieImageProvider, \
              TvdbPersonImageProvider) are not ported, so a movie or a person lists no TheTVDB \
              where the plugin offers its artwork. Fix paths: gl-1405 (movies), gl-1124 \
@@ -4603,8 +4603,6 @@ macro_rules! remote_image_provider_divergences {
             "fanart.tv's provider is named FanArt (in the provider list and each candidate's \
              ProviderName), where every provider of the Fanart plugin is named Fanart. Fix path: \
              gl-1990.",
-            "fanart.tv's movie artwork is offered for movies and trailers, where the plugin's \
-             MovieProvider supports movies, box sets and music videos. Fix path: gl-1991.",
             "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
              listed and asked TheMovieDb first when no image order is saved; Jellyfin registers \
              plugin assemblies first, so with the Fanart plugin it lists Fanart first (seen on \
@@ -10157,21 +10155,21 @@ pub const VERIFIED: &[Verified] = &[
                MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
                fetchers' order, the extractors last; the similarity providers \
                remote first, only the local ones ticked) → ferrofin-model configuration.rs \
-               default_image_options (TypeOptions.DefaultImageOptions)",
-        date: "2026-12-23",
+               default_image_options (TypeOptions.DefaultImageOptions). The image fetchers \
+               and image types of a movie, a box set, a music video, an artist and an album \
+               compared live on 12.4 with Fanart 15.0.0.0 installed",
+        date: "2026-12-24",
         divergences: &[
-            "TheTVDB (series, seasons and episodes), fanart.tv (movies, series and seasons), \
-             Open Subtitles, LrcLib Lyrics and Intro Skipper are listed, and the image types \
-             the first two supply are supported, without a plugin installed: Ferrofin \
-             compiles them in (CLAUDE.md, Current scope), where stock v12.4 lists them only \
-             with their plugins.",
+            "TheTVDB (series, seasons and episodes), fanart.tv (movies, box sets, music videos, \
+             series, seasons, artists and albums), Open Subtitles, LrcLib Lyrics and Intro \
+             Skipper are listed, and the image types the first two supply are supported, \
+             without a plugin installed: Ferrofin compiles them in (CLAUDE.md, Current scope), \
+             where stock v12.4 lists them only with their plugins.",
             "TheTVDB plugin's movie providers and its Missing Episode Fetcher (series) are not \
              ported, so neither is listed where Jellyfin with the plugin lists them. Fix \
              paths: gl-1405 (movies), gl-2254 (missing episodes).",
             "fanart.tv is named FanArt, where the Fanart plugin's providers are named Fanart. \
              Fix path: gl-1990.",
-            "fanart.tv is not listed for box sets, music videos, artists and albums, nor the \
-             image types only it supplies, where the plugin supports them. Fix path: gl-1991.",
             "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
              listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
              Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
@@ -10488,7 +10486,8 @@ pub const VERIFIED: &[Verified] = &[
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
-               installs: MovieProvider, SeriesProvider, SeasonProvider, ArtistProvider and \
+               installs: MovieProvider for a movie, a box set by its TMDb collection id and \
+               a music video, SeriesProvider, SeasonProvider, ArtistProvider and \
                AlbumProvider, their Order 1, 1, 1, 0 and 1; each array's fixed width and \
                height, a series or season thumb added before 2016-01-08 at 500x281, the \
                series leg's season filter, the URL as given and its /bigpreview/ twin as \
@@ -10504,7 +10503,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
@@ -10521,7 +10520,7 @@ pub const VERIFIED: &[Verified] = &[
                GetSupportedImages, RemoteImageSource::supported_images, each list verbatim \
                from the C# provider). Compared at the pinned v12.4 tag, and live on 12.4 \
                with Fanart 15.0.0.0 installed",
-        date: "2026-11-26",
+        date: "2026-12-24",
         divergences: REMOTE_IMAGE_PROVIDERS_DIVERGENCES,
         refs: &[],
     },

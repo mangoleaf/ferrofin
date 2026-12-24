@@ -1654,8 +1654,9 @@ pub async fn build_app_state(
             .with_dynamic_fetchers(wasm_host.provider_names())
             .with_dynamic_image_providers(wasm_host.metadata_providers())
             .with_studios(Arc::clone(&studios_client))
-            // The other "Choose Image" providers: fanart.tv (movies/series/
-            // artists/albums), TheAudioDb (artists/albums) and OMDb's poster
+            // The other "Choose Image" providers: fanart.tv (movies/box sets/
+            // music videos/series/seasons/artists/albums), TheAudioDb
+            // (artists/albums) and OMDb's poster
             // (movies/trailers/episodes; shared API key by default).
             .with_fanart(Arc::clone(&fanart_client))
             .with_audiodb(Arc::clone(&audiodb_client))
