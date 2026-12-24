@@ -211,11 +211,12 @@ Wired and working, with a documented limitation or lighter verification:
   what is not tested, are in [Export to Jellyfin](EXPORT.md).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
-  Ferrofin Settings entry, lists every Ferrofin setting in nine tabs in a pane on the left, with a
+  Ferrofin Settings entry, lists every Ferrofin setting in ten tabs in a pane on the left, with a
   search across them, grouped by tab, and filters for changed settings and read-only ones. Each has
   a readable name with its key, variable, flag and default below, what sets it (`config.toml`,
   the Networking page, environment variable or flag), and, for each one the page may not change,
-  its value with a lock, why and where it is changed instead. Secrets are shown to administrators, marked as secrets. The
+  its value with a lock, why and where it is changed instead. Secrets are shown to administrators, marked as secrets,
+  but for the database password, which only says that it is set. The
   rest are edited there, each on one line with its default shown while unset: Save writes the
   changes of every tab to `config.toml`, a refused value shows the server's message next to it,
   Reset to default removes the key, and Restart now applies them, all but the few that need a full

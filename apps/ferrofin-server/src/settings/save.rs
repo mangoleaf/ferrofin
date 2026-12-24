@@ -277,7 +277,9 @@ fn is_web_url(url: &str) -> bool {
 /// A key already in the file keeps its place, its spelling and the comments
 /// around it, the one at the end of its line included. A removed key's line
 /// goes, the comment at its end with it; the comment lines above it stay, in
-/// front of the next key, or at the end of the file when it was the last.
+/// front of the next key or section, or at the end of the file when it was
+/// the last. `key` is a top-level one: the page may not change a `[database]`
+/// key.
 fn apply(document: &mut DocumentMut, key: &str, value: Option<toml_edit::Value>) -> bool {
     let Some(mut value) = value else {
         return remove(document, key);
@@ -313,24 +315,26 @@ fn remove(document: &mut DocumentMut, key: &str) -> bool {
     if above.trim().is_empty() {
         return true;
     }
-    let next = table
-        .iter_mut()
-        .skip(index)
-        .find(|(_, item)| item.is_value())
-        .map(|(mut next, _)| {
-            let decor = next.leaf_decor_mut();
-            let own = decor
-                .prefix()
-                .and_then(|raw| raw.as_str())
-                .unwrap_or_default();
-            let joined = format!("{above}{own}");
-            decor.set_prefix(joined);
-        });
-    if next.is_none() {
-        let trailing = document.trailing().as_str().unwrap_or_default();
-        let trailing = format!("{above}{trailing}");
-        document.set_trailing(trailing);
+    for (mut next, item) in table.iter_mut().skip(index) {
+        let decor = match item {
+            toml_edit::Item::Value(_) => next.leaf_decor_mut(),
+            // Only a section with a `[header]` line of its own prints what is above it.
+            toml_edit::Item::Table(section) if !section.is_dotted() && !section.is_implicit() => {
+                section.decor_mut()
+            }
+            _ => continue,
+        };
+        let own = decor
+            .prefix()
+            .and_then(|raw| raw.as_str())
+            .unwrap_or_default();
+        let joined = format!("{above}{own}");
+        decor.set_prefix(joined);
+        return true;
     }
+    let trailing = document.trailing().as_str().unwrap_or_default();
+    let trailing = format!("{above}{trailing}");
+    document.set_trailing(trailing);
     true
 }
 
@@ -414,11 +418,15 @@ fn validate(
         config_file: Some(staged.to_path_buf()),
         ..running.cli.clone()
     };
-    Config::load_from(cli, env).map(drop).map_err(|err| {
-        ServiceError::invalid_input(
-            format!("{err:#}").replace(&staged.display().to_string(), &shown.display().to_string()),
-        )
-    })
+    Config::load_from(cli, env)
+        .and_then(Config::startable)
+        .map(drop)
+        .map_err(|err| {
+            ServiceError::invalid_input(
+                format!("{err:#}")
+                    .replace(&staged.display().to_string(), &shown.display().to_string()),
+            )
+        })
 }
 
 /// The new `config.toml`, written beside the file it replaces and removed
