@@ -783,15 +783,20 @@ async fn install_package(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
     let assembly_guid = parse_assembly_guid(query.assembly_guid.as_deref())?;
-    state
-        .plugins
-        .install_package(
-            &name,
-            assembly_guid,
-            query.version.as_deref().filter(|v| !v.is_empty()),
-            query.repository_url.as_deref().filter(|r| !r.is_empty()),
-        )
-        .await?;
+    // Only a cancel stops the install, not a client that hangs up: upstream
+    // passes `InstallPackage` no request token.
+    crate::handlers::run_detached(async move {
+        state
+            .plugins
+            .install_package(
+                &name,
+                assembly_guid,
+                query.version.as_deref().filter(|v| !v.is_empty()),
+                query.repository_url.as_deref().filter(|r| !r.is_empty()),
+            )
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

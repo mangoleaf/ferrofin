@@ -42,6 +42,12 @@ struct RecordingPlugins {
     restart_required: std::sync::atomic::AtomicBool,
     /// The package ids `cancel_installation` was asked to cancel, in order.
     cancelled: Mutex<Vec<Uuid>>,
+    /// Notified once an install of the package `Slow` runs.
+    slow_started: tokio::sync::Notify,
+    /// Lets that install go on.
+    slow_release: tokio::sync::Notify,
+    /// Notified once that install has finished.
+    slow_done: tokio::sync::Notify,
 }
 
 impl RecordingPlugins {
@@ -76,6 +82,23 @@ impl PluginManager for RecordingPlugins {
         let mut all = vec![Self::descriptor()];
         all.extend(self.extra.lock().expect("extra lock").iter().cloned());
         Ok(all)
+    }
+    async fn install_package(
+        &self,
+        name: &str,
+        _assembly_guid: Option<Uuid>,
+        _version: Option<&str>,
+        _repository_url: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        if name != "Slow" {
+            return Err(ServiceError::invalid_input(
+                "runtime plugin installation is not available on this server",
+            ));
+        }
+        self.slow_started.notify_one();
+        self.slow_release.notified().await;
+        self.slow_done.notify_one();
+        Ok(())
     }
     fn cancel_installation(&self, package_id: Uuid) {
         self.cancelled
@@ -843,6 +866,28 @@ async fn packages_are_listed_and_install_rejected() {
         *fake.cancelled.lock().expect("cancelled lock"),
         [Uuid::from_u128(7)]
     );
+}
+
+/// `InstallPackage` passes no request token: a client that hangs up does not
+/// stop the install, only a cancel does (gl-844).
+#[tokio::test]
+async fn an_install_finishes_after_the_client_hangs_up() {
+    let fake = Arc::new(RecordingPlugins::default());
+    let request = tokio::spawn(router(fake.clone()).oneshot(authed(
+        "POST",
+        "/Packages/Installed/Slow",
+        Body::empty(),
+    )));
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, fake.slow_started.notified())
+        .await
+        .expect("the install starts");
+    request.abort();
+    assert!(request.await.is_err_and(|e| e.is_cancelled()));
+    fake.slow_release.notify_one();
+    tokio::time::timeout(limit, fake.slow_done.notified())
+        .await
+        .expect("the install finishes");
 }
 
 #[tokio::test]
