@@ -4537,9 +4537,6 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
      with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
      set, and takes the English one.",
-    "TheAudioDB's artist artwork needs the artist's MusicBrainz id, where \
-     AudioDbArtistImageProvider falls back to its TheAudioDB id (artist.php). Fix path: \
-     gl-497.",
     "TheTVDB's series artwork maps artwork types 22 and 23 through a fixed table (22 a logo, \
      23 clear art, which TheTVDB's own Kodi scraper numbers the other way round; not yet \
      confirmed against /artwork/types), where the plugin maps each by its name through \
@@ -4562,9 +4559,16 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      TVDb id; the plugin's SeasonProvider looks the season's own Tmdb or Tvdb id up, which \
      names no fanart.tv show, so it offers nothing (seen on 12.4 with Fanart 15). Jellyfin \
      bug not ported.",
-    "fanart.tv's documents and TheAudioDB's answers are fetched on every request, where the \
-     Fanart plugin and TheAudioDB's image providers keep each on disk for 2 days, so new \
-     artwork there is offered sooner. Fix path: gl-1987.",
+    "fanart.tv's documents are fetched on every request, where the Fanart plugin keeps each \
+     on disk for 2 days, so new artwork there is offered sooner. Fix path: gl-1987.",
+    "TheAudioDB's answer is kept only when it is a success that parses as an artist or album \
+     answer, and a kept file that does not parse is asked for again; \
+     AudioDbArtistProvider.DownloadArtistInfo keeps any success and \
+     AudioDbAlbumProvider.DownloadInfo any status, and either then fails on that file for 2 \
+     days. Jellyfin bug not ported.",
+    "TheAudioDB's answer to an id that is not only ASCII letters, digits and hyphens is not \
+     kept, so a stored id never names a path outside the cache directory; upstream puts any \
+     id in the path. Jellyfin bug not ported.",
 );
 
 /// How a SyncPlay route's `[Authorize(Policy = …)]` is enforced, for the
@@ -10137,6 +10141,9 @@ pub const VERIFIED: &[Verified] = &[
                audiodb.rs search_artists asks artist.php?i= for a non-blank AudioDbArtist \
                id, else artist-mb.php?i= for artist_mbid, else search.php?s= for a \
                non-blank name, each answer whole and none falling through to the next; \
+               the artist-mb.php answer is read from the copy the metadata and the images \
+               share, kept on disk for 2 days as EnsureArtistInfo keeps it, and the other \
+               two are asked every time, as FetchArtists (compared 2026-12-24); \
                a failed request fails the provider, as EnsureSuccessStatusCode does, and \
                a 404 is no artists, where upstream's throw is logged, the same empty \
                contribution; \
@@ -10146,8 +10153,11 @@ pub const VERIFIED: &[Verified] = &[
                NumberStyles.Integer)",
         date: "2026-11-26",
         divergences: &[
-            "TheAudioDB's answer to a MusicBrainz id is asked for each search; upstream \
-         reads it from the copy GetMetadata keeps on disk for 2 days. Fix path: gl-1987.",
+            "TheAudioDB's answer to a MusicBrainz id is kept only when it is a success that \
+         parses as an artist answer and the id is only ASCII letters, digits and hyphens, \
+         and a kept file that does not parse is asked for again; upstream keeps any success, \
+         puts any id in the path, and fails on such a file for 2 days. Jellyfin bug not \
+         ported.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
          dereferences the null SearchInfo and answers 500.",
             "The 401 (no or bad token) body is Ferrofin's error shape, not upstream's. Fix \
@@ -10354,8 +10364,11 @@ pub const VERIFIED: &[Verified] = &[
                the thumbnail, likes read as int.TryParse reads them, 00 as no language, \
                the album matched by its release or release-group id, the plugin's \
                width-first sort; RatingType Likes), keyed_images (AudioDbArtistImageProvider, \
-               Order 1, and AudioDbAlbumImageProvider, 2, through audiodb.rs: the artist's \
-               thumb, logo, banner and three fanart, the album's thumb and CD art; \
+               Order 1, and AudioDbAlbumImageProvider, 2, through audiodb.rs: the artist by \
+               its MusicBrainz id, else by its AudioDbArtist id, and its thumb, logo, banner \
+               and three fanart, the album's thumb and CD art, each answer kept on disk for 2 \
+               days as EnsureArtistInfo, EnsureArtistInfoByAudioDbId and EnsureInfo keep it, \
+               compared 2026-12-24; \
                OmdbImageProvider, 90, the Imdb id's Poster, N/A as none; \
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \

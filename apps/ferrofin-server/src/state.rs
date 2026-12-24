@@ -880,11 +880,15 @@ pub async fn build_app_state(
         ferrofin_health::RELEASE_VERSION,
     ));
     // TheAudioDb — artist bio/genre + artist/album artwork by MusicBrainz id
-    // (built-in free key). Shared by the scan and the "Choose Image" methods.
-    let audiodb_client = Arc::new(match endpoints.audiodb.as_deref() {
+    // (built-in free key). Shared by the scan, the "Choose Image" methods and
+    // Identify. Its answers by id are kept for two days under
+    // `{cache}/audiodb-artist` and `{cache}/audiodb-album`, as Jellyfin keeps
+    // them.
+    let audiodb_client = match endpoints.audiodb.as_deref() {
         Some(base) => ferrofin_providers::AudioDbClient::with_base_url(base),
         None => ferrofin_providers::AudioDbClient::new(),
-    });
+    };
+    let audiodb_client = Arc::new(audiodb_client.with_cache_dir(cache_root.clone()));
     // fanart.tv — logos/clear-art/disc/banners keyed off the Tmdb/Imdb/Tvdb/
     // MusicBrainz ids. Built-in key works keyless; FERROFIN_FANART_KEY adds a
     // personal client_key. Shared by the scan and the "Choose Image" methods.
