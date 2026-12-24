@@ -400,9 +400,9 @@ const EXTERNAL_IDS: &[ExternalIdDescriptor] = {
         },
         // jellyfin-plugin-tvdb Providers/ExternalId/TvdbSeriesExternalId — the
         // ONE id field Ferrofin adds beyond v12.4's lineup, and the only TVDB
-        // id anything here can actually consume: `resolve_tmdb_id` resolves a
-        // series through TMDB's `/find?external_source=tvdb_id`
-        // (provider_manager.rs, gated on `TmdbKind::Series`) and fanart.tv looks
+        // id anything here can actually consume: a scan and Identify resolve a
+        // series through TMDB's `/find?external_source=tvdb_id`, the TheTVDB
+        // providers look the series up by it, and fanart.tv looks
         // its series artwork up by TVDB id. A `Season`/`Episode`/`Movie`/`Person`
         // field was offered here too and NOTHING read it — the TVDB client has
         // no movie lookup, the scan derives an episode from the series' TVDB id
@@ -820,10 +820,10 @@ mod tests {
         assert!(keys.contains(&"Tmdb".to_owned()));
         assert!(keys.contains(&"TmdbCollection".to_owned()));
         assert!(!keys.contains(&"ISBN".to_owned()));
-        // A movie offers NO TVDB field: nothing in Ferrofin can consume a
-        // per-movie TVDB id (the client has no movie lookup, and
-        // `resolve_tmdb_id`'s tvdb branch is gated on `TmdbKind::Series`), and
-        // v12.4 has no `Tvdb` IExternalId at all.
+        // A movie offers NO TVDB field: no scan or refresh consumes a per-movie
+        // TVDB id (the client has no movie lookup, and the scan asks TMDB's
+        // `/find` for one only for a series), and v12.4 has no `Tvdb`
+        // IExternalId at all.
         assert!(!keys.contains(&"Tvdb".to_owned()));
 
         let book = external_id_infos(BaseItemKind::Book);
