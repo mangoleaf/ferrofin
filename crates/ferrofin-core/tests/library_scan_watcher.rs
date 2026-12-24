@@ -1869,7 +1869,7 @@ async fn insert_row(
     )
     .bind(id)
     .bind(type_)
-    .bind(i64::from(is_virtual))
+    .bind(is_virtual)
     .bind(parent)
     .bind(owner)
     .bind(owner.map(|_| 1_i64))
