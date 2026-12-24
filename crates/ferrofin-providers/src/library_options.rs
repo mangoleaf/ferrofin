@@ -633,6 +633,16 @@ fn local_providers() -> Vec<Provider> {
         compiled: true,
         images: NO_IMAGES,
     });
+    // Before the EPUB row: `ComicImageProvider` and `EpubImageProvider` declare no
+    // `IHasOrder`, so they are listed as Jellyfin registers them.
+    providers.push(Provider {
+        name: fetcher_names::COMIC_COVERS,
+        caps: &[Cap::ImageFetcher],
+        types: &["Book"],
+        default_enabled: true,
+        compiled: true,
+        images: Some(book_cover_images),
+    });
     providers.extend(
         [
             fetcher_names::COMIC,
@@ -659,14 +669,6 @@ fn local_providers() -> Vec<Provider> {
             },
         }),
     );
-    providers.push(Provider {
-        name: fetcher_names::COMIC_COVERS,
-        caps: &[Cap::ImageFetcher],
-        types: &["Book"],
-        default_enabled: true,
-        compiled: true,
-        images: Some(book_cover_images),
-    });
     providers
 }
 
@@ -1094,6 +1096,15 @@ pub fn library_options_info(
             .map(|p| p.info_for(cap, "", defaults))
             .collect()
     };
+    // Only a book has more than one reader. Its server-wide
+    // `LocalMetadataReaderOrder` orders them (`GetPluginSummary` →
+    // `GetMetadataProvidersInternal`): jellyfin-web saves the order it is shown
+    // as a new library's own.
+    let mut metadata_readers = flat(Cap::LocalMetadata);
+    let book = global_metadata_options(global, "Book");
+    metadata_readers.sort_by_key(|reader| {
+        local_metadata_reader_rank(None, book, reader.name.as_deref().unwrap_or_default())
+    });
     let type_options = item_types
         .iter()
         .map(|type_name| {
@@ -1167,7 +1178,7 @@ pub fn library_options_info(
 
     LibraryOptionsResultDto {
         metadata_savers: flat(Cap::MetadataSaver),
-        metadata_readers: flat(Cap::LocalMetadata),
+        metadata_readers,
         subtitle_fetchers: flat(Cap::Subtitle),
         lyric_fetchers: flat(Cap::Lyric),
         media_segment_providers: flat(Cap::MediaSegment),
@@ -1714,6 +1725,40 @@ mod tests {
         );
         assert_eq!(music.metadata_readers.len(), 1);
         assert_eq!(music.metadata_readers[0].name.as_deref(), Some("Nfo"));
+    }
+
+    /// A books library's readers come in the server-wide
+    /// `LocalMetadataReaderOrder`, the ones it does not name last, and its cover
+    /// extractors in Jellyfin's registration order.
+    #[test]
+    fn book_readers_and_cover_extractors_are_listed_in_jellyfins_order() {
+        let global = [ferrofin_model::configuration::MetadataOptions {
+            item_type: Some("Book".to_owned()),
+            local_metadata_reader_order: vec![
+                "Open Packaging Format".to_owned(),
+                "EPUB Metadata".to_owned(),
+            ],
+            ..Default::default()
+        }];
+        let options = library_options_info(
+            &["Book".to_owned(), "AudioBook".to_owned()],
+            true,
+            &[],
+            &global,
+        );
+        let names = |list: &[ferrofin_model::configuration::LibraryOptionInfoDto]| {
+            list.iter()
+                .filter_map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&options.metadata_readers),
+            ["Open Packaging Format", "EPUB Metadata", "Comic Provider"]
+        );
+        assert_eq!(
+            names(&options.type_options[0].image_fetchers),
+            ["Comic Book Archive Cover Extractor", "EPUB Metadata"]
+        );
     }
 
     #[test]
