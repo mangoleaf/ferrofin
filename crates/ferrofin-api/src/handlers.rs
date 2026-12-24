@@ -3288,7 +3288,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    reader skip. An item the provider manager refreshes (a box set, a playlist, \
                    a person, genre or studio, a virtual season or episode): ferrofin-providers \
                    provider_manager.rs \
-                   refresh_item (the chosen ids stored first, RemoveImages under \
+                   refresh_item (metadata_sources and fetch_remote_metadata run the built-in \
+                   and the plugins' sources by the scan's own provider_order and fold, \
+                   remote_fold.rs, a named plugin only for the kinds it declares, as \
+                   IRemoteMetadataProvider is typed by the item's, and one without \
+                   provider-info only for a box set, person, season or episode; an item in no library \
+                   takes the server-wide MetadataOptions, as GetLibraryOptions gives it a new \
+                   LibraryOptions; the chosen ids stored first, RemoveImages under \
                    RemoveOldMetadata with ReplaceAllImages by local_images/merge.rs \
                    remove_images over the item's metadata folders and, when \
                    image_save.rs ImageFileSaver::beside_art says its art is saved beside it \
@@ -3388,12 +3394,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ApplySearchResult, \
                    GetProviders, RefreshWithProviders, \
                    GetNonLocalImageProviders, ProviderManager.RefreshItem, \
-                   GetMetadataProvidersInternal and GetImageProvidersInternal, and \
+                   GetMetadataProvidersInternal and GetImageProvidersInternal, \
+                   LibraryManager.GetLibraryOptions, \
+                   BaseItemManager.IsMetadataFetcherEnabled, and \
                    ItemImageProvider.RemoveImages and RefreshImages at the pinned v12.4 tag. What TheMovieDb's \
                    movie, series, season and episode providers answer is the \
                    metadata-providers row's; what the other providers answer (gl-1815) and how \
                    the answers merge field by field (gl-1813) are not part of this row.",
-        date: "2026-11-26",
+        date: "2026-12-24",
         divergences: &[
             "A full refresh that changes nothing saves a row with a generated Primary for its \
              DateLastRefreshed stamp before the closing pass draws it, so a draw that then \
@@ -3414,8 +3422,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              again at the scan after (refresh_plan.rs probe_changed, RefreshReason::Timestamp); upstream's \
              ProbeProvider.HasChanged has no such arm, as its probe always stored the value. \
              Owner decision 2026-11-28 (gl-2040).",
-            "An item the provider manager refreshes (a box set, person, genre, studio, or \
-             virtual season or episode) asks no plugin metadata source. Fix path: gl-1773.",
+            "The scan asks a named plugin about every kind its library does not turn it off \
+             for, not only the kinds it declares; upstream's providers are typed by kind. Fix \
+             path: gl-2273.",
             "An item the provider manager refreshes runs no local image provider \
              (ValidateImages), except for a virtual season, whose refresh registers new \
              files but does not count a stored image whose file is gone (the save drops \

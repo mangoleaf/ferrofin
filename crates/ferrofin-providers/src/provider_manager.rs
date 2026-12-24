@@ -116,10 +116,12 @@ use crate::image_download::ImageFetchError;
 use crate::library_options::{
     channel_fetcher_override, fetcher_names, image_fetcher_enabled, metadata_fetcher_enabled,
 };
+use crate::metadata_merge::MetadataResult;
 use crate::refresh_plan::{
     FileFacts, ImageFetch, ItemRefreshPlan, LocalMetadataFile, LocalMetadataFormat, PassOutcome,
     ProbeKind, RefreshRequest, StoredState, decide_save, plan_item_refresh,
 };
+use crate::remote_fold::{RemoteAnswer, RemoteFold, ask_dynamic, dynamic_sources, provider_order};
 use crate::tmdb::{TmdbClient, TmdbDetails, TmdbImage, TmdbKind};
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
 
@@ -1291,8 +1293,10 @@ pub struct LocalProviderManager {
     /// Runtime-registered named metadata providers (WASM plugins) as
     /// (name, supported kinds), surfaced in library options.
     dynamic_fetchers: Vec<(String, Vec<String>)>,
-    /// Named plugin implementations used by automatic path-less image refresh.
-    dynamic_image_providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
+    /// The plugins' (Tier-1b WASM) metadata and artwork sources, which the
+    /// refresh of an item without a file asks as the scan asks them of one
+    /// with a file.
+    dynamic_providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
     remote_search_providers: Vec<Arc<dyn RemoteSearchProvider>>,
     /// The item-image store (rows) + the item-art root (`{metadata}/library`)
     /// uploaded images are written to. Present enables the
@@ -1513,10 +1517,7 @@ impl std::fmt::Debug for LocalProviderManager {
             .field("has_generated_images", &self.generated_images.is_some())
             .field("has_localization", &self.localization.is_some())
             .field("dynamic_fetchers", &self.dynamic_fetchers.len())
-            .field(
-                "dynamic_image_providers",
-                &self.dynamic_image_providers.len(),
-            )
+            .field("dynamic_providers", &self.dynamic_providers.len())
             .field("kind_by_type_name", &self.kind_by_type_name.len())
             .field("has_metadata_options", &self.metadata_options.is_some())
             .field(
@@ -1574,14 +1575,14 @@ impl LocalProviderManager {
         self
     }
 
-    /// Attaches named plugin image implementations to automatic item refresh.
-    /// These dynamic providers do not appear in the remote-image chooser.
+    /// Attaches the plugins' metadata and artwork sources to the refresh of an
+    /// item without a file. They do not appear in the remote-image chooser.
     #[must_use]
-    pub fn with_dynamic_image_providers(
+    pub fn with_dynamic_providers(
         mut self,
         providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
     ) -> Self {
-        self.dynamic_image_providers = providers;
+        self.dynamic_providers = providers;
         self
     }
 
@@ -1603,7 +1604,7 @@ impl LocalProviderManager {
             image_processor: None,
             external_id_infos,
             dynamic_fetchers: Vec::new(),
-            dynamic_image_providers: Vec::new(),
+            dynamic_providers: Vec::new(),
             remote_search_providers: Vec::new(),
             image_store: None,
             metadata_dir: None,
@@ -1997,11 +1998,10 @@ impl LocalProviderManager {
     ///   mode is not `FullRefresh`, then `IsImageFetcherEnabled`.
     ///
     /// The metadata half runs when any of the item's remote metadata
-    /// providers this manager drives ([`metadata_fetchers`]) is enabled; each
-    /// one is gated again by its own checkbox when it runs. Images likewise
-    /// run when any registered image provider is enabled.
+    /// providers is enabled ([`metadata_sources`]), and then runs the enabled
+    /// ones. Images likewise run when any registered image provider is enabled.
     ///
-    /// [`metadata_fetchers`]: Self::metadata_fetchers
+    /// [`metadata_sources`]: Self::metadata_sources
     async fn gated_options(
         &self,
         entity: &BaseItemEntity,
@@ -2012,11 +2012,9 @@ impl LocalProviderManager {
         let global = self.global_metadata_options_for(kind);
         let channel = channel_gate(entity);
         let metadata_allowed = !entity.is_locked
-            && self.metadata_fetchers(kind).iter().any(|name| {
-                channel.unwrap_or_else(|| {
-                    metadata_fetcher_enabled(library.as_ref(), global.as_ref(), kind, name)
-                })
-            });
+            && !self
+                .metadata_sources(entity, library.as_ref(), None)
+                .is_empty();
         let image_enabled = |name: &str| {
             channel.unwrap_or_else(|| {
                 image_fetcher_enabled(library.as_ref(), global.as_ref(), kind, name)
@@ -2031,7 +2029,7 @@ impl LocalProviderManager {
                     .image_sources_for(entity)
                     .iter()
                     .any(|source| image_enabled(source.name()))
-                    || self.dynamic_image_providers.iter().any(|provider| {
+                    || self.dynamic_providers.iter().any(|provider| {
                         provider.library_gated() && image_enabled(provider.name())
                     }));
         MetadataRefreshOptions {
@@ -2056,8 +2054,69 @@ impl LocalProviderManager {
         }
     }
 
-    /// The remote metadata providers this manager's refresh runs for `kind`,
-    /// in registration order ([`BUILT_IN_METADATA_FETCHERS`]): TheMovieDb's,
+    /// The remote metadata providers `row`'s refresh runs, in the order
+    /// upstream runs them (`GetMetadataProvidersInternal`): the enabled ones, by
+    /// the rule the library scan orders its providers by ([`provider_order`]),
+    /// `prefer` — an Identify result's provider — first. None for an extra
+    /// (`CanRefreshMetadata`) or a channel's item ([`channel_gate`]).
+    ///
+    /// The plugins' (Tier-1b WASM) metadata sources are among them as in the
+    /// scan ([`dynamic_sources`]), and a named one only for a kind it declares:
+    /// Jellyfin's providers are typed by the kind they serve
+    /// (`IRemoteMetadataProvider<TItemType, TIdType>`). A library's saved
+    /// checkboxes say so by themselves, as the dashboard lists a plugin only
+    /// under its kinds; an item in no library, or in one that saved nothing for
+    /// its kind, has no checkbox to go by. One without a name has no kinds and no
+    /// checkbox anywhere: it is asked about the kinds the built-in providers
+    /// answer for, not about a user's playlists and views.
+    fn metadata_sources(
+        &self,
+        row: &BaseItemEntity,
+        library: Option<&ferrofin_model::configuration::LibraryOptions>,
+        prefer: Option<&str>,
+    ) -> Vec<MetadataSource> {
+        use crate::library_options::{default_metadata_order, metadata_fetcher_rank};
+        let channel = channel_gate(row);
+        if row.extra_type.is_some() || channel == Some(false) {
+            return Vec::new();
+        }
+        let kind = short_kind(row);
+        let global = self.global_metadata_options_for(kind);
+        let enabled = |name: &str| {
+            channel
+                .unwrap_or_else(|| metadata_fetcher_enabled(library, global.as_ref(), kind, name))
+        };
+        let declared = |name: &str| {
+            self.dynamic_fetchers
+                .iter()
+                .any(|(fetcher, kinds)| fetcher == name && kinds.iter().any(|k| k == kind))
+        };
+        let mut candidates: Vec<(MetadataSource, Option<&str>, i32)> =
+            dynamic_sources(&self.dynamic_providers, |name| {
+                declared(name) && enabled(name)
+            })
+            .into_iter()
+            .filter(|(_, name, _)| {
+                name.is_some() || matches!(kind, "BoxSet" | "Person" | "Season" | "Episode")
+            })
+            .map(|(index, name, order)| (MetadataSource::Dynamic(index), name, order))
+            .collect();
+        candidates.extend(
+            self.metadata_fetchers(kind)
+                .into_iter()
+                .filter(|name| enabled(name))
+                .map(|name| {
+                    let order = default_metadata_order(name, kind);
+                    (MetadataSource::BuiltIn(name), Some(name), order)
+                }),
+        );
+        provider_order(&candidates, prefer, |name| {
+            metadata_fetcher_rank(library, global.as_ref(), kind, name)
+        })
+    }
+
+    /// The built-in remote metadata providers this manager's refresh runs for
+    /// `kind`, in registration order ([`BUILT_IN_METADATA_FETCHERS`]): TheMovieDb's,
     /// and for a season or an episode the TVDB plugin's providers too when
     /// its client is wired — first, as a plugin registers before the server's
     /// providers in Jellyfin — and for an episode OMDb's `OmdbEpisodeProvider`
@@ -2083,7 +2142,7 @@ impl LocalProviderManager {
     /// Resolves what a refresh should fetch for `entity`: a box set or a
     /// person searches TMDB by its own name; seasons/episodes hop to their
     /// parent series, whose stored ids name it, and their numbers select
-    /// within it. Every other kind has no provider here — `None`.
+    /// within it. Every other kind has no built-in provider here — `None`.
     async fn resolve_refresh_target(
         &self,
         items: &Arc<dyn ItemRepository>,
@@ -2385,20 +2444,17 @@ impl LocalProviderManager {
         }
     }
 
-    /// The box-set arm of the single-item refresh — port of
-    /// `TmdbBoxSetProvider`: the collection a
-    /// `Tmdb` id pins (on the box set, or on the chosen Identify result),
-    /// else the top hit of a collection search by the box set's name, parsed
-    /// and cleaned as `GetMetadata` does (`TmdbBoxSetProvider.cs:105-108`), as
-    /// a provider result — its name and overview, and its id. Its artwork is
-    /// `refresh_ordered_images`' (`TmdbBoxSetImageProvider`).
-    async fn fetch_box_set(
+    /// `TmdbBoxSetProvider`'s answer: the collection `collection_id` names (the
+    /// lookup's `Tmdb` id), else the top hit of a collection search by the box
+    /// set's name, parsed and cleaned as `GetMetadata` does
+    /// (`TmdbBoxSetProvider.cs:105-108`): its name and overview, and its id. Its
+    /// artwork is `refresh_ordered_images`' (`TmdbBoxSetImageProvider`).
+    async fn tmdb_box_set(
         tmdb: &TmdbClient,
         name: &str,
         collection_id: Option<i64>,
-        fetch: Fetch,
         language: Option<&str>,
-    ) -> Option<Fetched> {
+    ) -> Option<MetadataResult> {
         let collection_id = if let Some(id) = collection_id {
             id
         } else {
@@ -2410,40 +2466,36 @@ impl LocalProviderManager {
                 .tmdb_id
         };
         let collection = tmdb.collection(collection_id, language).await?;
-        let mut fetched = Fetched::default();
-        if fetch.metadata {
-            fetched.item = Some(BaseItemEntity {
+        Some(MetadataResult {
+            provider_ids: vec![("Tmdb".to_owned(), collection_id.to_string())],
+            ..MetadataResult::of(BaseItemEntity {
                 name: Some(collection.name),
                 overview: collection.overview,
                 ..BaseItemEntity::default()
-            });
-            fetched.provider_ids = vec![("Tmdb".to_owned(), collection_id.to_string())];
-        }
-        Some(fetched)
+            })
+        })
     }
 
-    /// The person arm — port of `TmdbPersonProvider`: the person's TMDB id
-    /// (stored or chosen, else the first name-search hit), and its biography,
-    /// birth and death dates and birthplace under the looked-up `name`. Its
-    /// profile image is `refresh_ordered_images`' (`TmdbPersonImageProvider`),
-    /// which reads the same `/person` response ([`TmdbClient::person_images`]).
-    async fn fetch_person(
+    /// `TmdbPersonProvider`'s answer: the person's TMDB id (the lookup's, else
+    /// the first name-search hit), and its biography, birth and death dates and
+    /// birthplace under the looked-up `name`. Its profile image is
+    /// `refresh_ordered_images`' (`TmdbPersonImageProvider`), which reads the
+    /// same `/person` response ([`TmdbClient::person_images`]).
+    async fn tmdb_person(
         tmdb: &TmdbClient,
         name: &str,
         tmdb_id: Option<i64>,
-        fetch: Fetch,
         language: Option<&str>,
-    ) -> Option<Fetched> {
+    ) -> Option<MetadataResult> {
         let tmdb_id = if let Some(id) = tmdb_id {
             id
         } else {
             tmdb.search_person(name).await.into_iter().next()?.tmdb_id
         };
-        let mut fetched = Fetched::default();
-        if fetch.metadata
-            && let Some(details) = tmdb.person_details_for_language(tmdb_id, language).await
-        {
-            fetched.item = Some(BaseItemEntity {
+        let details = tmdb.person_details_for_language(tmdb_id, language).await?;
+        Some(MetadataResult {
+            provider_ids: vec![("Tmdb".to_owned(), tmdb_id.to_string())],
+            ..MetadataResult::of(BaseItemEntity {
                 // `Name = info.Name`: the name it was looked up by.
                 name: Some(name.to_owned()),
                 overview: details.biography,
@@ -2451,117 +2503,157 @@ impl LocalProviderManager {
                 premiere_date: details.birthday.as_deref().and_then(parse_ymd),
                 end_date: details.deathday.as_deref().and_then(parse_ymd),
                 ..BaseItemEntity::default()
-            });
-            fetched.provider_ids = vec![("Tmdb".to_owned(), tmdb_id.to_string())];
-        }
-        Some(fetched)
+            })
+        })
     }
 
-    /// The season arm — every season provider of the library, in its
-    /// fetcher order (`ExecuteRemoteProviders`, `MetadataService.cs:
-    /// 955-1025`): `TmdbSeasonProvider` and the TVDB plugin's
-    /// `TvdbSeasonProvider`, each answer folded into `temp` by `MergeData(
-    /// result, temp, [], false, false)` (`:1003`), mapped as the scan maps
-    /// them ([`crate::season`]).
+    /// Every enabled remote metadata provider of an item with no file of its
+    /// own, one after the other in the library's order
+    /// ([`metadata_sources`](Self::metadata_sources)), each answer folded into
+    /// `temp` as the library scan folds it ([`RemoteFold`], the port of
+    /// `ExecuteRemoteProviders`): the first answer wins a field, a later one
+    /// fills what is still empty, and the ids an answer brings join the lookup
+    /// the next provider resolves by.
     ///
-    /// Both providers resolve by the SERIES' ids (`SeasonInfo.
-    /// SeriesProviderIds`): the series row's, or — identifying — the chosen
-    /// result's (`ApplySearchResult`, `:272-293`). TheMovieDb's needs the
-    /// series' `Tmdb` id and never searches (`TmdbSeasonProvider.cs:49-56`).
-    /// TheTVDB's needs the series' `Tvdb` id when the season has none of
-    /// its own (below).
-    /// Neither provider declares an `IHasOrder`, so the library's saved
-    /// order ranks them and registration — TheTVDB first, a plugin in
-    /// Jellyfin, whose plugins register before the server's providers
-    /// ([`BUILT_IN_METADATA_FETCHERS`]) — breaks a tie;
-    /// identifying runs the chosen result's provider first (`:876-882`).
-    /// Neither names a `ResultLanguage` here, so the fold's language
-    /// fallback (`:977-999`) never applies to a season: its request carries
-    /// the resolved metadata language. The lookup's own ids are the
-    /// season's, with the ids each answer gathers added (`MergeNewData`,
-    /// `:1004`), and TheTVDB looks the season up by its `Tvdb` id among them
-    /// first, through its series only without one (plugin `v24`, see
-    /// [`crate::season::tvdb_season`]).
+    /// A plugin's metadata source is told what the scan tells it of an item with
+    /// a file: its id, kind, name, year and path, and the ids known at its turn.
+    async fn fetch_remote_metadata(&self, item_id: Uuid, lookup: MetadataLookup<'_>) -> Fetched {
+        let row = lookup.row;
+        let mut sources = self.metadata_sources(row, lookup.library, lookup.prefer);
+        if lookup.target.is_none() {
+            sources.retain(|source| matches!(source, MetadataSource::Dynamic(_)));
+        }
+        if sources.is_empty() {
+            return Fetched::default();
+        }
+        let language = self.preferred_metadata_language(row).await;
+        // A plugin is not told a country, so without a built-in provider to ask
+        // none is read.
+        let country = match lookup.target {
+            Some(_) => self.preferred_metadata_country_code(row).await,
+            None => String::new(),
+        };
+        let mut fold = RemoteFold::new(lookup.own_ids, &language);
+        let mut temp = RemoteAnswer::for_row(row, None).item;
+        for source in sources {
+            let answer = match source {
+                MetadataSource::BuiltIn(name) => {
+                    self.built_in_answer(name, &lookup, &fold.lookup, (&language, &country))
+                        .await
+                }
+                MetadataSource::Dynamic(index) => {
+                    let request = ferrofin_traits::providers::DynamicMetadataLookup {
+                        item_id,
+                        kind: short_kind(row).to_owned(),
+                        name: lookup
+                            .chosen_name
+                            .or(row.name.as_deref())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        production_year: lookup.year,
+                        path: row.path.clone(),
+                        provider_ids: fold.lookup.clone(),
+                    };
+                    ask_dynamic(self.dynamic_providers[index].as_ref(), &request, row).await
+                }
+            };
+            if let Some(answer) = answer {
+                fold.take(&mut temp, answer);
+            }
+        }
+        Fetched {
+            item: fold.result.answered.then_some(temp),
+            provider_ids: fold.result.provider_ids,
+            credits: fold.result.credits,
+        }
+    }
+
+    /// Built-in provider `name`'s answer for the item `lookup` names, by `ids`,
+    /// the lookup's own ids and those the answers before it brought.
     ///
-    /// [`BUILT_IN_METADATA_FETCHERS`]: crate::library_options::BUILT_IN_METADATA_FETCHERS
-    async fn fetch_season_providers(&self, season: SeasonRefresh<'_>) -> Fetched {
-        use crate::library_options::metadata_fetcher_rank;
-        use crate::metadata_merge::{MetadataResult, merge_data, merge_provider_ids};
-        let SeasonRefresh {
-            row,
-            series_ids,
-            own_ids,
-            season_number,
-            library,
-            prefer,
-            fetch,
-        } = season;
-        let global = self.global_metadata_options_for("Season");
-        let enabled =
-            |name: &str| metadata_fetcher_enabled(library, global.as_ref(), "Season", name);
-        let id_of = |key: &str| {
-            provider_id_of_pairs(series_ids, key)
+    /// - A box set or a person: TheMovieDb, by its `Tmdb` id, else its name.
+    /// - A season or an episode resolves by ids, never by a name: TheMovieDb by
+    ///   the series' `Tmdb` id (`TmdbSeasonProvider.cs:49-56`,
+    ///   `TmdbEpisodeProvider.cs:92-97`), OMDb by the series' `Imdb` id and the
+    ///   episode's own, TheTVDB by the item's own `Tvdb` id when `ids` has one
+    ///   (plugin `v24`), else by the series' `Tvdb` id in the series' display
+    ///   order. A missing episode (no path) gets no answer from TheMovieDb or
+    ///   OMDb ([`answers_for_episode`]).
+    ///
+    /// Only OMDb claims an answer language: the others were asked in the item's.
+    async fn built_in_answer(
+        &self,
+        name: &str,
+        lookup: &MetadataLookup<'_>,
+        ids: &[(String, String)],
+        (language, country): (&str, &str),
+    ) -> Option<RemoteAnswer> {
+        let row = lookup.row;
+        let tmdb_language = crate::tmdb::normalize_language(Some(language), Some(country));
+        let tmdb_language = tmdb_language.as_deref();
+        let own_tmdb = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id);
+        let series_id = |key: &str| {
+            provider_id_of_pairs(lookup.series_ids, key)
                 .and_then(parse_numeric_provider_id)
                 .filter(|id| *id > 0)
         };
-        let tmdb = self.tmdb.as_ref().zip(id_of("Tmdb"));
-        let mut sources: Vec<&'static str> = self
-            .metadata_fetchers("Season")
-            .into_iter()
-            .filter(|name| fetch.metadata && enabled(name))
-            .collect();
-        sources.sort_by_key(|name| metadata_fetcher_rank(library, global.as_ref(), "Season", name));
-        if let Some(prefer) = prefer {
-            sources.sort_by_key(|name| !name.eq_ignore_ascii_case(prefer));
-        }
-        let language = crate::tmdb::normalize_language(
-            Some(&self.preferred_metadata_language(row).await),
-            Some(&self.preferred_metadata_country_code(row).await),
-        );
-        let details = match tmdb {
-            Some((client, id)) if sources.contains(&fetcher_names::TMDB) => {
-                client
-                    .season_details_for_language(id, season_number, language.as_deref())
-                    .await
+        let result = match lookup.target.as_ref()? {
+            RefreshTarget::BoxSet { name } => {
+                let name = lookup.chosen_name.unwrap_or(name);
+                Self::tmdb_box_set(self.tmdb.as_ref()?, name, own_tmdb, tmdb_language).await?
             }
-            _ => None,
-        };
-        let mut lookup: Vec<(String, String)> = own_ids.to_vec();
-        let mut fetched = Fetched::default();
-        let mut temp = MetadataResult::of(BaseItemEntity::default());
-        let mut answered = false;
-        for name in sources {
-            let answer = if name == fetcher_names::TMDB {
-                match (&details, self.tmdb.as_ref()) {
-                    (Some(details), Some(client)) => Some(crate::season::tmdb_answer(
-                        details,
-                        season_number,
-                        client.import_season_name().await,
-                    )),
-                    _ => None,
+            RefreshTarget::Person { name } => {
+                let name = lookup.chosen_name.unwrap_or(name);
+                Self::tmdb_person(self.tmdb.as_ref()?, name, own_tmdb, tmdb_language).await?
+            }
+            &RefreshTarget::Season { season_number, .. } if name == fetcher_names::TMDB => {
+                let (client, series) = self.tmdb.as_ref().zip(series_id("Tmdb"))?;
+                let details = client
+                    .season_details_for_language(series, season_number, tmdb_language)
+                    .await?;
+                crate::season::tmdb_answer(
+                    &details,
+                    season_number,
+                    client.import_season_name().await,
+                )
+            }
+            &RefreshTarget::Season { season_number, .. } => {
+                self.tvdb_season(row, (ids, series_id("Tvdb")), season_number)
+                    .await?
+            }
+            &RefreshTarget::Episode {
+                season_number,
+                episode_number,
+                ..
+            } => {
+                if !answers_for_episode(row, name) {
+                    return None;
                 }
-            } else {
-                self.tvdb_season(row, (&lookup, id_of("Tvdb")), season_number)
+                let numbers = (season_number, episode_number);
+                let answer = if name == fetcher_names::TMDB {
+                    self.tmdb_episode(
+                        (row, series_id("Tmdb")),
+                        season_number,
+                        (episode_number, crate::episode::lookup_range_end(row)),
+                        tmdb_language,
+                    )
                     .await
-            };
-            let Some(answer) = answer else { continue };
-            merge_data(
-                &MetadataResult::of(answer.item),
-                &mut temp,
-                &[],
-                false,
-                false,
-            );
-            temp.provider_ids = merge_provider_ids(&answer.provider_ids, &temp.provider_ids, false);
-            lookup = merge_provider_ids(&temp.provider_ids, &lookup, false);
-            fetched.credits.push(answer.people);
-            answered = true;
-        }
-        if answered {
-            fetched.item = Some(temp.item);
-            fetched.provider_ids = temp.provider_ids;
-        }
-        fetched
+                } else if name == fetcher_names::OMDB {
+                    self.omdb_episode(
+                        provider_id_of_pairs(lookup.series_ids, "Imdb"),
+                        provider_id_of_pairs(ids, "Imdb"),
+                        numbers,
+                        (language, country),
+                    )
+                    .await
+                } else {
+                    self.tvdb_episode(row, (ids, series_id("Tvdb")), numbers, language)
+                        .await
+                }?;
+                return Some(RemoteAnswer::of_result(row, answer.result, answer.language));
+            }
+        };
+        Some(RemoteAnswer::of_result(row, result, None))
     }
 
     /// `TvdbSeasonProvider`'s answer for a path-less season (plugin `v24`):
@@ -2573,7 +2665,7 @@ impl LocalProviderManager {
         row: &BaseItemEntity,
         (ids, series_tvdb_id): (&[(String, String)], Option<i64>),
         season_number: i32,
-    ) -> Option<crate::metadata_merge::MetadataResult> {
+    ) -> Option<MetadataResult> {
         let client = self.tvdb.as_ref()?;
         let own_id = crate::tvdb::own_tvdb_id(ids)?;
         if own_id == 0 && series_tvdb_id.is_none() {
@@ -2604,129 +2696,6 @@ impl LocalProviderManager {
         self.localization.as_ref().map_or_else(Vec::new, |l| {
             crate::tvdb::three_letter_language_names(&l.get_cultures(), language)
         })
-    }
-
-    /// Every episode provider for an episode with no file of its own —
-    /// `TmdbEpisodeProvider`, `OmdbEpisodeProvider` and the TVDB plugin's
-    /// `TvdbEpisodeProvider`, those the library has enabled, in its provider
-    /// order — as `ExecuteRemoteProviders` folds them
-    /// (`MetadataService.cs:955-1025`).
-    ///
-    /// A missing episode (no path) gets no answer from TheMovieDb or OMDb, so
-    /// only TheTVDB is asked ([`answers_for_episode`]); one with a remote path,
-    /// or a path outside every library, is asked of all three.
-    ///
-    /// Each provider resolves by ids, never by its name: TheMovieDb by the
-    /// series' `Tmdb` id (`TmdbEpisodeProvider.cs:92-97`, no search), OMDb by
-    /// its `Imdb` id and the episode's own, TheTVDB by the episode's own `Tvdb`
-    /// id when the lookup has one (plugin `v24`), else by the series' `Tvdb` id
-    /// in the series' display order. An answer folds into `temp` as the scan
-    /// folds it: an answer in the preferred language with an overview drops
-    /// one an earlier answer in another language supplied (and one in another
-    /// language marks the overview it is first to supply as a fallback), the
-    /// fields fill only where `temp` is empty, and the ids it gathered join the
-    /// lookup the providers after it resolve by (OMDb finds the episode's own
-    /// `Imdb` id there, TheTVDB its `Tvdb` id). Each answer's credits are kept
-    /// to be folded as the scan folds them.
-    async fn fetch_episode_providers(&self, episode: EpisodeRefresh<'_>) -> Fetched {
-        use crate::library_options::metadata_fetcher_rank;
-        use crate::metadata_merge::{MetadataResult, merge_data, merge_provider_ids};
-        let EpisodeRefresh {
-            row,
-            series_ids,
-            own_ids,
-            season_number,
-            episode_number,
-            library,
-            prefer,
-            fetch,
-        } = episode;
-        let global = self.global_metadata_options_for("Episode");
-        let enabled =
-            |name: &str| metadata_fetcher_enabled(library, global.as_ref(), "Episode", name);
-        let series_id_of = |key: &str| {
-            provider_id_of_pairs(series_ids, key)
-                .and_then(parse_numeric_provider_id)
-                .filter(|id| *id > 0)
-        };
-        let mut sources: Vec<&'static str> = self
-            .metadata_fetchers("Episode")
-            .into_iter()
-            .filter(|name| fetch.metadata && enabled(name) && answers_for_episode(row, name))
-            .collect();
-        sources
-            .sort_by_key(|name| metadata_fetcher_rank(library, global.as_ref(), "Episode", name));
-        if let Some(prefer) = prefer {
-            sources.sort_by_key(|name| !name.eq_ignore_ascii_case(prefer));
-        }
-        let language = self.preferred_metadata_language(row).await;
-        let country = self.preferred_metadata_country_code(row).await;
-        let tmdb_language = crate::tmdb::normalize_language(Some(&language), Some(&country));
-        let mut lookup: Vec<(String, String)> = own_ids.to_vec();
-        let mut fetched = Fetched::default();
-        let mut temp = MetadataResult::of(BaseItemEntity::default());
-        let mut overview_is_fallback = false;
-        let mut answered = false;
-        for name in sources {
-            let answer = if name == fetcher_names::TMDB {
-                self.tmdb_episode(
-                    (row, series_id_of("Tmdb")),
-                    season_number,
-                    (episode_number, crate::episode::lookup_range_end(row)),
-                    tmdb_language.as_deref(),
-                )
-                .await
-            } else if name == fetcher_names::OMDB {
-                self.omdb_episode(
-                    provider_id_of_pairs(series_ids, "Imdb"),
-                    provider_id_of_pairs(&lookup, "Imdb"),
-                    (season_number, episode_number),
-                    (&language, &country),
-                )
-                .await
-            } else {
-                self.tvdb_episode(
-                    row,
-                    (&lookup, series_id_of("Tvdb")),
-                    (season_number, episode_number),
-                    &language,
-                )
-                .await
-            };
-            let Some(answer) = answer else { continue };
-            let has_overview = answer
-                .result
-                .item
-                .overview
-                .as_deref()
-                .is_some_and(|text| !text.is_empty());
-            if crate::metadata_merge::matches_preferred_language(answer.language, &language) {
-                if overview_is_fallback && has_overview {
-                    temp.item.overview = None;
-                    overview_is_fallback = false;
-                }
-            } else {
-                overview_is_fallback |=
-                    temp.item.overview.as_deref().is_none_or(str::is_empty) && has_overview;
-            }
-            merge_data(
-                &MetadataResult::of(answer.result.item),
-                &mut temp,
-                &[],
-                false,
-                false,
-            );
-            temp.provider_ids =
-                merge_provider_ids(&answer.result.provider_ids, &temp.provider_ids, false);
-            lookup = merge_provider_ids(&temp.provider_ids, &lookup, false);
-            fetched.credits.push(answer.result.people);
-            answered = true;
-        }
-        if answered {
-            fetched.item = Some(temp.item);
-            fetched.provider_ids = temp.provider_ids;
-        }
-        fetched
     }
 
     /// `OmdbEpisodeProvider`'s answer: the episode's entry in its series' season
@@ -2864,35 +2833,6 @@ impl LocalProviderManager {
         ))
     }
 
-    /// Runs the provider arm `target` names, the way the chosen Identify
-    /// result or the item's own ids pin it.
-    async fn fetch_target(
-        &self,
-        tmdb: &Arc<TmdbClient>,
-        target: RefreshTarget,
-        provider_ids: &[(String, String)],
-        chosen_name: Option<&str>,
-        fetch: Fetch,
-        language: Option<&str>,
-    ) -> Option<Fetched> {
-        let tmdb_id =
-            provider_id_of_pairs(provider_ids, "Tmdb").and_then(parse_numeric_provider_id);
-        match target {
-            RefreshTarget::BoxSet { name } => {
-                Self::fetch_box_set(tmdb, chosen_name.unwrap_or(&name), tmdb_id, fetch, language)
-                    .await
-            }
-            RefreshTarget::Person { name } => {
-                Self::fetch_person(tmdb, chosen_name.unwrap_or(&name), tmdb_id, fetch, language)
-                    .await
-            }
-            // The season and episode arms run every provider of their kind;
-            // `refresh_item` routes them to `fetch_season_providers` and
-            // `fetch_episode_providers`.
-            RefreshTarget::Season { .. } | RefreshTarget::Episode { .. } => None,
-        }
-    }
-
     /// The image types `item_id` already has — what a refresh that fills only
     /// the missing ones ([`ImageFetch::MissingOnly`]) leaves alone. Unknown
     /// (no store, or a failed read) counts every type as present, so nothing
@@ -2918,8 +2858,8 @@ impl LocalProviderManager {
     /// probe, the NFO and every metadata provider.
     ///
     /// The port of `MetadataService.RefreshMetadata` for those kinds: the
-    /// providers the item's kind has — TMDB's, and for a season every season
-    /// provider in the library's order ([`fetch_season_providers`]) — are
+    /// providers of the item's kind, built-in and plugin, in the library's
+    /// order ([`fetch_remote_metadata`]), are
     /// resolved by the item's own or the chosen ids, their result merged
     /// onto the stored row by `RefreshWithProviders`' rule
     /// ([`merge_refresh`](crate::metadata_merge::merge_refresh), shared with
@@ -2941,7 +2881,7 @@ impl LocalProviderManager {
     /// the result only as `ApplySearchResult` hands it on: a season's or an
     /// episode's series ids, its own left as stored.
     ///
-    /// [`fetch_season_providers`]: Self::fetch_season_providers
+    /// [`fetch_remote_metadata`]: Self::fetch_remote_metadata
     // One gate-fetch-merge-save sequence, read top to bottom.
     #[allow(clippy::too_many_lines)]
     async fn refresh_item(
@@ -2951,9 +2891,7 @@ impl LocalProviderManager {
         identified: bool,
         replay: Option<RefreshReplay>,
     ) -> Result<ItemUpdateType, ServiceError> {
-        use crate::metadata_merge::{
-            MetadataResult, RefreshAnswers, RefreshMerge, supports_people,
-        };
+        use crate::metadata_merge::{RefreshAnswers, RefreshMerge, supports_people};
         // The item's metadata lock. A first pass takes it only after its
         // fetches, to read the row again before it saves, so an edit never
         // waits for a provider; a pass merging onto a changed row fetches
@@ -2989,9 +2927,7 @@ impl LocalProviderManager {
             store.replace_provider_ids(item_id, &chosen_ids).await?;
         }
         // The item store comes with the TMDB client (`with_remote_images`):
-        // without it there is no remote provider to run — nothing to fetch
-        // (faithful: Jellyfin with no metadata plugins leaves the item
-        // unchanged).
+        // without it there is no row to refresh.
         let Some(items) = &self.items else {
             return Ok(ItemUpdateType::None);
         };
@@ -3110,20 +3046,19 @@ impl LocalProviderManager {
                 && plan.remote_images != ImageFetch::None
                 && wants_fetch(gated.image_refresh_mode),
         };
-        // A child is looked up by its own name and year, never the chosen
-        // result's (the first divergence of the `metadata-refresh` row).
-        let chosen_name = options
+        // The result whose name and year the item is looked up by. A season or
+        // an episode is looked up by its own, as the result is its series'
+        // (`ApplySearchResult`), and so is any other child of an identified
+        // item (a divergence of the `metadata-refresh` row).
+        let series_child = matches!(short_kind(&stored), "Season" | "Episode");
+        let chosen = options
             .search_result
             .as_ref()
-            .filter(|_| identified)
+            .filter(|_| identified && !series_child);
+        let chosen_name = chosen
             .and_then(|r| r.name.as_deref())
             .map(str::trim)
             .filter(|n| !n.is_empty());
-        let target = if fetch.metadata && replay.is_none() {
-            self.resolve_refresh_target(items, &stored).await?
-        } else {
-            None
-        };
         // `ApplySearchResult` (`MetadataService.cs:272-293`) clears an
         // identified season's or episode's own ids whenever the item has a
         // provider (`providers.Count > 0`): the lookup's `ProviderIds` are the
@@ -3141,99 +3076,52 @@ impl LocalProviderManager {
         // The fetch, with its provider failures counted: a provider that
         // failed keeps the refresh from being stamped, one that found nothing
         // does not (owner decision D1, `RefreshResult.Failures`).
-        let (fetched, failures) = match target {
-            Some(RefreshTarget::Season {
-                series_id,
-                season_number,
-                ..
-            }) => {
-                // `ApplySearchResult` (`MetadataService.cs:272-293`): an
-                // identified season looks up by the chosen result's ids as
-                // its SERIES' ids and has none of its own.
-                let (series_ids, own_ids) = match (&options.search_result, series_id) {
-                    (Some(_), _) => (chosen_ids.clone(), Vec::new()),
-                    (None, Some(series)) => {
-                        (self.stored_provider_ids(series).await, stored_ids.clone())
-                    }
-                    (None, None) => (Vec::new(), stored_ids.clone()),
+        let (fetched, failures) = if fetch.metadata && replay.is_none() {
+            let target = self.resolve_refresh_target(items, &stored).await?;
+            // `ApplySearchResult`: an identified season or episode looks up by
+            // the chosen result's ids as its SERIES' ids and has none of its own.
+            let (series_ids, own_ids) = if !series_child {
+                (Vec::new(), stored_ids.clone())
+            } else if options.search_result.is_some() {
+                (chosen_ids.clone(), Vec::new())
+            } else {
+                let series_ids = match target.as_ref().and_then(RefreshTarget::series_id) {
+                    Some(series) => self.stored_provider_ids(series).await,
+                    None => Vec::new(),
                 };
-                let season = SeasonRefresh {
-                    row: &stored,
-                    series_ids: &series_ids,
-                    own_ids: &own_ids,
-                    season_number,
-                    library: library.as_ref(),
-                    prefer: options
-                        .search_result
-                        .as_ref()
-                        .and_then(|r| r.search_provider_name.as_deref()),
-                    fetch,
-                };
-                // Boxed: the fold's future carries both providers' state
-                // (`clippy::large_futures`).
-                let (fetched, failures) = crate::rate_limit::count_request_failures(Box::pin(
-                    self.fetch_season_providers(season),
-                ))
-                .await;
-                (Some(fetched), failures)
-            }
-            Some(RefreshTarget::Episode {
-                series_id,
-                season_number,
-                episode_number,
-            }) => {
-                // `ApplySearchResult`: an identified episode looks up by the
-                // chosen result's ids as its SERIES' ids and has none of its own.
-                let (series_ids, own_ids) = match (&options.search_result, series_id) {
-                    (Some(_), _) => (chosen_ids.clone(), Vec::new()),
-                    (None, Some(series)) => {
-                        (self.stored_provider_ids(series).await, stored_ids.clone())
-                    }
-                    (None, None) => (Vec::new(), stored_ids.clone()),
-                };
-                let episode = EpisodeRefresh {
-                    row: &stored,
-                    series_ids: &series_ids,
-                    own_ids: &own_ids,
-                    season_number,
-                    episode_number,
-                    library: library.as_ref(),
-                    prefer: options
-                        .search_result
-                        .as_ref()
-                        .and_then(|r| r.search_provider_name.as_deref()),
-                    fetch,
-                };
-                let (fetched, failures) = crate::rate_limit::count_request_failures(Box::pin(
-                    self.fetch_episode_providers(episode),
-                ))
-                .await;
-                (Some(fetched), failures)
-            }
-            Some(target) => match &self.tmdb {
-                Some(tmdb) => {
-                    let language = crate::tmdb::normalize_language(
-                        Some(&self.preferred_metadata_language(&stored).await),
-                        Some(&self.preferred_metadata_country_code(&stored).await),
-                    );
-                    crate::rate_limit::count_request_failures(self.fetch_target(
-                        tmdb,
-                        target,
-                        &stored_ids,
-                        chosen_name,
-                        fetch,
-                        language.as_deref(),
-                    ))
-                    .await
-                }
-                None => (None, 0),
-            },
-            None => (None, 0),
+                (series_ids, stored_ids.clone())
+            };
+            let lookup = MetadataLookup {
+                row: &stored,
+                target,
+                chosen_name,
+                year: match chosen {
+                    Some(result) => result.production_year,
+                    None => stored
+                        .production_year
+                        .and_then(|year| i32::try_from(year).ok()),
+                },
+                series_ids: &series_ids,
+                own_ids: &own_ids,
+                library: library.as_ref(),
+                prefer: options
+                    .search_result
+                    .as_ref()
+                    .and_then(|result| result.search_provider_name.as_deref()),
+            };
+            // Boxed: the fold's future carries every provider's state
+            // (`clippy::large_futures`).
+            crate::rate_limit::count_request_failures(Box::pin(
+                self.fetch_remote_metadata(item_id, lookup),
+            ))
+            .await
+        } else {
+            (Fetched::default(), 0)
         };
         // A pass merging onto a changed row takes the first pass's answers.
         let (fetched, fetch_failures) = match &replay {
             Some(replay) => (replay.fetched.clone(), replay.fetch_failures),
-            None => (fetched.unwrap_or_default(), failures),
+            None => (fetched, failures),
         };
         let answers = replay.is_none().then(|| fetched.clone());
         let mut failures = fetch_failures + u32::from(local_images_failed);
@@ -3952,7 +3840,7 @@ impl LocalProviderManager {
             &str,
             Option<&dyn ferrofin_traits::providers::DynamicMetadataProvider>,
         )> = self
-            .dynamic_image_providers
+            .dynamic_providers
             .iter()
             .filter(|p| p.library_gated())
             .map(|p| (p.name(), Some(p.as_ref())))
@@ -4491,44 +4379,39 @@ fn same_pairs(a: &[(String, String)], b: &[(String, String)]) -> bool {
     a == b
 }
 
-/// What [`LocalProviderManager::fetch_season_providers`] looks a season up
-/// by.
-struct SeasonRefresh<'a> {
-    /// The season's stored row (its preferred metadata language).
-    row: &'a BaseItemEntity,
-    /// The series' ids the providers resolve by (`SeriesProviderIds`).
-    series_ids: &'a [(String, String)],
-    /// The season's own ids (the lookup info's `ProviderIds`).
-    own_ids: &'a [(String, String)],
-    /// The season's number.
-    season_number: i32,
-    /// The owning library's options (its fetcher checkboxes and order).
-    library: Option<&'a ferrofin_model::configuration::LibraryOptions>,
-    /// Identify's chosen provider, which runs first.
-    prefer: Option<&'a str>,
-    /// Which halves run.
-    fetch: Fetch,
+/// A remote metadata provider an item's refresh runs.
+#[derive(Debug, Clone, Copy)]
+enum MetadataSource {
+    /// A built-in provider, by its fetcher name.
+    BuiltIn(&'static str),
+    /// A plugin's (Tier-1b WASM) metadata source: its index in the manager's
+    /// registration order.
+    Dynamic(usize),
 }
 
-/// What [`LocalProviderManager::fetch_episode_providers`] looks an episode up
-/// by.
-struct EpisodeRefresh<'a> {
-    /// The episode's stored row (its preferred metadata language, its series).
+/// What an item's remote metadata providers look it up by (`ItemLookupInfo`),
+/// and the options that pick and order them.
+struct MetadataLookup<'a> {
+    /// The item's stored row (its kind, name, path and preferred metadata
+    /// language).
     row: &'a BaseItemEntity,
-    /// The series' ids the providers resolve by (`SeriesProviderIds`).
+    /// What the kind's built-in providers fetch; `None` when there is none, or
+    /// the row lacks what they look up by.
+    target: Option<RefreshTarget>,
+    /// The name of the result the item was identified as.
+    chosen_name: Option<&'a str>,
+    /// The year looked up: the item's, or that of the result it was identified
+    /// as.
+    year: Option<i32>,
+    /// The ids a season's or an episode's series resolves by
+    /// (`SeriesProviderIds`).
     series_ids: &'a [(String, String)],
-    /// The episode's own ids (the lookup info's `ProviderIds`).
+    /// The item's own ids (`ProviderIds`).
     own_ids: &'a [(String, String)],
-    /// The season's number.
-    season_number: i32,
-    /// The episode's number.
-    episode_number: i32,
     /// The owning library's options (its fetcher checkboxes and order).
     library: Option<&'a ferrofin_model::configuration::LibraryOptions>,
     /// Identify's chosen provider, which runs first.
     prefer: Option<&'a str>,
-    /// Which halves run.
-    fetch: Fetch,
 }
 
 /// What a metadata refresh should fetch for one item with no file of its own
@@ -4537,7 +4420,7 @@ struct EpisodeRefresh<'a> {
 /// refresh through the library scan instead.
 enum RefreshTarget {
     /// A season: every season provider, by the parent series' stored ids
-    /// and the season number ([`LocalProviderManager::fetch_season_providers`]).
+    /// and the season number.
     Season {
         /// The parent series row id (its stored provider ids are what the
         /// season providers resolve by).
@@ -4558,8 +4441,7 @@ enum RefreshTarget {
         name: String,
     },
     /// An episode: every episode provider, by the parent series' stored ids
-    /// and the season and episode numbers
-    /// ([`LocalProviderManager::fetch_episode_providers`]).
+    /// and the season and episode numbers.
     Episode {
         /// The parent series row id (its stored provider ids are what the
         /// episode providers resolve by).
@@ -4569,6 +4451,16 @@ enum RefreshTarget {
         /// The episode number within the season.
         episode_number: i32,
     },
+}
+
+impl RefreshTarget {
+    /// The series a season or an episode resolves by.
+    fn series_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Season { series_id, .. } | Self::Episode { series_id, .. } => *series_id,
+            Self::BoxSet { .. } | Self::Person { .. } => None,
+        }
+    }
 }
 
 /// One remote image provider as the "Choose Image" flow sees it: the
@@ -5423,7 +5315,7 @@ fn answers_for_episode(row: &BaseItemEntity, name: &str) -> bool {
 /// Classifies what a refresh should fetch for `entity` — the pure half of
 /// [`LocalProviderManager::resolve_refresh_target`]. `series` is the item's
 /// parent-series row when one was resolvable (seasons/episodes only). `None`
-/// for kinds with no provider here (music etc.), for movies and series (which
+/// for kinds with no built-in provider here (music etc.), for movies and series (which
 /// refresh through the library scan), broken series links, or missing
 /// season/episode numbers.
 fn refresh_target_of(
@@ -6431,7 +6323,7 @@ impl ProviderManager for LocalProviderManager {
             .map_or_default(|options| options());
         // A disabled plugin's fetcher is none a library can pick.
         let mut dynamic_fetchers = self.dynamic_fetchers.clone();
-        for provider in &self.dynamic_image_providers {
+        for provider in &self.dynamic_providers {
             if provider.library_gated() && !provider.is_enabled().await {
                 dynamic_fetchers.retain(|(name, _)| name != provider.name());
             }
@@ -8899,7 +8791,7 @@ mod tests {
     ) {
         let mgr = LocalProviderManager::default()
             .with_dynamic_fetchers(vec![("ArtworkPlugin".to_owned(), vec!["Movie".to_owned()])])
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled })]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled })]);
         let options = mgr
             .get_library_options_info(&["Movie".to_owned()], false)
             .await
@@ -10168,6 +10060,278 @@ mod tests {
         assert_eq!(saved[0].name.as_deref(), Some("The Matrix Collection"));
         // The sort key is settled the way the scan settles it.
         assert_eq!(saved[0].sort_name.as_deref(), Some("matrix collection"));
+    }
+
+    /// A plugin's metadata source, `MetadataPlugin`, that records what it is
+    /// asked. It answers with an overview, a tagline and an id, or fails.
+    struct MetadataPlugin {
+        gated: bool,
+        fails: bool,
+        asked: std::sync::Mutex<Vec<ferrofin_traits::providers::DynamicMetadataLookup>>,
+    }
+
+    impl MetadataPlugin {
+        const NAME: &'static str = "MetadataPlugin";
+
+        /// The source under `mgr`, declaring `kinds`.
+        fn attach(
+            mgr: LocalProviderManager,
+            kinds: &[&str],
+            gated: bool,
+            fails: bool,
+        ) -> (Arc<Self>, LocalProviderManager) {
+            let plugin = Arc::new(Self {
+                gated,
+                fails,
+                asked: std::sync::Mutex::default(),
+            });
+            let kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+            let mgr = mgr
+                .with_dynamic_fetchers(vec![(Self::NAME.to_owned(), kinds)])
+                .with_dynamic_providers(vec![Arc::clone(&plugin) as Arc<_>]);
+            (plugin, mgr)
+        }
+
+        fn asked(&self) -> Vec<ferrofin_traits::providers::DynamicMetadataLookup> {
+            self.asked.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ferrofin_traits::providers::DynamicMetadataProvider for MetadataPlugin {
+        fn name(&self) -> &str {
+            Self::NAME
+        }
+        fn library_gated(&self) -> bool {
+            self.gated
+        }
+        async fn lookup(
+            &self,
+            item: &ferrofin_traits::providers::DynamicMetadataLookup,
+        ) -> Result<Option<ferrofin_traits::providers::DynamicMetadataResult>, ServiceError>
+        {
+            self.asked.lock().expect("lock").push(item.clone());
+            if self.fails {
+                return Err(ServiceError::backend("down"));
+            }
+            Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
+                overview: Some("Plugin.".to_owned()),
+                tagline: Some("Plugin tagline.".to_owned()),
+                provider_ids: vec![("PluginDb".to_owned(), "p1".to_owned())],
+                ..Default::default()
+            }))
+        }
+    }
+
+    /// The options of a library that ticks `enabled` for `kind`, in `order`.
+    fn fetchers_of(
+        kind: &str,
+        enabled: &[&str],
+        order: &[&str],
+    ) -> ferrofin_model::configuration::LibraryOptions {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        ferrofin_model::configuration::LibraryOptions {
+            type_options: vec![ferrofin_model::configuration::TypeOptions {
+                type_: Some(kind.to_owned()),
+                metadata_fetchers: names(enabled),
+                metadata_fetcher_order: names(order),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// gl-1773: a box set asks a plugin's metadata source with TheMovieDb, where
+    /// its library ticks it and at its rank there (`ExecuteRemoteProviders`): the
+    /// first answer wins the overview, a later one fills what is empty (only the
+    /// plugin has a tagline, only TheMovieDb a name), and an Identify's provider
+    /// leads. Neither declares an `IHasOrder` for a box set, so with no saved
+    /// order the plugin, registered first, leads. It is told what the scan tells
+    /// it: the name, year and path, and the ids known at its turn.
+    #[rstest::rstest]
+    #[case::ranked_first(Some((&["MetadataPlugin", "TheMovieDb"][..], &["MetadataPlugin", "TheMovieDb"][..])), None, "Plugin.", Some(&[][..]))]
+    #[case::ranked_last(Some((&["MetadataPlugin", "TheMovieDb"][..], &["TheMovieDb", "MetadataPlugin"][..])), None, "Decoy.", Some(&["Tmdb"][..]))]
+    #[case::nothing_saved(None, None, "Plugin.", Some(&[][..]))]
+    #[case::identified(Some((&["MetadataPlugin", "TheMovieDb"][..], &["TheMovieDb", "MetadataPlugin"][..])), Some("metadataplugin"), "Plugin.", Some(&["Imdb"][..]))]
+    #[case::tmdb_unticked(Some((&["MetadataPlugin"][..], &[][..])), None, "Plugin.", Some(&[][..]))]
+    #[case::unticked(Some((&["TheMovieDb"][..], &["MetadataPlugin", "TheMovieDb"][..])), None, "Decoy.", None)]
+    #[case::nothing_ticked(Some((&[][..], &[][..])), None, "Stored.", None)]
+    #[tokio::test]
+    async fn a_box_set_asks_the_plugins_its_library_ticks_at_their_rank(
+        #[case] saved: Option<(&[&str], &[&str])>,
+        #[case] identified_by: Option<&str>,
+        #[case] overview: &str,
+        #[case] ids_at_its_turn: Option<&[&str]>,
+    ) {
+        let (_server, tmdb) = tmdb_with_decoy_search().await;
+        let store = Arc::new(RecordingStore::default());
+        let library_id = Uuid::new_v4();
+        let mut stored = row("Movies.BoxSet", "Matrix");
+        stored.top_parent_id = Some(library_id.to_string());
+        stored.path = Some("/data/collections/Matrix [boxset]".to_owned());
+        stored.production_year = Some(1999);
+        stored.overview = Some("Stored.".to_owned());
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::clone(&store));
+        let options =
+            saved.map_or_default(|(enabled, order)| fetchers_of("BoxSet", enabled, order));
+        let mgr = mgr.with_virtual_folders(Arc::new(FakeLibraries {
+            item_id: library_id,
+            options,
+        }));
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["BoxSet"], true, false);
+        let chosen = identified_by.map(|provider| RemoteSearchResult {
+            name: Some("The Matrix Collection".to_owned()),
+            production_year: Some(2021),
+            search_provider_name: Some(provider.to_owned()),
+            provider_ids: Some(indexmap::IndexMap::from([(
+                "Imdb".to_owned(),
+                "tt0133093".to_owned(),
+            )])),
+            ..RemoteSearchResult::default()
+        });
+        mgr.refresh_full_item(
+            item_id,
+            &MetadataRefreshOptions {
+                search_result: chosen,
+                ..full_metadata_refresh()
+            },
+        )
+        .await
+        .expect("refresh");
+
+        let row = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(
+            row.tagline.as_deref(),
+            ids_at_its_turn.map(|_| "Plugin tagline.")
+        );
+        assert!(row.date_last_refreshed.is_some(), "no provider failed");
+        let asked = plugin.asked();
+        let Some(ids) = ids_at_its_turn else {
+            assert!(asked.is_empty(), "{asked:?}");
+            return;
+        };
+        let [request] = asked.as_slice() else {
+            panic!("asked once: {asked:?}");
+        };
+        let (name, year) = if identified_by.is_some() {
+            ("The Matrix Collection", Some(2021))
+        } else {
+            ("Matrix", Some(1999))
+        };
+        assert_eq!(request.item_id, item_id);
+        assert_eq!(request.kind, "BoxSet");
+        assert_eq!(request.name, name);
+        assert_eq!(request.production_year, year);
+        assert_eq!(
+            request.path.as_deref(),
+            Some("/data/collections/Matrix [boxset]")
+        );
+        let known: Vec<&str> = request
+            .provider_ids
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(known, ids);
+    }
+
+    /// gl-1773: an item in no library (a person, a genre) takes upstream's `new
+    /// LibraryOptions()` (`LibraryManager.GetLibraryOptions`), so the server-wide
+    /// options decide: a source runs unless they disable it. A named source is
+    /// asked only about a kind it declares, as a provider in Jellyfin is typed
+    /// by the kind it serves; one without `provider-info` declares none and is
+    /// asked about a person but not a playlist. A locked item, an extra and a
+    /// channel's item ask nobody.
+    #[rstest::rstest]
+    #[case::person("Person", &["Person"], true, &[], "nothing", true)]
+    #[case::genre("Genre", &["Genre"], true, &[], "nothing", true)]
+    #[case::disabled_server_wide("Person", &["Person"], true, &["MetadataPlugin"], "nothing", false)]
+    #[case::kind_not_declared("Person", &["Movie"], true, &[], "nothing", false)]
+    #[case::unnamed("Person", &[], false, &["MetadataPlugin"], "nothing", true)]
+    #[case::unnamed_box_set("BoxSet", &[], false, &[], "nothing", true)]
+    #[case::unnamed_playlist("Playlist", &[], false, &[], "nothing", false)]
+    #[case::locked("Person", &["Person"], true, &[], "locked", false)]
+    #[case::extra("Video", &["Video"], true, &[], "extra", false)]
+    #[case::channel_item("Video", &["Video"], true, &[], "channel", false)]
+    #[tokio::test]
+    async fn an_item_in_no_library_asks_plugins_by_the_server_wide_options(
+        #[case] kind: &str,
+        #[case] declared: &[&str],
+        #[case] gated: bool,
+        #[case] disabled: &[&str],
+        #[case] refusal: &str,
+        #[case] is_asked: bool,
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![]).await;
+        let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
+        let store = Arc::new(RecordingStore::default());
+        let mut stored = row(kind, "Ada");
+        match refusal {
+            "locked" => stored.is_locked = true,
+            "extra" => stored.extra_type = Some(1),
+            "channel" => stored.channel_id = Some(Uuid::max().to_string()),
+            _ => {}
+        }
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::clone(&store));
+        let options = vec![MetadataOptions {
+            item_type: Some(kind.to_owned()),
+            disabled_metadata_fetchers: disabled.iter().map(|n| (*n).to_owned()).collect(),
+            ..MetadataOptions::default()
+        }];
+        let mgr = mgr.with_metadata_options(move || options.clone());
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, declared, gated, false);
+        mgr.refresh_full_item(item_id, &full_metadata_refresh())
+            .await
+            .expect("refresh");
+        let asked: Vec<String> = plugin.asked().into_iter().map(|item| item.kind).collect();
+        assert_eq!(asked, if is_asked { vec![kind] } else { vec![] });
+        let overview = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .and_then(|row| row.overview.clone());
+        assert_eq!(overview.as_deref(), is_asked.then_some("Plugin."));
+    }
+
+    /// gl-1773: a plugin that fails is a provider that failed: TheMovieDb's
+    /// answer is saved and the refresh is left unstamped, so the next one asks
+    /// again. A field the user locked keeps its value whoever answers.
+    #[rstest::rstest]
+    #[case::fails(true, &[], "Decoy.", false)]
+    #[case::overview_locked(false, &[MetadataField::Overview], "Stored.", true)]
+    #[tokio::test]
+    async fn a_failing_plugin_or_a_locked_field_costs_a_box_set_nothing(
+        #[case] fails: bool,
+        #[case] locked_fields: &[MetadataField],
+        #[case] overview: &str,
+        #[case] stamped: bool,
+    ) {
+        let (_server, tmdb) = tmdb_with_decoy_search().await;
+        let mut stored = row("Movies.BoxSet", "Matrix");
+        stored.overview = Some("Stored.".to_owned());
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::default());
+        let store = Arc::new(RecordingStore {
+            locked: HashMap::from([(item_id, locked_fields.to_vec())]),
+            ..RecordingStore::default()
+        });
+        let mgr = mgr.with_image_store(Arc::clone(&store) as Arc<_>, std::env::temp_dir());
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["BoxSet"], true, fails);
+        mgr.refresh_full_item(item_id, &full_metadata_refresh())
+            .await
+            .expect("a plugin never fails the refresh");
+        assert_eq!(plugin.asked().len(), 1);
+        let saved = store.saved.lock().expect("lock");
+        let row = saved.last().expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(row.name.as_deref(), Some("Wrong Collection"));
+        assert_eq!(row.date_last_refreshed.is_some(), stamped);
     }
 
     /// `TmdbBoxSetProvider.GetMetadata` (`TmdbBoxSetProvider.cs:102-109`): a box
@@ -12166,7 +12330,7 @@ mod tests {
     #[tokio::test]
     async fn an_extra_refuses_plugin_artwork() {
         let mgr = LocalProviderManager::new(Vec::new())
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled: true })]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled: true })]);
         let movie = BaseItemEntity {
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
             ..Default::default()
@@ -16946,8 +17110,11 @@ mod tests {
     /// credited provider's credits are folded. Every provider resolves by the
     /// series' ids — never a search — but TheTVDB by the episode's own `Tvdb`
     /// id first, which TheMovieDb's answer carries when it ran first
-    /// (`MergeNewData`; plugin `v24`).
+    /// (`MergeNewData`; plugin `v24`). With no saved order (an empty `order`:
+    /// no `TypeOptions` at all) the providers' own `IHasOrder` ranks them:
+    /// TheMovieDb's 1 before TheTVDB's 50.
     #[rstest::rstest]
+    #[case::no_saved_order(&[], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002", "/tvdb/episodes/5002/extended")]
     #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::OMDB], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002", "/tvdb/episodes/5002/extended")]
     #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::OMDB], "TVDB Episode", "TVDB synopsis.", "2011-04-23", "tt0005002", "/tvdb/series/121361/episodes/official")]
     #[tokio::test]
@@ -16960,10 +17127,15 @@ mod tests {
         #[case] tvdb_request: &str,
     ) {
         let (base, log) = spawn_episode_providers(false);
+        let options = if order.is_empty() {
+            ferrofin_model::configuration::LibraryOptions::default()
+        } else {
+            episode_fetchers(order)
+        };
         let episode = VirtualEpisode::new(
             &base,
             &[("Tmdb", "1399"), ("Tvdb", "121361"), ("Imdb", "tt0000001")],
-            episode_fetchers(order),
+            options,
             remote,
         );
         episode
@@ -17263,6 +17435,75 @@ mod tests {
                 "the series is resolved by the chosen ids: {asked:?}"
             );
         }
+    }
+
+    /// gl-1773: a path-less season and a missing episode ask a plugin's metadata
+    /// source at its rank too. The ids it gets are the item's own and those
+    /// answered before it. Under an Identify of the series it gets the item's own
+    /// name and year and none of the series' ids (`ApplySearchResult`).
+    #[rstest::rstest]
+    #[case::season("Season", None, "Plugin.")]
+    #[case::season_after_tmdb("Season", Some(&["TheMovieDb", "MetadataPlugin"][..]), "TMDB season.")]
+    #[case::missing_episode("Episode", None, "Plugin.")]
+    #[tokio::test]
+    async fn a_virtual_season_or_episode_asks_a_plugin(
+        #[case] kind: &str,
+        #[case] order: Option<&[&str]>,
+        #[case] overview: &str,
+    ) {
+        let options = order.map_or_else(Default::default, |names| fetchers_of(kind, names, names));
+        let ids = [("Tmdb", "1399")];
+        let (item_id, store, mgr) = if kind == "Season" {
+            let (base, _log) = spawn_season_providers(false);
+            let season =
+                VirtualSeason::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            (season.season_id, season.store, season.mgr)
+        } else {
+            let (base, _log) = spawn_episode_providers(false);
+            let episode =
+                VirtualEpisode::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            (episode.episode_id, episode.store, episode.mgr)
+        };
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["Season", "Episode"], true, false);
+        mgr.refresh_full_item(item_id, &search_missing())
+            .await
+            .expect("refresh");
+        let row = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(row.tagline.as_deref(), Some("Plugin tagline."));
+        let only = |asked: Vec<ferrofin_traits::providers::DynamicMetadataLookup>| {
+            let [request] = asked.as_slice() else {
+                panic!("asked once: {asked:?}");
+            };
+            assert_eq!(request.kind, kind);
+            request.clone()
+        };
+        let own = only(plugin.asked());
+        assert_eq!(own.provider_ids.is_empty(), order.is_none());
+
+        plugin.asked.lock().expect("lock").clear();
+        mgr.refresh_full_item(item_id, &identify_series(CHOSEN))
+            .await
+            .expect("apply");
+        let identified = only(plugin.asked());
+        assert_eq!(
+            (identified.name, identified.production_year),
+            (own.name, Some(2011)),
+            "its own name and year, not the series'"
+        );
+        let known = identified.provider_ids;
+        assert!(
+            CHOSEN
+                .iter()
+                .all(|(k, v)| !known.contains(&((*k).to_owned(), (*v).to_owned()))),
+            "the series' ids are not the item's: {known:?}"
+        );
     }
 
     /// The episode's own credits: TheMovieDb's guest star and TheTVDB's guest are
@@ -17579,7 +17820,7 @@ mod tests {
             .unwrap()
             .insert(item_id, vec![("Tmdb".to_owned(), "603".to_owned())]);
         let mgr = LocalProviderManager::default()
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled: true })])
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled: true })])
             .with_remote_images(
                 Arc::new(
                     crate::tmdb::TmdbClient::new()
