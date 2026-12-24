@@ -31,7 +31,7 @@ DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 AND "UserId" = $2
 SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 ORDER BY "FerrofinSeq" NULLS FIRST
 SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 ORDER BY "SortOrder" NULLS FIRST
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
-INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT $1, ROW_NUMBER() OVER (ORDER BY "key" NULLS FIRST) - 1, ferrofin_json_extract("value", '$[0]'), ferrofin_json_extract("value", '$[1]') FROM ferrofin_json_each($2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ferrofin_json_extract("value", '$[0]'))
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT $1, ROW_NUMBER() OVER (ORDER BY "key" NULLS FIRST) - 1, ferrofin_json_extract("value", '$[0]'), CAST(ferrofin_json_extract("value", '$[1]') AS BIGINT) FROM ferrofin_json_each($2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ferrofin_json_extract("value", '$[0]'))
 
 # crates/ferrofin-core/src/device_manager.rs
 SELECT * FROM "DeviceOptions" WHERE "DeviceId" = $1 LIMIT 1
@@ -414,7 +414,7 @@ INSERT INTO "MediaSegments" ("Id", "EndTicks", "ItemId", "SegmentProviderId", "S
 SELECT * FROM "MediaSegments" WHERE "ItemId" = $1 ORDER BY "StartTicks" NULLS FIRST
 
 # crates/ferrofin-core/src/media_stream_repository.rs
-UPDATE "BaseItems" SET "Data" = ferrofin_json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', ferrofin_json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) THEN 'true' ELSE 'false' END)) WHERE "Id" = $1 AND CASE WHEN ferrofin_json_valid(coalesce(nullif("Data", ''), '{}')) THEN ferrofin_json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND ferrofin_json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS DISTINCT FROM EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) ELSE FALSE END
+UPDATE "BaseItems" SET "Data" = ferrofin_json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', ferrofin_json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) THEN 'true' ELSE 'false' END)) WHERE "Id" = $1 AND CASE WHEN ferrofin_json_valid(coalesce(nullif("Data", ''), '{}')) THEN ferrofin_json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND ferrofin_json_type(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS DISTINCT FROM CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) THEN 'true' ELSE 'false' END ELSE FALSE END
 SELECT DISTINCT CASE WHEN "Language" IS NULL OR "Language" = '' THEN 'und' ELSE "Language" END FROM "MediaStreamInfos" WHERE "StreamType" = $1
 DELETE FROM "MediaStreamInfos" WHERE "ItemId" = $1
 

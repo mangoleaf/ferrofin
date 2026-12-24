@@ -1,16 +1,8 @@
-# crates/ferrofin-core/src/collection_manager.rs
-- PostgreSQL: column "ChildType" is of type integer but expression is of type text
-  INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1, json_extract("value", '$[0]'), json_extract("value", '$[1]') FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))
-
 # crates/ferrofin-core/src/item_persistence_service.rs
 - SQLite's own table sqlite_sequence
   SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
 - SQLite's own table sqlite_master
   SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' FROM "sqlite_master" m JOIN pragma_foreign_key_list(m."name") p WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)
-
-# crates/ferrofin-core/src/media_stream_repository.rs
-- PostgreSQL: operator does not exist: text = boolean
-  UPDATE "BaseItems" SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) THEN 'true' ELSE 'false' END)) WHERE "Id" = ?1 AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{}')) THEN json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) ELSE 0 END
 
 # crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
 - a VACUUM statement
