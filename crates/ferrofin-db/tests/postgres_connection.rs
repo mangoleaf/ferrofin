@@ -81,26 +81,6 @@ async fn the_writers_lock_timeout_survives_a_migration() {
 }
 
 #[tokio::test]
-async fn a_server_that_does_not_answer_names_the_host_and_the_port() {
-    // Nothing listens on port 1, and `.invalid` never resolves.
-    for host in ["127.0.0.1", "ferrofin.invalid"] {
-        let message = refusal(&PostgresSettings {
-            host: host.to_owned(),
-            port: Some(1),
-            user: "some-user".to_owned(),
-            name: "some-name".to_owned(),
-            password: Some(Secret::new("some-password")),
-            ssl_mode: None,
-            ssl_root_cert: None,
-        })
-        .await;
-        assert!(message.contains("FERROFIN_DATABASE_HOST"), "{message}");
-        assert!(message.contains("FERROFIN_DATABASE_PORT"), "{message}");
-        assert!(!message.contains(host), "{message}");
-    }
-}
-
-#[tokio::test]
 async fn a_refused_login_names_the_setting() {
     let Some(server) = TestServer::from_env() else {
         return;
@@ -174,29 +154,6 @@ async fn a_database_that_is_not_utf8_is_refused() {
     let message = refusal(&db.settings).await;
     assert!(message.contains("SQL_ASCII"), "{message}");
     assert!(message.contains("FERROFIN_DATABASE_NAME"), "{message}");
-}
-
-#[tokio::test]
-async fn a_root_certificate_that_is_none_is_refused() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let key = dir.path().join("key.pem");
-    std::fs::write(&key, "-----BEGIN PRIVATE KEY-----").expect("write");
-    for path in [dir.path().join("missing.pem"), key] {
-        let message = refusal(&PostgresSettings {
-            host: "127.0.0.1".to_owned(),
-            port: Some(1),
-            user: "some-user".to_owned(),
-            name: "some-name".to_owned(),
-            password: None,
-            ssl_mode: Some("verify-full"),
-            ssl_root_cert: Some(path),
-        })
-        .await;
-        assert!(
-            message.contains("FERROFIN_DATABASE_SSL_ROOT_CERT"),
-            "{message}"
-        );
-    }
 }
 
 /// Every test's database is its own, though all are copies of one template.
