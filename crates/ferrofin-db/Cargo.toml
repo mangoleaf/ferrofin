@@ -15,6 +15,7 @@ ferrofin-util.workspace = true
 # Reading `BaseItems.Data`, the JSON payload of each item (`item_data`).
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["migrate"] }
+futures-util.workspace = true
 libsqlite3-sys.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

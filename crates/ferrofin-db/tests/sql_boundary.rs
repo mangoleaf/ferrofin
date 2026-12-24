@@ -1,12 +1,16 @@
 //! SQL boundary ratchet.
 //!
-//! Raw `sqlx::query` calls are allowed without limit only where querying *is*
-//! the job: `ferrofin-db` itself, `*_repository.rs` modules, `translate_query.rs`,
+//! Statement calls (`sqlx::query…`, and `sql::query…` of the statement type in
+//! `ferrofin_db::sql`) are allowed without limit only where querying *is* the
+//! job: `ferrofin-db` itself, `*_repository.rs` modules, `translate_query.rs`,
 //! and the designated persistence/count services. Every other file carries a
 //! checked-in ceiling equal to its current call count. The test fails when a
 //! file exceeds its ceiling (new SQL belongs in a repository/persistence
 //! module), when a new file grows SQL, and when a file drops below its ceiling
 //! (lower the ceiling in the same commit — that's the ratchet).
+//!
+//! The calls are counted by their path, so no file imports a constructor by
+//! name.
 //!
 //! A second test lists the statements that may bind their `LIMIT`
 //! ([`BOUND_LIMITS`]): every other statement writes its page size into its
@@ -29,7 +33,42 @@ fn is_exempt(rel: &str) -> bool {
         || rel.ends_with("/item_data.rs")
 }
 
-/// Current `sqlx::query` occurrence ceilings, per workspace-relative file.
+/// The paths statements are made by. Each is the start of `query`, `query_as`
+/// and `query_scalar`, whatever the path before it (`ferrofin_db::sql::query`).
+const STATEMENT_CALLS: &[&str] = &["sqlx::query", "sql::query"];
+
+/// How many statement calls `source` holds.
+fn statement_calls(source: &str) -> usize {
+    STATEMENT_CALLS
+        .iter()
+        .map(|call| source.matches(call).count())
+        .sum()
+}
+
+/// Whether `source` imports a statement constructor, everything beside it, or
+/// its module under another name, so that calls would carry no path to count.
+fn imports_a_constructor(source: &str) -> bool {
+    let is_use = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("use ") || (line.starts_with("pub") && line.contains(" use "))
+    };
+    source.split(';').any(|statement| {
+        let Some(at) = statement.lines().position(is_use) else {
+            return false;
+        };
+        let tree = statement.lines().skip(at).collect::<Vec<_>>().join(" ");
+        let names: Vec<&str> = tree
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '*'))
+            .collect();
+        let mentions = |any: &[&str]| names.iter().any(|name| any.contains(name));
+        let renamed = ["sql as ", "sqlx as ", "self as "];
+        mentions(&["sql", "sqlx"])
+            && (renamed.iter().any(|module| tree.contains(module))
+                || mentions(&["query", "query_as", "query_scalar", "*"]))
+    })
+}
+
+/// Current statement-call ceilings, per workspace-relative file.
 /// Only lower these (in the same commit as the cleanup); never raise them.
 const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/activity_manager.rs", 5),
@@ -103,20 +142,26 @@ fn sql_stays_behind_the_repository_boundary() {
     let mut violations = Vec::new();
     for path in files {
         let rel = path.trim_prefix(&root).to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        if imports_a_constructor(&source) {
+            violations.push(format!(
+                "{rel}: imports a statement constructor by name; call it by path (`sql::query`)"
+            ));
+        }
         if is_exempt(&rel) {
             continue;
         }
-        let count = std::fs::read_to_string(&path).map_or(0, |s| s.matches("sqlx::query").count());
+        let count = statement_calls(&source);
         let ceiling = CEILINGS.iter().find(|(f, _)| *f == rel).map(|&(_, c)| c);
         match ceiling {
             None if count > 0 => violations.push(format!(
-                "{rel}: {count} sqlx::query call(s) in a file outside the SQL boundary"
+                "{rel}: {count} statement call(s) in a file outside the SQL boundary"
             )),
-            Some(c) if count > c => violations.push(format!(
-                "{rel}: {count} sqlx::query call(s), ceiling is {c}"
-            )),
+            Some(c) if count > c => {
+                violations.push(format!("{rel}: {count} statement call(s), ceiling is {c}"));
+            }
             Some(c) if count < c => violations.push(format!(
-                "{rel}: {count} sqlx::query call(s), below its ceiling of {c} — \
+                "{rel}: {count} statement call(s), below its ceiling of {c} — \
                  lower the ceiling in CEILINGS to {count} in this same commit"
             )),
             _ => {}
@@ -134,6 +179,52 @@ fn sql_stays_behind_the_repository_boundary() {
          never raise one.",
         violations.join("\n  ")
     );
+}
+
+/// A call through either path is counted, and an import that would hide one
+/// is found.
+#[test]
+fn statement_calls_are_counted_by_either_path() {
+    for (source, calls) in [
+        (r#"sqlx::query("SELECT 1")"#, 1),
+        ("sqlx::query_as::<_, Row>(SQL)", 1),
+        (r#"sql::query("SELECT 1")"#, 1),
+        ("sql::query_as::<Row>(SQL)", 1),
+        ("ferrofin_db::sql::query_scalar::<i64>(SQL)", 1),
+        ("crate::sql::query(sql::AssertSqlSafe(sql))", 1),
+        ("qb.build_query_as::<Row>()", 0),
+        ("request.query(&params)", 0),
+    ] {
+        assert_eq!(statement_calls(source), calls, "{source}");
+    }
+    for (source, imports) in [
+        ("use ferrofin_db::sql::query;", true),
+        ("use ferrofin_db::sql::query as q;", true),
+        (
+            "use ferrofin_db::{\n    Database,\n    sql::{AssertSqlSafe, query_as},\n};",
+            true,
+        ),
+        ("    pub(crate) use sqlx::query_scalar;", true),
+        ("use ferrofin_db::sql::*;", true),
+        ("use ferrofin_db::sql as db;", true),
+        ("use ferrofin_db::sql::{self as db};", true),
+        ("use sqlx as s;", true),
+        ("use ferrofin_db::sql;", false),
+        (
+            "use ferrofin_db::sql::{self, AssertSqlSafe, Executor};",
+            false,
+        ),
+        ("use sqlx::{QueryBuilder, Sqlite};", false),
+        ("use sqlx::Row as _;", false),
+        ("use crate::translate_query::build_query;", false),
+        ("let x = 1; // callers use a sql query\nfoo();", false),
+        (
+            "use axum::extract::Query;\nlet sql = query(&params);",
+            false,
+        ),
+    ] {
+        assert_eq!(imports_a_constructor(source), imports, "{source}");
+    }
 }
 
 /// The statements that bind their `LIMIT`, as occurrences per
