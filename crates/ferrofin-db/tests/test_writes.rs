@@ -20,15 +20,10 @@ async fn probe() -> Database {
     let db = test_db().await;
     run_ddl(
         &db,
-        r#"CREATE TABLE "Probe" ("Id" TEXT PRIMARY KEY, "Name" TEXT, "Other" TEXT)"#,
+        r#"CREATE TABLE "Probe" ("Id" TEXT PRIMARY KEY, "Name" TEXT, "Other" TEXT);
+           INSERT INTO "Probe" ("Id", "Name") VALUES ('a', 'A'), ('b', 'B')"#,
     )
     .await;
-    run(
-        &db,
-        r#"INSERT INTO "Probe" ("Id", "Name") VALUES ('a', 'A'), ('b', 'B')"#,
-    )
-    .await
-    .expect("rows");
     db
 }
 
@@ -40,13 +35,15 @@ async fn names(db: &Database) -> Vec<Option<String>> {
 }
 
 /// Each event is refused for the rows the condition names and for no others,
-/// the refused statement changes nothing, and the lift takes every refusal away.
+/// the refused statement changes nothing, and the lift takes every refusal away
+/// and leaves what is recorded.
 #[tokio::test]
 async fn a_refused_write_fails_until_it_is_allowed() {
     let db = probe().await;
     refuse_writes(&db, r#"INSERT ON "Probe""#, r#"NEW."Id" = 'c'"#).await;
     refuse_writes(&db, r#"UPDATE OF "Name" ON "Probe""#, r#"OLD."Id" = 'b'"#).await;
-    refuse_writes(&db, r#"DELETE ON "Probe""#, "TRUE").await;
+    refuse_writes(&db, r#"DELETE ON "Probe""#, r#"OLD."Id" = 'a'"#).await;
+    record_writes(&db, r#"INSERT ON "Probe""#, "TRUE", r#"NEW."Id""#).await;
 
     let insert = r#"INSERT INTO "Probe" ("Id", "Name") VALUES ('c', 'C')"#;
     // Both rows: the one that is not refused is rolled back with the other.
@@ -64,6 +61,7 @@ async fn a_refused_write_fails_until_it_is_allowed() {
         r#"INSERT INTO "Probe" ("Id", "Name") VALUES ('d', 'D')"#,
         r#"UPDATE "Probe" SET "Name" = 'A2' WHERE "Id" = 'a'"#,
         r#"UPDATE "Probe" SET "Other" = 'o' WHERE "Id" = 'b'"#,
+        r#"DELETE FROM "Probe" WHERE "Id" = 'd'"#,
     ] {
         assert_eq!(run(&db, allowed).await.expect(allowed), 1, "{allowed}");
     }
@@ -72,6 +70,9 @@ async fn a_refused_write_fails_until_it_is_allowed() {
     for statement in [insert, update, delete] {
         run(&db, statement).await.expect(statement);
     }
+    let inserted = take_writes(&db).await;
+    let inserted: Vec<_> = inserted.iter().map(|(_, id)| id.as_deref()).collect();
+    assert_eq!(inserted, [Some("d"), Some("c")]);
 }
 
 /// A condition may look the row up in another table.
@@ -184,11 +185,12 @@ async fn the_tables_and_columns_are_the_schemas() {
 }
 
 /// With the checks off a key may lead nowhere, and `assert_foreign_keys` finds
-/// it where the database does not check its keys itself.
+/// it where the database does not check its keys itself. The table has no rowid,
+/// and the message says `None`, not row 0.
 #[tokio::test]
 async fn foreign_keys_are_checked_unless_turned_off() {
     let db = test_db().await;
-    let orphan = r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ('x', 'y')"#;
+    let orphan = r#"INSERT INTO "FerrofinPendingChildMetadata" ("ItemId") VALUES ('x')"#;
     run(&db, orphan).await.expect_err("no such items");
     assert_foreign_keys(&db).await;
 
@@ -197,7 +199,7 @@ async fn foreign_keys_are_checked_unless_turned_off() {
     check_foreign_keys(&db, true).await;
     run(
         &db,
-        r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ('x', 'z')"#,
+        r#"INSERT INTO "FerrofinPendingChildMetadata" ("ItemId") VALUES ('y')"#,
     )
     .await
     .expect_err("checked again");
@@ -205,6 +207,14 @@ async fn foreign_keys_are_checked_unless_turned_off() {
     let on_sqlite = db.sqlite_pool().is_ok();
     let found = tokio::spawn(async move { assert_foreign_keys(&db).await }).await;
     assert_eq!(found.is_err(), on_sqlite);
+    if let Err(error) = found {
+        let said = error.into_panic();
+        let said = said.downcast_ref::<String>().expect("a message");
+        assert!(
+            said.contains(r#"("FerrofinPendingChildMetadata", None, "BaseItems""#),
+            "{said}"
+        );
+    }
 }
 
 /// The copy differs from its row in the id alone.

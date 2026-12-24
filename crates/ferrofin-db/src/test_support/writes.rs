@@ -6,6 +6,9 @@
 //! `DELETE ON "BaseItems"`. `when` and `value` are SQL over the row, `OLD`
 //! before the write and `NEW` after it. They reach the database as they are, so
 //! they use only what SQLite and PostgreSQL share.
+//!
+//! A refused write undoes its statement on SQLite, and on PostgreSQL the whole
+//! transaction it is in.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -115,7 +118,8 @@ pub async fn record_table_writes(db: &Database, table: &str, value: &str) {
 }
 
 /// The writes [`record_writes`] has recorded since the last call, in order:
-/// each its `event`, as it was given there, and the row's `value`.
+/// each its `event`, as it was given there, and the row's `value`. The rows of
+/// one statement can come in another order on PostgreSQL than on SQLite.
 ///
 /// # Panics
 /// When nothing is being recorded, or the log cannot be read.
@@ -153,23 +157,25 @@ pub async fn check_foreign_keys(db: &Database, on: bool) {
     .await;
 }
 
-/// Asserts that every foreign key leads to a row. PostgreSQL checks each one
-/// itself, as it is written.
+/// Asserts that every foreign key leads to a row. Nothing is looked at on
+/// PostgreSQL, which checks each key itself as it is written: one stored while
+/// [`check_foreign_keys`] had the checks off is not found there.
 ///
 /// # Panics
 /// When a key leads nowhere, or the keys cannot be checked.
 pub async fn assert_foreign_keys(db: &Database) {
     let Ok(pool) = db.sqlite_pool() else { return };
-    let broken: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
-        .fetch_all(pool)
-        .await
-        .expect("check the foreign keys");
+    // The second column is the rowid, NULL for a table without one.
+    let broken: Vec<(String, Option<i64>, String, i64)> =
+        sqlx::query_as("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .expect("check the foreign keys");
     assert!(broken.is_empty(), "{broken:?}");
 }
 
-/// Runs `ddl`, one or more statements, as it is written on either database.
-/// The server's statements are rendered for PostgreSQL, and DDL has no
-/// rendering.
+/// Runs `ddl`, one or more statements. Both databases get the text unchanged,
+/// so it has to be SQL that both accept.
 ///
 /// # Panics
 /// When it fails.
@@ -260,35 +266,30 @@ fn next_name(prefix: &str) -> String {
 
 /// Runs `sqlite` or `postgres`, whichever `db` is, as it is written.
 async fn run(db: &Database, sqlite: String, postgres: String) {
-    match db.writer() {
-        Pool::Sqlite(pool) => sqlx::raw_sql(AssertSqlSafe(sqlite.clone()))
-            .execute(pool)
-            .await
-            .map(drop)
-            .unwrap_or_else(|error| panic!("{error}: {sqlite}")),
-        Pool::Postgres(pool) | Pool::PostgresWriter(pool) => {
-            sqlx::raw_sql(AssertSqlSafe(postgres.clone()))
-                .execute(pool)
-                .await
-                .map(drop)
-                .unwrap_or_else(|error| panic!("{error}: {postgres}"))
+    let (sql, done) = match db.writer() {
+        Pool::Sqlite(pool) => {
+            let done = sqlx::raw_sql(AssertSqlSafe(sqlite.clone())).execute(pool);
+            (sqlite, done.await.map(drop))
         }
-    }
+        Pool::Postgres(pool) | Pool::PostgresWriter(pool) => {
+            let done = sqlx::raw_sql(AssertSqlSafe(postgres.clone())).execute(pool);
+            (postgres, done.await.map(drop))
+        }
+    };
+    done.unwrap_or_else(|error| panic!("{error}: {sql}"));
 }
 
 /// Reads one text column with `sqlite` or `postgres`, whichever `db` is.
 async fn names(db: &Database, sqlite: &str, postgres: &str) -> Vec<String> {
-    match db.writer() {
+    let (sql, names) = match db.writer() {
         Pool::Sqlite(pool) => {
-            sqlx::query_scalar(AssertSqlSafe(sqlite.to_owned()))
-                .fetch_all(pool)
-                .await
+            let names = sqlx::query_scalar(AssertSqlSafe(sqlite.to_owned())).fetch_all(pool);
+            (sqlite, names.await)
         }
         Pool::Postgres(pool) | Pool::PostgresWriter(pool) => {
-            sqlx::query_scalar(AssertSqlSafe(postgres.to_owned()))
-                .fetch_all(pool)
-                .await
+            let names = sqlx::query_scalar(AssertSqlSafe(postgres.to_owned())).fetch_all(pool);
+            (postgres, names.await)
         }
-    }
-    .unwrap_or_else(|error| panic!("{error}: {sqlite}"))
+    };
+    names.unwrap_or_else(|error| panic!("{error}: {sql}"))
 }
