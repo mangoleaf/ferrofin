@@ -50,7 +50,9 @@ use ferrofin_mediaencoding::{
 use ferrofin_model::configuration::EncodingOptions;
 use ferrofin_model::dlna::SubtitleDeliveryMethod;
 use ferrofin_model::dto::MediaSourceInfo;
-use ferrofin_model::entities::{EncoderPreset, HardwareAccelerationType, MediaStreamType};
+use ferrofin_model::entities::{
+    EncoderPreset, HardwareAccelerationType, MediaStreamType, VideoType,
+};
 use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::session::{TranscodeReasons, parse_transcode_reasons};
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -590,6 +592,22 @@ fn query_param<'a>(query_string: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// The subtitle track `request` names: its field, which the legacy `params`
+/// key sets too, else the raw query's.
+fn requested_subtitle_index(request: &HlsStreamRequest) -> Option<i32> {
+    request
+        .subtitle_stream_index
+        .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"))
+}
+
+/// The delivery method `request` names, read as [`requested_subtitle_index`].
+fn requested_subtitle_method(request: &HlsStreamRequest) -> Option<&str> {
+    request
+        .subtitle_method
+        .as_deref()
+        .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
+}
+
 /// Port of `StreamingHelpers.ParseStreamOptions`: every raw query pair whose
 /// key starts with a lower-case letter is a per-codec stream option (the
 /// generated transcode URL lower-cases e.g. `h264-profile`, `aac-profile`,
@@ -668,7 +686,13 @@ fn progressive_container(
     {
         return Ok("ts".to_owned());
     }
+    // A file asked for as `Static` reaches the encoder only when the legacy
+    // `params` key said so, and keeps its source's container. A disc folder
+    // always comes here.
+    let keeps_container =
+        request.is_static && !matches!(source.video_type, Some(VideoType::BluRay | VideoType::Dvd));
     let codec = if is_audio { audio_codec } else { video_codec };
+    let codec = codec.filter(|_| !keeps_container);
     let inferred = codec.and_then(|codec| match codec.to_ascii_lowercase().as_str() {
         "h264" if !is_audio => Some("ts"),
         "hevc" | "av1" if !is_audio => Some("mp4"),
@@ -850,9 +874,7 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         // external/embedded track the PlaybackInfo DTO promised it, on top of
         // the burn-in. An absent method with an index means Encode (the C#
         // enum default).
-        let subtitle_index = request
-            .subtitle_stream_index
-            .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"));
+        let subtitle_index = requested_subtitle_index(request);
         // `AttachMediaSourceInfo` selects a subtitle in its video-request
         // branch alone: an audio request's index selects nothing. Its method is
         // still read, for the master playlist's subtitle group (upstream's
@@ -862,11 +884,8 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         } else {
             subtitle_stream(&media_source.media_streams, subtitle_index)
         };
-        let requested_subtitle_method = request
-            .subtitle_method
-            .as_deref()
-            .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
-            .and_then(parse_subtitle_method);
+        let requested_subtitle_method =
+            requested_subtitle_method(request).and_then(parse_subtitle_method);
         let subtitle_delivery_method = if subtitle_stream.is_some() {
             requested_subtitle_method.unwrap_or(SubtitleDeliveryMethod::Encode)
         } else {
@@ -2887,8 +2906,8 @@ fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool
     // subtitled and non-subtitled transcode of the same item would collide. The
     // method keys it too: the same index with `SubtitleMethod=Encode` vs `Embed`
     // produces different video.
-    query_param_i32(&request.query_string, "SubtitleStreamIndex").hash(&mut hasher);
-    query_param(&request.query_string, "SubtitleMethod").hash(&mut hasher);
+    requested_subtitle_index(request).hash(&mut hasher);
+    requested_subtitle_method(request).hash(&mut hasher);
     request
         .always_burn_in_subtitle_when_transcoding
         .hash(&mut hasher);
@@ -6536,6 +6555,29 @@ mod tests {
         req.query_string = "?SubtitleStreamIndex=2&SubtitleMethod=Embed".to_owned();
         let embed = output_id(&req, "ts", false);
         assert_ne!(encode, embed, "burn vs no-burn must not share cache files");
+    }
+
+    /// The legacy `params` key sets the fields only, so a track or a method
+    /// chosen there names another output, and one the raw query also carries
+    /// names the output it always did.
+    #[test]
+    fn output_id_keys_on_the_subtitle_fields() {
+        let mut req = request("abc");
+        req.query_string = "?params=x".to_owned();
+        let none = output_id(&req, "ts", false);
+        req.subtitle_stream_index = Some(2);
+        let track = output_id(&req, "ts", false);
+        req.subtitle_method = Some("Embed".to_owned());
+        let embed = output_id(&req, "ts", false);
+        assert_ne!(none, track);
+        assert_ne!(track, embed);
+
+        let mut raw = request("abc");
+        raw.query_string = "?SubtitleStreamIndex=2&SubtitleMethod=Embed".to_owned();
+        let from_query = output_id(&raw, "ts", false);
+        raw.subtitle_stream_index = Some(2);
+        raw.subtitle_method = Some("Embed".to_owned());
+        assert_eq!(output_id(&raw, "ts", false), from_query);
     }
 
     #[test]
@@ -10806,6 +10848,18 @@ mod tests {
             "mkv"
         );
         let mut source = source;
+        let mut fixed = request("abc");
+        fixed.is_static = true;
+        for (video_type, container) in [
+            (Some(VideoType::VideoFile), "mkv"),
+            (Some(VideoType::BluRay), "ts"),
+        ] {
+            source.video_type = video_type;
+            assert_eq!(
+                progressive_container(&fixed, false, &source, Some("h264"), None).unwrap(),
+                container
+            );
+        }
         source.is_infinite_stream = true;
         let mut request = request("abc");
         request.output_container = Some("..".to_owned());

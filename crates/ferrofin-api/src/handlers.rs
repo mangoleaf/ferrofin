@@ -1107,6 +1107,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "progressive-transcode",
     "stream-media-source",
     "stream-parameter-patterns",
+    "stream-params-key",
     "transcode-arguments",
     "trickplay-extraction",
     "image-extraction",
@@ -2841,6 +2842,52 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    binding, and the rest of each operation",
         date: "2026-11-15",
         divergences: &[],
+    },
+    VerifiedSubsystem {
+        key: "stream-params-key",
+        upstream_file: "Jellyfin.Api/Helpers/StreamingHelpers.cs",
+        upstream_method: "ParseParams",
+        ferrofin: "The legacy params query key of the 17 stream operations that declare it, whose \
+                   ;-separated positions overwrite the parameters they stand for. handlers/hls.rs \
+                   apply_params, called where GetStreamingState calls ParseParams, first of all, \
+                   by the seven DynamicHlsController actions and by get_video_stream, \
+                   get_video_stream_by_container, get_audio_stream and \
+                   get_audio_stream_by_container: after authorization and the \
+                   [RegularExpression] complaints, which read the parameters as sent, and before \
+                   the item and version check. A blank position leaves its field; an audio request \
+                   neither applies nor parses the video-only positions; a codec (4, 5), profile \
+                   (18) or subtitle codec (30) outside ContainerValidationRegex and a level (15) \
+                   outside LevelValidationRegex are dropped; the numbers are int.Parse, long.Parse \
+                   and float.Parse with the invariant culture; Static (3) decides between the file \
+                   and the encoder for audio (AudioHelper.GetAudioStream) and not for video \
+                   (GetVideoStream branches on its own parameter), where it names the output after \
+                   the source's container (planner.rs progressive_container). The key stays in \
+                   the query the playlists forward, so the media playlist and the segments apply \
+                   it from their own URLs, and planner.rs output_id reads the subtitle fields it sets. \
+                   /Audio/{itemId}/universal declares no params and reads none. Compared at the \
+                   pinned v12.4 tag and against a stock 12.4 container (2026-12-24), by the ffmpeg \
+                   command lines of the same request made with params and with the named \
+                   parameters. Positions 0, 19, 21, 23 and 28 (DeviceProfileId, cabac, api_key, the \
+                   item id, Tag) change nothing on either side. Not part of this row: \
+                   CopyTimestamps (24), RequireAvc (29) and RequireNonAnamorphic (31), whose own \
+                   parameters are not bound either (gl-1040)",
+        date: "2026-12-24",
+        divergences: &[
+            "A number that does not parse answers 400 with nothing looked up or started. \
+             Upstream's FormatException or OverflowException is an unhandled 500. Jellyfin bug \
+             not ported.",
+            "A level is held to the whole-value match its own parameter has. Upstream's \
+             IsMatch is unanchored here alone: \" 31 \" is level 31, and 41abc is taken and \
+             then read as no level (NormalizeTranscodingLevel). Here both leave the named \
+             level standing. The codec, profile and subtitle codec patterns are held the same \
+             way, so a value ending in a line break is dropped too.",
+            "A SubtitleMethod (25) that is a comma list or a number naming no member is \
+             ignored. Enum.TryParse takes both, as a value that burns nothing in.",
+            "TranscodeReasons (33) is read as a comma list of names; other text is ignored.",
+            "A video transcode that Static (3) names after its source's container takes the first \
+             name of a list. Upstream takes the whole list (an mp4's mov,mp4,m4a,…), which no \
+             muxer knows, and answers 500. Jellyfin bug not ported.",
+        ],
     },
     VerifiedSubsystem {
         key: "transcode-arguments",
@@ -8268,7 +8315,8 @@ pub const VERIFIED: &[Verified] = &[
                then [Required], client from query/required.json; \
                JsonBody DisplayPreferencesDto, resolve_item_id: Guid.TryParse else GetMD5, \
                take_pref/take_nullable_pref, enum_try_parse for Enum.TryParse/Enum.Parse, \
-               parse_dotnet_int/parse_dotnet_bool for int.Parse/bool.Parse) → ferrofin-core \
+               query_parse.rs parse_dotnet_int and parse_dotnet_bool for int.Parse/bool.Parse) \
+               → ferrofin-core \
                display_preferences_manager.rs (get_display_preferences, \
                get_item_display_preferences, set_custom_item_display_preferences, \
                update_item_display_preferences, update_display_preferences, \
