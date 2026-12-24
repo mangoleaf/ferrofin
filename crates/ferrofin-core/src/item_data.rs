@@ -739,7 +739,7 @@ pub(crate) async fn sync_saved_playlist_in(
     conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
-    let has_row: Option<i64> =
+    let has_row: Option<i32> =
         sql::query_scalar(r#"SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_optional(&mut *conn)

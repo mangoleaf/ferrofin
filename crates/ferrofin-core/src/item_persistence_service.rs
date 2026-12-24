@@ -650,7 +650,7 @@ pub(crate) async fn insert_named_item_in(
     )
     .bind(guid_to_db(id))
     .bind(type_name)
-    .bind(i64::from(is_folder))
+    .bind(is_folder)
     .bind(name)
     .bind(crate::kinds::saved_sort_name(kind, name, None))
     .bind(container.map(guid_to_db))
@@ -664,7 +664,7 @@ pub(crate) async fn insert_named_item_in(
     ))
     .bind(crate::text_util::get_clean_value(name))
     .bind(datetime_to_db(chrono::Utc::now()))
-    .bind(i64::from(is_locked))
+    .bind(is_locked)
     .bind(unrated_type_name(kind))
     .execute(&mut *conn)
     .await
@@ -3868,7 +3868,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+        let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_optional(self.db.pool())
             .await
@@ -5428,7 +5428,7 @@ pub(crate) async fn user_weights(
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
         let sql = item_user_weights_sql(chunk.len());
-        let mut query = sql::query_as::<(String, bool, Option<String>, i64, bool, bool)>(
+        let mut query = sql::query_as::<(String, bool, Option<String>, i32, bool, bool)>(
             sql::AssertSqlSafe(sql.as_str()),
         );
         for id in chunk {
@@ -5444,7 +5444,7 @@ pub(crate) async fn user_weights(
                 id,
                 has_user_data,
                 last_played: last_played.as_deref().and_then(parse_stored_datetime),
-                play_count,
+                play_count: i64::from(play_count),
                 edited,
                 linked,
             });
@@ -6143,7 +6143,7 @@ pub(crate) async fn links_under(
                WHERE "ParentId" IN ({}) ORDER BY "ParentId", "SortOrder""#,
             ferrofin_db::numbered_placeholders(1..=chunk.len())
         );
-        let mut query = sql::query_as::<(String, String, i64, i64)>(sql::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<(String, String, i32, i64)>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -6152,7 +6152,7 @@ pub(crate) async fn links_under(
                 links
                     .entry(parent)
                     .or_default()
-                    .push((child, child_type, sort));
+                    .push((child, i64::from(child_type), sort));
             }
         }
     }
@@ -6395,15 +6395,15 @@ async fn write_scanned_members(
     replace: bool,
 ) -> Result<Option<usize>, sqlx::Error> {
     // Manual links (`LinkedChildType.Manual`).
-    let mut ids: Vec<(Uuid, i64)> = members.into_iter().map(|id| (id, 0)).collect();
-    let stored: Vec<(String, i64)> = sql::query_as(
+    let mut ids: Vec<(Uuid, i32)> = members.into_iter().map(|id| (id, 0)).collect();
+    let stored: Vec<(String, i32)> = sql::query_as(
         r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
     .bind(playlist)
     .fetch_all(&mut *conn)
     .await?;
-    let stored: Vec<(Uuid, i64)> = stored
+    let stored: Vec<(Uuid, i32)> = stored
         .into_iter()
         .filter_map(|(id, kind)| Uuid::parse_str(&id).ok().map(|id| (id, kind)))
         .collect();
@@ -6468,7 +6468,7 @@ async fn resolve_playlist_member(
     let Some(id) = member.item_id else {
         return Ok(None);
     };
-    let stored: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+    let stored: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(&mut *conn)
         .await?;
@@ -6533,7 +6533,7 @@ pub(crate) async fn alternate_version_child_type(
     item_id: Uuid,
     primary_id: Uuid,
 ) -> Result<i64, ServiceError> {
-    let owned: Option<i64> = sql::query_scalar(
+    let owned: Option<i32> = sql::query_scalar(
         r#"SELECT 1 FROM "BaseItems"
            WHERE "Id" = ?1 AND "OwnerId" = ?2 AND "ExtraType" IS NULL"#,
     )
@@ -7472,12 +7472,13 @@ async fn deletion_closure_rows(
 /// child reached by its id. The `CROSS JOIN` pins that order: left free,
 /// SQLite may drive the sum from `BaseItems."IsFolder"` (every non-folder
 /// row in the database) and probe `AncestorIds` per row. `EXPLAIN QUERY
-/// PLAN` pinned by `folder_aggregates_seek_from_the_ancestor_closure`.
+/// PLAN` pinned by `folder_aggregates_seek_from_the_ancestor_closure`. The
+/// `CAST` is for PostgreSQL, whose sum of BIGINTs is a NUMERIC.
 pub(crate) fn folder_run_time_sums_sql(n: usize, kinds: usize) -> String {
     let types = ferrofin_db::numbered_placeholders(n + 1..=n + kinds);
     format!(
         r#"SELECT f."Id", f."RunTimeTicks",
-                  (SELECT COALESCE(SUM(c."RunTimeTicks"), 0)
+                  (SELECT CAST(COALESCE(SUM(c."RunTimeTicks"), 0) AS BIGINT)
                      FROM "AncestorIds" AS a
                      CROSS JOIN "BaseItems" AS c ON c."Id" = a."ItemId"
                     WHERE a."ParentItemId" = f."Id" AND c."IsFolder" = 0

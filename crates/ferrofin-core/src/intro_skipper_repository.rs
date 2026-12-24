@@ -68,8 +68,9 @@ const SEGMENT_COLUMNS: &str =
     r#""ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash""#;
 
 /// The columns [`SegmentRow`] reads from a tombstone, which is never a
-/// user's.
-const TOMBSTONE_COLUMNS: &str = r#""ItemId", "Type", "Start", "End", 0, "Source", "ConfigHash""#;
+/// user's. `FALSE`, not `0`: PostgreSQL reads a `bool` only from a boolean.
+const TOMBSTONE_COLUMNS: &str =
+    r#""ItemId", "Type", "Start", "End", FALSE, "Source", "ConfigHash""#;
 
 /// A row whose `ItemId` is not a GUID is skipped (with a warning) rather than
 /// read as the nil id. `IsUserProvided` says a user entered it, whatever its
@@ -100,9 +101,9 @@ fn to_segment(
 }
 
 /// The rows of one item's mode (`?1`, `?2`), only those within the epsilon
-/// `?6` of the range `?4`–`?5` when `?3` says a range is given.
+/// `?6` of the range `?4`–`?5` when `?3`, a `bool`, says a range is given.
 const RANGE_MATCH: &str = r#""ItemId" = ?1 AND "Type" = ?2
-    AND (?3 = 0 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#;
+    AND (NOT ?3 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#;
 
 /// Rows of one item, mode and range in two tables `a` and `b`.
 const SAME_RANGE: &str = r#"b."ItemId" = a."ItemId" AND b."Type" = a."Type"

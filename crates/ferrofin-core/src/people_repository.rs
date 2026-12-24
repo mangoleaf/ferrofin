@@ -1315,7 +1315,7 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
         qb.push(r#" AND bi."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#);
         qb.push_bind(guid_to_db(user_id));
         qb.push(r#" AND ud."IsFavorite" = "#);
-        qb.push_bind(i64::from(is_favorite));
+        qb.push_bind(is_favorite);
         qb.push("))");
     }
     if !filter.item_id.is_nil() {

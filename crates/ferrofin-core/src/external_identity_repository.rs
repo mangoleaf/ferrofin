@@ -84,7 +84,7 @@ fn to_identity(row: Row) -> Option<ExternalIdentity> {
 
 /// Whether a user has the stored id `user`.
 async fn user_exists(tx: &mut sql::Conn<'_>, user: &str) -> Result<bool, ServiceError> {
-    let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
+    let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
         .bind(user)
         .fetch_optional(tx)
         .await

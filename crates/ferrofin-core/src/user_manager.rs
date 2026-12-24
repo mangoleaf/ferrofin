@@ -2164,14 +2164,14 @@ impl UserManager for FerrofinUserManager {
 /// two-queries-per-DTO pair — with a single `UNION ALL` over the two small
 /// indexed `(UserId, Kind)` tables: the DTO-building path is a per-request hot
 /// path (`/Users/Me`, authenticate), so round-trips matter more than rows.
-/// `Permissions.Value` is an INTEGER bool; `CAST(… AS TEXT)` unifies the value
-/// column ("0"/"1") across the union.
+/// The two casts give a permission's bool as "0"/"1" for the union's text column
+/// on both backends: PostgreSQL's boolean cast straight to text is "false"/"true".
 async fn load_permission_and_preference_maps(
     pool: &sql::Pool,
     user_id: &str,
 ) -> Result<(HashMap<i32, bool>, HashMap<i32, String>), ServiceError> {
-    let rows: Vec<(i64, i32, String)> = sql::query_as(
-        r#"SELECT 0 AS "Src", "Kind", CAST("Value" AS TEXT) AS "Value"
+    let rows: Vec<(i32, i32, String)> = sql::query_as(
+        r#"SELECT 0 AS "Src", "Kind", CAST(CAST("Value" AS INTEGER) AS TEXT) AS "Value"
            FROM "Permissions" WHERE "UserId" = ?1
            UNION ALL
            SELECT 1, "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?1"#,
