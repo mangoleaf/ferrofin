@@ -353,6 +353,11 @@ async fn item_value_ids(
     Ok(ids)
 }
 
+/// Stores the id an item has at a provider, over the one it had there.
+const PROVIDER_ID_UPSERT_SQL: &str = r#"INSERT INTO "BaseItemProviders"
+    ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
+    ON CONFLICT ("ItemId", "ProviderId") DO UPDATE SET "ProviderValue" = excluded."ProviderValue""#;
+
 /// Replaces `item_id`'s external-id rows (`BaseItemProviders`) with `ids`, in
 /// `tx`. Blank keys and values are not ids (the C# `SetProviderId` drops them).
 async fn write_provider_ids(
@@ -370,16 +375,13 @@ async fn write_provider_ids(
         if provider.trim().is_empty() || value.trim().is_empty() {
             continue;
         }
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(&id)
-        .bind(provider)
-        .bind(value)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(&id)
+            .bind(provider)
+            .bind(value)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -751,16 +753,13 @@ pub(crate) async fn set_provider_ids_in(
     ids: &[(String, String)],
 ) -> Result<(), ServiceError> {
     for (provider, value) in ids {
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(provider)
-        .bind(value)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(guid_to_db(id))
+            .bind(provider)
+            .bind(value)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -3561,16 +3560,13 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // One row per (item, provider key) — the table's primary key — so a
         // re-save replaces the value (the C# `ProviderIds[key] = value` write).
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(provider)
-        .bind(value)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(guid_to_db(item_id))
+            .bind(provider)
+            .bind(value)
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -8483,16 +8479,13 @@ async fn write_owned_relations(
             .await
             .map_err(db_err)?;
         for (provider, value) in ids {
-            sql::query(
-                r#"INSERT OR REPLACE INTO "BaseItemProviders"
-                   ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-            )
-            .bind(&row.id)
-            .bind(provider)
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            sql::query(PROVIDER_ID_UPSERT_SQL)
+                .bind(&row.id)
+                .bind(provider)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
     }
     if let Some(images) = &copy.images {

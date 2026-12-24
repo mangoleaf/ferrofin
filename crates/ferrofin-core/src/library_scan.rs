@@ -10446,8 +10446,8 @@ impl LibraryScanner {
             }
         } else {
             // Otherwise only what the record does not hold as it is: a new
-            // id, or a replaced value (`save_provider_id` is INSERT OR
-            // REPLACE on the item and provider).
+            // id, or a replaced value (`save_provider_id` is an
+            // upsert on the item and provider).
             for (key, value) in &settled.upserts {
                 if let Err(err) = self.persistence.save_provider_id(item_id, key, value).await {
                     tracing::warn!(%err, %item_id, provider = key, "failed to persist provider id");
@@ -25522,7 +25522,7 @@ fn settle_provider_ids(
 /// `local` followed by the entries of `remote` whose key `local` does not
 /// already hold.
 ///
-/// NFO ids lead: `save_provider_id` is INSERT OR REPLACE, so a user's pinned
+/// NFO ids lead: `save_provider_id` is an upsert, so a user's pinned
 /// id must not be overwritten by one a remote search guessed for the same key.
 ///
 /// It checks no id's validity: the ids it builds are what the fetchers look an
