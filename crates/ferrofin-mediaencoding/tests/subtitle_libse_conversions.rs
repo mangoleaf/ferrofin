@@ -61,11 +61,10 @@ fn targets(ext: &str) -> &'static [(&'static str, &'static str)] {
             ("json", "json"),
             ("ttml", "ttml"),
         ],
-        // TODO(gl-816): add ("ass", "ass") once the ASS writer's `WebVttToAssa` branch
-        // is ported; Jellyfin's output for it is already under `expected/`.
         "vtt" => &[
             ("webvtt", "vtt"),
             ("srt", "srt"),
+            ("ass", "ass"),
             ("ssa", "ssa"),
             ("json", "json"),
             ("ttml", "ttml"),
@@ -162,6 +161,8 @@ fn first_difference(actual: &str, expected: &str) -> String {
 #[case::name_prefixes_before_two_italic_lines("colons.srt", "plain", 0, 0, false)]
 #[case::dotnet_digit_and_letter_classes("charclass.srt", "plain", 0, 0, false)]
 #[case::webvtt_cue_settings_styles_and_a_fractional_timestamp_map("cues.vtt", "plain", 0, 0, false)]
+#[case::webvtt_every_style_property_and_malformed_style_blocks("styles.vtt", "plain", 0, 0, false)]
+#[case::webvtt_class_spans_inside_cues("spans.vtt", "plain", 0, 0, false)]
 #[case::two_digit_fractions_read_as_frames("frames.srt", "plain", 0, 0, false)]
 #[case::malformed_time_codes_and_text_libse_repairs("repairs.srt", "plain", 0, 0, false)]
 #[case::a_missing_number_line_and_a_stray_line("unnumbered.srt", "plain", 0, 0, false)]

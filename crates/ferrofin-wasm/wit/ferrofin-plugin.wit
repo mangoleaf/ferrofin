@@ -638,7 +638,9 @@ world plugin {
     /// consumer loses oldest events rather than slowing the server.
     /// `LibraryChanged` is each batch of library changes the server
     /// announces, unfiltered by user, `LibraryUpdateDuration` seconds after
-    /// the batch's first change.
+    /// the batch's first change. `PlaybackProgress` is each report of a
+    /// client, and one a second in between while a session plays, with
+    /// `IsAutomated` true and an estimated position.
     export on-event: func(event-name: string, event-json: string);
 
     /// Offers metadata for one library item when the library scanner

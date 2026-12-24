@@ -1027,6 +1027,8 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// `subtitle-cache` is when the extracted or converted copy of a subtitle
 /// track is served and when it is made again, which the subtitle stream
 /// operations, whose rows do not exist yet, and a burned-in track share.
+/// `subtitle-conversion` is the text those operations send when a subtitle is
+/// asked for in a format other than its own.
 /// `websocket-streams` is
 /// the `/socket` dashboard streams, which no contract operation describes;
 /// `trickplay-extraction` is the ffmpeg run that writes a video's trickplay
@@ -1103,6 +1105,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "static-file-ranges",
     "escape-charsets",
     "subtitle-cache",
+    "subtitle-conversion",
     "paging-sort",
     "websocket-streams",
     "scan-failure-isolation",
@@ -3741,6 +3744,34 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         ],
     },
     VerifiedSubsystem {
+        key: "subtitle-conversion",
+        upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
+        upstream_method: "ConvertSubtitles",
+        ferrofin: "What a text subtitle asked for in another format is answered with: \
+                   ferrofin-mediaencoding subtitles/encoder.rs convert_subtitles, filter_events \
+                   and Writer, compared with ConvertSubtitles, FilterEvents and TryGetWriter, and \
+                   a WebVTT source asked for as ASS (gl-816), ssa.rs to_text_ass and \
+                   webvtt_to_assa.rs, compared with AdvancedSubStationAlpha.ToText, \
+                   WebVttToAssa.Convert, WebVttHelper.GetStyles and GetSsaStylesFromHeader of \
+                   libse 4.0.12, the version Jellyfin 12.4 pins. The other loaders and writers \
+                   are held to the output of that libse by the byte-for-byte cases of \
+                   subtitle_libse_conversions.rs, not by a comparison of their code.",
+        date: "2026-12-23",
+        divergences: &[
+            "An SSA or ASS script's Comment: events are left out of WebVTT, SubRip, TTML and \
+             JSON, where Jellyfin shows them as subtitle lines. A Jellyfin bug, deliberately \
+             not ported.",
+            "One conversion writes at most 32 Mi UTF-16 units through the class tags of a \
+             WebVTT source, and as many bytes of repeated style fields; past that a cue only \
+             loses its tags and a style is the default one. libse has no limit, so a crafted \
+             file of a few megabytes makes it write gigabytes.",
+            "A WebVTT file asked for as ASS is converted whatever its NOTE says. libse looks \
+             for [V4+ Styles], [V4 Styles] and the two TTML namespaces anywhere in the header \
+             first, and a NOTE holding one leaves the class tags as text. A Jellyfin bug, \
+             deliberately not ported.",
+        ],
+    },
+    VerifiedSubsystem {
         key: "escape-charsets",
         upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
         upstream_method: "GetSubtitleStream",
@@ -5422,6 +5453,8 @@ pub const VERIFIED: &[Verified] = &[
                GetItemInfo), and cleared by on_playback_stopped (RemoveNowPlayingItem); the \
                PlayState and PlaylistItemId are the last report's (update_now_playing; \
                UpdateNowPlayingItem, MediaSourceId the item's own when none is reported), the \
+               position and LastActivityDate moving on a second each second until the next one \
+               (run_automatic_progress; SessionInfo.StartAutomaticProgress), the \
                stop keeps a reported NowPlayingQueue and resets the PlayState \
                (OnPlaybackStopped, RemoveNowPlayingItem); TranscodingInfo is cleared by a report \
                that does not transcode, by the stop and by a transcode that fails to start \
@@ -5442,7 +5475,7 @@ pub const VERIFIED: &[Verified] = &[
                NowPlayingQueueFullItems is never sent (v12.4's SessionInfoDto has none); the \
                pool loses a session where upstream's does (report_session_ended, close_if_needed; \
                ReportSessionEnded, CloseIfNeededAsync) and also to evict_idle_sessions",
-        date: "2026-11-11",
+        date: "2026-12-23",
         divergences: SESSIONS_DIVERGENCES,
         refs: &[],
     },
@@ -5491,7 +5524,8 @@ pub const VERIFIED: &[Verified] = &[
                → ferrofin-core session_manager.rs on_playback_start (SessionManager.OnPlaybackStart: \
                update_live_stream_session_mapping, update_now_playing for UpdateNowPlayingItem \
                with the report's own Item as sent, else the NowPlayingItem kept or named on the \
-               library row it read (NowPlayingItem::of), the ClearTranscodingInfo \
+               library row it read (NowPlayingItem::of) and, for StartAutomaticProgress, the \
+               position run_automatic_progress advances from, the ClearTranscodingInfo \
                of a report that does not transcode, record_playback_start per session user on \
                progress_item for GetProgressItem only for a library item, the log line and the \
                PlaybackStart event's MediaInfo (NowPlayingItem::media_info: \
@@ -5499,7 +5533,7 @@ pub const VERIFIED: &[Verified] = &[
                item, and its Item (playback_library_item) the library item) → \
                playback_activity.rs (PlaybackStartLogger, from that MediaInfo and Item: the \
                entry's ItemId and the theme-media check from Item, reading nothing)",
-        date: "2026-11-11",
+        date: "2026-12-23",
         divergences: PLAYBACK_START_DIVERGENCES,
         refs: &["user-data"],
     },
@@ -5528,13 +5562,19 @@ pub const VERIFIED: &[Verified] = &[
                (SessionManager.OnPlaybackProgress: kept_now_playing_item, else the row the \
                session holds for that ItemId (library_row, FullNowPlayingItem) or the one read \
                for GetNowPlayingItem, the report's own Item as sent in its place \
-               (NowPlayingItem::of), update_now_playing with the check-in only when not automated, \
+               (NowPlayingItem::of), update_now_playing, where only a client's report sets the \
+               check-in's time and position and runs StartAutomaticProgress, \
                the ClearTranscodingInfo of a report that does not transcode, update_play_progress \
-               per session user for OnPlaybackProgress(user, item, info) only for a library item, \
+               per session user for OnPlaybackProgress(user, item, info) only for a library item \
+               a client reported, \
                update_live_stream_session_mapping, the PlaybackProgress event carrying the \
                now-playing item's NowPlayingItem::media_info for MediaInfo = info.Item and \
-               playback_library_item for Item)",
-        date: "2026-11-11",
+               playback_library_item for Item; between reports run_automatic_progress, one loop \
+               for SessionInfo's timers, whose advance_positions is OnProgressTimerCallback and \
+               the automated OnPlaybackProgress: the position, LastActivityDate, \
+               ClearTranscodingInfo and an IsAutomated event, which the server's \
+               subscribe_transcode_keep_alive answers for TranscodeManager.OnPlaybackProgress)",
+        date: "2026-12-23",
         divergences: PLAYBACK_PROGRESS_DIVERGENCES,
         refs: &["user-data"],
     },
@@ -5561,8 +5601,8 @@ pub const VERIFIED: &[Verified] = &[
                KillTranscodingJobs, only for a PlaySessionId that is not blank, awaited with its \
                partial-file deletion) → ferrofin-core \
                session_manager.rs on_playback_stopped \
-               (SessionManager.OnPlaybackStopped: the negative-position refusal after releasing the \
-               live stream, the reported NowPlayingQueue and PlaylistItemId, RemoveNowPlayingItem's \
+               (SessionManager.OnPlaybackStopped: StopAutomaticProgress, the negative-position \
+               refusal after releasing the live stream, the reported NowPlayingQueue and PlaylistItemId, RemoveNowPlayingItem's \
                PlayState reset and ClearTranscodingInfo, save_stopped_play_state per session user \
                unless the playback failed, close_live_stream_if_needed \
                (CloseLiveStreamIfNeededAsync, whose close is media_source_manager.rs \
@@ -5574,9 +5614,9 @@ pub const VERIFIED: &[Verified] = &[
                (playback_media_info), none once \
                the library no longer has it; its Item (playback_library_item) the library item; \
                the idle stop carries a reported Item the session shows, as CheckForIdlePlayback's \
-               Item = session.NowPlayingItem) → playback_activity.rs (PlaybackStopLogger, from \
+               Item = session.NowPlayingItem, and LastPlaybackCheckInPositionTicks) → playback_activity.rs (PlaybackStopLogger, from \
                that MediaInfo and Item, reading nothing)",
-        date: "2026-11-11",
+        date: "2026-12-23",
         divergences: PLAYBACK_STOP_DIVERGENCES,
         refs: &["user-data"],
     },
@@ -12385,9 +12425,8 @@ const LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS: &str = "A LiveStreamId is registered 
 /// `POST /PlayingItems/{itemId}`).
 const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    AUTOMATIC_PROGRESS,
     LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
-    "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
-     advance between reports. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
      gl-666.",
 ];
@@ -12395,9 +12434,8 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
 /// The divergences of the two playback-progress reports.
 const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    AUTOMATIC_PROGRESS,
     LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
-    "SessionInfo.StartAutomaticProgress is not re-armed by a report, so no automated progress \
-     follows it. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
      gl-666.",
 ];
@@ -12461,6 +12499,15 @@ const NOW_PLAYING_ITEM_BUILT_ON_READ: &str = "A playback report keeps the item i
      item's own fields are those of the row the report read, and its streams, images and \
      chapters are those the first listing finds. Owner decision (gl-1242, 2026-11-04).";
 
+/// How a session's position advances between two reports: shared by the start
+/// and progress reports and `GET /Sessions`.
+const AUTOMATIC_PROGRESS: &str = "Automatic progress changes the session in one step, under the \
+     lock a stop takes, and only while the session plays an item. Upstream's timer callback \
+     running as the stop arrives shows the item as playing again, and its timer has no end for \
+     an item the library no longer has. Jellyfin bugs not ported. Until a listing has built the \
+     NowPlayingItem, the position is bounded by its library row's runtime, not by its media \
+     source's.";
+
 /// How much of the authorization header's client strings is kept (owner
 /// decision 2026-12-23, gl-1491), on the rows of the routes that store or show
 /// them.
@@ -12476,6 +12523,7 @@ const CLIENT_STRINGS_CUT: &str = "The Authorization header's DeviceId is cut at 
 /// The accepted divergences of `GET /Sessions`.
 const SESSIONS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    AUTOMATIC_PROGRESS,
     CLIENT_STRINGS_CUT,
     "A NowPlayingItem whose media source lookup fails is shown without its streams, and one \
      whose build fails is not shown, while the report itself has succeeded and saved the \

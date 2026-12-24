@@ -2648,7 +2648,10 @@ async fn a_stop_at_a_negative_position_releases_the_live_stream_and_keeps_the_re
         .await
         .unwrap();
     assert_eq!(
-        (snapshot.now_playing_item_id, snapshot.is_playing),
+        (
+            snapshot.now_playing_item_id,
+            snapshot.automatic_progress.is_some()
+        ),
         (Some(item), false)
     );
     let user_data = FerrofinUserDataManager::new(
@@ -5289,6 +5292,9 @@ mod report_reads;
 
 /// The item a playback event carries for its consumers.
 mod playback_events;
+
+/// A playing session's position between its client's reports.
+mod automatic_progress;
 
 /// The session DTO members that do not follow the playback state.
 mod session_dto;
