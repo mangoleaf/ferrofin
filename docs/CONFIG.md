@@ -99,7 +99,7 @@ page says so beside its name, and a save fails with a message naming it.
 Each setting is edited on one line: its name and description, with its field, its unit and
 **Reset to default** beside them (below them on a narrow screen). The field shows the value
 `config.toml` holds. When it holds none, the field shows the default, muted: as a number box's or
-a text box's placeholder (a described default such as "8, capped at the cores" too), or as a
+a text box's placeholder (a described default such as "the number of cores" too), or as a
 checkbox or an option set the way the default sets it. The field is the one for the setting's
 kind: a checkbox for on or off, a number box with the setting's limits, an **Auto** checkbox with
 a number box for a count that can be `auto`, a list of named options for a choice, a text box for
@@ -324,8 +324,9 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 ## Database
 
 Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
-below are for running it on a PostgreSQL server, **which is not available in this build yet**:
-`postgres` is accepted and its settings are checked, then the server stops and says so.
+below are for running it on a PostgreSQL server, version 17 or later, **which this build cannot do
+yet**: with `postgres` it connects, checks the server and the database, creates its tables there,
+then stops and says so.
 
 ```toml
 [database]
@@ -344,26 +345,32 @@ a restart.
 | `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
 | `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
 | `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
-| `FERROFIN_DATABASE_PASSWORD_FILE` | none | A file that holds the password instead, such as a mounted secret. It has no flag; its path is never reported. |
-| `FERROFIN_DATABASE_SSL_MODE` | `prefer` | TLS to the PostgreSQL server, by libpq's names: `disable`, `prefer` (when the server offers it), `require`, `verify-ca` (and the certificate is signed by a trusted authority) or `verify-full` (and it names the host). Also `--database-ssl-mode`. |
-| `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | The root certificate the PostgreSQL server's is checked against. Also `--database-ssl-root-cert`. |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | none | A file that holds the password instead, such as a mounted secret. It is read on every start, and one line end at its end is dropped. It has no flag; its path is never reported. |
+| `FERROFIN_DATABASE_SSL_MODE` | `prefer` | TLS to the PostgreSQL server, by libpq's names: `disable`, `prefer` (when the server offers it), `require`, `verify-ca` (and the certificate is signed by a trusted authority) or `verify-full` (and it names the host). With a root certificate, `require` checks the authority too, as `verify-ca`. Also `--database-ssl-mode`. |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | A PEM file with a certificate authority to trust for the PostgreSQL server's certificate, besides those of the operating system (libpq's `sslrootcert` trusts only the file's). `disable` and `prefer` check no certificate, so the server logs a warning when it is set with one of them. Also `--database-ssl-root-cert`. |
 
 A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
 mode, on any other of these settings while the backend is `sqlite`, on a missing host, user or
-name while it is `postgres`, and on a password and a password file both set.
-`FERROFIN_DB_POOL`, [below](#library--database), sizes the connection pool.
+name while it is `postgres`, and on a password and a password file both set. With `postgres` it also
+stops while one of these variables of PostgreSQL's own clients is in its environment (`PGHOST`,
+`PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`,
+`PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they would change the connection unseen.
+
+The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
+`FERROFIN_DB_POOL` and `FERROFIN_DB_STATEMENT_CACHE`, [below](#library--database), size the
+connection pool, which has one connection more, for writes.
 
 ## Library & database
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_LIBRARY_ROOTS` | none | Folders a fresh install starts with as libraries, separated by the OS path-list separator (`:` on Linux); in `config.toml`, `library_roots` is an array of paths. On the boot that creates the database's administrator, each folder becomes a library named after it (`/media/Movies` → `Movies`; a name already taken gets a number, `Movies2`), with no content type (mixed content) and Jellyfin's default library options (real-time monitoring off), both changeable in the dashboard; then one library scan starts in the background. A folder that does not exist, is not a directory or is already a library's location is skipped with a warning. Every later boot, and an adopted Jellyfin database, ignores the setting, so a library removed in the dashboard does not come back. |
-| `FERROFIN_DB_POOL` | `auto` | SQLite connection count, or `auto` (sizes to cores — the measured optimum). |
-| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_POOL` | `auto` | How many connections read the database, or `auto` (sizes to cores — the measured optimum on SQLite). |
+| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each database connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
 | `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
-| `FERROFIN_SCAN_PROBE_CONCURRENCY` | `8` (capped at cores) | ffprobe processes a library scan keeps in flight. The probe is the bulk of scan time, so this is the scan's main throughput knob: measured ~3.7× at `4` and ~10× at `16` over serial probing on a local SSD. Keep it low on a spinning disk or a network mount, where a wide window turns sequential reads into seek thrash. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. |
+| `FERROFIN_SCAN_PROBE_CONCURRENCY` | the number of cores | The most ffprobe processes a library scan runs at once. The dashboard's "Parallel library scan tasks limit" (**Dashboard → General**) applies too, and the smaller of the two wins: left empty, that limit is the core count minus 3 (at least 1), as in Jellyfin, so by default a scan runs at most 1 probe at once on 4 cores, 5 on 8, 13 on 16 and 29 on 32. The dashboard's limit also covers the scan's folder reads and applies without a restart; this setting covers the probes alone and can only lower their number. The probe is the bulk of scan time: 16 at once was measured at ~10× the speed of one on a local SSD. Lower either limit for a library on a spinning disk or a network mount, where many probes at once can turn sequential reads into seeks. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `scan_probe_concurrency`. |
 | `FERROFIN_SCAN_DIRECTORY_CACHE_RECORDS` | `100000` | How many directory-listing records one library scan keeps (a folder counts each entry plus one). A scan lists each folder once and every item in it reads that listing; once the scan holds this many records it drops them all and lists folders again as it reaches them. This bounds the memory a huge library's scan spends on listings. The default is Jellyfin's (`DirectoryService.MaxCachedRecords`). `1000` to `10000000` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `scan_directory_cache_records`. |
 | `FERROFIN_AUTH_CACHE_TTL_SECS` | `30` | Seconds a resolved access token (its device, user and policy, or an API key's name, or the rejection of a token that matched nothing) is served from memory before the database is read again. Every change made through the server applies at once; this only bounds how long a change made outside it, in the database itself, goes unseen. `5` to `300`. The `config.toml` key is `auth_cache_ttl_secs`. |
 | `FERROFIN_ROW_CACHE_TTL_SECS` | `30` | Seconds the per-user access check serves a user's permissions and preferences, the libraries' rows and options, and the views' and the playlists folder's rows, from memory. Queries scoped to the user's libraries, the home screen's views and every lookup of a library's physical folders read the same cached rows and options. Whether a Live TV tuner is configured, which decides whether Live TV is offered, is cached the same way. As for the auth cache, every change made through the server applies at once, and this only bounds changes made outside it (the database, a library's `options.json`). `5` to `300`. The `config.toml` key is `row_cache_ttl_secs`. |

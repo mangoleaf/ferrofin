@@ -68,8 +68,9 @@ const SEGMENT_COLUMNS: &str =
     r#""ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash""#;
 
 /// The columns [`SegmentRow`] reads from a tombstone, which is never a
-/// user's.
-const TOMBSTONE_COLUMNS: &str = r#""ItemId", "Type", "Start", "End", 0, "Source", "ConfigHash""#;
+/// user's. `FALSE`, not `0`: PostgreSQL reads a `bool` only from a boolean.
+const TOMBSTONE_COLUMNS: &str =
+    r#""ItemId", "Type", "Start", "End", FALSE, "Source", "ConfigHash""#;
 
 /// A row whose `ItemId` is not a GUID is skipped (with a warning) rather than
 /// read as the nil id. `IsUserProvided` says a user entered it, whatever its
@@ -100,9 +101,9 @@ fn to_segment(
 }
 
 /// The rows of one item's mode (`?1`, `?2`), only those within the epsilon
-/// `?6` of the range `?4`–`?5` when `?3` says a range is given.
+/// `?6` of the range `?4`–`?5` when `?3`, a `bool`, says a range is given.
 const RANGE_MATCH: &str = r#""ItemId" = ?1 AND "Type" = ?2
-    AND (?3 = 0 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#;
+    AND (NOT ?3 OR (abs("Start" - ?4) <= ?6 AND abs("End" - ?5) <= ?6))"#;
 
 /// Rows of one item, mode and range in two tables `a` and `b`.
 const SAME_RANGE: &str = r#"b."ItemId" = a."ItemId" AND b."Type" = a."Type"
@@ -321,7 +322,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         season_id: Uuid,
         actions: &[(AnalysisMode, AnalyzerAction)],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (mode, action) in actions {
             sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
@@ -340,7 +341,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn retain_seasons(&self, season_ids: &[Uuid]) -> Result<(), ServiceError> {
         let ids = json_ids(season_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for table in [
             "FerrofinIntroSkipperSeasonStates",
             "FerrofinIntroSkipperSeasonOverrides",
@@ -466,7 +467,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         enabled: &[Uuid],
     ) -> Result<(), ServiceError> {
         let ids = json_ids(enabled)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // A choice saved meanwhile (or by an earlier run) is kept.
         sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd")
@@ -725,7 +726,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let (start, end) = range.unwrap_or_default();
         // One transaction: an analysed segment is never gone without its
         // tombstone. The tombstone keeps the row's id.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // The count is the DELETE's, the second statement.
         let mut deleted = 0;
         for sql in [
@@ -766,7 +767,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     ) -> Result<Vec<Uuid>, ServiceError> {
         // One transaction: an erased mode is never left recorded as analysed,
         // which would settle its items as having no segments.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Every item holding a row of the mode, kept ones too, so a stale
         // publish of the mode converges.
         let held: Option<String> = sql::query_scalar(
@@ -828,7 +829,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
 
     async fn delete_items(&self, item_ids: &[Uuid]) -> Result<u64, ServiceError> {
         let ids = json_ids(item_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut removed = 0;
         for table in [
             "FerrofinIntroSkipperSegments",
@@ -1114,7 +1115,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         if confirmations.is_empty() {
             return Ok(());
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for confirmation in confirmations {
             sql::query(
                 r#"UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = ?4
@@ -1141,7 +1142,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
     }
 
     async fn request_analysis_recheck(&self) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
                ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
@@ -1200,7 +1201,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // A hashless row (a restored one) makes no staleness claim, and an
         // automatic row beside a user's of its mode is never analysed again
         // (an invalid one there included: no read serves it).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let removed: Vec<(String,)> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND {}
@@ -1235,7 +1236,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(item_ids)?;
         // One transaction: an episode never keeps its Preview record without
         // the derived preview, so the next pass can derive or find another.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let cleared: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" = ?2
@@ -1273,7 +1274,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             return Ok(());
         }
         let ids = json_ids(item_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // The segments first: only an item whose record still carries the
         // previous hash has its rows re-stamped.
         for sql in [
@@ -1310,7 +1311,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         episode_ids: &[Uuid],
     ) -> Result<(), ServiceError> {
         let ids = json_ids(episode_ids)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for mode in modes {
             sql::query(
                 r#"INSERT INTO "FerrofinIntroSkipperSeasonStates"
@@ -1346,7 +1347,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         // One transaction, so the episodes are re-analysed rather than left
         // marked analysed without their segments. An automatic row beside a
         // user's of its mode is never analysed again, so it stays.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let reset: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
@@ -1399,7 +1400,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let ids = json_ids(item_ids)?;
         // One transaction, as `reset_items`: never left analysed without
         // its segments.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // A user's erase journals every addressed item, rows deleted or not,
         // as 12.0 does: only a publish heals stale published rows. A changed
         // file's prune journals the items holding a segment, deleted or kept
@@ -4296,5 +4297,64 @@ mod tests {
             store.item_rows(item).await.unwrap().unpublished,
             Vec::<PublishedDelete>::new()
         );
+    }
+
+    /// Erasing a mode, and forgetting a changed file, read the items they
+    /// journal before they write, so each takes the write lock first: another
+    /// process's write (the previous version in a rolling update) makes it
+    /// wait. A deferred transaction failed at once with `SQLITE_BUSY`, whatever
+    /// the busy timeout, or with `SQLITE_BUSY_SNAPSHOT` when the other
+    /// committed after the read.
+    #[rstest::rstest]
+    #[case::a_mode_erased(true)]
+    #[case::a_changed_file_forgotten(false)]
+    #[tokio::test]
+    async fn an_erase_waits_for_another_processes_write(#[case] whole_mode: bool) {
+        use AnalysisMode::Introduction;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // A file database opened twice: two processes' connections.
+        let url = format!("sqlite://{}", tmp.path().join("erase.db").display());
+        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
+        db.run_migrations().await.expect("migrations apply");
+        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let store = std::sync::Arc::new(FerrofinIntroSkipperStore::new(db));
+        let item = Uuid::from_u128(0x51);
+        store
+            .update_timestamp(seg(0x51, Introduction, 10.0, 20.0, false))
+            .await
+            .expect("a segment to erase");
+
+        let mut held = other
+            .writer()
+            .begin_write()
+            .await
+            .expect("the other process writes");
+        sql::query(r#"DELETE FROM "FerrofinIntroSkipperTombstones""#)
+            .execute(&mut *held)
+            .await
+            .expect("a write");
+        let mut erase = tokio::spawn({
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                if whole_mode {
+                    store.delete_mode(Introduction, true).await.map(drop)
+                } else {
+                    store.forget_items(&[item], false, false).await.map(drop)
+                }
+            }
+        });
+        // Long enough for a deferred erase to read and fail its first write.
+        if let Ok(early) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut erase).await
+        {
+            panic!("the erase went on while another process held the write lock: {early:?}");
+        }
+        held.commit().await.expect("commit");
+        tokio::time::timeout(std::time::Duration::from_secs(20), erase)
+            .await
+            .expect("the erase finishes")
+            .expect("join")
+            .expect("the erase waits for the other write, then removes the segment");
+        assert_eq!(store.segments(item).await.unwrap(), []);
     }
 }

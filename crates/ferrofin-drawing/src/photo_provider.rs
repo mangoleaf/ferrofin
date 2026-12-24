@@ -26,14 +26,17 @@
 //! comment / title / date-taken / software / orientation / exposure / focal
 //! length / lat-long-alt / ISO.
 //!
-//! C# reads the tags through TagLib#; this port uses `kamadak-exif`, which
-//! reads the same TIFF/EXIF IFDs, and walks a JPEG's segments as TagLib# does
-//! to decide whether it opens (`jpeg_header`). TagLib#'s combined tag takes
-//! every field from the first of its tags that has it, the XMP tag before the
-//! IFD one (`CombinedImageTag.AllTags`). This port reads the XMP, IPTC-IIM and
-//! PNG text tags for the comment only (`comment`); the other fields, and
-//! `Genres` and `Tags`, which only those tags hold, are not mapped yet
-//! (gl-1975).
+//! C# reads the tags through TagLib#. This port walks a JPEG's segments
+//! (`jpeg_header`), a PNG's chunks (`comment::png_text`) and the IFDs of their
+//! EXIF block, or of a TIFF (`primary_tiff`), as TagLib# does, and parses the
+//! entries found with `kamadak-exif`, which reads a WebP or an AVIF by itself.
+//! TagLib#'s combined tag takes every field from the first of its tags that has
+//! it, the XMP tag before the IFD one (`CombinedImageTag.AllTags`). This port
+//! reads the XMP, IPTC-IIM and PNG text tags for the comment and a PNG's
+//! software only (`comment`); the other fields, and `Genres` and `Tags`, which
+//! only those tags hold, are not mapped yet (gl-1975).
+//! [`PhotoItem::kept_fields`] says which of them the XMP packet names, so that a
+//! stored one is not taken as gone from the file.
 
 use chrono::{DateTime, Datelike as _, NaiveDateTime, TimeZone as _, Utc};
 use ferrofin_model::drawing::ImageOrientation;
@@ -43,7 +46,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{ItemImageInfo, file_date_modified};
 use ferrofin_traits::providers::ItemUpdateType;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -119,6 +122,13 @@ pub struct PhotoItem {
     /// (`PhotoProvider.cs:77-95`), so a caller writes back those four fields
     /// alone, the aperture and shutter speed only where they are `Some`.
     pub exif_partly_read: bool,
+
+    /// The fields, by their `Data` key or `CommunityRating`, whose stored value
+    /// a caller keeps when this read found none: those the file's XMP packet
+    /// names, which Jellyfin reads there before the EXIF and this does not yet
+    /// (gl-1975), and the rating of a WebP or an AVIF, which Jellyfin cannot
+    /// open, so it keeps the user's.
+    pub kept_fields: Vec<&'static str>,
 
     /// The image width in pixels (`<= 0` when unknown → backfilled). Port of
     /// `Photo.Width`.
@@ -359,6 +369,8 @@ pub struct ExifTags {
     /// TIFF reader takes (`Tiff/File.cs`, `Read`), which `read_exif` reads for
     /// a `.tiff` only.
     xmp: Option<Vec<u8>>,
+    /// [`PhotoItem::kept_fields`].
+    kept_fields: Vec<&'static str>,
     /// IFD0's `ImageWidth` and `ImageLength`, a `.tiff`'s size.
     ifd0_size: (Option<i32>, Option<i32>),
     /// Set for a file TagLib opens without a positive size, of which only the
@@ -379,14 +391,13 @@ pub struct ExifTags {
 /// (see `taglib_header`), and on a broken container or EXIF block. Each was
 /// measured against Jellyfin 12.4 (gl-1611). A JPEG's container is walked as
 /// TagLib walks it (see `jpeg_tags`). A broken IFD it only marks corrupt and
-/// reads on; kamadak-exif refuses such a file, which is left alone here
-/// (gl-1950). So a container that reads with no EXIF in it yields
-/// DEFAULT tags, the clearing case; a mismatched, broken or unreadable file
-/// yields `None`, the leave-alone case. One it opens without a positive size
-/// yields the aperture, shutter speed, camera make and model alone, marked
-/// `partial`: `PhotoProvider` reads `Properties.PhotoWidth` after those
-/// (`PhotoProvider.cs:68-95`), and `Properties` is null without a size, so it
-/// throws there and leaves the rest.
+/// reads on, as `primary_tiff` does. So a container that reads with no EXIF in
+/// it yields DEFAULT tags, the clearing case; a mismatched, broken or
+/// unreadable file yields `None`, the leave-alone case. One it opens without a
+/// positive size yields the aperture, shutter speed, camera make and model
+/// alone, marked `partial`: `PhotoProvider` reads `Properties.PhotoWidth` after
+/// those (`PhotoProvider.cs:68-95`), and `Properties` is null without a size, so
+/// it throws there and leaves the rest.
 ///
 /// Ferrofin reads EXIF from containers TagLib reads none from: WebP and AVIF,
 /// which it cannot open, and a PNG's `eXIf` chunk, which its PNG reader skips.
@@ -396,12 +407,10 @@ pub struct ExifTags {
 /// the combined comment.
 fn read_exif(path: &str) -> Option<ExifTags> {
     let file = std::fs::File::open(path).ok()?;
-    // A failed stat skips the IFD walk and leaves the full read to decide, and
-    // skips the JPEG walk's end-of-file check, as TagLib does. A
-    // file cut short after this stat can still read as it was; its new write
+    // A file cut short after this stat can still read as it was; its new write
     // time has it read again on the next scan.
-    let len = file.metadata().map_or(0, |meta| meta.len());
-    let mut reader = BufReader::new(Metered::new(file));
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::new(file);
     let header = taglib_header(path);
     if let Some(header_matches) = header
         && !header_matches(reader.fill_buf().ok()?)
@@ -409,25 +418,28 @@ fn read_exif(path: &str) -> Option<ExifTags> {
         return None;
     }
     let extension = extension_of(path);
-    let mut tags = if matches!(extension.as_str(), ".jpg" | ".jpeg") {
-        jpeg_tags(&mut reader, len)?
-    } else {
-        exif_tags(&mut reader, len)?
+    let mut tags = match extension.as_str() {
+        ".jpg" | ".jpeg" => jpeg_tags(&mut reader, len)?,
+        ".png" => png_tags(&mut reader, len)?,
+        _ => exif_tags(&mut reader, len)?,
     };
     // TagLib#'s combined `ImageTag.Comment` (`CombinedImageTag.cs:621-631`) is
     // never null: it is "" when no tag holds a comment. A WebP or an AVIF,
     // which TagLib cannot open, keeps only a comment its EXIF holds (gl-1614).
     if header.is_none() {
         tags.comment = tags.comment.filter(|comment| !comment.is_empty());
+        tags.kept_fields = vec!["CommunityRating"];
         return Some(tags);
     }
-    match extension.as_str() {
-        ".png" => {
-            reader.rewind().ok()?;
-            (tags.width, tags.height) = png_size(&mut reader);
-        }
-        ".tiff" => (tags.width, tags.height) = tags.ifd0_size,
-        _ => {}
+    // A CR2 reads no XMP: its combined tag allows the IFD tag only.
+    if extension == ".tiff" {
+        (tags.width, tags.height) = tags.ifd0_size;
+        tags.kept_fields = xmp_fields(tags.xmp.as_deref().unwrap_or_default());
+        let xmp = tags.xmp.as_deref().map(comment::xmp_bytes_comment);
+        tags.comment = Some(comment::first_comment([
+            xmp.and_then(Result::ok).flatten(),
+            tags.comment.take(),
+        ]));
     }
     // A CR2 without an Exif IFD is size-less too: TagLib#'s `IFDTag.ExifIFD`
     // makes an empty one for its `ExtractProperties`.
@@ -440,6 +452,7 @@ fn read_exif(path: &str) -> Option<ExifTags> {
             ..
         } = tags.exif;
         return Some(ExifTags {
+            kept_fields: tags.kept_fields,
             exif: PhotoExif {
                 aperture,
                 shutter_speed,
@@ -451,21 +464,7 @@ fn read_exif(path: &str) -> Option<ExifTags> {
             ..ExifTags::default()
         });
     }
-    let ifd = tags.comment.take();
-    tags.comment = Some(match extension.as_str() {
-        ".png" => {
-            reader.rewind().ok()?;
-            let text = comment::png_text(&mut reader, len);
-            comment::first_comment([text.xmp, ifd, text.comment])
-        }
-        ".tiff" => {
-            let xmp = tags.xmp.as_deref().map(comment::xmp_bytes_comment);
-            comment::first_comment([xmp.and_then(Result::ok).flatten(), ifd])
-        }
-        // A JPEG's comes combined (`jpeg_tags`). A CR2 reads no XMP: its
-        // combined tag allows the IFD tag only.
-        _ => comment::first_comment([ifd]),
-    });
+    tags.comment.get_or_insert_default();
     Some(tags)
 }
 
@@ -498,12 +497,11 @@ fn tiff_header(head: &[u8]) -> bool {
 
 /// [`read_exif`] for a `.jpg` or `.jpeg`, decided as TagLibSharp 2.3.0's
 /// JPEG reader decides (see [`jpeg_header`]). `None` where it throws. With no
-/// Exif segment before the scan the tags are the defaults, and kamadak-exif
-/// does not read on through the scan data; with one, kamadak-exif reads that
-/// segment, and its errors leave the photo alone as a broken EXIF block does.
-/// They include every TIFF header whose magic is not 42, which
-/// `ReadAPP1Segment` throws on. The size is the frame's, as TagLib#'s
-/// `Properties` are, whatever the EXIF says, and 0 without a frame header.
+/// Exif segment before the scan the tags are the defaults. A TIFF header whose
+/// magic is not 42 leaves the photo alone, as `ReadAPP1Segment` throws on one;
+/// a byte order other than `MM` it reads as `II`. The size is the frame's, as
+/// TagLib#'s `Properties` are, whatever the EXIF says, and 0 without a frame
+/// header.
 ///
 /// The comment is the combined one: the XMP tag's, an IPTC-IIM caption
 /// filling in for it (`CombinedImageTag.AddTag`), the IFD tag's, then the COM
@@ -511,11 +509,17 @@ fn tiff_header(head: &[u8]) -> bool {
 fn jpeg_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<ExifTags> {
     let header = jpeg_header(reader, len)?;
     let mut tags = match header.exif {
-        Some(tiff) => tags_or_unopened(exif::Reader::new().read_raw(tiff))?,
+        Some(mut tiff) => {
+            if !tiff.starts_with(b"MM") {
+                tiff[..2].copy_from_slice(b"II");
+            }
+            block_tags(tiff)?
+        }
         None => ExifTags::default(),
     };
     tags.width = Some(i32::from(header.width));
     tags.height = Some(i32::from(header.height));
+    tags.kept_fields = xmp_fields(header.xmp.as_deref().unwrap_or_default());
     let xmp = header.xmp.as_deref().map(comment::xmp_bytes_comment);
     tags.comment = Some(comment::first_comment([
         xmp.and_then(Result::ok).flatten(),
@@ -524,6 +528,51 @@ fn jpeg_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<Exif
         header.comment,
     ]));
     Some(tags)
+}
+
+/// [`read_exif`] for a `.png`: its IHDR size, the tags of its `eXIf` chunk,
+/// which TagLib# skips (gl-1614), so a damaged one counts as none, and the
+/// text and XMP TagLib# reads. `None` for one [`comment::png_text`] refuses.
+fn png_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<ExifTags> {
+    let (width, height) = png_size(reader);
+    reader.rewind().ok()?;
+    let png = comment::png_text(reader, len)?;
+    let mut tags = png.exif.and_then(block_tags).unwrap_or_default();
+    (tags.width, tags.height) = (width, height);
+    tags.kept_fields = xmp_fields(png.packet.as_deref().unwrap_or_default().as_bytes());
+    let software = png.software.filter(|software| !software.is_empty());
+    tags.exif.software = tags.exif.software.take().or(software);
+    tags.comment = Some(comment::first_comment([
+        png.xmp,
+        tags.comment.take(),
+        png.comment,
+    ]));
+    Some(tags)
+}
+
+/// The fields `PhotoProvider` takes from an XMP packet before the EXIF
+/// (TagLibSharp 2.3.0, `XmpTag.cs:1119-1340`): each one's name in the item's
+/// `Data`, or the rating's column, and the property it is read from. A position
+/// is not among them, as `XmpTag` reads none.
+const XMP_FIELDS: [(&str, &str); 8] = [
+    ("CameraMake", ":Make"),
+    ("CameraModel", ":Model"),
+    ("Software", ":CreatorTool"),
+    ("Orientation", ":Orientation"),
+    ("ExposureTime", ":ExposureTime"),
+    ("FocalLength", ":FocalLength"),
+    ("IsoSpeedRating", ":ISOSpeedRating"),
+    ("CommunityRating", ":Rating"),
+];
+
+/// The [`XMP_FIELDS`] whose property `packet` names.
+fn xmp_fields(packet: &[u8]) -> Vec<&'static str> {
+    let packet = String::from_utf8_lossy(packet);
+    XMP_FIELDS
+        .into_iter()
+        .filter(|(_, property)| packet.contains(property))
+        .map(|(field, _)| field)
+        .collect()
 }
 
 /// What an APP1 segment holding XMP starts with: `XmpTag.XAP_NS` and a NUL.
@@ -558,9 +607,7 @@ struct JpegHeader {
 /// (`ReadSegmentMarker`), and a size under 2 or a segment reaching the end of
 /// the file (`ReadSegmentSize`).
 ///
-/// `reader` must be at the start of a file of `len` bytes. A `len` of 0 (a
-/// failed stat) skips the end-of-file check, as TagLib does for a stream
-/// without a length.
+/// `reader` must be at the start of a file of `len` bytes.
 fn jpeg_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<JpegHeader> {
     let mut header = JpegHeader::default();
     let mut soi = [0; 2];
@@ -584,7 +631,7 @@ fn jpeg_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<Jp
         let size = u16::from_be_bytes(size);
         // The size counts its own two bytes, and a byte must follow the segment.
         let next = at + 2 + u64::from(size);
-        if size < 2 || (len > 0 && next >= len) {
+        if size < 2 || next >= len {
             return None;
         }
         let data = i64::from(size - 2);
@@ -663,188 +710,162 @@ fn png_size(reader: &mut impl Read) -> (Option<i32>, Option<i32>) {
     (field(16), field(20))
 }
 
-/// A reader that counts the bytes it returns, so the IFD walk knows what it
-/// really read through the buffer in front of it.
-struct Metered<R> {
-    /// The file.
-    inner: R,
-    /// The bytes read from it so far.
-    read: u64,
-}
-
-impl<R> Metered<R> {
-    /// `inner`, with nothing read yet.
-    fn new(inner: R) -> Self {
-        Self { inner, read: 0 }
+/// [`read_exif`] for a `.tiff`, a `.cr2`, a `.webp` or an `.avif` of `len`
+/// bytes, told apart by their content. kamadak-exif reads the last two, and
+/// refuses one that is damaged, which TagLib# never opens.
+fn exif_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<ExifTags> {
+    // A peek leaves the reader at the start.
+    if reader.fill_buf().is_ok_and(tiff_header) {
+        return tiff_tags(reader, len);
     }
-}
-
-impl<R: Read> Read for Metered<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.read = self
-            .read
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-
-    // Forwarded so the full read keeps the file's own `read_to_end`, which
-    // sizes its buffer from the file's length once.
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-        let n = self.inner.read_to_end(buf)?;
-        self.read = self
-            .read
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-}
-
-impl<R: Seek> Seek for Metered<R> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
-/// [`read_exif`] over an open file of `len` bytes.
-///
-/// A TIFF-based file (`.tiff`, `.cr2`) goes through [`primary_tiff`], which
-/// reads its IFDs instead of the whole file. Any other container, and any
-/// TIFF that walk turns down, goes through kamadak-exif's own reader. `None`
-/// is a file TagLib would refuse (see `tags_or_unopened`).
-fn exif_tags<R: Read + Seek>(reader: &mut BufReader<Metered<R>>, len: u64) -> Option<ExifTags> {
-    // A peek leaves the reader at the start, so a PNG, WebP or AVIF is read
-    // exactly as before.
-    let is_tiff = reader.fill_buf().is_ok_and(tiff_header);
-    let walked = is_tiff
-        .then(|| primary_tiff(reader, len))
-        .flatten()
-        .and_then(|tiff| exif::Reader::new().read_raw(tiff).ok());
-    let parsed = match walked {
-        Some(exif) => Ok(exif),
-        // The walk moved the reader: the full read starts from the top.
-        None if is_tiff => reader
-            .rewind()
-            .map_err(exif::Error::from)
-            .and_then(|()| exif::Reader::new().read_from_container(reader)),
-        None => exif::Reader::new().read_from_container(reader),
-    };
-    tags_or_unopened(parsed)
-}
-
-/// The tags of a parse, or `None` for a file TagLib would fail to open: any
-/// failure but a container that holds no EXIF (see `read_exif`).
-fn tags_or_unopened(parsed: Result<exif::Exif, exif::Error>) -> Option<ExifTags> {
-    match parsed {
+    match exif::Reader::new().read_from_container(reader) {
         Ok(exif) => Some(tags_from(&exif)),
         Err(exif::Error::NotFound(_)) => Some(ExifTags::default()),
         Err(_) => None,
     }
 }
 
-/// The most IFDs kamadak-exif 0.6.1's parser reads in one chain before it
-/// rejects the file (`tiff.rs`, `parse_body`).
-const PARSER_IFD_LIMIT: u16 = 8;
+/// The tags of the EXIF block a JPEG segment or a PNG chunk holds
+/// ([`tiff_tags`]).
+fn block_tags(block: Vec<u8>) -> Option<ExifTags> {
+    let len = u64::try_from(block.len()).ok()?;
+    tiff_tags(&mut BufReader::new(Cursor::new(block)), len)
+}
+
+/// The tags of a TIFF of `len` bytes, or an EXIF block, which is one, that
+/// `reader` is at the start of. kamadak-exif parses the copy [`primary_tiff`]
+/// makes, never the TIFF itself.
+fn tiff_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<ExifTags> {
+    let exif = exif::Reader::new()
+        .read_raw(primary_tiff(reader, len)?)
+        .ok()?;
+    Some(tags_from(&exif))
+}
 
 /// The TIFF `LONG` field type, the type of a sub-IFD pointer.
 const TIFF_LONG: u16 = 4;
 
-/// Copies a TIFF-based file's [`PRIMARY_TAGS`] into a small TIFF of their
-/// own, reading only the file's IFDs and those tags' values.
+/// The highest count TagLibSharp 2.3.0 takes an entry with
+/// (`IFDReader.CreateIFDEntry`).
+const TAGLIB_COUNT_LIMIT: u32 = 0x1000_0000;
+
+/// Copies the [`PRIMARY_TAGS`] of a TIFF of `len` bytes into a small TIFF of
+/// their own, reading damage as TagLibSharp 2.3.0's `IFDReader` does: it marks
+/// the file corrupt and reads on (gl-1950). So
 ///
-/// kamadak-exif loads a whole TIFF into memory before it parses one, and a
-/// RAW or scanned TIFF runs to tens or hundreds of megabytes, while its tags
-/// sit in a few kilobytes of IFDs, often after the pixel data (libtiff and
-/// ffmpeg write IFD0 last). This walks the IFD chain with seeks, making every
-/// check kamadak-exif 0.6.1's parser makes against the whole file (0.6.2 only
-/// adds a refusal of an IFD reached twice, which this walk declines too), and
-/// keeps the listed entries of IFD0 and of its Exif and GPS IFDs, which parse
-/// to the same fields.
+/// - an IFD past the end, or claiming more entries than there is room for, has
+///   none ([`TiffWalk::entries`]), and one reached twice has none the second
+///   time (GHSA-53gf-vqf6-qvp8);
+/// - an entry of an unknown type or an impossible count is skipped, and one
+///   whose value is past the end holds nothing ([`TiffWalk::keep`]);
+/// - the chain of IFDs after the first is not followed at all: nothing in it
+///   is the primary image's, and TagLib# keeps what it read before damage there.
 ///
-/// `None` hands the file back to the full read: not a TIFF, an I/O error, a
-/// check the parser would fail, a shape this walk does not follow (a sub-IFD
-/// pointer that is not one `LONG`, an IFD reached twice), or a walk that would
-/// cost more than reading the whole file (overlapping or scattered IFDs and
-/// values). The full read then decides as it always has.
+/// However the file is damaged, that reads three IFDs of at most 65,535
+/// entries (IFD0, its Exif and its GPS one), each once, then one value a tag,
+/// the texts [`comment::TEXT_LIMIT`] bytes together. A RAW or scanned TIFF runs
+/// to hundreds of megabytes, which kamadak-exif would load whole.
 ///
-/// `reader` must be at the start of the file.
-fn primary_tiff<R: Read + Seek>(reader: &mut BufReader<Metered<R>>, len: u64) -> Option<Vec<u8>> {
+/// `None` leaves the photo alone: a header TagLib# throws on, a read error, or
+/// a file that got shorter than `len`.
+fn primary_tiff<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<Vec<u8>> {
     let mut walk = TiffWalk {
         reader,
         position: 0,
         len,
-        budget: len,
+        text_left: comment::TEXT_LIMIT as u64,
         little_endian: false,
-        seen: HashSet::new(),
         kept: Vec::new(),
     };
     let header = walk.read_at(0, 8)?;
-    walk.little_endian = match header.get(..4)? {
-        b"II\x2a\x00" => true,
-        b"MM\x00\x2a" => false,
-        _ => return None,
-    };
-    let mut next = walk.load_u32(&header[4..]);
-    let mut ifd_num = 0;
-    while next != 0 {
-        if ifd_num == PARSER_IFD_LIMIT {
-            return None;
+    if header.len() < 8 || !tiff_header(&header) {
+        return None;
+    }
+    walk.little_endian = header.starts_with(b"II");
+    let ifd0_at = walk.load_u32(&header[4..]);
+    let ifd0 = walk.entries(ifd0_at)?;
+    walk.keep(exif::Context::Tiff, &ifd0)?;
+
+    let mut seen = HashSet::from([ifd0_at]);
+    let (mut exif_at, mut gps_at) = (None, None);
+    for entry in ifd0.as_chunks::<12>().0 {
+        let last = match exif::Tag(exif::Context::Tiff, walk.load_u16(entry)) {
+            exif::Tag::ExifIFDPointer => &mut exif_at,
+            exif::Tag::GPSInfoIFDPointer => &mut gps_at,
+            _ => continue,
+        };
+        // TagLib# reads one LONG whatever the type and count say, and so
+        // misses the IFD a big-endian SHORT points at.
+        let at = if walk.load_u16(&entry[2..]) == 3 {
+            walk.load_u16(&entry[8..]).into()
+        } else {
+            walk.load_u32(&entry[8..])
+        };
+        *last = seen.insert(at).then_some(at);
+    }
+    for (ctx, at) in [(exif::Context::Exif, exif_at), (exif::Context::Gps, gps_at)] {
+        if let Some(at) = at {
+            let entries = walk.entries(at)?;
+            walk.keep(ctx, &entries)?;
         }
-        next = walk.ifd(next, exif::Context::Tiff, ifd_num)?;
-        ifd_num += 1;
     }
     walk.compact()
 }
 
-/// One kept IFD entry: its tag, field type, count and value bytes (the four
-/// inline bytes, or the out-of-line value).
+/// One kept IFD entry: its tag, field type, count and value bytes, four or
+/// more.
 type KeptEntry = (exif::Tag, u16, u32, Vec<u8>);
 
 /// The state of one [`primary_tiff`] walk.
 struct TiffWalk<'a, R> {
-    /// The file.
-    reader: &'a mut BufReader<Metered<R>>,
+    /// The TIFF.
+    reader: &'a mut BufReader<R>,
     /// Where `reader` is, so a read near the last one can stay inside its
     /// buffer.
     position: u64,
-    /// The file's length, which every offset is checked against.
+    /// The TIFF's length, which every offset is checked against.
     len: u64,
-    /// What the walk may still ask for: the file's length, the cost of the
-    /// full read it replaces.
-    budget: u64,
-    /// The file's byte order.
+    /// How many more bytes of text the walk may read.
+    text_left: u64,
+    /// The TIFF's byte order.
     little_endian: bool,
-    /// The offsets of the IFDs walked so far.
-    seen: HashSet<u32>,
-    /// The [`PRIMARY_TAGS`] entries found, at most one per tag: the last
-    /// entry's, which is the one the parser returns, when it is one the read
-    /// uses.
+    /// The [`PRIMARY_TAGS`] entries found, at most one per tag.
     kept: Vec<KeptEntry>,
 }
 
 impl<R: Read + Seek> TiffWalk<'_, R> {
-    /// The `size` bytes at `offset`, or `None` when they run past the end of
-    /// the file, would take the walk past its budget or cannot be read.
-    fn read_at(&mut self, offset: u64, size: u64) -> Option<Vec<u8>> {
-        let end = offset.checked_add(size)?;
-        if end > self.len {
-            return None;
-        }
-        // Every read is charged its size, which a file's disjoint IFDs and
-        // values keep within its length.
-        self.budget = self.budget.checked_sub(size)?;
+    /// Moves the reader to `offset`.
+    fn seek_to(&mut self, offset: u64) -> Option<()> {
         let step = i64::try_from(offset).ok()? - i64::try_from(self.position).ok()?;
         self.reader.seek_relative(step).ok()?;
-        let mut bytes = vec![0; usize::try_from(size).ok()?];
-        self.reader.read_exact(&mut bytes).ok()?;
-        self.position = end;
-        // Neither may what the file gave up, the buffer's refills included.
-        if self.reader.get_ref().read > self.len {
-            return None;
-        }
-        Some(bytes)
+        self.position = offset;
+        Some(())
     }
 
-    /// The `u16` at the start of `bytes`, in the file's byte order.
+    /// The `size` bytes at `offset`, or those there are before the TIFF's end.
+    /// `None` when they cannot be read.
+    fn read_at(&mut self, offset: u64, size: u64) -> Option<Vec<u8>> {
+        let size = size.min(self.len.saturating_sub(offset));
+        self.seek_to(offset)?;
+        let mut bytes = Vec::new();
+        let read = self.reader.by_ref().take(size).read_to_end(&mut bytes);
+        self.position += u64::try_from(read.ok()?).ok()?;
+        (self.position == offset + size).then_some(bytes)
+    }
+
+    /// The text of up to `size` bytes at `offset`, up to its first NUL as
+    /// TagLib# reads one (`ReadAsciiString`), or to the TIFF's end.
+    fn read_text(&mut self, offset: u64, size: u64) -> Option<Vec<u8>> {
+        let size = size.min(self.len.saturating_sub(offset));
+        self.seek_to(offset)?;
+        let mut text = Vec::new();
+        let read = self.reader.by_ref().take(size).read_until(0, &mut text);
+        let read = u64::try_from(read.ok()?).ok()?;
+        self.position += read;
+        (read == size || text.ends_with(b"\0")).then_some(text)
+    }
+
+    /// The `u16` at the start of `bytes`, in the TIFF's byte order.
     fn load_u16(&self, bytes: &[u8]) -> u16 {
         let bytes = [bytes[0], bytes[1]];
         if self.little_endian {
@@ -854,7 +875,7 @@ impl<R: Read + Seek> TiffWalk<'_, R> {
         }
     }
 
-    /// The `u32` at the start of `bytes`, in the file's byte order.
+    /// The `u32` at the start of `bytes`, in the TIFF's byte order.
     fn load_u32(&self, bytes: &[u8]) -> u32 {
         let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
         if self.little_endian {
@@ -864,70 +885,79 @@ impl<R: Read + Seek> TiffWalk<'_, R> {
         }
     }
 
-    /// Walks the IFD at `offset`, read in context `ctx` as part of IFD
-    /// `ifd_num`, and the sub-IFDs it points to. Returns the offset of the
-    /// next IFD in the chain.
-    fn ifd(&mut self, offset: u32, ctx: exif::Context, ifd_num: u16) -> Option<u32> {
-        if !self.seen.insert(offset) {
-            return None;
+    /// The entries of the IFD at `offset`, 12 bytes each: none for an IFD past
+    /// the end, or claiming more than there is room for (`IFDReader.ReadIFD`).
+    fn entries(&mut self, offset: u32) -> Option<Vec<u8>> {
+        // An offset of 0 is no IFD.
+        if offset == 0 {
+            return Some(Vec::new());
         }
-        let count = self.read_at(offset.into(), 2)?;
-        let count = u64::from(self.load_u16(&count));
-        let body = self.read_at(u64::from(offset) + 2, count * 12 + 4)?;
-        let (entries, next) = body.split_at(body.len() - 4);
+        let at = u64::from(offset);
+        let count = self.read_at(at, 2)?;
+        if count.len() < 2 {
+            return Some(Vec::new());
+        }
+        let size = 12 * u64::from(self.load_u16(&count));
+        if at + 2 + size > self.len {
+            return Some(Vec::new());
+        }
+        self.read_at(at + 2, size)
+    }
+
+    /// Keeps the [`PRIMARY_TAGS`] of an IFD's `entries`, each tag's last one
+    /// but for those `IFDReader.CreateIFDEntry` skips: a FLOAT, an unknown
+    /// type and a count over [`TAGLIB_COUNT_LIMIT`]. (TagLib# does count one of
+    /// the first two whose value reads as an offset past the end. That is not
+    /// copied, and shows only where the same tag came before with a value.)
+    ///
+    /// The last one counts with nothing to read too, its value being past the
+    /// end. One cut short by the end differs: TagLib# reads a JPEG's text on
+    /// into the next segment, and makes a number up of what it finds. Here the
+    /// text stops and the number is none.
+    fn keep(&mut self, ctx: exif::Context, entries: &[u8]) -> Option<()> {
+        let mut last: Vec<(exif::Tag, u16, u32, [u8; 4])> = Vec::new();
         for entry in entries.as_chunks::<12>().0 {
             let tag = exif::Tag(ctx, self.load_u16(entry));
             let kind = self.load_u16(&entry[2..]);
             let count = self.load_u32(&entry[4..]);
-            let inline = &entry[8..];
-            let child = match tag {
-                exif::Tag::ExifIFDPointer => Some(exif::Context::Exif),
-                exif::Tag::GPSInfoIFDPointer => Some(exif::Context::Gps),
-                exif::Tag::InteropIFDPointer => Some(exif::Context::Interop),
-                _ => None,
-            };
-            if let Some(child) = child {
-                // The parser takes any unsigned integer here; this follows
-                // the single LONG that writers use.
-                if kind != TIFF_LONG || count != 1 {
-                    return None;
-                }
-                let pointer = self.load_u32(inline);
-                // A sub-IFD that chains on is an error to the parser.
-                if self.ifd(pointer, child, ifd_num)? != 0 {
-                    return None;
-                }
-                continue;
-            }
-            let size = field_unit_len(kind) * u64::from(count);
-            let listed = ifd_num == 0 && PRIMARY_TAGS.contains(&tag);
-            // Only a BYTE `XMLPacket` under the cap is read (`read_exif`).
-            let xmp_read = kind == 1 && size <= comment::TEXT_LIMIT as u64;
-            let keep = listed && (tag != XMP_PACKET || xmp_read);
-            let value = if size <= 4 {
-                inline.to_vec()
-            } else {
-                let at = u64::from(self.load_u32(inline));
-                // The parser rejects the whole file for any value past its
-                // end, read or not.
-                if at + size > self.len {
-                    return None;
-                }
-                if keep {
-                    self.read_at(at, size)?
-                } else {
-                    Vec::new()
-                }
-            };
-            // The last entry of a tag wins, one not kept included.
-            if listed {
-                self.kept.retain(|(kept, ..)| *kept != tag);
-            }
-            if keep {
-                self.kept.push((tag, kind, count, value));
+            let skipped = kind == 11 || field_unit_len(kind) == 0 || count > TAGLIB_COUNT_LIMIT;
+            if PRIMARY_TAGS.contains(&tag) && !skipped {
+                last.retain(|(earlier, ..)| *earlier != tag);
+                last.push((tag, kind, count, [entry[8], entry[9], entry[10], entry[11]]));
             }
         }
-        Some(self.load_u32(next))
+        for (tag, kind, count, inline) in last {
+            let unit = field_unit_len(kind);
+            let size = unit * u64::from(count);
+            // Only a BYTE `XMLPacket` under the cap is read (`tags_from`).
+            if tag == XMP_PACKET && (kind != 1 || size > comment::TEXT_LIMIT as u64) {
+                continue;
+            }
+            // Of an array of numbers three at most are read, a position's.
+            let wanted = size.min(if unit == 1 { self.text_left } else { 3 * unit });
+            let at = u64::from(self.load_u32(&inline));
+            let mut value = match kind {
+                _ if size <= 4 => inline[..usize::try_from(size).ok()?].to_vec(),
+                2 => self.read_text(at, wanted)?,
+                _ => self.read_at(at, wanted)?,
+            };
+            let read = u64::try_from(value.len()).ok()?;
+            if size > 0 && (read == 0 || unit > 1 && read < wanted) {
+                continue;
+            }
+            if size > 4 && unit == 1 {
+                self.text_left -= read;
+            }
+            if kind == 2
+                && let Some(end) = value.iter().position(|byte| *byte == 0)
+            {
+                value.truncate(end);
+            }
+            let count = u32::try_from(value.len()).ok()? / u32::try_from(unit).ok()?;
+            value.resize(value.len().max(4), 0);
+            self.kept.push((tag, kind, count, value));
+        }
+        Some(())
     }
 
     /// The kept entries as a TIFF of their own, in the file's byte order:
@@ -1027,8 +1057,7 @@ fn u32_bytes(little_endian: bool, value: u32) -> [u8; 4] {
     }
 }
 
-/// The size of one value of TIFF field type `kind` as kamadak-exif 0.6.1's
-/// parser sizes it (`value.rs`, `get_type_info`): a type it does not know takes none.
+/// The size of one value of TIFF field type `kind`, 0 for an unknown type.
 fn field_unit_len(kind: u16) -> u64 {
     match kind {
         1 | 2 | 6 | 7 => 1,
@@ -1040,7 +1069,7 @@ fn field_unit_len(kind: u16) -> u64 {
 }
 
 /// Every primary-image tag [`tags_from`] reads. [`primary_tiff`] keeps only
-/// these, so a TIFF-based file's other values are never loaded.
+/// these, so no other value is ever loaded.
 const PRIMARY_TAGS: [exif::Tag; 26] = [
     exif::Tag::ImageWidth,
     exif::Tag::ImageLength,
@@ -1072,7 +1101,7 @@ const PRIMARY_TAGS: [exif::Tag; 26] = [
 
 /// The primary image's `tag`. Every lookup [`tags_from`] makes goes through
 /// here, so a tag read without being listed in [`PRIMARY_TAGS`] (and so
-/// missing from every TIFF-based file) fails the tests.
+/// missing from every photo but a WebP or an AVIF) fails the tests.
 fn primary(exif: &exif::Exif, tag: exif::Tag) -> Option<&exif::Field> {
     debug_assert!(
         PRIMARY_TAGS.contains(&tag),
@@ -1165,6 +1194,7 @@ fn tags_from(exif: &exif::Exif) -> ExifTags {
             }
             _ => None,
         },
+        kept_fields: Vec::new(),
         ifd0_size: (long(Tag::ImageWidth), long(Tag::ImageLength)),
         partial: false,
     }
@@ -1363,7 +1393,8 @@ fn exif_datetime(exif: &exif::Exif) -> Option<DateTime<Utc>> {
 /// locked `Name`, and the dimensions, which are only taken when the tags carry
 /// positive ones. C# assigns the aperture and shutter speed only from a
 /// one-value RATIONAL entry and keeps them otherwise; here they come from any
-/// rational and are cleared without one (an owner decision, gl-1984).
+/// rational (gl-1984) and are `None` without one, which the scan does not take
+/// as cleared.
 /// Unconditional means a photo whose rating or comment tag was REMOVED has the
 /// field cleared on the next refresh — the file is the only source of truth
 /// for a photo, and upstream assigns both straight from the tag. It runs for
@@ -1375,6 +1406,7 @@ fn exif_datetime(exif: &exif::Exif) -> Option<DateTime<Utc>> {
 /// speed only where the file holds them (`PhotoProvider.cs:77-85` assigns
 /// those inside an `is RationalIFDEntry` check).
 fn apply_exif(item: &mut PhotoItem, tags: &ExifTags) {
+    item.kept_fields.clone_from(&tags.kept_fields);
     if tags.partial {
         item.exif_partly_read = true;
         item.exif.aperture = tags.exif.aperture.or(item.exif.aperture);
@@ -1725,23 +1757,12 @@ mod tests {
         extra: &[u8],
         extra_base: u32,
     ) -> Vec<u8> {
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II\x2a\x00"); // little-endian TIFF header
-        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
-        tiff.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
-        for (tag, kind, count, value) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&kind.to_le_bytes());
-            tiff.extend_from_slice(&count.to_le_bytes());
-            tiff.extend_from_slice(value);
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes()); // no IFD1
+        let tiff = raw_tiff(entries, 0, extra);
         assert_eq!(
-            u32::try_from(tiff.len()).unwrap(),
-            extra_base,
+            tiff.len() - extra.len(),
+            usize::try_from(extra_base).unwrap(),
             "extra_base must be where the out-of-line bytes actually start"
         );
-        tiff.extend_from_slice(extra);
 
         let mut app1 = Vec::from(b"Exif\x00\x00".as_slice());
         app1.extend_from_slice(&tiff);
@@ -1809,32 +1830,6 @@ mod tests {
         assert_eq!(item.exif, PhotoExif::default());
         // The always-on dimension backfill still runs.
         assert_eq!((item.width, item.height), (4, 3));
-    }
-
-    #[tokio::test]
-    async fn a_file_reaching_one_ifd_twice_is_left_alone() {
-        // IFD0 points twice at one Exif IFD holding ISO 400. kamadak-exif
-        // 0.6.1 read that IFD again for every pointer, which nested pointers
-        // multiply (GHSA-53gf-vqf6-qvp8); 0.6.2 refuses the file.
-        const EXIF_IFD_TWICE: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\
-            \x00\x02\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\
-            \x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\x00\x00\x00\x00\
-            \x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x01\x90\x00\x00\x00\x00\x00\x00";
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = write_temp(&dir, "twice.tiff", EXIF_IFD_TWICE);
-        let provider = PhotoProvider::new(Arc::new(FakeProcessor::reporting(1, 1)));
-        let mut item = PhotoItem {
-            path,
-            width: 1,
-            height: 1,
-            ..Default::default()
-        };
-        provider.fetch(&mut item).await.expect("fetch");
-        assert_eq!(item.exif, PhotoExif::default());
-        // kamadak-exif refuses the file, which leaves the photo alone as a
-        // broken EXIF block does. TagLib marks such a loop corrupt and reads
-        // on (gl-1950).
-        assert!(!item.exif_was_read);
     }
 
     #[tokio::test]
@@ -2145,16 +2140,44 @@ mod tests {
     }
 
     /// The tags kamadak-exif's own reader finds when it loads the whole file:
-    /// the behaviour every streamed read must reproduce.
-    fn whole_file_tags(file: &[u8]) -> Option<ExifTags> {
-        tags_or_unopened(exif::Reader::new().read_from_container(&mut std::io::Cursor::new(file)))
+    /// what the walk must reproduce of an undamaged one.
+    fn whole_file_tags(file: &[u8]) -> ExifTags {
+        let exif = exif::Reader::new().read_from_container(&mut Cursor::new(file));
+        tags_from(&exif.expect("an undamaged file"))
+    }
+
+    /// A reader that counts the bytes read from it.
+    struct Metered<'a> {
+        inner: Cursor<&'a [u8]>,
+        read: usize,
+    }
+
+    impl<'a> Metered<'a> {
+        fn over(file: &'a [u8]) -> BufReader<Self> {
+            let inner = Cursor::new(file);
+            BufReader::new(Self { inner, read: 0 })
+        }
+    }
+
+    impl Read for Metered<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.read += read;
+            Ok(read)
+        }
+    }
+
+    impl Seek for Metered<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
     }
 
     /// [`exif_tags`] over `file`, with the number of bytes it read.
     fn streamed_tags(file: &[u8]) -> (Option<ExifTags>, usize) {
-        let mut reader = BufReader::new(Metered::new(std::io::Cursor::new(file)));
+        let mut reader = Metered::over(file);
         let tags = exif_tags(&mut reader, u64::try_from(file.len()).unwrap());
-        (tags, usize::try_from(reader.get_ref().read).unwrap())
+        (tags, reader.get_ref().read)
     }
 
     #[test]
@@ -2164,8 +2187,8 @@ mod tests {
         let file = camera_tiff(true, 8 << 20);
         let (tags, read) = streamed_tags(&file);
 
-        assert_eq!(tags, whole_file_tags(&file));
         let tags = tags.expect("a readable TIFF");
+        assert_eq!(tags, whole_file_tags(&file));
         assert_eq!(tags.exif.camera_make.as_deref(), Some("Canon"));
         assert_eq!(tags.exif.camera_model.as_deref(), Some("Canon EOS R5"));
         assert_eq!(tags.exif.exposure_time, Some(1.0 / 250.0));
@@ -2191,39 +2214,12 @@ mod tests {
         \x00\x01\x82\x9a\x00\x05\x00\x00\x00\x01\x00\x00\x00\x2c\x00\x00\x00\x00\
         \x00\x00\x00\x01\x00\x00\x00\xfa";
 
-    /// IFD0 holds an inline Make and an ICC profile whose 1000 bytes run past
-    /// the end of the file, so kamadak-exif rejects the whole file.
-    const TRUNCATED_UNREAD_VALUE: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\
-        \x00\x02\x01\x0f\x00\x02\x00\x00\x00\x03AB\x00\x00\
-        \x87\x73\x00\x07\x00\x00\x03\xe8\x00\x00\x01\x00\x00\x00\x00\x00";
-
-    /// IFD0 points twice at one Exif IFD holding ISO 400 (kamadak-exif 0.6.2's
-    /// `already_visited_ifd` case, which 0.6.1 reads).
-    const EXIF_IFD_TWICE: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\
-        \x00\x02\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\
-        \x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\x00\x00\x00\x00\
-        \x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x01\x90\x00\x00\x00\x00\x00\x00";
-
-    /// IFD0 holds Make "AB" and points at an Exif IFD that chains on to
-    /// another IFD, which kamadak-exif rejects.
-    const EXIF_IFD_CHAINS_ON: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\
-        \x00\x02\x01\x0f\x00\x02\x00\x00\x00\x03AB\x00\x00\
-        \x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\x00\x00\x00\x00\
-        \x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x01\x90\x00\x00\x00\x00\x00\x08";
-
     /// IFD0 points at two Exif IFDs, holding ISO 100 and then ISO 400.
     const TWO_EXIF_IFDS: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\
         \x00\x02\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\
         \x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x38\x00\x00\x00\x00\
         \x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x00\x64\x00\x00\x00\x00\x00\x00\
         \x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x01\x90\x00\x00\x00\x00\x00\x00";
-
-    /// IFD0's Exif pointer is two LONGs, out of line at 26, which kamadak-exif
-    /// follows by the first: the Exif IFD at 34 holding ISO 400.
-    const EXIF_POINTER_COUNT_TWO: &[u8] = b"II\x2a\x00\x08\x00\x00\x00\
-        \x01\x00\x69\x87\x04\x00\x02\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x00\
-        \x22\x00\x00\x00\x00\x00\x00\x00\
-        \x01\x00\x27\x88\x03\x00\x01\x00\x00\x00\x90\x01\x00\x00\x00\x00\x00\x00";
 
     /// IFD0's Exif IFD holds ISO 400; IFD1 (a thumbnail) has an Exif IFD of
     /// its own holding ISO 100, which is not the primary image's.
@@ -2232,20 +2228,6 @@ mod tests {
         \x01\x00\x27\x88\x03\x00\x01\x00\x00\x00\x90\x01\x00\x00\x00\x00\x00\x00\
         \x01\x00\x69\x87\x04\x00\x01\x00\x00\x00\x3e\x00\x00\x00\x00\x00\x00\x00\
         \x01\x00\x27\x88\x03\x00\x01\x00\x00\x00\x64\x00\x00\x00\x00\x00\x00\x00";
-
-    /// A TIFF whose `ifd1` or `gps` rows (as [`tiff_file`] takes them) hold a
-    /// value claiming 100 000 bytes, past the end of the file, beside a
-    /// readable Make.
-    fn value_past_the_end_in(ifd1: bool) -> Vec<u8> {
-        let make = [(0x010f, 2, 3, b"AB\0".to_vec())];
-        let past_the_end = [(0x8773, 7, 100_000, vec![0; 8])];
-        let (ifd1, gps): (&[Row], &[Row]) = if ifd1 {
-            (&past_the_end, &[])
-        } else {
-            (&[], &past_the_end)
-        };
-        tiff_file(true, 0, &make, &[], gps, ifd1)
-    }
 
     /// The little-endian start of a TIFF whose IFD0 holds Make "AB" inline,
     /// up to IFD0's next-IFD offset.
@@ -2270,21 +2252,8 @@ mod tests {
     #[case::little_endian_camera_file(camera_tiff(true, 4096))]
     #[case::big_endian_camera_file(camera_tiff(false, 4096))]
     #[case::exif_pointer_typed_short(SHORT_EXIF_POINTER.to_vec())]
-    #[case::unread_value_past_the_end(TRUNCATED_UNREAD_VALUE.to_vec())]
-    #[case::exif_ifd_reached_twice(EXIF_IFD_TWICE.to_vec())]
-    // IFD0 chains to itself, past the parser's limit of 8 IFDs.
-    #[case::ifd_chain_loops(b"MM\x00\x2a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x08".to_vec())]
-    #[case::exif_ifd_past_the_end(
-        b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x69\x87\x04\x00\x01\x00\x00\x00\xff\x00\x00\x00\x00\x00\x00\x00"
-            .to_vec()
-    )]
-    #[case::exif_ifd_chains_on(EXIF_IFD_CHAINS_ON.to_vec())]
-    #[case::nine_ifds(nine_ifds())]
     #[case::two_exif_ifds(TWO_EXIF_IFDS.to_vec())]
     #[case::exif_ifd_under_ifd1(EXIF_IFD_UNDER_IFD1.to_vec())]
-    #[case::exif_pointer_count_two(EXIF_POINTER_COUNT_TWO.to_vec())]
-    #[case::value_past_the_end_in_ifd1(value_past_the_end_in(true))]
-    #[case::value_past_the_end_in_the_gps_ifd(value_past_the_end_in(false))]
     // Make of a type the parser does not know, Model with no characters.
     #[case::read_tags_of_odd_types(tiff_file(
         true,
@@ -2298,9 +2267,6 @@ mod tests {
         &[],
         &[],
     ))]
-    #[case::no_ifd(b"II\x2a\x00\x00\x00\x00\x00".to_vec())]
-    #[case::header_only(b"II\x2a\x00".to_vec())]
-    #[case::jpeg(jpeg_with_exif(&[(0x0110, 2, 3, *b"X1\0\0")], b"", 26))]
     #[case::a_byte_xmp_packet(tiff_with_xmp(1, "xmp"))]
     #[case::an_undefined_xmp_packet(tiff_with_xmp(7, "xmp"))]
     // The second entry of a tag wins, one the walk does not keep included.
@@ -2322,31 +2288,111 @@ mod tests {
     ))]
     #[case::an_xmp_packet_over_the_limit(tiff_with_big_xmp())]
     fn a_streamed_read_finds_what_the_whole_file_read_finds(#[case] file: Vec<u8>) {
-        assert_eq!(streamed_tags(&file).0, whole_file_tags(&file));
+        let whole = whole_file_tags(&file);
+        assert_eq!(streamed_tags(&file).0.as_ref(), Some(&whole));
+        assert_eq!(block_tags(file), Some(whole));
     }
 
-    #[test]
-    fn every_field_type_is_sized_as_the_parser_sizes_it() {
-        // Beside Make "AB", an unread tag of each type whose value, if it does
-        // not fit inline, would run past the end of the file: the parser
-        // rejects the file exactly when the type and count make the value
-        // longer than four bytes. Counts 1, 2, 3 and 5 tell every size apart.
-        for kind in 0..=13u16 {
-            for count in [1u32, 2, 3, 5] {
-                let mut file = MAKE_AB.to_vec();
-                file[8] = 2; // two entries
-                file.extend_from_slice(&0x9999u16.to_le_bytes());
-                file.extend_from_slice(&kind.to_le_bytes());
-                file.extend_from_slice(&count.to_le_bytes());
-                file.extend_from_slice(&0xffffu32.to_le_bytes());
-                file.extend_from_slice(&0u32.to_le_bytes());
-                assert_eq!(
-                    streamed_tags(&file).0,
-                    whole_file_tags(&file),
-                    "type {kind}, count {count}"
-                );
-            }
+    /// A little-endian TIFF whose IFD0, at 8, holds `rows`, each with its four
+    /// inline bytes, and chains to `next`; `extra` follows it, at
+    /// `14 + 12 * rows.len()`.
+    fn raw_tiff(rows: &[(u16, u16, u32, [u8; 4])], next: u32, extra: &[u8]) -> Vec<u8> {
+        let mut tiff = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
+        tiff.extend_from_slice(&u16::try_from(rows.len()).unwrap().to_le_bytes());
+        for (tag, kind, count, value) in rows {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&kind.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(value);
         }
+        tiff.extend_from_slice(&next.to_le_bytes());
+        tiff.extend_from_slice(extra);
+        tiff
+    }
+
+    /// A Make of "AB".
+    const AB: (u16, u16, u32, [u8; 4]) = (0x010f, 2, 3, *b"AB\0\0");
+    /// An IFD holding ISO 400.
+    const ISO_IFD: &[u8] =
+        b"\x01\x00\x27\x88\x03\x00\x01\x00\x00\x00\x90\x01\x00\x00\x00\x00\x00\x00";
+
+    /// A pointer to the Exif IFD at `at`.
+    fn exif_at(at: u8) -> (u16, u16, u32, [u8; 4]) {
+        (0x8769, 4, 1, [at, 0, 0, 0])
+    }
+
+    /// Make "AB", then `row`, then an Exif IFD holding ISO 400, then `extra`,
+    /// at 68.
+    fn beside(row: (u16, u16, u32, [u8; 4]), extra: &[u8]) -> Vec<u8> {
+        raw_tiff(&[AB, row, exif_at(50)], 0, &[ISO_IFD, extra].concat())
+    }
+
+    /// gl-1950: the camera make and the ISO read off a damaged EXIF block, in
+    /// a TIFF, a JPEG and a PNG alike: what a stock Jellyfin 12.4 stored for a
+    /// JPEG or TIFF of the shape, but for the values marked. Kept bounded, an
+    /// IFD reached twice is read once (GHSA-53gf-vqf6-qvp8).
+    #[rstest::rstest]
+    #[case::undamaged(raw_tiff(&[AB, exif_at(38)], 0, ISO_IFD), Some("AB"), Some(400))]
+    #[case::ifd0_chains_to_itself(raw_tiff(&[AB, exif_at(38)], 8, ISO_IFD), Some("AB"), Some(400))]
+    #[case::ifd1_past_the_end(raw_tiff(&[AB, exif_at(38)], 0xffff, ISO_IFD), Some("AB"), Some(400))]
+    #[case::nine_ifds(nine_ifds(), Some("AB"), None)]
+    #[case::the_exif_ifd_twice(raw_tiff(&[AB, exif_at(50), exif_at(50)], 0, ISO_IFD), Some("AB"), None)]
+    #[case::the_exif_ifd_is_ifd0(raw_tiff(&[AB, exif_at(8)], 0, &[]), Some("AB"), None)]
+    #[case::the_gps_ifd_is_the_exif_ifd(raw_tiff(&[AB, exif_at(50), (0x8825, 4, 1, [50, 0, 0, 0])], 0, ISO_IFD), Some("AB"), Some(400))]
+    #[case::the_exif_ifd_past_the_end(raw_tiff(&[AB, exif_at(0xff)], 0, &[]), Some("AB"), None)]
+    #[case::the_exif_ifd_overruns(raw_tiff(&[AB, exif_at(38)], 0, &[&[0xff, 0xff], &ISO_IFD[2..]].concat()), Some("AB"), None)]
+    #[case::the_exif_ifd_chains_on(raw_tiff(&[AB, exif_at(38)], 0, &[&ISO_IFD[..14], &[8, 0, 0, 0]].concat()), Some("AB"), Some(400))]
+    #[case::an_exif_pointer_of_two(raw_tiff(&[AB, (0x8769, 4, 2, [38, 0, 0, 0])], 0, ISO_IFD), Some("AB"), Some(400))]
+    #[case::ifd0_past_the_end(b"II\x2a\x00\xff\x00\x00\x00".to_vec(), None, None)]
+    #[case::ifd0_overruns([b"II\x2a\x00\x08\x00\x00\x00\xff\xff".as_slice(), &[0; 40]].concat(), None, None)]
+    #[case::no_ifd0(b"II\x2a\x00\x00\x00\x00\x00".to_vec(), None, None)]
+    #[case::an_unread_value_past_the_end(beside((0x8773, 7, 1000, [0xff; 4]), &[]), Some("AB"), Some(400))]
+    #[case::a_make_past_the_end(beside((0x010f, 2, 9, [0xff, 0, 0, 0]), &[]), None, Some(400))]
+    #[case::a_make_of_an_impossible_count(beside((0x010f, 2, 0x1000_0001, [68, 0, 0, 0]), b"Other\0"), Some("AB"), Some(400))]
+    #[case::a_make_of_a_huge_count(beside((0x010f, 2, 0x1000_0000, [68, 0, 0, 0]), b"Other\0..."), Some("Other"), Some(400))]
+    #[case::a_make_of_type_0(beside((0x010f, 0, 1, [68, 0, 0, 0]), &[]), Some("AB"), Some(400))]
+    #[case::a_make_of_type_99(beside((0x010f, 99, 9, [68, 0, 0, 0]), &[]), Some("AB"), Some(400))]
+    #[case::a_make_that_ends_at_a_nul(beside((0x010f, 2, 9, [68, 0, 0, 0]), b"Oth\0er co"), Some("Oth"), Some(400))]
+    // Jellyfin adds what follows the block in a JPEG: "Oth\u{fffd}\u{fffd}".
+    #[case::a_make_cut_short(beside((0x010f, 2, 9, [68, 0, 0, 0]), b"Oth"), Some("Oth"), Some(400))]
+    // Jellyfin leaves the whole photo alone.
+    #[case::a_double(beside((0x829a, 12, 1, [68, 0, 0, 0]), &[0; 8]), Some("AB"), Some(400))]
+    #[case::a_big_endian_make_past_the_end(
+        b"MM\x00\x2a\x00\x00\x00\x08\x00\x02\x01\x0f\x00\x02\x00\x00\x00\x09\x00\x00\xff\x00\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x26\x00\x00\x00\x00\x00\x01\x88\x27\x00\x03\x00\x00\x00\x01\x01\x90\x00\x00\x00\x00\x00\x00".to_vec(),
+        None,
+        Some(400)
+    )]
+    fn a_damaged_exif_block_reads_as_taglib_reads_it(
+        #[case] tiff: Vec<u8>,
+        #[case] make: Option<&str>,
+        #[case] iso: Option<i32>,
+    ) {
+        let jpeg = [
+            SOI,
+            &segment(0xe1, &[b"Exif\0\0", tiff.as_slice()].concat()),
+            SOF_1X1,
+            EOI,
+        ]
+        .concat();
+        let jpeg = jpeg_tags(&mut BufReader::new(Cursor::new(&jpeg)), jpeg.len() as u64);
+        for tags in [streamed_tags(&tiff).0, block_tags(tiff), jpeg] {
+            let exif = tags.expect("opened").exif;
+            assert_eq!(
+                (exif.camera_make.as_deref(), exif.iso_speed_rating),
+                (make, iso)
+            );
+        }
+    }
+
+    /// gl-1950: a position cut short by the end of the file is none, where
+    /// Jellyfin makes one up of the bytes it finds.
+    #[test]
+    fn a_position_cut_short_is_none() {
+        let mut gps = b"\x02\x00\x01\x00\x02\x00\x02\x00\x00\x00N\0\0\0".to_vec();
+        gps.extend_from_slice(b"\x02\x00\x05\x00\x03\x00\x00\x00\x38\x00\x00\x00\x00\x00\x00\x00");
+        gps.extend_from_slice(b"\x33\x00\x00\x00\x01\x00\x00\x00\x1e\x00\x00\x00\x01\x00\x00\x00");
+        let tiff = raw_tiff(&[(0x8825, 4, 1, [26, 0, 0, 0])], 0, &gps);
+        assert_eq!(block_tags(tiff).expect("opened").exif, PhotoExif::default());
     }
 
     #[tokio::test]
@@ -2388,40 +2434,33 @@ mod tests {
         file
     }
 
+    /// gl-1950: damage never makes the walk read an IFD twice, or more than one
+    /// value of a tag, or more text than the limit.
     #[rstest::rstest]
-    // 2000 Makes all claiming one 100 000-byte value: reading each would read
-    // 200 MB of a 124 KB file.
-    #[case::one_bulky_value_many_times(many_makes(2000, 100_000, 100_000, |_| 0))]
-    // 20 000 five-byte Makes alternating between two values 64 KiB apart:
-    // each read refills the reader's 8 KiB buffer, 160 MB in all.
-    #[case::small_values_far_apart(many_makes(20_000, 5, 70_000, |n| (u32::from(n) % 2) << 16))]
-    fn a_walk_never_reads_more_than_the_file(#[case] file: Vec<u8>) {
+    #[case::one_long_text_many_times(many_makes(2000, 100_000, 100_000, |_| 0), 24_014 + 100_000)]
+    #[case::texts_far_apart(many_makes(20_000, 5, 70_000, |n| (u32::from(n) % 2) << 16), 240_014 + 5)]
+    #[case::a_huge_count(many_makes(1, 0x1000_0000, comment::TEXT_LIMIT + 100_000, |_| 0), 26 + comment::TEXT_LIMIT)]
+    #[case::the_chain_loops(raw_tiff(&[AB], 8, &vec![0; 100_000]), 26)]
+    #[case::one_ifd_many_times(raw_tiff(&[[AB].as_slice(), &vec![exif_at(8); 9_000]].concat(), 0, &[]), 108_026)]
+    #[case::two_texts_over_the_limit_together(
+        raw_tiff(&[0x010f, 0x0110].map(|tag| (tag, 2, 10 << 20, [38, 0, 0, 0])), 0, &vec![b'A'; 10 << 20]),
+        38 + comment::TEXT_LIMIT
+    )]
+    fn a_damaged_tiff_is_read_once(#[case] file: Vec<u8>, #[case] once: usize) {
         let (tags, read) = streamed_tags(&file);
-
-        assert_eq!(tags, whole_file_tags(&file));
-        // Past the file's length the walk hands over to the full read: at most
-        // both, with buffer slack.
-        assert!(read < 3 * file.len(), "read {read} of {} bytes", file.len());
-    }
-
-    #[test]
-    fn a_failed_stat_falls_back_to_the_full_read() {
-        let file = camera_tiff(true, 4096);
-        let tags = exif_tags(
-            &mut BufReader::new(Metered::new(std::io::Cursor::new(&file))),
-            0,
-        );
-        assert_eq!(tags, whole_file_tags(&file));
-        assert_eq!(
-            tags.and_then(|tags| tags.exif.camera_make).as_deref(),
-            Some("Canon")
+        assert!(tags.is_some_and(|tags| tags.exif.camera_make.is_some()));
+        // Three buffers of 8 KiB: the header's, the IFD's and the value's.
+        assert!(
+            read <= once + 3 * 8192,
+            "read {read} of {} bytes",
+            file.len()
         );
     }
 
     /// A reader whose reads fail from `fail_at` on, as a dying disk or a
     /// dropped mount does.
     struct FailingReader {
-        inner: std::io::Cursor<Vec<u8>>,
+        inner: Cursor<Vec<u8>>,
         fail_at: u64,
     }
 
@@ -2437,22 +2476,20 @@ mod tests {
     }
 
     impl Seek for FailingReader {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
             self.inner.seek(pos)
         }
     }
 
     #[test]
-    fn a_read_error_during_the_walk_reads_as_the_full_read_does() {
-        // IFD0 sits after the pixel data, past the point reads start failing:
-        // the walk gives up and the full read fails as it always did, which
-        // leaves the photo alone, as TagLib's throw does upstream.
+    fn a_read_error_during_the_walk_leaves_the_photo_alone() {
+        // IFD0 sits after the pixel data, past the point reads start failing.
         let file = camera_tiff(true, 64 << 10);
         let len = u64::try_from(file.len()).unwrap();
-        let mut reader = BufReader::new(Metered::new(FailingReader {
-            inner: std::io::Cursor::new(file),
+        let mut reader = BufReader::new(FailingReader {
+            inner: Cursor::new(file),
             fail_at: 32 << 10,
-        }));
+        });
         assert_eq!(exif_tags(&mut reader, len), None);
     }
 
@@ -2749,6 +2786,19 @@ mod tests {
     #[case::a_jpeg_named_png("photo.png", jpeg_with_tags(&[], &[]), Some("stale"))]
     #[case::a_png_named_tiff("photo.tiff", png_without_exif(), Some("stale"))]
     #[case::a_tiff_named_png("photo.png", tiff_without_a_comment(), Some("stale"))]
+    // gl-1950: TagLib reads on after damage where it can.
+    #[case::a_png_with_a_broken_exif("photo.png", png_with_exif(b"XX broken"), Some(""))]
+    #[case::a_png_with_more_after_its_end(
+        "photo.png",
+        [&png_without_exif(), b"more".as_slice()].concat(),
+        Some("")
+    )]
+    #[case::a_png_cut_short("photo.png", png_with_exif(&[0; 40])[..60].to_vec(), Some("stale"))]
+    #[case::a_tiff_of_an_unknown_byte_order(
+        "photo.tiff",
+        [b"XX".as_slice(), &tiff_without_a_comment()[2..]].concat(),
+        Some("stale")
+    )]
     #[case::a_tiff_named_cr2("photo.cr2", tiff_without_a_comment(), Some("stale"))]
     #[case::a_broken_exif_block(
         "photo.jpg",
@@ -2792,6 +2842,13 @@ mod tests {
         )
     }
 
+    /// `segment`, an APP1 Exif one, with `order` as its TIFF's byte order.
+    fn with_byte_order(order: [u8; 2], mut segment: Vec<u8>) -> Vec<u8> {
+        // After the marker, the length and "Exif\0\0".
+        segment[10..12].copy_from_slice(&order);
+        segment
+    }
+
     /// gl-1615: what TagLibSharp 2.3.0's JPEG reader (`Jpeg/File.cs`,
     /// `ReadMetadata`) makes of each shape: `None` where it throws or finds no
     /// frame size (which `PhotoProvider` throws at, after the camera fields:
@@ -2799,7 +2856,7 @@ mod tests {
     /// measured on a stock Jellyfin 12.4, whose stored `Overview` is NULL for
     /// `None` and the comment, or "", otherwise.
     #[rstest::rstest]
-    // kamadak-exif skips bytes between segments; TagLib wants a marker there.
+    // TagLib wants a marker between segments.
     #[case::a_stray_byte_between_segments([SOI, SOF_1X1, b"\0", EOI].concat(), None)]
     #[case::a_size_under_two([SOI, b"\xff\xfe\x00\x01", SOF_1X1, EOI].concat(), None)]
     #[case::a_segment_reaching_the_end_of_the_file([SOI, SOF_1X1].concat(), None)]
@@ -2811,7 +2868,7 @@ mod tests {
         [SOI, SOF_1X1, b"\xff\xc2\x00\x0b\x08\x00\x00\x00\x01\x01\x01\x11\x00", EOI].concat(),
         None
     )]
-    // TagLib stops at the scan; kamadak-exif reads on to the end.
+    // TagLib stops at the scan.
     #[case::an_exif_segment_after_the_scan(
         [SOI, SOF_1X1, SCAN, comment_segment("hi").as_slice(), EOI].concat(),
         Some("")
@@ -2822,8 +2879,17 @@ mod tests {
         Some("hi")
     )]
     #[case::exif_without_a_frame_header([SOI, comment_segment("hi").as_slice(), EOI].concat(), None)]
-    // TagLib throws on a TIFF magic other than 42; kamadak-exif refuses it too.
+    // TagLib throws on a TIFF magic other than 42.
     #[case::a_broken_exif_block([SOI, BROKEN_EXIF, SOF_1X1, EOI].concat(), None)]
+    // It reads any byte order but "MM" as little-endian, the magic too.
+    #[case::an_unknown_byte_order(
+        [SOI, &with_byte_order(*b"XX", comment_segment("hi")), SOF_1X1, EOI].concat(),
+        Some("hi")
+    )]
+    #[case::an_unknown_byte_order_and_a_big_endian_magic(
+        [SOI, b"\xff\xe1\x00\x16Exif\0\0XX\x00\x2a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00", SOF_1X1, EOI].concat(),
+        None
+    )]
     // TagLib reads the first Exif segment only.
     #[case::a_second_exif_segment_is_not_read(
         [SOI, comment_segment("hi").as_slice(), BROKEN_EXIF, SOF_1X1, EOI].concat(),
@@ -2860,12 +2926,12 @@ mod tests {
             EOI,
         ]
         .concat();
-        let mut reader = BufReader::new(Metered::new(std::io::Cursor::new(&file)));
+        let mut reader = Metered::over(&file);
         let tags = jpeg_tags(&mut reader, u64::try_from(file.len()).unwrap());
         assert_eq!(tags.and_then(|tags| tags.comment).as_deref(), Some("hi"));
         // One buffer's fill holds the header segments; the megabyte of scan
         // data after them is never read.
-        let capacity = u64::try_from(reader.capacity()).unwrap();
+        let capacity = reader.capacity();
         assert!(
             reader.get_ref().read <= capacity,
             "read {}",
@@ -2934,7 +3000,7 @@ mod tests {
     }
 
     /// [`png_without_exif`] with `exif` in an `eXIf` chunk before its IEND.
-    /// The chunk's CRC is not computed: kamadak-exif does not check it.
+    /// The chunk's CRC is not computed: Ferrofin does not check it.
     fn png_with_exif(exif: &[u8]) -> Vec<u8> {
         let png = png_without_exif();
         // IEND is 12 bytes: its length, type and CRC.
@@ -3488,6 +3554,66 @@ mod tests {
         provider.fetch(&mut item).await.expect("fetch");
         assert!(item.exif_partly_read);
         assert_eq!(item.exif.aperture, Some(2.8));
+    }
+
+    /// gl-1986: the fields Jellyfin reads from the packet first are named, so
+    /// that a stored one is not cleared; a CR2's packet is not read there.
+    #[rstest::rstest]
+    #[case::jpeg("photo.jpg", [SOI, &segment(0xe1, &[XMP_APP1, &rated_packet()].concat()), SOF_1X1, EOI].concat(), &["CameraMake", "CommunityRating"])]
+    #[case::tiff("photo.tiff", tiff_file(true, 0, &[short_row(0x0100, 3), short_row(0x0101, 2), rated_row()], &[], &[], &[]), &["CameraMake", "CommunityRating"])]
+    #[case::a_tiff_without_a_size("photo.tiff", tiff_file(true, 0, &[rated_row()], &[], &[], &[]), &["CameraMake", "CommunityRating"])]
+    #[case::png("photo.png", png_sized(3, 2, &[(b"iTXt", [b"XML:com.adobe.xmp\0\0\0\0\0".as_slice(), &rated_packet()].concat())]), &["CameraMake", "CommunityRating"])]
+    #[case::a_png_without_a_size("photo.png", png_sized(0, 0, &[]), &[])]
+    #[case::cr2("photo.cr2", cr2(&[rated_row()], &[long_row(0xa002, 3), long_row(0xa003, 2)]), &[])]
+    #[case::no_packet("photo.jpg", [SOI, SOF_1X1, EOI].concat(), &[])]
+    #[tokio::test]
+    async fn the_fields_an_xmp_packet_names_are_told(
+        #[case] name: &str,
+        #[case] bytes: Vec<u8>,
+        #[case] fields: &[&str],
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_temp(&dir, name, &bytes);
+        let provider = PhotoProvider::new(Arc::new(FakeProcessor::reporting(1, 1)));
+        let mut item = PhotoItem {
+            path,
+            ..Default::default()
+        };
+        provider.fetch(&mut item).await.expect("fetch");
+        assert!(item.exif_was_read || item.exif_partly_read);
+        assert_eq!(item.kept_fields, fields);
+    }
+
+    /// gl-1986: Jellyfin 12.4 stores a PNG's `Software` text; its `eXIf`
+    /// chunk's, which only Ferrofin reads (gl-1614), stands before it.
+    #[rstest::rstest]
+    #[case::its_text(&[(b"tEXt".as_slice(), b"Software\0shot 1.0".to_vec())], Some("shot 1.0"))]
+    #[case::an_empty_text(&[(b"tEXt".as_slice(), b"Software\0".to_vec())], None)]
+    #[case::its_exif_first(
+        &[(b"tEXt".as_slice(), b"Software\0shot 1.0".to_vec()), (b"eXIf".as_slice(), tiff_file(true, 0, &[(0x0131, 2, 3, b"FW\0".to_vec())], &[], &[], &[]))],
+        Some("FW")
+    )]
+    fn a_pngs_software_is_its_exifs_else_its_texts(
+        #[case] chunks: &[(&[u8], Vec<u8>)],
+        #[case] software: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_temp(&dir, "photo.png", &png_sized(3, 2, chunks));
+        let tags = read_exif(&path).expect("opened");
+        assert_eq!(tags.exif.software.as_deref(), software);
+    }
+
+    /// An XMP packet with a rating and a camera make.
+    fn rated_packet() -> Vec<u8> {
+        let props = "<xmp:Rating xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">5</xmp:Rating>\
+                     <tiff:Make xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\">ACME</tiff:Make>";
+        xmp_packet(props).into_bytes()
+    }
+
+    /// [`rated_packet`] as IFD0's `XMLPacket`.
+    fn rated_row() -> Row {
+        let packet = rated_packet();
+        (0x02bc, 1, u32::try_from(packet.len()).unwrap(), packet)
     }
 
     /// gl-1951: TagLibSharp 2.3.0's `ReadIHDRChunk` size, `None` for each

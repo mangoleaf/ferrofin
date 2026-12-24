@@ -7,7 +7,8 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::entities::display_preferences::HomeSectionEntity;
-use crate::error::Result;
+use crate::error::{DbError, Result};
+use crate::postgres::{PostgresPools, PostgresSettings};
 use crate::sql::{self, Pool};
 
 /// The bundled initial-schema migration set (`./migrations`).
@@ -86,17 +87,18 @@ pub struct ImageParentRow {
 
 /// A handle to Ferrofin's database, wrapping two connection pools: a
 /// multi-connection **reader** pool ([`Database::pool`]) and a
-/// single-connection **writer** pool ([`Database::writer`]). SQLite, the only
-/// backend so far, adds private one-connection pools for
-/// [`Database::snapshot_to`] and for the WAL checkpoints, which a background
-/// task runs so that no commit on the writer waits for one.
+/// single-connection **writer** pool ([`Database::writer`]). SQLite adds private
+/// one-connection pools for [`Database::snapshot_to`] and for the WAL
+/// checkpoints, which a background task runs so that no commit on the writer
+/// waits for one.
 ///
 /// SQLite under WAL serves many concurrent readers but exactly one writer at a
 /// time. Funnelling every write through a 1-connection pool turns would-be
 /// `SQLITE_BUSY`/busy-timeout collisions between writers into orderly async
 /// queueing at the app layer, and keeps a stalled write from occupying one of
 /// the reader slots the request path depends on (the standard
-/// dedicated-writer SQLite pattern).
+/// dedicated-writer SQLite pattern). On PostgreSQL the writer is one connection
+/// too: the code is written for writes that never interleave.
 ///
 /// Cheaply cloneable — the inner [`Pool`]s are reference-counted, so clones
 /// share the same underlying pools.
@@ -119,6 +121,21 @@ pub struct Database {
 pub(crate) enum BackendParts {
     /// SQLite's.
     Sqlite(SqliteParts),
+    /// PostgreSQL has nothing besides its two pools.
+    Postgres,
+}
+
+impl BackendParts {
+    /// SQLite's parts.
+    ///
+    /// # Errors
+    /// Returns [`DbError::SqliteOnly`] on another backend.
+    pub(crate) fn sqlite(&self) -> Result<&SqliteParts> {
+        match self {
+            Self::Sqlite(parts) => Ok(parts),
+            Self::Postgres => Err(DbError::SqliteOnly),
+        }
+    }
 }
 
 /// What a [`Database`] on SQLite has besides its two pools.
@@ -141,7 +158,14 @@ pub(crate) struct SqliteParts {
     file_path: Option<std::path::PathBuf>,
 }
 
-/// The writer pool's options: one connection, which hands its automatic
+/// How many prepared statements a connection keeps for the setting `configured`.
+fn statement_cache_capacity(configured: Option<u32>) -> usize {
+    configured
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_STATEMENT_CACHE_CAPACITY)
+}
+
+/// The SQLite writer pool's options: one connection, which hands its automatic
 /// checkpoints to `checkpoints`' task, and whose every acquire (of a new
 /// connection or an idle one) and release `holds` records for
 /// [`crate::writer_holds::watch`].
@@ -233,11 +257,7 @@ impl Database {
             .busy_timeout(std::time::Duration::from_secs(30))
             .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
             .foreign_keys(true)
-            .statement_cache_capacity(
-                statement_cache.map_or(DEFAULT_STATEMENT_CACHE_CAPACITY, |n| {
-                    usize::try_from(n).unwrap_or(DEFAULT_STATEMENT_CACHE_CAPACITY)
-                }),
-            );
+            .statement_cache_capacity(statement_cache_capacity(statement_cache));
         // Linux: a commit no longer makes every other connection unmap the
         // database (`sqlite_mapping`).
         #[cfg(target_os = "linux")]
@@ -305,6 +325,39 @@ impl Database {
             }
         }
         Self::connect_with(read_options, write_options, pool_size, file_path).await
+    }
+
+    /// Connects to the PostgreSQL database `settings` name, once it is checked
+    /// that Ferrofin can run on it ([`PostgresPools::connect`]). `pool_size` and
+    /// `statement_cache` are as in [`Database::connect_tuned`]. Call
+    /// [`Database::run_migrations`] afterwards to apply the schema.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Postgres`], naming the setting to change, when the
+    /// database cannot be used.
+    pub async fn connect_postgres(
+        settings: &PostgresSettings,
+        pool_size: Option<u32>,
+        statement_cache: Option<u32>,
+    ) -> Result<Self> {
+        let pools = PostgresPools::connect(
+            settings,
+            pool_size.unwrap_or_else(default_pool_size),
+            statement_cache_capacity(statement_cache),
+        )
+        .await?;
+        Ok(Self::on_postgres(pools))
+    }
+
+    /// The handle over PostgreSQL's two pools.
+    pub(crate) fn on_postgres(pools: PostgresPools) -> Self {
+        Self {
+            pool: Pool::Postgres(pools.read),
+            writer: Pool::PostgresWriter(pools.write),
+            backend: BackendParts::Postgres,
+            maintenance: Arc::default(),
+            rows: Arc::new(crate::row_cache::RowCache::new()),
+        }
     }
 
     /// Opens a pool against a fresh, private in-memory SQLite database.
@@ -420,8 +473,15 @@ impl Database {
     ///
     /// # Errors
     /// Returns [`DbError::Migrate`](crate::DbError::Migrate) if a migration
-    /// fails to apply.
+    /// fails to apply, and on PostgreSQL what
+    /// [`migrate`](crate::postgres::schema::migrate) does.
     pub async fn run_migrations(&self) -> Result<()> {
+        match &self.writer {
+            Pool::Sqlite(_) => {}
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => {
+                return crate::postgres::schema::migrate(writer).await;
+            }
+        }
         // File-backed databases were already migrated on a dedicated
         // connection inside `connect_sized` (see the staleness note there);
         // this pass is then a no-op. It remains the real migration path for
@@ -431,8 +491,7 @@ impl Database {
         // file-backed database reaches this point already migrated and checked,
         // so it has nothing pending and gets no snapshot.
         let writer = self.sqlite_writer()?;
-        let BackendParts::Sqlite(SqliteParts { file_path, .. }) = &self.backend;
-        let snapshot = match file_path {
+        let snapshot = match &self.backend.sqlite()?.file_path {
             Some(path) => {
                 let mut conn = writer.acquire().await?;
                 backup_before_migrations(&mut conn, path).await?
@@ -498,19 +557,23 @@ impl Database {
     /// call it).
     ///
     /// # Errors
-    /// Returns an error when the open database is not SQLite.
+    /// Returns [`DbError::SqliteOnly`] when the open database is not SQLite.
     pub fn sqlite_pool(&self) -> Result<&SqlitePool> {
-        let Pool::Sqlite(pool) = &self.pool;
-        Ok(pool)
+        match &self.pool {
+            Pool::Sqlite(pool) => Ok(pool),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
+        }
     }
 
     /// [`Database::sqlite_pool`] for the writer pool.
     ///
     /// # Errors
-    /// Returns an error when the open database is not SQLite.
+    /// Returns [`DbError::SqliteOnly`] when the open database is not SQLite.
     pub fn sqlite_writer(&self) -> Result<&SqlitePool> {
-        let Pool::Sqlite(pool) = &self.writer;
-        Ok(pool)
+        match &self.writer {
+            Pool::Sqlite(pool) => Ok(pool),
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => Err(DbError::SqliteOnly),
+        }
     }
 
     /// Turns on this handle's cross-request row caches ([`crate::row_cache`]), for every clone,
@@ -712,7 +775,7 @@ impl Database {
         display_preferences_id: i64,
         sections: &[(i32, i32)],
     ) -> Result<()> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = self.writer.begin_write().await?;
         sql::query(r#"DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = ?1"#)
             .bind(display_preferences_id)
             .execute(&mut *tx)
@@ -1190,18 +1253,18 @@ impl Database {
     }
 
     /// The single-connection **writer** pool, for `INSERT`/`UPDATE`/`DELETE`
-    /// (`.execute(...)`) and write transactions (`.begin()`).
+    /// (`.execute(...)`) and write transactions ([`Pool::begin_write`]).
     ///
     /// One connection means concurrent writes queue asynchronously in-process
     /// rather than colliding inside SQLite and burning the busy timeout. For
     /// the in-memory test database this is the same pool as
     /// [`Database::pool`].
     ///
-    /// A write transaction that reads before it writes begins with
-    /// [`Pool::begin_write`]. Another process (the previous version
-    /// during a rolling update) still writes the same file, and SQLite waits
-    /// out the busy timeout only for a lock taken with no transaction open: a
-    /// deferred transaction that has read fails its first write at once, with
+    /// Every write transaction begins with [`Pool::begin_write`], never
+    /// [`Pool::begin`]. Another process (the previous version during a rolling
+    /// update) still writes the same file, and SQLite waits out the busy
+    /// timeout only for a lock taken with no transaction open: a deferred
+    /// transaction that has read fails its first write at once, with
     /// `SQLITE_BUSY` while the other holds the lock, or `SQLITE_BUSY_SNAPSHOT`
     /// when it committed after the read.
     #[must_use]
@@ -1234,11 +1297,12 @@ impl Database {
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
-        let BackendParts::Sqlite(sqlite) = &self.backend;
-        sqlite.snapshotter.close().await;
-        // After the writer, whose commits start checkpoints. It waits for a
-        // running one, and the checkpoint task ends with it.
-        sqlite.checkpointer.close().await;
+        if let BackendParts::Sqlite(sqlite) = &self.backend {
+            sqlite.snapshotter.close().await;
+            // After the writer, whose commits start checkpoints. It waits for a
+            // running one, and the checkpoint task ends with it.
+            sqlite.checkpointer.close().await;
+        }
     }
 
     /// Folds the whole write-ahead log back into the database file and empties
@@ -1258,9 +1322,9 @@ impl Database {
     ///
     /// # Errors
     /// Returns the error when the writer cannot be acquired or the checkpoint
-    /// fails.
+    /// fails, and [`DbError::SqliteOnly`] when the database is not SQLite.
     pub async fn truncate_wal(&self) -> Result<()> {
-        let BackendParts::Sqlite(sqlite) = &self.backend;
+        let sqlite = self.backend.sqlite()?;
         let _turn = sqlite.checkpoints.turn.lock().await;
         // (busy, frames in the log, frames checkpointed)
         let (busy, log, checkpointed): (i64, i64, i64) =
@@ -1299,9 +1363,10 @@ impl Database {
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the statement fails
-    /// (including when `dest` already exists).
+    /// (including when `dest` already exists), and [`DbError::SqliteOnly`] when
+    /// the database is not SQLite.
     pub async fn snapshot_to(&self, dest: &std::path::Path) -> Result<()> {
-        let BackendParts::Sqlite(sqlite) = &self.backend;
+        let sqlite = self.backend.sqlite()?;
         let _turn = if let Ok(turn) = Arc::clone(&self.maintenance).try_lock_owned() {
             turn
         } else {
@@ -1348,10 +1413,10 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the snapshot fails,
     /// or [`DbError::Backup`](crate::DbError::Backup) if it cannot be flushed
-    /// or renamed into place.
+    /// or renamed into place, and [`DbError::SqliteOnly`] when the database is
+    /// not SQLite.
     pub async fn snapshot_once(&self, extension: &str) -> Result<Option<std::path::PathBuf>> {
-        let BackendParts::Sqlite(SqliteParts { file_path, .. }) = &self.backend;
-        let Some(path) = file_path else {
+        let Some(path) = &self.backend.sqlite()?.file_path else {
             return Ok(None);
         };
         let backup = path.with_extension(extension);

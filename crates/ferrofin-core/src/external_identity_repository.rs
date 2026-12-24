@@ -49,6 +49,7 @@ struct Row {
     issuer: String,
     subject: String,
     avatar_hash: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::NotNullDateTimeText")]
     date_created: DateTime<Utc>,
 }
 
@@ -84,7 +85,7 @@ fn to_identity(row: Row) -> Option<ExternalIdentity> {
 
 /// Whether a user has the stored id `user`.
 async fn user_exists(tx: &mut sql::Conn<'_>, user: &str) -> Result<bool, ServiceError> {
-    let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
+    let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
         .bind(user)
         .fetch_optional(tx)
         .await

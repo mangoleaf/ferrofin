@@ -225,8 +225,8 @@ async fn insert_base_item_raw_id(
     )
     .bind(raw_id)
     .bind(type_name(kind))
-    .bind(i64::from(row.is_folder))
-    .bind(i64::from(row.is_virtual))
+    .bind(row.is_folder)
+    .bind(row.is_virtual)
     .bind(if row.name.is_empty() {
         None
     } else {
@@ -756,7 +756,7 @@ pub async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
 /// `EnableAllFolders` they can see no library, so any query confined to their
 /// libraries comes back empty. Tests that browse as a real user want this.
 pub async fn grant_default_permissions(db: &Database, id: Uuid) {
-    let mut tx = db.writer().begin().await.expect("begin");
+    let mut tx = db.writer().begin_write().await.expect("begin");
     crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(id), &[])
         .await
         .expect("default permissions");
@@ -821,7 +821,7 @@ pub async fn seed_user_data(
     .bind(guid_to_db(user))
     .bind(item.to_string())
     .bind(opt_datetime_to_db(last_played))
-    .bind(i64::from(played))
+    .bind(played)
     .execute(db.writer())
     .await
     .expect("insert user data");

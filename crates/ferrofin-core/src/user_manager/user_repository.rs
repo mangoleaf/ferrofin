@@ -71,7 +71,7 @@ where
 /// it `Modified` before the one `SaveChangesAsync`.
 pub(super) async fn lock_out(pool: &sql::Pool, user_id: &str) -> Result<(), sqlx::Error> {
     let disabled = i32::from(PermissionKind::IsDisabled);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_write().await?;
     sql::query(
         r#"UPDATE "Permissions" SET "RowVersion" = "RowVersion" + 1,
                "Value" = CASE WHEN "Kind" = ?2 THEN 1 ELSE "Value" END

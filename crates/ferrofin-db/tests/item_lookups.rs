@@ -107,7 +107,7 @@ async fn a_page_wider_than_one_bind_chunk_is_read_in_full() {
         .collect();
     assert!(ids.len() > PADDED_LIST_MAX, "the page must span two chunks");
 
-    let mut tx = db.writer().begin().await.expect("begin");
+    let mut tx = db.writer().begin_write().await.expect("begin");
     for id in &ids {
         sql::query(
             r#"INSERT INTO "BaseItems" (

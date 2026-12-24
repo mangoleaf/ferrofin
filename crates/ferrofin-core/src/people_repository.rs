@@ -942,7 +942,7 @@ impl FerrofinPeopleRepository {
             return Ok(0);
         }
 
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (id, sort_name, path) in &pending {
             sql::query(
                 r#"UPDATE "BaseItems"
@@ -1315,7 +1315,7 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
         qb.push(r#" AND bi."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#);
         qb.push_bind(guid_to_db(user_id));
         qb.push(r#" AND ud."IsFavorite" = "#);
-        qb.push_bind(i64::from(is_favorite));
+        qb.push_bind(is_favorite);
         qb.push("))");
     }
     if !filter.item_id.is_nil() {
@@ -2076,7 +2076,7 @@ impl PeopleRepository for FerrofinPeopleRepository {
         people: &[PeopleEntity],
     ) -> Result<Vec<WrittenPerson>, ServiceError> {
         let deduped = dedupe_people(people);
-        // Read before the write transaction: its first statement must be the write.
+        // Read before the write transaction, so unchanged credits open none.
         let stored = self.stored_credits(item_id).await?;
         // v12.2 `UpdatePeople`: "Most library scans refresh unchanged local
         // metadata. Avoid opening a write transaction when the item's people
@@ -2093,14 +2093,11 @@ impl PeopleRepository for FerrofinPeopleRepository {
             .into_iter()
             .map(|credit| (credit.key, credit.role))
             .collect();
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
-        // Clear this item's credit rows first. Doing a write as the transaction's
-        // first statement takes SQLite's write lock upfront, so a concurrent writer
-        // (e.g. a page load's playstate update during a scan) can't invalidate a
-        // read snapshot and trip `SQLITE_BUSY_SNAPSHOT` (which busy_timeout won't
-        // retry). The map is rebuilt below, then the persons it credited that
-        // no item credits any more are deleted (upstream's `droppedCredits`).
+        // Clear this item's credit rows first. The map is rebuilt below, then the
+        // persons it credited that no item credits any more are deleted (upstream's
+        // `droppedCredits`).
         let unmapped: Vec<String> = sql::query_scalar(
             r#"DELETE FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1 RETURNING "PeopleId""#,
         )

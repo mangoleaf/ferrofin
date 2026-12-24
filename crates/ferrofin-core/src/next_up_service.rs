@@ -66,6 +66,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
@@ -326,26 +327,26 @@ impl EpisodePos {
 
 /// A row of the episode projection: `(series key, id, season, episode,
 /// premiere date, is virtual, primary version id, played, resume position,
-/// last played, accessible, played through a linked version (`0` on a row
+/// last played, accessible, played through a linked version (`FALSE` on a row
 /// that is played itself, where nothing reads it), a version has a Played
 /// row, the latest date of those rows)`. The three user-data columns
 /// come off a `LEFT JOIN`, so they are `NULL` for an episode the user has no
-/// data on; the last two are `0, NULL` unless rewatching asked for them.
+/// data on; the last two are `FALSE, NULL` unless rewatching asked for them.
 type ProjectionRow = (
     String,
     String,
     Option<i64>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     bool,
     Option<String>,
     Option<bool>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     bool,
     bool,
     bool,
-    Option<DateTime<Utc>>,
+    DateTimeText,
 );
 
 /// One episode of the projection after the per-id merge (a Jellyfin database
@@ -672,7 +673,7 @@ impl FerrofinNextUpService {
                 id,
                 parent_index_number: season,
                 index_number: episode,
-                premiere_date: premiere,
+                premiere_date: premiere.into(),
                 airs_before_season_number: before_season,
                 airs_after_season_number: after_season,
                 airs_before_episode_number: before_episode,
@@ -734,6 +735,8 @@ impl FerrofinNextUpService {
             let Ok(id) = Uuid::parse_str(&id) else {
                 continue;
             };
+            let last_played: Option<DateTime<Utc>> = last_played.into();
+            let version_last_played: Option<DateTime<Utc>> = version_last_played.into();
             let user_data = NextUpEpisodeUserData {
                 played: played.unwrap_or(false),
                 playback_position_ticks: ticks.unwrap_or(0),
@@ -766,7 +769,7 @@ impl FerrofinNextUpService {
                     id,
                     season,
                     episode,
-                    premiere,
+                    premiere: premiere.into(),
                     is_real: !is_virtual,
                     last_played: own_date.max(version_last_played.filter(|_| version_played)),
                 },
@@ -825,7 +828,8 @@ fn chain_root(id: Uuid, primary_of: &HashMap<Uuid, Uuid>) -> Uuid {
 /// (see `episode_projection`). The played-version flag and its latest date
 /// are probed only for `rewatching`, their one reader
 /// (`last_played_per_series`), as C# builds `playedByGroupPrimary` only then;
-/// otherwise they are `0, NULL`.
+/// otherwise they are `FALSE, NULL`. The flags are `TRUE` and `FALSE`, not
+/// `1` and `0`: PostgreSQL reads a `bool` only from a boolean.
 fn projection_query(
     episode_type: &'static str,
     user_id: &str,
@@ -841,13 +845,13 @@ fn projection_query(
                   CASE WHEN 1 = 1"#,
     );
     push_access(&mut qb, access);
-    qb.push(" THEN 1 ELSE 0 END,");
+    qb.push(" THEN TRUE ELSE FALSE END,");
     // The linked-version probe runs only for a row that is not played itself:
     // `episode_projection` reads the flag off an episode's first row, and
     // only when that row is not played.
     qb.push(
         r#"
-            CASE WHEN ud."Played" = 1 THEN 0 ELSE
+            CASE WHEN ud."Played" = 1 THEN FALSE ELSE
             EXISTS (SELECT 1 FROM "LinkedChildren" lc
                     JOIN "UserData" cu ON cu."ItemId" = lc."ChildId"
                     WHERE lc."ParentId" = bi."Id" AND lc."ChildType" IN ("#,
@@ -878,7 +882,7 @@ fn projection_query(
         .push_bind(user_id.to_owned())
         .push(r#" AND r."Played" = 1)"#);
     } else {
-        qb.push(" 0, NULL");
+        qb.push(" FALSE, NULL");
     }
     qb.push(
         r#"
@@ -920,7 +924,7 @@ type SpecialRow = (
     String,
     Option<i64>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     Option<String>,
 );
 

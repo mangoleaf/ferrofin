@@ -79,6 +79,7 @@ struct EpisodeOrderRow {
     path: Option<String>,
     index_number: Option<i64>,
     parent_index_number: Option<i64>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::DateTimeText")]
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
     sort_name: Option<String>,
@@ -372,7 +373,7 @@ pub(crate) async fn descendant_roots(
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
-                found.push((id, linked_folder));
+                found.push((id, linked_folder != 0));
             }
         }
         if let Some((visibility, user)) = visible_to {
@@ -414,7 +415,7 @@ pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<b
 async fn discover_linked_roots(
     db: &Database,
     frontier: &[Uuid],
-) -> Result<Vec<(String, bool)>, ServiceError> {
+) -> Result<Vec<(String, i32)>, ServiceError> {
     sql::query_as(
         r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
         closure_direct("Id") AS (
@@ -1360,8 +1361,8 @@ impl FerrofinItemRepository {
         &self,
         user: &UserEntity,
         limit: i32,
-        mut rows: Vec<(String, i64, bool)>,
-    ) -> Result<Vec<(String, i64, bool)>, ServiceError> {
+        mut rows: Vec<(String, i32, bool)>,
+    ) -> Result<Vec<(String, i32, bool)>, ServiceError> {
         let limit = usize::try_from(limit).unwrap_or(0);
         if rows.iter().take(limit).any(|(_, _, playlist)| *playlist) {
             let playlists: Vec<Uuid> = rows
@@ -4304,7 +4305,7 @@ impl ItemRepository for FerrofinItemRepository {
             Some(user) => Some(self.search_access(query, user).await?),
             None => None,
         };
-        let mut rows: Vec<(String, i64, bool)> =
+        let mut rows: Vec<(String, i32, bool)> =
             crate::translate_query::build_search_provider_query(
                 query,
                 &clean,
@@ -4643,7 +4644,7 @@ impl ItemRepository for FerrofinItemRepository {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+        let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_optional(self.db.pool())
             .await
@@ -4948,7 +4949,7 @@ impl ItemRepository for FerrofinItemRepository {
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
         let modified = swap_image_files_dated(path1, path2).await?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
             sql::query(
@@ -5078,12 +5079,12 @@ impl ItemRepository for FerrofinItemRepository {
         let scoped = self.resolve_views(&narrowed).await?;
         let filter = scoped.as_ref().unwrap_or(&narrowed);
         // Map disc -> type so the rows sort back into per-type lists.
-        let by_disc: std::collections::HashMap<i64, MediaStreamType> = stream_types
+        let by_disc: std::collections::HashMap<i32, MediaStreamType> = stream_types
             .iter()
-            .map(|&t| (i64::from(media_stream_type_disc(t)), t))
+            .map(|&t| (media_stream_type_disc(t), t))
             .collect();
         let qb = stream_languages_statement(filter, by_disc.keys().copied());
-        let rows: Vec<(i64, String)> = qb
+        let rows: Vec<(i32, String)> = qb
             .build_query_as()
             .fetch_all(self.db.pool())
             .await
@@ -5180,13 +5181,11 @@ impl ItemRepository for FerrofinItemRepository {
         } else {
             None
         };
-        let all_played: i64 =
-            crate::translate_query::build_is_played_query(id, descendants.as_ref(), &user.id)
-                .build_query_scalar()
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(db_err)?;
-        Ok(all_played != 0)
+        crate::translate_query::build_is_played_query(id, descendants.as_ref(), &user.id)
+            .build_query_scalar()
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(db_err)
     }
 
     async fn get_playlist_items_with_access(
@@ -5274,7 +5273,7 @@ impl ParentalRestrictions for FerrofinItemRepository {
 /// BINARY comparison, as EF's `Distinct()` is.
 fn stream_languages_statement(
     filter: &InternalItemsQuery,
-    discs: impl IntoIterator<Item = i64>,
+    discs: impl IntoIterator<Item = i32>,
 ) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT ms."StreamType",
@@ -5393,14 +5392,14 @@ impl FerrofinItemRepository {
                     .await?,
             ));
         }
-        let rows: Vec<(i64, String)> = genres_and_tags_statement(filter)
+        let rows: Vec<(i32, String)> = genres_and_tags_statement(filter)
             .build_query_as()
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
         // Each type's rows are already in its own order; the statement reads
         // no type but these two.
-        let genre = i64::from(i32::from(ItemValueType::Genre));
+        let genre = i32::from(ItemValueType::Genre);
         let (genres, tags): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(t, _)| *t == genre);
         Ok((
             genres.into_iter().map(|(_, value)| value).collect(),
@@ -11705,8 +11704,7 @@ mod tests {
         let resolved = repository.resolve_views(&narrowed).await.expect("resolve");
         let filter = resolved.as_ref().unwrap_or(&narrowed);
         assert!(!filter.top_parent_ids.is_empty(), "user scope applied");
-        let discs = [MediaStreamType::Audio, MediaStreamType::Subtitle]
-            .map(|t| i64::from(media_stream_type_disc(t)));
+        let discs = [MediaStreamType::Audio, MediaStreamType::Subtitle].map(media_stream_type_disc);
         let builder = stream_languages_statement(filter, discs);
         let (sql, args) = builder.build().into_parts();
         let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());

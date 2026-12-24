@@ -19,7 +19,7 @@ use ferrofin_db::export::{
     Layout, LeftOut, LibraryContainer, Preflight, SourceDirs,
 };
 
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 
 pub mod plugins;
 
@@ -105,13 +105,15 @@ const SYSTEM_DOCUMENT: &str = "system.json";
 /// have said where the server ran.
 ///
 /// # Errors
-/// Returns the refusal, or the export's error with the source and output
+/// Returns the refusal (of a server on PostgreSQL too, which has no database
+/// file to export), or the export's error with the source and output
 /// named, when a file cannot be copied, the database snapshot fails or the
 /// staged database fails its checks, the source changed while it was
 /// exported, the configuration cannot be written, or the loss report cannot
 /// be gathered (the exported database, the backups directory or the
 /// scheduled-task files cannot be read) or written.
 pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<()> {
+    refuse_postgres(config.database.backend)?;
     log_warnings_to_stderr();
     let (source, out) = (&config.data_dir, &args.out);
     let nothing_written = || {
@@ -1052,6 +1054,19 @@ fn mebibytes(bytes: u64) -> String {
     format!("{}.{} MiB", tenths / 10, tenths % 10)
 }
 
+/// Refuses a server on PostgreSQL: a SQLite file still in its data directory is
+/// not what it uses.
+fn refuse_postgres(backend: DatabaseBackend) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        backend == DatabaseBackend::Sqlite,
+        "export-jellyfin exports a SQLite database, and database.backend \
+         (FERROFIN_DATABASE_BACKEND) is `postgres`; nothing was written. The way back to \
+         Jellyfin: `ferrofin-server database copy --to sqlite`, start the server once with \
+         database.backend = `sqlite`, stop it, then export"
+    );
+    Ok(())
+}
+
 /// Sends warnings to stderr. The export runs without the server's logging,
 /// which would create `{data}/log` in the source, so the warnings the
 /// configuration reads give (a document that does not parse exports its
@@ -1300,6 +1315,28 @@ mod tests {
     };
 
     use super::{ExportLayout, ReportInputs, amount, loss_report, mebibytes, plugins};
+    use crate::config::{Config, DatabaseBackend};
+
+    /// With PostgreSQL configured, a SQLite file left in the data directory is not
+    /// exported for the server's database.
+    #[tokio::test]
+    async fn a_server_on_postgresql_is_not_exported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::test_stub(&dir.path().join("data"));
+        std::fs::create_dir_all(&config.data_dir).expect("data");
+        std::fs::write(config.database_path(), "stale").expect("file");
+        config.database.backend = DatabaseBackend::Postgres;
+        let args = super::ExportJellyfinArgs {
+            out: dir.path().join("out"),
+            layout: ExportLayout::Docker,
+        };
+        let refused = super::run(&config, &args).await.expect_err("refused");
+        assert!(
+            refused.to_string().contains("FERROFIN_DATABASE_BACKEND"),
+            "{refused}"
+        );
+        assert!(!args.out.exists());
+    }
 
     fn table(name: &str, rows: u64) -> DroppedTable {
         DroppedTable {

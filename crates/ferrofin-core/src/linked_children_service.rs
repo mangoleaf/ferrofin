@@ -257,7 +257,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         // table's key is `(ParentId, SortOrder)`, so this is a lookup, not an
         // `ON CONFLICT` — playlists, which may hold the same item twice, never
         // go through here (see `CollectionManager::add_item_to_playlist`).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let parent = guid_to_db(parent_id);
         let child = guid_to_db(child_id);
         let updated = sql::query(

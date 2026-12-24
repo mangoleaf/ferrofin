@@ -2562,7 +2562,7 @@ impl FerrofinLiveTvManager {
         tuner_id: &str,
         channels: &[crate::tuner_host::TunerChannel],
     ) -> Result<Vec<String>, ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
         // `DateCreated` is bound for every row, but only a NEW channel keeps
         // it: the upsert's COALESCE holds an existing channel's first-seen
@@ -3423,16 +3423,16 @@ impl GuideWrite {
                     .push_bind(prog.image_url)
                     .push_bind(prog.production_year)
                     .push_bind(prog.episode_num)
-                    .push_bind(i32::from(prog.is_new))
-                    .push_bind(i32::from(prog.is_premiere))
-                    .push_bind(i32::from(class.is_repeat))
+                    .push_bind(prog.is_new)
+                    .push_bind(prog.is_premiere)
+                    .push_bind(class.is_repeat)
                     .push_bind(prog.official_rating)
-                    .push_bind(i32::from(class.is_movie))
-                    .push_bind(i32::from(class.is_series))
-                    .push_bind(i32::from(class.is_news))
-                    .push_bind(i32::from(class.is_kids))
-                    .push_bind(i32::from(class.is_sports))
-                    .push_bind(i32::from(prog.is_live))
+                    .push_bind(class.is_movie)
+                    .push_bind(class.is_series)
+                    .push_bind(class.is_news)
+                    .push_bind(class.is_kids)
+                    .push_bind(class.is_sports)
+                    .push_bind(prog.is_live)
                     .push_bind(&row.external_id)
                     .push_bind(&class.external_series_id)
                     .push_bind(class.season_number)
@@ -3441,7 +3441,7 @@ impl GuideWrite {
                     .push_bind(&class.show_id)
                     .push_bind(&row.listing.etag)
                     .push_bind(row.listing.audio)
-                    .push_bind(row.listing.is_hd.map(i32::from))
+                    .push_bind(row.listing.is_hd)
                     .push_bind(&row.listing.original_air_date)
                     .push_bind(&row.listing.series_zap2it);
             });
@@ -4689,7 +4689,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let mut source = chosen.source;
         let path = source.path.clone().unwrap_or_default();
         crate::stream::normalize(&mut source);
-        Self::stamp_source(&mut source);
 
         let (unique_id, opened_at, alive, kind) = self
             .start_live_stream(&chosen.kind, &tuner, &path, &mut source)
@@ -7959,7 +7958,8 @@ impl FerrofinLiveTvManager {
     }
 
     /// The per-source stamp `LiveTvMediaSourceProvider.GetMediaSourcesInternal`
-    /// applies to every Live TV source.
+    /// applies to every Live TV source it lists. An opened one keeps its own
+    /// `BufferMs`: the open and its probe were the wait.
     fn stamp_source(source: &mut MediaSourceInfo) {
         source.type_ = MediaSourceType::Default;
         if source.buffer_ms.is_none() {
@@ -8347,7 +8347,7 @@ fn push_program_filters(
     ] {
         if let Some(wanted) = wanted {
             push_separator(qb, &mut first);
-            qb.push(column).push(" = ").push_bind(i32::from(wanted));
+            qb.push(column).push(" = ").push_bind(wanted);
         }
     }
 
@@ -8379,13 +8379,13 @@ fn push_program_tags(qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, firs
         for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(true)) {
             any.push(*column)
                 .push_unseparated(" = ")
-                .push_bind_unseparated(1);
+                .push_bind_unseparated(true);
         }
         qb.push(")");
     }
     for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(false)) {
         push_separator(qb, first);
-        qb.push(*column).push(" = ").push_bind(0);
+        qb.push(*column).push(" = ").push_bind(false);
     }
 }
 
@@ -12846,6 +12846,8 @@ mod tests {
         assert_eq!(opened.container.as_deref(), Some("ts"));
         assert!(opened.requires_closing);
         assert!(opened.path_is_private, "stays set once buffered");
+        // `GetMediaSourcesInternal` stamps the sources it lists, not opened ones.
+        assert_eq!(opened.buffer_ms, None);
         let live_id = opened.live_stream_id.clone().expect("live stream id");
         assert_eq!(
             live_id,

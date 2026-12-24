@@ -444,14 +444,14 @@ impl FerrofinVirtualFolderManager {
         let Some(config) = &self.server_configuration else {
             return Ok(());
         };
-        let mut configuration = (*config.configuration().await?).clone();
-        if ferrofin_model::content_type_overrides::remove_content_type_overrides(
-            &mut configuration.content_types,
-            path,
-        ) {
-            config.update_configuration(&configuration).await?;
-        }
-        Ok(())
+        config
+            .edit_configuration(Box::new(|configuration| {
+                ferrofin_model::content_type_overrides::remove_content_type_overrides(
+                    &mut configuration.content_types,
+                    path,
+                )
+            }))
+            .await
     }
 
     /// Marks the start of a write: the library snapshot is dropped when the
@@ -5970,5 +5970,37 @@ mod tests {
             3,
             "nothing dropped, nothing saved"
         );
+    }
+
+    /// Dropping an override keeps a configuration save that lands while its
+    /// own waits for the save lock.
+    #[tokio::test]
+    async fn dropping_a_content_type_override_keeps_a_save_committed_first() {
+        use ferrofin_traits::configuration::ServerConfigurationManager as _;
+        let (tmp, mgr) = manager();
+        let config = Arc::new(
+            crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                crate::app_paths::test_paths(tmp.path()),
+            )
+            .await
+            .expect("load"),
+        );
+        let mut configuration = config.snapshot();
+        configuration.content_types = vec![ferrofin_model::dto::NameValuePair {
+            name: Some("/media/one".to_owned()),
+            value: Some("movies".to_owned()),
+        }];
+        config.update_configuration(&configuration).await.unwrap();
+        let mgr = mgr.with_server_configuration(Arc::clone(&config) as _);
+        config
+            .commit_ahead_of(
+                mgr.remove_content_type_overrides("/media/one"),
+                |configuration| configuration.server_name = "saved first".to_owned(),
+            )
+            .await
+            .unwrap();
+        let saved = config.snapshot();
+        assert_eq!(saved.content_types, Vec::new());
+        assert_eq!(saved.server_name, "saved first");
     }
 }

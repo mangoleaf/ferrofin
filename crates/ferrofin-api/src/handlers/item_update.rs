@@ -1060,22 +1060,29 @@ async fn update_item_content_type(
     if item_id.is_nil() {
         return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
     }
-    let item = state
-        .library
-        .get_item_by_id_for_user(item_id, auth.user.as_deref())
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
-    let folder = state.library.containing_folder_path(&item).await;
-
-    let mut configuration = (*state.config.configuration().await?).clone();
-    configuration.content_types =
-        ferrofin_model::content_type_overrides::with_content_type_override(
-            &configuration.content_types,
-            folder.as_deref(),
-            query.content_type.as_deref(),
-        );
-    state.config.update_configuration(&configuration).await?;
-    Ok(StatusCode::NO_CONTENT)
+    // The synchronous action finishes for a client that hangs up.
+    crate::handlers::run_detached(async move {
+        let item = state
+            .library
+            .get_item_by_id_for_user(item_id, auth.user.as_deref())
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        let folder = state.library.containing_folder_path(&item).await;
+        state
+            .config
+            .edit_configuration(Box::new(|configuration| {
+                configuration.content_types =
+                    ferrofin_model::content_type_overrides::with_content_type_override(
+                        &configuration.content_types,
+                        folder.as_deref(),
+                        query.content_type.as_deref(),
+                    );
+                true
+            }))
+            .await?;
+        Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Query parameters for `POST /Items/{itemId}/Refresh`.
