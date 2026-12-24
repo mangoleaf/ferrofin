@@ -26,15 +26,16 @@ use ferrofin_core::file_system::FerrofinFileSystem;
 use ferrofin_core::item_type_lookup::{ItemTypeLookup, derive_item_id};
 use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
-    LibraryScanner,
+    LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
+use ferrofin_model::entities::{CollectionTypeOptions, ImageType, MetadataField};
 use ferrofin_traits::drawing::ImageProcessor as _;
-use ferrofin_traits::library::VirtualFolderManager;
+use ferrofin_traits::library::{ScanTarget, VirtualFolderManager};
 use ferrofin_traits::options::ItemImageInfo;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
@@ -124,19 +125,28 @@ impl Library {
         derive_item_id(BaseItemKind::Photo, &self.photo.to_string_lossy()).expect("id")
     }
 
-    /// Locks the photo's metadata, as the metadata editor's lock does.
-    async fn lock(&self) {
-        let mut row = self
-            .items
+    /// The photo's stored row.
+    async fn row(&self) -> BaseItemEntity {
+        self.items
             .retrieve_item(self.id())
             .await
             .expect("read the photo")
-            .expect("the photo's row");
-        row.is_locked = true;
+            .expect("the photo's row")
+    }
+
+    /// Edits the photo's row, as the metadata editor does.
+    async fn edit(&self, change: impl FnOnce(&mut BaseItemEntity)) {
+        let mut row = self.row().await;
+        change(&mut row);
         self.persistence
             .save_items(std::slice::from_ref(&row))
             .await
-            .expect("lock");
+            .expect("save the edit");
+    }
+
+    /// Locks the photo's metadata, as the metadata editor's lock does.
+    async fn lock(&self) {
+        self.edit(|row| row.is_locked = true).await;
     }
 
     /// Stores `image` as the photo's only image row.
@@ -457,4 +467,362 @@ async fn a_changed_photo_is_read_again_by_its_change_monitor(
         .await
         .expect("rescan");
     assert_eq!(library.measured(), before, "a settled photo is not read");
+}
+
+/// One EXIF IFD at `at`: `rows` of a tag, a type, a count and the value's
+/// bytes, those over four bytes placed after the IFD.
+fn ifd(at: usize, rows: &[(u16, u16, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut values_at = at + 2 + 12 * rows.len() + 4;
+    let mut out = u16::try_from(rows.len())
+        .expect("rows")
+        .to_be_bytes()
+        .to_vec();
+    let mut values = Vec::new();
+    for (tag, kind, count, value) in rows {
+        out.extend_from_slice(&tag.to_be_bytes());
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        if value.len() <= 4 {
+            let mut inline = value.clone();
+            inline.resize(4, 0);
+            out.extend_from_slice(&inline);
+        } else {
+            out.extend_from_slice(&u32::try_from(values_at).expect("offset").to_be_bytes());
+            values_at += value.len();
+            values.extend_from_slice(value);
+        }
+    }
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&values);
+    out
+}
+
+/// Gives the photo at `path` an EXIF block with a camera, an exposure, a GPS
+/// position, a rating of 4 and the comment "From the file".
+fn add_exif(path: &Path) {
+    let rational = |values: &[(u32, u32)]| {
+        values
+            .iter()
+            .flat_map(|(n, d)| [n.to_be_bytes(), d.to_be_bytes()])
+            .flatten()
+            .collect::<Vec<u8>>()
+    };
+    let one = |n: u32, d: u32| rational(&[(n, d)]);
+    let long = |at: usize| u32::try_from(at).expect("offset").to_be_bytes().to_vec();
+    let mut tiff = b"MM\0\x2a\0\0\0\0".to_vec();
+    let exif_at = tiff.len();
+    tiff.extend(ifd(
+        exif_at,
+        &[
+            (0x829a, 5, 1, one(1, 250)),  // ExposureTime
+            (0x8827, 3, 1, vec![1, 144]), // ISO 400
+            (0x9201, 10, 1, one(8, 1)),   // ShutterSpeedValue
+            (0x9202, 5, 1, one(4, 1)),    // ApertureValue
+            (0x920a, 5, 1, one(50, 1)),   // FocalLength
+        ],
+    ));
+    let gps_at = tiff.len();
+    tiff.extend(ifd(
+        gps_at,
+        &[
+            (0x0001, 2, 2, b"N\0".to_vec()),
+            (0x0002, 5, 3, rational(&[(51, 1), (30, 1), (0, 1)])),
+            (0x0003, 2, 2, b"W\0".to_vec()),
+            (0x0004, 5, 3, rational(&[(0, 1), (7, 1), (30, 1)])),
+            (0x0005, 1, 1, vec![0]),
+            (0x0006, 5, 1, one(35, 1)),
+        ],
+    ));
+    let ifd0_at = tiff.len();
+    tiff.extend(ifd(
+        ifd0_at,
+        &[
+            (0x010e, 2, 14, b"From the file\0".to_vec()), // ImageDescription
+            (0x010f, 2, 5, b"ACME\0".to_vec()),           // Make
+            (0x0110, 2, 3, b"X1\0".to_vec()),             // Model
+            (0x0112, 3, 1, vec![0, 6]),                   // Orientation
+            (0x0131, 2, 5, b"FW 1\0".to_vec()),           // Software
+            (0x4746, 3, 1, vec![0, 4]),                   // Rating
+            (0x8769, 4, 1, long(exif_at)),
+            (0x8825, 4, 1, long(gps_at)),
+        ],
+    ));
+    tiff[4..8].copy_from_slice(&long(ifd0_at));
+
+    add_segment(path, &[b"Exif\0\0", tiff.as_slice()].concat());
+}
+
+/// Puts an APP1 segment holding `data` first in the JPEG at `path`.
+fn add_segment(path: &Path, data: &[u8]) {
+    let plain = std::fs::read(path).expect("read the photo");
+    let length = u16::try_from(data.len() + 2).expect("a segment");
+    let segment = [&b"\xff\xe1"[..], &length.to_be_bytes(), data].concat();
+    std::fs::write(path, [&plain[..2], &segment, &plain[2..]].concat()).expect("write the photo");
+}
+
+/// The EXIF fields in the row's `Data`, by name.
+fn exif_keys(row: &BaseItemEntity) -> Vec<String> {
+    let data: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(row.data.as_deref().unwrap_or("{}")).expect("json");
+    let mut keys: Vec<String> = data
+        .into_iter()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && [
+                    "CameraMake",
+                    "CameraModel",
+                    "Software",
+                    "ExposureTime",
+                    "FocalLength",
+                    "Orientation",
+                    "Aperture",
+                    "ShutterSpeed",
+                    "Latitude",
+                    "Longitude",
+                    "Altitude",
+                    "IsoSpeedRating",
+                ]
+                .contains(&key.as_str())
+        })
+        .map(|(key, _)| key)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// A library whose photo was scanned with the tags [`add_exif`] writes.
+async fn tagged_library() -> Library {
+    let library = Library::new().await;
+    add_exif(&library.photo);
+    set_last_write_time(&library.photo, first_write());
+    library.scanner.scan_all().await.expect("scan");
+    let row = library.row().await;
+    assert_eq!(exif_keys(&row).len(), 12, "the first scan reads every tag");
+    assert_eq!(row.overview.as_deref(), Some("From the file"));
+    assert_eq!(row.community_rating, Some(4.0));
+    library
+}
+
+/// Refreshes the photo alone with `options`, as `POST /Items/{id}/Refresh`
+/// does.
+async fn refresh_alone(library: &Library, options: &MetadataRefreshOptions) {
+    let path = library.photo.to_string_lossy().into_owned();
+    library
+        .scanner
+        .scan_target(
+            &ScanTarget::Items(vec![path]),
+            ScanRun::new(options, options, &ScanCancel::new()).with_passes(ScanPasses::Touched),
+        )
+        .await
+        .expect("refresh the photo");
+}
+
+/// gl-1986: upstream's `PhotoProvider` assigns every field but the aperture,
+/// the shutter speed, the dates and the name whether the file has the tag or
+/// not (`PhotoProvider.cs:92-143`), so a photo stripped of its tags loses its
+/// position, camera, rating and comment on the next read, whichever refresh
+/// that is.
+#[rstest::rstest]
+#[case::a_scan_of_the_changed_file(None, false)]
+#[case::search_for_missing_metadata(Some(false), false)]
+#[case::replace_all_metadata(Some(true), false)]
+#[case::the_photo_alone(Some(false), true)]
+#[case::the_photo_alone_replacing_all(Some(true), true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stripped_photo_loses_the_tags_its_file_lost(
+    #[case] full: Option<bool>,
+    #[case] alone: bool,
+) {
+    let library = tagged_library().await;
+    write_photo(&library.photo, 40, 60, RED);
+    library.touch();
+    let options = full.map_or_else(MetadataRefreshOptions::default, |replace_all_metadata| {
+        MetadataRefreshOptions {
+            replace_all_metadata,
+            ..full_refresh()
+        }
+    });
+    if alone {
+        refresh_alone(&library, &options).await;
+    } else {
+        library
+            .scanner
+            .scan_with(None, &options)
+            .await
+            .expect("rescan");
+    }
+
+    let row = library.row().await;
+    assert_eq!(exif_keys(&row), ["Aperture", "ShutterSpeed"]);
+    assert_eq!(row.overview.as_deref().unwrap_or_default(), "");
+    assert_eq!(row.community_rating, None);
+    assert_eq!((row.width, row.height), (Some(40), Some(60)));
+}
+
+/// gl-1986: only a file that was read says what the photo no longer holds. A
+/// photo that does not open and one whose item is locked keep every stored
+/// value.
+#[rstest::rstest]
+#[case::unreadable(true, false, false)]
+#[case::unreadable_replacing_all(true, false, true)]
+#[case::locked(false, true, false)]
+#[case::locked_replacing_all(false, true, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_that_is_not_read_keeps_its_tags(
+    #[case] unreadable: bool,
+    #[case] locked: bool,
+    #[case] replace_all: bool,
+) {
+    let library = tagged_library().await;
+    if locked {
+        library.lock().await;
+    }
+    if unreadable {
+        std::fs::write(&library.photo, b"not a photo").expect("write");
+    } else {
+        write_photo(&library.photo, 40, 60, RED);
+    }
+    library.touch();
+    let options = if replace_all {
+        full_refresh()
+    } else {
+        MetadataRefreshOptions::default()
+    };
+    library
+        .scanner
+        .scan_with(None, &options)
+        .await
+        .expect("rescan");
+
+    let row = library.row().await;
+    assert_eq!(exif_keys(&row).len(), 12);
+    assert_eq!(row.overview.as_deref(), Some("From the file"));
+    assert_eq!(row.community_rating, Some(4.0));
+}
+
+/// gl-1986: a user's overview and rating stand while the photo is not read
+/// again, and give way to the file's once it is, as upstream's do: a scan of
+/// the changed file, or "search for missing metadata" on the photo. A locked
+/// overview stands either way: `PhotoProvider` checks the name's lock alone,
+/// which loses a text the user locked, so that is not ported.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_edit_stands_until_the_photo_is_read_again(
+    #[values(false, true)] overview_locked: bool,
+    #[values(false, true)] stripped: bool,
+) {
+    let library = tagged_library().await;
+    library
+        .edit(|row| {
+            row.overview = Some("Mine".to_owned());
+            row.community_rating = Some(9.0);
+        })
+        .await;
+    if overview_locked {
+        library
+            .persistence
+            .replace_locked_fields(library.id(), &[MetadataField::Overview.json_value()])
+            .await
+            .expect("lock the overview");
+    }
+    library.scanner.scan_all().await.expect("rescan");
+    let row = library.row().await;
+    assert_eq!(row.overview.as_deref(), Some("Mine"));
+    assert_eq!(row.community_rating, Some(9.0));
+
+    let (comment, rating) = if stripped {
+        write_photo(&library.photo, 40, 60, RED);
+        library.touch();
+        library.scanner.scan_all().await.expect("rescan");
+        ("", None)
+    } else {
+        let missing = MetadataRefreshOptions {
+            replace_all_metadata: false,
+            ..full_refresh()
+        };
+        refresh_alone(&library, &missing).await;
+        ("From the file", Some(4.0))
+    };
+    let row = library.row().await;
+    let overview = if overview_locked { "Mine" } else { comment };
+    assert_eq!(row.overview.as_deref().unwrap_or_default(), overview);
+    assert_eq!(row.community_rating, rating);
+}
+
+/// gl-1986: Jellyfin reads the rating and the camera from the XMP packet before
+/// the EXIF. Ferrofin does not read them there yet (gl-1975), so a stored one
+/// stays while the packet names it; a position, which TagLib# reads from the
+/// EXIF alone, still goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_the_xmp_packet_names_is_not_taken_as_gone() {
+    let library = tagged_library().await;
+    write_photo(&library.photo, 40, 60, RED);
+    add_segment(
+        &library.photo,
+        b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+          <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+          <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\" \
+          xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Make=\"ACME\"/></rdf:RDF></x:xmpmeta>",
+    );
+    library.touch();
+    library.scanner.scan_all().await.expect("rescan");
+
+    let row = library.row().await;
+    assert_eq!(exif_keys(&row), ["Aperture", "CameraMake", "ShutterSpeed"]);
+    assert_eq!(row.community_rating, Some(4.0));
+}
+
+/// gl-1986: Jellyfin cannot open a WebP, so a user's overview and rating stand
+/// on one without its own, whichever refresh runs. The EXIF it holds is read
+/// (gl-1614), and goes once the file has lost it.
+#[rstest::rstest]
+#[case::without_a_comment(false, "Mine")]
+#[case::with_one(true, "From the file")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webp_keeps_the_users_overview_and_rating_it_lacks(
+    #[case] with_comment: bool,
+    #[case] overview: &str,
+) {
+    let mut library = Library::new().await;
+    std::fs::remove_file(&library.photo).expect("remove");
+    library.photo.set_extension("webp");
+    write_photo(&library.photo, 40, 60, RED);
+    if with_comment {
+        let description = (0x010e, 2, 14, b"From the file\0".to_vec());
+        let make = (0x010f, 2, 5, b"ACME\0".to_vec());
+        let ifd0 = ifd(8, &[description, make]);
+        let tiff = [b"MM\0\x2a\0\0\0\x08".to_vec(), ifd0].concat();
+        let mut webp = std::fs::read(&library.photo).expect("read the photo");
+        webp.extend_from_slice(b"EXIF");
+        webp.extend_from_slice(&u32::try_from(tiff.len()).expect("a length").to_le_bytes());
+        webp.extend_from_slice(&tiff);
+        let size = u32::try_from(webp.len() - 8).expect("a length");
+        webp[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&library.photo, webp).expect("write the photo");
+    }
+    library.scanner.scan_all().await.expect("scan");
+    library
+        .edit(|row| {
+            row.overview = Some("Mine".to_owned());
+            row.community_rating = Some(9.0);
+        })
+        .await;
+    library
+        .scanner
+        .scan_with(None, &full_refresh())
+        .await
+        .expect("refresh");
+
+    let row = library.row().await;
+    assert_eq!(row.overview.as_deref(), Some(overview));
+    assert_eq!(row.community_rating, Some(9.0));
+    assert_eq!(exif_keys(&row).len(), usize::from(with_comment));
+
+    write_photo(&library.photo, 40, 60, RED);
+    library.touch();
+    library.scanner.scan_all().await.expect("rescan");
+    let row = library.row().await;
+    assert_eq!(row.overview.as_deref(), Some(overview));
+    assert_eq!(row.community_rating, Some(9.0));
+    assert_eq!(exif_keys(&row), Vec::<String>::new());
 }

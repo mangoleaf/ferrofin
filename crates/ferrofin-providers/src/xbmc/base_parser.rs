@@ -19,6 +19,7 @@ use ferrofin_common::providers;
 use ferrofin_model::data::PersonKind;
 use ferrofin_model::entities::MetadataField;
 use ferrofin_util::finite::finite_or_none;
+use ferrofin_util::invariant_float;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use ferrofin_util::ticks::TICKS_PER_SECOND;
 
@@ -326,9 +327,13 @@ impl<'a> BaseNfoParser<'a> {
                 result.item.name = Some(read_normalized_string(reader));
             }
             "sortname" => result.item.sort_name = Some(read_normalized_string(reader)),
+            // Upstream reads the four ratings with no trim, unlike its other
+            // texts: the other three (`<rating>`, `<communityrating>`, a
+            // `<ratings>` value) refuse white space around the number, and all
+            // four a Unicode space. Here every one is trimmed.
             "criticrating" => {
-                let text = reader.read_element_content_as_string();
-                if let Ok(value) = text.trim().parse::<f32>() {
+                let text = read_normalized_string(reader);
+                if let Some(value) = invariant_float::parse::<f32>(&text) {
                     // The `BaseItem` setters' `FiniteOrNull`: a parsed NaN or
                     // infinity is assigned as no value.
                     result.item.critic_rating = finite_or_none(Some(value));
@@ -457,15 +462,15 @@ impl<'a> BaseNfoParser<'a> {
                 }
             }
             "rating" => {
-                let rating = reader.read_element_content_as_string().replace(',', ".");
-                if let Ok(value) = rating.trim().parse::<f32>() {
+                let rating = read_normalized_string(reader).replace(',', ".");
+                if let Some(value) = invariant_float::parse_decimal_point::<f32>(&rating) {
                     result.item.community_rating = finite_or_none(Some(value));
                 }
             }
             "ratings" => Self::fetch_from_ratings_node(reader, &mut result.item),
             "communityrating" => {
-                let text = reader.read_element_content_as_string().replace(',', ".");
-                if let Ok(value) = text.trim().parse::<f32>()
+                let text = read_normalized_string(reader).replace(',', ".");
+                if let Some(value) = invariant_float::parse_decimal_point::<f32>(&text)
                     && (0.0..=10.0).contains(&value)
                 {
                     result.item.community_rating = Some(value);
@@ -746,8 +751,8 @@ impl<'a> BaseNfoParser<'a> {
             if reader.is_element() {
                 match reader.name() {
                     "value" => {
-                        let val = reader.read_element_content_as_string();
-                        if let Ok(rating) = val.trim().parse::<f32>() {
+                        let val = read_normalized_string(reader);
+                        if let Some(rating) = invariant_float::parse_decimal_point::<f32>(&val) {
                             let rating = finite_or_none(Some(rating));
                             let is_tomato = rating_name.is_some_and(|n| {
                                 n.to_ascii_lowercase().contains("tomato")
