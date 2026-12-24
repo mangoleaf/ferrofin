@@ -5455,8 +5455,11 @@ pub const VERIFIED: &[Verified] = &[
                (SessionManager.OnPlaybackStopped: StopAutomaticProgress, the negative-position \
                refusal after releasing the live stream, the reported NowPlayingQueue and PlaylistItemId, RemoveNowPlayingItem's \
                PlayState reset and ClearTranscodingInfo, save_stopped_play_state per session user \
-               unless the playback failed, close_live_stream_if_needed, the log line and the \
-               PlaybackStopped event's MediaInfo named from info.Item (PlaybackSession::stopped_item): \
+               unless the playback failed, close_live_stream_if_needed \
+               (CloseLiveStreamIfNeededAsync, whose close is media_source_manager.rs \
+               close_live_stream: MediaSourceManager.CloseLiveStream, nothing for an id with no \
+               open stream), the log line and the PlaybackStopped event's MediaInfo named from \
+               info.Item (PlaybackSession::stopped_item): \
                the stop's own Item as sent (reported_media_info), else the now-playing item when \
                the stop names it (info.Item = current), else the row the stop read \
                (playback_media_info), none once \
@@ -5773,6 +5776,11 @@ pub const VERIFIED: &[Verified] = &[
                CapabilitiesChanged raised, saved for its device)",
         date: "2026-12-21",
         divergences: &[
+            "A body past 256 KiB (session.rs MAX_CAPABILITIES_BODY_BYTES) is a 413 and changes \
+             nothing; upstream reads and keeps one up to Kestrel's 30,000,000 bytes, and past \
+             that answers its plain-text 500. The capabilities are kept per session and, for \
+             good, per device; jellyfin-web's are about 14 KB. Owner decision (gl-1491, \
+             2026-12-23).",
             "The 400 (a body that does not bind), 403 and 404 bodies are Ferrofin's error shape, \
              not upstream's. Fix path: gl-666.",
         ],
@@ -6247,6 +6255,7 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-11-05",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
+            CLIENT_STRINGS_CUT,
             "User reads the database (the user's permissions, preferences, access schedules \
          and profile image) where upstream's GetUserDto reads the user it holds in memory, \
          so a read error there answers 500 with nothing minted; upstream cannot fail at that \
@@ -6399,6 +6408,7 @@ pub const VERIFIED: &[Verified] = &[
          poll then gets 404 as an expired one does; authorized requests are exempt. \
          Upstream has no cap, so the anonymous endpoint can grow the map toward the whole \
          code space.",
+            CLIENT_STRINGS_CUT,
             "The 400 (a missing DeviceId, Device, Client or Version) and 401 (Quick Connect \
          disabled) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -12198,11 +12208,22 @@ const NO_USER_USER_DATA_FILTER_DIVERGENCE: &str = "A user-data filter (`isFavori
      unfiltered (200); upstream's TranslateQuery dereferences the null User for the user-data \
      subqueries and fails (500). Jellyfin bug not ported.";
 
+/// Which live streams the playback reports register the session as a holder of
+/// (owner decision 2026-12-23, gl-1490).
+const LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS: &str = "A LiveStreamId is registered as held by the \
+     session only while the server has that stream open, and a stream's holders are dropped \
+     once it is closed (by the release that closes it, else within a minute); upstream's \
+     UpdateLiveStreamActiveSessionMappings registers any id a report names and keeps it until \
+     a release names it, so one signed-in client can grow _activeLiveStreamSessions until a \
+     restart. The report's answer and the PlayState.LiveStreamId that GET /Sessions shows are \
+     upstream's. Owner decision (gl-1490, 2026-12-23).";
+
 /// The divergences of the two playback-start reports (`POST /Sessions/Playing`,
 /// `POST /PlayingItems/{itemId}`).
 const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     AUTOMATIC_PROGRESS,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
      gl-666.",
 ];
@@ -12211,6 +12232,7 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
 const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     AUTOMATIC_PROGRESS,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
      gl-666.",
 ];
@@ -12283,10 +12305,23 @@ const AUTOMATIC_PROGRESS: &str = "Automatic progress changes the session in one 
      NowPlayingItem, the position is bounded by its library row's runtime, not by its media \
      source's.";
 
+/// How much of the authorization header's client strings is kept (owner
+/// decision 2026-12-23, gl-1491), on the rows of the routes that store or show
+/// them.
+const CLIENT_STRINGS_CUT: &str = "The Authorization header's DeviceId is cut at 1,024 bytes and \
+     its Client, Device and Version at 256 bytes each, on a character boundary, when the header \
+     is parsed (authorization_context.rs AuthorizationParts::set), so the session, the Devices \
+     row and the Quick Connect request hold the cut value; upstream keeps them as sent, up to \
+     Kestrel's 32 KB of headers. No request is refused for it. A Devices row stored with a \
+     longer id keeps it and its token, so until that client signs in again its WebSocket (the \
+     stored id) and its requests (the cut one) are two sessions. Owner decision (gl-1491, \
+     2026-12-23).";
+
 /// The accepted divergences of `GET /Sessions`.
 const SESSIONS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
     AUTOMATIC_PROGRESS,
+    CLIENT_STRINGS_CUT,
     "A NowPlayingItem whose media source lookup fails is shown without its streams, and one \
      whose build fails is not shown, while the report itself has succeeded and saved the \
      user's progress; the first listing after the next report naming the item builds it \
