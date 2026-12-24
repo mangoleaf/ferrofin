@@ -35,7 +35,7 @@ static POSTGRES: Migrator = sqlx::migrate!("./migrations-postgres");
 ///
 /// Rust does the work where the SQLite file calls a Rust function PostgreSQL does not
 /// have (`ferrofin_sort_name`, as `0031` does), or where a Rust step follows the file (as
-/// for `0030`). `postgres::schema::migrate` runs it. The test cannot see that a file which
+/// for `0030`): add the call to `postgres::schema::migrate`. The test cannot see that a file which
 /// does hold SQL needs such a step too: CONTRIBUTING.md says so.
 const NO_SQL_ON_POSTGRES: &[(i64, &str)] = &[];
 
@@ -141,6 +141,23 @@ fn a_migration_without_its_counterpart_is_refused(
     for (problem, start) in problems.iter().zip(expected) {
         assert!(problem.starts_with(start), "{problem}");
     }
+}
+
+/// What PostgreSQL only runs outside a transaction (`CREATE INDEX CONCURRENTLY`,
+/// `VACUUM`) cannot be in a migration: the command that copies a SQLite database
+/// over runs the chain inside its own transaction, and a migration that gave up
+/// waiting for a lock is tried again, so it has to have been rolled back whole.
+#[test]
+fn every_postgres_migration_runs_in_a_transaction() {
+    let outside: Vec<i64> = POSTGRES
+        .iter()
+        .filter(|m| m.no_tx)
+        .map(|m| m.version)
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "migrations-postgres/ files with `-- no-transaction`: {outside:?}"
+    );
 }
 
 #[rstest]
