@@ -96,10 +96,8 @@ pub fn channel_fetcher_override(kind: &str, channel_id: Option<&str>) -> Option<
 ///
 /// `BaseItemManager`'s two `// Hack alert.` arms, which decide before any of
 /// this for a channel or a channel's item, are [`channel_fetcher_override`].
-/// The provider manager's gates for a whole item consult it first; its season
-/// and episode passes need not, because they run only when that item-level
-/// gate allowed metadata. The scan's callers do not either: they only ever see
-/// library items.
+/// The provider manager consults it first. The scan's callers need not: they
+/// only ever see library items.
 #[must_use]
 pub fn metadata_fetcher_enabled(
     options: Option<&ferrofin_model::configuration::LibraryOptions>,

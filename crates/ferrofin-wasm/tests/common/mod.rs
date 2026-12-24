@@ -1048,7 +1048,7 @@ pub const FIXTURE_RATING: f64 = 6.5;
 
 /// A NAMED metadata provider built from the shared WAT fixture: its
 /// `provider-info` is `some({name: provider_name, supported-kinds:
-/// ["Movie"]})` and its `metadata-lookup` answers as `answer` says.
+/// [kind]})` and its `metadata-lookup` answers as `answer` says.
 ///
 /// Canonical-ABI layout of the `result<option<metadata-result>, string>`
 /// ret area at 832 (8-aligned, the record carries an f64): result tag @832;
@@ -1058,7 +1058,12 @@ pub const FIXTURE_RATING: f64 = 6.5;
 /// studios @916/920, tags @924/928, official-rating tag @932, end-date tag
 /// @944); `err` → string ptr/len @840/844. The strings live in otherwise
 /// unused memory from 1280 (below the bump allocator's 4096).
-pub fn metadata_provider_fixture(id: &str, provider_name: &str, answer: LookupAnswer) -> String {
+pub fn metadata_provider_fixture(
+    id: &str,
+    provider_name: &str,
+    kind: &str,
+    answer: LookupAnswer,
+) -> String {
     assert_eq!(id.len(), 36, "must byte-replace the 36-char fixture id");
     let data = format!(
         "(data (i32.const 488) \"Movie\")\n    \
@@ -1067,19 +1072,21 @@ pub fn metadata_provider_fixture(id: &str, provider_name: &str, answer: LookupAn
          (data (i32.const 1376) \"{FIXTURE_TAGLINE}\")\n    \
          (data (i32.const 1408) \"WatDb\")\n    \
          (data (i32.const 1416) \"w1\")\n    \
-         (data (i32.const 1456) \"down\")"
+         (data (i32.const 1456) \"down\")\n    \
+         (data (i32.const 1472) \"{kind}\")"
     );
     let provider_info = format!(
         "    (func (export \"provider-info\") (result i32)\n      \
-         (i32.store (i32.const 1312) (i32.const 488))\n      \
-         (i32.store (i32.const 1316) (i32.const 5))\n      \
+         (i32.store (i32.const 1312) (i32.const 1472))\n      \
+         (i32.store (i32.const 1316) (i32.const {kind_len}))\n      \
          (i32.store (i32.const 1184) (i32.const 1))\n      \
          (i32.store (i32.const 1188) (i32.const 1280))\n      \
          (i32.store (i32.const 1192) (i32.const {len}))\n      \
          (i32.store (i32.const 1196) (i32.const 1312))\n      \
          (i32.store (i32.const 1200) (i32.const 1))\n      \
          i32.const 1184)",
-        len = provider_name.len()
+        len = provider_name.len(),
+        kind_len = kind.len()
     );
     let lookup_body = match answer {
         LookupAnswer::Metadata => format!(
