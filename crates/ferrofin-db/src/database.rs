@@ -473,16 +473,14 @@ impl Database {
     ///
     /// # Errors
     /// Returns [`DbError::Migrate`](crate::DbError::Migrate) if a migration
-    /// fails to apply, and [`DbError::Postgres`] on PostgreSQL, for which there
-    /// are none yet.
+    /// fails to apply, and on PostgreSQL what
+    /// [`migrate`](crate::postgres::schema::migrate) does.
     pub async fn run_migrations(&self) -> Result<()> {
-        if let BackendParts::Postgres = self.backend {
-            // gl-640: the PostgreSQL migration chain runs here.
-            return Err(DbError::Postgres {
-                reason: "this build has no schema for it yet: set database.backend \
-                         (FERROFIN_DATABASE_BACKEND) to `sqlite`, or remove it"
-                    .to_owned(),
-            });
+        match &self.writer {
+            Pool::Sqlite(_) => {}
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => {
+                return crate::postgres::schema::migrate(writer).await;
+            }
         }
         // File-backed databases were already migrated on a dedicated
         // connection inside `connect_sized` (see the staleness note there);

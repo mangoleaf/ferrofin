@@ -22,8 +22,10 @@ pub struct ApiKeyEntity {
     /// The generated access token (`AccessToken`, unique).
     pub access_token: String,
     /// When the key was created (`DateCreated`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_created: DateTime<Utc>,
     /// When the key was last used (`DateLastActivity`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_last_activity: DateTime<Utc>,
     /// A human-readable name for the key (`Name`).
     pub name: String,
@@ -42,10 +44,13 @@ pub struct DeviceEntity {
     /// The client application version (`AppVersion`).
     pub app_version: String,
     /// When the device was first registered (`DateCreated`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_created: DateTime<Utc>,
     /// When the device was last used (`DateLastActivity`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_last_activity: DateTime<Utc>,
     /// When the device record was last modified (`DateModified`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_modified: DateTime<Utc>,
     /// The client-reported device identifier (`DeviceId`).
     pub device_id: String,

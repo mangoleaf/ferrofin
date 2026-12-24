@@ -22,6 +22,16 @@ pub async fn test_db() -> Database {
     if let Some(server) = postgres::TestServer::configured() {
         return server.migrated().await.open().await;
     }
+    sqlite_test_db().await
+}
+
+/// [`test_db`] on SQLite, whatever the environment says. Only for a test that
+/// compares the two databases; any other takes [`test_db`], so that it runs on
+/// both.
+///
+/// # Panics
+/// When the database cannot be opened or migrated.
+pub async fn sqlite_test_db() -> Database {
     let db = Database::connect_in_memory()
         .await
         .expect("in-memory connect");

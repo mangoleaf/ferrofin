@@ -544,8 +544,11 @@ async fn the_handle_answers_on_postgresql() {
         assert!(matches!(refused, Some(DbError::SqliteOnly)), "{refused:?}");
     }
     assert!(!file.exists());
-    let no_schema = db.run_migrations().await.expect_err("no schema yet");
-    assert!(no_schema.to_string().contains("no schema"), "{no_schema}");
+    let foreign = db
+        .run_migrations()
+        .await
+        .expect_err("a table of the test's");
+    assert!(foreign.to_string().contains("`counter`"), "{foreign}");
 
     db.close().await;
     assert!(db.is_closed() && db.writer().is_closed());

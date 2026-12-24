@@ -49,6 +49,7 @@ struct Row {
     issuer: String,
     subject: String,
     avatar_hash: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::NotNullDateTimeText")]
     date_created: DateTime<Utc>,
 }
 
