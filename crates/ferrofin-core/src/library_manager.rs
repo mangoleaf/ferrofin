@@ -321,8 +321,13 @@ struct ScanRequest {
     /// the touched items' for a refresh over the API.
     passes: ScanPasses,
     /// It waits in the priority lane: an item refresh a caller is waiting
-    /// for, which runs ahead of every queued scan and inside a running one.
+    /// for, or a folder's, which runs ahead of every queued scan and inside a
+    /// running one.
     priority: bool,
+    /// It is a folder's refresh in the priority lane, which only a plain
+    /// library validation serves, and only where the folder can be left to it
+    /// ([`PriorityLane::next_folder`]).
+    folder: bool,
     /// It is the `AggregateFolder`'s refresh, which reaches the root's own
     /// image and its `PlaylistsFolder`'s playlists too; the user root's, the
     /// same [`ScanTarget::All`], does not ([`ScanRun::aggregate`]).
@@ -340,11 +345,13 @@ impl ScanRequest {
             trigger,
             passes: ScanPasses::Library,
             priority: false,
+            folder: false,
             aggregate: false,
         }
     }
 
-    /// A folder's `POST /Items/{itemId}/Refresh`.
+    /// A library's or the root's `POST /Items/{itemId}/Refresh`, which queues
+    /// like a scan, and what every refresh over the API shares.
     fn folder_refresh(scope: ScanTarget, options: MetadataRefreshOptions) -> Self {
         Self {
             scope,
@@ -359,6 +366,7 @@ impl ScanRequest {
             // `RefreshItem` runs no post-scan task.
             passes: ScanPasses::Touched,
             priority: false,
+            folder: false,
             aggregate: false,
         }
     }
@@ -392,6 +400,7 @@ impl ScanRequest {
             trigger,
             passes: ScanPasses::Touched,
             priority: false,
+            folder: false,
             aggregate: false,
         }
     }
@@ -541,8 +550,8 @@ struct ScanQueue {
     running: Option<RunningScan>,
     /// The requests waiting their turn, in the order they run.
     pending: VecDeque<PendingScan>,
-    /// The priority lane: item refreshes that run ahead of `pending` and,
-    /// while a scan runs, inside it ([`PriorityLane`]).
+    /// The priority lane: item and folder refreshes that run ahead of
+    /// `pending` and, while a scan runs, inside it ([`PriorityLane`]).
     lane: VecDeque<PendingScan>,
     /// The lane refreshes a running scan is serving, by key.
     serving: HashMap<u64, ServingRefresh>,
@@ -599,8 +608,9 @@ impl ScanQueue {
     /// - a library, path, changed-path or artist scan joins a queued full
     ///   scan (which will see its files), and a library or artist scan an
     ///   identical queued one;
-    /// - folder path scans union their paths, and so do the library
-    ///   monitor's changed-path scans — never with each other. A watcher
+    /// - folder path scans outside the priority lane union their paths, and
+    ///   so do the library monitor's changed-path scans — never with each
+    ///   other. A watcher
     ///   batch and a webhook batch join like any two (the trigger is a label
     ///   only); the joined scan keeps the queued request's trigger;
     /// - a library scan never becomes a full one, and path scans never join
@@ -1067,13 +1077,15 @@ struct QueueLane {
     progress: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
-impl PriorityLane for QueueLane {
-    fn next(&self) -> Option<LaneRefresh> {
+impl QueueLane {
+    /// Takes the first waiting refresh `wanted` takes off the lane.
+    fn take(&self, wanted: impl Fn(&ScanRequest) -> bool) -> Option<LaneRefresh> {
         let mut queue = lock_queue(&self.queue);
         if queue.closed {
             return None;
         }
-        let pending = queue.lane.pop_front()?;
+        let at = queue.lane.iter().position(|p| wanted(&p.request))?;
+        let pending = queue.lane.remove(at)?;
         let key = queue.next_lane_key;
         queue.next_lane_key += 1;
         let cancel = ScanCancel::new();
@@ -1095,6 +1107,18 @@ impl PriorityLane for QueueLane {
         );
         Some(refresh)
     }
+}
+
+impl PriorityLane for QueueLane {
+    fn next(&self) -> Option<LaneRefresh> {
+        self.take(|request| !request.folder)
+    }
+
+    fn next_folder(&self, options: &MetadataRefreshOptions) -> Option<LaneRefresh> {
+        self.take(|request| {
+            request.folder && crate::library_scan::refresh_covers(&request.options, options)
+        })
+    }
 
     fn done(
         &self,
@@ -1111,7 +1135,7 @@ impl PriorityLane for QueueLane {
                     unchanged = pass.unchanged,
                     removed = pass.removed,
                     skipped = pass.skipped,
-                    "item refresh served inside the running scan"
+                    "refresh served inside the running scan"
                 );
                 ScanResult::Completed
             }
@@ -1140,7 +1164,7 @@ impl PriorityLane for QueueLane {
         // refresh (Identify → Apply) reports its failure itself; a queued
         // one's is reported here.
         if let (ScanResult::Failed(err), false) = (&result, waited) {
-            tracing::error!(%err, scope = scope_label(&refresh.target), "item refresh failed");
+            tracing::error!(%err, scope = scope_label(&refresh.target), "refresh failed");
         }
         self.progress.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -3827,18 +3851,22 @@ impl LibraryManager for FerrofinLibraryManager {
                 "queue_refresh_scan needs a library scanner, which this library manager has none of",
             ));
         }
-        // A file item's own refresh — and a by-name artist's, which has no
-        // folder to validate — waits in the priority lane; a folder's
-        // validation — as large as a whole library — queues like a scan.
-        let item_only = match &target {
-            ScanTarget::Items(_) => true,
-            ScanTarget::Artist { path, folders, .. } => path.is_none() && folders.is_empty(),
-            _ => false,
+        // An item's own refresh and a folder's wait in the priority lane; a
+        // by-name artist's has no folder to validate. A whole library's or
+        // the root's, as large as a scan, queues like one, and so do the
+        // library monitor's changed paths.
+        let (lane, folder) = match &target {
+            ScanTarget::Items(_) => (true, false),
+            ScanTarget::Artist { path, folders, .. } => {
+                (true, path.is_some() || !folders.is_empty())
+            }
+            ScanTarget::Paths(_) => (true, true),
+            ScanTarget::All | ScanTarget::Library(_) | ScanTarget::Changed(_) => (false, false),
         };
-        let request = if item_only {
-            ScanRequest::item_refresh(target, options.clone())
-        } else {
-            ScanRequest::folder_refresh(target, options.clone())
+        let request = ScanRequest {
+            priority: lane,
+            folder,
+            ..ScanRequest::folder_refresh(target, options.clone())
         };
         self.spawn_scan(request);
         Ok(())
@@ -4150,7 +4178,7 @@ impl FerrofinLibraryManager {
     /// far as it got and left unstamped for the next scan to redo. Only
     /// then does the next queued scan start, so a refresh's replacement task
     /// waits for the cancelled scan to end: at most one item — plus, when
-    /// the scan is serving a priority-lane item refresh at that moment, the
+    /// the scan is serving a priority-lane refresh at that moment, the
     /// rest of that refresh (it is not the cancelled caller's to stop).
     async fn run_scan(
         &self,
@@ -4381,12 +4409,18 @@ mod tests {
             };
             self.started.send_modify(|s| *s += 1);
             for item in 1..=Self::ITEMS {
-                // Between two items: the lane's refreshes run inline.
+                // Between two items: the lane's refreshes run inline, a
+                // folder's only inside a plain library validation.
+                let folders = run.passes == ScanPasses::Library
+                    && *run.options == MetadataRefreshOptions::default();
                 if let Some(lane) = run
                     .lane
                     .filter(|_| self.serves_lane.load(std::sync::atomic::Ordering::SeqCst))
                 {
-                    while let Some(refresh) = lane.next() {
+                    while let Some(refresh) = lane
+                        .next()
+                        .or_else(|| folders.then(|| lane.next_folder(run.options)).flatten())
+                    {
                         assert!(
                             !self
                                 .panic_serving
@@ -5085,10 +5119,12 @@ mod tests {
             .expect("the next refresh runs");
     }
 
-    /// With no scan to serve it, a file item's refresh runs ahead of every
-    /// queued scan (the lane first), and lane refreshes keep their order.
+    /// With no scan to serve it, an item's or a folder's refresh runs ahead
+    /// of every queued scan (the lane first), and lane refreshes keep their
+    /// order. A whole library's refresh is as large as a scan and queues like
+    /// one.
     #[tokio::test]
-    async fn item_refreshes_run_ahead_of_queued_scans_in_order() {
+    async fn item_and_folder_refreshes_run_ahead_of_queued_scans_in_order() {
         let db = test_db().await;
         let runner = GatedRunner::new();
         runner
@@ -5100,29 +5136,88 @@ mod tests {
         runner.started(1).await;
         mgr.queue_refresh_scan(ScanTarget::Library(library), &replace_all())
             .await
-            .expect("folder refresh");
+            .expect("library refresh");
         let first = ScanTarget::Items(vec!["/m/a.mkv".into()]);
+        let folder = ScanTarget::Paths(vec!["/m/Show".into()]);
         let second = ScanTarget::Items(vec!["/m/b.mkv".into()]);
-        for item in [&first, &second] {
-            mgr.queue_refresh_scan(item.clone(), &replace_all())
+        for target in [&first, &folder, &second] {
+            mgr.queue_refresh_scan(target.clone(), &replace_all())
                 .await
-                .expect("item refresh");
+                .expect("refresh");
         }
-        runner.release(4 * GatedRunner::ITEMS);
+        runner.release(5 * GatedRunner::ITEMS);
         until_idle(&mgr).await;
         let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
         assert_eq!(
             scopes,
-            vec![ScanTarget::All, first, second, ScanTarget::Library(library)]
+            vec![
+                ScanTarget::All,
+                first,
+                folder,
+                second,
+                ScanTarget::Library(library)
+            ]
         );
     }
 
-    /// A by-name artist's refresh has no folder to validate: it is an item
-    /// refresh, served by a running scan at its next item boundary (so its
-    /// music pass never runs beside the scan's); an artist whose albums'
-    /// folders must be validated queues like a folder refresh.
+    /// A folder's refresh runs inside a plain library scan, which leaves the
+    /// folder to it, but only when it does all the scan would do there: one
+    /// that refreshes less waits for the scan to end, ahead of the queued
+    /// ones.
     #[tokio::test]
-    async fn a_by_name_artist_refresh_rides_the_lane() {
+    async fn a_plain_scan_serves_only_a_folder_refresh_that_covers_it() {
+        let db = test_db().await;
+        let runner = GatedRunner::new();
+        let mgr = manager(&db).with_scan_runner(runner.clone());
+        mgr.queue_library_scan().await.expect("queued");
+        runner.started(1).await;
+        mgr.queue_library_scan().await.expect("queued");
+        let covers = ScanTarget::Paths(vec!["/m/Show".into()]);
+        let less = ScanTarget::Paths(vec!["/m/Other".into()]);
+        for (target, options) in [
+            (&less, none_none()),
+            (&covers, MetadataRefreshOptions::default()),
+        ] {
+            mgr.queue_refresh_scan(target.clone(), &options)
+                .await
+                .expect("folder refresh");
+        }
+        runner.release(3 * GatedRunner::ITEMS);
+        until_idle(&mgr).await;
+        assert_eq!(runner.served(), vec![(0, covers)]);
+        let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
+        assert_eq!(scopes, vec![ScanTarget::All, less, ScanTarget::All]);
+    }
+
+    /// A folder's refresh is never served inside another refresh, only item
+    /// refreshes are: folders refresh one after another.
+    #[tokio::test]
+    async fn folder_refreshes_run_one_after_another() {
+        let db = test_db().await;
+        let runner = GatedRunner::new();
+        let mgr = manager(&db).with_scan_runner(runner.clone());
+        let first = ScanTarget::Paths(vec!["/m/Show".into()]);
+        let second = ScanTarget::Paths(vec!["/m/Other".into()]);
+        let options = MetadataRefreshOptions::default();
+        mgr.queue_refresh_scan(first.clone(), &options)
+            .await
+            .expect("folder refresh");
+        runner.started(1).await;
+        mgr.queue_refresh_scan(second.clone(), &options)
+            .await
+            .expect("folder refresh");
+        runner.release(2 * GatedRunner::ITEMS);
+        until_idle(&mgr).await;
+        assert_eq!(runner.served(), []);
+        let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
+        assert_eq!(scopes, vec![first, second]);
+    }
+
+    /// An artist's refresh, known only by name or with its albums' folders
+    /// to validate, is served by a running scan at its next item boundary, so
+    /// its music pass never runs beside the scan's.
+    #[tokio::test]
+    async fn an_artist_refresh_rides_the_lane() {
         let db = test_db().await;
         let runner = GatedRunner::new();
         let mgr = manager(&db).with_scan_runner(runner.clone());
@@ -5143,19 +5238,14 @@ mod tests {
                 .await
                 .expect("artist refresh");
         }
-        runner.release(3 * GatedRunner::ITEMS);
+        runner.release(GatedRunner::ITEMS);
         until_idle(&mgr).await;
         assert_eq!(
             runner.served(),
-            vec![(0, by_name)],
+            vec![(0, by_name), (0, with_folders)],
             "served inside the scan"
         );
-        let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
-        assert_eq!(
-            scopes,
-            vec![ScanTarget::All, with_folders],
-            "queued after it"
-        );
+        assert_eq!(runner.runs().len(), 1);
     }
 
     /// A running scan serves every waiting lane refresh at its next item
@@ -5695,6 +5785,7 @@ mod tests {
             trigger: ScanTrigger::Api,
             passes: ScanPasses::Library,
             priority: false,
+            folder: false,
             aggregate: false,
         }
     }

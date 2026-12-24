@@ -7019,10 +7019,9 @@ pub const VERIFIED: &[Verified] = &[
             LEGACY_LANGUAGE_CODES_DIVERGENCE,
             BOX_SET_SAVE_LOCAL_DIVERGENCE,
             "The display-order refresh is queued as POST /Items/{itemId}/Refresh queues a \
-         series' refresh, so that row's two differences apply to it: a series whose path no \
-         library location covers is not refreshed (gl-1770), and the refresh runs on the \
-         scan queue, behind a running or queued library scan (gl-1814). Fix path: gl-1770, \
-         gl-1814.",
+         series' refresh, so that row's differences for a series apply to it: one whose path \
+         no library location covers refreshes as in no library, and the refresh waits for a \
+         running scan that cannot serve it. Fix path: gl-2031, gl-2266.",
             "The 400 (a nil id, a Status that does not parse, or a body the binder cannot \
          read), 401, 403 and 404 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
@@ -9822,7 +9821,8 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             "A Scan Media Library run the refresh cancels waits for its scan to end for \
          STOP_WAIT (2 s) at most, then is recorded Cancelled while the scan finishes its item \
-         (or the item refresh it is serving); upstream's run stays Cancelling until \
+         (or the refresh it is serving, a whole folder's at most); upstream's run stays \
+         Cancelling until \
          ValidateMediaLibraryInternal returns, however long. The scan queue still starts the \
          new scan after the stopping one. Fix path: the wait goes once every task body \
          stops on its own (gl-2005, gl-2006); its value is a candidate setting (gl-1710).",
@@ -9889,6 +9889,12 @@ pub const VERIFIED: &[Verified] = &[
                down answers 503.",
         date: "2026-11-27",
         divergences: &[
+            "A folder's refresh served while a running scan still lists the libraries, or \
+         inside a scan that is not a plain library validation, leaves that scan's older \
+         listing of the folder in force (as the scheduled series refresh does in any scan), \
+         so a file deleted in between is stored again, and a new season with no folder \
+         refreshed right before the scan's removal pass is removed again, until \
+         the next scan; upstream lists and saves one folder at a time. Fix path: gl-2267.",
             "A media file with no TopParentId refreshes through the provider manager, \
          without the probe and local readers upstream's metadata service runs, and an \
          item outside every library location is not refreshed when its stored parents \
@@ -9952,7 +9958,10 @@ pub const VERIFIED: &[Verified] = &[
                folder's subtree (the folder, then ValidateChildren with the same options) \
                and a file's own path (RefreshSingleItem's metadata service), each as a scan \
                through queue_refresh_scan but the AggregateFolder's, which \
-               queue_item_refresh spawns itself (spawn_scan); the scan plans an item whose \
+               queue_item_refresh spawns itself (spawn_scan); a file's, an artist's and a \
+               folder's run ahead of queued scans, one after another, and inside a running \
+               one (library_scan.rs serve_walk; a folder's only in a plain library \
+               validation, which leaves the folder to it, hand_over); the scan plans an item whose \
                path no library location covers outside every library as the Identify row \
                says (library_scan.rs libraries_outside: new LibraryOptions(), no collection \
                folder in its ancestors); a music artist by artist_target \
@@ -9984,12 +9993,16 @@ pub const VERIFIED: &[Verified] = &[
          its books are dropped and home or music videos change kind. Fix path: gl-2031, \
          an owner decision.",
             "Upstream runs every queued item refresh on one queue, started at once and one \
-         after another; Ferrofin runs a file's refresh in the scan queue's priority lane \
-         (ahead of queued scans, inside a running one), queues a folder's like a scan, \
-         behind a running or queued library scan, and an item no scan covers (a box \
-         set, playlist, view, virtual season, person, genre, studio or channel) on the \
-         provider manager's queue, so refreshes on different lanes can run at once or in \
-         another order. Fix path: gl-1814.",
+         after another, beside a library validation. Ferrofin runs a file's and a folder's \
+         refresh in the scan queue's priority lane: ahead of queued scans, and inside a \
+         running one, which stands still meanwhile. A folder's waits while the running scan \
+         lists the libraries or removes what is gone, and until it ends when it is not a plain library \
+         validation or the request refreshes less than a default scan does; a \
+         file's refresh asked for meanwhile runs first. \
+         A whole library's or the root's queues like a scan, behind the running and the \
+         queued ones, and an item no scan covers (a box set, playlist, view, virtual season, \
+         person, genre, studio or channel) refreshes on the provider manager's queue, so \
+         refreshes on the two queues can run at once or in another order. Fix path: gl-2266.",
             "The 400 (an itemId the route binder cannot read, or the nil id), 401 (no or bad \
              token), 403 (not an administrator) and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
