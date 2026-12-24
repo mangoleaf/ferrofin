@@ -4689,7 +4689,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let mut source = chosen.source;
         let path = source.path.clone().unwrap_or_default();
         crate::stream::normalize(&mut source);
-        Self::stamp_source(&mut source);
 
         let (unique_id, opened_at, alive, kind) = self
             .start_live_stream(&chosen.kind, &tuner, &path, &mut source)
@@ -7959,7 +7958,8 @@ impl FerrofinLiveTvManager {
     }
 
     /// The per-source stamp `LiveTvMediaSourceProvider.GetMediaSourcesInternal`
-    /// applies to every Live TV source.
+    /// applies to every Live TV source it lists. An opened one keeps its own
+    /// `BufferMs`: the open and its probe were the wait.
     fn stamp_source(source: &mut MediaSourceInfo) {
         source.type_ = MediaSourceType::Default;
         if source.buffer_ms.is_none() {
@@ -12846,6 +12846,8 @@ mod tests {
         assert_eq!(opened.container.as_deref(), Some("ts"));
         assert!(opened.requires_closing);
         assert!(opened.path_is_private, "stays set once buffered");
+        // `GetMediaSourcesInternal` stamps the sources it lists, not opened ones.
+        assert_eq!(opened.buffer_ms, None);
         let live_id = opened.live_stream_id.clone().expect("live stream id");
         assert_eq!(
             live_id,

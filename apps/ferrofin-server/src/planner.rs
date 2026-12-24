@@ -44,14 +44,18 @@ use ferrofin_mediaencoding::encoding_helper::helper::{
     shift_audio_codecs_if_needed, shift_video_codecs_if_needed, should_encode_subtitle,
 };
 use ferrofin_mediaencoding::encoding_helper::{bitstream, hw};
+use ferrofin_mediaencoding::transcoding::HeldLiveStream;
 use ferrofin_mediaencoding::{
     BaseEncodingJobOptions, EncodingHelper, EncodingJobInfo, FfmpegCapabilities,
 };
 use ferrofin_model::configuration::EncodingOptions;
 use ferrofin_model::dlna::SubtitleDeliveryMethod;
 use ferrofin_model::dto::MediaSourceInfo;
-use ferrofin_model::entities::{EncoderPreset, HardwareAccelerationType, MediaStreamType};
+use ferrofin_model::entities::{
+    EncoderPreset, HardwareAccelerationType, MediaStreamType, VideoType,
+};
 use ferrofin_model::entities_media::MediaStream;
+use ferrofin_model::media_info::LiveStreamRequest;
 use ferrofin_model::session::{TranscodeReasons, parse_transcode_reasons};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
@@ -326,21 +330,30 @@ impl FerrofinStreamStatePlanner {
         &self,
         request: &HlsStreamRequest,
     ) -> Result<MediaSourceInfo, ServiceError> {
+        let live_stream_id = request
+            .opened_live_stream_id
+            .as_deref()
+            .or(request.live_stream_id.as_deref());
         let session = ferrofin_traits::media_encoding::stream_job_session(
             request.play_session_id.as_deref(),
-            request.live_stream_id.as_deref(),
+            live_stream_id,
         );
         let job = match (&self.jobs, session) {
             (Some(jobs), Some(id)) => jobs.get_transcoding_job_by_session(id).await?,
             _ => None,
         };
+        // Not a live stream opened for the job, which then names none: only a
+        // start that holds that one reads it, as `opened_live_stream_id`.
+        let job_source = job.as_ref().and_then(|job| {
+            job.media_source_for(request.user_id)
+                .filter(|source| source.live_stream_id.is_none() || job.live_stream_id.is_some())
+        });
         self.media_sources
             .get_stream_media_source(
                 request.item_id,
                 request.media_source_id.as_deref(),
-                request.live_stream_id.as_deref(),
-                job.as_ref()
-                    .and_then(|job| job.media_source_for(request.user_id)),
+                live_stream_id,
+                job_source,
             )
             .await
     }
@@ -590,6 +603,22 @@ fn query_param<'a>(query_string: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// The subtitle track `request` names: its field, which the legacy `params`
+/// key sets too, else the raw query's.
+fn requested_subtitle_index(request: &HlsStreamRequest) -> Option<i32> {
+    request
+        .subtitle_stream_index
+        .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"))
+}
+
+/// The delivery method `request` names, read as [`requested_subtitle_index`].
+fn requested_subtitle_method(request: &HlsStreamRequest) -> Option<&str> {
+    request
+        .subtitle_method
+        .as_deref()
+        .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
+}
+
 /// Port of `StreamingHelpers.ParseStreamOptions`: every raw query pair whose
 /// key starts with a lower-case letter is a per-codec stream option (the
 /// generated transcode URL lower-cases e.g. `h264-profile`, `aac-profile`,
@@ -668,7 +697,13 @@ fn progressive_container(
     {
         return Ok("ts".to_owned());
     }
+    // A file asked for as `Static` reaches the encoder only when the legacy
+    // `params` key said so, and keeps its source's container. A disc folder
+    // always comes here.
+    let keeps_container =
+        request.is_static && !matches!(source.video_type, Some(VideoType::BluRay | VideoType::Dvd));
     let codec = if is_audio { audio_codec } else { video_codec };
+    let codec = codec.filter(|_| !keeps_container);
     let inferred = codec.and_then(|codec| match codec.to_ascii_lowercase().as_str() {
         "h264" if !is_audio => Some("ts"),
         "hevc" | "av1" if !is_audio => Some("mp4"),
@@ -763,6 +798,37 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         names
     }
 
+    /// `OpenLiveStream(new LiveStreamRequest { OpenToken })`, on a task of its
+    /// own: an open dropped halfway, by a client that hangs up during the
+    /// probe, would leave the tuner to nobody. The hold it returns is dropped
+    /// with the answer then, which closes the stream.
+    async fn open_live_stream(
+        &self,
+        open_token: Option<&str>,
+    ) -> Result<HeldLiveStream, ServiceError> {
+        let media_sources = Arc::clone(&self.media_sources);
+        let request = LiveStreamRequest {
+            open_token: open_token.map(str::to_owned),
+            ..LiveStreamRequest::default()
+        };
+        let open = async move {
+            let id = media_sources
+                .open_live_stream(&request)
+                .await?
+                .live_stream_id
+                .ok_or_else(|| ServiceError::backend("the opened source has no live stream id"))?;
+            let closed = id.clone();
+            Ok(HeldLiveStream::new(id, async move {
+                if let Err(error) = media_sources.close_live_stream(&closed).await {
+                    tracing::error!(live_stream_id = %closed, %error, "error closing a transcode's live stream");
+                }
+            }))
+        };
+        tokio::spawn(tracing::Instrument::in_current_span(open))
+            .await
+            .map_err(|error| ServiceError::backend(format!("opening the live stream: {error}")))?
+    }
+
     async fn hls_output(
         &self,
         request: &HlsStreamRequest,
@@ -795,9 +861,6 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
     ) -> Result<TranscodePlan, ServiceError> {
         // ---- (1) RESOLVE MEDIA SOURCE (GetStreamingState) -------------------
         let media_source = self.resolve_media_source(request).await?;
-        // `AttachMediaSourceInfo`'s `InputContainer`: the probed container;
-        // the source's own is the file's extension (gl-1861).
-        let input_container = self.media_sources.input_container(&media_source).await?;
         // `StreamingHelpers.GetStreamingState`, live branch: "cap the max
         // bitrate when it is too high. This is usually due to ffmpeg is unable
         // to probe the source liveTV streams' bitrate." A client asking for its
@@ -850,9 +913,7 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         // external/embedded track the PlaybackInfo DTO promised it, on top of
         // the burn-in. An absent method with an index means Encode (the C#
         // enum default).
-        let subtitle_index = request
-            .subtitle_stream_index
-            .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"));
+        let subtitle_index = requested_subtitle_index(request);
         // `AttachMediaSourceInfo` selects a subtitle in its video-request
         // branch alone: an audio request's index selects nothing. Its method is
         // still read, for the master playlist's subtitle group (upstream's
@@ -862,11 +923,8 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         } else {
             subtitle_stream(&media_source.media_streams, subtitle_index)
         };
-        let requested_subtitle_method = request
-            .subtitle_method
-            .as_deref()
-            .or_else(|| query_param(&request.query_string, "SubtitleMethod"))
-            .and_then(parse_subtitle_method);
+        let requested_subtitle_method =
+            requested_subtitle_method(request).and_then(parse_subtitle_method);
         let subtitle_delivery_method = if subtitle_stream.is_some() {
             requested_subtitle_method.unwrap_or(SubtitleDeliveryMethod::Encode)
         } else {
@@ -1092,7 +1150,8 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             output_audio_channels: None,
             output_container: Some(state_output_container),
             output_file_path: String::new(),
-            input_container,
+            // `AttachMediaSourceInfo`: `InputContainer = mediaSource.Container`.
+            input_container: media_source.container.clone(),
             is_input_video,
             subtitle_delivery_method,
             trimmed_subtitle_path: None,
@@ -2573,15 +2632,20 @@ impl FerrofinStreamStatePlanner {
                 {
                     push_split(&mut args, trim);
                 }
-                if playlist_path
+                // Upstream fragments only an `.mp4`, so its `.mov` (what a
+                // stream of an MP4 file is when the request names no container
+                // and no codec) ends with its index and cannot be played while
+                // it is written.
+                if let Some(format) = playlist_path
                     .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|extension| ["mp4", "mov"].contains(extension))
                     && state.base_request.context
                         == ferrofin_model::dlna::EncodingContext::Streaming
                 {
                     push_split(
                         &mut args,
-                        "-f mp4 -movflags frag_keyframe+empty_moov+delay_moov",
+                        &format!("-f {format} -movflags frag_keyframe+empty_moov+delay_moov"),
                     );
                 }
             }
@@ -2887,8 +2951,8 @@ fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool
     // subtitled and non-subtitled transcode of the same item would collide. The
     // method keys it too: the same index with `SubtitleMethod=Encode` vs `Embed`
     // produces different video.
-    query_param_i32(&request.query_string, "SubtitleStreamIndex").hash(&mut hasher);
-    query_param(&request.query_string, "SubtitleMethod").hash(&mut hasher);
+    requested_subtitle_index(request).hash(&mut hasher);
+    requested_subtitle_method(request).hash(&mut hasher);
     request
         .always_burn_in_subtitle_when_transcoding
         .hash(&mut hasher);
@@ -2932,7 +2996,6 @@ mod tests {
     use ferrofin_model::configuration::HlsAudioSeekStrategy;
     use ferrofin_model::entities::DownMixStereoAlgorithms;
     use ferrofin_model::entities_media::MediaAttachment;
-    use ferrofin_model::media_info::LiveStreamRequest;
     use rstest::rstest;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -3016,9 +3079,12 @@ mod tests {
         }
         async fn open_live_stream(
             &self,
-            _request: &LiveStreamRequest,
+            request: &LiveStreamRequest,
         ) -> Result<MediaSourceInfo, ServiceError> {
-            Err(ServiceError::backend("no live streams in test"))
+            // The open token is the id of the stream it opens; a probe follows.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let id = request.open_token.as_deref().unwrap_or_default();
+            self.get_live_stream(id).await
         }
         async fn get_live_stream(&self, id: &str) -> Result<MediaSourceInfo, ServiceError> {
             // The real manager 404s a closed/unknown id rather than falling
@@ -3028,19 +3094,9 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| ServiceError::not_found("live stream is not open"))
         }
-        async fn close_live_stream(&self, _id: &str) -> Result<(), ServiceError> {
+        async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
+            CLOSED_LIVE_STREAMS.with(|closed| closed.borrow_mut().push(id.to_owned()));
             Ok(())
-        }
-        /// The fake probe: `/media/clip.ogv` holds Ogg; any other source is
-        /// read as its own container.
-        async fn input_container(
-            &self,
-            source: &MediaSourceInfo,
-        ) -> Result<Option<String>, ServiceError> {
-            Ok(match source.path.as_deref() {
-                Some("/media/clip.ogv") => Some("ogg".to_owned()),
-                _ => source.container.clone(),
-            })
         }
     }
 
@@ -3051,6 +3107,12 @@ mod tests {
     thread_local! {
         static FAKE_FFMPEG: std::cell::RefCell<String> =
             const { std::cell::RefCell::new(String::new()) };
+    }
+
+    // The ids `FakeMediaSources` was asked to close, by this test.
+    thread_local! {
+        static CLOSED_LIVE_STREAMS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// A fake [`MediaEncoder`]: only the arg-building methods are exercised.
@@ -4521,6 +4583,86 @@ mod tests {
         assert_eq!(plan.media_path, "/media/movie.mkv");
     }
 
+    /// `AcquireResources`' `AttachMediaSourceInfo` and `TryStreamCopy`: a
+    /// start planned over the stream opened for it reads that stream and
+    /// decides the copy from what was probed there, where the channel's
+    /// unprobed source had to be encoded. The output keeps its name, which
+    /// goes by the request.
+    #[tokio::test]
+    async fn plan_over_the_stream_a_start_opened_reads_it_under_the_same_output() {
+        let channel = MediaSourceInfo {
+            requires_opening: true,
+            is_infinite_stream: true,
+            open_token: Some("live".to_owned()),
+            ..source("abc", vec![video_stream("mpeg2video"), audio_stream("aac")])
+        };
+        let mut opened = live_source("live");
+        opened.media_streams[0].bit_rate = Some(4_000_000);
+        let p = planner_with_live_stream(vec![channel], "live", opened);
+
+        let unopened = request("abc");
+        let over_opened = HlsStreamRequest {
+            opened_live_stream_id: Some("live".to_owned()),
+            ..unopened.clone()
+        };
+        for kind in [
+            PlaylistKind::Vod,
+            PlaylistKind::Event,
+            PlaylistKind::Progressive,
+        ] {
+            let before = p.plan(&unopened, false, Some(0), kind).await.unwrap();
+            let after = p.plan(&over_opened, false, Some(0), kind).await.unwrap();
+            assert_eq!(before.media_path, "/media/movie.mkv");
+            assert_eq!(after.media_path, "/transcodes/tuner-buffer.ts");
+            let reads = |path: &str| after.arguments.iter().any(|arg| arg.contains(path));
+            assert!(reads("tuner-buffer.ts") && !reads("movie.mkv"), "{kind:?}");
+            assert_eq!(after.playlist_path, before.playlist_path);
+            assert_eq!(
+                after.state.output_file_path, before.state.output_file_path,
+                "{kind:?}"
+            );
+            assert!(!before.is_remuxing_video, "{kind:?}");
+            assert!(after.is_remuxing_video, "{kind:?}");
+        }
+    }
+
+    /// The planner's half of `AcquireResources`: the token's stream is opened,
+    /// and closed when its hold goes. A client that hangs up during the open
+    /// leaves no tuner behind.
+    #[tokio::test]
+    async fn a_start_opens_a_live_stream_and_never_leaves_it_behind() {
+        let sources = Arc::new(FakeMediaSources {
+            live_streams: HashMap::from([(
+                "live".to_owned(),
+                MediaSourceInfo {
+                    live_stream_id: Some("live".to_owned()),
+                    ..live_source("live")
+                },
+            )]),
+            ..FakeMediaSources::default()
+        });
+        let p = planner_over(sources, false, &[]);
+        let closed = || CLOSED_LIVE_STREAMS.with_borrow(Clone::clone);
+
+        assert!(p.open_live_stream(Some("unknown")).await.is_err());
+        let held = p.open_live_stream(Some("live")).await.unwrap();
+        assert_eq!(held.id(), "live");
+        assert_eq!(closed(), Vec::<String>::new());
+        held.release().await;
+        assert_eq!(closed(), ["live"]);
+
+        let mut hung_up = p.open_live_stream(Some("live"));
+        assert!(futures_util::poll!(hung_up.as_mut()).is_pending());
+        drop(hung_up);
+        for _ in 0..1000 {
+            if closed().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closed(), ["live", "live"]);
+    }
+
     #[tokio::test]
     async fn plan_reads_the_source_of_the_job_running_for_its_play_session() {
         use ferrofin_traits::media_encoding::TranscodeManager as _;
@@ -4537,15 +4679,26 @@ mod tests {
             path: Some("/media/running.mkv".to_owned()),
             ..source("other", vec![video_stream("h264"), audio_stream("aac")])
         };
-        jobs.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
-            play_session_id: Some("job-session".to_owned()),
-            path: "/transcodes/running.m3u8".to_owned(),
-            job_type: TranscodingJobType::Hls,
-            device_id: Some("dev".to_owned()),
-            live_stream_id: None,
-            media_source: Some(Arc::new(running)),
-            user_id: Some(owner),
-        });
+        let job = |session: &str, live_stream_id: Option<&str>, source: MediaSourceInfo| {
+            ferrofin_traits::media_encoding::TranscodingJobHandle {
+                play_session_id: Some(session.to_owned()),
+                path: format!("/transcodes/{session}.m3u8"),
+                job_type: TranscodingJobType::Hls,
+                device_id: Some("dev".to_owned()),
+                live_stream_id: live_stream_id.map(str::to_owned),
+                media_source: Some(Arc::new(source)),
+                user_id: Some(owner),
+            }
+        };
+        jobs.register_job(job("job-session", None, running));
+        // One reading the stream its client named, and one a stream opened for
+        // it, which a start reads only by the hold it takes on it.
+        let tuner = MediaSourceInfo {
+            live_stream_id: Some("open".to_owned()),
+            ..live_source("open")
+        };
+        jobs.register_job(job("named", Some("open"), tuner.clone()));
+        jobs.register_job(job("opened-for-it", None, tuner));
         let p = planner_with_live_stream(
             vec![source(
                 "abc",
@@ -4576,6 +4729,14 @@ mod tests {
         assert_eq!(
             plan_for("job-session", owner, Some("open")).await,
             "/transcodes/tuner-buffer.ts"
+        );
+        assert_eq!(
+            plan_for("named", owner, None).await,
+            "/transcodes/tuner-buffer.ts"
+        );
+        assert_eq!(
+            plan_for("opened-for-it", owner, None).await,
+            "/media/movie.mkv"
         );
         assert_eq!(plan_for("  ", owner, None).await, "/media/movie.mkv");
         assert_eq!(plan_for("sess", owner, None).await, "/media/movie.mkv");
@@ -6536,6 +6697,29 @@ mod tests {
         req.query_string = "?SubtitleStreamIndex=2&SubtitleMethod=Embed".to_owned();
         let embed = output_id(&req, "ts", false);
         assert_ne!(encode, embed, "burn vs no-burn must not share cache files");
+    }
+
+    /// The legacy `params` key sets the fields only, so a track or a method
+    /// chosen there names another output, and one the raw query also carries
+    /// names the output it always did.
+    #[test]
+    fn output_id_keys_on_the_subtitle_fields() {
+        let mut req = request("abc");
+        req.query_string = "?params=x".to_owned();
+        let none = output_id(&req, "ts", false);
+        req.subtitle_stream_index = Some(2);
+        let track = output_id(&req, "ts", false);
+        req.subtitle_method = Some("Embed".to_owned());
+        let embed = output_id(&req, "ts", false);
+        assert_ne!(none, track);
+        assert_ne!(track, embed);
+
+        let mut raw = request("abc");
+        raw.query_string = "?SubtitleStreamIndex=2&SubtitleMethod=Embed".to_owned();
+        let from_query = output_id(&raw, "ts", false);
+        raw.subtitle_stream_index = Some(2);
+        raw.subtitle_method = Some("Embed".to_owned());
+        assert_eq!(output_id(&raw, "ts", false), from_query);
     }
 
     #[test]
@@ -8817,7 +9001,7 @@ mod tests {
             vec![nvdec_decodable_video_stream(), audio_stream("aac")],
         );
         ogv.path = Some("/media/clip.ogv".to_owned());
-        ogv.container = Some("ogv".to_owned());
+        ogv.container = Some("ogg".to_owned());
         let mut transcode = request("abc");
         transcode.video_codec = Some("h264".to_owned());
         transcode.allow_video_stream_copy = false;
@@ -10806,6 +10990,18 @@ mod tests {
             "mkv"
         );
         let mut source = source;
+        let mut fixed = request("abc");
+        fixed.is_static = true;
+        for (video_type, container) in [
+            (Some(VideoType::VideoFile), "mkv"),
+            (Some(VideoType::BluRay), "ts"),
+        ] {
+            source.video_type = video_type;
+            assert_eq!(
+                progressive_container(&fixed, false, &source, Some("h264"), None).unwrap(),
+                container
+            );
+        }
         source.is_infinite_stream = true;
         let mut request = request("abc");
         request.output_container = Some("..".to_owned());
@@ -10923,6 +11119,45 @@ mod tests {
         assert_eq!(
             hls.state.base_request.start_time_ticks,
             Some(3 * TICKS_PER_SECOND)
+        );
+    }
+
+    /// `GetOutputFileExtension`'s last fallback: a stream naming no container
+    /// and no codec is written in the first of its source's probed containers.
+    /// The QuickTime one an MP4 file gets is fragmented, so it plays while it
+    /// is written, as the `.mp4` a request names is.
+    #[rstest::rstest]
+    #[case::mp4("mov,mp4,m4a,3gp,3g2,mj2", "mov", true)]
+    #[case::webm_codecs("mkv,webm", "mkv", false)]
+    #[case::m2ts("ts", "ts", false)]
+    #[case::unprobed("MKV", "mkv", false)]
+    #[tokio::test]
+    async fn a_stream_naming_no_container_is_written_in_its_sources(
+        #[case] probed: &str,
+        #[case] extension: &str,
+        #[case] fragmented: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut movie = source("abc", vec![video_stream("h264"), audio_stream("aac")]);
+        movie.container = Some(probed.to_owned());
+        let (planner, _) = planner_with_persisted_encoding(vec![movie], root.path()).await;
+        let plan = planner
+            .plan(&request("abc"), false, None, PlaylistKind::Progressive)
+            .await
+            .unwrap();
+        assert_eq!(plan.playlist_path.extension().unwrap(), extension);
+        assert_eq!(plan.state.input_container.as_deref(), Some(probed));
+        assert_eq!(
+            plan.arguments.windows(4).any(|args| args
+                == [
+                    "-f",
+                    extension,
+                    "-movflags",
+                    "frag_keyframe+empty_moov+delay_moov"
+                ]),
+            fragmented,
+            "{:?}",
+            plan.arguments
         );
     }
 

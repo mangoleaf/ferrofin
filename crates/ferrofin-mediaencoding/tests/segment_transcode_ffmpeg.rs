@@ -198,6 +198,7 @@ fn start_req<'a>(
         env: Vec::new(),
         hardware_acceleration_type: ferrofin_model::entities::HardwareAccelerationType::none,
         user_id: None,
+        live_stream: None,
         program: "ffmpeg",
         state,
         output_path,

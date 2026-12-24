@@ -5,11 +5,16 @@
 //! ASP.NET's `FloatingPointTypeModelBinderProvider` binds a `double` or `float`
 //! query and route value with, and what `double.TryParse`/`float.TryParse`
 //! read with when a call names no styles: the DLNA `ConditionProcessor` and
-//! `StreamBuilder`, the requested transcode level, the Live TV channel numbers
-//! and the image foreground layer (that one in the server's culture upstream).
+//! `StreamBuilder`, the requested transcode level, the Live TV channel numbers,
+//! a critic rating in an NFO or local XML, OMDb's ratings, a Calibre number and
+//! the image foreground layer (that one in the server's culture upstream).
 //! Rust's `f64::from_str`
 //! differs from it on `inf`, on group separators, on Unicode white space
 //! around a number and on trailing NULs.
+//!
+//! [`parse`] is those default styles, [`parse_float`] is `NumberStyles.Float`
+//! and [`parse_decimal_point`] is `NumberStyles.AllowDecimalPoint`, for the
+//! calls that name one.
 
 use std::str::FromStr;
 
@@ -61,6 +66,34 @@ pub fn parse<T: FromStr>(text: &str) -> Option<T> {
             .parse()
             .ok();
     }
+    parse_symbol(text)
+}
+
+/// [`parse`] with `NumberStyles.Float`: the same, but a `,` fails.
+#[must_use]
+pub fn parse_float<T: FromStr>(text: &str) -> Option<T> {
+    if text.contains(',') {
+        None
+    } else {
+        parse(text)
+    }
+}
+
+/// [`parse`] with `NumberStyles.AllowDecimalPoint`: digits with at most one `.`
+/// among them, so no sign, exponent, group separator or white space. The
+/// symbols read as they do in [`parse`], white space and all: .NET tries them
+/// whatever the styles. Measured on Jellyfin 12.4 through an NFO's ratings.
+#[must_use]
+pub fn parse_decimal_point<T: FromStr>(text: &str) -> Option<T> {
+    let number = text.trim_end_matches('\0');
+    if number.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return number.parse().ok();
+    }
+    parse_symbol(text)
+}
+
+/// The number one of [`SYMBOLS`] names, inside any Unicode white space.
+fn parse_symbol<T: FromStr>(text: &str) -> Option<T> {
     let symbol = text.trim();
     SYMBOLS
         .iter()
@@ -70,7 +103,7 @@ pub fn parse<T: FromStr>(text: &str) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, parse_decimal_point, parse_float};
     use rstest::rstest;
 
     /// Values `GET /Items?minCommunityRating=` (`double?`) and
@@ -160,6 +193,65 @@ mod tests {
     fn nans_bind(#[case] text: &str) {
         assert!(parse::<f64>(text).is_some_and(f64::is_nan), "{text:?}");
         assert!(parse::<f32>(text).is_some_and(f32::is_nan), "{text:?}");
+    }
+
+    /// `NumberStyles.Float` differs from the default styles on the group
+    /// separator alone (a ReplayGain tag on Jellyfin 12.4: `1,000 dB` and
+    /// `1,5 dB` read as no gain).
+    #[rstest]
+    #[case("-7.5", Some(-7.5))]
+    #[case(" +1e1 ", Some(10.0))]
+    #[case("Infinity", Some(f64::INFINITY))]
+    #[case("1,000", None)]
+    #[case("1,5", None)]
+    #[case("1,", None)]
+    #[case("inf", None)]
+    #[case("\u{a0}7.5", None)]
+    fn the_float_styles_take_no_group_separator(#[case] text: &str, #[case] expected: Option<f64>) {
+        assert_eq!(parse_float::<f64>(text), expected, "{text:?}");
+    }
+
+    /// An NFO `<ratings><rating><value>` on a stock Jellyfin 12.4, which parses
+    /// it with `NumberStyles.AllowDecimalPoint`.
+    #[rstest]
+    #[case("7.5", Some(7.5))]
+    #[case("10.5", Some(10.5))]
+    #[case("007.50", Some(7.5))]
+    #[case(".5", Some(0.5))]
+    #[case("5.", Some(5.0))]
+    #[case("7.5\0", Some(7.5))]
+    #[case("Infinity", Some(f64::INFINITY))]
+    #[case("\u{a0}-infinity ", Some(f64::NEG_INFINITY))]
+    #[case("", None)]
+    #[case(" ", None)]
+    #[case(".", None)]
+    #[case("1.2.3", None)]
+    #[case("+5", None)]
+    #[case("-2", None)]
+    #[case("1e1", None)]
+    #[case("1E+1", None)]
+    #[case(" 7.5 ", None)]
+    #[case("\n7.5\n", None)]
+    #[case("\u{a0}7.5", None)]
+    #[case("1,000", None)]
+    #[case("1,5", None)]
+    #[case("inf", None)]
+    #[case("\u{ff17}", None)]
+    fn the_decimal_point_style_takes_digits_and_a_point(
+        #[case] text: &str,
+        #[case] expected: Option<f64>,
+    ) {
+        assert_eq!(parse_decimal_point::<f64>(text), expected, "{text:?}");
+    }
+
+    /// The decimal point style reads NaN and overflows as the others do.
+    #[test]
+    fn the_decimal_point_style_reads_nan_and_overflows() {
+        assert!(parse_decimal_point::<f32>(" NaN ").is_some_and(f32::is_nan));
+        assert_eq!(
+            parse_decimal_point::<f32>(&"9".repeat(40)),
+            Some(f32::INFINITY)
+        );
     }
 
     /// `float` overflows to an infinity on its own range, as Rust's `f32` does.
