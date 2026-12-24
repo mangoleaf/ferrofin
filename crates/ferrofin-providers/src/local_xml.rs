@@ -37,6 +37,7 @@ use ferrofin_model::data::{BaseItemKind, PersonKind};
 use ferrofin_model::entities::MetadataField;
 use ferrofin_model::entities_media::PlaylistUserPermissions;
 use ferrofin_util::finite::finite_or_none;
+use ferrofin_util::invariant_float;
 use serde_json::{Map, Value};
 
 use crate::container_types::{PersonInfo, add_person};
@@ -173,7 +174,7 @@ impl Parser<'_> {
             "LocalTitle" => item.name = Some(read_normalized_string(reader)),
             "CriticRating" => {
                 let text = reader.read_element_content_as_string();
-                if let Ok(value) = text.trim().replace(',', "").parse::<f32>() {
+                if let Some(value) = invariant_float::parse::<f32>(&text) {
                     item.critic_rating = finite_or_none(Some(value)).map(f64::from);
                 }
             }
@@ -261,8 +262,9 @@ impl Parser<'_> {
                 }
             }
             "Rating" | "IMDBrating" => {
-                if let Some(rating) = parse_rating(&read_normalized_string(reader)) {
-                    item.community_rating = Some(f64::from(rating));
+                let rating = read_normalized_string(reader).replace(',', ".");
+                if let Some(value) = invariant_float::parse_decimal_point::<f32>(&rating) {
+                    item.community_rating = finite_or_none(Some(value)).map(f64::from);
                 }
             }
             "BirthDate" | "PremiereDate" | "FirstAired" => {
@@ -536,18 +538,6 @@ fn set_provider_id(ids: &mut Vec<(String, String)>, key: &str, id: &str) {
         Some((_, value)) => id.clone_into(value),
         None => ids.push((key.to_owned(), id.to_owned())),
     }
-}
-
-/// `<Rating>`: `float.TryParse(rating.Replace(',', '.'),
-/// NumberStyles.AllowDecimalPoint)` — digits and one decimal point, nothing
-/// else.
-fn parse_rating(text: &str) -> Option<f32> {
-    let text = text.replace(',', ".");
-    let digits = text.chars().filter(char::is_ascii_digit).count();
-    let points = text.chars().filter(|c| *c == '.').count();
-    (digits > 0 && digits + points == text.len() && points <= 1)
-        .then(|| text.parse().ok())
-        .flatten()
 }
 
 /// `TryReadDateTime`: `DateTime.TryParse` in the invariant culture, a value
@@ -1202,9 +1192,45 @@ mod tests {
     #[case(".", None)]
     fn a_rating_takes_only_digits_and_a_decimal_point(
         #[case] text: &str,
-        #[case] expected: Option<f32>,
+        #[case] expected: Option<f64>,
     ) {
-        assert_eq!(parse_rating(text), expected);
+        assert_eq!(ratings(&format!("<Rating>{text}</Rating>")).0, expected);
+    }
+
+    /// `<CriticRating>` reads with the default `NumberStyles`; a value it
+    /// refuses leaves the earlier rating, and one that is not finite clears it.
+    #[rstest::rstest]
+    #[case("1,000", Some(1000.0))]
+    #[case(" 75 ", Some(75.0))]
+    #[case(",5", Some(60.0))]
+    #[case("inf", Some(60.0))]
+    #[case("\u{a0}75", Some(60.0))]
+    #[case("NaN", None)]
+    fn a_critic_rating_reads_with_the_default_styles(
+        #[case] text: &str,
+        #[case] expected: Option<f64>,
+    ) {
+        let xml = format!("<CriticRating>60</CriticRating><CriticRating>{text}</CriticRating>");
+        assert_eq!(ratings(&xml).1, expected);
+    }
+
+    /// `<Rating>` reads the `NaN` symbol too, and `FiniteOrNull` clears with it.
+    #[test]
+    fn a_rating_that_is_not_a_number_clears_an_earlier_one() {
+        assert_eq!(ratings("<Rating>7</Rating><Rating>NaN</Rating>").0, None);
+    }
+
+    /// The community and critic rating of a box set with `elements`.
+    fn ratings(elements: &str) -> (Option<f64>, Option<f64>) {
+        let item = parse_container_xml(
+            &format!("<Item>{elements}</Item>"),
+            BaseItemKind::BoxSet,
+            &[],
+        )
+        .expect("parse")
+        .item
+        .item;
+        (item.community_rating, item.critic_rating)
     }
 
     fn full_box_set() -> LocalContainerXml {

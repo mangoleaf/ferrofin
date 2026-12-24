@@ -220,7 +220,7 @@ pub(crate) fn stream_route_container(segment: &str) -> Option<&str> {
 }
 
 /// The shared body of `VideosController.GetVideoStream` and
-/// `AudioHelper.GetAudioStream`: a `Static=true` request is served from the
+/// `AudioHelper.GetAudioStream`: an `is_static` request is served from the
 /// source it names; anything else, and a static video request for a disc
 /// folder (which only ffmpeg reads), is transcoded, which needs a caller
 /// ([`transcode_stream_fallback`]).
@@ -228,10 +228,11 @@ pub(crate) async fn static_or_transcode(
     state: &AppState,
     item_id: Uuid,
     is_audio: bool,
+    is_static: bool,
     req: HlsStreamRequest,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if req.is_static {
+    if is_static {
         let source = static_source(
             state,
             item_id,
