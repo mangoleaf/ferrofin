@@ -9614,7 +9614,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        let rows: Vec<(String, i64, Option<String>)> = sql::query_as(
+        let rows: Vec<(String, bool, Option<String>)> = sql::query_as(
             r#"SELECT "ItemId", "Played", "RetentionDate" FROM "UserData"
                WHERE "UserId" = ?1 AND "CustomDataKey" = ?2"#,
         )
@@ -9625,7 +9625,7 @@ mod tests {
         .expect("read retained history");
         assert_eq!(rows.len(), 1, "history must survive deletion");
         assert_eq!(rows[0].0, super::PLACEHOLDER_ID);
-        assert_eq!(rows[0].1, 1);
+        assert!(rows[0].1);
         assert!(rows[0].2.is_some());
     }
 
@@ -9665,7 +9665,7 @@ mod tests {
             .reattach_user_data(&row)
             .await
             .expect("reattach");
-        let (owner, played, retention): (String, i64, Option<String>) = sql::query_as(
+        let (owner, played, retention): (String, bool, Option<String>) = sql::query_as(
             r#"SELECT "ItemId", "Played", "RetentionDate" FROM "UserData"
                WHERE "UserId" = ?1"#,
         )
@@ -9674,7 +9674,7 @@ mod tests {
         .await
         .expect("read history");
         assert_eq!(owner, guid_to_db(item), "match the user-data key");
-        assert_eq!(played, 1);
+        assert!(played);
         assert!(retention.is_none(), "clear retention on reattachment");
     }
 
@@ -14717,7 +14717,7 @@ mod tests {
         svc.set_primary_version_id(alt, Some(primary))
             .await
             .expect("link");
-        let links: Vec<(String, String, i64)> =
+        let links: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren""#)
                 .fetch_all(db.pool())
                 .await
@@ -16740,7 +16740,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        let mut user_data: Vec<(String, String, String, i64)> = sql::query_as(
+        let mut user_data: Vec<(String, String, String, i32)> = sql::query_as(
             r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#,
         )
         .fetch_all(db.pool())
@@ -16857,10 +16857,10 @@ mod tests {
         kept: Uuid,
     ) -> (
         (Option<String>, Option<String>, Option<String>),
-        Vec<(String, String, i64)>,
+        Vec<(String, String, i32)>,
     ) {
         let row = crate::test_support::fetch_item(db, kept).await;
-        let mut links: Vec<(String, String, i64)> =
+        let mut links: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren""#)
                 .fetch_all(db.pool())
                 .await
@@ -17057,7 +17057,7 @@ mod tests {
             extra: false,
         };
         assert_eq!(svc.rekey_items(&[merge]).await.expect("fold").len(), 1);
-        let rows: Vec<(String, String, i64)> =
+        let rows: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ItemId", "CustomDataKey", "PlayCount" FROM "UserData""#)
                 .fetch_all(db.pool())
                 .await
@@ -17066,23 +17066,39 @@ mod tests {
     }
 
     /// `user`'s user-data rows of `item`: each key and its nine user fields
-    /// as one JSON array, sorted by key.
+    /// as one text, sorted by key.
     async fn user_fields(
         db: &ferrofin_db::Database,
         item: Uuid,
         user: Uuid,
     ) -> Vec<(String, String)> {
-        sql::query_as(
-            r#"SELECT "CustomDataKey", json_array("AudioStreamIndex", "IsFavorite",
-                 "LastPlayedDate", "Likes", "PlaybackPositionTicks", "PlayCount", "Played",
-                 "Rating", "SubtitleStreamIndex")
+        type Row = (
+            String,
+            Option<i32>,
+            bool,
+            Option<String>,
+            Option<bool>,
+            i64,
+            i32,
+            bool,
+            Option<f64>,
+            Option<i32>,
+        );
+        let rows: Vec<Row> = sql::query_as(
+            r#"SELECT "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate",
+                 "Likes", "PlaybackPositionTicks", "PlayCount", "Played", "Rating",
+                 "SubtitleStreamIndex"
                FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2 ORDER BY 1"#,
         )
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
         .fetch_all(db.pool())
         .await
-        .expect("user data")
+        .expect("user data");
+        // The key leaves the row first, so the text is the nine fields alone.
+        rows.into_iter()
+            .map(|mut row| (std::mem::take(&mut row.0), format!("{row:?}")))
+            .collect()
     }
 
     /// A fold leaves each user's rows of the kept item agreeing with the row

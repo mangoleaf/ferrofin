@@ -125,8 +125,8 @@ async fn owner_of(db: &Database, id: Uuid) -> Option<Uuid> {
 
 /// The `LinkedChildren` rows under `parent`: `(ChildId, ChildType,
 /// SortOrder)`.
-async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i64, i64)> {
-    let rows: Vec<(String, i64, i64)> = sql::query_as(
+async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i32, i64)> {
+    let rows: Vec<(String, i32, i64)> = sql::query_as(
         r#"SELECT "ChildId", "ChildType", "SortOrder" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )

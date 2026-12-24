@@ -1289,9 +1289,9 @@ mod tests {
         }
     }
 
-    /// Runs one fixture statement with string binds (SQLite's column affinity
-    /// turns a numeric string into the integer the column holds).
-    async fn exec(db: &Database, sql: &'static str, binds: &[&str]) {
+    /// Runs one fixture statement with string binds. A number goes in the
+    /// statement's text: PostgreSQL takes no string for a number column.
+    async fn exec(db: &Database, sql: impl sql::SqlSafeStr, binds: &[&str]) {
         let mut query = sql::query(sql);
         for bind in binds {
             query = query.bind((*bind).to_owned());
@@ -1314,9 +1314,11 @@ mod tests {
     async fn set_resume_position(db: &Database, user: Uuid, item: Uuid, ticks: i64) {
         exec(
             db,
-            r#"UPDATE "UserData" SET "PlaybackPositionTicks" = ?1
-               WHERE "UserId" = ?2 AND "ItemId" = ?3"#,
-            &[&ticks.to_string(), &guid_to_db(user), &guid_to_db(item)],
+            sql::AssertSqlSafe(format!(
+                r#"UPDATE "UserData" SET "PlaybackPositionTicks" = {ticks}
+                   WHERE "UserId" = ?1 AND "ItemId" = ?2"#
+            )),
+            &[&guid_to_db(user), &guid_to_db(item)],
         )
         .await;
     }

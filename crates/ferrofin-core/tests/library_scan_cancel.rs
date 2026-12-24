@@ -1047,7 +1047,7 @@ impl DynamicMetadataProvider for PluginArt {
 }
 
 /// `(image type, path)` of every stored image row.
-async fn image_rows(db: &Database) -> Vec<(i64, String)> {
+async fn image_rows(db: &Database) -> Vec<(i32, String)> {
     sql::query_as(r#"SELECT "ImageType", "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
         .fetch_all(db.pool())
         .await
@@ -1100,11 +1100,7 @@ async fn a_hung_image_provider_cannot_keep_a_cancelled_scan_alive() {
     assert_eq!(saved[0].2, 1, "the item is whole: {saved:?}");
     let images = image_rows(&db).await;
     assert_eq!(images.len(), 1, "the quick Primary only: {images:?}");
-    assert_eq!(
-        images[0].0,
-        i64::from(ImageType::Primary.json_value()),
-        "{images:?}"
-    );
+    assert_eq!(images[0].0, ImageType::Primary.json_value(), "{images:?}");
     assert!(Path::new(&images[0].1).exists(), "{images:?}");
 
     // The next scan finishes it, and the rest; the source answers now.

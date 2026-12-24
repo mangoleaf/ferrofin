@@ -644,14 +644,14 @@ mod tests {
             rows.iter().map(|s| s.is_original).collect::<Vec<_>>(),
             [false, true]
         );
-        let stored: Vec<i64> = sql::query_scalar(
+        let stored: Vec<bool> = sql::query_scalar(
             r#"SELECT "IsOriginal" FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
         )
         .bind(ferrofin_db::store::guid_to_db(item))
         .fetch_all(db.pool())
         .await
         .expect("column");
-        assert_eq!(stored, [0, 1]);
+        assert_eq!(stored, [false, true]);
         // And back into the DTO the playback path builds from the row.
         assert!(crate::media_source_manager::stream_to_dto(rows[1].clone()).is_original);
     }

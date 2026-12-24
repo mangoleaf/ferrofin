@@ -253,7 +253,7 @@ async fn an_unknown_timer_is_200_null_to_get_and_404_to_delete_with_no_push() {
     let done = f.create(json!({ "Name": "done" })).await;
     sql::query(
         r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = 'Completed',
-           "Data" = json_set("Data", '$.Status', 'Completed') WHERE "Id" = ?1"#,
+           "Data" = json_set("Data", '$.Status', CAST('Completed' AS TEXT)) WHERE "Id" = ?1"#,
     )
     .bind(&done)
     .execute(f.db.pool())

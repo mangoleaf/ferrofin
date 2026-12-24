@@ -2336,12 +2336,14 @@ mod tests {
         }
     }
 
-    /// Sets one `BaseItems` column of `id` for a child-count fixture.
+    /// Sets one `BaseItems` column of `id` for a child-count fixture. The value
+    /// is a literal (one without a quote), which takes the column's type; a
+    /// bound text does not.
     async fn set_column(db: &Database, id: Uuid, column: &str, value: Option<String>) {
+        let value = value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"));
         sql::query(sql::AssertSqlSafe(format!(
-            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
+            r#"UPDATE "BaseItems" SET "{column}" = {value} WHERE "Id" = ?1"#
         )))
-        .bind(value)
         .bind(guid_to_db(id))
         .execute(db.writer())
         .await

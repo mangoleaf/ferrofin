@@ -149,7 +149,7 @@ impl Fixture {
     }
 
     /// `parent`'s version rows: (child, `ChildType`), in order.
-    async fn links(&self, parent: &str) -> Vec<(String, i64)> {
+    async fn links(&self, parent: &str) -> Vec<(String, i32)> {
         sql::query_as(
             r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
                WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,

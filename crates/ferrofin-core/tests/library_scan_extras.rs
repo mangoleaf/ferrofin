@@ -238,13 +238,13 @@ async fn normal_scan_repairs_locked_unchanged_extra_relationships() {
         .bind(&id).execute(f.db.pool()).await.unwrap();
     f.scanner.scan_all().await.unwrap();
     f.assert_browse(1).await;
-    let history: (i64, i64) =
+    let history: (bool, i32) =
         sql::query_as(r#"SELECT "Played", "PlayCount" FROM "UserData" WHERE "ItemId"=?"#)
             .bind(&id)
             .fetch_one(f.db.pool())
             .await
             .unwrap();
-    assert_eq!(history, (1, 1));
+    assert_eq!(history, (true, 1));
     let image: String =
         sql::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" WHERE "ItemId"=?"#)
             .bind(&id)
@@ -1113,13 +1113,13 @@ async fn series_and_season_extras_are_owned_and_legacy_episodes_are_repaired() {
         assert_eq!(repaired.type_, "MediaBrowser.Controller.Entities.Video");
         assert!(repaired.series_presentation_unique_key.is_none());
         assert_eq!(repaired.index_number, Some(42)); // locked user metadata
-        let history: (i64, i64) =
+        let history: (bool, i32) =
             sql::query_as("SELECT Played, PlayCount FROM UserData WHERE ItemId=?")
                 .bind(&planned_id)
                 .fetch_one(f.db.pool())
                 .await
                 .unwrap();
-        assert_eq!(history, (1, 1));
+        assert_eq!(history, (true, 1));
         // An exact-file scan cannot prune the surrounding season; the next
         // full scan removes it after the extra has been reparented.
         f.scanner.scan_all().await.unwrap();
@@ -1184,7 +1184,7 @@ async fn musicvideo_library_owns_extras_and_moves_an_older_movie_row() {
     f.assert_browse(1).await;
     assert_eq!(f.scanner.scan_all().await.unwrap().removed, 0);
     assert_eq!(f.row(main).await.id, derived);
-    let history: Vec<(String, i64)> = sql::query_as("SELECT ItemId, PlayCount FROM UserData")
+    let history: Vec<(String, i32)> = sql::query_as("SELECT ItemId, PlayCount FROM UserData")
         .fetch_all(f.db.pool())
         .await
         .unwrap();
@@ -1339,7 +1339,7 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         assert!(f.repo.retrieve_item(gone).await.unwrap().is_none());
     }
     let id = Uuid::parse_str(&derived).unwrap();
-    let mut kept: Vec<(String, String, String, i64)> =
+    let mut kept: Vec<(String, String, String, i32)> =
         sql::query_as(r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#)
             .fetch_all(f.db.pool())
             .await
@@ -2522,7 +2522,7 @@ async fn a_file_that_becomes_or_stops_being_an_extra_moves() {
 
 impl Fixture {
     /// The `(Type, ExtraType, OwnerId)` of every row stored at `relative`.
-    async fn kinds_at(&self, relative: &str) -> Vec<(String, Option<i64>, Option<String>)> {
+    async fn kinds_at(&self, relative: &str) -> Vec<(String, Option<i32>, Option<String>)> {
         sql::query_as(r#"SELECT "Type", "ExtraType", "OwnerId" FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.media.join(relative).to_string_lossy().as_ref())
             .fetch_all(self.db.pool())

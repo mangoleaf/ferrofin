@@ -3975,7 +3975,7 @@ mod tests {
         repo.update_people(item, &[ordered(2)])
             .await
             .expect("second");
-        let sort_orders: Vec<Option<i32>> =
+        let sort_orders: Vec<Option<i64>> =
             sql::query_scalar(r#"SELECT "SortOrder" FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item))
                 .fetch_all(db.pool())
@@ -5569,7 +5569,7 @@ mod tests {
                     r#"SELECT "Id" FROM "Peoples"
                        WHERE "Name" = ?1 COLLATE NOCASE
                          AND ("PersonType" IS ?2 OR "PersonType" = ?2)
-                       LIMIT 1"#,
+                       ORDER BY "Id" LIMIT 1"#,
                 )
                 .bind(name)
                 .bind("Actor")

@@ -2602,7 +2602,7 @@ mod tests {
     async fn tier_rows(store: &FerrofinIntroSkipperStore) -> Vec<(String, f64, bool)> {
         sql::query_as(
             r#"SELECT 'segment', "Start", "IsUserProvided" <> 0 FROM "FerrofinIntroSkipperSegments"
-               UNION ALL SELECT 'tombstone', "Start", 0 FROM "FerrofinIntroSkipperTombstones"
+               UNION ALL SELECT 'tombstone', "Start", FALSE FROM "FerrofinIntroSkipperTombstones"
                ORDER BY 1, 2, 3"#,
         )
         .fetch_all(store.db.pool())
@@ -2660,24 +2660,28 @@ mod tests {
             ]
         );
 
-        sql::query(
-            r#"INSERT INTO "FerrofinIntroSkipperTombstones" ("Id", "ItemId", "Type", "Start", "End")
-               VALUES (902, ?1, 0, 'damaged', 20)"#,
-        )
-        .bind(item.to_string())
-        .execute(store.db.writer())
-        .await
-        .unwrap();
-        assert_eq!(store.rebuild(false).await.unwrap(), None);
-        let tombstones = || async {
-            sql::query_scalar::<i64>(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
-                .fetch_one(store.db.pool())
-                .await
-                .unwrap()
-        };
-        assert_eq!(tombstones().await, 2, "nothing changed");
-        assert_eq!(store.rebuild(true).await.unwrap(), Some(1));
-        assert_eq!(tier_rows(&store).await.len(), 3);
+        // PostgreSQL stores no text in a number column.
+        if ferrofin_db::test_support::is_sqlite(&store.db) {
+            sql::query(
+                r#"INSERT INTO "FerrofinIntroSkipperTombstones"
+                       ("Id", "ItemId", "Type", "Start", "End")
+                   VALUES (902, ?1, 0, 'damaged', 20)"#,
+            )
+            .bind(item.to_string())
+            .execute(store.db.writer())
+            .await
+            .unwrap();
+            assert_eq!(store.rebuild(false).await.unwrap(), None);
+            let tombstones = || async {
+                sql::query_scalar::<i64>(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
+                    .fetch_one(store.db.pool())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(tombstones().await, 2, "nothing changed");
+            assert_eq!(store.rebuild(true).await.unwrap(), Some(1));
+            assert_eq!(tier_rows(&store).await.len(), 3);
+        }
     }
 
     /// 12.0's tombstones (`TestSegmentTombstones`): deleting an analysed

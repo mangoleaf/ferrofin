@@ -417,11 +417,13 @@ impl Fixture {
         .expect("row")
     }
 
+    /// Sets one column. The value is a literal, which takes the column's type;
+    /// a bound text does not.
     async fn set(&self, path: &Path, column: &str, value: Option<String>) {
+        let value = value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"));
         sql::query(sql::AssertSqlSafe(format!(
-            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
+            r#"UPDATE "BaseItems" SET "{column}" = {value} WHERE "Id" = ?1"#
         )))
-        .bind(value)
         .bind(Self::id(path))
         .execute(self.db.writer())
         .await
@@ -1508,13 +1510,13 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
         "no remote metadata for the NFO-locked item: {requests:?}"
     );
     assert!(requests.iter().any(|r| r.contains("Heat")), "{requests:?}");
-    let row: (i64, Option<String>) =
+    let row: (bool, Option<String>) =
         sql::query_as(r#"SELECT "IsLocked", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.matrix))
             .fetch_one(fx.db.pool())
             .await
             .expect("row");
-    assert_eq!(row, (1, Some("From the NFO.".to_owned())));
+    assert_eq!(row, (true, Some("From the NFO.".to_owned())));
     let locks = |path: &Path| {
         let id = Fixture::id(path);
         let db = fx.db.clone();
@@ -1531,13 +1533,13 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
     // Cast = 0, Overview = 6; Genres = 1.
     assert_eq!(locks(&fx.matrix).await, [0, 6]);
     assert_eq!(locks(&fx.heat).await, [1]);
-    let heat_locked: i64 =
+    let heat_locked: bool =
         sql::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.heat))
             .fetch_one(fx.db.pool())
             .await
             .expect("row");
-    assert_eq!(heat_locked, 0, "no <lockdata>: not locked");
+    assert!(!heat_locked, "no <lockdata>: not locked");
     let _ = fx.writes().await;
     assert_eq!(fx.scan().await.unchanged, 2, "and a rescan is quiet");
 }
