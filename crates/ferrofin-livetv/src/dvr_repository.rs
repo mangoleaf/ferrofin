@@ -542,7 +542,7 @@ pub async fn recording_rows(
     ] {
         if let Some(wanted) = wanted {
             separator(&mut qb);
-            qb.push(column).push(" = ").push_bind(i32::from(wanted));
+            qb.push(column).push(" = ").push_bind(wanted);
         }
     }
 

@@ -220,9 +220,9 @@ pub struct PlaylistAccessColumns {
     /// build's user-less API-key create, or a `Data` naming no owner).
     pub owner_user_id: Option<String>,
     /// `FerrofinPlaylists.OpenAccess` (`None` only when the meta row is absent).
-    pub open_access: Option<i64>,
+    pub open_access: Option<bool>,
     /// The caller's `FerrofinPlaylistShares.CanEdit` (`None` when not shared).
-    pub share_can_edit: Option<i64>,
+    pub share_can_edit: Option<bool>,
 }
 
 /// A playlist's entries, each distinct member row held once.
@@ -1412,6 +1412,24 @@ pub trait ItemPersistenceService: Send + Sync {
         let _ = (item_id, images);
         Ok(())
     }
+
+    /// [`Self::save_item_images`], but only while the item's images are still
+    /// exactly `expected`, as [`Self::scan_stored_links`] lists them: the same
+    /// number, in the same order, each with the same path, type, date, width,
+    /// height and blurhash. The comparison and the write are one step, so an
+    /// image stored since that read is never deleted. Returns whether the
+    /// images were saved; `false` changes nothing. Callers read again and retry
+    /// on `false`, so rows nobody changed must compare equal to that read.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn save_item_images_if_unchanged(
+        &self,
+        item_id: Uuid,
+        expected: &[ItemImageInfo],
+        images: &[ItemImageInfo],
+    ) -> Result<bool, ServiceError>;
 
     /// Adds `image` to the item only while it has no image of that type,
     /// leaving every other row alone: upstream's `if (!item.HasImage(type))

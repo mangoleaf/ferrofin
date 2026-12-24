@@ -3423,16 +3423,16 @@ impl GuideWrite {
                     .push_bind(prog.image_url)
                     .push_bind(prog.production_year)
                     .push_bind(prog.episode_num)
-                    .push_bind(i32::from(prog.is_new))
-                    .push_bind(i32::from(prog.is_premiere))
-                    .push_bind(i32::from(class.is_repeat))
+                    .push_bind(prog.is_new)
+                    .push_bind(prog.is_premiere)
+                    .push_bind(class.is_repeat)
                     .push_bind(prog.official_rating)
-                    .push_bind(i32::from(class.is_movie))
-                    .push_bind(i32::from(class.is_series))
-                    .push_bind(i32::from(class.is_news))
-                    .push_bind(i32::from(class.is_kids))
-                    .push_bind(i32::from(class.is_sports))
-                    .push_bind(i32::from(prog.is_live))
+                    .push_bind(class.is_movie)
+                    .push_bind(class.is_series)
+                    .push_bind(class.is_news)
+                    .push_bind(class.is_kids)
+                    .push_bind(class.is_sports)
+                    .push_bind(prog.is_live)
                     .push_bind(&row.external_id)
                     .push_bind(&class.external_series_id)
                     .push_bind(class.season_number)
@@ -3441,7 +3441,7 @@ impl GuideWrite {
                     .push_bind(&class.show_id)
                     .push_bind(&row.listing.etag)
                     .push_bind(row.listing.audio)
-                    .push_bind(row.listing.is_hd.map(i32::from))
+                    .push_bind(row.listing.is_hd)
                     .push_bind(&row.listing.original_air_date)
                     .push_bind(&row.listing.series_zap2it);
             });
@@ -8347,7 +8347,7 @@ fn push_program_filters(
     ] {
         if let Some(wanted) = wanted {
             push_separator(qb, &mut first);
-            qb.push(column).push(" = ").push_bind(i32::from(wanted));
+            qb.push(column).push(" = ").push_bind(wanted);
         }
     }
 
@@ -8379,13 +8379,13 @@ fn push_program_tags(qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, firs
         for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(true)) {
             any.push(*column)
                 .push_unseparated(" = ")
-                .push_bind_unseparated(1);
+                .push_bind_unseparated(true);
         }
         qb.push(")");
     }
     for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(false)) {
         push_separator(qb, first);
-        qb.push(*column).push(" = ").push_bind(0);
+        qb.push(*column).push(" = ").push_bind(false);
     }
 }
 

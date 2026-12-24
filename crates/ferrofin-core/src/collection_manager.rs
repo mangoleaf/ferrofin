@@ -314,8 +314,8 @@ pub(crate) fn require_user(user_id: Uuid) -> Result<(), ServiceError> {
 /// drift apart.
 fn decide_access(
     owner: Option<&str>,
-    open_access: Option<i64>,
-    can_edit: Option<i64>,
+    open_access: Option<bool>,
+    can_edit: Option<bool>,
     user_id: Uuid,
 ) -> Option<PlaylistAccess> {
     // `open_access` is NULL only when the meta row is absent — a legacy
@@ -326,7 +326,6 @@ fn decide_access(
             open_access: false,
         });
     };
-    let open_access = open_access != 0;
     // A NULL owner in an existing meta row (an older build's user-less
     // API-key create, or a `Data` naming no owner) means no user owns it, so
     // — like a legacy row — every caller is owner-equivalent.
@@ -340,7 +339,7 @@ fn decide_access(
     let level = if owner.is_none() || owner_is_caller {
         PlaylistAccessLevel::Owner
     } else if let Some(can_edit) = can_edit {
-        if can_edit != 0 {
+        if can_edit {
             PlaylistAccessLevel::CanEdit
         } else {
             PlaylistAccessLevel::Read
@@ -947,7 +946,7 @@ impl CollectionManager for FerrofinCollectionManager {
         let before = entries.len();
         for item_id in item_ids {
             if listed.insert(*item_id) {
-                entries.push((guid_to_db(*item_id), LINKED_CHILD_MANUAL.into()));
+                entries.push((guid_to_db(*item_id), LINKED_CHILD_MANUAL));
             }
         }
         let added = entries.len() > before;
@@ -1707,7 +1706,7 @@ impl FerrofinPlaylistManager {
         entries: &[Entry],
         user_id: Uuid,
     ) -> Result<Vec<bool>, ServiceError> {
-        let manual = |child_type: i64| child_type == i64::from(LINKED_CHILD_MANUAL);
+        let manual = |child_type: i32| child_type == LINKED_CHILD_MANUAL;
         let Some((visibility, user)) = self.visibility_user(user_id).await? else {
             return Ok(entries.iter().map(|(_, t)| manual(*t)).collect());
         };
@@ -1773,7 +1772,7 @@ impl FerrofinPlaylistManager {
         user_id: Uuid,
     ) -> Result<PlaylistAccess, ServiceError> {
         require_user(user_id)?;
-        let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sql::query_as(
+        let row: Option<(Option<String>, Option<bool>, Option<bool>)> = sql::query_as(
             r#"SELECT p."OwnerUserId", p."OpenAccess", s."CanEdit"
                FROM "BaseItems" bi
                LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id"
@@ -1824,7 +1823,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .playlist_items(&request.item_id_list, request.user_id)
             .await?
             .into_iter()
-            .map(|item_id| (guid_to_db(item_id), i64::from(LINKED_CHILD_MANUAL)))
+            .map(|item_id| (guid_to_db(item_id), LINKED_CHILD_MANUAL))
             .collect();
         // The enum's serde form IS Jellyfin's JSON string ("Video", …).
         let media_type = serde_json::to_value(media_type)
@@ -1868,7 +1867,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             )
             .bind(guid_to_db(id))
             .bind(guid_to_db(request.user_id))
-            .bind(i64::from(request.public.unwrap_or(false)))
+            .bind(request.public.unwrap_or(false))
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -1946,7 +1945,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 )
                 .await?
                 .into_iter()
-                .map(|item_id| (guid_to_db(item_id), i64::from(LINKED_CHILD_MANUAL)))
+                .map(|item_id| (guid_to_db(item_id), LINKED_CHILD_MANUAL))
                 .collect::<Vec<Entry>>(),
             ),
             None => None,
@@ -1976,7 +1975,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 r#"UPDATE "FerrofinPlaylists" SET "OpenAccess" = ?2 WHERE "PlaylistId" = ?1"#,
             )
             .bind(guid_to_db(request.id))
-            .bind(i64::from(public))
+            .bind(public)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -2078,7 +2077,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         Ok(read_entries(self.db.pool(), &guid_to_db(playlist_id))
             .await?
             .into_iter()
-            .filter(|(_, child_type)| *child_type == i64::from(LINKED_CHILD_MANUAL))
+            .filter(|(_, child_type)| *child_type == LINKED_CHILD_MANUAL)
             .filter_map(|(child, _)| Uuid::parse_str(&child).ok())
             .collect())
     }
@@ -2135,7 +2134,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         &self,
         playlist_id: Uuid,
     ) -> Result<Vec<PlaylistUserPermissions>, ServiceError> {
-        let rows: Vec<(String, i64)> = sql::query_as(
+        let rows: Vec<(String, bool)> = sql::query_as(
             r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
                WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
         )
@@ -2148,10 +2147,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .filter_map(|(uid, can_edit)| {
                 Uuid::parse_str(&uid)
                     .ok()
-                    .map(|user_id| PlaylistUserPermissions {
-                        user_id,
-                        can_edit: can_edit != 0,
-                    })
+                    .map(|user_id| PlaylistUserPermissions { user_id, can_edit })
             })
             .collect())
     }
@@ -2173,7 +2169,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .playlist_items(item_ids, user_id)
             .await?
             .into_iter()
-            .map(|id| (guid_to_db(id), i64::from(LINKED_CHILD_MANUAL)))
+            .map(|id| (guid_to_db(id), LINKED_CHILD_MANUAL))
             .collect();
         // "Do nothing else if there are no items to add to the playlist."
         if added.is_empty() {
@@ -2380,7 +2376,7 @@ mod remove_playlists_tests;
 mod saved_containers;
 
 /// One playlist or box-set entry: `(ChildId, ChildType)` as stored.
-type Entry = (String, i64);
+type Entry = (String, i32);
 
 /// A playlist's or box set's entries in stored order. A playlist's entries
 /// are positions, not a set: the same item may appear more than once (12.0's
@@ -2493,7 +2489,7 @@ mod tests {
         let nil = ferrofin_db::store::guid_to_db(Uuid::nil());
         for caller in [Uuid::nil(), Uuid::new_v4()] {
             assert_eq!(
-                super::decide_access(Some(&nil), Some(1), None, caller),
+                super::decide_access(Some(&nil), Some(true), None, caller),
                 Some(PlaylistAccess {
                     level: PlaylistAccessLevel::Read,
                     open_access: true,
@@ -2501,7 +2497,7 @@ mod tests {
                 "{caller}"
             );
             assert_eq!(
-                super::decide_access(Some(&nil), Some(0), None, caller),
+                super::decide_access(Some(&nil), Some(false), None, caller),
                 None
             );
         }
@@ -4800,7 +4796,7 @@ mod tests {
                 .expect("entries"),
             vec![(
                 ferrofin_db::store::guid_to_db(member),
-                i64::from(super::LINKED_CHILD_MANUAL)
+                super::LINKED_CHILD_MANUAL
             )],
             "the entry replacement rolled back"
         );
