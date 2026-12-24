@@ -2894,8 +2894,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         upstream_file: "Jellyfin.Api/Helpers/StreamingHelpers.cs",
         upstream_method: "GetStreamingState",
         ferrofin: "Which media source a request on the /Videos and /Audio stream routes, the \
-                   HLS routes and /Audio/{itemId}/universal reads; the rest of the streaming \
-                   state is not part of this row. ferrofin-traits library.rs \
+                   HLS routes and /Audio/{itemId}/universal reads, and the opening and closing of \
+                   a live stream for a transcode (TranscodeManager.cs, StreamState.cs); the rest \
+                   of the streaming state is not part of this row. ferrofin-traits library.rs \
                    MediaSourceManager::get_stream_media_source (GetStreamingState's selection: \
                    with a LiveStreamId the open live stream, \
                    GetLiveStreamWithDirectStreamProvider; otherwise the source of the job \
@@ -2914,8 +2915,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetStaticMediaSources without its per-user tail, ResolveSymlinkPaths, the \
                    sources GetDynamicMediaSources adds through LiveTvMediaSourceProvider: a \
                    channel's tuner sources, or the capture of a video being recorded \
-                   (active_recording_sources, Video.IsActiveRecording), SortMediaSources)",
-        date: "2026-11-26",
+                   (active_recording_sources, Video.IsActiveRecording), SortMediaSources). Before \
+                   a transcode starts, TranscodeManager.AcquireResources: ferrofin-hls \
+                   hls_stream_manager.rs acquire_resources, called by the four start paths, opens \
+                   a source that RequiresOpening when no LiveStreamId is named (OpenLiveStream \
+                   with the source's OpenToken), plans again over the opened stream \
+                   (AttachMediaSourceInfo and TryStreamCopy) and waits out BufferMs, which an \
+                   opened Live TV source has only when its tuner gives one \
+                   (GetMediaSourcesInternal's 1500 ms default is for listed sources); \
+                   the job (ferrofin-mediaencoding transcoding/manager.rs and \
+                   held_live_stream.rs) closes the stream once its ffmpeg has exited \
+                   (StreamState.Dispose). Checked live with a synthetic M3U \
+                   tuner.",
+        date: "2026-12-24",
         divergences: &[
             "A mediaSourceId that names no source, or a playable item left with no source, \
              answers 404. Upstream's answer comes from an exception, not a check: a GUID naming \
@@ -2932,12 +2944,22 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              naming a user to the item and version that user may open (access-filtering, \
              owner decision 2026-10-31, gl-1090), and another user's job could be for an \
              item this one may not. A request naming no user reads any job's, as upstream.",
-            "A running job's source is the one the planner resolved. Upstream's StartFfMpeg \
-             first runs AcquireResources, which opens a source that RequiresOpening when no \
-             LiveStreamId is named and re-attaches the job to the opened stream, so a Live TV \
-             transcode started without a LiveStreamId hands later requests of its play \
-             session the opened stream's source there and the unopened tuner source here. \
-             Fix path: gl-1963.",
+            "ffmpeg reads the live stream AcquireResources opened. Upstream passes StartFfMpeg \
+             the command line it built before the open, so its ffmpeg reads the tuner's own \
+             URL, a second connection the tuner count does not include, and nothing reads the \
+             opened stream. Jellyfin bug not ported.",
+            "The live stream AcquireResources opened closes once, as the last ffmpeg reading it \
+             exits. Upstream's StreamState.Dispose closes it and so can KillTranscodingJob \
+             (CloseLiveStreamIfNeededAsync), the second time for another viewer of the \
+             channel. Jellyfin bug not ported.",
+            "A seek restart of a transcode that opened its live stream keeps the stream. \
+             Upstream closes it with the stopped job, resolves that job's source, which still \
+             RequiresOpening and has no OpenToken, and fails to open it (GetProvider's \
+             ArgumentException). Jellyfin bug not ported.",
+            "A job forgets the source of the live stream AcquireResources opened for it when \
+             that closes, so a later start opens the channel again. Upstream's exited job \
+             still hands out the closed stream's source, whose file is gone. Jellyfin bug not \
+             ported.",
         ],
     },
     VerifiedSubsystem {

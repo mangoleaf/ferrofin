@@ -72,6 +72,7 @@ work across subsystems:
 | `tuner` | Live TV tuner host id |
 | `listings_provider` | Live TV listings provider id |
 | `channel` | Live TV channel name |
+| `live_stream_id` | an open live stream's `LiveStreamId` |
 | `job_id` | transcode/other job id |
 | `path` | filesystem path |
 | `config_file` | the bootstrap `config.toml` in use, as context (the startup banner, configuration warnings), when `path` would name the wrong subject |
