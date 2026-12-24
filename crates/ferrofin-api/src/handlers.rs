@@ -1089,7 +1089,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// channel's airings and logo come from, which the channel and programme
 /// operations read. `music-artwork` is what a
 /// library scan stores as a music album's and a track's Primary, which the
-/// item and image operations serve. `route-matching` is which request paths
+/// item and image operations serve. `photo-provider` is what a refresh reads
+/// off a photo's file onto the item, and which stored values it clears, which
+/// the item operations serve. `route-matching` is which request paths
 /// find a route when one holds an empty segment, which every operation shares.
 /// `sync-play-groups` is the SyncPlay groups, their state machine and play
 /// queue, which every `/SyncPlay` operation drives and whose WebSocket pushes
@@ -1137,6 +1139,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "guide-channel-items",
     "guide-listings",
     "music-artwork",
+    "photo-provider",
     "route-matching",
     "sync-play-groups",
     "task-queue",
@@ -3375,6 +3378,46 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (VideoCodec=copy, a user who may not transcode) on an ffmpeg without the filters \
              gets upstream's arguments. Deliberate divergence (owner decision 2026-10-31, \
              gl-737).",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "photo-provider",
+        upstream_file: "Emby.Photos/PhotoProvider.cs",
+        upstream_method: "FetchAsync",
+        ferrofin: "What a refresh reads off a photo's file onto the item, and which stored \
+                   values it clears. ferrofin-drawing photo_provider.rs fetch, read_exif, \
+                   primary_tiff (TagLibSharp 2.3.0 IFDReader, which reads on past a damaged \
+                   IFD or entry) and apply_exif (the image.ImageTag reads) and \
+                   ferrofin-core library_scan.rs enrich_photo, photo_exif_written and \
+                   overlay_photo: a custom provider runs after the merge, straight on the item, \
+                   so the camera, software, orientation, exposure time, focal length, ISO, \
+                   position, comment and rating are assigned whether the file holds them or \
+                   not, the aperture and shutter speed only from a tag, and the name and the \
+                   dates only when there is one. Of a file TagLib# finds no size in, only the \
+                   camera, aperture and shutter speed are. A locked item, and a file TagLib# \
+                   does not open, keep every value. Open work: of an XMP packet only the comment is \
+                   read, where TagLib# takes the camera, software, orientation, exposure time, \
+                   focal length, ISO, rating, title, date, Genres and Tags from it first, and \
+                   the rating and title are read from IFD0's Rating and XPTitle, which it \
+                   ignores (gl-1975; a stored field the packet names is kept, \
+                   PhotoItem::kept_fields); an aperture or shutter speed is read from an \
+                   SRATIONAL too (gl-1984).",
+        date: "2026-12-24",
+        divergences: &[
+            "A locked overview is kept, where upstream overwrites it on every read of the file, \
+             as it checks the name's lock alone. Jellyfin bug not ported.",
+            "The EXIF of a WebP, an AVIF and a PNG's eXIf chunk is read, where TagLib# opens \
+             neither of the first two and skips the third (owner decision, gl-1614); so the \
+             camera, position and the rest go once a WebP or an AVIF has lost them, too.",
+            "A comment TagLib# garbles by its character set reads as its text (owner decision, \
+             gl-1613).",
+            "The rating of a WebP or an AVIF without one is kept, as TagLib# opens neither.",
+            "In a damaged EXIF block a number cut short by the end is none and a text stops \
+             there, where TagLib# makes the number up and reads the text on into the next JPEG \
+             segment; a big-endian SHORT Exif or GPS pointer is followed, where TagLib# misreads \
+             it; an entry of a type and count TagLib# does not implement (a DOUBLE) is no value, \
+             where it throws and the photo is left alone; a PNG cut short after its eXIf chunk, \
+             or lacking only its IEND, is read (gl-1973 is whether it should be).",
         ],
     },
     VerifiedSubsystem {
