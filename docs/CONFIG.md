@@ -325,8 +325,8 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 
 Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
 below are for running it on a PostgreSQL server, version 17 or later, **which this build cannot do
-yet**: with `postgres` it connects, checks the server and the database, then stops, because it has
-no tables to create there.
+yet**: with `postgres` it connects, checks the server and the database, creates its tables there,
+then stops and says so.
 
 ```toml
 [database]
