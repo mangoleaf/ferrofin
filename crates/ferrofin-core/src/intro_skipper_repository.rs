@@ -2625,7 +2625,7 @@ mod tests {
     async fn tier_rows(store: &FerrofinIntroSkipperStore) -> Vec<(String, f64, bool)> {
         sql::query_as(
             r#"SELECT 'segment', "Start", "IsUserProvided" <> 0 FROM "FerrofinIntroSkipperSegments"
-               UNION ALL SELECT 'tombstone', "Start", 0 FROM "FerrofinIntroSkipperTombstones"
+               UNION ALL SELECT 'tombstone', "Start", FALSE FROM "FerrofinIntroSkipperTombstones"
                ORDER BY 1, 2, 3"#,
         )
         .fetch_all(store.db.pool())
@@ -2641,7 +2641,9 @@ mod tests {
     #[tokio::test]
     async fn a_rebuild_keeps_valid_rows_by_precedence() {
         use AnalysisMode::{Credits, Introduction, Recap};
-        let store = FerrofinIntroSkipperStore::new(test_db().await);
+        // Only SQLite can hold a row that cannot be read.
+        let store =
+            FerrofinIntroSkipperStore::new(ferrofin_db::test_support::sqlite_test_db().await);
         let item = Uuid::from_u128(2);
         for segment in [
             seg(2, Introduction, 0.0, 0.0, true),
@@ -4584,5 +4586,270 @@ mod tests {
             .expect("join")
             .expect("the erase waits for the other write, then removes the segment");
         assert_eq!(store.segments(item).await.unwrap(), []);
+    }
+
+    /// The writes of this store run on PostgreSQL and on SQLite, and the rows
+    /// they leave are compared.
+    mod postgres {
+        use ferrofin_db::test_support::{postgres::TestServer, rows::sorted_rows, sqlite_test_db};
+
+        use super::*;
+
+        /// Every row this store writes, by table.
+        async fn every_row(db: &Database) -> Vec<Vec<BTreeMap<String, String>>> {
+            let mut tables = Vec::new();
+            for table in [
+                r#"SELECT * FROM "FerrofinIntroSkipperSegments""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperTombstones""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperAnalyzedItems""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperDisabledEpisodes""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperSeasonOverrides""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperSeasonStates""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperProjectionQueue""#,
+                r#"SELECT * FROM "FerrofinIntroSkipperProjectionOperations""#,
+                r#"SELECT * FROM "FerrofinMeta"
+                   WHERE "Key" = 'intro_skipper_preview_from_credits_end_migrated'"#,
+            ] {
+                tables.push(sorted_rows(db, table).await);
+            }
+            tables
+        }
+
+        /// Does `work` on a new database of each kind and compares every row
+        /// it leaves.
+        async fn leaves_the_same_rows(work: impl AsyncFn(&Database)) {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let sqlite = sqlite_test_db().await;
+            work(&sqlite).await;
+            let expected = every_row(&sqlite).await;
+            assert!(expected.iter().any(|rows| !rows.is_empty()));
+            let postgres = server.migrated().await.open().await;
+            work(&postgres).await;
+            assert_eq!(every_row(&postgres).await, expected);
+        }
+
+        /// Both spellings of the source, in either order, beside a row of the
+        /// target or none.
+        #[rstest::rstest]
+        #[tokio::test]
+        async fn two_spellings_move_to_one(
+            #[values(false, true)] upper_first: bool,
+            #[values([false, false], [true, false], [false, true], [true, true])] target: [bool; 2],
+        ) {
+            leaves_the_same_rows(async |db| {
+                carry_both_spellings(db, upper_first, target).await;
+            })
+            .await;
+        }
+
+        /// A merge of a season with an action under both spellings, stored in
+        /// either order.
+        #[rstest::rstest]
+        #[tokio::test]
+        async fn a_fold_takes_one_action(
+            #[values(false, true)] upper_first: bool,
+            #[values([1, 2], [2, 1])] actions: [i32; 2],
+        ) {
+            leaves_the_same_rows(async |db| {
+                fold_two_actions(db, upper_first, actions).await;
+            })
+            .await;
+        }
+
+        /// A move and a fold of items that have rows in all the tables a re-key
+        /// writes.
+        #[tokio::test]
+        async fn a_move_and_a_fold() {
+            leaves_the_same_rows(async |db| {
+                let [from, to, loser, kept] = [0xE1, 0xE2, 0xF1, 0xF2].map(Uuid::from_u128);
+                for (mark, item) in (1..).zip([from, to, loser, kept]) {
+                    fill(db, item, mark).await;
+                }
+                let mut tx = db.writer().begin_write().await.expect("begin");
+                move_item_rows(&mut tx, from, to, true).await.expect("move");
+                fold_item_rows(&mut tx, loser, kept, true)
+                    .await
+                    .expect("fold");
+                tx.commit().await.expect("commit");
+            })
+            .await;
+        }
+
+        /// Rows of `item`: some as the store writes them, and in the upper-case
+        /// spelling two segments, one of a mode that `item` has already, and the
+        /// rows of `raw_rows`.
+        async fn fill(db: &Database, item: Uuid, mark: i32) {
+            use AnalysisMode::{Commercial, Credits, Introduction, Preview, Recap};
+            let store = FerrofinIntroSkipperStore::new(db.clone());
+            let number = item.as_u128();
+            let at = f64::from(mark);
+            for segment in [
+                seg(number, Introduction, at, at + 30.0, mark % 2 == 0),
+                seg(number, Credits, 1200.0 + at, 1300.0, false),
+                seg(number, Recap, 100.0 + at, 120.0, false),
+            ] {
+                store.update_timestamp(segment).await.expect("segment");
+            }
+            // Journals the delete and leaves a tombstone.
+            store
+                .delete_timestamp(item, Recap, None)
+                .await
+                .expect("tombstone");
+            store
+                .mark_analyzed(Introduction, &[(item, Some(i64::from(mark)))], "c", "k")
+                .await
+                .expect("record");
+            store
+                .mark_analyzed(Preview, &[(item, None)], "c", "k")
+                .await
+                .expect("record");
+            store
+                .set_excluded(Uuid::from_u128(0x5E), item, true)
+                .await
+                .expect("exclusion");
+            store
+                .record_settled(item, &[Introduction], &[item, Uuid::from_u128(0xAA)])
+                .await
+                .expect("list");
+            store
+                .set_preview_recommendation(item, true)
+                .await
+                .expect("overrides");
+            let (_, upper) = spellings(item);
+            for mode in [Introduction, Commercial] {
+                sql::query(
+                    r#"INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End")
+                       VALUES (?1, ?2, ?3, 500)"#,
+                )
+                .bind(&upper)
+                .bind(mode.value())
+                .bind(at)
+                .execute(db.writer())
+                .await
+                .expect("segment");
+            }
+            raw_rows(db, &upper, mark).await;
+        }
+
+        #[tokio::test]
+        async fn a_reset_deletes_by_mode() {
+            use AnalysisMode::{Commercial, Credits, Introduction, Preview, Recap};
+            leaves_the_same_rows(async |db| {
+                let store = FerrofinIntroSkipperStore::new(db.clone());
+                let modes = [Introduction, Credits, Recap, Preview, Commercial];
+                for (item, user) in [(1, false), (2, true), (3, false)] {
+                    for (start, mode) in (0..).step_by(100).zip(modes) {
+                        let start = f64::from(start);
+                        let found = seg(item, mode, start, start + 30.0, user && mode == Credits);
+                        store.update_timestamp(found).await.expect("segment");
+                    }
+                    for mode in modes {
+                        store
+                            .mark_analyzed(mode, &[(Uuid::from_u128(item), Some(9))], "h", "k")
+                            .await
+                            .expect("record");
+                    }
+                }
+                store
+                    .reset_items(
+                        &[Uuid::from_u128(1), Uuid::from_u128(2)],
+                        &[Introduction, Credits, Commercial],
+                        (&[Introduction], &[Commercial]),
+                    )
+                    .await
+                    .expect("reset");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn file_versions_are_numbers() {
+            use AnalysisMode::{Credits, Introduction};
+            leaves_the_same_rows(async |db| {
+                let store = FerrofinIntroSkipperStore::new(db.clone());
+                let [a, b, c] = [1, 2, 0xC].map(Uuid::from_u128);
+                store
+                    .mark_analyzed(
+                        Introduction,
+                        &[(a, Some(i64::MAX)), (b, None), (c, Some(-7)), (b, None)],
+                        "h",
+                        "k",
+                    )
+                    .await
+                    .expect("records");
+                store
+                    .mark_analyzed(Credits, &[(c, None), (a, Some(1)), (a, Some(2))], "h", "k")
+                    .await
+                    .expect("records");
+                store
+                    .backfill_file_versions(&HashMap::from([(b, i64::MIN), (c, 10), (a, 11)]))
+                    .await
+                    .expect("backfill");
+            })
+            .await;
+        }
+
+        /// Ids of one and of two digits, and one that is another item's.
+        #[tokio::test]
+        async fn a_publish_retires_the_deletes_it_read() {
+            leaves_the_same_rows(async |db| {
+                let store = FerrofinIntroSkipperStore::new(db.clone());
+                let item = Uuid::from_u128(0xA);
+                for n in 1..=12 {
+                    let owner = if n == 11 { Uuid::from_u128(0xB) } else { item };
+                    sql::query(
+                        r#"INSERT INTO "FerrofinIntroSkipperProjectionOperations"
+                               ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks")
+                           VALUES (?1, 's', 1, ?2, 100)"#,
+                    )
+                    .bind(owner.to_string())
+                    .bind(n)
+                    .execute(db.writer())
+                    .await
+                    .expect("operation");
+                }
+                store
+                    .complete_projection(item, 1, &[1, 2, 11, 12])
+                    .await
+                    .expect("complete");
+            })
+            .await;
+        }
+
+        /// The marker is written, and written over another value; a season's own
+        /// choice stays.
+        #[tokio::test]
+        async fn the_preview_setting_is_migrated_once() {
+            leaves_the_same_rows(async |db| {
+                let store = FerrofinIntroSkipperStore::new(db.clone());
+                let [chosen, unset, new] = [0xA, 0xB, 0xC].map(Uuid::from_u128);
+                let off = SeasonOverrides {
+                    preview_from_credits_end: Some(false),
+                    ..SeasonOverrides::default()
+                };
+                store
+                    .set_analysis_overrides(chosen, &off)
+                    .await
+                    .expect("override");
+                store
+                    .set_preview_recommendation(unset, true)
+                    .await
+                    .expect("recommendation");
+                for value in [None, Some("2")] {
+                    if let Some(value) = value {
+                        db.meta_set(PREVIEW_SETTING_MIGRATED, value)
+                            .await
+                            .expect("marker");
+                    }
+                    store
+                        .complete_preview_setting_migration(&[chosen, unset, new, new])
+                        .await
+                        .expect("migrate");
+                }
+            })
+            .await;
+        }
     }
 }
