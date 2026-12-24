@@ -66,6 +66,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
@@ -336,16 +337,16 @@ type ProjectionRow = (
     String,
     Option<i64>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     bool,
     Option<String>,
     Option<bool>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     bool,
     bool,
     bool,
-    Option<DateTime<Utc>>,
+    DateTimeText,
 );
 
 /// One episode of the projection after the per-id merge (a Jellyfin database
@@ -672,7 +673,7 @@ impl FerrofinNextUpService {
                 id,
                 parent_index_number: season,
                 index_number: episode,
-                premiere_date: premiere,
+                premiere_date: premiere.into(),
                 airs_before_season_number: before_season,
                 airs_after_season_number: after_season,
                 airs_before_episode_number: before_episode,
@@ -734,6 +735,8 @@ impl FerrofinNextUpService {
             let Ok(id) = Uuid::parse_str(&id) else {
                 continue;
             };
+            let last_played: Option<DateTime<Utc>> = last_played.into();
+            let version_last_played: Option<DateTime<Utc>> = version_last_played.into();
             let user_data = NextUpEpisodeUserData {
                 played: played.unwrap_or(false),
                 playback_position_ticks: ticks.unwrap_or(0),
@@ -766,7 +769,7 @@ impl FerrofinNextUpService {
                     id,
                     season,
                     episode,
-                    premiere,
+                    premiere: premiere.into(),
                     is_real: !is_virtual,
                     last_played: own_date.max(version_last_played.filter(|_| version_played)),
                 },
@@ -920,7 +923,7 @@ type SpecialRow = (
     String,
     Option<i64>,
     Option<i64>,
-    Option<DateTime<Utc>>,
+    DateTimeText,
     Option<String>,
 );
 

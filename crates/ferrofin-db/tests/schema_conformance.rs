@@ -1,10 +1,12 @@
 //! Schema-equality gates.
 //!
 //! 1. A fresh Ferrofin database's Jellyfin-owned schema must be IDENTICAL to a
-//!    real Jellyfin 12.2 database's.
+//!    real Jellyfin 12.2 database's, but for the 14 tables that hold their
+//!    columns in another order or lack `AUTOINCREMENT` ([`OTHER_COLUMN_ORDER`],
+//!    [`NO_AUTOINCREMENT`]).
 //! 2. A database adopted from every supported Jellyfin generation must end on
-//!    exactly the schema a fresh Ferrofin database has — Ferrofin's own
-//!    `FerrofinIX_` indexes included.
+//!    exactly Jellyfin 12.2's tables, and on the indexes a fresh Ferrofin
+//!    database has — Ferrofin's own `FerrofinIX_` ones included.
 //!
 //! The 12.2 fixture (`tests/data/jellyfin-12.2-schema.sql`) is the
 //! `jellyfin-12.0-schema.sql` dump — the owner's real library after one
@@ -14,13 +16,14 @@
 //! with the two indexes 12.2's only schema migration
 //! (`20261002210711_MakeOwnerIdIndexesPartial`) makes partial replaced by the
 //! text a fresh Jellyfin 12.2 install stores. That is the drop-in contract.
-//! These tests are the tripwire for future drift: any schema change that breaks
-//! byte-parity with 12.2 fails here, and the next Jellyfin generation will be
-//! gated on an updated fixture the same way.
+//! These tests are the tripwire for future drift: any schema change that leaves
+//! 12.2's shape fails here, and the next Jellyfin generation will be gated on an
+//! updated fixture the same way.
 //!
 //! Comparison rules:
-//! - tables: names, columns (declared type, notnull, default, pk position),
-//!   and foreign keys (target/from/to/on-delete) must match exactly;
+//! - tables: names, columns (declared type, notnull, default, pk position) and
+//!   their order, `AUTOINCREMENT`, and foreign keys (target/from/to/on-delete)
+//!   must match exactly, but for the two lists;
 //! - Ferrofin-own objects (`Ferrofin*` tables, `_sqlx_migrations`) are additive
 //!   and excluded; Jellyfin's EF bookkeeping exists only on real databases;
 //! - indexes: Jellyfin's named index set must exist verbatim — columns,
@@ -33,13 +36,65 @@ use ferrofin_db::Database;
 use ferrofin_db::database::JELLYFIN_GENERATIONS;
 use sqlx::{Row, SqlitePool};
 
+/// The tables whose columns stand in another order in a database Ferrofin made:
+/// `0001` took them from EF's model snapshot, which lists a table's key columns
+/// first and the others by name, not from a real Jellyfin database. Columns are
+/// used by name everywhere, so these databases stay as they are (owner decision,
+/// 2026-12-24); an adopted database keeps Jellyfin's order, and
+/// `export-jellyfin` writes it.
+const OTHER_COLUMN_ORDER: &[&str] = &[
+    "AccessSchedules",
+    "ActivityLogs",
+    "ApiKeys",
+    "Chapters",
+    "DeviceOptions",
+    "Devices",
+    "ItemDisplayPreferences",
+    "ItemValues",
+    "ItemValuesMap",
+    "KeyframeData",
+    "UserData",
+];
+
+/// The tables whose integer key lacks `AUTOINCREMENT` in a database Ferrofin
+/// made, for the same cause: the model snapshot does not say it. Such a table
+/// gives the id of its deleted newest row out again, where Jellyfin never does.
+/// jellyfin-web keeps none of these ids (native clients were not checked), and
+/// these tables stay as they are too.
+const NO_AUTOINCREMENT: &[&str] = &[
+    "AccessSchedules",
+    "ActivityLogs",
+    "ApiKeys",
+    "CustomItemDisplayPreferences",
+    "DeviceOptions",
+    "Devices",
+    "HomeSection",
+    "ImageInfos",
+    "ItemDisplayPreferences",
+];
+
+/// A column: its name, then (declared type uppercased, notnull, default, pk position).
+type ColumnShape = (String, (String, i64, Option<String>, i64));
+
 /// One table's comparable shape.
 #[derive(Debug, PartialEq, Eq)]
 struct TableShape {
-    /// column name → (declared type uppercased, notnull, default, pk position)
-    columns: BTreeMap<String, (String, i64, Option<String>, i64)>,
+    /// The columns, in the table's order.
+    columns: Vec<ColumnShape>,
+    /// Whether the key is `AUTOINCREMENT`.
+    autoincrement: bool,
     /// (target table, from column, to column, on-delete action)
     foreign_keys: BTreeSet<(String, String, Option<String>, String)>,
+}
+
+impl TableShape {
+    /// The columns by name, whatever their order.
+    fn columns_by_name(&self) -> BTreeMap<&String, &(String, i64, Option<String>, i64)> {
+        self.columns
+            .iter()
+            .map(|(name, column)| (name, column))
+            .collect()
+    }
 }
 
 /// (index name, ordered column list, unique flag, normalised partial `WHERE`)
@@ -60,9 +115,9 @@ fn partial_where(sql: &str) -> Option<String> {
 }
 
 async fn snapshot(pool: &SqlitePool) -> (BTreeMap<String, TableShape>, BTreeSet<IndexShape>) {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-         ORDER BY name",
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT name, sql LIKE '%AUTOINCREMENT%' FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )
     .fetch_all(pool)
     .await
@@ -70,11 +125,11 @@ async fn snapshot(pool: &SqlitePool) -> (BTreeMap<String, TableShape>, BTreeSet<
 
     let mut shapes = BTreeMap::new();
     let mut indexes = BTreeSet::new();
-    for table in tables {
+    for (table, autoincrement) in tables {
         if table.starts_with("__") || table == "_sqlx_migrations" || table.starts_with("Ferrofin") {
             continue;
         }
-        let mut columns = BTreeMap::new();
+        let mut columns = Vec::new();
         for row in sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA table_info(\"{table}\")"
         )))
@@ -82,7 +137,7 @@ async fn snapshot(pool: &SqlitePool) -> (BTreeMap<String, TableShape>, BTreeSet<
         .await
         .expect("table_info")
         {
-            columns.insert(
+            columns.push((
                 row.get::<String, _>("name"),
                 (
                     row.get::<String, _>("type").to_uppercase(),
@@ -90,7 +145,7 @@ async fn snapshot(pool: &SqlitePool) -> (BTreeMap<String, TableShape>, BTreeSet<
                     row.get::<Option<String>, _>("dflt_value"),
                     row.get::<i64, _>("pk"),
                 ),
-            );
+            ));
         }
         let mut foreign_keys = BTreeSet::new();
         for row in sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -145,6 +200,7 @@ async fn snapshot(pool: &SqlitePool) -> (BTreeMap<String, TableShape>, BTreeSet<
             table,
             TableShape {
                 columns,
+                autoincrement,
                 foreign_keys,
             },
         );
@@ -189,17 +245,39 @@ async fn fresh_ferrofin_schema_equals_real_jellyfin_12_2() {
         "Jellyfin-owned table sets differ (missing/extra tables)"
     );
 
+    let mut other_order = Vec::new();
+    let mut no_autoincrement = Vec::new();
     for (name, jf_shape) in &jf_tables {
         let hm_shape = &hm_tables[name];
         assert_eq!(
-            jf_shape.columns, hm_shape.columns,
+            jf_shape.columns_by_name(),
+            hm_shape.columns_by_name(),
             "column shape of `{name}` diverges from 12.2"
         );
+        if jf_shape.columns != hm_shape.columns {
+            other_order.push(name.as_str());
+        }
+        if jf_shape.autoincrement != hm_shape.autoincrement {
+            assert!(
+                jf_shape.autoincrement,
+                "`{name}` is AUTOINCREMENT here only"
+            );
+            no_autoincrement.push(name.as_str());
+        }
         assert_eq!(
             jf_shape.foreign_keys, hm_shape.foreign_keys,
             "foreign keys of `{name}` diverge from 12.2"
         );
     }
+
+    assert_eq!(
+        other_order, OTHER_COLUMN_ORDER,
+        "tables whose column order differs from 12.2's: drop one that no longer does"
+    );
+    assert_eq!(
+        no_autoincrement, NO_AUTOINCREMENT,
+        "tables whose key is not AUTOINCREMENT, as 12.2's is: drop one that now is"
+    );
 
     let missing: Vec<_> = jf_indexes.difference(&hm_indexes).collect();
     assert!(
@@ -297,8 +375,9 @@ fn fresh_install_schema(schema: &str) -> String {
     schema.replace(CUSTOM_PREFS_USER_INDEX, "")
 }
 
-/// Adoption must land every generation on the one schema a fresh database has
-/// — Ferrofin's own `FerrofinIX_` indexes included. A 12.0/12.1 database
+/// Adoption must land every generation on Jellyfin 12.2's tables, column order
+/// and `AUTOINCREMENT` included, and on the indexes a fresh database has —
+/// Ferrofin's own `FerrofinIX_` ones included. A 12.0/12.1 database
 /// baselines `0032`, so the duplicate `FerrofinIX_BaseItems_*` set `0009`/`0014`
 /// created survives there unless `0039` drops it; a 12.2 database baselines
 /// `0040` and must still match the partial `OwnerId` pair a fresh chain builds.
@@ -309,11 +388,18 @@ fn fresh_install_schema(schema: &str) -> String {
 /// truth by `database.rs`'s `adopts_a_fresh_jellyfin_12_x_install`) and no
 /// `IX_CustomItemDisplayPreferences_UserId`, which `0041` restores.
 #[tokio::test]
-async fn adopted_and_fresh_databases_converge_on_one_schema() {
+async fn adopted_databases_have_jellyfins_tables_and_the_fresh_indexes() {
     let fresh = Database::connect_in_memory().await.expect("fresh connect");
     fresh.run_migrations().await.expect("fresh migrate");
-    let fresh_snapshot = snapshot(fresh.sqlite_pool().expect("SQLite")).await;
+    let (_, fresh_indexes) = snapshot(fresh.sqlite_pool().expect("SQLite")).await;
     assert!(!has_sqlite_stat1(fresh.sqlite_pool().expect("SQLite")).await);
+
+    let jellyfin = Database::connect_in_memory().await.expect("jf connect");
+    sqlx::raw_sql(include_str!("data/jellyfin-12.2-schema.sql"))
+        .execute(jellyfin.sqlite_pool().expect("SQLite"))
+        .await
+        .expect("apply fixture schema");
+    let (jellyfin_tables, _) = snapshot(jellyfin.sqlite_pool().expect("SQLite")).await;
 
     // Every generation is checked before failing, so one run names them all.
     let mut divergences = Vec::new();
@@ -369,18 +455,18 @@ async fn adopted_and_fresh_databases_converge_on_one_schema() {
         );
 
         let (tables, indexes) = snapshot(adopted.sqlite_pool().expect("SQLite")).await;
-        if tables != fresh_snapshot.0 {
+        if tables != jellyfin_tables {
             let differing: Vec<_> = tables
                 .keys()
-                .chain(fresh_snapshot.0.keys())
-                .filter(|t| tables.get(*t) != fresh_snapshot.0.get(*t))
+                .chain(jellyfin_tables.keys())
+                .filter(|t| tables.get(*t) != jellyfin_tables.get(*t))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
             divergences.push(format!("{name}: tables differ: {differing:?}"));
         }
-        let only_adopted: Vec<_> = indexes.difference(&fresh_snapshot.1).collect();
-        let only_fresh: Vec<_> = fresh_snapshot.1.difference(&indexes).collect();
+        let only_adopted: Vec<_> = indexes.difference(&fresh_indexes).collect();
+        let only_fresh: Vec<_> = fresh_indexes.difference(&indexes).collect();
         if !only_adopted.is_empty() || !only_fresh.is_empty() {
             divergences.push(format!(
                 "{name}: indexes differ — only on the adopted database: {only_adopted:?}; \
@@ -395,7 +481,7 @@ async fn adopted_and_fresh_databases_converge_on_one_schema() {
     }
     assert!(
         divergences.is_empty(),
-        "adopted schemas diverge from a fresh one:\n{}",
+        "adopted schemas diverge:\n{}",
         divergences.join("\n")
     );
 }

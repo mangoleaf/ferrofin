@@ -1,0 +1,292 @@
+//! PostgreSQL databases for tests, on the server that
+//! `FERROFIN_TEST_DATABASE_URL` names. The server itself never reads that
+//! variable.
+//!
+//! ```text
+//! docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
+//!     -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300 -c fsync=off
+//! FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
+//!     cargo nextest run -p ferrofin-db -E 'binary(/^postgres/) | test(/^postgres::/)'
+//! ```
+//!
+//! Of the URL only the host, the port, the login (written plainly, not
+//! percent-encoded) and the database count. The user has to be a superuser, as
+//! the image's `postgres` is. Each running test holds up to seven connections,
+//! so a run of many tests at once needs the higher `max_connections`. Without
+//! `fsync`, creating a database is quick on a busy disk too.
+//!
+//! With the variable set, [`test_db`](super::test_db) opens a PostgreSQL
+//! database too, so a test that uses it fails until every statement it runs is
+//! ported: hence the filter above.
+//!
+//! A test that is about PostgreSQL asks for [`TestServer::from_env`], returns
+//! early on `None`, and creates what it needs:
+//!
+//! ```ignore
+//! let Some(server) = TestServer::from_env() else { return };
+//! let db = server.migrated().await;
+//! let pools = db.connect().await;
+//! ```
+
+use std::str::FromStr as _;
+
+use ferrofin_model::secret::Secret;
+use sha2::{Digest as _, Sha256};
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions as _};
+
+use crate::Database;
+use crate::postgres::{PostgresPools, PostgresSettings, schema};
+
+/// The variable that names the PostgreSQL server for tests.
+pub const TEST_DATABASE_URL: &str = "FERROFIN_TEST_DATABASE_URL";
+
+/// What the name of every test's own database starts with.
+const TEST_PREFIX: &str = "ferrofin_test_";
+
+/// How many readers a test's database gets.
+const TEST_READERS: u32 = 2;
+
+/// How the template that [`TestServer::migrated`] copies is created: sorting by
+/// a language, as most servers do, so that a missing `COLLATE "C"` fails a test.
+const TEMPLATE_CLAUSE: &str = "TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US'";
+
+/// The PostgreSQL server the tests run on.
+#[derive(Clone)]
+pub struct TestServer {
+    /// Its settings; `name` is the database the URL names, where the others are
+    /// created from.
+    pub settings: PostgresSettings,
+}
+
+/// A database of one test. A later test drops it.
+pub struct TestDatabase {
+    /// How to reach it.
+    pub settings: PostgresSettings,
+    /// Holds the claim that keeps other tests from dropping the database before
+    /// its first connection is open.
+    _claim: PgConnection,
+}
+
+impl TestServer {
+    /// The server [`TEST_DATABASE_URL`] names, `None` (with a line on standard
+    /// error) when it is unset or empty.
+    ///
+    /// # Panics
+    /// When its value is no PostgreSQL URL.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let server = Self::configured();
+        if server.is_none() {
+            eprintln!("skipped: {TEST_DATABASE_URL} is not set");
+        }
+        server
+    }
+
+    /// [`from_env`](Self::from_env) without the line, for what runs on SQLite
+    /// then.
+    pub(super) fn configured() -> Option<Self> {
+        let url = std::env::var(TEST_DATABASE_URL)
+            .ok()
+            .filter(|url| !url.is_empty())?;
+        let options = PgConnectOptions::from_str(&url).expect("a PostgreSQL URL");
+        // As the URL spells it: sqlx has no accessor for it, and one that needs
+        // percent-encoding is not supported here.
+        let password = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.rsplit_once('@'))
+            .and_then(|(login, _)| login.split_once(':'))
+            .map(|(_, password)| Secret::new(password));
+        Some(Self {
+            settings: PostgresSettings {
+                host: options.get_host().to_owned(),
+                port: Some(options.get_port()),
+                user: options.get_username().to_owned(),
+                name: options.get_database().unwrap_or("postgres").to_owned(),
+                password,
+                ssl_mode: None,
+                ssl_root_cert: None,
+            },
+        })
+    }
+
+    /// A connection to the database the URL names.
+    ///
+    /// # Panics
+    /// When the server cannot be reached.
+    pub async fn admin(&self) -> PgConnection {
+        let options = PgConnectOptions::new_without_pgpass()
+            .host(&self.settings.host)
+            .port(self.settings.port.expect("from_env sets it"))
+            .username(&self.settings.user)
+            .database(&self.settings.name);
+        match &self.settings.password {
+            Some(password) => options.password(password.expose()),
+            None => options,
+        }
+        .connect()
+        .await
+        .expect("connect to the test server")
+    }
+
+    /// A new database with the head schema.
+    ///
+    /// # Panics
+    /// When it cannot be created.
+    pub async fn migrated(&self) -> TestDatabase {
+        let template = self.template().await;
+        self.create(&format!("TEMPLATE \"{template}\"")).await
+    }
+
+    /// A new database made by `CREATE DATABASE … <clause>`; an empty clause
+    /// makes an empty one, which sorts by the server's own locale.
+    ///
+    /// # Panics
+    /// When it cannot be created.
+    pub async fn create(&self, clause: &str) -> TestDatabase {
+        let mut admin = self.admin().await;
+        drop_leftovers(&mut admin).await;
+        let name = format!("{TEST_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        lock(&mut admin, &name).await;
+        run(&mut admin, format!("CREATE DATABASE \"{name}\" {clause}")).await;
+        TestDatabase {
+            settings: PostgresSettings {
+                name,
+                ..self.settings.clone()
+            },
+            _claim: admin,
+        }
+    }
+
+    /// The name of the migrated template, made by the first test that needs it.
+    async fn template(&self) -> String {
+        let name = format!("ferrofin_template_{}", schema_fingerprint());
+        let mut admin = self.admin().await;
+        if exists(&mut admin, &name).await {
+            return name;
+        }
+        lock(&mut admin, &name).await;
+        if exists(&mut admin, &name).await {
+            return name;
+        }
+        // Renamed once it is whole: a test that dies half-way leaves no
+        // template that looks finished.
+        let unfinished = format!("{name}_unfinished");
+        run(
+            &mut admin,
+            format!("DROP DATABASE IF EXISTS \"{unfinished}\""),
+        )
+        .await;
+        run(
+            &mut admin,
+            format!("CREATE DATABASE \"{unfinished}\" {TEMPLATE_CLAUSE}"),
+        )
+        .await;
+        let pools = connect(&PostgresSettings {
+            name: unfinished.clone(),
+            ..self.settings.clone()
+        })
+        .await;
+        schema::migrate(&pools.write)
+            .await
+            .expect("migrate the template");
+        pools.close().await;
+        run(
+            &mut admin,
+            format!("ALTER DATABASE \"{unfinished}\" RENAME TO \"{name}\""),
+        )
+        .await;
+        name
+    }
+}
+
+impl TestDatabase {
+    /// Opens the database as the server does.
+    ///
+    /// # Panics
+    /// When it cannot be opened.
+    pub async fn connect(&self) -> PostgresPools {
+        connect(&self.settings).await
+    }
+
+    /// [`connect`](Self::connect), as the handle the managers take. Two of them
+    /// are two servers on one database.
+    ///
+    /// # Panics
+    /// When it cannot be opened.
+    pub async fn open(&self) -> Database {
+        Database::on_postgres(self.connect().await)
+    }
+}
+
+/// What the template is made of, for its name: a changed schema, or an edit of a
+/// migration not released yet, makes a new one.
+fn schema_fingerprint() -> String {
+    let hash = schema::MIGRATOR
+        .iter()
+        .fold(
+            Sha256::new_with_prefix(TEMPLATE_CLAUSE),
+            |hash, migration| hash.chain_update(&migration.checksum),
+        )
+        .finalize();
+    let head = hash[..8].try_into().expect("a SHA-256 has 32 bytes");
+    format!("{:016x}", u64::from_be_bytes(head))
+}
+
+async fn connect(settings: &PostgresSettings) -> PostgresPools {
+    PostgresPools::connect(
+        settings,
+        TEST_READERS,
+        crate::DEFAULT_STATEMENT_CACHE_CAPACITY,
+    )
+    .await
+    .expect("connect to the test database")
+}
+
+/// Drops up to two databases of tests that are over (more than the one a test
+/// adds, so they run out): nobody is connected to them and nobody holds their
+/// claim. One that got a connection meanwhile stays, since
+/// PostgreSQL refuses to drop it.
+async fn drop_leftovers(admin: &mut PgConnection) {
+    let leftovers: Vec<String> = sqlx::query_scalar(
+        "SELECT datname::text FROM pg_database AS d
+         WHERE starts_with(datname, $1)
+           AND CASE WHEN pg_try_advisory_lock(hashtext(datname))
+               THEN NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid = d.oid) END
+         LIMIT 2",
+    )
+    .bind(TEST_PREFIX)
+    .fetch_all(&mut *admin)
+    .await
+    .expect("list the leftover test databases");
+    for name in leftovers {
+        let drop = format!("DROP DATABASE IF EXISTS \"{name}\"");
+        if let Err(error) = sqlx::query(AssertSqlSafe(drop)).execute(&mut *admin).await {
+            eprintln!("left {name} in place: {error}");
+        }
+    }
+}
+
+/// Takes the claim on the database `name`, held until `admin` closes.
+async fn lock(admin: &mut PgConnection, name: &str) {
+    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+        .bind(name)
+        .execute(admin)
+        .await
+        .expect("claim a test database");
+}
+
+async fn exists(admin: &mut PgConnection, name: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        .bind(name)
+        .fetch_one(admin)
+        .await
+        .expect("look for a database")
+}
+
+async fn run(admin: &mut PgConnection, statement: String) {
+    let failed = statement.clone();
+    if let Err(error) = sqlx::query(AssertSqlSafe(statement)).execute(admin).await {
+        panic!("{failed}: {error}");
+    }
+}

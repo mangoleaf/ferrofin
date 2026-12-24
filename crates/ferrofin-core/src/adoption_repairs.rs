@@ -166,7 +166,7 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
         return Ok(0);
     }
     let now = ferrofin_db::store::datetime_to_db(chrono::Utc::now());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut changed = 0;
     for (name, parent) in [("SeriesName", "SeriesId"), ("SeasonName", "SeasonId")] {
         let sql = format!(
@@ -4800,7 +4800,7 @@ async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
             .or_default()
             .push((id, maps));
     }
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut deleted = 0usize;
     for mut members in groups.into_values().filter(|g| g.len() > 1) {
         // Most map rows keeps them; tie → lowest Id (the input is Id-ordered).
