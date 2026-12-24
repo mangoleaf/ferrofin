@@ -1186,7 +1186,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              Configuration, RemoteAccess and User under /Startup) read at most 64 KiB \
              (MAX_ANONYMOUS_BODY_BYTES), where upstream reads 30,000,000 bytes. Owner decision \
              (gl-1488, 2026-12-23).",
-            "Every other route but the uploads, the plugin configuration save and \
+            "Every other Jellyfin route but the uploads, the plugin configuration save and \
              /ClientLog/Document (1,000,000 bytes on both sides) reads at most 2 MiB, axum's \
              default, where upstream reads 30,000,000 bytes (gl-24).",
             "A body past its route's size limit is a 413; upstream's ExceptionMiddleware maps no \

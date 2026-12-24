@@ -42,8 +42,8 @@
 //! * **A body past the route's limit is 413.** Every route reads at most
 //!   axum's 2 MiB default, except the uploads and the administrator's plugin
 //!   configuration save, which read more (`MAX_UPLOAD_BODY_BYTES`, through
-//!   `upload_body_limit`), and Jellyfin's sign-in, password and setup routes,
-//!   which serve a caller who has not signed in and read less
+//!   `upload_body_limit`), and the sign-in, password, setup and Single Sign-On
+//!   routes, which read a body before they know the caller and read less of it
 //!   (`MAX_ANONYMOUS_BODY_BYTES`, through `anonymous_body_limit`). Jellyfin's
 //!   `ExceptionMiddleware` answers Kestrel's "request body too large" with a
 //!   plain-text 500 (it maps no `BadHttpRequestException`); Ferrofin keeps the
@@ -105,13 +105,14 @@ pub(crate) fn upload_body_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)
 }
 
-/// The largest request body, in bytes, that the sign-in, password recovery and
-/// setup wizard routes read, which serve a caller who has not signed in. What a
-/// client sends there (a name and password, a recovery PIN, a Quick Connect
-/// secret, one step of the wizard) is under 1 KiB; with axum's 2 MiB default,
-/// anyone could make the server hold that much and build its tree. Ferrofin's
-/// own number (owner, 2026-12-23), not a setting: Jellyfin reads 30,000,000
-/// bytes on these routes too.
+/// The largest body, in bytes, of a request to the sign-in, password recovery,
+/// setup wizard and Single Sign-On routes, which read it before they know the
+/// caller. With axum's 2 MiB default, anyone could make the server hold that
+/// much and build its tree. A client sends under 1 KiB there (a name and
+/// password, a recovery PIN, a Quick Connect secret, one step of the wizard),
+/// and typically a few KiB for an identity provider's settings. Ferrofin's own
+/// number (owner, 2026-12-23), not a setting: Jellyfin reads 30,000,000 bytes on
+/// those of the routes it has.
 const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
 
 /// The body limit those routes carry in place of axum's 2 MiB default. Layer it
