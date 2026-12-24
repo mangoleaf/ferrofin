@@ -111,7 +111,7 @@ impl SchedulesDirect {
     /// One station's airings over `[start, end]`: port of `GetProgramsAsync`.
     ///
     /// `Ok(None)` is "SD gave no guide data": the metadata daily limit is in
-    /// force, or SD gave no token (see [`SchedulesDirect::get_channels`]).
+    /// force, or SD must not be asked (see [`SchedulesDirect::get_channels`]).
     /// v12.4 answers `[]` there, which its guide refresh then reads as a
     /// station without airings and drains; the caller here keeps the stored
     /// guide instead.
@@ -138,7 +138,7 @@ impl SchedulesDirect {
         }
         let channel_id = normalize_station_id(channel_id);
 
-        let Some(token) = self.get_token(info).await?.filter(|t| !t.is_empty()) else {
+        let Some(token) = self.data_token(info).await? else {
             return Ok(None);
         };
 

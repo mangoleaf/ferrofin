@@ -1473,6 +1473,22 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              code is read as no airings on that day, as v12.4 does; #18048 fails the station \
              or serves the cached copy. Re-check against the release that ships it. Fix path \
              for the cache: gl-2137.",
+            "Schedules Direct is left alone as jellyfin/jellyfin#18048 leaves it, merged after \
+             v12.4 and in no release yet: /status is asked before any guide data, at most \
+             every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
+             many logins (4009) for 24 hours; and too many addresses (4010) until the provider \
+             is saved again. As there, these pauses leave an image alone, which has its own rule \
+             (the images row); 4009 and 4010 also set the day's image limit, which stops it; and \
+             the code of a refused image goes through the same table. v12.4 has no status \
+             check, waits 30 minutes for 3000, sets only the daily limits for 4009 and 4010 (it \
+             logs in again 30 minutes after a login \
+             refused with a 4xx, and at once after one refused inside a 200), takes a 403 with an \
+             unknown code for an expired token, and reads 4100 (a limit on lineup changes) as one \
+             on guide data. Ferrofin alone also waits 30 minutes after a login refused inside a \
+             200 with a code that has no rule of its own, sends one login for callers that \
+             wait for it together, and drops only the token that was rejected, by a request or \
+             in an image's URL, where #18048 drops every token. Re-check against the release \
+             that ships it.",
         ],
     },
     VerifiedSubsystem {
@@ -6362,6 +6378,13 @@ pub const VERIFIED: &[Verified] = &[
          ChannelMappings element once a listed tuner channel's lookup reaches it, and its \
          channel-mapping save always does (a NullReferenceException). Jellyfin bug not \
          ported.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: a \
+         save that validates the login or the lineup fails while Schedules Direct says it is \
+         offline, and fails when Schedules Direct refuses to add the lineup, which v12.4 only \
+         logs. When the status check learns that the account is refused, a save that \
+         validates only the lineup is a 401 that says why; upstream's is a 400 for the \
+         missing token. A save that validates neither asks nothing, as in v12.4; #18048 logs in for \
+         the status check there too.",
             "The 400 (an XMLTV provider with no Path, a Schedules Direct save missing its \
              Username, Password or ListingsId), 401 (Schedules Direct refuses the login) and 404 \
              (an unknown or missing Type, or an XMLTV file that is not there) bodies are \
@@ -6422,6 +6445,9 @@ pub const VERIFIED: &[Verified] = &[
             "The country and postal code are percent-encoded into Schedules Direct's \
          headends query; upstream concatenates them raw, so a value holding `&` or `#` \
          changes the query. Jellyfin bug not ported.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct says it is offline the answer is a 500 that says so, and the \
+         headends are not asked for. #18048 answers a 401 for the rest of that hour.",
             "An XMLTV provider with no Path (only an adopted livetv.xml stores one) is read \
          from a stale cached copy; upstream's GetXml dereferences the null Path before it \
          falls back to one (a NullReferenceException 500). With no copy cached both answer \
@@ -6752,6 +6778,11 @@ pub const VERIFIED: &[Verified] = &[
             "An M3U entry with neither tvg-id nor channel-id is matched to the guide by its \
          display name (or a CUID attribute) as its TunerChannelId; upstream's is null, so its \
          match goes on to the number. Fix path: gl-751.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct must not be asked (no credentials, a refused login or account, an \
+         offline service) the answer is an error, a 500 when it is offline and a 401 that \
+         says why otherwise. #18048 answers a 401 for the rest of the offline hour, and v12.4 \
+         lists no provider channels.",
             "An XMLTV guide declaring an encoding name the WHATWG labels know but .NET's \
          encoding table does not is decoded, where upstream's XmlReader refuses it and the \
          options answer 500. Fix path: gl-939.",
@@ -6790,18 +6821,17 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/live_tv.rs set_channel_mapping (RequireAdmin for \
                RequiresElevation; SetChannelMappingDto::validation, each [Required] member \
                left out, null or blank a 400) → ferrofin-livetv manager.rs set_channel_mapping \
-               (listing_provider_by_id, the channelMappingExists toggle, \
+               (listing_provider_by_id, provider_channels, the channelMappingExists toggle, \
                store_listing_provider as SaveConfiguration, without the XMLTV cache \
                invalidation SaveListingProvider adds, channels_for_listings_provider, \
-               provider_channels, mapping.rs tuner_channel_mapping), then, before the 404 for \
+               mapping.rs tuner_channel_mapping), then, before the 404 for \
                a tuner channel no lineup has, queue_guide_refresh, the DELETE \
                /LiveTv/TunerHosts row's (ListingsManager.SetChannelMapping, \
                CancelIfRunningAndQueue<RefreshGuideScheduledTask>). The tuner list and the \
                match ladder are the ChannelMappingOptions row's, so a mapping keyed \
                hdhr_{GuideNumber} applies since gl-1751, and so is the guide read: a local \
-               XMLTV file or directory that is not there, with no copy cached, is a 404 after \
-               the pair is stored and before the refresh is queued, as upstream's \
-               FileNotFoundException is",
+               XMLTV file or directory that is not there, with no copy cached, is a 404, as \
+               upstream's FileNotFoundException is, and queues no refresh",
         date: "2026-11-26",
         divergences: &[
             "A ProviderId that names no listings provider is a 404 before anything is stored, \
@@ -6812,7 +6842,13 @@ pub const VERIFIED: &[Verified] = &[
             "An M3U entry with neither tvg-id nor channel-id is matched to the guide by its \
          display name (or a CUID attribute) as its TunerChannelId; upstream's is null, so its \
          match goes on to the number. Fix path: gl-751.",
-            "The guide's channels are read, after the pair is stored, with the \
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct must not be asked, the answer is the ChannelMappingOptions row's error. v12.4 \
+         answers the row without a provider channel.",
+            "The guide's channels are read before the pair is stored, so a save that cannot \
+         read them stores nothing. Upstream stores the pair, then fails, and its toggle \
+         removes the pair when the save is tried again. Jellyfin bug not ported.",
+            "The guide's channels are read with the \
          ChannelMappingOptions row's XMLTV differences: encoding names .NET does not know \
          (gl-939) and undeclared namespace prefixes (gl-942) are read where upstream answers \
          500, a <tv> with programmes but no channel followed by something not well-formed is \

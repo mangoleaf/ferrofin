@@ -13,9 +13,11 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The Schedules Direct error codes (`SdErrorCode.cs`, v12.4), as published in
-/// the SD JSON API's error table. 1004, 1010, 2200, 2201, 7020 and 7030 are
-/// not in v12.4: jellyfin/jellyfin#18048 added them, in no release yet.
+/// The Schedules Direct error codes that change what is done next
+/// (`SdErrorCode.cs`), as published in the SD JSON API's error table. 1004,
+/// 1010, 2200, 2201, 7020, 7030 and the meaning of 4100 are not in v12.4:
+/// jellyfin/jellyfin#18048 added them, in no release yet. It lists every
+/// published code to log it by name; the log here has the number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
     /// 1004.
@@ -50,8 +52,8 @@ pub enum SdErrorCode {
     MaxLoginAttempts,
     /// 4010.
     MaxIpAttempts,
-    /// 4100.
-    MaxScheduleRequests,
+    /// 4100: "maximum lineup changes" (v12.4 has it as a schedule limit).
+    MaxLineupChanges,
     /// 5000.
     ImageNotFound,
     /// 5002.
@@ -88,7 +90,7 @@ impl SdErrorCode {
             4008 => Self::AccountInactive,
             4009 => Self::MaxLoginAttempts,
             4010 => Self::MaxIpAttempts,
-            4100 => Self::MaxScheduleRequests,
+            4100 => Self::MaxLineupChanges,
             5000 => Self::ImageNotFound,
             5002 => Self::MaxImageDownloads,
             5003 => Self::MaxImageDownloadsTrial,
@@ -119,7 +121,7 @@ impl SdErrorCode {
             Self::AccountInactive => 4008,
             Self::MaxLoginAttempts => 4009,
             Self::MaxIpAttempts => 4010,
-            Self::MaxScheduleRequests => 4100,
+            Self::MaxLineupChanges => 4100,
             Self::ImageNotFound => 5000,
             Self::MaxImageDownloads => 5002,
             Self::MaxImageDownloadsTrial => 5003,
@@ -162,6 +164,28 @@ pub struct ErrorDto {
     #[serde(deserialize_with = "error_code")]
     pub code: Option<i64>,
     /// `message`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
+}
+
+/// `StatusDto` (jellyfin/jellyfin#18048): the `/status` response.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusDto {
+    /// `systemStatus`.
+    #[serde(rename = "systemStatus", deserialize_with = "list")]
+    pub system_status: Vec<SystemStatusDto>,
+}
+
+/// `SystemStatusDto` (jellyfin/jellyfin#18048): one entry of the service's
+/// state.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SystemStatusDto {
+    /// `status`: `Online` or `Offline`.
+    #[serde(deserialize_with = "lenient_string")]
+    pub status: Option<String>,
+    /// `message`: what SD says about it.
     #[serde(deserialize_with = "error_message")]
     pub message: Option<String>,
 }
@@ -1036,7 +1060,7 @@ mod tests {
             (4008, SdErrorCode::AccountInactive),
             (4009, SdErrorCode::MaxLoginAttempts),
             (4010, SdErrorCode::MaxIpAttempts),
-            (4100, SdErrorCode::MaxScheduleRequests),
+            (4100, SdErrorCode::MaxLineupChanges),
             (5000, SdErrorCode::ImageNotFound),
             (5002, SdErrorCode::MaxImageDownloads),
             (5003, SdErrorCode::MaxImageDownloadsTrial),
