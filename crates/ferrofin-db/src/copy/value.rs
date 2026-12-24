@@ -6,7 +6,8 @@ use sha2::{Digest as _, Sha256};
 use super::tables::Column;
 use crate::sql::{BindKind, BindValue};
 
-/// One row, a value for each of its table's columns.
+/// One row, a value for each of its table's columns. A guide airing on its way to
+/// PostgreSQL has its two clean values after them.
 pub(crate) type Row = Vec<BindValue<'static>>;
 
 /// `value` as `column` stores it, or why neither database can hold it there.

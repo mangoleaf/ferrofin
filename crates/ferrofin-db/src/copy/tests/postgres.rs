@@ -430,6 +430,43 @@ async fn a_round_trip_gives_back_every_row(
     );
 }
 
+/// The guide's clean titles and genres, which only PostgreSQL has, are computed on
+/// the way there and left out on the way back.
+#[tokio::test]
+async fn the_guides_clean_columns_are_computed() {
+    let Some((_server, dir, tables, target)) = setup().await else {
+        return;
+    };
+    let source = native(dir.path(), &tables).await;
+    alter(
+        &source,
+        r#"UPDATE "FerrofinLiveTvPrograms" SET "Title" = 'Élan: Vital',
+             "Genres" = CASE WHEN rowid % 2 = 0 THEN '["Sci-Fi","Émission"]' END"#,
+    )
+    .await;
+    sqlite_to_postgres(&source, &target.settings, BUILD)
+        .await
+        .expect("to PostgreSQL");
+    let clean = r#"SELECT COUNT(*) FROM "FerrofinLiveTvPrograms"
+                   WHERE "CleanTitle" = 'elan vital' AND "CleanGenres" "#;
+    let with_genres = format!(r#"{clean} = '["sci fi","emission"]'"#);
+    let without = format!("{clean} IS NULL");
+    let counts = [
+        number(&target.settings, &with_genres).await,
+        number(&target.settings, &without).await,
+    ];
+    assert_eq!(counts, [3, 4], "of {ROWS} rows");
+
+    let returned = dir.path().join("returned.db");
+    postgres_to_sqlite(&target.settings, &returned, BUILD)
+        .await
+        .expect("to SQLite");
+    assert_eq!(
+        differences(&source, &returned, &tables).await,
+        Vec::<String>::new()
+    );
+}
+
 /// New rows continue after the copied ones on both databases, past a counter
 /// that is ahead of its rows too.
 #[tokio::test]
