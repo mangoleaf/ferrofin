@@ -7468,8 +7468,9 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
         upstream_method: "GetSeriesTimer",
         ferrofin: "handlers/live_tv.rs get_series_timer (RequiredRouteString: a blank timerId \
-               is a 400; LiveTvManager.GetSeriesTimer: GetSeriesTimers with a default query, \
-               then the first whose Id equals timerId ignoring case; none is a 404) → \
+               is a 400; find_series_timer, LiveTvManager.GetSeriesTimer: GetSeriesTimers \
+               with a default query, then the first whose Id equals timerId ignoring case; \
+               none is a 404) → \
                ferrofin-livetv manager.rs get_series_timers (as GET /LiveTv/SeriesTimers: \
                series_timer_rows, build_series_timer_dto with ProgramId derived from the \
                stored listing id (as stored without one), and fill_images)",

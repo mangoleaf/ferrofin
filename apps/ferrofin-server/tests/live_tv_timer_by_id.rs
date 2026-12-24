@@ -788,3 +788,42 @@ async fn a_series_timer_pushes_each_timer_it_adds_and_cancels() {
     .map(|(message_type, data)| (message_type.to_owned(), data));
     assert_eq!(pushed, expected);
 }
+
+/// A new timer takes the defaults' priority, not the posted one
+/// (`LiveTvManager.CreateTimer`).
+#[tokio::test]
+async fn a_new_timer_takes_the_default_priority() {
+    let f = fixture().await;
+    let id = f.create(json!({ "Name": "urgent", "Priority": 5 })).await;
+    let timer = f.get(&format!("/LiveTv/Timers/{id}")).await;
+    assert_eq!(timer["Priority"], 0);
+}
+
+/// `LiveTvManager.CancelSeriesTimer` finds the series timer through
+/// `GetSeriesTimer`, which ignores the id's case.
+#[tokio::test]
+async fn a_series_timer_is_cancelled_whatever_the_case_of_its_id() {
+    let f = fixture().await;
+    let (_, program) = f.guide().await;
+    let defaults = f
+        .get(&format!("/LiveTv/Timers/Defaults?programId={program}"))
+        .await;
+    let (status, body) = f.call("POST", "/LiveTv/SeriesTimers", Some(defaults)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let listed = f.get("/LiveTv/SeriesTimers").await;
+    let id = listed["Items"][0]["Id"].as_str().expect("an id");
+    let upper = id.to_ascii_uppercase();
+    assert_ne!(upper, id, "the id has letters to fold");
+    let timers = f.get("/LiveTv/Timers").await["Items"].clone();
+    assert_eq!(timers.as_array().map(Vec::len), Some(1), "{timers}");
+
+    let uri = format!("/LiveTv/SeriesTimers/{upper}");
+    let (status, body) = f.call("DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(f.get("/LiveTv/SeriesTimers").await["Items"], json!([]));
+    assert_eq!(f.get("/LiveTv/Timers").await["Items"], json!([]));
+
+    let (status, body) = f.call("DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(&upper), "the 404 names the id: {body}");
+}

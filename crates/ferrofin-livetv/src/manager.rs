@@ -4862,6 +4862,9 @@ impl LiveTvManager for FerrofinLiveTvManager {
         timer.base.server_id = Some(self.server_id.clone());
         // `ExternalChannelId = info.ChannelId` (LiveTvDtoService.cs:69).
         timer.base.external_channel_id = self.channel_external_id(timer.base.channel_id).await?;
+        // "Set priority from default values" (`LiveTvManager.CreateTimer`): the
+        // posted one is dropped, as in `create_series_timer`.
+        timer.base.priority = self.get_new_timer_defaults(None).await?.base.priority;
         // `info.IsManual = true` (DefaultLiveTvService.cs:255).
         let id = self.persist_manual_timer(&timer).await?;
         self.arm_timer(&timer);

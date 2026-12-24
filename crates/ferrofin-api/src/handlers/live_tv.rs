@@ -1911,16 +1911,13 @@ async fn get_series_timers(
     }
 }
 
-/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
-///
 /// Port of `LiveTvManager.GetSeriesTimer`: the first series timer
 /// `GetSeriesTimers` lists whose id equals `timer_id` ignoring case.
-async fn get_series_timer(
-    State(state): State<AppState>,
-    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
-    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
-) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
-    live_tv(&state)?
+async fn find_series_timer(
+    manager: &dyn ferrofin_traits::stubs::LiveTvManager,
+    timer_id: &str,
+) -> Result<Option<SeriesTimerInfoDto>, ApiError> {
+    Ok(manager
         .get_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
         .await?
         .into_iter()
@@ -1929,8 +1926,18 @@ async fn get_series_timer(
                 .base
                 .id
                 .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(&timer_id))
-        })
+                .is_some_and(|id| id.eq_ignore_ascii_case(timer_id))
+        }))
+}
+
+/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
+async fn get_series_timer(
+    State(state): State<AppState>,
+    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
+) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
+    find_series_timer(live_tv(&state)?.as_ref(), &timer_id)
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound("series timer".into()))
 }
@@ -1958,13 +1965,22 @@ async fn update_series_timer(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer.
+/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer (`404` if
+/// absent, as `LiveTvManager.CancelSeriesTimer`).
 async fn cancel_series_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    live_tv(&state)?.cancel_series_timer(&timer_id).await?;
+    let manager = live_tv(&state)?;
+    let Some(timer) = find_series_timer(manager.as_ref(), &timer_id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "SeriesTimer with Id {timer_id} not found"
+        )));
+    };
+    manager
+        .cancel_series_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
