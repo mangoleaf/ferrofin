@@ -3517,6 +3517,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              episode_run_time is empty as no runtime; upstream stores 0 for both, which \
              keeps a later provider (OMDb, TheTVDB) from filling them. Jellyfin bug not \
              ported.",
+            "Under es-419 with no metadata country set, the scan asks for the image languages \
+             es,null,en (GetImageLanguagesParam of jellyfin/jellyfin#18072, merged after \
+             v12.4 and in no release yet); v12.4 asks for es-419,null,en, where es-419 matches \
+             no image.",
         ],
     },
     VerifiedSubsystem {
@@ -4526,6 +4530,12 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      parts (fil, zh-Hans-CN, set through the API) an image whose code is the tag's first two \
      letters is labelled with the tag and ranked first; v12.4 has no such step. Fix path: \
      gl-1716.",
+    "Under es-419 a Spanish TheMovieDb image of any country but Spain, and under de-CH, \
+     fr-CH or it-CH one in that language of any other country, is labelled with the preferred \
+     language, so it is listed first, and a refresh or a scan takes it (IsRequestedRegion of \
+     jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
+     with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
+     set, and takes the English one.",
     "TheAudioDB's artist artwork needs the artist's MusicBrainz id, where \
      AudioDbArtistImageProvider falls back to its TheAudioDB id (artist.php). Fix path: \
      gl-497.",
