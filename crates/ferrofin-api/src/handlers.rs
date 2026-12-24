@@ -2187,7 +2187,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    redirect; destination.rs ImageDestinations), provider_manager.rs \
                    cached_remote_image, and the scan's downloads of a credited person's \
                    profile photo (the credit's URL from TheMovieDb, TheTVDB, or an NFO \
-                   actor's <thumb> through library_scan.rs person_to_entity) and a studio's \
+                   actor's <thumb> through library_scan.rs person_to_entity; a local file an \
+                   NFO actor's <thumb> names is stored where it is, enrich_people) and a studio's \
                    thumb (ferrofin-core library_scan.rs \
                    download_image and studio_thumb, named from the resolved type through \
                    tmdb.rs TmdbClient::download and studios.rs StudiosClient::download; \
@@ -2195,14 +2196,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    image_save.rs ImageFileSaver through finish_artwork, which puts a person's \
                    or a studio's new art beside its own folder while that is in the server's \
                    own directories, and otherwise follows the library's opt-in; rows stored \
-                   before keep their art-folder files), and the scan's save of the artwork an \
-                   NFO names by URL, an item's <thumb> and <fanart><thumb> \
-                   (library_scan.rs fetch_local_nfo's LocalNfo.remote_images, saved by \
-                   save_nfo_images in collect_artwork before the image providers run, for each \
+                   before keep their art-folder files), and the artwork an \
+                   NFO names, an item's <thumb> and <fanart><thumb>, an album's and an \
+                   artist's included (library_scan.rs fetch_local_nfo's LocalNfo.artwork, taken \
+                   in collect_artwork before the image providers run): by URL, saved by \
+                   save_nfo_images for each \
                    type the item has no image of, whatever the library's image fetchers and \
-                   per-type limits, as upstream; downloaded through tmdb.rs \
+                   per-type limits, as upstream (downloaded through tmdb.rs \
                    TmdbClient::download, written by artwork.rs write_acquired_image and \
-                   published by finish_artwork's image saver), \
+                   published by finish_artwork's image saver; music.rs music_images leaves the \
+                   types saved for an album or an artist alone); and by local file, artwork.rs \
+                   merge_nfo_files (MergeImages, over local_images/merge.rs \
+                   merge_local_images), kept on later scans by keep_stored_images while the \
+                   file is there (ValidateImages), \
                    and where every image the server keeps is saved: the item's \
                    GetInternalMetadataPath, {metadata}/library/{idN[..2]}/{idN}, under \
                    GetStandardSavePath's name for a save that is not local (ferrofin-db \
@@ -2251,7 +2257,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (UpdateToRepositoryAsync), Jellyfin.Api/Controllers/ItemUpdateController.cs \
                    (UpdateItem and its cascades' UpdateToRepositoryAsync(MetadataEdit)) and \
                    src/Jellyfin.Drawing/ImageProcessor.cs (GetImageBlurHash)",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A remote image row is not downloaded into a local file when its item is saved \
              (UpdateImagesAsync's ConvertImageToLocal): it stays a URL, downloaded when it is \
@@ -2321,18 +2327,31 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              Primary, which ConvertImageToLocal removes after a 404, a 403 or a non-image, so \
              the next crediting save asks again, and keeps after any other HTTP or I/O \
              failure, so no later credit asks.",
-            "An NFO actor's <thumb> that names a local file (the path an NFO saver writes, \
-             Kodi's .actors folder) is not the credit's photo: person_to_entity keeps only an \
-             http(s) URL, so a remote provider's photo URL for the same credit fills it \
-             (merge_people) and is downloaded, and with none the person gets no photo. \
-             Upstream's MergePeople keeps the path over the remote URL and \
-             SavePeopleMetadataAsync stores it as the Primary's path. Fix path: gl-1818, \
-             which first needs the owner's decision on which files an NFO may name.",
-            "An item's NFO <thumb> that names a local file is not read, where FetchThumbNode \
-             resolves any existing file (IDirectoryService.GetFile) and RefreshWithProviders \
-             sets it with MergeImages; an album's or an artist's NFO artwork URLs are not \
-             saved, where the same loop saves every kind's. Fix path for both: gl-1818; the \
-             local file first needs the owner's decision on which files an NFO may name.",
+            "An NFO names as artwork only an existing file whose extension is in \
+             BaseItem.SupportedImageExtensions, and for a symbolic link the file it ends at too \
+             (owner decision 2026-12-23, gl-1818): local_images/directory_service.rs \
+             nfo_image_file, asked where the parser resolves an item's <thumb>, by \
+             person_to_entity for an actor's, and by enrich_people again before a person's \
+             Primary is stored. Upstream's FetchThumbNode takes any existing file and \
+             SavePeopleMetadataAsync any text, and GET /Items/{itemId}/Images/{imageType}, which \
+             asks for no sign-in, then serves it. A path refused for an actor leaves the credit to \
+             a remote provider's photo URL (merge_people), where upstream's MergePeople keeps the \
+             path.",
+            "A save beside the item, and \"Replace all metadata\" with \"Replace existing images\", \
+             delete the image they replace only in the item's own metadata folder or where its art \
+             is saved or found beside it (image_save.rs deletable, BesideArt and policy.rs \
+             in_art_folder; for a library its own folder, not its media locations, where one of \
+             its images can be found too), so a file an NFO named elsewhere stays. For an item \
+             whose art is saved beside it, upstream's SaveImage and RemoveImages delete it \
+             wherever it is.",
+            "A person's photo outside the metadata directory whose file is gone (an NFO named it) is \
+             dropped by the next refresh of an item that credits them with another photo, before \
+             that one is fetched (library_scan.rs people_with_primary). SavePeopleMetadataAsync \
+             sees the row and leaves it broken until the person's own refresh validates their \
+             images, which also drops it here when no credit has another photo.",
+            "The artwork an artist.nfo names is not saved for an artist known only by name, whose \
+             NFO music.rs music_fold_start reads for its metadata alone, and only when a remote \
+             provider runs. Fix path: gl-2264.",
             "Under \"Replace existing images\", an NFO's fanart saved as a Backdrop is kept and \
              the item's earlier downloaded backdrops are replaced, as for any replaced type, \
              while the image providers only fill the backdrops the limit has left. Upstream \
@@ -3585,6 +3604,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              a full metadata refresh keeps a downloaded Primary where upstream keeps the \
              copy, and Replace all images keeps the copy where upstream keeps the \
              download. Fix path: gl-1909.",
+            "A child whose Primary names a file that is gone is no source for the copy, where \
+             CreateSingleImage's File.Copy throws and the provider fails again on every refresh \
+             (gl-1818). Neither draws an image.",
         ],
     },
     VerifiedSubsystem {

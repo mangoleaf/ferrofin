@@ -68,6 +68,32 @@ pub(super) fn art_folder(
     }
 }
 
+/// Whether `file` lies where the item's art is saved or found beside it: in
+/// its [`art_folder`] or its own folder, or in a folder of art there. Any other
+/// folder below holds other media: a movie that lies in its library's root
+/// has the folders of every other movie below its own.
+pub(super) fn in_art_folder(
+    item: &BaseItemEntity,
+    series: Option<&BaseItemEntity>,
+    file: &Path,
+) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    // `metadata` is an episode's (`EpisodeLocalImageProvider`).
+    let folder = parent.parent().filter(|_| {
+        parent.file_name().is_some_and(|name| {
+            ["extrafanart", "extrathumbs", "metadata"]
+                .iter()
+                .any(|art| name.eq_ignore_ascii_case(art))
+        })
+    });
+    [art_folder(item, series), containing_folder(item)]
+        .into_iter()
+        .flatten()
+        .any(|art| parent == art || folder == Some(art.as_path()))
+}
+
 fn season_filename(item: &BaseItemEntity, name: &str, extension: &str) -> Option<String> {
     let season = item.index_number?;
     let marker = if season == 0 {

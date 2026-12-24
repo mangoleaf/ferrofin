@@ -973,3 +973,66 @@ fn an_items_own_folders_put_jellyfins_layout_first() {
         ]
     );
 }
+
+/// gl-1818 (owner decision 2026-12-23): an NFO may name an existing file with
+/// an image extension, nothing else, whichever way the path is spelled.
+#[rstest::rstest]
+#[case::image("{dir}/art.jpg", true)]
+#[case::upper_case("{dir}/UPPER.JPG", true)]
+#[case::link_to_an_image("{dir}/link-to-image.jpg", true)]
+#[case::image_through_a_folder_above("{dir}/sub.jpg/.././/art.jpg", true)]
+#[case::passwd("/etc/passwd", false)]
+#[case::database("{dir}/ferrofin.db", false)]
+#[case::configuration("{dir}/config.toml", false)]
+#[case::directory("{dir}/sub.jpg", false)]
+#[case::missing("{dir}/missing.jpg", false)]
+#[case::no_extension("{dir}/art", false)]
+#[case::extension_only("{dir}/.jpg", false)]
+#[case::something_after_the_extension("{dir}/art.jpg.db", false)]
+#[case::no_image_through_a_folder_above("{dir}/sub.jpg/../../../../../../etc/passwd", false)]
+#[case::path_after_an_image("{dir}/art.jpg/../ferrofin.db", false)]
+#[case::query_after_the_extension("{dir}/ferrofin.db?art.jpg", false)]
+#[case::link_to_no_image("{dir}/link.jpg", false)]
+#[case::link_to_a_link_to_no_image("{dir}/link2.jpg", false)]
+#[case::broken_link("{dir}/broken.jpg", false)]
+#[case::link_to_a_directory("{dir}/link-to-directory.jpg", false)]
+#[case::percent_encoded("{dir}/art%2Ejpg", false)]
+#[case::file_uri("file://{dir}/art.jpg", false)]
+#[case::file_uri_of_no_image("file:///etc/passwd", false)]
+#[case::file_uri_percent_encoded("file://{dir}/ferrofin%2Edb", false)]
+#[case::file_uri_encoded_separator("file://{dir}%2Fart.jpg", false)]
+#[case::relative("art.jpg", false)]
+#[case::blank("", false)]
+#[cfg(unix)]
+fn an_nfo_names_only_an_existing_image_file(#[case] path: &str, #[case] taken: bool) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().canonicalize().expect("dir");
+    for name in [
+        "art.jpg",
+        "UPPER.JPG",
+        ".jpg",
+        "art",
+        "art.jpg.db",
+        "ferrofin.db",
+        "config.toml",
+    ] {
+        std::fs::write(dir.join(name), b"x").expect("file");
+    }
+    std::fs::create_dir(dir.join("sub.jpg")).expect("directory");
+    for (target, link) in [
+        ("art.jpg", "link-to-image.jpg"),
+        ("ferrofin.db", "link.jpg"),
+        ("link.jpg", "link2.jpg"),
+        ("nowhere.jpg", "broken.jpg"),
+        ("sub.jpg", "link-to-directory.jpg"),
+    ] {
+        std::os::unix::fs::symlink(dir.join(target), dir.join(link)).expect("link");
+    }
+    let path = path.replace("{dir}", &dir.to_string_lossy());
+
+    let found = super::nfo_image_file(&path);
+
+    assert_eq!(found.is_some(), taken, "{path}");
+    let resolved = path.replace("sub.jpg/.././/", "");
+    assert!(found.is_none_or(|file| file.full_name == resolved && !file.is_directory));
+}
