@@ -7567,9 +7567,9 @@ impl FerrofinLiveTvManager {
     /// recording has started, its oldest finished recordings past the series
     /// timer's `KeepUpTo` are deleted, the one starting counted among those
     /// kept (`Skip(KeepUpTo - 1)`); then the oldest files in the series'
-    /// folder past it. A file being recorded is never one of them; the
-    /// library's delete of a non-episode video that is not in a mixed folder
-    /// still removes that folder, as upstream's `Video.GetDeletePaths` does.
+    /// folder past it. A file being recorded is never one of them, and the
+    /// library's delete of a video leaves its folder while a capture is
+    /// written there.
     async fn enforce_keep_up_to(
         &self,
         series_timer_id: Option<&str>,

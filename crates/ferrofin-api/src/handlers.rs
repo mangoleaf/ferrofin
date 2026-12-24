@@ -1663,8 +1663,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A file being recorded is never selected; upstream's pass over the series \
              folder selects any library item past the limit, so another capture of the \
              series still running can be one. The library's delete of a non-episode \
-             video that is not in a mixed folder still removes that folder, capture included, \
-             as upstream's Video.GetDeletePaths does.",
+             video that is not in a mixed folder leaves that folder, and takes the video's own \
+             file and sidecars, while a capture is written in or below it; upstream's \
+             Video.GetDeletePaths removes the folder, capture included. Accepted divergence \
+             (owner decision 2026-12-23, gl-1693).",
             "Where the library refuses a delete (a protected folder, or a library this \
              version has not fully scanned yet), the recording and its timer stay and the \
              error is logged; upstream's DeleteItem has no such refusal.",
@@ -4725,7 +4727,8 @@ macro_rules! item_delete_tail {
          the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
          delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
-         delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
+         delete_paths (GetDeletePaths with Video's and Episode's overrides; recording_beside \
+         spares LiveTvManager::paths_being_recorded) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
          500 with every row kept), the extracted data (DeleteExternalItemFiles), the rows with \
          everything under the item, then ItemRemoved through library_changed_notifier.rs \
@@ -4762,6 +4765,13 @@ const ITEM_DELETE_UNSCANNED_DIVERGENCE: &str = "A delete of an item with a file 
      Upstream has no such state and deletes. A safeguard kept so a row an older Ferrofin stored \
      (1.3.x's album at a music library's root) cannot take the library's folder with it \
      (docs/UPGRADING.md).";
+/// A recording in progress is not deleted with the video beside it.
+const ITEM_DELETE_RECORDING_DIVERGENCE: &str = "While Live TV records in or below the folder of a \
+     video not counted as in a mixed folder, deleting that video (Keep up to's delete included) takes \
+     its own file and the sidecars named after it; its other files stay. Upstream removes the \
+     whole folder, the recording in progress with it. Accepted divergence (owner decision \
+     2026-12-23, gl-1693). Deleting a series or a season still takes everything in it, as \
+     upstream.";
 /// The kind backstop for structural items, which only an API key reaches.
 const ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE: &str = "An API key's delete of the user root, the \
      aggregate root, a library's collection folder, a view or the playlists folder answers 401 \
@@ -11708,6 +11718,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
+            ITEM_DELETE_RECORDING_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
@@ -11742,6 +11753,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
+            ITEM_DELETE_RECORDING_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             ITEM_DELETE_VERSION_SAVE_DIVERGENCE,

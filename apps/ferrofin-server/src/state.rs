@@ -2041,7 +2041,7 @@ pub async fn build_app_state(
             ),
         )
         .with_config(Arc::clone(&config_trait))
-        .with_recording_paths(recording_paths),
+        .with_recording_paths(Arc::clone(&recording_paths)),
     );
     scanner = scanner
         .with_events(Arc::clone(&event_manager))
@@ -2085,6 +2085,8 @@ pub async fn build_app_state(
         .with_chapters(Arc::clone(&chapter_repository))
         // A merge re-points playlist and collection entries to the primary.
         .with_linked_children(Arc::clone(&linked_children_service))
+        // A delete spares the file Live TV is writing.
+        .with_recording_paths(recording_paths)
         // `Items/Root` creates the root on first use; `/Years/{year}` creates
         // the year on first use — both as Jellyfin does.
         .with_user_root(user_root_store)
