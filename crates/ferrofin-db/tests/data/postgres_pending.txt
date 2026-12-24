@@ -27,8 +27,6 @@
   UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
 
 # crates/ferrofin-core/src/item_persistence_service.rs
-- INSERT OR REPLACE
-  INSERT OR REPLACE INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
 - SQLite's own table sqlite_sequence
   SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
 - SQLite's own table sqlite_master
