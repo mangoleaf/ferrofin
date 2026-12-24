@@ -10145,7 +10145,10 @@ pub const VERIFIED: &[Verified] = &[
                library_manager/item_refresh.rs identify_target: an item with a path \
                through run_refresh_scan of scan_target in the scan queue's priority lane \
                (RefreshItem: the item, then ValidateChildren with the same options, so a \
-               folder's children refresh under the chosen result too; nothing is refused: \
+               folder's children refresh under the chosen result too; a scan running then \
+               leaves the folder to it, library_scan.rs hand_over, or, while it still lists \
+               the libraries, lists the folder's library again, plan_libraries, as \
+               upstream's validation lists each folder when it comes to it; nothing is refused: \
                an item whose path no library location covers is planned outside every \
                library, library_scan.rs libraries_outside and outside_library, under the \
                folder below the AggregateFolder its parents lead to, which \
@@ -10164,12 +10167,10 @@ pub const VERIFIED: &[Verified] = &[
                down answers 503.",
         date: "2026-11-27",
         divergences: &[
-            "A folder's refresh served while a running scan still lists the libraries, or \
-         inside a scan that is not a plain library validation, leaves that scan's older \
-         listing of the folder in force (as the scheduled series refresh does in any scan), \
-         so a file deleted in between is stored again, and a new season with no folder \
-         refreshed right before the scan's removal pass is removed again, until \
-         the next scan; upstream lists and saves one folder at a time. Fix path: gl-2267.",
+            "A folder's Identify that does not replace the images or regenerate the trickplay \
+         tiles, served inside a scan that does once that scan has listed the libraries, \
+         leaves the scan's older listing of the folder in force, so a file deleted in \
+         between is stored again until the next scan; upstream lists and saves one folder at a time. Fix path: gl-2294.",
             "A media file with no TopParentId refreshes through the provider manager, \
          without the probe and local readers upstream's metadata service runs, and an \
          item outside every library location is not refreshed when its stored parents \
