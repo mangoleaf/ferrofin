@@ -5,6 +5,8 @@
 
 use crate::Database;
 
+pub mod postgres;
+
 /// Opens a fresh in-memory database with the head schema applied.
 ///
 /// # Panics
