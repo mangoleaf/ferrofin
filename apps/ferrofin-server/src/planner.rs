@@ -2571,15 +2571,20 @@ impl FerrofinStreamStatePlanner {
                 {
                     push_split(&mut args, trim);
                 }
-                if playlist_path
+                // Upstream fragments only an `.mp4`, so its `.mov` (what a
+                // stream of an MP4 file is when the request names no container
+                // and no codec) ends with its index and cannot be played while
+                // it is written.
+                if let Some(format) = playlist_path
                     .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+                    .and_then(std::ffi::OsStr::to_str)
+                    .filter(|extension| ["mp4", "mov"].contains(extension))
                     && state.base_request.context
                         == ferrofin_model::dlna::EncodingContext::Streaming
                 {
                     push_split(
                         &mut args,
-                        "-f mp4 -movflags frag_keyframe+empty_moov+delay_moov",
+                        &format!("-f {format} -movflags frag_keyframe+empty_moov+delay_moov"),
                     );
                 }
             }
@@ -10915,15 +10920,18 @@ mod tests {
 
     /// `GetOutputFileExtension`'s last fallback: a stream naming no container
     /// and no codec is written in the first of its source's probed containers.
+    /// The QuickTime one an MP4 file gets is fragmented, so it plays while it
+    /// is written, as the `.mp4` a request names is.
     #[rstest::rstest]
-    #[case::mp4("mov,mp4,m4a,3gp,3g2,mj2", "mov")]
-    #[case::webm_codecs("mkv,webm", "mkv")]
-    #[case::m2ts("ts", "ts")]
-    #[case::unprobed("MKV", "mkv")]
+    #[case::mp4("mov,mp4,m4a,3gp,3g2,mj2", "mov", true)]
+    #[case::webm_codecs("mkv,webm", "mkv", false)]
+    #[case::m2ts("ts", "ts", false)]
+    #[case::unprobed("MKV", "mkv", false)]
     #[tokio::test]
     async fn a_stream_naming_no_container_is_written_in_its_sources(
         #[case] probed: &str,
         #[case] extension: &str,
+        #[case] fragmented: bool,
     ) {
         let root = tempfile::tempdir().unwrap();
         let mut movie = source("abc", vec![video_stream("h264"), audio_stream("aac")]);
@@ -10935,6 +10943,18 @@ mod tests {
             .unwrap();
         assert_eq!(plan.playlist_path.extension().unwrap(), extension);
         assert_eq!(plan.state.input_container.as_deref(), Some(probed));
+        assert_eq!(
+            plan.arguments.windows(4).any(|args| args
+                == [
+                    "-f",
+                    extension,
+                    "-movflags",
+                    "frag_keyframe+empty_moov+delay_moov"
+                ]),
+            fragmented,
+            "{:?}",
+            plan.arguments
+        );
     }
 
     #[tokio::test]

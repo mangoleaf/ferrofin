@@ -2819,7 +2819,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    files: MP4, M4V, MOV, Matroska, WebM, MPEG-TS, M2TS, Ogg, a Matroska file \
                    named .mp4, a file no probe can read, M4A, MP3, Opus and WMA",
         date: "2026-12-23",
-        divergences: &[],
+        divergences: &[
+            "A progressive video stream written as QuickTime, what an MP4 file gets when the \
+             request names no container and no codec, is fragmented as an .mp4 one is. \
+             Upstream's GetProgressiveVideoFullCommandLine passes -movflags for .mp4 alone, so \
+             that .mov ends with its index and cannot be played while it is written. Jellyfin \
+             bug not ported.",
+        ],
     },
     VerifiedSubsystem {
         key: "stream-parameter-patterns",
