@@ -9896,8 +9896,10 @@ pub const VERIFIED: &[Verified] = &[
          Image Location hand their per-item work no token, and Optimize database checks only \
          before its first statement (gl-2006). The guide refresh writes a tuner's channels, \
          and a listings provider's airings, as one write each and checks before it, where \
-         upstream checks before each channel (gl-2006). The extensions' and WASM bodies \
-         check none (gl-2005). Fix path: gl-2005 and gl-2006; the value is a candidate \
+         upstream checks before each channel (gl-2006). The compiled-in extensions check \
+         where their plugins do (gl-2005): LDAP-Auth's profile image task nowhere, so its \
+         run is cut off after the wait where upstream's goes on to its end and is recorded \
+         Completed. Fix path: gl-2006, after which the wait can go; the value is a candidate \
          setting (gl-1710).",
             "Optimize database records a run stopped before its optimisation Cancelled; \
          upstream's catch (Exception) around RunScheduledOptimisation swallows the \
@@ -10003,7 +10005,8 @@ pub const VERIFIED: &[Verified] = &[
          Cancelling until \
          ValidateMediaLibraryInternal returns, however long. The scan queue still starts the \
          new scan after the stopping one. Fix path: the wait goes once every task body \
-         stops on its own (gl-2005, gl-2006); its value is a candidate setting (gl-1710).",
+         whose upstream passes its token to its work does so too (gl-2006); its value is a \
+         candidate setting (gl-1710).",
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
          error shape, not upstream's. Fix path: gl-666.",
         ],
