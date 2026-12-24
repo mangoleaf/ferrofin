@@ -40,8 +40,10 @@ use sqlx::{
 pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
 mod query_builder;
+mod render;
 
 pub use query_builder::{QueryBuilder, Separated};
+pub use render::{RenderError, render};
 
 /// A database a statement can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
