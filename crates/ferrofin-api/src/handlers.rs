@@ -6834,6 +6834,7 @@ pub const VERIFIED: &[Verified] = &[
          one, not even over a file already there; upstream's IsSaverEnabledForItem rewrites an \
          existing .nfo on a MetadataEdit, and Playlist.IsSaveLocalMetadataEnabled always \
          writes playlist.xml (owner decisions 2026-10-17 and 2026-11-19).",
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             BOX_SET_SAVE_LOCAL_DIVERGENCE,
             "The display-order refresh is queued as POST /Items/{itemId}/Refresh queues a \
          series' refresh, so that row's two differences apply to it: a series whose path no \
@@ -7864,6 +7865,7 @@ pub const VERIFIED: &[Verified] = &[
                queries set, which no query-translation row covers yet (gl-1769)",
         date: "2026-11-14",
         divergences: &[
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             "The 400 (a nil parentId) and 403 (another user's id without the administrator role) \
              bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -8952,6 +8954,7 @@ pub const VERIFIED: &[Verified] = &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
          (owner decision).",
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             "The 401 (no or bad token), 403 (no subtitle management) and 404 bodies are \
@@ -11787,6 +11790,11 @@ const BOX_SET_DISPLAY_ORDER_DIVERGENCE: &str = "A box set's refresh takes the <D
      provider result from a new BoxSet, whose DisplayOrder defaults to PremiereDate, so the \
      file's value never applies and every refresh a provider answered resets the box set's \
      display order to PremiereDate. Jellyfin bug not ported (owner decision 2026-11-14).";
+
+/// The legacy language codes `FindLanguageInfo` knows, for the rows whose language goes through it.
+const LEGACY_LANGUAGE_CODES_DIVERGENCE: &str = "The legacy codes pob and pb, pop and es-mx are \
+     read as pt-br, pt-pt and es-419 (_legacyLanguageAliases of jellyfin/jellyfin#18072, merged \
+     after v12.4 and in no release yet); v12.4's FindLanguageInfo knows none of them.";
 
 /// Where a box set's collection.xml is written, for the rows whose save writes it.
 const BOX_SET_SAVE_LOCAL_DIVERGENCE: &str = "The always-true BoxSet.IsSaveLocalMetadataEnabled \
