@@ -8,6 +8,7 @@
 //! The first five tests transliterate upstream's
 //! `ItemPersistenceAlternateVersionTests`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::rows::sorted_rows;
 use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
@@ -125,8 +127,8 @@ async fn owner_of(db: &Database, id: Uuid) -> Option<Uuid> {
 
 /// The `LinkedChildren` rows under `parent`: `(ChildId, ChildType,
 /// SortOrder)`.
-async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i64, i64)> {
-    let rows: Vec<(String, i64, i64)> = sql::query_as(
+async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i32, i64)> {
+    let rows: Vec<(String, i32, i64)> = sql::query_as(
         r#"SELECT "ChildId", "ChildType", "SortOrder" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
@@ -1394,4 +1396,72 @@ async fn merge_versions_moves_linked_versions_and_reroutes_memberships() {
     );
     assert_eq!(links_under(&db, only_merged).await, vec![(primary, 0, 0)]);
     assert_eq!(links_under(&db, both).await, vec![(primary, 0, 1)]);
+}
+
+/// A table's rows, as [`sorted_rows`] reads them.
+type Rows = Vec<BTreeMap<String, String>>;
+
+/// Every item and link that a merge leaves, then the split of it. The merged videos
+/// have versions of their own, and a collection lists two of the four.
+async fn merge_then_split(db: &Database) -> [[Rows; 2]; 2] {
+    let library = library_manager(db)
+        .with_linked_children(Arc::new(FerrofinLinkedChildrenService::new(db.clone())));
+    let persistence = FerrofinItemPersistenceService::new(db.clone());
+    let [primary, merged, its_version, local, collection] =
+        [0x71, 0x72, 0x73, 0x74, 0x75].map(Uuid::from_u128);
+    movie(db, primary, PRIMARY_PATH, None, None).await;
+    movie(db, local, VERSION_PATH, Some(primary), None).await;
+    movie(db, merged, "/movies/B/Movie.mkv", None, None).await;
+    movie(db, its_version, "/movies/C/Movie.mkv", None, None).await;
+    movie(db, collection, "/collections/Collection", None, None).await;
+    sync(db, primary, &[local], &[]).await;
+    persistence
+        .set_primary_version_id(its_version, Some(merged))
+        .await
+        .expect("earlier merge");
+    link(db, collection, merged, 0, 0).await;
+    link(db, collection, its_version, 0, 1).await;
+
+    library
+        .merge_versions(&[merged, primary])
+        .await
+        .expect("merge");
+    let after_merge = all_rows(db).await;
+    library
+        .remove_alternate_sources(primary)
+        .await
+        .expect("split");
+    let after_split = all_rows(db).await;
+
+    assert_ne!(after_merge, after_split);
+    [after_merge, after_split]
+}
+
+/// Every item and link. Of `DateLastSaved` only whether the item was saved: the time differs.
+async fn all_rows(db: &Database) -> [Rows; 2] {
+    let mut items = sorted_rows(db, r#"SELECT * FROM "BaseItems""#).await;
+    for item in &mut items {
+        let saved = item.get_mut("DateLastSaved").expect("the column");
+        if saved != "NULL" {
+            "set".clone_into(saved);
+        }
+    }
+    items.sort_unstable();
+    let links = sorted_rows(db, r#"SELECT * FROM "LinkedChildren""#).await;
+    [items, links]
+}
+
+mod postgres {
+    use ferrofin_db::test_support::postgres::TestServer;
+    use ferrofin_db::test_support::sqlite_test_db;
+
+    #[tokio::test]
+    async fn a_merge_and_a_split_leave_the_same_rows_as_on_sqlite() {
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let sqlite = super::merge_then_split(&sqlite_test_db().await).await;
+        let postgres = super::merge_then_split(&server.migrated().await.open().await).await;
+        assert_eq!(postgres, sqlite);
+    }
 }

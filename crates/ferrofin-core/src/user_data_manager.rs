@@ -5862,9 +5862,21 @@ mod tests {
             "a progress report is not announced"
         );
 
-        mgr.mark_item_played(user, ep1, None).await.unwrap();
-        mgr.set_likes(user, ep2, Some(true)).await.unwrap();
-        mgr.mark_item_played(user, ep1, None).await.unwrap();
+        // The saves have to fall in one window, well before it closes, which a busy
+        // database server can miss: then what was sent is forgotten and they are made again.
+        let mut tries = 1..=5;
+        loop {
+            tries.next().expect("the saves fall in one window");
+            let started = std::time::Instant::now();
+            mgr.mark_item_played(user, ep1, None).await.unwrap();
+            mgr.set_likes(user, ep2, Some(true)).await.unwrap();
+            mgr.mark_item_played(user, ep1, None).await.unwrap();
+            if started.elapsed() < USER_DATA_CHANGE_WINDOW / 2 {
+                break;
+            }
+            tokio::time::sleep(USER_DATA_CHANGE_WINDOW * 3).await;
+            sink.0.lock().unwrap().clear();
+        }
         assert!(
             sink.0.lock().unwrap().is_empty(),
             "nothing before the window closes"

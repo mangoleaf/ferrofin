@@ -735,6 +735,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "counts allocations, and never queries the database",
     ),
     (
+        "crates/ferrofin-core/tests/item_alternate_versions.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/tests/item_metadata_filters.rs",
         1,
         "reads EXPLAIN QUERY PLAN, or runs a PRAGMA",
