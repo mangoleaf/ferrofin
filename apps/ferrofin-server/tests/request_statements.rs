@@ -47,11 +47,12 @@
 //! - The user's views with the Live TV view and the user's playlists view
 //!   (gl-1322). Both rows are in the listing of view rows the read takes, so a
 //!   warm read looks neither up by id; a row deleted since is made again.
-//! - `GET /Items?Fields=ProviderIds`, `GET /Items/{id}` and
-//!   `GET /Items?Fields=ExternalUrls` as a user (gl-1323). The DTO's provider
-//!   ids and the key of the user data the user never wrote come from the
-//!   page's `BaseItemProviders` rows, read once, as upstream's both come from
-//!   the item's `Provider` navigation.
+//! - `GET /Items?Fields=ProviderIds`, `GET /Items/{id}`,
+//!   `GET /Items?Fields=ExternalUrls` and the similar-items routes of a movie
+//!   as a user (gl-1323, gl-2075). The DTO's provider ids and the key of the
+//!   user data the user never wrote come from the page's `BaseItemProviders`
+//!   rows, read once, as upstream's both come from the item's `Provider`
+//!   navigation.
 //! - `POST /Items/{id}/PlaybackInfo` on a movie in two versions (gl-1317).
 //!   The group's streams and attachments are read in one statement each, the
 //!   user's remembered tracks once for the item, not once per source, and the
@@ -1404,15 +1405,31 @@ async fn add_tuner_and_playlist(
 /// come from the same rows. The key takes a provider id only where upstream's
 /// row was read with them (`.Include(e => e.Provider)`: `ApplyNavigations` for
 /// `ItemFields.ProviderIds`, and `RetrieveItem`). So `ExternalUrls` alone reads
-/// them for the links, and the key stays the movie's id.
+/// them for the links, and the key stays the movie's id. The similar-items
+/// routes read them whatever `fields` says (`SimilarItemsManager.GetSimilarItemsAsync`
+/// adds the field), so their key is the provider id (gl-2075).
 #[tokio::test]
 async fn an_item_page_reads_its_provider_ids_once() {
     record_statements();
-    let harness = boot(&["Heat (1995) [tmdbid-949]/Heat (1995).mkv"]).await;
+    let harness = boot(&[
+        "Heat (1995) [tmdbid-949]/Heat (1995).mkv",
+        "Ronin (1998) [tmdbid-8195]/Ronin (1998).mkv",
+    ])
+    .await;
+    // The shared genre makes each film similar to the other.
+    for folder in ["Heat (1995) [tmdbid-949]", "Ronin (1998) [tmdbid-8195]"] {
+        let nfo = std::path::Path::new(&harness.movies_dir)
+            .join(folder)
+            .join("movie.nfo");
+        std::fs::write(nfo, "<movie><genre>Crime</genre></movie>").expect("nfo");
+    }
     let router = ferrofin_api::create_router(harness.wired.state.clone());
     let (auth_header, user_id) = sign_in_and_scan(&harness, &router).await;
     let list = |fields: &str| {
-        format!("/Items?userId={user_id}&recursive=true&includeItemTypes=Movie&fields={fields}")
+        format!(
+            "/Items?userId={user_id}&recursive=true&includeItemTypes=Movie&sortBy=SortName\
+             &fields={fields}"
+        )
     };
     let (status, films) = send(&router, &auth_header, "GET", &list("ProviderIds"), None).await;
     assert_eq!(status, StatusCode::OK, "films: {films}");
@@ -1420,6 +1437,9 @@ async fn an_item_page_reads_its_provider_ids_once() {
         .as_str()
         .expect("the film")
         .to_owned();
+    let seed = films["Items"][1]["Id"].as_str().expect("the other film");
+    let similar =
+        |route: &str, query: &str| format!("/{route}/{seed}/Similar?userId={user_id}{query}");
     // `Guid.ToString()`: the key a never-written row is keyed by without
     // provider ids.
     let film_key = uuid::Uuid::parse_str(&film).expect("guid").to_string();
@@ -1432,6 +1452,9 @@ async fn an_item_page_reads_its_provider_ids_once() {
             "949",
         ),
         (list("ExternalUrls"), None, film_key.as_str()),
+        (similar("Items", ""), Some("949"), "949"),
+        (similar("Movies", "&fields=Overview"), Some("949"), "949"),
+        (similar("Trailers", ""), Some("949"), "949"),
     ] {
         clear_statements(PROVIDERS_SPAN);
         let (status, body) = send(&router, &auth_header, "GET", &uri, None)
