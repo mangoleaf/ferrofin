@@ -4143,16 +4143,17 @@ const PLUGINS_CONFIGURATION_STORAGE: &str = "The configuration is stored as JSON
 
 /// What the two toggle rows answer that upstream reports as Restart.
 const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle takes effect at once: a WASM plugin's or \
-     compiled-in extension's tasks, events, lookups and pages, and OpenSubtitles' subtitle \
-     provider (its searches, downloads and place in the subtitle fetchers and an item's \
-     provider list), follow it at once. GET /Plugins answers Restart after an enable that turned \
-     the plugin on, until the next start, since jellyfin-web's plugin page shows its switch on \
-     after an enable only for Restart (gl-2069); LDAP-Auth's adoption import, which enables the \
-     plugin at the boot, counts as one. A disable reports Disabled, and an enable that changes \
-     nothing leaves the status as it was. Upstream's ProcessAlternative sets RestartRequired \
-     after every toggle, an unchanged one included, so the plugin keeps running as it was until \
-     the restart and GET /Plugins reports Restart, and enabling one installed version \
-     supersedes another. Fix path: gl-729.";
+     compiled-in extension's tasks, events, lookups and pages and its place in the library \
+     options, and OpenSubtitles' subtitle provider (its searches, downloads and place in the \
+     subtitle fetchers and an item's provider list), follow it at once. GET /Plugins answers \
+     Restart after an enable that turned the plugin on, until the next start, since \
+     jellyfin-web's plugin page shows its switch on after an enable only for Restart (gl-2069); \
+     LDAP-Auth's adoption import, which enables the plugin at the boot, counts as one. A disable \
+     reports Disabled, and an enable that changes nothing leaves the status as it was. \
+     Upstream's ProcessAlternative sets RestartRequired after every toggle, an unchanged one \
+     included, so the plugin keeps running as it was until the restart and GET /Plugins \
+     reports Restart, and enabling one installed version supersedes another. Fix path: \
+     gl-729.";
 
 /// The toggle rows on an in-tree provider.
 const PLUGINS_TOGGLE_IN_TREE: &str = "A toggle that changes an in-tree provider's status \
@@ -4685,7 +4686,9 @@ macro_rules! item_delete_tail {
          DeleteItem: under the item's refresh and metadata locks; the kinds::can_delete \
          backstop, which a by-name item passes only with allow_item_by_name, as upstream asks \
          an API key nothing; promote_alternate_version for a primary video's versions and \
-         detach_alternate_version for a version; delete_row: the metadata folders \
+         detach_alternate_version for a version, the promoted version and those under it, or \
+         the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
+         delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
          delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
@@ -4695,6 +4698,13 @@ macro_rules! item_delete_tail {
          recording being the item upstream"
     };
 }
+
+/// What the saves of the videos a delete regroups leave out.
+const ITEM_DELETE_VERSION_SAVE_DIVERGENCE: &str = "Deleting a version only stamps and announces \
+     its primary, and deleting a primary only the promoted version and those under it; upstream \
+     saves them with UpdateToRepositoryAsync(MetadataEdit), which also runs the metadata savers \
+     and measures every local image again. As POST /Videos/MergeVersions saves its videos (owner \
+     decision 2026-12-23 for the merge and split).";
 
 /// The divergences both item delete rows share.
 const ITEM_DELETE_PROTECTED_DIVERGENCE: &str = "An item whose path is a library location, a \
@@ -5338,6 +5348,40 @@ pub const VERIFIED: &[Verified] = &[
                ReportSessionEnded, CloseIfNeededAsync) and also to evict_idle_sessions",
         date: "2026-11-11",
         divergences: SESSIONS_DIVERGENCES,
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Sessions/Logout",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "ReportSessionEnded",
+        ferrofin: "handlers/session.rs report_session_ended (RequireAuth: [Authorize]; the \
+               caller's own token, User.GetToken) → ferrofin-core session_manager.rs logout \
+               (SessionManager.Logout(string): the device holding the token, none for an API \
+               key, whose logout ends nothing) → logout_device (Logout(Device): delete_device, \
+               then report_session_ended for every session whose DeviceId matches ignoring \
+               case, an error logged) → end_session (ReportSessionEnded, OnSessionEnded: the \
+               session leaves the pool, SessionEnded is raised and SessionInfo.DisposeAsync \
+               closes every socket of the session: session_bus.rs disconnect → \
+               handlers/websocket.rs handle_socket, close_ended, WebSocketController.\
+               DisposeAsync and WebSocketConnection.DisposeAsyncCore's NormalClosure, \"System \
+               Shutdown\"; a socket closed so never runs close_if_needed, as Closed is \
+               detached first). The close frame, two sockets on one session and a sign-in \
+               again on the same device compared live with 12.4",
+        date: "2026-12-23",
+        divergences: &[
+            "The session's sockets are closed before the SessionEnded consumers run, where \
+             upstream publishes the event first, so a slow consumer does not keep a revoked \
+             token's socket open. What a consumer sends the ended session (SyncPlay's GroupLeft \
+             to the member that left) is not delivered; upstream's queued SessionEnded handler \
+             races the dispose.",
+            "A socket whose token is signed out while its upgrade is under way is closed; \
+             upstream adds it to a session of the revoked token and serves it. Jellyfin bug \
+             not ported.",
+            MALFORMED_ACTIVITY_TEMPLATE,
+            "The 401 (no or bad token) body is Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+        ],
         refs: &[],
     },
     Verified {
@@ -9600,7 +9644,8 @@ pub const VERIFIED: &[Verified] = &[
                device is the 400 of devices.Any(f => f is null)) → get_devices by DeviceId \
                (GetDevices: DeviceId compared ordinally) → session_manager.rs logout_device for \
                each (SessionManager.Logout(Device): delete_device, then report_session_ended \
-               for every session whose DeviceId matches ignoring case, an error logged)",
+               for every session whose DeviceId matches ignoring case, an error logged; it \
+               closes the session's sockets as the POST /Sessions/Logout row has it)",
         date: "2026-12-23",
         divergences: &[
             "The 400 (a blank or unknown id), 401 (no or bad token) and 403 (not an \
@@ -9979,6 +10024,59 @@ pub const VERIFIED: &[Verified] = &[
             "scan-failure-isolation",
             "trickplay",
         ],
+    },
+    Verified {
+        method: "get",
+        path: "/Libraries/AvailableOptions",
+        upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
+        upstream_method: "GetLibraryOptionsInfo",
+        ferrofin: "handlers/library.rs get_available_options (FirstTimeSetupOrAuth, \
+               Policies.FirstTimeSetupOrDefault; representative_item_types, \
+               GetRepresentativeItemTypes; the media segment providers for a Video or an \
+               Audio type only, MediaSegmentManager.GetSupportedProviders, as ferrofin-core \
+               media_segment_manager.rs enabled_segment_providers lists them) → \
+               ferrofin-providers provider_manager.rs get_library_options_info (a disabled \
+               plugin's named metadata source left out) → \
+               library_options.rs library_options_info (GetAllMetadataPlugins' summaries as \
+               the providers() registry: each list from the representative types' own \
+               providers, once by name; default_enabled_for: IsSaverEnabledByDefault, \
+               IsMetadataFetcherEnabledByDefault and IsImageFetcherEnabledByDefault; the \
+               fetchers and the readers in GetMetadataProvidersInternal's and \
+               GetImageProvidersInternal's order over new LibraryOptions(): the server-wide \
+               MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
+               fetchers' order, the extractors last; the similarity providers \
+               remote first, only the local ones ticked) → ferrofin-model configuration.rs \
+               default_image_options (TypeOptions.DefaultImageOptions)",
+        date: "2026-12-23",
+        divergences: &[
+            "TheTVDB (series, seasons and episodes), fanart.tv (movies, series and seasons), \
+             Open Subtitles, LrcLib Lyrics and Intro Skipper are listed, and the image types \
+             the first two supply are supported, without a plugin installed: Ferrofin \
+             compiles them in (CLAUDE.md, Current scope), where stock v12.4 lists them only \
+             with their plugins.",
+            "TheTVDB plugin's movie providers and its Missing Episode Fetcher (series) are not \
+             ported, so neither is listed where Jellyfin with the plugin lists them. Fix \
+             paths: gl-1405 (movies), gl-2254 (missing episodes).",
+            "fanart.tv is named FanArt, where the Fanart plugin's providers are named Fanart. \
+             Fix path: gl-1990.",
+            "fanart.tv is not listed for box sets, music videos, artists and albums, nor the \
+             image types only it supplies, where the plugin supports them. Fix path: gl-1991.",
+            "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
+             listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
+             Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
+             Fanart first (seen on 12.4 with Fanart 15). Fix path: gl-2001.",
+            "A WASM plugin's metadata source is listed as an image fetcher of its types too, \
+             and adds nothing to SupportedImageTypes: its interface names no image types. Fix \
+             path: gl-1992.",
+            "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
+             once, upstream's at the restart. Fix path: gl-729.",
+            "The 401 (no or bad token, a disabled user) and 403 (a user without remote access, \
+             from outside the LAN) bodies are Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+            "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \
+             path: gl-1840.",
+        ],
+        refs: &["query-binding"],
     },
     Verified {
         method: "get",
@@ -11556,13 +11654,14 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil id), 401 and 404 bodies are Ferrofin's error shape, not upstream's. \
              Fix path: gl-666.",
         ],
@@ -11582,7 +11681,7 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             "A malformed id in ids is a 400 before anything is deleted; upstream's \
              CommaDelimitedCollectionModelBinder drops it and deletes the rest. Fix path: gl-884.",
@@ -11596,6 +11695,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil or malformed id), 401 and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
         ],
@@ -11926,13 +12026,13 @@ pub const VERIFIED: &[Verified] = &[
                other video naming it as PrimaryVersionId that is not one of its local versions; \
                each, then the primary, through item_persistence_service.rs \
                set_primary_version_id(None): SetPrimaryVersionId(null)'s PresentationUniqueKey \
-               and the version's link rows removed; local versions stay grouped; each, then the \
-               primary, saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository: the metadata savers, DateLastSaved, \
-               UpdateImagesAsync and ItemUpdated, which LibraryChangedNotifier sends as \
-               ItemsUpdated) → 204",
-        date: "2026-12-20",
-        divergences: &[ITEM_ID_ERROR_BODIES],
+               and the version's link rows removed; local versions stay grouped; then each, and \
+               last the primary, also with nothing to split, through \
+               item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
+        divergences: &[VERSION_LINK_SAVE_DIVERGENCE, ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
     Verified {
@@ -11957,15 +12057,20 @@ pub const VERIFIED: &[Verified] = &[
                the widest by the Width column, which the probe writes from the first video \
                stream as FFProbeVideoInfo does, the first of equals; each other video through \
                item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
-               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
-               saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository whether its pointer moved or not; \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; \
                reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
-               rows moved under the primary, and the video saved again when it had any; the \
-               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
-               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
-        date: "2026-12-22",
+               rows moved under the primary; then each video that changed, and last the primary, \
+               through item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
         divergences: &[
+            VERSION_LINK_SAVE_DIVERGENCE,
+            "Each video is saved once: one that had versions of its own is not saved a second \
+         time, one linked to the primary already is saved only when versions move off it or \
+         when no link was left to write (then with every merged version of the primary), and the \
+         versions that move to the primary are saved too. Upstream saves every video named, one with versions of its own twice, and \
+         announces no version that moves (owner decision 2026-12-23).",
             "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
          Fix path: gl-884.",
             "A primary that is itself a version of another video leaves that group: its \
@@ -11984,6 +12089,14 @@ pub const VERIFIED: &[Verified] = &[
         refs: &["access-filtering", "query-binding"],
     },
 ];
+
+/// What the saves of a version merge and split leave out.
+const VERSION_LINK_SAVE_DIVERGENCE: &str = "The saves come after every link is written and only \
+     stamp DateLastSaved and announce the video. Upstream's UpdateToRepositoryAsync(MetadataEdit) \
+     also runs the metadata savers, opens every local image to measure and hash it again \
+     (UpdateImagesAsync), and saves the video's local versions with its details; a version link \
+     changes none of what these write, so an NFO is left as it is. Parity at the cost of speed is \
+     not the goal (owner decision 2026-12-23).";
 
 /// How a box set's collection.xml dates differ, for the rows whose save writes it.
 const BOX_SET_XML_DATES_DIVERGENCE: &str = "collection.xml writes <Added> and <PremiereDate> in \
@@ -12153,10 +12266,10 @@ const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \
 /// An activity entry whose template is malformed in the server UI culture
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in
 /// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
-/// entries), the playback stop and the subtitle download. The other writers
-/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
-/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
-/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// entries), the logout (its SessionEnded entry), the playback stop and the
+/// subtitle download. The other writers it reaches (`POST /Users/New`, the
+/// account an LDAP-Auth or Single Sign-On sign-in creates,
+/// `DELETE /Users/{userId}`, the Single Sign-On extension's refusal) have
 /// no `VERIFIED` row yet; it applies to them too.
 const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
      the server's UICulture (Cornish LabelIpAddressValue and \

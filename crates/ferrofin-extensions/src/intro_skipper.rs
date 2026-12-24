@@ -324,6 +324,9 @@ impl MediaSegmentProvider for SegmentProvider {
     fn legacy_ids(&self) -> Vec<String> {
         vec!["IntroSkipper".to_owned()]
     }
+    async fn is_enabled(&self) -> bool {
+        self.detect.enabled().await
+    }
     async fn supports(&self, item: &BaseItemEntity) -> Result<bool, ServiceError> {
         if !matches!(
             queue::kind(item),
@@ -8213,6 +8216,7 @@ mod tests {
             .await
             .expect("read")
             .expect("episode");
+        assert!(provider.is_enabled().await);
         assert!(provider.supports(&episode).await.expect("supports"));
         let season = BaseItemEntity {
             type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::Season)
@@ -8241,6 +8245,7 @@ mod tests {
         let provider = SegmentProvider {
             detect: disabled.task.clone(),
         };
+        assert!(!provider.is_enabled().await);
         assert!(!provider.supports(&episode).await.expect("supports"));
     }
 
