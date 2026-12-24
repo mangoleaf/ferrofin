@@ -3108,6 +3108,12 @@ pub async fn build_app_state(
             SessionMessageType::ScheduledTaskEnded,
             true,
         );
+        forward(
+            &event_bus,
+            ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED,
+            SessionMessageType::PackageInstallationCancelled,
+            true,
+        );
 
         // Session start/end also land in the dashboard's activity feed — the
         // bulk of what Jellyfin's feed shows (port of the SessionStartedLogger

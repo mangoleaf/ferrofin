@@ -11108,6 +11108,42 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "delete",
+        path: "/Packages/Installing/{packageId}",
+        upstream_file: "Jellyfin.Api/Controllers/PackageController.cs",
+        upstream_method: "CancelPackageInstallation",
+        ferrofin: concat!(
+            "handlers/plugins.rs cancel_package_installation (",
+            plugins_elevation!(),
+            "; DotnetGuid; 204 whether or not an install runs) → ferrofin-core \
+             plugin_manager.rs cancel_installation (InstallationManager.CancelInstallation: \
+             the first running install of the package in track_installation's list, \
+             _currentInstallations, whether POST /Packages/Installed/{name} or the Update \
+             Plugins task started it) → install_package, which until the artifact has proved \
+             valid stops where it stands (the token PerformPackageInstallation passes to the \
+             download and the checksum), closes the download's connection, stages nothing, \
+             flags no restart, logs the cancel at info and publishes \
+             PluginInstallationCancelled with the InstallationInfo, sent to the \
+             administrators' sessions as PackageInstallationCancelled \
+             (PluginInstallationCancelledNotifier); the cancelled request answers 500, \
+             ExceptionMiddleware's status for the OperationCanceledException, and the Update \
+             Plugins task goes on with its next package (PluginUpdateTask's catch)"
+        ),
+        date: "2026-12-23",
+        divergences: &[
+            "A cancelled install leaves the plugins directory as it was, and a cancel once the \
+             artifact has proved valid does nothing: the staging is one file, renamed into \
+             place. Upstream deletes the version's folder and then extracts into it under the \
+             same token, so a cancel during the extraction leaves part of the plugin's files in \
+             it. Jellyfin bug not ported.",
+            "The 401 (no or bad token) and 403 (not an administrator) bodies, the 400 for a \
+             packageId that is no Guid and the cancelled request's 500 body are Ferrofin's error \
+             shape, where upstream sends an empty 401 and 403, the binder's \
+             ValidationProblemDetails and ExceptionMiddleware's text. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
         method: "post",
         path: "/SyncPlay/New",
         upstream_file: "Jellyfin.Api/Controllers/SyncPlayController.cs",
