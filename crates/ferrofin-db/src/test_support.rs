@@ -12,6 +12,7 @@ use crate::Database;
 use crate::sql::Pool;
 
 pub mod postgres;
+pub mod rows;
 
 /// Opens a fresh database with the head schema applied: in memory, or on the
 /// PostgreSQL server [`postgres::TEST_DATABASE_URL`] names when it is set.
