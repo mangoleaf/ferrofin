@@ -9179,13 +9179,13 @@ impl LibraryScanner {
         // does), so a remote provider fills only what they left. A photo's
         // Primary image is the file itself; a book's is the cover extracted
         // from its archive.
-        let (embedded_people, embedded_ids, embedded_images, embedded_read) = if plan.local_metadata
-        {
-            self.enrich_from_file(&mut entity, locked, run_local, policy)
-                .await
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), false)
-        };
+        let (embedded_people, embedded_ids, embedded_images, embedded_read, photo_read) =
+            if plan.local_metadata {
+                self.enrich_from_file(&mut entity, locked, run_local, policy)
+                    .await
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), false, None)
+            };
         let embedded_found =
             embedded_read || !embedded_people.is_empty() || !embedded_images.is_empty();
         // The first local reader that found metadata supplies `temp`'s ids,
@@ -9450,7 +9450,7 @@ impl LibraryScanner {
         // The dates this pass's readers supplied: a new extra's file-name year
         // is the resolver's guess, which its owner's dates replace.
         let read_dates = (entity.production_year, entity.premiere_date);
-        entity = match &local_row {
+        let mut saved = match &local_row {
             // The local change first, by the pass's mode; then the
             // backfill's answers fill what is still empty.
             Some(local_row) => {
@@ -9476,6 +9476,10 @@ impl LibraryScanner {
             }
             None => saved_row(metadata_stored, &guesses, &entity, facts),
         };
+        if let Some(photo) = photo_read {
+            overlay_photo(&mut saved, photo, locked_fields);
+        }
+        entity = saved;
         // A new extra's row is the pass's own result: the owner's title
         // metadata it held before its refresh is merged under it as a stored
         // row's would be ([`saved_row`]), a theme song's tags filling only
@@ -13225,22 +13229,28 @@ impl LibraryScanner {
     ///
     /// Sets the Primary image to the photo file itself, reads the EXIF tags off
     /// it, and writes them onto the row: the dedicated columns Ferrofin has
-    /// (name/overview/rating/dates/width/height) plus the EXIF-only fields,
-    /// which live in the `Data` blob under Jellyfin's own property names.
+    /// (name/dates/width/height).
     ///
-    /// Returns the Primary image row for the artwork pass to persist. A locked
-    /// item is skipped entirely — C# `RefreshMetadata` returns before any
-    /// provider runs when `item.IsLocked` — so nothing here, not even the
-    /// dimensions or the `Data` blob, touches a locked row.
-    async fn enrich_photo(&self, entity: &mut BaseItemEntity, locked: bool) -> Vec<ItemImageInfo> {
+    /// Returns the Primary image row for the artwork pass to persist, and the
+    /// overview, the rating and the EXIF-only fields, which live in the `Data`
+    /// blob under Jellyfin's own property names, for [`overlay_photo`] to lay
+    /// over the merged row. A locked item is skipped entirely — C#
+    /// `RefreshMetadata` returns before any provider runs when `item.IsLocked`
+    /// — so nothing here, not even the dimensions or the `Data` blob, touches a
+    /// locked row.
+    async fn enrich_photo(
+        &self,
+        entity: &mut BaseItemEntity,
+        locked: bool,
+    ) -> (Vec<ItemImageInfo>, Option<PhotoRead>) {
         if !entity.type_.ends_with(".Photo") || locked {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some(processor) = self.image_processor.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(path) = entity.path.clone().filter(|p| !p.is_empty()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let item_id = Uuid::parse_str(&entity.id).unwrap_or_else(|_| Uuid::nil());
         let mut photo = ferrofin_drawing::photo_provider::PhotoItem {
@@ -13264,9 +13274,14 @@ impl LibraryScanner {
         let provider = ferrofin_drawing::photo_provider::PhotoProvider::new(Arc::clone(processor));
         if let Err(err) = provider.fetch(&mut photo).await {
             tracing::warn!(%err, item_id = %entity.id, "photo embedded-information pass failed");
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        let exif_fields = photo_exif_written(&photo);
+        let read = PhotoRead {
+            exif: photo_exif_written(&photo),
+            overview: photo.overview,
+            rating: photo.community_rating,
+            rating_lost: photo.exif_was_read && !photo.kept_fields.contains(&"CommunityRating"),
+        };
         if photo.width > 0 {
             entity.width = Some(i64::from(photo.width));
         }
@@ -13279,14 +13294,6 @@ impl LibraryScanner {
             entity.sort_name = Some(derived_sort_name(entity, &name));
             entity.name = Some(name);
         }
-        // C# assigns both straight from the tag, so a photo whose comment or
-        // rating was removed has the field cleared. That only holds when the
-        // file was READ — one that failed to open says nothing about either
-        // field and must not wipe them.
-        if photo.exif_was_read {
-            entity.overview = photo.overview;
-            entity.community_rating = photo.community_rating;
-        }
         if let Some(taken) = photo.date_taken {
             // C# sets all three from DateTaken. `DateCreated` is what the
             // client sorts "Date Added" by, so a scanned photo album orders
@@ -13295,18 +13302,7 @@ impl LibraryScanner {
             entity.premiere_date = Some(taken);
             entity.production_year = photo.production_year.map(i64::from);
         }
-        // Same rule as the overview/rating above: these keys are written from
-        // the tags, so a `None` CLEARS the stored value — but only when the
-        // file was actually read. A photo whose EXIF failed to open says
-        // nothing about its camera or GPS and must keep what it had, and one
-        // read only up to its missing size writes its camera fields alone
-        // (`photo_exif_written`).
-        if let Some(data) =
-            crate::item_data::merge_data_fields(entity.data.as_deref(), &exif_fields)
-        {
-            entity.data = Some(data);
-        }
-        photo.images
+        (photo.images, Some(read))
     }
 
     /// The OMDb provider — port of `OmdbItemProvider` and `OmdbEpisodeProvider`.
@@ -20098,8 +20094,8 @@ impl LibraryScanner {
     /// the file rather than on a remote provider: photos (EXIF) and books
     /// (`ComicInfo`/`ComicBookInfo`/OPF). Returns the credits, a book's
     /// provider ids, the image extracted from the file, for the artwork pass,
-    /// and whether a book's reader found metadata at all (a text-only OPF
-    /// answers too: `MetadataImport`).
+    /// whether a book's reader found metadata at all (a text-only OPF
+    /// answers too: `MetadataImport`), and what a photo's reader read.
     ///
     /// The book readers run only when `run_local`: they are upstream's
     /// `ILocalMetadataProvider<Book>`s, which identifying skips
@@ -20116,14 +20112,15 @@ impl LibraryScanner {
         Vec<(String, String)>,
         Vec<ItemImageInfo>,
         bool,
+        Option<PhotoRead>,
     ) {
-        let images = self.enrich_photo(entity, locked).await;
+        let (images, photo) = self.enrich_photo(entity, locked).await;
         let (people, ids, book_found) = if run_local {
             self.enrich_book(entity, locked, policy).await
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        (people, ids, images, book_found)
+        (people, ids, images, book_found, photo)
     }
 
     /// The book embedded-metadata pass — port of `ComicProvider`,
@@ -21097,6 +21094,41 @@ fn collage_item_kinds(folder: &VirtualFolderInfo) -> Vec<BaseItemKind> {
     }
 }
 
+/// What [`LibraryScanner::enrich_photo`] read of a photo's file, nothing for
+/// one that did not open.
+struct PhotoRead {
+    /// The `Data` keys to write, and with `None` to clear
+    /// ([`photo_exif_written`]).
+    exif: Vec<(&'static str, Option<serde_json::Value>)>,
+    /// The comment: "" for none, `None` for a file that does not speak for the
+    /// overview, one not read or a WebP or an AVIF without a comment.
+    overview: Option<String>,
+    /// The rating.
+    rating: Option<f64>,
+    /// Without a rating, the stored one goes
+    /// ([`PhotoItem::kept_fields`](ferrofin_drawing::photo_provider::PhotoItem::kept_fields)).
+    rating_lost: bool,
+}
+
+/// Lays what a photo's file says over its merged row, clearing what the file
+/// no longer holds (gl-1986): `PhotoProvider` is a custom provider, which
+/// upstream runs after the merge and straight on the item, so nothing fills a
+/// stripped position back in from the stored row.
+///
+/// Upstream overwrites a locked overview too, as it checks the name's lock
+/// alone: a text the user locked is kept here.
+fn overlay_photo(row: &mut BaseItemEntity, photo: PhotoRead, locked_fields: &[MetadataField]) {
+    if let Some(data) = crate::item_data::merge_data_fields(row.data.as_deref(), &photo.exif) {
+        row.data = Some(data);
+    }
+    if photo.overview.is_some() && !locked_fields.contains(&MetadataField::Overview) {
+        row.overview = photo.overview;
+    }
+    if photo.rating.is_some() || photo.rating_lost {
+        row.community_rating = photo.rating;
+    }
+}
+
 /// Projects the EXIF fields onto their `Data` keys, in C#'s `Photo` property
 /// spelling. A `None` clears the key (see
 /// [`merge_data_fields`](crate::item_data::merge_data_fields)).
@@ -21128,25 +21160,28 @@ fn photo_exif_fields(
     ]
 }
 
-/// The [`photo_exif_fields`] a photo's embedded-information pass writes: all
-/// of them for a file read whole; for one read only up to its missing size
-/// ([`PhotoItem::exif_partly_read`](ferrofin_drawing::photo_provider::PhotoItem::exif_partly_read)),
-/// the camera make and model, and the aperture and shutter speed it holds;
-/// none for a file not read.
+/// The [`photo_exif_fields`] a photo's embedded-information pass writes: each
+/// one the file holds, and a `None`, which clears the stored value, for each
+/// one it is known to have lost. That is none for a file not read, and for one
+/// read only up to its missing size
+/// ([`PhotoItem::exif_partly_read`](ferrofin_drawing::photo_provider::PhotoItem::exif_partly_read))
+/// the camera make and model alone. The aperture and shutter speed are never
+/// cleared, as upstream assigns them only from a tag
+/// (`PhotoProvider.cs:77-85`; gl-1984), nor is a field the file may still hold
+/// ([`PhotoItem::kept_fields`](ferrofin_drawing::photo_provider::PhotoItem::kept_fields)).
 fn photo_exif_written(
     photo: &ferrofin_drawing::photo_provider::PhotoItem,
 ) -> Vec<(&'static str, Option<serde_json::Value>)> {
     let mut fields = photo_exif_fields(&photo.exif);
-    if !photo.exif_was_read {
-        fields.retain(|(key, value)| {
-            photo.exif_partly_read
-                && match *key {
-                    "CameraMake" | "CameraModel" => true,
-                    "Aperture" | "ShutterSpeed" => value.is_some(),
-                    _ => false,
-                }
-        });
-    }
+    let opened = photo.exif_was_read || photo.exif_partly_read;
+    fields.retain(|(key, value)| {
+        let clears = match *key {
+            "Aperture" | "ShutterSpeed" => false,
+            "CameraMake" | "CameraModel" => true,
+            _ => photo.exif_was_read,
+        };
+        opened && (value.is_some() || (clears && !photo.kept_fields.contains(key)))
+    });
     fields
 }
 

@@ -776,7 +776,7 @@ pub(super) fn iim_caption(segment: &[u8]) -> Result<Option<String>, Refused> {
 }
 
 /// What TagLibSharp 2.3.0's PNG reader (`Png/File.cs`, `ReadMetadata`)
-/// takes from a PNG's text chunks for the comment.
+/// takes from a PNG's text chunks for the comment and the software.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PngText {
     /// The XMP tag's comment: the last XMP packet's, as each one `AddTag`s
@@ -785,6 +785,10 @@ pub(super) struct PngText {
     /// `PngTag.Comment` (`Png/PngTag.cs`): the `Description` keyword when it
     /// is not empty, else `Comment`, each from the first chunk holding it.
     pub(super) comment: Option<String>,
+    /// `PngTag.Software`: the `Software` keyword of the first chunk holding it.
+    pub(super) software: Option<String>,
+    /// The XMP packet `xmp` was read from.
+    pub(super) packet: Option<String>,
 }
 
 /// The XMP iTXt chunk's start: its keyword, then no compression, no
@@ -802,7 +806,7 @@ pub(super) const TEXT_LIMIT: usize = 16 * 1024 * 1024;
 enum PngChunk {
     /// An XMP packet's text.
     Xmp(String),
-    /// A `Description` or `Comment` keyword's value.
+    /// A `Description`, `Comment` or `Software` keyword's value.
     Keyword(&'static str, String),
 }
 
@@ -817,7 +821,7 @@ enum PngChunk {
 /// [`TEXT_LIMIT`] is seeked past, and only the last XMP packet is parsed.
 pub(super) fn png_text<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> PngText {
     let mut packet = None;
-    let (mut description, mut comment) = (None, None);
+    let (mut description, mut comment, mut software) = (None, None, None);
     let mut at: u64 = 8;
     if reader.seek_relative(8).is_ok() {
         loop {
@@ -844,12 +848,16 @@ pub(super) fn png_text<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> P
                 }
                 let filled = |keyword| match keyword {
                     "Description" => description.is_some(),
+                    "Software" => software.is_some(),
                     _ => comment.is_some(),
                 };
                 match png_chunk(kind, &data, filled) {
                     Ok(Some(PngChunk::Xmp(text))) => packet = Some(text),
                     Ok(Some(PngChunk::Keyword("Description", value))) => {
                         description.get_or_insert(value);
+                    }
+                    Ok(Some(PngChunk::Keyword("Software", value))) => {
+                        software.get_or_insert(value);
                     }
                     Ok(Some(PngChunk::Keyword(_, value))) => {
                         comment.get_or_insert(value);
@@ -863,10 +871,14 @@ pub(super) fn png_text<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> P
         }
     }
     PngText {
-        xmp: packet.and_then(|packet: String| xmp_comment(&packet).ok().flatten()),
+        xmp: packet
+            .as_deref()
+            .and_then(|packet: &str| xmp_comment(packet).ok().flatten()),
         comment: description
             .filter(|text: &String| !text.is_empty())
             .or(comment),
+        software,
+        packet,
     }
 }
 
@@ -892,18 +904,19 @@ fn png_chunk(
     if keyword.is_empty() {
         return Err(Refused);
     }
-    let comment_keyword = match keyword {
+    let known_keyword = match keyword {
         b"Description" => Some("Description"),
         b"Comment" => Some("Comment"),
+        b"Software" => Some("Software"),
         _ => None,
     }
     .filter(|keyword| !filled(keyword));
     let value = match kind {
-        b"tEXt" if comment_keyword.is_none() => return Ok(None),
+        b"tEXt" if known_keyword.is_none() => return Ok(None),
         b"tEXt" => decode_text(rest),
         b"zTXt" => {
             let raw_profile = keyword.starts_with(b"Raw profile type");
-            if comment_keyword.is_none() && !raw_profile && keyword != b"xmp" {
+            if known_keyword.is_none() && !raw_profile && keyword != b"xmp" {
                 return Ok(None);
             }
             let (&method, compressed) = rest.split_first().ok_or(Refused)?;
@@ -934,7 +947,7 @@ fn png_chunk(
             if *flag != 0 {
                 return if *method == 0 { Err(Refused) } else { Ok(None) };
             }
-            if comment_keyword.is_none() {
+            if known_keyword.is_none() {
                 return Ok(None);
             }
             // It also keeps the language tag and translated keyword (and the
@@ -947,7 +960,7 @@ fn png_chunk(
             }
         }
     };
-    Ok(comment_keyword.map(|keyword| PngChunk::Keyword(keyword, value)))
+    Ok(known_keyword.map(|keyword| PngChunk::Keyword(keyword, value)))
 }
 
 /// TagLib#'s `Inflate` (`Png/File.cs`): the zlib header's two bytes skipped
@@ -1333,11 +1346,20 @@ pub(super) mod tests {
         #[case] xmp: Option<&str>,
         #[case] comment: Option<&str>,
     ) {
-        let expected = PngText {
-            xmp: xmp.map(str::to_owned),
-            comment: comment.map(str::to_owned),
-        };
-        assert_eq!(read_png(&png(&chunks)), expected);
+        let read = read_png(&png(&chunks));
+        assert_eq!(
+            (read.xmp.as_deref(), read.comment.as_deref()),
+            (xmp, comment)
+        );
+    }
+
+    #[test]
+    fn a_png_names_its_software_in_the_first_chunk_that_does() {
+        let read = read_png(&png(&[
+            chunk(b"tEXt", b"Software\0screenshot 1.0"),
+            chunk(b"tEXt", b"Software\0later"),
+        ]));
+        assert_eq!(read.software.as_deref(), Some("screenshot 1.0"));
     }
 
     #[test]

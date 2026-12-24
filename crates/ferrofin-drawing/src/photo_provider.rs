@@ -31,9 +31,10 @@
 //! to decide whether it opens (`jpeg_header`). TagLib#'s combined tag takes
 //! every field from the first of its tags that has it, the XMP tag before the
 //! IFD one (`CombinedImageTag.AllTags`). This port reads the XMP, IPTC-IIM and
-//! PNG text tags for the comment only (`comment`); the other fields, and
-//! `Genres` and `Tags`, which only those tags hold, are not mapped yet
-//! (gl-1975).
+//! PNG text tags for the comment and a PNG's software only (`comment`); the
+//! other fields, and `Genres` and `Tags`, which only those tags hold, are not
+//! mapped yet (gl-1975). [`PhotoItem::kept_fields`] says which of them the XMP
+//! packet names, so that a stored one is not taken as gone from the file.
 
 use chrono::{DateTime, Datelike as _, NaiveDateTime, TimeZone as _, Utc};
 use ferrofin_model::drawing::ImageOrientation;
@@ -119,6 +120,13 @@ pub struct PhotoItem {
     /// (`PhotoProvider.cs:77-95`), so a caller writes back those four fields
     /// alone, the aperture and shutter speed only where they are `Some`.
     pub exif_partly_read: bool,
+
+    /// The fields, by their `Data` key or `CommunityRating`, whose stored value
+    /// a caller keeps when this read found none: those the file's XMP packet
+    /// names, which Jellyfin reads there before the EXIF and this does not yet
+    /// (gl-1975), and the rating of a WebP or an AVIF, which Jellyfin cannot
+    /// open, so it keeps the user's.
+    pub kept_fields: Vec<&'static str>,
 
     /// The image width in pixels (`<= 0` when unknown → backfilled). Port of
     /// `Photo.Width`.
@@ -359,6 +367,8 @@ pub struct ExifTags {
     /// TIFF reader takes (`Tiff/File.cs`, `Read`), which `read_exif` reads for
     /// a `.tiff` only.
     xmp: Option<Vec<u8>>,
+    /// [`PhotoItem::kept_fields`].
+    kept_fields: Vec<&'static str>,
     /// IFD0's `ImageWidth` and `ImageLength`, a `.tiff`'s size.
     ifd0_size: (Option<i32>, Option<i32>),
     /// Set for a file TagLib opens without a positive size, of which only the
@@ -419,6 +429,7 @@ fn read_exif(path: &str) -> Option<ExifTags> {
     // which TagLib cannot open, keeps only a comment its EXIF holds (gl-1614).
     if header.is_none() {
         tags.comment = tags.comment.filter(|comment| !comment.is_empty());
+        tags.kept_fields = vec!["CommunityRating"];
         return Some(tags);
     }
     match extension.as_str() {
@@ -426,7 +437,10 @@ fn read_exif(path: &str) -> Option<ExifTags> {
             reader.rewind().ok()?;
             (tags.width, tags.height) = png_size(&mut reader);
         }
-        ".tiff" => (tags.width, tags.height) = tags.ifd0_size,
+        ".tiff" => {
+            (tags.width, tags.height) = tags.ifd0_size;
+            tags.kept_fields = xmp_fields(tags.xmp.as_deref().unwrap_or_default());
+        }
         _ => {}
     }
     // A CR2 without an Exif IFD is size-less too: TagLib#'s `IFDTag.ExifIFD`
@@ -440,6 +454,12 @@ fn read_exif(path: &str) -> Option<ExifTags> {
             ..
         } = tags.exif;
         return Some(ExifTags {
+            // A PNG's packet is not read yet: it may name either.
+            kept_fields: if extension == ".png" {
+                vec!["CameraMake", "CameraModel"]
+            } else {
+                tags.kept_fields
+            },
             exif: PhotoExif {
                 aperture,
                 shutter_speed,
@@ -456,6 +476,9 @@ fn read_exif(path: &str) -> Option<ExifTags> {
         ".png" => {
             reader.rewind().ok()?;
             let text = comment::png_text(&mut reader, len);
+            tags.kept_fields = xmp_fields(text.packet.as_deref().unwrap_or_default().as_bytes());
+            let software = text.software.filter(|software| !software.is_empty());
+            tags.exif.software = tags.exif.software.take().or(software);
             comment::first_comment([text.xmp, ifd, text.comment])
         }
         ".tiff" => {
@@ -516,6 +539,7 @@ fn jpeg_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<Exif
     };
     tags.width = Some(i32::from(header.width));
     tags.height = Some(i32::from(header.height));
+    tags.kept_fields = xmp_fields(header.xmp.as_deref().unwrap_or_default());
     let xmp = header.xmp.as_deref().map(comment::xmp_bytes_comment);
     tags.comment = Some(comment::first_comment([
         xmp.and_then(Result::ok).flatten(),
@@ -524,6 +548,31 @@ fn jpeg_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<Exif
         header.comment,
     ]));
     Some(tags)
+}
+
+/// The fields `PhotoProvider` takes from an XMP packet before the EXIF
+/// (TagLibSharp 2.3.0, `XmpTag.cs:1119-1340`): each one's name in the item's
+/// `Data`, or the rating's column, and the property it is read from. A position
+/// is not among them, as `XmpTag` reads none.
+const XMP_FIELDS: [(&str, &str); 8] = [
+    ("CameraMake", ":Make"),
+    ("CameraModel", ":Model"),
+    ("Software", ":CreatorTool"),
+    ("Orientation", ":Orientation"),
+    ("ExposureTime", ":ExposureTime"),
+    ("FocalLength", ":FocalLength"),
+    ("IsoSpeedRating", ":ISOSpeedRating"),
+    ("CommunityRating", ":Rating"),
+];
+
+/// The [`XMP_FIELDS`] whose property `packet` names.
+fn xmp_fields(packet: &[u8]) -> Vec<&'static str> {
+    let packet = String::from_utf8_lossy(packet);
+    XMP_FIELDS
+        .into_iter()
+        .filter(|(_, property)| packet.contains(property))
+        .map(|(field, _)| field)
+        .collect()
 }
 
 /// What an APP1 segment holding XMP starts with: `XmpTag.XAP_NS` and a NUL.
@@ -1165,6 +1214,7 @@ fn tags_from(exif: &exif::Exif) -> ExifTags {
             }
             _ => None,
         },
+        kept_fields: Vec::new(),
         ifd0_size: (long(Tag::ImageWidth), long(Tag::ImageLength)),
         partial: false,
     }
@@ -1363,7 +1413,8 @@ fn exif_datetime(exif: &exif::Exif) -> Option<DateTime<Utc>> {
 /// locked `Name`, and the dimensions, which are only taken when the tags carry
 /// positive ones. C# assigns the aperture and shutter speed only from a
 /// one-value RATIONAL entry and keeps them otherwise; here they come from any
-/// rational and are cleared without one (an owner decision, gl-1984).
+/// rational (gl-1984) and are `None` without one, which the scan does not take
+/// as cleared.
 /// Unconditional means a photo whose rating or comment tag was REMOVED has the
 /// field cleared on the next refresh — the file is the only source of truth
 /// for a photo, and upstream assigns both straight from the tag. It runs for
@@ -1375,6 +1426,7 @@ fn exif_datetime(exif: &exif::Exif) -> Option<DateTime<Utc>> {
 /// speed only where the file holds them (`PhotoProvider.cs:77-85` assigns
 /// those inside an `is RationalIFDEntry` check).
 fn apply_exif(item: &mut PhotoItem, tags: &ExifTags) {
+    item.kept_fields.clone_from(&tags.kept_fields);
     if tags.partial {
         item.exif_partly_read = true;
         item.exif.aperture = tags.exif.aperture.or(item.exif.aperture);
@@ -3488,6 +3540,67 @@ mod tests {
         provider.fetch(&mut item).await.expect("fetch");
         assert!(item.exif_partly_read);
         assert_eq!(item.exif.aperture, Some(2.8));
+    }
+
+    /// gl-1986: the fields Jellyfin reads from the packet first are named, so
+    /// that a stored one is not cleared; a CR2's packet is not read there, and
+    /// a size-less PNG's is not read here.
+    #[rstest::rstest]
+    #[case::jpeg("photo.jpg", [SOI, &segment(0xe1, &[XMP_APP1, &rated_packet()].concat()), SOF_1X1, EOI].concat(), &["CameraMake", "CommunityRating"])]
+    #[case::tiff("photo.tiff", tiff_file(true, 0, &[short_row(0x0100, 3), short_row(0x0101, 2), rated_row()], &[], &[], &[]), &["CameraMake", "CommunityRating"])]
+    #[case::a_tiff_without_a_size("photo.tiff", tiff_file(true, 0, &[rated_row()], &[], &[], &[]), &["CameraMake", "CommunityRating"])]
+    #[case::png("photo.png", png_sized(3, 2, &[(b"iTXt", [b"XML:com.adobe.xmp\0\0\0\0\0".as_slice(), &rated_packet()].concat())]), &["CameraMake", "CommunityRating"])]
+    #[case::a_png_without_a_size("photo.png", png_sized(0, 0, &[]), &["CameraMake", "CameraModel"])]
+    #[case::cr2("photo.cr2", cr2(&[rated_row()], &[long_row(0xa002, 3), long_row(0xa003, 2)]), &[])]
+    #[case::no_packet("photo.jpg", [SOI, SOF_1X1, EOI].concat(), &[])]
+    #[tokio::test]
+    async fn the_fields_an_xmp_packet_names_are_told(
+        #[case] name: &str,
+        #[case] bytes: Vec<u8>,
+        #[case] fields: &[&str],
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_temp(&dir, name, &bytes);
+        let provider = PhotoProvider::new(Arc::new(FakeProcessor::reporting(1, 1)));
+        let mut item = PhotoItem {
+            path,
+            ..Default::default()
+        };
+        provider.fetch(&mut item).await.expect("fetch");
+        assert!(item.exif_was_read || item.exif_partly_read);
+        assert_eq!(item.kept_fields, fields);
+    }
+
+    /// gl-1986: Jellyfin 12.4 stores a PNG's `Software` text; its `eXIf`
+    /// chunk's, which only Ferrofin reads (gl-1614), stands before it.
+    #[rstest::rstest]
+    #[case::its_text(&[(b"tEXt".as_slice(), b"Software\0shot 1.0".to_vec())], Some("shot 1.0"))]
+    #[case::an_empty_text(&[(b"tEXt".as_slice(), b"Software\0".to_vec())], None)]
+    #[case::its_exif_first(
+        &[(b"tEXt".as_slice(), b"Software\0shot 1.0".to_vec()), (b"eXIf".as_slice(), tiff_file(true, 0, &[(0x0131, 2, 3, b"FW\0".to_vec())], &[], &[], &[]))],
+        Some("FW")
+    )]
+    fn a_pngs_software_is_its_exifs_else_its_texts(
+        #[case] chunks: &[(&[u8], Vec<u8>)],
+        #[case] software: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_temp(&dir, "photo.png", &png_sized(3, 2, chunks));
+        let tags = read_exif(&path).expect("opened");
+        assert_eq!(tags.exif.software.as_deref(), software);
+    }
+
+    /// An XMP packet with a rating and a camera make.
+    fn rated_packet() -> Vec<u8> {
+        let props = "<xmp:Rating xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">5</xmp:Rating>\
+                     <tiff:Make xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\">ACME</tiff:Make>";
+        xmp_packet(props).into_bytes()
+    }
+
+    /// [`rated_packet`] as IFD0's `XMLPacket`.
+    fn rated_row() -> Row {
+        let packet = rated_packet();
+        (0x02bc, 1, u32::try_from(packet.len()).unwrap(), packet)
     }
 
     /// gl-1951: TagLibSharp 2.3.0's `ReadIHDRChunk` size, `None` for each
