@@ -1167,6 +1167,7 @@ impl SessionMessageBus for ProbeBus {
     ) -> bool {
         false
     }
+    fn disconnect(&self, _session_id: &str) {}
     fn send(&self, _session_id: &str, _message: String) -> bool {
         let free = self.sessions.try_lock().is_ok();
         self.lock_free_at_send.lock().unwrap().push(free);

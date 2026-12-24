@@ -2679,6 +2679,7 @@ mod tests {
         ) -> bool {
             false
         }
+        fn disconnect(&self, _session_id: &str) {}
         fn send(&self, session_id: &str, message: String) -> bool {
             self.sent.lock().unwrap().push((session_id.into(), message));
             true
