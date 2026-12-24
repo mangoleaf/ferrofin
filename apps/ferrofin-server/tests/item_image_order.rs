@@ -25,6 +25,7 @@ use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
 use ferrofin_traits::library::ScanTrigger;
@@ -73,10 +74,7 @@ async fn fixture() -> Fixture {
     let movie_path = temp.path().join(MOVIE);
     std::fs::create_dir_all(movie_path.parent().expect("parent")).expect("dir");
     std::fs::write(&movie_path, b"").expect("movie");
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),

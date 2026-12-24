@@ -822,10 +822,8 @@ struct Writes {
 }
 
 impl Writes {
-    async fn install(url: &str, media: &Path) -> Self {
-        let db = ferrofin_db::Database::connect(url)
-            .await
-            .expect("second connection");
+    async fn install(database: &Path, media: &Path) -> Self {
+        let db = ferrofin_db::test_support::file_db(database).await;
         sql::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
             .execute(db.writer())
             .await
@@ -1222,7 +1220,7 @@ impl Harness {
         };
         let (server, base, config) = boot::spawn_server(&client, make_config).await;
         let token = Self::login(&client, &base).await;
-        let writes = Writes::install(&config.database_url(), &media.root).await;
+        let writes = Writes::install(&config.database_path(), &media.root).await;
         let mut harness = Self {
             client,
             base,

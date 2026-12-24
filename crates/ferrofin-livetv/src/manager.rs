@@ -9220,7 +9220,6 @@ mod tests {
         }
     }
 
-    use ferrofin_db::Database;
     use ferrofin_model::live_tv::{ListingsProviderInfo, TunerHostInfo};
     use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
     use ferrofin_traits::stubs::LiveTvManager;
@@ -9370,8 +9369,7 @@ mod tests {
     async fn manager_with_fetcher(
         fetcher: std::sync::Arc<dyn SourceFetcher>,
     ) -> FerrofinLiveTvManager {
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = ferrofin_db::test_support::test_db().await;
         FerrofinLiveTvManager::new(
             db,
             fetcher,
@@ -9448,8 +9446,7 @@ mod tests {
 
     #[tokio::test]
     async fn info_lists_the_users_allowed_live_tv_once_a_tuner_exists() {
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = ferrofin_db::test_support::test_db().await;
         let users: Arc<dyn ferrofin_traits::library::UserManager> = Arc::new(
             ferrofin_core::user_manager::FerrofinUserManager::new(db.clone()),
         );
@@ -15952,8 +15949,7 @@ mod tests {
     async fn channel_favorites_filter_and_sort_first() {
         let mut sources = HashMap::new();
         sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = ferrofin_db::test_support::test_db().await;
         let users: Arc<dyn ferrofin_traits::library::UserManager> = Arc::new(
             ferrofin_core::user_manager::FerrofinUserManager::new(db.clone()),
         );
@@ -17291,8 +17287,7 @@ mod tests {
             format!("{}/available/countries", crate::schedules_direct::API_URL),
             r#"{"Europe":[{"shortName":"GBR"}]}"#.to_owned(),
         );
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = ferrofin_db::test_support::test_db().await;
         let mgr = FerrofinLiveTvManager::new(
             db,
             std::sync::Arc::new(FakeFetcher(map)),
@@ -18194,8 +18189,7 @@ mod tests {
         // date silently empties itself once that date rolls past.
         sources.insert("http://guide/xmltv.xml".to_owned(), dated(XMLTV));
         let fetcher = Arc::new(SwappableFetcher(std::sync::Mutex::new(sources)));
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = ferrofin_db::test_support::test_db().await;
         let mgr = FerrofinLiveTvManager::new(
             db,
             Arc::clone(&fetcher) as Arc<dyn SourceFetcher>,

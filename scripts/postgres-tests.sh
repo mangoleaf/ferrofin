@@ -2,7 +2,7 @@
 # The tests of ferrofin-db and ferrofin-server that need a PostgreSQL server, on the one
 # FERROFIN_TEST_DATABASE_URL names. A test that needs one lives in a test binary named `postgres*` or in a
 # unit-test module named `postgres`: no other is built or run here. Set the variable for these alone, since it
-# moves every test that opens `test_db()` to PostgreSQL.
+# moves every test that opens `test_db()` or `file_db()` to PostgreSQL.
 #
 #   FERROFIN_TEST_DATABASE_URL=postgres://... postgres-tests.sh [cargo nextest run options]
 #
