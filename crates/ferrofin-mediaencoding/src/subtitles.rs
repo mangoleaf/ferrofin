@@ -9,8 +9,8 @@
 //!
 //! - [`parser`] — the extension-keyed [`SubtitleEditParser`] ([`SubtitleParser`]).
 //! - [`srt`] / [`ssa`] / [`vtt`] / [`ttml`] / [`json_writer`] — the format load/save code, with
-//!   [`ssa_tags`] (SSA/ASS override tags to and from HTML) and [`ssa_style`] (styles
-//!   read from a script header).
+//!   [`ssa_tags`] (SSA/ASS override tags to and from HTML), [`ssa_style`] (styles
+//!   read from a script header) and [`webvtt_to_assa`] (WebVTT styles for the ASS writer).
 //! - [`dotnet`] / [`libse_text`] — the .NET runtime and libse helper behaviour the
 //!   writers' bytes depend on (colours, `decimal`, number formatting, line handling).
 //! - [`encoder`] — [`SubtitleEncoder`], with charset-detect → UTF-8 conversion
@@ -34,6 +34,7 @@ pub mod ssa_style;
 pub mod ssa_tags;
 pub mod ttml;
 pub mod vtt;
+pub mod webvtt_to_assa;
 
 pub use encoder::{
     NoopSubtitleIo, SubtitleEncoder, SubtitleInfo, SubtitleIo, SubtitleStream,

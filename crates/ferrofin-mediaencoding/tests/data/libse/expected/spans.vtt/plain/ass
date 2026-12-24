@@ -1,0 +1,56 @@
+[Script Info]
+; This is an Advanced Sub Station Alpha v4+ script.
+Title: 
+ScriptType: v4.00+
+PlayDepth: 0
+ScaledBorderAndShadow: Yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1
+Style: .y,Arial,20,&H0000FFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,1,1,2,10,10,10,1
+Style: .bg,Arial,20,&H00FFFFFF,&H0000FFFF,&H80FF0000,&H00000000,0,0,0,0,100,100,0,0,3,1,1,2,10,10,10,1
+Style: .all,Verdana,20,&H00030201,&H00808080,&H00800000,&H00000000,-1,-1,-1,0,100,100,0,0,3,1,2,2,10,10,10,1
+Style: .off,Arial,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,1,1,2,10,10,10,1
+Style: .strike,Arial,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,-1,100,100,0,0,3,1,1,2,10,10,10,1
+Style: .u,Arial,20,&H000000FF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,1,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,.y,,0,0,0,,whole cue
+Dialogue: 1,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\c&H00FFFF\3a&H80&\3c&HFF0000}two classes
+Dialogue: 2,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\c&H030201\3c&H800000\4c&H808080\shad2\fnVerdana\i0\b0\u1}overridden
+Dialogue: 3,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\c&H00FFFF}one{\3a&H80&\3c&HFF0000} then two</c
+Dialogue: 4,0:00:09.00,0:00:10.00,Default,,0,0,0,,{\c&H00FFFF}one{\3a&H80&\3c&HFF0000} two three</c{\c&H00FF00} four five</c> six six
+Dialogue: 5,0:00:11.00,0:00:12.00,Default,,0,0,0,,{\c&H00FFFF\c&H00FFFF\3a&H80&\3c&HFF0000}ab{\c&H00FFFF\i1}cd</e</c>f
+Dialogue: 6,0:00:13.00,0:00:14.00,Default,,0,0,0,,{\i1\i1\b1}ab{\c&HFF00FF\i1\b1}cd</e</c> aliased styles
+Dialogue: 7,0:00:15.00,0:00:16.00,Default,,0,0,0,,{\b1\c&H00FFFF\i1\b1\c&H00FFFF\i1\b1}abcd</ce</c> f
+Dialogue: 8,0:00:17.00,0:00:18.00,Default,,0,0,0,,{\c&H0000FF\i1}a rule named like a tag x
+Dialogue: 9,0:00:19.00,0:00:20.00,Default,,0,0,0,,unknown class
+Dialogue: 10,0:00:21.00,0:00:22.00,Default,,0,0,0,,wrong case{\c&H000000} black</c>
+Dialogue: 11,0:00:23.00,0:00:24.00,Default,,0,0,0,,no class{\c&H00FFFF} text after</c> it it
+Dialogue: 12,0:00:25.00,0:00:26.00,Default,,0,0,0,,the<00:00:00.799> quick<00:00:01.000> brown</c><00:00:01.200><c> f<00:00:01.200> fox</c>
+Dialogue: 13,0:00:27.00,0:00:28.00,Default,,0,0,0,,{\c&H00FFFF}😀😀😀{\3a&H80&\3c&HFF0000}😀 x</c>😀😀😀😀😀
+Dialogue: 14,0:00:29.00,0:00:30.00,Default,,0,0,0,,{\c&H00FFFF}a😀b{\3a&H80&\3c&HFF0000}😀😀😀</c>😀c
+Dialogue: 15,0:00:31.00,0:00:32.00,Default,,0,0,0,,{\c&H00FFFF}joined tag end
+Dialogue: 16,0:00:33.00,0:00:34.00,Default,,0,0,0,,<{\c&H00FFFF}oined close<
+Dialogue: 17,0:00:35.00,0:00:36.00,Default,,0,0,0,,<c.re{\c&H0000FF} 😀 world</c>  again</c>
+Dialogue: 18,0:00:37.00,0:00:38.00,Default,,0,0,0,,<c.re{\c&H0000FF}�</c>�😀
+Dialogue: 19,0:00:39.00,0:00:40.00,Default,,0,0,0,,{\c&H00FFFF}leading close x
+Dialogue: 20,0:00:41.00,0:00:42.00,Default,,0,0,0,,{\c&H00FFFF}never closed
+Dialogue: 21,0:00:43.00,0:00:44.00,.y,,0,0,0,,closed twice tail
+Dialogue: 22,0:00:45.00,0:00:46.00,.y,,0,0,0,,{\i1}italic{\i0} inside
+Dialogue: 23,0:00:47.00,0:00:48.00,Default,,0,0,0,,{\c&H00FFFF}{\i1}italic outside{\i0}
+Dialogue: 24,0:00:49.00,0:00:50.00,Default,,0,0,0,,<c.y one>a space in the class z
+Dialogue: 25,0:00:51.00,0:00:52.00,Default,,0,0,0,,{\c&H00FFFF\c&H0000ff&}font{\c} and class
+Dialogue: 26,0:00:53.00,0:00:54.00,Default,,0,0,0,,{\c&H00FFFF}first line\Nsecond{\3a&H80&\3c&HFF0000} line\Nthird</c> line line
+Dialogue: 27,0:00:55.00,0:00:56.00,Default,,0,0,0,,{\c&H00FFFF}bar x y z
+Dialogue: 28,0:00:57.00,0:00:58.00,Default,,0,0,0,,{\c&H00FFFF}escaped tag
+Dialogue: 29,0:00:59.00,0:01:00.00,Default,,0,0,0,,{\c&H00FFFF}<ruby>base<rt>text</rt></ruby> <lang en>hi</lang> x
+Dialogue: 30,0:01:01.00,0:01:02.00,Default,,0,0,0,,{\c&H00FFFF}digit class <c.é>accent</c>
+Dialogue: 31,0:01:03.00,0:01:04.00,Default,,0,0,0,,{\c&H00FFFF}{\an8}top
+Dialogue: 32,0:01:05.00,0:01:06.00,Default,,0,0,0,,{\c&H00FFFF}empty names none</c>
+Dialogue: 33,0:01:07.00,0:01:08.00,Default,,0,0,0,,{\c&H00FFFF}x < y and y > z
+Dialogue: 34,0:01:09.00,0:01:10.00,.y,,0,0,0,,
+Dialogue: 35,0:01:11.00,0:01:12.00,Default,,0,0,0,,
+Dialogue: 36,0:01:13.00,0:01:14.00,Default,,0,0,0,,{\c&H00FFFF}x y

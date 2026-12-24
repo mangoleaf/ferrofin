@@ -1027,6 +1027,8 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// `subtitle-cache` is when the extracted or converted copy of a subtitle
 /// track is served and when it is made again, which the subtitle stream
 /// operations, whose rows do not exist yet, and a burned-in track share.
+/// `subtitle-conversion` is the text those operations send when a subtitle is
+/// asked for in a format other than its own.
 /// `websocket-streams` is
 /// the `/socket` dashboard streams, which no contract operation describes;
 /// `trickplay-extraction` is the ffmpeg run that writes a video's trickplay
@@ -1101,6 +1103,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "static-file-ranges",
     "escape-charsets",
     "subtitle-cache",
+    "subtitle-conversion",
     "paging-sort",
     "websocket-streams",
     "scan-failure-isolation",
@@ -3633,6 +3636,34 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              other reader of the cache does; upstream reads the static ones, whose path of a \
              symlinked file is the link and not its target, so with PR 18577 each switch \
              between a graphical and a text track there extracts the file again.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "subtitle-conversion",
+        upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
+        upstream_method: "ConvertSubtitles",
+        ferrofin: "What a text subtitle asked for in another format is answered with: \
+                   ferrofin-mediaencoding subtitles/encoder.rs convert_subtitles, filter_events \
+                   and Writer, compared with ConvertSubtitles, FilterEvents and TryGetWriter, and \
+                   a WebVTT source asked for as ASS (gl-816), ssa.rs to_text_ass and \
+                   webvtt_to_assa.rs, compared with AdvancedSubStationAlpha.ToText, \
+                   WebVttToAssa.Convert, WebVttHelper.GetStyles and GetSsaStylesFromHeader of \
+                   libse 4.0.12, the version Jellyfin 12.4 pins. The other loaders and writers \
+                   are held to the output of that libse by the byte-for-byte cases of \
+                   subtitle_libse_conversions.rs, not by a comparison of their code.",
+        date: "2026-12-23",
+        divergences: &[
+            "An SSA or ASS script's Comment: events are left out of WebVTT, SubRip, TTML and \
+             JSON, where Jellyfin shows them as subtitle lines. A Jellyfin bug, deliberately \
+             not ported.",
+            "One conversion writes at most 32 Mi UTF-16 units through the class tags of a \
+             WebVTT source, and as many bytes of repeated style fields; past that a cue only \
+             loses its tags and a style is the default one. libse has no limit, so a crafted \
+             file of a few megabytes makes it write gigabytes.",
+            "A WebVTT file asked for as ASS is converted whatever its NOTE says. libse looks \
+             for [V4+ Styles], [V4 Styles] and the two TTML namespaces anywhere in the header \
+             first, and a NOTE holding one leaves the class tags as text. A Jellyfin bug, \
+             deliberately not ported.",
         ],
     },
     VerifiedSubsystem {
