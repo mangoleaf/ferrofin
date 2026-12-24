@@ -333,6 +333,13 @@ mod tests {
             .await
             .expect("read");
 
+        // Without sqlx's own lock: the server frees that of a failed try a little
+        // after its connection closes, which can be too late for these short waits.
+        let later = |sql| {
+            let mut migrator = later(sql);
+            migrator.set_locking(false);
+            migrator
+        };
         let migrator =
             later(r#"CREATE TABLE "Before" (); ALTER TABLE "BaseItems" ADD COLUMN "Later" BIGINT"#);
         let short = Duration::from_millis(20);
