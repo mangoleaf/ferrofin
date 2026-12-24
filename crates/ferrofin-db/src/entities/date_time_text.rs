@@ -105,7 +105,7 @@ fn parse_stored(text: &str) -> Option<DateTime<Utc>> {
     Some(NaiveDateTime::new(date, time).and_utc())
 }
 
-/// sqlx-sqlite 0.9.0's `decode_datetime_from_text` (MIT OR Apache-2.0,
+/// sqlx-sqlite 0.9.1's `decode_datetime_from_text` (MIT OR Apache-2.0,
 /// copyright SQLx Contributors and LaunchBadge, LLC), verbatim but for its
 /// comments (one credits Diesel's pattern list as its model): RFC 3339, then
 /// SQLite's date layouts in the order its documentation lists them, each with
