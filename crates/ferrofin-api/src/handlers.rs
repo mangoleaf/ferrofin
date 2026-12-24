@@ -5376,8 +5376,11 @@ pub const VERIFIED: &[Verified] = &[
                (SessionManager.OnPlaybackStopped: the negative-position refusal after releasing the \
                live stream, the reported NowPlayingQueue and PlaylistItemId, RemoveNowPlayingItem's \
                PlayState reset and ClearTranscodingInfo, save_stopped_play_state per session user \
-               unless the playback failed, close_live_stream_if_needed, the log line and the \
-               PlaybackStopped event's MediaInfo named from info.Item (PlaybackSession::stopped_item): \
+               unless the playback failed, close_live_stream_if_needed \
+               (CloseLiveStreamIfNeededAsync, whose close is media_source_manager.rs \
+               close_live_stream: MediaSourceManager.CloseLiveStream, nothing for an id with no \
+               open stream), the log line and the PlaybackStopped event's MediaInfo named from \
+               info.Item (PlaybackSession::stopped_item): \
                the stop's own Item as sent (reported_media_info), else the now-playing item when \
                the stop names it (info.Item = current), else the row the stop read \
                (playback_media_info), none once \
