@@ -466,7 +466,9 @@ impl Decompressor {
 
     /// Whether libjpeg warned during the call that just failed. A fatal
     /// error may have followed the warning: TurboJPEG reports the two the
-    /// same way.
+    /// same way. libjpeg-turbo's change log says 3.2.2 fixed that, but the fix
+    /// covers only the errors TurboJPEG raises itself: libjpeg's own still
+    /// read as the warning (libjpeg-turbo's issue 973, open on 2026-12-23).
     fn warned(&mut self) -> bool {
         // SAFETY: the handle is the live instance `new` created.
         unsafe { raw::tj3GetErrorCode(self.0) == raw::TJERR_TJERR_WARNING.cast_signed() }
@@ -832,9 +834,10 @@ mod tests {
     }
 
     /// A fatal error is a failure, which the caller answers with the `image`
-    /// crate's decode: here a scan that names a Huffman table the file never
+    /// crate's decode: here a frame whose quantization table the file never
     /// defines. It is one after a warning too (two bytes that belong to no
-    /// segment, before the scan), which TurboJPEG reports as a warning alone.
+    /// segment, before the scan), which TurboJPEG reports as a warning alone,
+    /// 3.2.2 included ([`Decompressor::warned`]).
     #[rstest]
     #[case::fatal(false)]
     #[case::fatal_after_a_warning(true)]

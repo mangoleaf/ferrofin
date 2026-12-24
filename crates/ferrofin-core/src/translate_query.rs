@@ -2678,13 +2678,14 @@ const UNDETERMINED_LANGUAGE: &str = "und";
 /// below it (see [`push_item_version_or_folder_matching`]). Then the four
 /// single-language `HasNo*TrackWithLanguage` filters (`:826-895`), each the
 /// complement of the same roll-up for its stream type and, for the internal
-/// and external subtitle forms, its side of `IsExternal`.
+/// and external subtitle forms, its side of `IsExternal`. Their language is
+/// matched under every code a stream in it can carry
+/// (`GetStreamLanguageCodes`), any casing of `und` as `und`.
 ///
-/// The lists are matched exactly as stored — no `NormalizeLanguage` (unlike
-/// the single-language filters) and no case folding, so the
-/// `StreamType`/`Language` index serves the `IN`. Empty lists and blank
-/// languages push nothing: the statement is byte-identical to one without
-/// the filters.
+/// The lists are matched exactly as stored — no such codes and no case
+/// folding, so the `StreamType`/`Language` index serves the `IN`. Empty lists
+/// and blank languages push nothing: the statement is byte-identical to one
+/// without the filters.
 fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     for (languages, stream_type) in [
         (&filter.subtitle_languages, MediaStreamTypeEntity::Subtitle),
@@ -2727,7 +2728,7 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
         let Some(language) = non_blank(language.as_ref()) else {
             continue;
         };
-        let languages = [normalize_language(language)];
+        let languages = crate::localization_manager::media_stream_language_codes(language);
         qb.push(" AND NOT ");
         push_item_version_or_folder_matching(qb, MediaTable::Streams, &|qb, alias| {
             push_stream_match(qb, alias, stream_type, &languages);
@@ -2738,17 +2739,6 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
                 ));
             }
         });
-    }
-}
-
-/// v12.2 `NormalizeLanguage` (`TranslateQuery.cs:69-71`): any casing of
-/// `und` is the code that also matches a stream with no language; every
-/// other code is kept as given.
-fn normalize_language(language: &str) -> String {
-    if language.eq_ignore_ascii_case(UNDETERMINED_LANGUAGE) {
-        UNDETERMINED_LANGUAGE.to_owned()
-    } else {
-        language.to_owned()
     }
 }
 

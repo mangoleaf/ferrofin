@@ -186,3 +186,37 @@ fn parse_file_extra_tokens_parse_to_values(
     assert_eq!(actual.is_forced, is_forced);
     assert_eq!(actual.is_hearing_impaired, is_hearing_impaired);
 }
+
+/// `ParseFile_Culture_StoresItsLanguageCode` (`ExternalPathParserTests.cs:122-139`
+/// at `060233101d`).
+#[rstest]
+// Upstream's table lists ze before the zho code it shares with Chinese.
+#[case("ze", "Chinese (Bilingual)", &["ze", "zho", "chi"], "zho")]
+// A hyphen in the display name does not make a culture a variant.
+#[case("el", "Greek, Modern (1453-)", &["ell", "gre"], "ell")]
+#[case("pt-br", "pt-br", &["pt-br", "por"], "pt-br")]
+fn parse_file_culture_stores_its_language_code(
+    #[case] tag: &str,
+    #[case] name: &str,
+    #[case] codes: &[&str],
+    #[case] expected: &str,
+) {
+    struct OneCulture(CultureDto);
+    impl LocalizationManager for OneCulture {
+        fn find_language_info(&self, language: &str) -> Option<CultureDto> {
+            (language == self.0.two_letter_iso_language_name).then(|| self.0.clone())
+        }
+    }
+    let localization = OneCulture(CultureDto {
+        two_letter_iso_language_name: tag.to_owned(),
+        ..culture(name, codes)
+    });
+    let options = NamingOptions::new();
+    let parser = ExternalPathParser::new(&options, &localization, DlnaProfileType::Subtitle);
+
+    let actual = parser
+        .parse_file(&format!("My.Video.{tag}.srt"), Some(&format!(".{tag}")))
+        .expect("should parse");
+
+    assert_eq!(actual.language.as_deref(), Some(expected));
+}

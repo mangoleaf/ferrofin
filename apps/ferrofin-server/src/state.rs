@@ -2932,9 +2932,6 @@ pub async fn build_app_state(
         // A genre or studio link to a name with no row yet carries the id its
         // row is created with (gl-1597).
         .with_by_name_identity(by_name_identity.clone())
-        // The `MediaSources`' default-stream selection normalizes languages
-        // through the same localization the media-source manager does.
-        .with_localization(Arc::clone(&localization))
         // `GetMappedPath` maps `Path` and the sources through `PathSubstitutions`.
         .with_configuration(Arc::clone(&config_trait)),
     );
