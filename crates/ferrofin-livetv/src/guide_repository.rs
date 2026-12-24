@@ -27,7 +27,7 @@ pub(crate) type UserRestrictions<'a> =
 /// `id_column`, a trusted column expression (never a value). A guide row whose
 /// item is not stored yet is not shown to such a user.
 pub(crate) fn push_item_restrictions(
-    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    qb: &mut sql::QueryBuilder<'_>,
     id_column: &str,
     (filter, user): &(&dyn ParentalRestrictions, InternalItemsQuery),
 ) {
@@ -137,8 +137,8 @@ fn channel_rows_query(
     restrictions: UserRestrictions<'_>,
     stored_items_only: bool,
     order: ChannelOrder<'_>,
-) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb = sqlx::QueryBuilder::new(
+) -> sql::QueryBuilder<'static> {
+    let mut qb = sql::QueryBuilder::new(
         r#"SELECT "FerrofinLiveTvChannels"."Id","FerrofinLiveTvChannels"."TvgId",
                   "FerrofinLiveTvChannels"."ExternalId","FerrofinLiveTvChannels"."Name",
                   "FerrofinLiveTvChannels"."Number","FerrofinLiveTvChannels"."ChannelType",
@@ -273,7 +273,7 @@ pub async fn channel_rows_by_ids(
     // can name thousands of items and a channel only has to be one of them for
     // this lookup to run.
     for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+        let mut qb = sql::QueryBuilder::new(
             r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" IN ("#,
         );
@@ -322,8 +322,8 @@ pub async fn channel_program_rows(
 }
 
 /// [`channel_program_rows`]'s statement, shared with its plan pin.
-fn channel_program_rows_query(channel_id: &str) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(PROGRAM_SELECT);
+fn channel_program_rows_query(channel_id: &str) -> sql::QueryBuilder<'static> {
+    let mut qb = sql::QueryBuilder::new(PROGRAM_SELECT);
     qb.push(r#" WHERE p."ChannelId" = "#);
     qb.push_bind(channel_id.to_owned());
     qb
@@ -345,7 +345,7 @@ pub async fn program_rows_by_ids(
 ) -> Result<std::collections::HashMap<Uuid, ProgramRow>, ServiceError> {
     let mut out = std::collections::HashMap::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(PROGRAM_SELECT);
+        let mut qb = sql::QueryBuilder::new(PROGRAM_SELECT);
         qb.push(r#" WHERE p."Id" IN ("#);
         let mut separated = qb.separated(", ");
         for id in chunk {
@@ -565,7 +565,7 @@ pub(crate) async fn programs_with_tag_values(
 ) -> Result<std::collections::HashSet<Uuid>, ServiceError> {
     let mut out = std::collections::HashSet::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+        let mut qb = sql::QueryBuilder::new(
             r#"SELECT DISTINCT m."ItemId" FROM "ItemValuesMap" m
                JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
                WHERE v."Type" = "#,
@@ -642,9 +642,8 @@ async fn delete_by_id(
 }
 
 /// The statement deleting the rows of `table` whose ids are `ids`.
-fn delete_by_id_statement(table: &'static str, ids: &[String]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
-        sqlx::QueryBuilder::new(format!(r#"DELETE FROM "{table}" WHERE "Id" IN ("#));
+fn delete_by_id_statement<'q>(table: &'static str, ids: &'q [String]) -> sql::QueryBuilder<'q> {
+    let mut qb = sql::QueryBuilder::new(format!(r#"DELETE FROM "{table}" WHERE "Id" IN ("#));
     let mut separated = qb.separated(", ");
     for id in ids {
         separated.push_bind(id);
@@ -949,22 +948,18 @@ pub mod test_support {
     /// The `EXPLAIN QUERY PLAN` details of `qb`'s statement, in plan order.
     pub async fn plan(
         db: &Database,
-        mut qb: sqlx::QueryBuilder<sqlx::Sqlite>,
+        qb: sql::QueryBuilder<'_>,
     ) -> Result<Vec<String>, ServiceError> {
-        use sqlx::Execute as _;
-        let mut query = qb.build();
-        let args = query
-            .take_arguments()
-            .map_err(|e| ServiceError::Backend(e.to_string()))?
-            .unwrap_or_default();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = qb.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let rows = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .map_err(db_err)?;
         Ok(rows
             .iter()
-            .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+            .map(|row| row.get::<String, _>("detail"))
             .collect())
     }
 

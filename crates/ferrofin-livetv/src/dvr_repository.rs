@@ -6,10 +6,9 @@
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::live_tv::{RecordingQuery, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto};
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_traits::error::{ServiceError, db_err};
@@ -473,7 +472,7 @@ pub async fn recording_row(
     db: &Database,
     recording_id: Uuid,
 ) -> Result<Option<RecordingRow>, ServiceError> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(RECORDING_SELECT);
+    let mut qb = QueryBuilder::new(RECORDING_SELECT);
     qb.push(r#" WHERE r."Id" = "#)
         .push_bind(guid_to_db(recording_id));
     qb.build_query_as()
@@ -494,9 +493,9 @@ pub async fn recording_rows(
     db: &Database,
     query: &RecordingQuery,
 ) -> Result<Vec<RecordingRow>, ServiceError> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(RECORDING_SELECT);
+    let mut qb = QueryBuilder::new(RECORDING_SELECT);
     let mut first = true;
-    let mut separator = |qb: &mut QueryBuilder<Sqlite>| {
+    let mut separator = |qb: &mut QueryBuilder<'_>| {
         qb.push(if first { " WHERE " } else { " AND " });
         first = false;
     };

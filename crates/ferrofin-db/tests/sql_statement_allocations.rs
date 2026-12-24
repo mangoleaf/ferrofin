@@ -1,5 +1,5 @@
 //! A statement of the statement type ([`ferrofin_db::sql`]) allocates no more
-//! than the same one through sqlx.
+//! than the same one through sqlx, nor does one its builder put together.
 //!
 //! The statement type keeps typed binds and encodes them when it runs, where
 //! sqlx encodes each as it is bound. A second list of binds, a second copy of
@@ -78,6 +78,27 @@ async fn allocations(statement: impl Future<Output = ()>) -> usize {
     ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0)
 }
 
+/// Puts together a lookup of `$ids` owned ids and runs it.
+macro_rules! built {
+    ($library:ident, $pool:expr, $ids:expr) => {
+        async {
+            let mut qb =
+                $library::QueryBuilder::new(r#"SELECT "Name", "Id" FROM "Things" WHERE "Id" IN ("#);
+            let mut ids = qb.separated(", ");
+            for _ in 0..$ids {
+                ids.push_bind("id".to_owned());
+            }
+            qb.push(")");
+            let rows: Vec<(String, String)> = qb
+                .build_query_as()
+                .fetch_all($pool)
+                .await
+                .expect("built lookup");
+            assert_eq!(rows.len(), 1);
+        }
+    };
+}
+
 /// Runs each statement shape once and gives its allocations, its constructors
 /// taken from `$library` (`sqlx`, or the statement type's `sql`).
 macro_rules! run_shapes {
@@ -125,16 +146,21 @@ macro_rules! run_shapes {
                 assert_eq!(done.rows_affected(), 1);
             })
             .await,
+            allocations(built!($library, pool, 1)).await,
+            allocations(built!($library, pool, 15)).await,
         ]
     }};
 }
 
 /// The shapes [`run_shapes`] runs, in its order.
-const SHAPES: [&str; 4] = [
+const SHAPES: [&str; 6] = [
     "a value by an owned id, as `guid_to_db` gives",
     "a value by a borrowed id",
     "a list of rows",
     "a write of four binds",
+    "a built lookup by one id",
+    // Where the second list of binds costs one more: see `INLINE_BINDS`.
+    "a built lookup by a list of ids",
 ];
 
 #[tokio::test(flavor = "current_thread")]

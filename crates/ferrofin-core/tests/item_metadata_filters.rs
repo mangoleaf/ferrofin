@@ -28,7 +28,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::LinkedChildType;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
@@ -36,7 +36,6 @@ use ferrofin_model::entities::{SeriesStatus, TrailerType};
 use ferrofin_model::entities_media::ParentalRatingScore;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository as _};
-use sqlx::{Execute as _, Row as _};
 use uuid::Uuid;
 
 /// A continuing series with no rating of its own; its one episode is rated.
@@ -503,11 +502,8 @@ async fn translated_ids(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<
 
 /// Every item the translated statement for `filter` selects.
 async fn translated_all(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<Uuid> {
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = query.sql().as_str().to_owned();
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    build_query(filter, QueryShape::IdsOnly)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("query")
@@ -676,11 +672,12 @@ async fn maximum_rating_never_exceeds_the_users_limit() {
 
 /// `EXPLAIN QUERY PLAN` of `filter` as `GetItemIdsList` would run it.
 async fn plan(db: &Database, filter: &InternalItemsQuery) -> String {
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(filter, QueryShape::IdsOnly)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")

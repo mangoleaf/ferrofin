@@ -17,6 +17,9 @@
 //! - It runs on an [`Executor`], and its rows are [`Row`]s, whichever the
 //!   backend.
 //!
+//! SQL put together at run time goes through a [`QueryBuilder`], which has
+//! sqlx's names too and ends in one of these statements.
+//!
 //! Call the constructors by path (`sql::query`), not through a `use` of the
 //! function: `tests/sql_boundary.rs` counts them by that path.
 
@@ -36,11 +39,23 @@ use sqlx::{
 
 pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
+mod query_builder;
+
+pub use query_builder::{QueryBuilder, Separated};
+
+/// A database a statement can run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// SQLite.
+    Sqlite,
+}
+
 /// How many binds a statement keeps without allocating: as many as the first
 /// allocation of the argument list sqlx builds holds (a `Vec`'s smallest), so
 /// a point lookup allocates no more here than through sqlx. The binds past
 /// these are kept in a list of their own, which can cost a long statement one
-/// allocation more than sqlx makes.
+/// allocation more than sqlx makes. A [`QueryBuilder`] saves that one: it hands
+/// its text over, where sqlx's shares it.
 const INLINE_BINDS: usize = 4;
 
 /// The type of a bound value. A NULL carries it too ([`BindValue::Null`]):
@@ -166,9 +181,10 @@ where
     }
 }
 
-/// A statement's binds in order, the first [`INLINE_BINDS`] in place.
+/// A statement's binds in order, taken out of one by [`Query::into_parts`].
 #[derive(Default)]
-struct Binds<'q> {
+pub struct Binds<'q> {
+    /// The first [`INLINE_BINDS`].
     inline: [Option<BindValue<'q>>; INLINE_BINDS],
     rest: Vec<BindValue<'q>>,
 }
@@ -512,6 +528,13 @@ impl<'q> Query<'q> {
     pub fn bind(mut self, value: impl Bind<'q>) -> Self {
         self.binds.push(value.into_bind());
         self
+    }
+
+    /// The statement's text and its binds, for a [`QueryBuilder`] that goes on
+    /// from them ([`QueryBuilder::with_arguments`]).
+    #[must_use]
+    pub fn into_parts(self) -> (SqlStr, Binds<'q>) {
+        (self.sql, self.binds)
     }
 
     /// Runs the statement and says how many rows it changed.

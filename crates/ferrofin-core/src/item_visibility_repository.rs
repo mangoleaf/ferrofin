@@ -96,8 +96,8 @@ pub(crate) async fn playlists(
 }
 
 /// [`playlists`]' statement.
-fn playlists_statement(top_parents: &[Uuid]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut query = sqlx::QueryBuilder::new(r#"SELECT * FROM "BaseItems" WHERE "Type" = "#);
+fn playlists_statement(top_parents: &[Uuid]) -> sql::QueryBuilder<'static> {
+    let mut query = sql::QueryBuilder::new(r#"SELECT * FROM "BaseItems" WHERE "Type" = "#);
     query.push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default());
     if !top_parents.is_empty() {
         query.push(r#" AND "TopParentId" IN ("#);
@@ -116,7 +116,7 @@ pub(crate) async fn linked_children(
 ) -> Result<Vec<(String, String)>, ServiceError> {
     let mut pairs = Vec::new();
     for chunk in ferrofin_db::padded_in_chunks(parent_ids) {
-        let mut query = sqlx::QueryBuilder::new(
+        let mut query = sql::QueryBuilder::new(
             r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" WHERE "ParentId" IN ("#,
         );
         let mut separated = query.separated(",");
@@ -159,7 +159,7 @@ pub(crate) async fn playlist_access(
 ) -> Result<Vec<(String, Option<String>, bool, bool)>, ServiceError> {
     let mut access = Vec::new();
     for chunk in ferrofin_db::padded_in_chunks(playlist_ids) {
-        let mut query = sqlx::QueryBuilder::new(
+        let mut query = sql::QueryBuilder::new(
             r#"SELECT p."PlaylistId", p."OwnerUserId", p."OpenAccess",
             EXISTS(SELECT 1 FROM "FerrofinPlaylistShares" s WHERE s."PlaylistId" = p."PlaylistId" AND s."UserId" = "#,
         );
@@ -192,17 +192,16 @@ mod tests {
     /// follow the playlists, never the library.
     #[tokio::test]
     async fn the_playlist_candidates_seek_their_type() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         // No scope, and every length a padded scope list takes (gl-1243).
         let scopes = std::iter::once(0)
             .chain((1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_u128 << k));
         for top_parents in scopes.map(|n| (1..=n).map(Uuid::from_u128).collect::<Vec<_>>()) {
-            let mut builder = playlists_statement(&top_parents);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = playlists_statement(&top_parents);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")

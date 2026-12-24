@@ -20,11 +20,11 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql::QueryBuilder;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -302,7 +302,7 @@ async fn newest_series(
     filter: &InternalItemsQuery,
 ) -> Result<Vec<(String, Option<DateTime<Utc>>)>, ServiceError> {
     use futures_util::TryStreamExt;
-    let Some(mut newest_rows) = build_newest_series_rows_query(filter) else {
+    let Some(newest_rows) = build_newest_series_rows_query(filter) else {
         return build_latest_tv_series_query(filter)
             .build_query_as()
             .fetch_all(db.pool())
@@ -359,8 +359,8 @@ async fn count_children(
 }
 
 /// The [`count_children`] statement for one chunk of `ids`.
-fn count_children_query(column: &str, kind: BaseItemKind, ids: &[Uuid]) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
+fn count_children_query(column: &str, kind: BaseItemKind, ids: &[Uuid]) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(format!(
         r#"SELECT b."{column}", COUNT(*) FROM "BaseItems" AS b WHERE +b."Type" = "#
     ));
     qb.push_bind(stored_type_name(kind).unwrap_or_default());
@@ -382,7 +382,7 @@ async fn allowed_ids(
 ) -> Result<HashSet<Uuid>, ServiceError> {
     let mut allowed = HashSet::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: QueryBuilder<Sqlite> =
+        let mut qb =
             QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" IN ("#);
         let mut list = qb.separated(", ");
         for id in chunk {
@@ -407,12 +407,11 @@ async fn allowed_ids(
 /// step joined by ` | ` — for the plan pins in the tests, kept here so the
 /// SQL stays inside the repository boundary.
 #[cfg(test)]
-pub(crate) async fn explain(db: &Database, mut qb: QueryBuilder<Sqlite>) -> String {
-    use sqlx::{Execute as _, Row as _};
-    let mut query = qb.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+pub(crate) async fn explain(db: &Database, qb: QueryBuilder<'_>) -> String {
+    let (sql, args) = qb.build().into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")

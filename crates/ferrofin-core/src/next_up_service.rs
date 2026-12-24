@@ -67,7 +67,7 @@ use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities_media::airs_numbers;
@@ -81,7 +81,6 @@ use ferrofin_traits::persistence::{
 };
 
 use ferrofin_db::enums::LinkedChildType;
-use sqlx::{QueryBuilder, Sqlite};
 
 use crate::db_error::db_err;
 use crate::item_repository::{
@@ -833,8 +832,8 @@ fn projection_query(
     series_keys: &[String],
     access: &Access<'_>,
     rewatching: bool,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
                   bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
                   bi."IsVirtualItem", bi."PrimaryVersionId",
@@ -911,7 +910,6 @@ pub fn next_up_projection_sql(
     };
     projection_query("Episode", "user", &keys, &access, rewatching)
         .sql()
-        .as_str()
         .to_owned()
 }
 
@@ -937,8 +935,8 @@ fn specials_query(
     episode_type: &'static str,
     series_keys: &[String],
     access: &Access<'_>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
                   bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
                   bi."Data"
@@ -965,10 +963,7 @@ pub fn next_up_specials_sql(
         filter,
         top_parents,
     };
-    specials_query("Episode", &keys, &access)
-        .sql()
-        .as_str()
-        .to_owned()
+    specials_query("Episode", &keys, &access).sql().to_owned()
 }
 
 /// The access scope of one batch: the resolved query and the libraries its
@@ -980,12 +975,12 @@ struct Access<'a> {
 
 /// Pushes C# `ApplyAccessFiltering` on `bi` for the batch's scope
 /// ([`push_access_filter`]); its libraries may drive the pools' seeks.
-fn push_access(qb: &mut QueryBuilder<Sqlite>, access: &Access<'_>) {
+fn push_access(qb: &mut QueryBuilder<'_>, access: &Access<'_>) {
     push_access_filter(qb, access.filter, access.top_parents, TopParentTerm::Seek);
 }
 
 /// Pushes ` AND bi."SeriesPresentationUniqueKey" IN (…)` (`NULL` when empty).
-fn push_series_keys(qb: &mut QueryBuilder<Sqlite>, series_keys: &[String]) {
+fn push_series_keys(qb: &mut QueryBuilder<'_>, series_keys: &[String]) {
     qb.push(r#" AND bi."SeriesPresentationUniqueKey" IN ("#);
     if series_keys.is_empty() {
         qb.push("NULL");

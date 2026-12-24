@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use ferrofin_db::sql;
 use uuid::Uuid;
 
 use super::{LatestCard, LatestEpisode, analyse_series, choose_cards};
@@ -221,7 +222,7 @@ async fn step_two_tests_played_per_row() {
             Some(at(0)),
         )
     };
-    let sql = build().sql().as_str().to_owned();
+    let sql = build().sql().to_owned();
     assert!(
         !sql.contains(r#"bi."Id" IN (SELECT ud."ItemId""#),
         "no played list built for the rows themselves: {sql}"
@@ -316,9 +317,8 @@ async fn step_two_selects_what_the_played_lists_select() {
                 .into_iter()
                 .map(|row| row.0)
                 .collect();
-        let mut oracle = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE 1 = 1"#,
-        );
+        let mut oracle =
+            sql::QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE 1 = 1"#);
         crate::translate_query::append_predicates(&mut oracle, &filter);
         oracle
             .push(r#" AND bi."SeriesName" IN ("#)

@@ -15,7 +15,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
@@ -143,16 +143,15 @@ async fn plan(db: &Database, sql: &str) -> String {
 /// This keeps the oracle's predicates, grouping, ordering and binds identical.
 async fn full_row_page(db: &Database, filter: &InternalItemsQuery) -> Vec<BaseItemEntity> {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::Execute as _;
 
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = query
-        .sql()
+    let (sql, args) = build_query(filter, QueryShape::IdsOnly)
+        .build()
+        .into_parts();
+    let sql = sql
         .as_str()
         .replacen(r#"SELECT bi."Id" FROM"#, "SELECT bi.* FROM", 1);
-    sqlx::query_as_with(sqlx::AssertSqlSafe(sql), args)
+    QueryBuilder::with_arguments(sql, args)
+        .build_query_as()
         .fetch_all(db.pool())
         .await
         .expect("full-row page")
@@ -325,7 +324,6 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
 #[tokio::test]
 async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
@@ -340,11 +338,12 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
         ],
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -516,7 +515,6 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
 #[tokio::test]
 async fn grouped_browse_plan_computes_representatives_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
@@ -528,11 +526,12 @@ async fn grouped_browse_plan_computes_representatives_once() {
         order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -862,13 +861,12 @@ async fn plan_rows(
     filter: &InternalItemsQuery,
     shape: ferrofin_core::translate_query::QueryShape,
 ) -> Vec<(i64, i64, String)> {
-    use sqlx::{Execute as _, Row as _};
-
-    let mut builder = ferrofin_core::translate_query::build_query(filter, shape);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = ferrofin_core::translate_query::build_query(filter, shape)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -978,7 +976,6 @@ async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
 #[allow(clippy::too_many_lines)] // every person filter shape, scoped and not
 async fn person_filters_plan_starts_from_the_persons_credits() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB10)).await;
@@ -1040,11 +1037,10 @@ async fn person_filters_plan_starts_from_the_persons_credits() {
         }
     }
     for (filter, shape) in filters {
-        let mut builder = build_query(&filter, shape);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, shape).build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -1430,7 +1426,6 @@ async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
         assert!(
             !build_query(&other, QueryShape::FullRows)
                 .sql()
-                .as_str()
                 .contains("movie_page")
         );
     }
@@ -1441,12 +1436,7 @@ async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
         QueryShape::GroupedCount,
         QueryShape::TypeCounts,
     ] {
-        assert!(
-            !build_query(&filter, shape)
-                .sql()
-                .as_str()
-                .contains("movie_page")
-        );
+        assert!(!build_query(&filter, shape).sql().contains("movie_page"));
     }
 }
 
@@ -1716,7 +1706,6 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
     use ferrofin_core::FerrofinLinkedChildrenService;
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use ferrofin_traits::persistence::LinkedChildrenService as _;
-    use sqlx::Execute as _;
 
     let db = sqlite_db().await;
     let (artist, person) = (Uuid::new_v4(), Uuid::new_v4());
@@ -1740,20 +1729,19 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
         .collect();
     assert_eq!(ids, [artist]);
 
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let plan = sqlx::query_with(
-        sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {}", query.sql().as_str())),
-        args,
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("explain")
-    .iter()
-    .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
-    .collect::<Vec<_>>()
-    .join(" | ");
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
+        .fetch_all(db.pool())
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join(" | ");
     assert!(
         plan.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"),
         "{plan}"
@@ -1778,7 +1766,6 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
 #[tokio::test]
 async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
@@ -1787,11 +1774,12 @@ async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
             names: Vec::from_fn(n, |i| format!("Studio {i}")),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::IdAndCleanName);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, QueryShape::IdAndCleanName)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -1814,7 +1802,6 @@ async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
 #[tokio::test]
 async fn name_sort_plan_sorts_rather_than_walking_the_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     for order in [SortOrder::Ascending, SortOrder::Descending] {
@@ -1825,11 +1812,12 @@ async fn name_sort_plan_sorts_rather_than_walking_the_clean_name_index() {
             order_by: vec![(ItemSortBy::Name, order)],
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, QueryShape::FullRows)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -3227,7 +3215,6 @@ async fn series_date_played_orders_series_by_their_newest_finished_episode() {
 #[tokio::test]
 async fn series_date_played_plan_groups_the_users_plays_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
     let db = sqlite_db().await;
     let user = series_play_fixture(&db).await;
@@ -3241,11 +3228,12 @@ async fn series_date_played_plan_groups_the_users_plays_once() {
         limit: Some(100),
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")

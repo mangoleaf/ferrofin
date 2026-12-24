@@ -19,11 +19,10 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::ItemValueType;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
-use sqlx::{Execute, QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -54,14 +53,10 @@ use crate::translate_query::{
 ///   ` AND …` terms, and a top-level `OR` would take them on its last arm
 ///   only. Nothing checks this; the caller keeps it.
 fn before_group_by<'q>(
-    mut query: impl Execute<'q, Sqlite>,
-    push: impl FnOnce(&mut QueryBuilder<Sqlite>),
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
-    let arguments = query
-        .take_arguments()
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .unwrap_or_default();
-    let sql = query.sql();
+    query: sql::Query<'q>,
+    push: impl FnOnce(&mut QueryBuilder<'q>),
+) -> Result<QueryBuilder<'q>, ServiceError> {
+    let (sql, binds) = query.into_parts();
     let (prefix, suffix) = sql
         .as_str()
         .rsplit_once("GROUP BY")
@@ -74,7 +69,7 @@ fn before_group_by<'q>(
             suffix.trim()
         )));
     }
-    let mut qb = QueryBuilder::with_arguments(prefix, arguments);
+    let mut qb = QueryBuilder::with_arguments(prefix, binds);
     push(&mut qb);
     if let Some(suffix) = suffix {
         qb.push(" GROUP BY").push(suffix);
@@ -88,10 +83,10 @@ fn before_group_by<'q>(
 /// counted row as `bi`, as the child-count aggregates and the whole-server
 /// played arm do.
 fn restrict_count_query<'q>(
-    query: impl Execute<'q, Sqlite>,
+    query: sql::Query<'q>,
     filter: &InternalItemsQuery,
     related_id: Option<&str>,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
+) -> Result<QueryBuilder<'q>, ServiceError> {
     before_group_by(query, |qb| {
         if !crate::translate_query::has_parental_restrictions(filter) {
             return;
@@ -120,9 +115,9 @@ fn restrict_count_query<'q>(
 /// `BaseItems` from the names asked for, by primary key or by `Type`, and
 /// keeps that plan (`access_filtered_name_counts_keep_their_seeks`).
 fn access_filtered_count_query<'q>(
-    query: impl Execute<'q, Sqlite>,
+    query: sql::Query<'q>,
     filter: &InternalItemsQuery,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
+) -> Result<QueryBuilder<'q>, ServiceError> {
     before_group_by(query, |qb| {
         push_access_filter(qb, filter, &filter.top_parent_ids, TopParentTerm::Residual);
     })
@@ -447,8 +442,8 @@ impl FerrofinItemCountService {
             .iter()
             .filter_map(|k| stored_type_name(*k))
             .collect();
-        // Dedupe by borrowing from `name_by_id` — the names are bound straight
-        // through to sqlx as `&str`, so no name is ever copied on this path.
+        // Dedupe by borrowing from `name_by_id` — the names are bound
+        // as `&str`, so no name is copied to build the statement.
         let distinct_names: Vec<&str> = name_by_id
             .iter()
             .map(|(_, n)| *n)
@@ -460,14 +455,14 @@ impl FerrofinItemCountService {
         for chunk in ferrofin_db::padded_in_chunks(&distinct_names) {
             let sql = people_name_counts_sql(chunk.len(), type_names.len());
 
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for name in chunk {
                 query = query.bind(*name);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (name, type_, count) in restricted
                 .build_query_as::<(String, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -530,14 +525,14 @@ impl FerrofinItemCountService {
         let mut by_year: HashMap<i64, HashMap<String, i32>> = HashMap::new();
         for chunk in ferrofin_db::padded_in_chunks(&distinct_years) {
             let sql = production_year_counts_sql(chunk.len(), type_names.len());
-            let mut query = sqlx::query_as::<_, (i64, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for year in chunk {
                 query = query.bind(*year);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (year, type_, count) in restricted
                 .build_query_as::<(i64, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -573,7 +568,7 @@ impl FerrofinItemCountService {
     ) -> Result<HashMap<String, TaggedSeriesEpisodes>, ServiceError> {
         let mut out = HashMap::new();
         for chunk in cleans.chunks(ferrofin_db::PADDED_LIST_MAX) {
-            let mut qb = tagged_series_episodes_query(chunk, value_types, access_filter);
+            let qb = tagged_series_episodes_query(chunk, value_types, access_filter);
             for (clean, of_tagged, tagged_of_tagged) in qb
                 .build_query_as::<(String, i64, i64)>()
                 .fetch_all(self.db.pool())
@@ -627,11 +622,11 @@ fn rolls_up_episodes(kind: BaseItemKind, related_item_kinds: &[BaseItemKind]) ->
 /// keeps it off the `Type`-led composites, which would walk every episode on
 /// the server once per tagged series. `EXPLAIN QUERY PLAN` pinned by
 /// `the_tagged_series_roll_up_seeks_from_the_values`.
-fn tagged_series_episodes_query(
-    cleans: &[&str],
+fn tagged_series_episodes_query<'q>(
+    cleans: &[&'q str],
     value_types: &[ItemValueType],
     access_filter: &InternalItemsQuery,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'q> {
     let value_types = value_types
         .iter()
         .map(|t| i32::from(*t).to_string())
@@ -640,7 +635,7 @@ fn tagged_series_episodes_query(
     let series = stored_type_name(BaseItemKind::Series).unwrap_or_default();
     let episode = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
     // Bound discriminants, not user input, inlined as in `item_value_counts_sql`.
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
+    let mut qb = QueryBuilder::new(format!(
         r#"SELECT ts."CleanValue", COUNT(DISTINCT bi."Id"),
                   COUNT(DISTINCT CASE WHEN EXISTS (
                       SELECT 1 FROM "ItemValuesMap" em
@@ -717,7 +712,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let mut qb = build_query(filter, QueryShape::Count);
+        let qb = build_query(filter, QueryShape::Count);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -739,7 +734,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let mut qb = build_query(filter, QueryShape::TypeCounts);
+        let qb = build_query(filter, QueryShape::TypeCounts);
         let rows = qb
             .build_query_as::<(String, i64)>()
             .fetch_all(self.db.pool())
@@ -867,8 +862,8 @@ impl ItemCountService for FerrofinItemCountService {
         // Count the related items carrying each clean value, grouped by value
         // and type — one query per chunk covers the whole page.
         // Apply access predicates inside SQL before aggregating each value.
-        // Dedupe by borrowing from `clean_by_id`; the chunks bind straight through
-        // to sqlx as `&str`, so no clean value is copied on this path.
+        // Dedupe by borrowing from `clean_by_id`; the chunks bind `&str`, so
+        // no clean value is copied to build the statement.
         let distinct_cleans: Vec<&str> = clean_by_id
             .iter()
             .map(|(_, c)| *c)
@@ -879,14 +874,14 @@ impl ItemCountService for FerrofinItemCountService {
         for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans) {
             let sql = item_value_counts_sql(chunk.len(), type_names.len(), value_types);
 
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for clean in chunk {
                 query = query.bind(*clean);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (clean, type_, count) in restricted
                 .build_query_as::<(String, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -1037,13 +1032,12 @@ impl ItemCountService for FerrofinItemCountService {
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
 
         let total_sql = folder_leaf_count_sql();
-        let total_q =
-            sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(total_sql)).bind(page.as_str());
+        let total_q = sql::query(sql::AssertSqlSafe(total_sql)).bind(page.as_str());
         let mut access_filter = InternalItemsQuery::default();
         access_filter.set_user(Arc::new(user.clone()));
         let preferences = crate::query_restrictions::resolve(&self.db, &access_filter).await?;
         let access_filter = preferences.unwrap_or(access_filter);
-        let mut total_q = restrict_count_query(total_q, &access_filter, Some(r#"a."ItemId""#))?;
+        let total_q = restrict_count_query(total_q, &access_filter, Some(r#"a."ItemId""#))?;
         let totals = total_q
             .build_query_as::<(String, i64)>()
             .fetch_all(self.db.pool())
@@ -1052,8 +1046,8 @@ impl ItemCountService for FerrofinItemCountService {
 
         // Played subset: the same branches, each leaf tested as played
         // (`folder_played_count_query`).
-        let mut played_builder = folder_played_count_query(&page, &user.id)?;
-        let mut played_q = restrict_count_query(
+        let played_builder = folder_played_count_query(&page, &user.id)?;
+        let played_q = restrict_count_query(
             played_builder.build(),
             &access_filter,
             Some(r#"a."ItemId""#),
@@ -1211,13 +1205,13 @@ impl ItemCountService for FerrofinItemCountService {
                 ),
                 (linked_count_sql(n, has_user), &mut linked),
             ] {
-                let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
+                let mut query = sql::query(sql::AssertSqlSafe(sql));
                 for id in &chunk {
                     query = query.bind(id.as_str());
                 }
                 // Every statement reads the child as `bi`, so the parental and
                 // tag rules apply to it directly.
-                let mut query = restrict_count_query(query, &access_filter, None)?;
+                let query = restrict_count_query(query, &access_filter, None)?;
                 into.extend(
                     query
                         .build_query_as::<(String, i64)>()
@@ -1332,12 +1326,11 @@ impl FerrofinItemCountService {
                     access_filter.user.is_some(),
                     include_virtual,
                 );
-                let mut query =
-                    sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+                let mut query = sql::query(sql::AssertSqlSafe(sql));
                 for id in &chunk {
                     query = query.bind(id.as_str());
                 }
-                let mut query = restrict_count_query(query, access_filter, None)?;
+                let query = restrict_count_query(query, access_filter, None)?;
                 let rows: Vec<(String, String, Option<String>)> = query
                     .build_query_as()
                     .fetch_all(self.db.pool())
@@ -1397,7 +1390,7 @@ impl FerrofinItemCountService {
         let preferences = crate::query_restrictions::resolve(&self.db, &filter).await?;
         let filter = preferences.unwrap_or(filter);
         let (aggregate, user_root) = (guid_to_db(roots.aggregate), guid_to_db(roots.user_root));
-        let mut total_query = restrict_count_query(
+        let total_query = restrict_count_query(
             sql::query(WHOLE_SERVER_TOTAL_COUNT_SQL)
                 .bind(aggregate.as_str())
                 .bind(user_root.as_str()),
@@ -1409,7 +1402,7 @@ impl FerrofinItemCountService {
             .fetch_one(self.db.pool())
             .await
             .map_err(db_err)?;
-        let mut played_query = restrict_count_query(
+        let played_query = restrict_count_query(
             sql::query(WHOLE_SERVER_PLAYED_COUNT_SQL)
                 .bind(aggregate.as_str())
                 .bind(user_root.as_str())
@@ -1619,7 +1612,7 @@ fn folder_leaf_count_sql() -> String {
 fn folder_played_count_query(
     page: &str,
     user_id: &str,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
+) -> Result<QueryBuilder<'static>, ServiceError> {
     before_group_by(
         sql::query(sql::AssertSqlSafe(folder_leaf_count_sql())).bind(page.to_owned()),
         |qb| {
@@ -1931,7 +1924,7 @@ mod tests {
         })
         .expect("plain suffix");
         assert_eq!(
-            built.sql().as_str(),
+            built.sql(),
             "SELECT \"Type\" FROM \"BaseItems\" WHERE \"Type\" = ?\n AND \"IsFolder\" = ? GROUP BY \"Type\""
         );
     }
@@ -4508,7 +4501,6 @@ mod tests {
     /// their seeks: no scan of `BaseItems` or `LinkedChildren`.
     #[tokio::test]
     async fn restricted_child_counts_keep_their_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             max_parental_rating: Some(ferrofin_model::entities_media::ParentalRatingScore {
@@ -4525,15 +4517,15 @@ mod tests {
             linked_count_sql(2, true),
             merged_children_sql(ChildOf::Season, 2, true, false),
         ] {
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql.clone()));
+            let mut query = sql::query(sql::AssertSqlSafe(sql.clone()));
             for id in ["a", "b"] {
                 query = query.bind(id);
             }
-            let mut builder = restrict_count_query(query, &filter, None).expect("restrict");
-            let mut built = builder.build();
-            let args = built.take_arguments().expect("arguments").expect("binds");
-            let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+            let builder = restrict_count_query(query, &filter, None).expect("restrict");
+            let (restricted, args) = builder.build().into_parts();
+            let explain = format!("EXPLAIN QUERY PLAN {}", restricted.as_str());
+            let plan: Vec<String> = sql::QueryBuilder::with_arguments(explain, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain")
@@ -4563,16 +4555,15 @@ mod tests {
         binds: usize,
         filter: &InternalItemsQuery,
     ) -> Vec<String> {
-        use sqlx::{Execute, Row};
         let mut query = sql::query(sql::AssertSqlSafe(sql.to_owned()));
         for _ in 0..binds {
             query = query.bind("x");
         }
-        let mut builder = access_filtered_count_query(query, filter).expect("access filter");
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+        let builder = access_filtered_count_query(query, filter).expect("access filter");
+        let (sql, args) = builder.build().into_parts();
+        let explain = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        sql::QueryBuilder::with_arguments(explain, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -4658,7 +4649,6 @@ mod tests {
     /// scope, and the per-episode tag test probes `ItemValuesMap` by item.
     #[tokio::test]
     async fn the_tagged_series_roll_up_seeks_from_the_values() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let scoped = InternalItemsQuery {
             top_parent_ids: vec![Uuid::from_u128(0x41A1), Uuid::from_u128(0x41A2)],
@@ -4670,12 +4660,12 @@ mod tests {
             ..Default::default()
         };
         for filter in [&InternalItemsQuery::default(), &scoped] {
-            let mut builder =
+            let builder =
                 tagged_series_episodes_query(&["action", "drama"], &[ItemValueType::Genre], filter);
-            let mut built = builder.build();
-            let args = built.take_arguments().expect("arguments").expect("binds");
-            let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+            let (sql, args) = builder.build().into_parts();
+            let explain = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = sql::QueryBuilder::with_arguments(explain, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain")
@@ -4863,12 +4853,11 @@ mod tests {
 
     /// `EXPLAIN QUERY PLAN` of a built statement, its binds included, as the
     /// `detail` column of each step in outer-to-inner order.
-    async fn built_plan(db: &Database, mut builder: QueryBuilder<Sqlite>) -> Vec<String> {
-        use sqlx::Row;
-        let mut built = builder.build();
-        let args = built.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    async fn built_plan(db: &Database, builder: QueryBuilder<'_>) -> Vec<String> {
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()

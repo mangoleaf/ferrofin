@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::Sqlite;
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -2576,7 +2576,7 @@ impl FerrofinLiveTvManager {
         // per channel.
         let rows_per_statement = ferrofin_db::BATCH_BIND_CHUNK / 14;
         for (chunk_index, chunk) in channels.chunks(rows_per_statement).enumerate() {
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut qb = QueryBuilder::new(
                 r#"INSERT INTO "FerrofinLiveTvChannels"
                    ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") "#,
             );
@@ -3402,7 +3402,7 @@ impl GuideWrite {
     async fn upsert(&mut self, rows: &mut Vec<ProgramRow<'_>>) -> Result<(), ServiceError> {
         while !rows.is_empty() {
             let take = rows.len().min(PROGRAM_ROWS_PER_STATEMENT);
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut qb = QueryBuilder::new(
                 r#"INSERT INTO "FerrofinLiveTvPrograms"
                    ("Id","ChannelId","StartDate","EndDate","Title","EpisodeTitle","Overview",
                     "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
@@ -3417,7 +3417,7 @@ impl GuideWrite {
                 let prog = &row.fields;
                 let class = &row.class;
                 let id = guid_to_db(row.id);
-                b.push_bind(&id)
+                b.push_bind(id)
                     .push_bind(row.channel_id)
                     .push_bind(&row.start)
                     .push_bind(&row.end)
@@ -4083,7 +4083,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // `GetItemList`, and `QueryResult` totals its items).
         let total = if query.enable_total_record_count && (query.limit.is_some() || start_index > 0)
         {
-            let mut cb: QueryBuilder<Sqlite> = QueryBuilder::new(PROGRAM_COUNT);
+            let mut cb = QueryBuilder::new(PROGRAM_COUNT);
             push_program_filters(&mut cb, query, now, restrictions);
             let count: i64 = cb
                 .build_query_scalar()
@@ -8216,7 +8216,7 @@ fn program_rows_query(
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
     restrictions: UserRestrictions<'_>,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(PROGRAM_SELECT);
     qb.push(r#" LEFT JOIN "BaseItems" item ON item."Id" = p."Id""#);
     push_program_filters(&mut qb, query, now, restrictions);
@@ -8227,7 +8227,7 @@ fn program_rows_query(
 
 /// Emits `WHERE` for the first predicate of a query and `AND` for each one
 /// after it.
-fn push_separator(qb: &mut QueryBuilder<Sqlite>, first: &mut bool) {
+fn push_separator(qb: &mut QueryBuilder<'_>, first: &mut bool) {
     qb.push(if *first { " WHERE " } else { " AND " });
     *first = false;
 }
@@ -8251,7 +8251,7 @@ fn push_separator(qb: &mut QueryBuilder<Sqlite>, first: &mut bool) {
 /// `restrictions` are the user's parental restrictions, from
 /// [`FerrofinLiveTvManager::user_restrictions`].
 fn push_program_filters(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
     restrictions: UserRestrictions<'_>,
@@ -8369,7 +8369,7 @@ fn push_program_filters(
 /// tag sugar upstream (v12.4 `TranslateQuery.cs:224-258`): a programme carries
 /// ANY of the `true` flags' tags (`:665-670`) and none of the `false` ones'
 /// (`:672-677`).
-fn push_program_tags(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery, first: &mut bool) {
+fn push_program_tags(qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, first: &mut bool) {
     let tags = [
         (r#"p."IsNews""#, query.is_news),
         (r#"p."IsKids""#, query.is_kids),
@@ -8396,11 +8396,7 @@ fn push_program_tags(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery, 
 
 /// Pushes the genre scopes of a program query: by name and by id, each
 /// keeping the airings with any one of the requested genres.
-fn push_program_genres(
-    qb: &mut QueryBuilder<Sqlite>,
-    query: &InternalItemsQuery,
-    first: &mut bool,
-) {
+fn push_program_genres(qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, first: &mut bool) {
     if !query.genres.is_empty() {
         // `Genres` holds the XMLTV `<category>` list as a JSON array; upstream
         // matches any one of the requested genres by clean value
@@ -8447,7 +8443,7 @@ fn push_program_genres(
 /// upstream: a third key after `StartDate, SortName` tips SQLite's sort-cost
 /// estimate, and the default order then scans and sorts the whole guide
 /// instead of walking its start-date index and sorting each start's ties.
-fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery) {
+fn push_program_order(qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery) {
     let start_date = [(ItemSortBy::StartDate, SortOrder::Ascending)];
     let requested = if query.order_by.is_empty() {
         &start_date[..]
@@ -8469,7 +8465,7 @@ fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery)
 ///   the played date of the series the row is, which no programme or channel
 ///   is, then `SortName` ascending.
 pub(crate) fn push_apply_order(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     requested: &[(ItemSortBy, SortOrder)],
     user: Option<&str>,
     start_date: &'static str,
@@ -8524,7 +8520,7 @@ pub(crate) fn push_apply_order(
 /// versions, so its played date is its own rows' and it is played when its
 /// own row says so.
 fn push_item_sort_key(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     by: ItemSortBy,
     user: Option<&str>,
     start_date: &'static str,
@@ -8616,7 +8612,7 @@ fn push_item_sort_key(
 /// small page of a filtered guide sorts a scan, where an unknown count walks
 /// the start-date index, `the_category_flags_keep_the_guide_plans`), and the
 /// planner reads no bound value (`ferrofin_db`'s `sqlite_plans`).
-fn push_program_paging(qb: &mut QueryBuilder<Sqlite>, limit: Option<i32>, start_index: i32) {
+fn push_program_paging(qb: &mut QueryBuilder<'_>, limit: Option<i32>, start_index: i32) {
     if let Some(limit) = limit {
         qb.push(" LIMIT ").push(limit.max(0));
     } else if start_index > 0 {
@@ -12222,7 +12218,7 @@ mod tests {
         let restrictions = mgr.user_restrictions(&query).await.expect("resolve");
         let restrictions = restrictions.expect("a restricted user");
         let count = |restrictions| {
-            let mut qb = sqlx::QueryBuilder::new(super::PROGRAM_COUNT);
+            let mut qb = super::QueryBuilder::new(super::PROGRAM_COUNT);
             super::push_program_filters(&mut qb, &query, now, restrictions);
             qb
         };
