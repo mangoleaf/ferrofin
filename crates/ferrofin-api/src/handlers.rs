@@ -4273,6 +4273,12 @@ const PLUGINS_UNINSTALL_NO_HOOK: &str = "No plugin code runs at the uninstall: t
      as the host holds everything it stored and removes it (the WASM tier, \
      docs/EXTENSIONS.md). Response-invisible.";
 
+/// What becomes of the plugin's own writes while it still runs.
+const PLUGINS_UNINSTALL_RUNNING: &str = "The plugin's guest can still be running: a file write \
+     it has started is waited for and deleted, and its later ones are refused until the \
+     restart. Upstream's running plugin can write its folder back after DeletePlugin. \
+     Response-invisible.";
+
 /// What the two uninstall rows list for a plugin whose file could not be deleted.
 const PLUGINS_UNINSTALL_MARKED_DELETED: &str = "A plugin whose file could not be deleted \
      leaves GET /Plugins and every lookup at once, as one whose file was deleted does, and \
@@ -11044,7 +11050,7 @@ pub const VERIFIED: &[Verified] = &[
              provider, is logged at warn and answered 204, the \"Attempt to delete non \
              removable plugin\" return; no plugin is a 404)"
         ),
-        date: "2026-11-27",
+        date: "2026-12-24",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "With an update staged since the boot, the running version and the staged one are \
@@ -11057,6 +11063,7 @@ pub const VERIFIED: &[Verified] = &[
             PLUGINS_UNINSTALL_MARKED_DELETED,
             PLUGINS_UNINSTALL_EVENT,
             PLUGINS_UNINSTALL_NO_HOOK,
+            PLUGINS_UNINSTALL_RUNNING,
             PLUGINS_ERROR_BODIES,
         ],
         refs: &[],
@@ -11077,7 +11084,7 @@ pub const VERIFIED: &[Verified] = &[
              → remove_plugin, as on DELETE /Plugins/{pluginId} \
              (InstallationManager.UninstallPlugin)"
         ),
-        date: "2026-11-27",
+        date: "2026-12-24",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "A WASM plugin installed since the boot is removed whatever version is sent, one \
@@ -11092,6 +11099,7 @@ pub const VERIFIED: &[Verified] = &[
             PLUGINS_UNINSTALL_MARKED_DELETED,
             PLUGINS_UNINSTALL_EVENT,
             PLUGINS_UNINSTALL_NO_HOOK,
+            PLUGINS_UNINSTALL_RUNNING,
             PLUGINS_ERROR_BODIES,
         ],
         refs: &[],

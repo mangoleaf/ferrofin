@@ -948,6 +948,7 @@ async fn write_family_caps_ownership_and_plumbing() {
         create_collection, set_user_data, update_collection, write_lyrics, write_subtitles,
     };
     const ITEM: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01";
+    const PLUGIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99";
     const WRITE_CAP: usize = 2 * 1024 * 1024;
     const USER: &str = "00000000-0000-0000-0000-000000000001";
 
@@ -1020,6 +1021,7 @@ async fn write_family_caps_ownership_and_plumbing() {
         // Collections: an over-long name is refused before any manager call.
         let err = create_collection(
             &cx,
+            PLUGIN,
             Some(&state),
             8 * 1024 * 1024,
             &"x".repeat(257),
@@ -1030,8 +1032,15 @@ async fn write_family_caps_ownership_and_plumbing() {
 
         // create records ownership; updating an unowned id is
         // refused BEFORE any manager call; owned updates go through.
-        let cid = create_collection(&cx, Some(&state), 8 * 1024 * 1024, "Best", &[ITEM.into()])
-            .expect("create");
+        let cid = create_collection(
+            &cx,
+            PLUGIN,
+            Some(&state),
+            8 * 1024 * 1024,
+            "Best",
+            &[ITEM.into()],
+        )
+        .expect("create");
         let err = update_collection(
             &cx,
             Some(&state),
