@@ -8546,40 +8546,41 @@ mod tests {
     #[tokio::test]
     async fn the_flagged_version_read_seeks_the_partial_index() {
         let db = test_db().await;
-        // At every length a padded list takes (gl-1243).
-        for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(format!(
-                "EXPLAIN QUERY PLAN {}",
-                rows_by_primary_flagged_sql(n)
-            )));
-            for _ in 0..=n {
-                query = query.bind("00000000-0000-0000-0000-000000000001");
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length a padded list takes (gl-1243).
+            for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(
+                    format!("EXPLAIN QUERY PLAN {}", rows_by_primary_flagged_sql(n)),
+                ));
+                for _ in 0..=n {
+                    query = query.bind("00000000-0000-0000-0000-000000000001");
+                }
+                let plan: Vec<String> = query
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("explain query plan")
+                    .into_iter()
+                    .map(|(_, _, _, detail)| detail)
+                    .collect();
+                let seeks = |alias: &str| {
+                    plan.iter().any(|d| {
+                        d.starts_with(&format!("SEARCH {alias} USING"))
+                            && d.contains("_PrimaryVersionId (PrimaryVersionId=?)")
+                    })
+                };
+                assert!(
+                    seeks("b"),
+                    "{n} ids: the rows by their pointer, got: {plan:?}"
+                );
+                assert!(
+                    seeks("x"),
+                    "{n} ids: the flag by the same index, got: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|d| d.starts_with("SCAN")),
+                    "{n} ids: no scan, got: {plan:?}"
+                );
             }
-            let plan: Vec<String> = query
-                .fetch_all(db.pool())
-                .await
-                .expect("explain query plan")
-                .into_iter()
-                .map(|(_, _, _, detail)| detail)
-                .collect();
-            let seeks = |alias: &str| {
-                plan.iter().any(|d| {
-                    d.starts_with(&format!("SEARCH {alias} USING"))
-                        && d.contains("_PrimaryVersionId (PrimaryVersionId=?)")
-                })
-            };
-            assert!(
-                seeks("b"),
-                "{n} ids: the rows by their pointer, got: {plan:?}"
-            );
-            assert!(
-                seeks("x"),
-                "{n} ids: the flag by the same index, got: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|d| d.starts_with("SCAN")),
-                "{n} ids: no scan, got: {plan:?}"
-            );
         }
 
         let (primary, merged, local) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -16672,26 +16673,27 @@ mod tests {
             "no row: no value id"
         );
 
-        // At every length the padding produces (gl-1403).
-        for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(format!(
-                "EXPLAIN QUERY PLAN {}",
-                by_name_ids_sql(n, true)
-            )));
-            for _ in 0..n {
-                query = query.bind("t").bind(2).bind("c");
-            }
-            let plan = query.fetch_all(db.pool()).await.expect("plan");
-            let has = |needle: &str| plan.iter().any(|(_, _, _, line)| line.contains(needle));
-            assert!(
-                has("SEARCH bi USING INDEX IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)")
-                    && has(
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length the padding produces (gl-1403).
+            for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(
+                    format!("EXPLAIN QUERY PLAN {}", by_name_ids_sql(n, true)),
+                ));
+                for _ in 0..n {
+                    query = query.bind("t").bind(2).bind("c");
+                }
+                let plan = query.fetch_all(db.pool()).await.expect("plan");
+                let has = |needle: &str| plan.iter().any(|(_, _, _, line)| line.contains(needle));
+                assert!(
+                    has(
+                        "SEARCH bi USING INDEX IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"
+                    ) && has(
                         "SEARCH iv USING INDEX IX_ItemValues_Type_CleanValue (Type=? AND CleanValue=?)"
-                    )
-                    && !has("SCAN bi")
-                    && !has("SCAN iv"),
-                "{n} keys: {plan:?}"
-            );
+                    ) && !has("SCAN bi")
+                        && !has("SCAN iv"),
+                    "{n} keys: {plan:?}"
+                );
+            }
         }
     }
 

@@ -91,6 +91,7 @@ ferrofin-core collections_library::tests::the_database_is_copied_only_when_there
 ferrofin-core device_repository::tests::filtered_device_lookups_seek_an_index  # query plan
 ferrofin-core dynamic_images::tests::folder_source_query_is_driven_by_the_folders_subtree  # query plan
 ferrofin-core dynamic_images::tests::ids_list_kinds_in_the_row_order  # query plan
+ferrofin-core extra_owners_repository::tests::video_owners_are_found_by_index_seeks  # query plan
 ferrofin-core item_count_service::tests::access_filtered_name_counts_keep_their_seeks  # query plan
 ferrofin-core item_count_service::tests::by_name_count_aggregates_seek_from_the_name_side  # query plan
 ferrofin-core item_count_service::tests::descendant_leaf_counts_drive_from_the_descendant_set  # query plan
@@ -149,7 +150,7 @@ ferrofin-core people_repository::tests::the_uncredited_person_delete_seeks_by_ke
 ferrofin-core people_repository::tests::unnarrowed_by_name_page_has_no_second_aggregate_pass  # query plan
 ferrofin-core playback_sessions_repository::tests::prune_seeks_the_decided_at_index  # query plan
 ferrofin-core plugin_offered_item_repository::tests::not_offered_items_probe_the_offered_key  # query plan
-ferrofin-core scheduled_tasks::maintenance::tests::optimize_database_fails_when_the_vacuum_fails  # makes SQLite's VACUUM fail, until gl-641
+ferrofin-core scheduled_tasks::maintenance::tests::optimize_database_fails_when_the_vacuum_fails  # makes SQLite's VACUUM fail
 ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_candidates_by_id_ungrouped  # query plan
 ferrofin-core similar_items_repository::tests::the_batched_scores_start_from_each_seed_and_read_the_types_once  # query plan
 ferrofin-core similar_items_repository::tests::the_seed_people_are_read_distinct_off_the_map_key  # query plan
@@ -221,6 +222,7 @@ ferrofin-db database::tests::adopts_a_jellyfin_12_0_database_in_place  # adoptio
 ferrofin-db database::tests::adopts_a_jellyfin_12_1_database_on_either_upgrade_route::*  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::adopts_a_jellyfin_12_2_database_on_every_upgrade_route::*  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::an_empty_file_has_no_migration_history_and_stays_empty  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_in_memory_database_survives_a_dropped_acquire  # the pool of an in-memory SQLite database
 ferrofin-db database::tests::an_interrupted_repair_snapshot_is_redone  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::an_ordinary_migration_gets_a_snapshot_for_the_boot_to_delete  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::an_unwritable_snapshot_before_an_ordinary_migration_does_not_stop_the_upgrade  # adoption, snapshots and pragmas of an SQLite file
@@ -321,5 +323,6 @@ ferrofin-server::export_jellyfin *  # the export to Jellyfin reads an SQLite fil
 ferrofin-server::playlist_items a_start_expands_the_containers_an_older_ferrofin_stored  # a repair of an adopted SQLite file
 ferrofin-server::playlist_xml the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_file  # a repair of an adopted SQLite file
 ferrofin-server::request_statements *  # matches the text of SQLite's statements
-ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # the check of an SQLite file at boot
+ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # a backup archives an SQLite file, until gl-652
+ferrofin-server::restart backup_restore_applies_on_the_in_process_restart  # a backup archives an SQLite file, until gl-652
 ferrofin-server::scan_statements *  # matches the text of SQLite's statements

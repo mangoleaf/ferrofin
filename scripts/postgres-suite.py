@@ -35,6 +35,8 @@ SQLITE_ONLY = Path("ci/postgres-sqlite-only.txt")
 # nextest writes it below the workspace, wherever the target directory is.
 JUNIT = Path("target/nextest/postgres/junit.xml")
 WHOLE = {"--workspace", "--locked"}
+# The tests written for PostgreSQL alone: a whole run with fewer has lost some, to a rename for example.
+NEED_A_SERVER = 30  # 2026-12 has 64 in ferrofin-db alone
 
 
 def read_list(path):
@@ -83,6 +85,12 @@ def parse_results(junit):
                     for part in case if part.tag in ("failure", "error")]
             results[suite.get("name"), case.get("name")] = said[0] if said else None
     return results
+
+
+def needs_a_server(test):
+    """Whether it is in a test binary named `postgres*` or in a module named `postgres`."""
+    binary, name = test
+    return "::postgres" in binary or re.search(r"(^|::)postgres::", name) is not None
 
 
 def reason(said):
@@ -150,6 +158,11 @@ def main(argv, root=ROOT):
     if not selected:
         print("no test was selected")
         return 2
+    on_server = sum(map(needs_a_server, every))
+    if whole and on_server < NEED_A_SERVER:
+        print(f"only {on_server} tests need a server, fewer than {NEED_A_SERVER}: was a test "
+              f"binary or a module named postgres renamed?")
+        return 2
 
     junit = root / JUNIT
     junit.unlink(missing_ok=True)  # an earlier run's result is not this run's
@@ -157,7 +170,11 @@ def main(argv, root=ROOT):
     if not junit.exists():
         print(f"cargo nextest run broke off ({code}): it wrote no {junit}")
         return 2
-    results = parse_results(junit.read_text())
+    try:
+        results = parse_results(junit.read_bytes())
+    except ET.ParseError as error:
+        print(f"cargo nextest run broke off ({code}): {junit}: {error}")
+        return 2
     failed = sum(said is not None for said in results.values())
     # nextest exits with 100 when a test failed and 0 when none did.
     if code != (100 if failed else 0):
@@ -183,8 +200,8 @@ def main(argv, root=ROOT):
         print(f"\nFix a test that fails (nextest's output above has all it said). Only a test of "
               f"SQLite itself goes on {SQLITE_ONLY}, with the reason.")
     print(f"\n{len(selected)} tests, {len(results)} results ({len(results) - len(counted)} on the "
-          f"SQLite-only list, not read), {failed} failed, {len(known)} known failures listed: "
-          f"{len(problems)} problem(s)")
+          f"SQLite-only list, not read), {sum(map(needs_a_server, results))} need a server, {failed} "
+          f"failed, {len(known)} known failures listed: {len(problems)} problem(s)")
     return 1 if problems else 0
 
 

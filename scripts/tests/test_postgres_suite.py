@@ -58,6 +58,9 @@ class Suite(unittest.TestCase):
             "FERROFIN_TEST_DATABASE_URL": "postgres://example.invalid/test"})
         environment.start()
         self.addCleanup(environment.stop)
+        enough = mock.patch.object(suite, "NEED_A_SERVER", 0)
+        enough.start()
+        self.addCleanup(enough.stop)
         self.lists()
 
     def lists(self, known="", sqlite_only=""):
@@ -171,9 +174,10 @@ class Suite(unittest.TestCase):
             with self.subTest(code):
                 (self.root / "code").write_text(str(code))
                 self.assertEqual(self.run_suite()[0], 2)
-        (self.root / "junit.xml").write_text("<testsuites><testsuite name=")
-        with self.assertRaises(suite.ET.ParseError):
-            self.run_suite()
+        for cut_off in (b"<testsuites><testsuite name=", b"<testsuites>\xc3"):
+            with self.subTest(cut_off):
+                (self.root / "junit.xml").write_bytes(cut_off)
+                self.assertEqual(self.run_suite()[0], 2)
 
     def test_an_exit_code_the_results_do_not_explain_fails(self):
         self.tests("good")
@@ -184,6 +188,31 @@ class Suite(unittest.TestCase):
         self.assertEqual(self.run_suite()[0], 2)
         self.results(case("good", "no"), code=101)
         self.assertEqual(self.run_suite()[0], 2)
+
+    def test_without_a_server_nothing_starts(self):
+        self.tests("good")
+        self.results(case("good"), code=0)
+        for unset in ({}, {"FERROFIN_TEST_DATABASE_URL": ""}):
+            with self.subTest(unset), mock.patch.dict(suite.os.environ, unset):
+                if not unset:
+                    del suite.os.environ["FERROFIN_TEST_DATABASE_URL"]
+                code, out = self.run_suite()
+                self.assertEqual(code, 2)
+                self.assertIn("is not set", out)
+
+    def test_too_few_tests_that_need_a_server_fail_a_whole_run(self):
+        names = ("sql::postgres::a", "postgres::b", "postgres_like::c", "sqlite::d")
+        self.tests(*names)
+        self.results(*map(case, names), code=0)
+        with mock.patch.object(suite, "NEED_A_SERVER", 2):
+            code, out = self.run_suite()
+            self.assertEqual((code, " 2 need a server" in out), (0, True), out)
+        with mock.patch.object(suite, "NEED_A_SERVER", 3):
+            self.assertEqual(self.run_suite()[0], 2)
+            self.assertEqual(self.run_suite("--workspace", "--partition", "hash:1/3")[0], 2)
+            self.assertEqual(self.run_suite("-p", "x")[0], 0)
+        self.assertTrue(suite.needs_a_server(("ferrofin-db::postgres_tls", "a")))
+        self.assertFalse(suite.needs_a_server(("ferrofin-db::sql", "a")))
 
     def test_nothing_to_run_fails(self):
         self.tests(ignored=["bench"])

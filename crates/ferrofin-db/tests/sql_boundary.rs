@@ -704,11 +704,6 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
-        "crates/ferrofin-core/tests/episode_order_rows.rs",
-        2,
-        "reads EXPLAIN QUERY PLAN",
-    ),
-    (
         "crates/ferrofin-core/tests/folder_child_sort_allocations.rs",
         1,
         "counts allocations, and never queries the database",

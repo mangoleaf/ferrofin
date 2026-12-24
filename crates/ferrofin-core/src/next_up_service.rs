@@ -2960,13 +2960,11 @@ mod tests {
     async fn link_child(db: &Database, parent: Uuid, child: Uuid, child_type: i32) {
         exec(
             db,
-            r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
-               VALUES (?1, ?2, ?3, 0)"#,
-            &[
-                &guid_to_db(parent),
-                &guid_to_db(child),
-                &child_type.to_string(),
-            ],
+            sql::AssertSqlSafe(format!(
+                r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
+                   VALUES (?1, ?2, {child_type}, 0)"#
+            )),
+            &[&guid_to_db(parent), &guid_to_db(child)],
         )
         .await;
     }

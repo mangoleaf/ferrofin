@@ -247,24 +247,26 @@ mod tests {
         assert_eq!(ids(&rows), [library]);
         assert_eq!(ids(&views), [view, playlists]);
 
-        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {LIBRARIES_SQL}"
-        )))
-        .bind("a")
-        .bind("b")
-        .bind("c")
-        .bind("d")
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
-        let steps: Vec<&str> = plan.iter().map(|row| row.3.as_str()).collect();
-        assert!(
-            steps
-                .iter()
-                .any(|s| s.starts_with("SEARCH") && s.contains("(Type=?)")),
-            "{steps:?}"
-        );
-        assert!(!steps.iter().any(|s| s.starts_with("SCAN")), "{steps:?}");
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {LIBRARIES_SQL}"
+            )))
+            .bind("a")
+            .bind("b")
+            .bind("c")
+            .bind("d")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            let steps: Vec<&str> = plan.iter().map(|row| row.3.as_str()).collect();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.starts_with("SEARCH") && s.contains("(Type=?)")),
+                "{steps:?}"
+            );
+            assert!(!steps.iter().any(|s| s.starts_with("SCAN")), "{steps:?}");
+        }
     }
 
     /// One read returns the whole chain above an item, and reaches every row through the
@@ -299,27 +301,29 @@ mod tests {
             "the chain, not the sibling"
         );
 
-        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {REACHABLE_SQL}"
-        )))
-        .bind(r#"["x"]"#)
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
-        let steps: Vec<&str> = plan.iter().map(|row| row.3.as_str()).collect();
-        assert!(
-            !steps
-                .iter()
-                .any(|s| s.starts_with("SCAN b") || s.starts_with("SCAN BaseItems")),
-            "{steps:?}"
-        );
-        assert!(
-            steps
-                .iter()
-                .filter(|s| s.contains("USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"))
-                .count()
-                >= 2,
-            "the walk and the final read seek the primary key: {steps:?}"
-        );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {REACHABLE_SQL}"
+            )))
+            .bind(r#"["x"]"#)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            let steps: Vec<&str> = plan.iter().map(|row| row.3.as_str()).collect();
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| s.starts_with("SCAN b") || s.starts_with("SCAN BaseItems")),
+                "{steps:?}"
+            );
+            assert!(
+                steps
+                    .iter()
+                    .filter(|s| s.contains("USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"))
+                    .count()
+                    >= 2,
+                "the walk and the final read seek the primary key: {steps:?}"
+            );
+        }
     }
 }

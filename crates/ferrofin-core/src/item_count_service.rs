@@ -1867,14 +1867,16 @@ mod tests {
                 local_trailers: 0
             }
         );
-        // At every length a padded list takes (gl-1243).
-        for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let plan = query_plan(&db, &extra_counts_sql(n), n).await;
-            assert!(
-                plan.iter()
-                    .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
-                "{n} owners: {plan:?}"
-            );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length a padded list takes (gl-1243).
+            for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let plan = query_plan(&db, &extra_counts_sql(n), n).await;
+                assert!(
+                    plan.iter()
+                        .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
+                    "{n} owners: {plan:?}"
+                );
+            }
         }
         db.close().await;
         assert!(svc.get_extra_counts_batch(&[owner]).await.is_err());
