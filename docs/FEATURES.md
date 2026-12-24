@@ -1,6 +1,6 @@
 # Feature status
 
-**Parity: 229 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+**Parity: 230 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
 2 compared against an earlier release and owed a re-check, 33 subsystem rows (as of 2026-12-23;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
