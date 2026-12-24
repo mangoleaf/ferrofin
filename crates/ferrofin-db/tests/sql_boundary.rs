@@ -774,6 +774,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         2,
         "`sqlite_test_db`, and `test_db` when no server is named",
     ),
+    (
+        "crates/ferrofin-db/src/test_support/rows.rs",
+        1,
+        "`sqlite_test_db`, to read its rows as text",
+    ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
     (
