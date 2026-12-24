@@ -1594,36 +1594,39 @@ async fn carry_rows(
     listed: bool,
 ) -> Result<(), sqlx::Error> {
     let (to_lower, to_upper) = spellings(to);
-    for sql in [
-        // `to`'s segments of a mode its lowercase rows hold go in the
-        // upper-case spelling; the rest take the lowercase one.
-        r#"DELETE FROM "FerrofinIntroSkipperSegments" AS u
-           WHERE u."ItemId" = ?2
-             AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
-                         WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
-        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
-        r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1
-           WHERE "ItemId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
-           WHERE "EpisodeId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
-    ] {
-        sql::query(sql)
-            .bind(&to_lower)
-            .bind(&to_upper)
-            .execute(&mut *conn)
-            .await?;
+    // An id with no letter has one spelling, and its rows stay as they are.
+    if to_upper != to_lower {
+        for sql in [
+            // `to`'s segments of a mode its lowercase rows hold go in the
+            // upper-case spelling; the rest take the lowercase one.
+            r#"DELETE FROM "FerrofinIntroSkipperSegments" AS u
+               WHERE u."ItemId" = ?2
+                 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
+                             WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
+            r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+            r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1
+               WHERE "ItemId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
+               WHERE "EpisodeId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
+        ] {
+            sql::query(sql)
+                .bind(&to_lower)
+                .bind(&to_upper)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     let (from_lower, from_upper) = spellings(from);
     for sql in [
@@ -3802,6 +3805,58 @@ mod tests {
         );
         let spellings = stored_spellings(&db).await;
         assert!(!spellings.contains(&upper), "{spellings:?}");
+    }
+
+    /// An id with no letter has one spelling: its rows are not the upper-case
+    /// ones of another.
+    #[tokio::test]
+    async fn a_fold_keeps_the_rows_of_an_id_with_no_letter() {
+        use AnalysisMode::{Credits, Introduction};
+        let db = test_db().await;
+        let store = FerrofinIntroSkipperStore::new(db.clone());
+        let (kept, loser) = (Uuid::from_u128(0x11), Uuid::from_u128(0x22));
+        for id in [kept, loser] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+        }
+        raw_segment(&db, &kept.to_string(), Introduction, 10.0).await;
+        raw_segment(&db, &loser.to_string(), Credits, 1200.0).await;
+        store
+            .mark_analyzed(Introduction, &[(kept, Some(7))], "c", "k")
+            .await
+            .unwrap();
+        // A movie is its own season.
+        store.set_excluded(kept, kept, true).await.unwrap();
+        store
+            .set_analyzer_actions(kept, &[(Introduction, AnalyzerAction::Chapter)])
+            .await
+            .unwrap();
+        store.set_preview_recommendation(kept, true).await.unwrap();
+
+        let done = rekey_rows(
+            &db,
+            &[rekey(kept, kept, BaseItemKind::Movie, &[loser])],
+            RekeyKind::Changed,
+        )
+        .await
+        .expect("fold");
+        assert_eq!(done.len(), 1);
+        let mut segments = store.segments(kept).await.unwrap();
+        segments.sort_by_key(|s| s.mode.value());
+        assert_eq!(
+            segments.iter().map(|s| s.mode).collect::<Vec<_>>(),
+            [Introduction, Credits]
+        );
+        assert_eq!(records_of(&store, &[kept]).await.len(), 1);
+        assert_eq!(
+            store.excluded_episodes(kept).await.unwrap(),
+            HashSet::from([kept])
+        );
+        assert_eq!(
+            store.analyzer_actions(kept).await.unwrap()[&Introduction],
+            AnalyzerAction::Chapter
+        );
+        let overrides = store.analysis_overrides(kept).await.unwrap();
+        assert!(overrides.preview_from_credits_end_recommended);
     }
 
     /// Commercial segments are several per item (no key on `(ItemId,
