@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::db_error::db_err;
 
-/// Reads a user's access schedules.
+/// Reads a user's access schedules, in the order they were added.
 ///
 /// `user_id` is the stored `Guid` text used for the lookup; `uid` is that same
 /// id already parsed by the caller, so the emitted `AccessSchedule.UserId`
@@ -26,7 +26,7 @@ pub async fn list(
 ) -> Result<Vec<AccessSchedule>, ServiceError> {
     let rows: Vec<(i64, i32, f64, f64)> = sql::query_as(
         r#"SELECT "Id", "DayOfWeek", "StartHour", "EndHour"
-           FROM "AccessSchedules" WHERE "UserId" = ?1"#,
+           FROM "AccessSchedules" WHERE "UserId" = ?1 ORDER BY "Id""#,
     )
     .bind(user_id)
     .fetch_all(pool)

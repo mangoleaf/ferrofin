@@ -1,5 +1,5 @@
 # crates/ferrofin-core/src/access_schedule_repository.rs
-SELECT "Id", "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1
+SELECT "Id", "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1 ORDER BY "Id" NULLS FIRST
 DELETE FROM "AccessSchedules" WHERE "UserId" = $1
 INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId") VALUES ($1, $2, $3, $4)
 
@@ -19,7 +19,7 @@ UPDATE "Devices" SET "DeviceName" = $2, "AppVersion" = $3, "DateLastActivity" = 
 
 # crates/ferrofin-core/src/chapter_repository.rs
 DELETE FROM "Chapters" WHERE "ItemId" = $1
-SELECT * FROM "Chapters" WHERE "ItemId" = $1 ORDER BY "StartPositionTicks" NULLS FIRST
+SELECT * FROM "Chapters" WHERE "ItemId" = $1 ORDER BY "StartPositionTicks" NULLS FIRST, "ChapterIndex" NULLS FIRST
 SELECT * FROM "Chapters" WHERE "ItemId" = $1 AND "ChapterIndex" = $2
 
 # crates/ferrofin-core/src/collection_manager.rs
