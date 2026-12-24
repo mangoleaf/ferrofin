@@ -1105,13 +1105,13 @@ impl ProviderSearch {
     /// `_dtoService.GetBaseItemDtos(orderedItems, …)`, with the total and the
     /// request's start index.
     ///
-    /// The candidates keep to the user's libraries, but with ids set the
-    /// repository's hidden-playlist rule does not run, so another user's private
-    /// playlist reaches these rows (gl-2223). Upstream counts it and drops it from
-    /// the page through `GetBaseItemDtos`' `IsVisible`; here it leaves before the
-    /// count, as a listing for a user who is not an administrator leaves it out
-    /// (gl-831). A user an API key names is checked too, as upstream's page
-    /// checks the request's user however it signed in.
+    /// The candidates keep to the user's libraries and hold no playlist a listing
+    /// leaves out (gl-2251). The rows can still hold one the user may not see: a
+    /// requested id, a box set, or for an administrator another user's private
+    /// playlist (gl-2223). Upstream counts such a row and drops it from the page
+    /// through `GetBaseItemDtos`' `IsVisible`; here it leaves before the count. A
+    /// user an API key names is checked too, as upstream's page checks the
+    /// request's user however it signed in.
     async fn page(
         &self,
         state: &AppState,
