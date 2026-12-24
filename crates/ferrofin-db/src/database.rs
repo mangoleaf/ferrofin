@@ -325,6 +325,10 @@ impl Database {
             .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            // The connection is the database: a caller dropped mid-ping, or an age limit, ends it.
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
             .await?;
         // An in-memory database has no WAL, so nothing checkpoints on it.
@@ -2609,6 +2613,30 @@ pub fn init_sqlite() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The pool's one connection is the in-memory database. A caller dropped
+    /// while it acquires that connection, as a cancelled task's is, does not
+    /// take the database with it (gl-2291).
+    #[tokio::test]
+    async fn an_in_memory_database_survives_a_dropped_acquire() {
+        let db = Database::connect_in_memory().await.expect("memory");
+        db.run_migrations().await.expect("migrate");
+        let pool = db.sqlite_pool().expect("SQLite");
+        // A connection goes back to its pool in a task of its own.
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(futures_util::FutureExt::now_or_never(pool.acquire()));
+        assert_eq!(pool.size(), 1, "the pool still has its connection");
+        sqlx::query(r#"SELECT "Id" FROM "BaseItems""#)
+            .fetch_all(pool)
+            .await
+            .expect("the tables are still there");
+        // The ping can answer before the caller is dropped, and the age limits take minutes.
+        assert!(!pool.options().get_test_before_acquire());
+        assert_eq!(pool.options().get_idle_timeout(), None);
+        assert_eq!(pool.options().get_max_lifetime(), None);
+    }
 
     /// A start's record is written, replaced by a later build's, and removed
     /// by a start whose conversions did not all succeed (gl-1952); removing
