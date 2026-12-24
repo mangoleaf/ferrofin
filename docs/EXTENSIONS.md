@@ -752,7 +752,9 @@ than slowing the server; the database, not the event stream, is the source of tr
 `LibraryChanged` carries each batch of library changes the server announces (scans, metadata
 edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdateDuration`
 seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its
-batches; a batch holds at most 2000 items.
+batches; a batch holds at most 2000 items. `PlaybackProgress` comes with each report of a
+client, and once a second in between for every session that plays, with `IsAutomated` true
+and an estimated position: a plugin that counts or records reports skips those.
 
 Authoring: any language that targets the WASM component model. **Start from the
 template**: [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template)
