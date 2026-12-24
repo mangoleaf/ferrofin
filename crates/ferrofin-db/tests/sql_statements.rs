@@ -1,11 +1,14 @@
 //! The statement type ([`ferrofin_db::sql`]) on SQLite: each kind of bind,
 //! helpers over a transaction and a connection, functions generic over the
-//! executor, nested transactions, and composed statements. `query_with`,
-//! `raw_sql` and `QueryBuilder` have no counterpart there and stay on sqlx.
+//! executor, nested transactions, composed statements, and the builder, which
+//! writes the text and binds the values sqlx's does. `raw_sql` has no
+//! counterpart there and stays on sqlx.
 
 use std::borrow::Cow;
 
-use ferrofin_db::sql::{self, AssertSqlSafe, Bind, BindKind, BindValue, Conn, Executor, Pool, Tx};
+use ferrofin_db::sql::{
+    self, AssertSqlSafe, Backend, Bind, BindKind, BindValue, Conn, Executor, Pool, Tx,
+};
 use ferrofin_db::{numbered_placeholders, padded_in_list};
 use futures_util::TryStreamExt as _;
 use sqlx::sqlite::{Sqlite, SqlitePool, SqlitePoolOptions};
@@ -359,6 +362,95 @@ async fn run_time_sql_takes_a_padded_in_list() {
         query = query.bind(name);
     }
     assert_eq!(query.fetch_all(&pool).await.expect("in list"), [2, 4, 5]);
+}
+
+/// The text of a statement put together with every call a builder has, and the
+/// rows it reads, which hold each value it binds. The builder is `$library`'s
+/// (`sqlx`, or the statement type's `sql`).
+macro_rules! built {
+    ($library:ident, $pool:expr) => {{
+        let mut qb = $library::QueryBuilder::new(r#"WITH "v"("a", "b", "c") AS ("#);
+        qb.push_values(
+            [(1_i64, Some("one")), (2, None), (3, Some("three"))],
+            |mut row, (id, name)| {
+                row.push_bind(id)
+                    .push_bind(name)
+                    .push("upper(")
+                    .push_bind_unseparated(format!("n{id}"))
+                    .push_unseparated(")");
+            },
+        );
+        qb.push(r#") SELECT "a", "b", "c", "#)
+            .push_bind(1.5_f64)
+            .push(" + ")
+            .push(2)
+            .push(", ")
+            .push_bind("borrowed")
+            .push(r#" FROM "v" WHERE "a" IN ("#);
+        let mut list = qb.separated(", ");
+        for id in [3_i32, 1, 2] {
+            list.push_bind(id);
+        }
+        qb.push(") AND (");
+        let mut any = qb.separated(" OR ");
+        any.push(r#""b" IS NULL"#).push(r#""b""#);
+        any.push_unseparated(" = ").push_bind_unseparated("one");
+        qb.push(r#") ORDER BY "a" LIMIT "#).push(10);
+        let sql: String = AsRef::<str>::as_ref(&qb.sql()).to_owned();
+        let rows: Vec<(i64, Option<String>, String, f64, String)> = qb
+            .build_query_as()
+            .fetch_all($pool)
+            .await
+            .expect("built statement");
+        (sql, rows)
+    }};
+}
+
+/// The builder writes the text sqlx's does, and its binds arrive in the order
+/// they were pushed.
+#[tokio::test]
+async fn a_built_statement_is_the_one_sqlx_builds() {
+    let pool = raw_pool().await;
+    let (sql, rows) = built!(sql, &pool);
+    assert_eq!(
+        sql,
+        "WITH \"v\"(\"a\", \"b\", \"c\") AS (VALUES (?, ?, upper(?)), (?, ?, upper(?)), \
+         (?, ?, upper(?))) SELECT \"a\", \"b\", \"c\", ? + 2, ? FROM \"v\" WHERE \"a\" IN \
+         (?, ?, ?) AND (\"b\" IS NULL OR \"b\" = ?) ORDER BY \"a\" LIMIT 10"
+    );
+    let row = |id: i64, name: Option<&str>| {
+        let name = name.map(str::to_owned);
+        (id, name, format!("N{id}"), 3.5, "borrowed".to_owned())
+    };
+    assert_eq!(rows, [row(1, Some("one")), row(2, None)]);
+    assert_eq!((sql, rows), built!(sqlx, &pool));
+}
+
+/// A statement taken apart is gone on with: its binds stay before the ones
+/// added, under other text.
+#[tokio::test]
+async fn a_statement_is_gone_on_with_from_its_parts() {
+    let pool = pool().await;
+    for (id, name) in [(1, "a"), (2, "b"), (3, "b")] {
+        insert(&pool, id, Some(name)).await.expect("insert");
+    }
+    let (text, binds) = sql::query(r#"SELECT "Id" FROM "Things" WHERE "Name" = ?"#)
+        .bind("b")
+        .into_parts();
+    let mut qb = sql::QueryBuilder::with_arguments(text.as_str(), binds);
+    assert_eq!(qb.backend(), Backend::Sqlite);
+    qb.push(r#" AND "Id" > "#).push_bind(2_i64);
+    assert_eq!(
+        qb.sql(),
+        r#"SELECT "Id" FROM "Things" WHERE "Name" = ? AND "Id" > ?"#
+    );
+    let ids: Vec<i64> = qb.build_query_scalar().fetch_all(&pool).await.expect("ids");
+    assert_eq!(ids, [3]);
+
+    let mut update = sql::QueryBuilder::new(r#"UPDATE "Things" SET "Name" = "#);
+    update.push_bind(None::<String>);
+    let done = update.build().execute(&pool).await.expect("update");
+    assert_eq!(done.rows_affected(), 3);
 }
 
 /// A value of another type fails with sqlx's error, which names the column.

@@ -214,7 +214,7 @@ fn statement_calls_are_counted_by_either_path() {
             "use ferrofin_db::sql::{self, AssertSqlSafe, Executor};",
             false,
         ),
-        ("use sqlx::{QueryBuilder, Sqlite};", false),
+        ("use ferrofin_db::sql::{self, QueryBuilder};", false),
         ("use sqlx::Row as _;", false),
         ("use crate::translate_query::build_query;", false),
         ("let x = 1; // callers use a sql query\nfoo();", false),
