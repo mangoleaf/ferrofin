@@ -14,7 +14,7 @@
 //! [`ferrofin_traits::intro_skipper::plan_automatic`], shared with the
 //! in-memory store.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
@@ -479,11 +479,14 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sql::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
-            .bind(PREVIEW_SETTING_MIGRATED)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sql::query(
+            r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
+               ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
+        )
+        .bind(PREVIEW_SETTING_MIGRATED)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)
     }
 
@@ -605,7 +608,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .map_err(|e| ServiceError::backend(e.to_string()))?;
             sql::query(
                 r#"DELETE FROM "FerrofinIntroSkipperProjectionOperations"
-                   WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))"#,
+                   WHERE "ItemId" = ?1 AND "Id" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))"#,
             )
             .bind(item_id.to_string())
             .bind(ids)
@@ -1061,7 +1064,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         if items.is_empty() {
             return Ok(());
         }
-        let items: Vec<(String, Option<i64>)> = items
+        // An item named twice gets its last version. PostgreSQL takes no key twice
+        // in one upsert.
+        let latest: BTreeMap<String, Option<i64>> = items
             .iter()
             .map(|(id, version)| (id.to_string(), *version))
             .collect();
@@ -1069,13 +1074,16 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperAnalyzedItems"
                    ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash")
-               SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4
+               SELECT json_extract(value, '$[0]'), ?2, ?3, CAST(json_extract(value, '$[1]') AS BIGINT), ?4
                FROM json_each(?1) WHERE true
                ON CONFLICT ("ItemId", "Type") DO UPDATE SET
                    "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion",
                    "KeepHash" = excluded."KeepHash""#,
         )
-        .bind(serde_json::to_string(&items).map_err(|e| ServiceError::backend(e.to_string()))?)
+        .bind(
+            serde_json::to_string(&Vec::from_iter(&latest))
+                .map_err(|e| ServiceError::backend(e.to_string()))?,
+        )
         .bind(mode.value())
         .bind(config_hash)
         .bind(keep_hash)
@@ -1098,7 +1106,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .collect();
         sql::query(
             r#"UPDATE "FerrofinIntroSkipperAnalyzedItems"
-               SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"')
+               SET "FileVersion" = CAST(json_extract(?1, '$."' || "ItemId" || '"') AS BIGINT)
                WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))"#,
         )
         .bind(serde_json::to_string(&versions).map_err(|e| ServiceError::backend(e.to_string()))?)
@@ -1351,9 +1359,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let reset: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0
-                 AND NOT ("Source" = ?4 AND "Type" IN (SELECT value FROM json_each(?3)))
-                 AND "Type" NOT IN (SELECT value FROM json_each(?5))
+                 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))
+                 AND "IsUserProvided" = 0
+                 AND NOT ("Source" = ?4
+                          AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?3)))
+                 AND "Type" NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(?5))
                  AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u
                                  WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type"
                                    AND u."IsUserProvided" = 1)
@@ -1378,7 +1388,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2))"#,
+                 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))"#,
         )
         .bind(&ids)
         .bind(&modes)
@@ -1968,6 +1978,19 @@ mod tests {
             ("H2".to_owned(), None, Some("K".to_owned()))
         );
         assert_eq!(version(&records, b, Recap), Some(8));
+        // An item named twice has its last version.
+        store
+            .mark_analyzed(
+                Recap,
+                &[(a, Some(1)), (b, Some(3)), (b, None), (a, Some(2))],
+                "H",
+                "K",
+            )
+            .await
+            .unwrap();
+        let records = records_of(&store, &[a, b]).await;
+        assert_eq!(version(&records, a, Recap), Some(2));
+        assert_eq!(version(&records, b, Recap), None);
     }
 
     #[tokio::test]

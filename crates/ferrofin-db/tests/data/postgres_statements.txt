@@ -78,9 +78,10 @@ INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "AnalysisPercent"
 INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEndRecommended") VALUES ($1, $2) ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEndRecommended" = excluded."PreviewFromCreditsEndRecommended"
 SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = $1)
 INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd") SELECT DISTINCT value, TRUE FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEnd" = TRUE WHERE "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd" IS NULL
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
 INSERT INTO "FerrofinIntroSkipperProjectionOperations" ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks") SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS ( SELECT 1 FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "SegmentId" = $2 AND "Type" = $3 AND "StartTicks" = $4 AND "EndTicks" = $5)
 SELECT "Version", "AttemptCount", "NextAttemptAt", "Failure" FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1
-DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "Id" IN (SELECT value FROM ferrofin_json_each($2))
+DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "Id" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2))
 DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1 AND "Version" = $2
 UPDATE "FerrofinIntroSkipperProjectionQueue" SET "AttemptCount" = "AttemptCount" + 1, "NextAttemptAt" = $3, "Failure" = $4 WHERE "ItemId" = $1 AND "Version" = $2
 SELECT "ItemId" FROM "FerrofinIntroSkipperProjectionQueue" WHERE $1 IS NULL OR "NextAttemptAt" IS NULL OR "NextAttemptAt" <= $1 ORDER BY "ItemId" NULLS FIRST
@@ -99,16 +100,16 @@ DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $1
 SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems"
 SELECT "Type", "Action", "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $1
 SELECT "ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash" FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
-INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT ferrofin_json_extract(value, '$[0]'), $2, $3, ferrofin_json_extract(value, '$[1]'), $4 FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
-UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = ferrofin_json_extract($1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM ferrofin_json_each($1))
+INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT ferrofin_json_extract(value, '$[0]'), $2, $3, CAST(ferrofin_json_extract(value, '$[1]') AS BIGINT), $4 FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = CAST(ferrofin_json_extract($1, '$."' || "ItemId" || '"') AS BIGINT) WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM ferrofin_json_each($1))
 UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = $4 WHERE "Type" = $1 AND "ConfigHash" = $2 AND "ItemId" IN (SELECT value FROM ferrofin_json_each($3))
 INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, $2) ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
 UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = '' WHERE "KeepHash" IS NULL
 INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
 DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" = $2 AND "IsUserProvided" = FALSE AND "Source" = $3 RETURNING "ItemId"
 INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "SettledReanalysisEpisodeIds") VALUES ($1, $2, $3) ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "SettledReanalysisEpisodeIds" = excluded."SettledReanalysisEpisodeIds"
-DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT value FROM ferrofin_json_each($2)) AND "IsUserProvided" = FALSE AND NOT ("Source" = $4 AND "Type" IN (SELECT value FROM ferrofin_json_each($3))) AND "Type" NOT IN (SELECT value FROM ferrofin_json_each($5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = TRUE) RETURNING "ItemId"
-DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT value FROM ferrofin_json_each($2))
+DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2)) AND "IsUserProvided" = FALSE AND NOT ("Source" = $4 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($3))) AND "Type" NOT IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = TRUE) RETURNING "ItemId"
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2))
 SELECT ferrofin_json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
 DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "IsUserProvided" = FALSE
 DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
