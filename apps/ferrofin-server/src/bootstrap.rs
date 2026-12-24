@@ -30,7 +30,7 @@ use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 use crate::log_lines::RecordLines;
 
 /// The OTLP tracer provider, kept alive for its background batch exporter and so
@@ -531,16 +531,18 @@ pub fn check_application_paths(config: &Config) -> anyhow::Result<()> {
         .context("the server's directories failed their startup check")
 }
 
-/// Opens the SQLite database at `{data_dir}/ferrofin.db` and applies migrations.
+/// Opens the database and applies migrations: the SQLite file
+/// `{data_dir}/ferrofin.db`, or the PostgreSQL one the `[database]` settings
+/// name.
 ///
-/// Creates the data directory (and the DB file) if missing, then runs all
+/// Creates the data directory (and SQLite's file) if missing, then runs all
 /// pending migrations to bring the schema to head. Mirrors the
 /// `JellyfinDbContext` migrate-on-startup step.
 ///
 /// # Errors
 ///
-/// Returns an error if the data directory cannot be created, the pool cannot be
-/// opened, or a migration fails.
+/// Returns an error if the data directory cannot be created, the database cannot
+/// be opened, or a migration fails, and on PostgreSQL once the migrations are done.
 pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     std::fs::create_dir_all(&config.data_dir).with_context(|| {
         format!(
@@ -549,15 +551,31 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
         )
     })?;
 
-    let url = config.database_url();
-    let db = Database::connect_tuned(&url, config.db_pool, config.db_statement_cache)
-        .await
-        .with_context(|| format!("failed to open database `{url}`"))?;
+    let (pool, cache) = (config.db_pool, config.db_statement_cache);
+    let db = match config.database.backend {
+        DatabaseBackend::Sqlite => {
+            let url = config.database_url();
+            Database::connect_tuned(&url, pool, cache)
+                .await
+                .with_context(|| format!("failed to open database `{url}`"))?
+        }
+        DatabaseBackend::Postgres => {
+            Database::connect_postgres(&config.database.postgres()?, pool, cache).await?
+        }
+    };
     // Also writes the `{Type}-{Name}` key onto every keyless by-name row
     // (`ferrofin_db::presentation_key::backfill_by_name_presentation_keys`).
     db.run_migrations()
         .await
         .context("failed to apply database migrations")?;
+    if config.database.backend == DatabaseBackend::Postgres {
+        // Not every statement of the start-up below runs there yet (gl-641).
+        anyhow::bail!(
+            "Ferrofin's tables are now in the PostgreSQL database, but this build cannot run on \
+             one yet: set {} to `sqlite` and remove the other database settings",
+            ferrofin_db::postgres::setting("backend")
+        );
+    }
     // Import the owner/open-access/shares of each playlist that has no
     // permission row yet from its BaseItems.Data JSON (12.0 serialises them), on
     // every boot, before anything is served — a playlist without its permission
@@ -2117,6 +2135,25 @@ mod tests {
             .expect("database opens and migrates");
         assert!(data_dir.exists(), "data dir created");
         assert!(cfg.database_path().exists(), "sqlite file created");
+    }
+
+    /// With `postgres` the server looks there, and creates no SQLite file when it
+    /// finds none.
+    #[tokio::test]
+    async fn open_database_does_not_fall_back_to_sqlite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config_with_ffmpeg(None);
+        cfg.data_dir = tmp.path().to_owned();
+        cfg.database.backend = DatabaseBackend::Postgres;
+        cfg.database.host = Some("127.0.0.1".to_owned());
+        cfg.database.port = Some(1); // nobody listens
+        let error = open_database(&cfg).await.expect_err("no server");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot use the PostgreSQL database"),
+            "{message}"
+        );
+        assert!(!cfg.database_path().exists());
     }
 
     /// Writes an executable fake `ffmpeg`-family shell script at `dir/name` that

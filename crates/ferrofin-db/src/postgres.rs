@@ -11,6 +11,7 @@ pub mod schema;
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::time::Duration;
 
 use ferrofin_model::secret::Secret;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgSslMode};
@@ -34,6 +35,13 @@ const SERVER_NAME: &str = "Ferrofin";
 /// long as SQLite's writer waits for one (its busy timeout). Without a limit, a
 /// server that hangs while it holds the write lock stops the other one for good.
 const WRITER_LOCK_TIMEOUT: &str = "30s";
+
+/// How long a pooled connection has been idle when it is pinged before its next
+/// use. The ping finds one that a restart of the database server cut off, and
+/// costs a round trip: before every use, as sqlx does it, it doubles the time of
+/// a read over a network. One in use this shortly before the restart still
+/// fails a statement.
+const PING_AFTER_IDLE: Duration = Duration::from_secs(1);
 
 /// The variables sqlx's connect options start from (sqlx-postgres 0.9.1,
 /// `PgConnectOptions::new_without_pgpass`; read it again when sqlx moves). Most
@@ -117,12 +125,12 @@ impl PostgresPools {
 
         let options =
             connect_options(settings, SERVER_NAME)?.statement_cache_capacity(statement_cache);
-        let read = PgPoolOptions::new()
+        let read = pool_options()
             .max_connections(pool_size)
             .connect_with(options.clone())
             .await
             .map_err(connect_error)?;
-        let write = PgPoolOptions::new()
+        let write = pool_options()
             .max_connections(1)
             .connect_with(options.options([("lock_timeout", WRITER_LOCK_TIMEOUT)]))
             .await
@@ -135,6 +143,25 @@ impl PostgresPools {
         self.write.close().await;
         self.read.close().await;
     }
+}
+
+/// A pool whose connections are pinged before use only after
+/// [`PING_AFTER_IDLE`]. One that does not answer is replaced.
+fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .test_before_acquire(false)
+        .before_acquire(|conn, pooled| {
+            Box::pin(async move {
+                if pooled.idle_for < PING_AFTER_IDLE {
+                    return Ok(true);
+                }
+                let answer = conn.ping().await;
+                if let Err(error) = &answer {
+                    tracing::info!(%error, "an idle PostgreSQL connection is gone: opening another");
+                }
+                Ok(answer.is_ok())
+            })
+        })
 }
 
 /// One connection to the database `settings` names, as `application_name`, once

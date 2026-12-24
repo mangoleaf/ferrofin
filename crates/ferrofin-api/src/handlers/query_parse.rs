@@ -18,6 +18,18 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::extract::DotnetGuid;
 
+/// C# `int.Parse(value, CultureInfo.InvariantCulture)` (`NumberStyles.Integer`;
+/// `long.Parse` for an `i64`): a sign and ASCII digits, with the white space it
+/// allows around them (U+0009–U+000D, U+0020) and the trailing NULs .NET
+/// ignores. `None` where upstream throws (a 500 not ported).
+pub(crate) fn parse_dotnet_int<T: std::str::FromStr>(value: &str) -> Option<T> {
+    value
+        .trim_end_matches('\0')
+        .trim_matches(|c| matches!(c, '\t'..='\r' | ' '))
+        .parse()
+        .ok()
+}
+
 /// Splits a comma-delimited value case-insensitively, and silently drops tokens
 /// that don't parse instead of erroring.
 ///

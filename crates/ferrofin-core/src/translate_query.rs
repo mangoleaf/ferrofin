@@ -622,8 +622,9 @@ pub(crate) fn build_leaf_played_and_total_query(
             push_is_played_by(&mut qb, r#"bi."Id""#, &guid_to_db(user_id));
             qb.push(" THEN 1 END)");
         }
+        // PostgreSQL's bare `0` is an INTEGER, and a count is read as `i64`.
         None => {
-            qb.push("0");
+            qb.push("CAST(0 AS BIGINT)");
         }
     }
     qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
@@ -2276,7 +2277,7 @@ pub(crate) fn build_search_provider_query(
     );
     qb.push_bind(clean.to_owned())
         .push(r#" THEN 100 WHEN substr(bi."CleanName", 1, "#)
-        .push_bind(i64::try_from(clean.chars().count()).unwrap_or(i64::MAX))
+        .push_bind(i32::try_from(clean.chars().count()).unwrap_or(i32::MAX))
         .push(") = ")
         .push_bind(clean.to_owned())
         .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
@@ -3884,7 +3885,7 @@ fn append_ancestor_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQ
 fn push_search_relevance(qb: &mut QueryBuilder<'_>, term: &str) {
     let clean = get_clean_value(term);
     let with_space = format!("{clean} ");
-    let clean_len = i64::try_from(clean.chars().count()).unwrap_or(i64::MAX);
+    let clean_len = i32::try_from(clean.chars().count()).unwrap_or(i32::MAX);
     let space_len = clean_len.saturating_add(1);
 
     qb.push(r#"CASE WHEN bi."CleanName" = "#)

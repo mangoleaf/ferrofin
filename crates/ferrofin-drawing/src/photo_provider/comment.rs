@@ -776,7 +776,7 @@ pub(super) fn iim_caption(segment: &[u8]) -> Result<Option<String>, Refused> {
 }
 
 /// What TagLibSharp 2.3.0's PNG reader (`Png/File.cs`, `ReadMetadata`)
-/// takes from a PNG's text chunks for the comment.
+/// takes from a PNG's text chunks for the comment and the software.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PngText {
     /// The XMP tag's comment: the last XMP packet's, as each one `AddTag`s
@@ -785,6 +785,12 @@ pub(super) struct PngText {
     /// `PngTag.Comment` (`Png/PngTag.cs`): the `Description` keyword when it
     /// is not empty, else `Comment`, each from the first chunk holding it.
     pub(super) comment: Option<String>,
+    /// `PngTag.Software`: the `Software` keyword of the first chunk holding it.
+    pub(super) software: Option<String>,
+    /// The XMP packet `xmp` was read from.
+    pub(super) packet: Option<String>,
+    /// The first `eXIf` chunk's data, which TagLib# skips.
+    pub(super) exif: Option<Vec<u8>>,
 }
 
 /// The XMP iTXt chunk's start: its keyword, then no compression, no
@@ -802,72 +808,91 @@ pub(super) const TEXT_LIMIT: usize = 16 * 1024 * 1024;
 enum PngChunk {
     /// An XMP packet's text.
     Xmp(String),
-    /// A `Description` or `Comment` keyword's value.
+    /// A `Description`, `Comment` or `Software` keyword's value.
     Keyword(&'static str, String),
 }
 
 /// The [`PngText`] of the PNG `reader` is at the start of, a file of `len`
-/// bytes (0 when unknown).
+/// bytes.
 ///
 /// It walks every chunk up to IEND as `ReadMetadata` does, seeking past all
-/// but the text chunks, and stops where TagLib# would throw on the walk: a
-/// length over 2^31 - 1, a chunk running past the end of the file. Neither
-/// the IHDR chunk nor any CRC is checked: TagLib# throws on a bad one, and
-/// whether that should leave the photo alone is gl-1973. A text chunk over
-/// [`TEXT_LIMIT`] is seeked past, and only the last XMP packet is parsed.
-pub(super) fn png_text<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> PngText {
-    let mut packet = None;
-    let (mut description, mut comment) = (None, None);
+/// but the text and `eXIf` chunks, and stops where TagLib# would throw on the
+/// walk: a length over 2^31 - 1, a chunk running past the end of the file.
+/// There it is `None`, which leaves the photo alone, but for a PNG whose
+/// `eXIf` came before. Whether that one should be read is gl-1973, as is one
+/// that lacks nothing but its IEND, and are the IHDR chunk and the CRCs, all of
+/// which TagLib# checks and this does not. A read error is `None` as well. A
+/// chunk over [`TEXT_LIMIT`] is seeked past, and only the last XMP packet is
+/// parsed.
+pub(super) fn png_text<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<PngText> {
+    let (mut packet, mut exif) = (None, None);
+    let (mut description, mut comment, mut software) = (None, None, None);
     let mut at: u64 = 8;
-    if reader.seek_relative(8).is_ok() {
-        loop {
-            let mut head = [0; 8];
-            if reader.read_exact(&mut head).is_err() {
-                break;
-            }
-            let (size, kind) = head.split_at(4);
-            let size = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
-            let next = at + 12 + u64::from(size);
-            if kind == b"IEND" || i32::try_from(size).is_err() || (len > 0 && next > len) {
-                break;
-            }
-            let text = matches!(kind, b"tEXt" | b"zTXt" | b"iTXt");
-            if text && usize::try_from(size).is_ok_and(|size| size <= TEXT_LIMIT) {
-                // `take` grows the buffer with what the file holds.
-                let mut data = Vec::new();
-                let read = reader.by_ref().take(u64::from(size)).read_to_end(&mut data);
-                if read.is_err()
-                    || data.len() as u64 != u64::from(size)
-                    || reader.seek_relative(4).is_err()
-                {
-                    break;
-                }
-                let filled = |keyword| match keyword {
-                    "Description" => description.is_some(),
-                    _ => comment.is_some(),
-                };
-                match png_chunk(kind, &data, filled) {
-                    Ok(Some(PngChunk::Xmp(text))) => packet = Some(text),
-                    Ok(Some(PngChunk::Keyword("Description", value))) => {
-                        description.get_or_insert(value);
-                    }
-                    Ok(Some(PngChunk::Keyword(_, value))) => {
-                        comment.get_or_insert(value);
-                    }
-                    Ok(None) | Err(Refused) => {}
-                }
-            } else if reader.seek_relative(i64::from(size) + 4).is_err() {
-                break;
-            }
-            at = next;
+    reader.seek_relative(8).ok()?;
+    // A file ending where a chunk would start lacks only its IEND (gl-1973).
+    let whole = loop {
+        if at == len {
+            break true;
         }
+        if at + 8 > len {
+            break false;
+        }
+        let mut head = [0; 8];
+        reader.read_exact(&mut head).ok()?;
+        let (size, kind) = head.split_at(4);
+        let size = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
+        if kind == b"IEND" {
+            break true;
+        }
+        at += 12 + u64::from(size);
+        if i32::try_from(size).is_err() || at > len {
+            break false;
+        }
+        let read = matches!(kind, b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf");
+        if !read || u64::from(size) > TEXT_LIMIT as u64 {
+            reader.seek_relative(i64::from(size) + 4).ok()?;
+            continue;
+        }
+        let mut data = vec![0; usize::try_from(size).ok()?];
+        reader.read_exact(&mut data).ok()?;
+        reader.seek_relative(4).ok()?;
+        if kind == b"eXIf" {
+            exif.get_or_insert(data);
+            continue;
+        }
+        let filled = |keyword| match keyword {
+            "Description" => description.is_some(),
+            "Software" => software.is_some(),
+            _ => comment.is_some(),
+        };
+        match png_chunk(kind, &data, filled) {
+            Ok(Some(PngChunk::Xmp(text))) => packet = Some(text),
+            Ok(Some(PngChunk::Keyword("Description", value))) => {
+                description.get_or_insert(value);
+            }
+            Ok(Some(PngChunk::Keyword("Software", value))) => {
+                software.get_or_insert(value);
+            }
+            Ok(Some(PngChunk::Keyword(_, value))) => {
+                comment.get_or_insert(value);
+            }
+            Ok(None) | Err(Refused) => {}
+        }
+    };
+    if !whole && exif.is_none() {
+        return None;
     }
-    PngText {
-        xmp: packet.and_then(|packet: String| xmp_comment(&packet).ok().flatten()),
+    Some(PngText {
+        xmp: packet
+            .as_deref()
+            .and_then(|packet: &str| xmp_comment(packet).ok().flatten()),
         comment: description
             .filter(|text: &String| !text.is_empty())
             .or(comment),
-    }
+        software,
+        packet,
+        exif,
+    })
 }
 
 /// What TagLib# reads of one tEXt, zTXt or iTXt chunk for the comment;
@@ -892,18 +917,19 @@ fn png_chunk(
     if keyword.is_empty() {
         return Err(Refused);
     }
-    let comment_keyword = match keyword {
+    let known_keyword = match keyword {
         b"Description" => Some("Description"),
         b"Comment" => Some("Comment"),
+        b"Software" => Some("Software"),
         _ => None,
     }
     .filter(|keyword| !filled(keyword));
     let value = match kind {
-        b"tEXt" if comment_keyword.is_none() => return Ok(None),
+        b"tEXt" if known_keyword.is_none() => return Ok(None),
         b"tEXt" => decode_text(rest),
         b"zTXt" => {
             let raw_profile = keyword.starts_with(b"Raw profile type");
-            if comment_keyword.is_none() && !raw_profile && keyword != b"xmp" {
+            if known_keyword.is_none() && !raw_profile && keyword != b"xmp" {
                 return Ok(None);
             }
             let (&method, compressed) = rest.split_first().ok_or(Refused)?;
@@ -934,7 +960,7 @@ fn png_chunk(
             if *flag != 0 {
                 return if *method == 0 { Err(Refused) } else { Ok(None) };
             }
-            if comment_keyword.is_none() {
+            if known_keyword.is_none() {
                 return Ok(None);
             }
             // It also keeps the language tag and translated keyword (and the
@@ -947,7 +973,7 @@ fn png_chunk(
             }
         }
     };
-    Ok(comment_keyword.map(|keyword| PngChunk::Keyword(keyword, value)))
+    Ok(known_keyword.map(|keyword| PngChunk::Keyword(keyword, value)))
 }
 
 /// TagLib#'s `Inflate` (`Png/File.cs`): the zlib header's two bytes skipped
@@ -1261,7 +1287,7 @@ pub(super) mod tests {
 
     fn read_png(file: &[u8]) -> PngText {
         let len = u64::try_from(file.len()).unwrap();
-        png_text(&mut BufReader::new(std::io::Cursor::new(file)), len)
+        png_text(&mut BufReader::new(std::io::Cursor::new(file)), len).expect("opened")
     }
 
     fn png_xmp(text: &str) -> Vec<u8> {
@@ -1333,22 +1359,45 @@ pub(super) mod tests {
         #[case] xmp: Option<&str>,
         #[case] comment: Option<&str>,
     ) {
-        let expected = PngText {
-            xmp: xmp.map(str::to_owned),
-            comment: comment.map(str::to_owned),
-        };
-        assert_eq!(read_png(&png(&chunks)), expected);
+        let read = read_png(&png(&chunks));
+        assert_eq!(
+            (read.xmp.as_deref(), read.comment.as_deref()),
+            (xmp, comment)
+        );
     }
 
     #[test]
-    fn a_png_text_chunk_past_the_end_stops_the_walk() {
-        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
-        file.extend(chunk(b"IHDR", &[0; 13]));
-        file.extend(chunk(b"tEXt", b"Comment\0kept"));
-        let mut cut = chunk(b"tEXt", b"Description\0cut short");
-        cut.truncate(cut.len() - 2);
-        file.extend(cut);
-        assert_eq!(read_png(&file).comment.as_deref(), Some("kept"));
+    fn a_png_names_its_software_in_the_first_chunk_that_does() {
+        let read = read_png(&png(&[
+            chunk(b"tEXt", b"Software\0screenshot 1.0"),
+            chunk(b"tEXt", b"Software\0later"),
+        ]));
+        assert_eq!(read.software.as_deref(), Some("screenshot 1.0"));
+    }
+
+    /// gl-1950: TagLib# throws on a PNG that ends inside a chunk; one whose
+    /// `eXIf` chunk came first is read all the same (gl-1973).
+    #[test]
+    fn a_png_cut_inside_a_chunk_is_left_alone_without_an_exif() {
+        let cut = |chunks: &[Vec<u8>]| {
+            let mut file = png(chunks);
+            file.truncate(file.len() - 14); // IEND, and two bytes of IDAT
+            let len = u64::try_from(file.len()).unwrap();
+            png_text(&mut BufReader::new(std::io::Cursor::new(file)), len)
+        };
+        let comment = chunk(b"tEXt", b"Comment\0kept");
+        assert_eq!(cut(std::slice::from_ref(&comment)), None);
+        let read = cut(&[chunk(b"eXIf", b"II"), comment]).expect("opened");
+        assert_eq!(read.exif.as_deref(), Some(b"II".as_slice()));
+        assert_eq!(read.comment.as_deref(), Some("kept"));
+    }
+
+    /// gl-1950: Jellyfin 12.4 opens a PNG with anything after its IEND.
+    #[test]
+    fn what_follows_a_pngs_iend_is_not_read() {
+        let comment = chunk(b"tEXt", b"Comment\0kept");
+        let read = read_png(&[png(&[comment]), chunk(b"eXIf", b"II"), b"tail".to_vec()].concat());
+        assert_eq!((read.exif, read.comment.as_deref()), (None, Some("kept")));
     }
 
     #[test]
@@ -1356,13 +1405,6 @@ pub(super) mod tests {
         let bomb = zlib(&vec![b'a'; TEXT_LIMIT + 1]);
         let file = png(&[chunk(b"zTXt", &[b"Comment\0\0".as_slice(), &bomb].concat())]);
         assert_eq!(read_png(&file).comment, None);
-    }
-
-    #[test]
-    fn a_png_of_unknown_length_reads_the_same() {
-        let file = png(&[chunk(b"tEXt", b"Comment\0png comment")]);
-        let text = png_text(&mut BufReader::new(std::io::Cursor::new(&file)), 0);
-        assert_eq!(text.comment.as_deref(), Some("png comment"));
     }
 
     #[test]

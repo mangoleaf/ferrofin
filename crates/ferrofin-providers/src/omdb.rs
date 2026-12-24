@@ -21,6 +21,8 @@
 //!   assignment commented out, so nothing observable is lost.
 
 use ferrofin_util::directory_path::DirectoryPath;
+use ferrofin_util::finite::finite_or_none;
+use ferrofin_util::invariant_float;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -457,7 +459,7 @@ pub struct OmdbItem {
     /// `Poster` — an absolute image URL.
     #[serde(rename = "Poster", default, deserialize_with = "na_option")]
     pub poster: Option<String>,
-    /// `imdbRating` — the community rating, `0.0`–`10.0`.
+    /// `imdbRating` — the community rating.
     #[serde(rename = "imdbRating", default, deserialize_with = "na_option")]
     pub imdb_rating: Option<String>,
     /// `imdbID`.
@@ -486,7 +488,7 @@ impl OmdbItem {
             .is_none_or(|r| !r.eq_ignore_ascii_case("False"))
     }
 
-    /// The Rotten Tomatoes critic percentage as `0.0`–`100.0`.
+    /// The Rotten Tomatoes critic percentage (C# `GetRottenTomatoScore`).
     #[must_use]
     pub fn rotten_tomatoes(&self) -> Option<f32> {
         self.ratings
@@ -499,15 +501,11 @@ impl OmdbItem {
             .and_then(|r| r.value.as_deref().and_then(parse_percent))
     }
 
-    /// The IMDb community rating as `0.0`–`10.0` (C# `item.CommunityRating`).
+    /// The IMDb community rating (C# `item.CommunityRating`), when not negative.
     #[must_use]
     pub fn community_rating(&self) -> Option<f32> {
-        self.imdb_rating
-            .as_deref()?
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| (0.0..=10.0).contains(v))
+        let rating = invariant_float::parse::<f32>(self.imdb_rating.as_deref()?);
+        finite_or_none(rating.filter(|v| *v >= 0.0))
     }
 
     /// The production year — port of `OmdbProvider.TryParseYear`, which reads
@@ -741,15 +739,9 @@ fn normalize_imdb_id(imdb_id: &str) -> Option<String> {
     )
 }
 
-/// Parses an OMDb percentage string (e.g. `"85%"`) into `0.0`–`100.0`.
+/// Parses an OMDb percentage string (e.g. `"85%"`).
 fn parse_percent(value: &str) -> Option<f32> {
-    value
-        .trim()
-        .trim_end_matches('%')
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| (0.0..=100.0).contains(v))
+    finite_or_none(invariant_float::parse(value.trim_end_matches('%')))
 }
 
 #[cfg(test)]
@@ -786,14 +778,45 @@ mod tests {
         assert_eq!(item.rotten_tomatoes(), None);
     }
 
-    #[test]
-    fn percent_parsing_bounds() {
-        assert_eq!(parse_percent("0%"), Some(0.0));
-        assert_eq!(parse_percent("100%"), Some(100.0));
-        assert_eq!(parse_percent(" 85 %"), Some(85.0)); // surrounding space is trimmed
-        assert_eq!(parse_percent("4 2%"), None); // an internal space is not a number
-        assert_eq!(parse_percent("101%"), None); // out of range
-        assert_eq!(parse_percent("N/A"), None);
+    /// `GetRottenTomatoScore`: the `%` signs at the end dropped, then
+    /// `float.TryParse` in its default styles, with no range; `CriticRating`'s
+    /// setter keeps only a finite one.
+    #[rstest::rstest]
+    #[case("0%", Some(0.0))]
+    #[case("100%", Some(100.0))]
+    #[case("87", Some(87.0))]
+    #[case(" 85 %", Some(85.0))]
+    #[case("85%%", Some(85.0))]
+    #[case("101%", Some(101.0))]
+    #[case("-5%", Some(-5.0))]
+    #[case("1,000%", Some(1000.0))]
+    #[case("4 2%", None)]
+    #[case("inf%", None)]
+    #[case("Infinity%", None)]
+    #[case("NaN%", None)]
+    #[case("N/A", None)]
+    fn a_rotten_tomatoes_score_reads_as_upstream(
+        #[case] value: &str,
+        #[case] expected: Option<f32>,
+    ) {
+        assert_eq!(parse_percent(value), expected);
+    }
+
+    /// `float.TryParse(result.imdbRating, …) && imdbRating >= 0`, and
+    /// `CommunityRating`'s setter keeps only a finite one.
+    #[rstest::rstest]
+    #[case("8.8", Some(8.8))]
+    #[case("0", Some(0.0))]
+    #[case("1,000", Some(1000.0))]
+    #[case("-1", None)]
+    #[case("1e39", None)]
+    #[case("Infinity", None)]
+    #[case("inf", None)]
+    #[case("NaN", None)]
+    fn an_imdb_rating_reads_as_upstream(#[case] value: &str, #[case] expected: Option<f32>) {
+        let item: OmdbItem =
+            serde_json::from_value(serde_json::json!({ "imdbRating": value })).expect("parse");
+        assert_eq!(item.community_rating(), expected);
     }
 
     #[test]

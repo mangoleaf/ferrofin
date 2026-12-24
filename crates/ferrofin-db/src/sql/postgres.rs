@@ -1,11 +1,14 @@
-//! Statements on PostgreSQL: the write lock, what a failed one does to its
-//! transaction, and the binds.
+//! Statements on PostgreSQL: their text, the write lock, what a failed one does to
+//! its transaction, and the binds.
 
-use futures_util::stream::{BoxStream, StreamExt as _};
+use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
 use sqlx::error::BoxDynError;
 use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgRow, PgStatement, Postgres};
-use sqlx::{Arguments as _, Error, Execute, Executor as _, SqlStr, Transaction};
+use sqlx::{
+    Arguments as _, Connection as _, Either, Error, Execute, Executor as _, SqlStr, Transaction,
+};
 
+use super::rendered::rendered;
 use super::{BindKind, BindValue, Binds, Query, Row};
 
 /// Begins a transaction that holds Ferrofin's write lock until it ends, in one
@@ -26,17 +29,76 @@ pub(super) const BEGIN_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ 
 /// What a statement on PostgreSQL runs on.
 #[derive(Debug)]
 pub enum On<'c> {
-    /// Any connection of a pool.
+    /// A pool that is read.
     Pool(&'c PgPool),
-    /// One connection, in no transaction.
+    /// The pool of the writer: a bare statement on it takes the write lock.
+    Writer(&'c PgPool),
+    /// A connection of a pool that is read.
     Conn(&'c mut PgConnection),
+    /// A connection of the writer pool.
+    WriterConn(&'c mut PgConnection),
     /// A transaction, and whether a statement in it has failed.
     Tx(&'c mut PgConnection, &'c mut bool),
 }
 
-/// Begins a transaction that writes.
+impl Query<'_> {
+    /// The statement with PostgreSQL's text: the one it says, or SQLite's rendered.
+    fn in_postgres(mut self) -> Result<Self, Error> {
+        self.sql = match self.on_postgres {
+            Some(text) => SqlStr::from_static(text),
+            None => rendered(self.sql)?,
+        };
+        Ok(self)
+    }
+}
+
+impl On<'_> {
+    /// Where a statement runs: on the writer a read needs no lock, and `VACUUM`
+    /// runs in no transaction, so they run as on any other connection. A read
+    /// that does not start with `SELECT` takes the lock, which costs only time;
+    /// any other statement that runs in no transaction (`CREATE INDEX
+    /// CONCURRENTLY`) fails until it is named here.
+    fn of(self, statement: &Query<'_>) -> Self {
+        let word = statement.sql.as_str().trim_start().get(..6);
+        let bare = word.is_some_and(|word| {
+            word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("VACUUM")
+        });
+        match self {
+            Self::Writer(pool) if bare => Self::Pool(pool),
+            Self::WriterConn(conn) if bare => Self::Conn(conn),
+            on => on,
+        }
+    }
+}
+
+/// Begins a transaction that writes, on a pool.
 pub(super) async fn begin_write(pool: &PgPool) -> Result<Transaction<'static, Postgres>, Error> {
     pool.begin_with(BEGIN_WRITE).await
+}
+
+/// Begins a transaction that writes, on a connection that is in none.
+pub(super) async fn begin_write_on(
+    conn: &mut PgConnection,
+) -> Result<Transaction<'_, Postgres>, Error> {
+    conn.begin_with(BEGIN_WRITE).await
+}
+
+/// Runs one writing statement that is in no transaction, under the write lock.
+/// Without it the statement can commit between another server's read and write
+/// of the same row, and that write then undoes it.
+async fn locked(conn: &mut PgConnection, statement: Query<'_>) -> Result<(u64, Vec<PgRow>), Error> {
+    let mut tx = begin_write_on(conn).await?;
+    let (mut changed, mut rows) = (0, Vec::new());
+    let mut results = tx.fetch_many(statement);
+    while let Some(result) = results.try_next().await? {
+        match result {
+            Either::Left(done) => changed += done.rows_affected(),
+            Either::Right(row) => rows.push(row),
+        }
+    }
+    drop(results);
+    tx.commit().await?;
+    Ok((changed, rows))
 }
 
 /// Notes in `failed` that the server refused a statement of a transaction: it
@@ -62,10 +124,19 @@ pub(super) async fn commit(tx: Transaction<'_, Postgres>, failed: bool) -> Resul
 
 /// Runs the statement; how many rows it changed.
 pub(super) async fn execute(on: On<'_>, statement: Query<'_>) -> Result<u64, Error> {
-    match on {
+    let statement = statement.in_postgres()?;
+    match on.of(&statement) {
         On::Pool(pool) => pool.execute(statement).await,
         On::Conn(conn) => conn.execute(statement).await,
         On::Tx(conn, failed) => noted(conn.execute(statement).await, failed),
+        On::Writer(pool) => {
+            let (changed, _) = locked(&mut *pool.acquire().await?, statement).await?;
+            return Ok(changed);
+        }
+        On::WriterConn(conn) => {
+            let (changed, _) = locked(conn, statement).await?;
+            return Ok(changed);
+        }
     }
     .map(|done| done.rows_affected())
 }
@@ -75,35 +146,59 @@ pub(super) async fn fetch_optional(
     on: On<'_>,
     statement: Query<'_>,
 ) -> Result<Option<PgRow>, Error> {
-    match on {
-        On::Pool(pool) => pool.fetch_optional(statement).await,
-        On::Conn(conn) => conn.fetch_optional(statement).await,
-        On::Tx(conn, failed) => noted(conn.fetch_optional(statement).await, failed),
-    }
+    let statement = statement.in_postgres()?;
+    let rows = match on.of(&statement) {
+        On::Pool(pool) => return pool.fetch_optional(statement).await,
+        On::Conn(conn) => return conn.fetch_optional(statement).await,
+        On::Tx(conn, failed) => return noted(conn.fetch_optional(statement).await, failed),
+        On::Writer(pool) => locked(&mut *pool.acquire().await?, statement).await?.1,
+        On::WriterConn(conn) => locked(conn, statement).await?.1,
+    };
+    Ok(rows.into_iter().next())
 }
 
-/// The rows, each through `read`.
+/// The rows, each through `read`. Those of a bare write come once it is
+/// committed.
 pub(super) fn stream<'e, 'c: 'e, 'q: 'e, T: Send + 'e>(
     on: On<'c>,
     statement: Query<'q>,
     read: impl Fn(Row) -> Result<T, Error> + Send + 'e,
 ) -> BoxStream<'e, Result<T, Error>> {
+    let statement = match statement.in_postgres() {
+        Ok(statement) => statement,
+        Err(error) => return stream::once(async { Err(error) }).boxed(),
+    };
     let read = move |row: Result<PgRow, Error>| read(Row::Postgres(row?));
-    match on {
+    match on.of(&statement) {
         On::Pool(pool) => pool.fetch(statement).map(read).boxed(),
         On::Conn(conn) => conn.fetch(statement).map(read).boxed(),
         On::Tx(conn, failed) => conn
             .fetch(statement)
             .map(move |row| read(noted(row, failed)))
             .boxed(),
+        On::Writer(pool) => {
+            after_commit(async move { locked(&mut *pool.acquire().await?, statement).await })
+                .map(read)
+                .boxed()
+        }
+        On::WriterConn(conn) => after_commit(locked(conn, statement)).map(read).boxed(),
     }
 }
 
-/// How sqlx's PostgreSQL driver takes the statement: its text as written, which
-/// so far has to be PostgreSQL's, and the binds encoded for PostgreSQL.
+/// The rows of a bare write.
+fn after_commit<'e>(
+    write: impl Future<Output = Result<(u64, Vec<PgRow>), Error>> + Send + 'e,
+) -> BoxStream<'e, Result<PgRow, Error>> {
+    stream::once(write)
+        .map_ok(|(_, rows)| stream::iter(rows.into_iter().map(Ok)))
+        .try_flatten()
+        .boxed()
+}
+
+/// How sqlx's PostgreSQL driver takes the statement, once it has PostgreSQL's text
+/// (`Query::in_postgres`): with the binds encoded for PostgreSQL.
 impl<'q> Execute<'q, Postgres> for Query<'q> {
     fn sql(self) -> SqlStr {
-        // gl-1533: SQLite's text is rendered as PostgreSQL's here.
         self.sql
     }
 
