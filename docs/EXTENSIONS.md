@@ -488,8 +488,10 @@ or a photo with an old EXIF date is offered like any other. An item is left for 
 pass while its library turns the plugin's segments off (Media segment providers in the
 library's settings), or when the server refused the plugin's segment write for it. When
 the plugin's circuit breaker or a lost call stops a pass, the items it did not reach are
-offered after the restart. Offers are recorded a page of items at a time, so a server that stops
+offered after the restart. Offers are recorded a page of items at a time, so a server that is killed
 partway through a page offers that page's items again: analysis must be idempotent.
+Stopping the task ends its pass at the item it is on, which the next run offers again with
+the ones after it.
 Uninstalling a plugin forgets what it was offered, so installed again it is offered the
 whole library. Servers before this record kept a watermark instead, the newest creation
 time offered; on upgrade, each plugin's first pass counts every item at or before its
@@ -567,7 +569,7 @@ MusicBrainz and TheAudioDB, but before TheTVDB and TheMovieDb's season provider 
 order leaves them out too: **for seasons, a plugin nothing ranks runs first and wins every
 season field it supplies.** That includes a named plugin that does not list seasons among
 its supported kinds — in a library with no saved season settings it is still asked about
-seasons, because the supported kinds are not enforced yet (an open item) — and a plugin
+seasons, because the scan does not enforce the supported kinds yet (an open item) — and a plugin
 without `provider-info`, which is never ranked. A season with no saved order asks TheTVDB
 before TheMovieDb.
 
@@ -600,16 +602,29 @@ refresh is not recorded as complete, so the next scan asks again. Albums and art
 their providers in the music pass, after their tracks, plugins included; an `album.nfo` /
 `artist.nfo` comes first there too.
 
+**Items the scan does not read from a file** (box sets, people, genres, studios, playlists, the
+seasons and episodes a library lists but does not have, and an item whose path is a web
+address) ask plugins too, when they are refreshed, by the same order and the same fold. Two
+things differ there:
+
+- A person, a genre or a studio belongs to no library, so no library's checkbox covers it.
+  As in Jellyfin, the server-wide metadata options decide, and a plugin runs unless they
+  turn it off. A box set follows the options of the library it is in.
+- A named plugin is asked only about the kinds in its `supported-kinds`. A plugin without
+  `provider-info` is asked about box sets, people, seasons and episodes, and about no other
+  such item (a user's playlists are not offered to it). It should check the `kind` it is given.
+
 A plugin that declares `provider-info` becomes a **named provider**: while the plugin is
 enabled, its name appears in each library's *Metadata downloaders* / *Image fetchers* lists
 for the kinds it supports, where the admin ticks it per library and moves it to its rank; a
 fetcher a library unchecked never runs for its items. A plugin without `provider-info`
-appears in no list: it is asked about every item, ranked like a provider the admin left out
-of the order. A declared provider name that collides with a built-in fetcher or another loaded
-plugin (case-insensitively) is refused at load — it would ride that fetcher's
-checkbox/order and be impossible to toggle apart. "Screen Grabber", the built-in frame
-grab, is one of those names; it is also on Jellyfin's new-library image allowlist, so a
-plugin by that name would start ticked where every other plugin starts unticked.
+appears in no list: it is asked about every item the scan reads from a file (and the few
+other kinds named above), ranked like a provider the admin left out of the order. A declared
+provider name that collides with a built-in fetcher or another loaded plugin
+(case-insensitively) is refused at load — it would ride that fetcher's checkbox/order and be
+impossible to toggle apart. "Screen Grabber", the built-in frame grab, is one of those
+names; it is also on Jellyfin's new-library image allowlist, so a plugin by that name would
+start ticked where every other plugin starts unticked.
 
 The rank changes what a plugin's answer can do to the data, not what the plugin can do:
 the sandbox is the same (no filesystem, network only through `http-fetch` and the
@@ -680,7 +695,9 @@ has left. So do `http-fetch`, the extraction functions and the library reads: on
 waiting when the call's time is up is cut there, and the call fails as an overrun. A trap or
 overrun fails that one call
 and the instance is rebuilt; three consecutive failures trip a circuit breaker that
-sidelines the plugin until restart. A call still stuck in a host function
+sidelines the plugin until restart. A guest is not told that its task was stopped: a
+`run-task` or `scan-media` call in progress goes on to its end or its deadline, and one
+still queued is not made. A call still stuck in a host function
 `FERROFIN_WASM_CALL_GRACE_SECS` (default 10 s) past its deadline disables the plugin until
 restart at once, and its thread is abandoned; the same watch skips a plugin stuck while
 loading at startup and refuses one stuck during install validation. The server never goes

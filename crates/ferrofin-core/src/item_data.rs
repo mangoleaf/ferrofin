@@ -670,7 +670,7 @@ fn container_type_names() -> [&'static str; 2] {
 /// Returns [`ServiceError`] if the underlying queries fail.
 #[cfg(test)]
 pub async fn sync_container_data(db: &Database, container: Uuid) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sync_container_data_in(&mut tx, container).await?;
     tx.commit().await.map_err(db_err)
 }
@@ -1817,7 +1817,7 @@ mod tests {
         let merge = |file: Vec<Share>, replace: bool| {
             let db = db.clone();
             async move {
-                let mut tx = db.writer().begin().await.expect("tx");
+                let mut tx = db.writer().begin_write().await.expect("tx");
                 merge_playlist_shares_in(&mut tx, playlist, &file, replace)
                     .await
                     .expect("merge");
@@ -1986,7 +1986,7 @@ mod tests {
             .expect("plant blob");
 
         let map = parse_data(Some(&blob));
-        let mut tx = db.writer().begin().await.expect("tx");
+        let mut tx = db.writer().begin_write().await.expect("tx");
         import_membership(
             &mut tx,
             &guid_to_db(playlist),

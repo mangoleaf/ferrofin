@@ -261,8 +261,8 @@ impl Pool {
         }
     }
 
-    /// Begins a transaction on a connection of the pool. One that writes begins
-    /// with [`Pool::begin_write`].
+    /// Begins a transaction on a connection of the pool, for reads that must see
+    /// the same rows. One that writes begins with [`Pool::begin_write`].
     ///
     /// # Errors
     /// As [`Pool::acquire`], or when `BEGIN` fails.

@@ -37,6 +37,7 @@ use ferrofin_traits::persistence::{
     MediaStreamRepository,
 };
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+use ferrofin_util::directory_path::DirectoryPath;
 
 use crate::db_error::media_stream_type_from_disc;
 use crate::scheduled_tasks::maintenance::CACHE_FILE_MAX_AGE;
@@ -87,20 +88,16 @@ pub struct FerrofinMediaSourceManager {
     /// Refreshes an item's file with the remote content probe on
     /// (`GetPlaybackMediaSources`' forced `FullRefresh`), awaiting the result.
     remote_probe: Option<RemoteProbe>,
-    /// What a live stream's probe found and when, keyed by the open token that
-    /// names it.
+    /// Where what a live stream's probe found is kept, one file per open
+    /// token: `LiveStreamHelper`'s `{cache}/mediainfo/{md5(cacheKey)}.json`.
     ///
-    /// Port of `LiveStreamHelper`'s `{cache}/mediainfo/{md5(cacheKey)}.json`
-    /// cache: probing costs a 3 s wait plus an ffprobe against a live stream,
-    /// and without the cache every channel change and every extra viewer pays
-    /// it again. Upstream writes the file once and the daily "Clean Cache
-    /// Directory" deletes it once it is more than [`CACHE_FILE_MAX_AGE`] old,
-    /// so an entry here is as good as gone past that age, and storing a probe
-    /// drops every entry past it. Ferrofin keeps it in memory rather than on
-    /// disk, so a restart re-probes once per channel, and an entry ages out at
-    /// exactly that age, not at the next sweep (nor never, with that task
-    /// disabled).
-    probe_cache: Arc<Mutex<HashMap<String, (tokio::time::Instant, MediaSourceInfo)>>>,
+    /// Probing costs a 3 s wait plus an ffprobe against a live stream, and
+    /// without the cache every channel change, every extra viewer and every
+    /// restart pays it again. The daily "Clean Cache Directory" deletes a file
+    /// once it is more than [`CACHE_FILE_MAX_AGE`] old; one past that age is
+    /// not read either, with that task late or disabled. `None` (unit tests)
+    /// keeps nothing.
+    probe_cache_dir: Option<DirectoryPath>,
 }
 
 impl std::fmt::Debug for FerrofinMediaSourceManager {
@@ -132,7 +129,7 @@ impl FerrofinMediaSourceManager {
             localization: None,
             configuration: None,
             open_streams: Arc::new(Mutex::new(HashMap::new())),
-            probe_cache: Arc::new(Mutex::new(HashMap::new())),
+            probe_cache_dir: None,
             remote_probe: None,
         }
     }
@@ -190,6 +187,14 @@ impl FerrofinMediaSourceManager {
     #[must_use]
     pub fn with_remote_probe(mut self, probe: RemoteProbe) -> Self {
         self.remote_probe = Some(probe);
+        self
+    }
+
+    /// Sets the directory the live-stream probes are kept in
+    /// (`{cache}/mediainfo`), so a stream is probed once and not on each open.
+    #[must_use]
+    pub fn with_probe_cache_dir(mut self, dir: DirectoryPath) -> Self {
+        self.probe_cache_dir = Some(dir);
         self
     }
 
@@ -808,7 +813,7 @@ impl FerrofinMediaSourceManager {
     /// Probes an opened live stream for its real container/streams, reporting
     /// whether the probe produced anything.
     ///
-    /// Port of `LiveStreamHelper.AddMediaInfoWithProbe`: a cached result for
+    /// Port of `LiveStreamHelper.AddMediaInfoWithProbe`: a result kept for
     /// this `cache_key` short-circuits everything; otherwise wait for the tuner
     /// to produce something worth probing (`add_probe_delay`), probe with a
     /// bounded analyze duration, and — when the call has a cache key, which the
@@ -821,15 +826,14 @@ impl FerrofinMediaSourceManager {
         cache_key: Option<&str>,
         add_probe_delay: bool,
     ) -> bool {
-        if let Some(cached) = cache_key.and_then(|key| {
-            self.probe_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .filter(|(probed_at, _)| probed_at.elapsed() <= CACHE_FILE_MAX_AGE)
-                .map(|(_, probed)| probed.clone())
-        }) {
-            apply_probed_media_info(source, &cached, cache_key.is_some());
+        let cache_file = cache_key.and_then(|key| {
+            let name = ferrofin_common::extensions::get_md5(key).simple();
+            Some(self.probe_cache_dir.as_ref()?.join(format!("{name}.json")))
+        });
+        if let Some(path) = &cache_file
+            && let Some(kept) = kept_probe(path).await
+        {
+            apply_probed_media_info(source, &kept, cache_key.is_some());
             return true;
         }
 
@@ -859,16 +863,14 @@ impl FerrofinMediaSourceManager {
                 return false;
             }
         };
-        if let Some(key) = cache_key {
-            let mut cache = self
-                .probe_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // What "Clean Cache Directory" would have deleted by now goes.
-            cache.retain(|_, (probed_at, _)| probed_at.elapsed() <= CACHE_FILE_MAX_AGE);
-            cache.insert(
-                key.to_owned(),
-                (tokio::time::Instant::now(), probed.clone()),
+        if let Some(path) = &cache_file
+            && found_streams(&probed)
+            && let Err(error) = keep_probe(path, &probed).await
+        {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "live tv: the stream's probe could not be kept; its next open probes it again"
             );
         }
         apply_probed_media_info(source, &probed, cache_key.is_some());
@@ -1213,6 +1215,50 @@ fn strip_provider_key(id: &str) -> &str {
     id.strip_prefix(live_tv_provider_key())
         .and_then(|rest| rest.strip_prefix(LIVE_STREAM_ID_DELIMITER))
         .unwrap_or(id)
+}
+
+/// Whether a live stream's probe found something to play. One that names a
+/// container and no video or audio (a tuner sending no programme yet) is not
+/// kept: upstream keeps it, and plays the channel by it until the file ages out.
+fn found_streams(probe: &MediaSourceInfo) -> bool {
+    probe.media_streams.iter().any(|s| {
+        matches!(
+            s.stream_type,
+            MediaStreamType::Video | MediaStreamType::Audio
+        )
+    })
+}
+
+/// The probe kept in the file at `path`, Ferrofin's or one Jellyfin wrote.
+/// `None`, a miss, for a file that is missing, past [`CACHE_FILE_MAX_AGE`] or
+/// not such a probe.
+async fn kept_probe(path: &std::path::Path) -> Option<MediaSourceInfo> {
+    let body = ferrofin_util::file_helper::read_cache_file(path, CACHE_FILE_MAX_AGE).await?;
+    let kept = serde_json::from_slice(&body).ok().filter(found_streams);
+    if kept.is_none() {
+        tracing::debug!(path = %path.display(), "the kept live stream probe is not one; probing again");
+    }
+    kept
+}
+
+/// Keeps in the file at `path` what [`apply_probed_media_info`] reads of a
+/// probe, and nothing else. Upstream writes the whole probe, whose `Path` is
+/// the tuner's URL, and so often the provider's credentials, when the stream
+/// is not shared.
+async fn keep_probe(path: &std::path::Path, probe: &MediaSourceInfo) -> std::io::Result<()> {
+    let kept = MediaSourceInfo {
+        bitrate: probe.bitrate,
+        container: probe.container.clone(),
+        formats: probe.formats.clone(),
+        media_streams: probe.media_streams.clone(),
+        run_time_ticks: probe.run_time_ticks,
+        size: probe.size,
+        timestamp: probe.timestamp,
+        video3d_format: probe.video3d_format,
+        video_type: probe.video_type,
+        ..MediaSourceInfo::default()
+    };
+    ferrofin_util::file_helper::write_cache_file(path, serde_json::to_vec(&kept)?).await
 }
 
 /// Folds a probe result into the live source it was taken for.
@@ -2623,8 +2669,11 @@ mod tests {
     /// input it cannot read.
     const UNREADABLE: &str = "http://tuner.example/gone.ts";
 
+    /// A source path the stub encoder finds a container and no stream in.
+    const NO_PROGRAMME: &str = "http://tuner.example/idle.ts";
+
     /// A stub encoder whose probe returns a fixed source (no ffmpeg needed),
-    /// or fails for [`UNREADABLE`].
+    /// without its streams for [`NO_PROGRAMME`], or fails for [`UNREADABLE`].
     pub(super) struct StubEncoder;
 
     #[async_trait]
@@ -2649,7 +2698,13 @@ mod tests {
             }
             Ok(MediaSourceInfo {
                 id: request.media_source.id.clone(),
+                path: request.media_source.path.clone(),
                 container: Some("mkv".to_owned()),
+                media_streams: if request.media_source.path.as_deref() == Some(NO_PROGRAMME) {
+                    Vec::new()
+                } else {
+                    probed_streams()
+                },
                 ..Default::default()
             })
         }
@@ -4573,56 +4628,200 @@ mod tests {
         assert!(mgr.get_live_stream(&id).await.is_err());
     }
 
-    /// Upstream's probe cache file is written once and deleted by "Clean
-    /// Cache Directory" once it is more than `CACHE_FILE_MAX_AGE` old: until
-    /// then every open of the token reuses the probe, after it the next open
-    /// probes again, and storing that probe drops the other aged-out entries.
-    #[tokio::test]
-    async fn a_cached_live_stream_probe_ages_out_with_the_cache_directory() {
-        async fn probed_container(mgr: &FerrofinMediaSourceManager, key: &str) -> Option<String> {
-            let mut source = MediaSourceInfo::default();
-            assert!(
-                mgr.add_media_info_with_probe(&mut source, Some(key), false)
-                    .await
-            );
-            source.container
-        }
+    /// The probe the stub encoder reads off any live stream.
+    fn probed_streams() -> Vec<MediaStream> {
+        vec![
+            MediaStream {
+                stream_type: MediaStreamType::Video,
+                codec: Some("h264".to_owned()),
+                width: Some(1280),
+                height: Some(720),
+                average_frame_rate: Some(25.0),
+                is_avc: Some(false),
+                ..Default::default()
+            },
+            MediaStream {
+                stream_type: MediaStreamType::Audio,
+                index: 1,
+                codec: Some("aac".to_owned()),
+                language: Some("eng".to_owned()),
+                bit_rate: Some(71_919),
+                ..Default::default()
+            },
+        ]
+    }
 
-        let db = test_db().await;
-        let mgr = manager(&db);
-        // Nothing below touches the database, so the paused clock cannot time
-        // out a pool acquire.
-        tokio::time::pause();
-        let earlier = MediaSourceInfo {
-            container: Some("ts".to_owned()),
+    /// A server's media-source manager keeping its probes in `dir`.
+    fn caching_manager(db: &Database, dir: &std::path::Path) -> FerrofinMediaSourceManager {
+        manager(db).with_probe_cache_dir(dir.to_path_buf().into())
+    }
+
+    /// The files of a probe cache directory.
+    fn probe_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).map_or_default(|entries| {
+            entries
+                .map(|entry| entry.expect("entry").path())
+                .collect::<Vec<_>>()
+        })
+    }
+
+    /// Probes the live stream `path` under the cache key `key`: whether it was
+    /// answered, and the source after it. [`UNREADABLE`] can only be answered
+    /// by a kept probe.
+    async fn probe_live(
+        mgr: &FerrofinMediaSourceManager,
+        path: &str,
+        key: &str,
+    ) -> (bool, MediaSourceInfo) {
+        let mut source = MediaSourceInfo {
+            path: Some(path.to_owned()),
             ..Default::default()
         };
-        for key in ["tuned", "abandoned"] {
-            mgr.probe_cache.lock().expect("cache").insert(
-                key.to_owned(),
-                (tokio::time::Instant::now(), earlier.clone()),
-            );
-        }
+        let probed = mgr
+            .add_media_info_with_probe(&mut source, Some(key), false)
+            .await;
+        (probed, source)
+    }
 
-        tokio::time::advance(CACHE_FILE_MAX_AGE).await;
-        assert_eq!(
-            probed_container(&mgr, "tuned").await.as_deref(),
-            Some("ts"),
-            "not past the sweep's age yet: the cached probe"
+    /// `LiveStreamHelper` keeps a probe in a file, so it outlives the server
+    /// that made it. "Clean Cache Directory" deletes the file once it is more
+    /// than `CACHE_FILE_MAX_AGE` old, and one past that age is not read either.
+    #[tokio::test]
+    async fn a_live_stream_probe_outlives_a_restart_until_it_ages_out() {
+        let db = test_db().await;
+        let cache = tempfile::tempdir().expect("dir");
+        let dir = cache.path().join("mediainfo");
+        let (probed, first) = probe_live(&caching_manager(&db, &dir), "http://t/1.ts", "tok").await;
+        assert!(probed);
+        assert_eq!(first.container.as_deref(), Some("mkv"));
+
+        let restarted = caching_manager(&db, &dir);
+        let (kept, mut again) = probe_live(&restarted, UNREADABLE, "tok").await;
+        assert!(kept, "the first server's probe is read, not made again");
+        again.path.clone_from(&first.path);
+        assert_eq!(again, first, "a kept probe tells what a fresh one does");
+        assert!(
+            !probe_live(&restarted, UNREADABLE, "other token").await.0,
+            "another source is another probe"
         );
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert_eq!(
-            probed_container(&mgr, "tuned").await.as_deref(),
-            Some("mkv"),
-            "aged out: probed again (the stub encoder answers mkv)"
+
+        let files = probe_files(&dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let age_to = |age: std::time::Duration| {
+            std::fs::File::options()
+                .write(true)
+                .open(&files[0])
+                .and_then(|file| file.set_modified(std::time::SystemTime::now() - age))
+                .expect("set mtime");
+        };
+        let minute = std::time::Duration::from_mins(1);
+        age_to(CACHE_FILE_MAX_AGE.saturating_sub(minute));
+        assert!(probe_live(&restarted, UNREADABLE, "tok").await.0);
+        age_to(CACHE_FILE_MAX_AGE + minute);
+        assert!(!probe_live(&restarted, UNREADABLE, "tok").await.0);
+        assert!(probe_live(&restarted, "http://t/1.ts", "tok").await.0);
+        assert!(
+            probe_live(&restarted, UNREADABLE, "tok").await.0,
+            "the new probe took the aged-out one's place"
         );
-        let cache = mgr.probe_cache.lock().expect("cache");
-        assert_eq!(
-            cache.keys().collect::<Vec<_>>(),
-            ["tuned"],
-            "the aged-out probe nobody opened again is dropped"
+    }
+
+    /// The tuner's URL often carries the provider's credentials. Upstream
+    /// writes it to the file with the rest of the probe; nothing reads it back.
+    #[tokio::test]
+    async fn a_kept_probe_holds_no_tuner_url_and_never_brings_one_back() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        assert!(
+            probe_live(&mgr, "http://t/live/USER/SECRET/1.ts", "tok")
+                .await
+                .0
         );
-        assert_eq!(cache["tuned"].1.container.as_deref(), Some("mkv"));
+        let files = probe_files(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        let kept = std::fs::read_to_string(&files[0]).expect("read");
+        assert!(!kept.contains("SECRET"), "{kept}");
+        let (_, now) = probe_live(&mgr, "http://t/live/USER/NEW/1.ts", "tok").await;
+        assert_eq!(now.path.as_deref(), Some("http://t/live/USER/NEW/1.ts"));
+    }
+
+    /// A file cut short, or one with nothing to play in it, is no probe: the
+    /// stream is probed and the file written anew.
+    #[rstest::rstest]
+    #[case::cut_short(r#"{"Container":"ts","MediaStr"#)]
+    #[case::empty("")]
+    #[case::not_a_probe("{}")]
+    #[case::no_streams(r#"{"Container":"ts","MediaStreams":[]}"#)]
+    #[tokio::test]
+    async fn a_probe_file_that_does_not_read_is_probed_again(#[case] contents: &str) {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        assert!(probe_live(&mgr, "http://t/1.ts", "tok").await.0);
+        for file in probe_files(dir.path()) {
+            std::fs::write(file, contents).expect("spoil");
+        }
+        assert!(!probe_live(&mgr, UNREADABLE, "tok").await.0);
+        assert!(probe_live(&mgr, "http://t/1.ts", "tok").await.0);
+        assert!(probe_live(&mgr, UNREADABLE, "tok").await.0);
+    }
+
+    /// A probe that found nothing to play is not kept, and neither is one the
+    /// cache directory does not take; the open has what was found all the same.
+    #[tokio::test]
+    async fn a_probe_that_is_not_kept_still_answers_its_open() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        let (probed, source) = probe_live(&mgr, NO_PROGRAMME, "tok").await;
+        assert!(probed);
+        assert_eq!(source.container.as_deref(), Some("mkv"));
+        assert_eq!(probe_files(dir.path()), [] as [std::path::PathBuf; 0]);
+
+        let file = dir.path().join("a file, not a directory");
+        std::fs::write(&file, "").expect("write");
+        let mgr = caching_manager(&db, &file.join("mediainfo"));
+        let (probed, source) = probe_live(&mgr, "http://t/1.ts", "tok").await;
+        assert!(probed);
+        assert_eq!(source.container.as_deref(), Some("mkv"));
+        assert_eq!(source.media_streams.len(), 2);
+    }
+
+    /// An adopted cache directory: the file Jellyfin 12.4 wrote for a channel
+    /// (`testdata/jellyfin_probe.json`, from its container) is found under the
+    /// same open token and read.
+    #[tokio::test]
+    async fn a_probe_file_jellyfin_wrote_is_read() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            dir.path().join("ec77895d0bc2f0c6a10b25a3031c13d2.json"),
+            include_str!("media_source_manager/testdata/jellyfin_probe.json"),
+        )
+        .expect("write");
+        let (kept, source) = probe_live(
+            &caching_manager(&db, dir.path()),
+            UNREADABLE,
+            "e2329f4997b378e64ccf8fa396deb76e_LiveTvChannel_\
+             c2f2b289e7d3810238b6f0e2e3a592d8_7ba654d78865d57a6f9d50a2ca7bcaa4",
+        )
+        .await;
+        assert!(kept);
+        assert_eq!(source.path.as_deref(), Some(UNREADABLE));
+        assert_eq!(source.container.as_deref(), Some("ts"));
+        let streams: Vec<_> = source
+            .media_streams
+            .iter()
+            .map(|s| (s.codec.as_deref(), s.index, s.width, s.bit_rate))
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                (Some("h264"), -1, Some(1280), Some(8_000_000)),
+                (Some("aac"), -1, None, Some(71_919)),
+            ]
+        );
     }
 
     /// `OpenLiveStreamInternal` catches a failed probe: the source keeps the
@@ -4631,7 +4830,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_live_stream_probe_keeps_the_tuners_info_and_caches_nothing() {
         let db = test_db().await;
-        let mgr = manager(&db);
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
         let tuned = MediaSourceInfo {
             path: Some(UNREADABLE.to_owned()),
             container: Some("ts".to_owned()),
@@ -4649,7 +4849,7 @@ mod tests {
         );
         assert_eq!(source.container, tuned.container);
         assert_eq!(source.media_streams, tuned.media_streams);
-        assert!(mgr.probe_cache.lock().expect("cache").is_empty());
+        assert_eq!(probe_files(dir.path()), [] as [std::path::PathBuf; 0]);
     }
 }
 

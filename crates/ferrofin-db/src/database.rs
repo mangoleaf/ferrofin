@@ -712,7 +712,7 @@ impl Database {
         display_preferences_id: i64,
         sections: &[(i32, i32)],
     ) -> Result<()> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = self.writer.begin_write().await?;
         sql::query(r#"DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = ?1"#)
             .bind(display_preferences_id)
             .execute(&mut *tx)
@@ -1190,18 +1190,18 @@ impl Database {
     }
 
     /// The single-connection **writer** pool, for `INSERT`/`UPDATE`/`DELETE`
-    /// (`.execute(...)`) and write transactions (`.begin()`).
+    /// (`.execute(...)`) and write transactions ([`Pool::begin_write`]).
     ///
     /// One connection means concurrent writes queue asynchronously in-process
     /// rather than colliding inside SQLite and burning the busy timeout. For
     /// the in-memory test database this is the same pool as
     /// [`Database::pool`].
     ///
-    /// A write transaction that reads before it writes begins with
-    /// [`Pool::begin_write`]. Another process (the previous version
-    /// during a rolling update) still writes the same file, and SQLite waits
-    /// out the busy timeout only for a lock taken with no transaction open: a
-    /// deferred transaction that has read fails its first write at once, with
+    /// Every write transaction begins with [`Pool::begin_write`], never
+    /// [`Pool::begin`]. Another process (the previous version during a rolling
+    /// update) still writes the same file, and SQLite waits out the busy
+    /// timeout only for a lock taken with no transaction open: a deferred
+    /// transaction that has read fails its first write at once, with
     /// `SQLITE_BUSY` while the other holds the lock, or `SQLITE_BUSY_SNAPSHOT`
     /// when it committed after the read.
     #[must_use]

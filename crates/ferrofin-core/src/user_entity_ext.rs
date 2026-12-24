@@ -267,7 +267,7 @@ pub async fn set_preference(
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     set_preference_tx(&mut tx, user_id, kind, values).await?;
     tx.commit().await.map_err(db_err)?;
     db.invalidate_user_policy(user_id);
@@ -483,7 +483,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::from_u128(1);
         seed_user(&db, id).await;
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &guid_to_db(id), &[])
             .await
             .expect("seed");
@@ -600,7 +600,7 @@ mod tests {
         let id = Uuid::from_u128(77);
         seed_user(&db, id).await;
         let user = guid_to_db(id);
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &user, &[]).await.expect("seed");
         tx.commit().await.expect("commit");
 

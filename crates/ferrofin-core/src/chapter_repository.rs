@@ -66,7 +66,7 @@ impl ChapterRepository for FerrofinChapterRepository {
         item_id: Uuid,
         chapters: &[ChapterEntity],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(&mut *tx)

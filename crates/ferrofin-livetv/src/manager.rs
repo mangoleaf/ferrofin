@@ -2562,7 +2562,7 @@ impl FerrofinLiveTvManager {
         tuner_id: &str,
         channels: &[crate::tuner_host::TunerChannel],
     ) -> Result<Vec<String>, ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
         // `DateCreated` is bound for every row, but only a NEW channel keeps
         // it: the upsert's COALESCE holds an existing channel's first-seen
