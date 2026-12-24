@@ -4612,12 +4612,21 @@ macro_rules! instant_mix_tail {
          GetRecursiveChildren's AddChildren adds GetLinkedChildren(user) at every level; for a \
          user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
          Playlist's FilterLinkedChildrenPerUser and IsVisible, and the walk itself first kept to \
-         the linked folders and link owners the user can see, item_visibility.rs \
-         descendant_roots: each level's newly found folders through visible_ids, \
-         IsVisible(user) with Playlist's owner, shares or open access and a box set's rating, \
-         tag and library rules, one batch of reads per level, so a hidden one adds neither its \
-         members nor what it links, AddChildrenFromCollection's visibleChildren); anything else \
-         an empty list. music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, \
+         the folders the user can see, AddChildrenFromCollection's visibleChildren: \
+         item_visibility.rs descendant_roots takes each level's newly found folders through \
+         reached_ids, a linked folder by IsVisible(user) with Playlist's owner, shares or open \
+         access and a box set's rating, tag and library rules, a link owner found in a root's \
+         physical tree by that and Context::reached, every folder above it up to the nearest \
+         root passing IsVisible(user) too (a library's physical folder, which a \
+         CollectionFolder's children skip, ends the walk), one batch of reads per level, so a \
+         hidden one adds neither its members nor what it links, and a dropped one is found \
+         again through a root a later level adds. Then walked keeps the songs whose parent \
+         passes Context::reached or that a root links, read only for a user whose rating, \
+         unrated or tag rules can hide a folder (parental_can_reject; IsVisible's library, \
+         channel, playlist and box set rules apply to no row that holds a song physically), \
+         one hierarchy read for the songs' parents and one LinkedChildren read when a song is \
+         dropped); anything else an empty list. music_genre_ids: DistinctNames, each name's \
+         MusicGenre by CleanName, \
          else by_name_store.rs ensure making the metadata directory and then the row, as \
          GetMusicGenre's CreateItemByName does; a create that fails stores no row and leaves the \
          name out with a warning, GetInstantMixFromGenres' catch. mix_from_genre_ids: Audio, \
@@ -4648,14 +4657,16 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix reads below a plain folder the user cannot see.
-const INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS: &str = "A folder seed's walk leaves out the \
-     linked folders and link owners the user cannot see, not the plain folders of its physical \
-     tree: a song rated within the user's limit inside an album or folder rated above it, or \
-     carrying the user's allowed tag inside a folder without it, still feeds its genre into the \
-     mix, and so do the members of a visible playlist or box set inside such a folder; \
-     upstream's AddChildrenFromCollection descends only into children that pass \
-     IsVisible(user). Fix path: gl-2236.";
+/// InstantMix walks a linked folder from a library the user cannot open.
+const INSTANT_MIX_FOLDER_LINKED_LIBRARIES: &str = "A folder seed's walk tests a folder that a \
+     box set or playlist links with IsVisible(user) only, which checks no library for an album \
+     or plain folder: an album from a library the user cannot open, linked from a box set the \
+     user can see, is still walked, so a playlist file or box set inside it that links songs \
+     from a library the user can open feeds their genres into the mix (the album's own songs \
+     are still left out by the song query's library scope); upstream's GetLinkedChildren(user) \
+     for a box set or playlist (FilterLinkedChildrenPerUser) drops a linked child outside the \
+     user's collection folders, or whose owner fails IsVisibleStandalone, before recursing. \
+     Fix path: gl-2247.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -4667,7 +4678,7 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS,
+    INSTANT_MIX_FOLDER_LINKED_LIBRARIES,
     INSTANT_MIX_ERROR_BODIES,
 ];
 
@@ -11438,7 +11449,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11453,7 +11464,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11485,7 +11496,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11500,7 +11511,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11515,7 +11526,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11530,7 +11541,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11563,13 +11574,13 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-12-21",
         divergences: &[
             "Width and Height are read from the file whenever update_images measures an image \
-             (fill_image_metadata), so a file replaced in place answers its new size and its \
-             blurhash is computed at it. UpdateImagesAsync measures through \
-             GetImageDimensions(item, info), which keeps a positive stored size: upstream answers \
-             the old Width and Height (measured on 12.4: 200x300 kept for a 400x600 file) and \
-             computes the blurhash at them, until a scan or an upload resets the size. Every save \
-             update_images measures differs the same way. Fix path: gl-2233, an owner decision \
-             (keep the file's size as an accepted divergence, or port the stored one).",
+             (fill_image_metadata), so a file replaced in place answers its new size at once and \
+             its blurhash is computed at it. UpdateImagesAsync measures through \
+             GetImageDimensions(item, info), which keeps a positive stored size until the item's \
+             next metadata refresh (ItemImageProvider.MergeImages resets it when the file's write \
+             time moves), so upstream answers the old Width and Height meanwhile (measured on \
+             12.4: 200x300 kept for a 400x600 file). Kept: the size shown and the card shape \
+             follow the file served (owner decision 2026-12-23, gl-2233).",
             "A remote row is not downloaded into a local file first (UpdateImagesAsync's \
              ConvertImageToLocal), so it stays listed as its URL, where upstream lists it so this \
              once and as the downloaded file after; as the images row's first divergence says.",
