@@ -111,11 +111,23 @@ const PUSH_QUEUE_DEPTH: usize = 256;
 ///
 /// 4 KiB is chosen because nothing a Jellyfin client sends over this socket is
 /// large: the inbound vocabulary is `KeepAlive` and the `*Start`/`*Stop`
-/// subscription messages, all well under 100 bytes. A larger inbound frame is
-/// still handled correctly — tungstenite reserves the frame's full length once
-/// the header is parsed and reads it across several passes — it just costs more
-/// than one read.
+/// subscription messages, all well under 100 bytes. A larger inbound frame, up
+/// to [`MAX_MESSAGE_BYTES`], is still handled correctly — tungstenite reserves
+/// the frame's full length once the header is parsed and reads it across several
+/// passes — it just costs more than one read.
 const READ_BUFFER_BYTES: usize = 4 * 1024;
+
+/// The largest message a client may send, in one frame or in several; a longer
+/// one closes the socket.
+///
+/// tungstenite's defaults, which axum inherits, are 64 MiB a message and 16 MiB
+/// a frame, and a message is held whole before it is parsed. What a client has
+/// any use for sending is under 100 bytes, and Jellyfin, which sets no limit,
+/// never answers a message of 64 KiB or more: `ReceiveAsync` flushes it into a
+/// `Pipe` that pauses at that size and is read only at the end of the message,
+/// so the socket hangs (measured on 12.4). Ferrofin's own number (owner,
+/// 2026-12-23), not a setting.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Registers the WebSocket routes (`/socket` + the legacy `/embywebsocket`).
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -153,6 +165,8 @@ async fn websocket_upgrade(
     let culture = ferrofin_util::current_culture::capture();
     let ui_culture = ferrofin_util::current_culture::ambient_ui_culture();
     ws.read_buffer_size(READ_BUFFER_BYTES)
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             ferrofin_util::current_culture::scope_with_ui(
                 culture,
@@ -345,7 +359,12 @@ enum Inbound {
 fn action_for(frame: Option<Result<Message, axum::Error>>) -> Action {
     match frame {
         Some(Ok(Message::Ping(payload))) => Action::Pong(payload),
-        Some(Ok(Message::Close(_)) | Err(_)) | None => Action::Stop,
+        Some(Ok(Message::Close(_))) | None => Action::Stop,
+        Some(Err(error)) => {
+            // A dropped connection, or a message over `MAX_MESSAGE_BYTES`.
+            tracing::debug!(%error, "websocket receive failed; closing");
+            Action::Stop
+        }
         Some(Ok(Message::Text(text))) => {
             parse_inbound(&text).map_or(Action::Ignore, Action::Inbound)
         }

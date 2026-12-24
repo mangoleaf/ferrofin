@@ -1046,10 +1046,12 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// HLS routes;
 /// `stream-media-source` is which media source a request on the stream, HLS
 /// and universal audio routes reads, whose operations have no row of their own
-/// yet;
+/// yet; `media-source-container` is the container a media source names in an
+/// item, in `PlaybackInfo` and to those routes;
 /// `stream-parameter-patterns` is which container, codec and level values the
 /// HLS and stream routes refuse before their action runs, whose operations
 /// have no row of their own yet;
+/// `stream-params-key` is what the legacy `params` key of those routes sets;
 /// `transcode-arguments` is the ffmpeg command line of a job on the stream
 /// routes and the HLS routes, in the parts its row names;
 /// `video-stream-copy` is whether a transcode job copies the source video and
@@ -1091,7 +1093,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// starts, which the operations that queue a library scan, a guide refresh or
 /// a task run share. `query-binding` is how a query string binds and the 400
 /// one that does not bind answers, which every operation with a query
-/// parameter shares.
+/// parameter shares. `body-limits` is how large, how deep and of how many
+/// values a request body may be, and what one past a limit answers, which
+/// every operation with a body shares.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1106,6 +1110,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "scan-failure-isolation",
     "progressive-transcode",
     "stream-media-source",
+    "media-source-container",
     "stream-parameter-patterns",
     "stream-params-key",
     "transcode-arguments",
@@ -1129,6 +1134,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "sync-play-groups",
     "task-queue",
     "query-binding",
+    "body-limits",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1156,6 +1162,42 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "body-limits",
+        upstream_file: "Jellyfin.Server/Extensions/WebHostBuilderExtensions.cs",
+        upstream_method: "ConfigureWebHostBuilder",
+        ferrofin: "How large a request body may be, how deep and of how many values a JSON one \
+                   may be, and what one past a limit answers. extract.rs upload_body_limit, \
+                   anonymous_body_limit and axum's 2 MiB default elsewhere, read_required, \
+                   read_optional and unreadable_body (ConfigureWebHostBuilder and \
+                   SetupJellyfinWebServer set no Limits, so Kestrel's MaxRequestBodySize of \
+                   30,000,000 bytes holds; the only [RequestSizeLimit] is \
+                   ClientLogController's); extract/doc.rs max_depth and MAX_BODY_NODES, \
+                   with extract.rs bind_document for UpdateNamedConfiguration's [FromBody] \
+                   JsonDocument (AddJellyfinApi's AddJsonOptions sets no MaxDepth, so MVC's 32 \
+                   holds, and the binder answers a deeper body, that JsonDocument too, with its \
+                   400). Compared at the pinned v12.4 tag, and live against Jellyfin 12.4 with \
+                   bodies of 64 KiB and 3 MiB, of 300,000 values and of 31 to 65 levels on \
+                   POST /Startup/Configuration, /Users/AuthenticateByName, \
+                   /Library/Media/Updated and /System/Configuration/metadata.",
+        date: "2026-12-23",
+        divergences: &[
+            "A JSON body of more than 262,144 values is a 400 (MAX_BODY_NODES). Upstream binds \
+             from the stream, builds no tree and has no such limit. Owner decision (gl-1488, \
+             2026-12-23).",
+            "Seven JSON routes that serve a caller who has not signed in (AuthenticateByName, \
+             AuthenticateWithQuickConnect, ForgotPassword and ForgotPassword/Pin under /Users; \
+             Configuration, RemoteAccess and User under /Startup) read at most 64 KiB \
+             (MAX_ANONYMOUS_BODY_BYTES), where upstream reads 30,000,000 bytes. Owner decision \
+             (gl-1488, 2026-12-23).",
+            "Every other Jellyfin route but the uploads, the plugin configuration save and \
+             /ClientLog/Document (1,000,000 bytes on both sides) reads at most 2 MiB, axum's \
+             default, where upstream reads 30,000,000 bytes (gl-24).",
+            "A body past its route's size limit is a 413; upstream's ExceptionMiddleware maps no \
+             BadHttpRequestException, so Kestrel's \"request body too large\" reaches the client \
+             as a plain-text 500. Jellyfin bug not ported.",
+        ],
+    },
     VerifiedSubsystem {
         key: "query-binding",
         upstream_file: "Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs",
@@ -2093,9 +2135,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    envelope serializes each frame's DTOs directly, in declaration order, as \
                    WebSocketConnection.SendAsync's SerializeToUtf8Bytes does (property order \
                    compared with MediaBrowser.Model/Dto/SessionInfoDto.cs, \
-                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs)",
+                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs); the size of an inbound \
+                   message (websocket_upgrade), compared on 2026-12-23 (gl-1489) with \
+                   WebSocketConnection.ReceiveAsync, and live against Jellyfin 12.4",
         date: "2026-11-05",
         divergences: &[
+            "An inbound message over 1 MiB (MAX_MESSAGE_BYTES) closes the socket: owner decision \
+             (gl-1489, 2026-12-23). Upstream sets no limit, but never answers a message of \
+             64 KiB or more, nor anything after it on that socket: ReceiveAsync flushes it into \
+             a Pipe that pauses at 64 KiB and is read only at the end of the message. Jellyfin \
+             bug not ported.",
             "Events already queued for a socket are drained and answered with one Sessions or \
              ActivityLogEntry frame, where upstream sends one per forced event: a burst yields \
              fewer frames with the same final state.",
@@ -2789,6 +2838,44 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         ],
     },
     VerifiedSubsystem {
+        key: "media-source-container",
+        upstream_file: "MediaBrowser.Controller/Entities/BaseItem.cs",
+        upstream_method: "GetVersionInfo",
+        ferrofin: "The Container of a library item's media source, everywhere one is sent or \
+                   read; the rest of the source, and the container a tuner's or an opened live \
+                   stream's source starts from, are not part of this row. ferrofin-core \
+                   media_source_manager.rs static_source (Container = item.Container, the one the probe stored, a comma \
+                   list as it is, read by item_data.rs stored_container; the path's extension as \
+                   written only when none was stored). ferrofin-core dto_service.rs \
+                   normalize_media_source_container \
+                   (Emby.Server.Implementations/Dto/DtoService.cs \
+                   NormalizeMediaSourceContainers: an item's MediaSources name the file's \
+                   extension when the list holds it, else its first entry). \
+                   handlers/media_info.rs apply_stream_decision, for every source PlaybackInfo \
+                   decides on, an opened live stream's included: the container \
+                   MediaBrowser.Model/Dlna/StreamBuilder.cs BuildVideoItem writes back on the \
+                   source (NormalizeMediaSourceFormatIntoSingleContainer in ferrofin-model \
+                   dlna/stream_builder.rs: the direct play profile's, else the first any video \
+                   profile names, else the list), where BuildAudioItem and a request with no \
+                   profile leave the list. Read back as the static stream's type \
+                   (progressive-transcode), as the job's InputContainer (transcode-arguments) \
+                   and, its first entry, as the output container of a progressive stream that \
+                   names no container and no codec that infers one \
+                   (Jellyfin.Api/Helpers/StreamingHelpers.cs GetOutputFileExtension in \
+                   apps/ferrofin-server planner.rs progressive_container). Compared with those \
+                   methods at the pinned v12.4 tag, and over HTTP with a stock 12.4 on the same \
+                   files: MP4, M4V, MOV, Matroska, WebM, MPEG-TS, M2TS, Ogg, a Matroska file \
+                   named .mp4, a file no probe can read, M4A, MP3, Opus and WMA",
+        date: "2026-12-23",
+        divergences: &[
+            "A progressive video stream written as QuickTime, what an MP4 file gets when the \
+             request names no container and no codec, is fragmented as an .mp4 one is. \
+             Upstream's GetProgressiveVideoFullCommandLine passes -movflags for .mp4 alone, so \
+             that .mov ends with its index and cannot be played while it is written. Jellyfin \
+             bug not ported.",
+        ],
+    },
+    VerifiedSubsystem {
         key: "stream-parameter-patterns",
         upstream_file: "Jellyfin.Api/Controllers/DynamicHlsController.cs",
         upstream_method: "GetMasterHlsVideoPlaylist",
@@ -2917,11 +3004,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    request's -f with its container's input format from \
                    encoding_helper/helper.rs input_format (GetInputFormat) while any \
                    hardware acceleration type but none is configured, the container for \
-                   both being the job's input container from ferrofin-core \
-                   media_source_manager.rs input_container (AttachMediaSourceInfo reads \
-                   MediaSource.Container, which BaseItem.GetVersionInfo fills with the \
-                   item's probed Container and the path's extension only when none was \
-                   stored; an open live stream's own), upstream's \
+                   both being the source's own (AttachMediaSourceInfo's InputContainer = \
+                   MediaSource.Container; media-source-container is what it names), \
+                   upstream's \
                    never-assigned EncodingJobInfo.VideoType reading VideoFile for every job \
                    (a disc rip's -f concat comes later and wins), and the \
                    looping reconnect options) over \
@@ -6326,7 +6411,7 @@ pub const VERIFIED: &[Verified] = &[
          refusal skips it, so those attempts never reach the Alerts feed. Jellyfin bug not \
          ported; whether to keep it is an owner decision, gl-1981.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6349,7 +6434,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (unknown or expired secret) body is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6380,7 +6465,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 500 body (a PIN file that cannot be written) is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6417,7 +6502,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (no provider redeemed the PIN) and 500 bodies are Ferrofin's error shape, \
          not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -7294,7 +7379,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 500 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &["task-queue"],
+        refs: &["task-queue", "body-limits"],
     },
     Verified {
         method: "post",
@@ -10569,7 +10654,7 @@ pub const VERIFIED: &[Verified] = &[
          and アキ) compare equal, so the stored name is kept, where .NET's ICU tailoring \
          tells them apart and upstream renames. Fix path: gl-1793.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
