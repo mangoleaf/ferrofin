@@ -1036,6 +1036,15 @@ fn apply_stream_decision(
         return Ok(None);
     };
     stream.start_position_ticks = stream_selection.start_time_ticks.unwrap_or(0);
+    // `BuildVideoItem` narrows a probed container list on the source itself
+    // (`item.Container = …`, `StreamBuilder.cs:843`), so a client that plays an
+    // `.mp4` is told `mp4`; `BuildAudioItem` leaves it. The builder answers
+    // `None` for an empty container, which upstream leaves empty.
+    if let Some(negotiated) = &stream.media_source
+        && negotiated.container.is_some()
+    {
+        source.container.clone_from(&negotiated.container);
+    }
 
     let profile_type = if is_audio {
         DlnaProfileType::Audio
@@ -2082,6 +2091,92 @@ mod tests {
         assert_eq!(source.container.as_deref(), Some("flac"));
         assert!(source.supports_direct_play);
         assert!(source.supports_transcoding);
+    }
+
+    /// The container a probe stores for an MP4 file.
+    const LIST: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+
+    /// `StreamBuilder.BuildVideoItem` writes back the one container of a probed
+    /// list the client's profiles play (`StreamBuilder.cs:843`), whichever way
+    /// the video is delivered: the direct play profile's, else the first any
+    /// profile names, else the list as it is. `BuildAudioItem` leaves an audio
+    /// source's as it is. Every value is what a stock Jellyfin 12.4 answers,
+    /// but the empty one, which is read from its code.
+    #[rstest::rstest]
+    #[case::mp4_alone(LIST, &["mp4"], "aac", false, "mp4", true)]
+    #[case::a_browsers(LIST, &["webm", "mp4,m4v", "mov"], "aac", false, "mp4", true)]
+    #[case::a_browsers_with_ac3(LIST, &["webm", "mp4,m4v", "mov"], "ac3", false, "mov", false)]
+    #[case::none_plays_it(LIST, &["mkv"], "aac", false, LIST, false)]
+    #[case::audio(LIST, &["mp4"], "aac", true, LIST, true)]
+    #[case::unprobed_without_an_extension("", &["mp4"], "aac", false, "", false)]
+    fn playback_info_names_the_container_the_profile_plays(
+        #[case] probed: &str,
+        #[case] profiles: &[&str],
+        #[case] audio_codec: &str,
+        #[case] is_audio: bool,
+        #[case] container: &str,
+        #[case] direct_play: bool,
+    ) {
+        use ferrofin_model::dlna::DirectPlayProfile;
+        let profile_type = if is_audio {
+            DlnaProfileType::Audio
+        } else {
+            DlnaProfileType::Video
+        };
+        let profile = Arc::new(DeviceProfile {
+            direct_play_profiles: profiles
+                .iter()
+                .map(|container| DirectPlayProfile {
+                    container: (*container).to_owned(),
+                    video_codec: (!is_audio).then(|| "h264".to_owned()),
+                    audio_codec: Some("aac".to_owned()),
+                    profile_type,
+                })
+                .collect(),
+            transcoding_profiles: vec![TranscodingProfile {
+                container: "ts".to_owned(),
+                video_codec: "h264".to_owned(),
+                audio_codec: "aac".to_owned(),
+                profile_type,
+                protocol: MediaStreamProtocol::hls,
+                ..TranscodingProfile::default()
+            }],
+            ..DeviceProfile::default()
+        });
+        let policy = ferrofin_model::users::UserPolicy {
+            enable_audio_playback_transcoding: true,
+            enable_video_playback_transcoding: true,
+            enable_playback_remuxing: true,
+            ..ferrofin_model::users::UserPolicy::default()
+        };
+        let mut source = source_with_video("h264");
+        source.container = Some(probed.to_owned());
+        source.supports_direct_play = true;
+        source.bitrate = Some(1_000_000);
+        source.media_streams.push(MediaStream {
+            stream_type: MediaStreamType::Audio,
+            codec: Some(audio_codec.to_owned()),
+            index: 1,
+            ..MediaStream::default()
+        });
+        super::apply_stream_decision(
+            &mut source,
+            &profile,
+            uuid::Uuid::from_u128(1),
+            None,
+            None,
+            None,
+            super::StreamSelection::default(),
+            "session",
+            super::PlaybackFlags::default(),
+            &policy,
+            is_audio,
+            &support(),
+        )
+        .expect("a profile the builder can evaluate")
+        .expect("a decision");
+        assert_eq!(source.container.as_deref(), Some(container));
+        assert_eq!(source.supports_direct_play, direct_play);
     }
 
     #[test]

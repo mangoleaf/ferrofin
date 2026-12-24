@@ -1048,10 +1048,12 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// HLS routes;
 /// `stream-media-source` is which media source a request on the stream, HLS
 /// and universal audio routes reads, whose operations have no row of their own
-/// yet;
+/// yet; `media-source-container` is the container a media source names in an
+/// item, in `PlaybackInfo` and to those routes;
 /// `stream-parameter-patterns` is which container, codec and level values the
 /// HLS and stream routes refuse before their action runs, whose operations
 /// have no row of their own yet;
+/// `stream-params-key` is what the legacy `params` key of those routes sets;
 /// `transcode-arguments` is the ffmpeg command line of a job on the stream
 /// routes and the HLS routes, in the parts its row names;
 /// `video-stream-copy` is whether a transcode job copies the source video and
@@ -1114,7 +1116,9 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "scan-failure-isolation",
     "progressive-transcode",
     "stream-media-source",
+    "media-source-container",
     "stream-parameter-patterns",
+    "stream-params-key",
     "transcode-arguments",
     "trickplay-extraction",
     "image-extraction",
@@ -2934,6 +2938,44 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         ],
     },
     VerifiedSubsystem {
+        key: "media-source-container",
+        upstream_file: "MediaBrowser.Controller/Entities/BaseItem.cs",
+        upstream_method: "GetVersionInfo",
+        ferrofin: "The Container of a library item's media source, everywhere one is sent or \
+                   read; the rest of the source, and the container a tuner's or an opened live \
+                   stream's source starts from, are not part of this row. ferrofin-core \
+                   media_source_manager.rs static_source (Container = item.Container, the one the probe stored, a comma \
+                   list as it is, read by item_data.rs stored_container; the path's extension as \
+                   written only when none was stored). ferrofin-core dto_service.rs \
+                   normalize_media_source_container \
+                   (Emby.Server.Implementations/Dto/DtoService.cs \
+                   NormalizeMediaSourceContainers: an item's MediaSources name the file's \
+                   extension when the list holds it, else its first entry). \
+                   handlers/media_info.rs apply_stream_decision, for every source PlaybackInfo \
+                   decides on, an opened live stream's included: the container \
+                   MediaBrowser.Model/Dlna/StreamBuilder.cs BuildVideoItem writes back on the \
+                   source (NormalizeMediaSourceFormatIntoSingleContainer in ferrofin-model \
+                   dlna/stream_builder.rs: the direct play profile's, else the first any video \
+                   profile names, else the list), where BuildAudioItem and a request with no \
+                   profile leave the list. Read back as the static stream's type \
+                   (progressive-transcode), as the job's InputContainer (transcode-arguments) \
+                   and, its first entry, as the output container of a progressive stream that \
+                   names no container and no codec that infers one \
+                   (Jellyfin.Api/Helpers/StreamingHelpers.cs GetOutputFileExtension in \
+                   apps/ferrofin-server planner.rs progressive_container). Compared with those \
+                   methods at the pinned v12.4 tag, and over HTTP with a stock 12.4 on the same \
+                   files: MP4, M4V, MOV, Matroska, WebM, MPEG-TS, M2TS, Ogg, a Matroska file \
+                   named .mp4, a file no probe can read, M4A, MP3, Opus and WMA",
+        date: "2026-12-23",
+        divergences: &[
+            "A progressive video stream written as QuickTime, what an MP4 file gets when the \
+             request names no container and no codec, is fragmented as an .mp4 one is. \
+             Upstream's GetProgressiveVideoFullCommandLine passes -movflags for .mp4 alone, so \
+             that .mov ends with its index and cannot be played while it is written. Jellyfin \
+             bug not ported.",
+        ],
+    },
+    VerifiedSubsystem {
         key: "stream-parameter-patterns",
         upstream_file: "Jellyfin.Api/Controllers/DynamicHlsController.cs",
         upstream_method: "GetMasterHlsVideoPlaylist",
@@ -2989,6 +3031,52 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         divergences: &[],
     },
     VerifiedSubsystem {
+        key: "stream-params-key",
+        upstream_file: "Jellyfin.Api/Helpers/StreamingHelpers.cs",
+        upstream_method: "ParseParams",
+        ferrofin: "The legacy params query key of the 17 stream operations that declare it, whose \
+                   ;-separated positions overwrite the parameters they stand for. handlers/hls.rs \
+                   apply_params, called where GetStreamingState calls ParseParams, first of all, \
+                   by the seven DynamicHlsController actions and by get_video_stream, \
+                   get_video_stream_by_container, get_audio_stream and \
+                   get_audio_stream_by_container: after authorization and the \
+                   [RegularExpression] complaints, which read the parameters as sent, and before \
+                   the item and version check. A blank position leaves its field; an audio request \
+                   neither applies nor parses the video-only positions; a codec (4, 5), profile \
+                   (18) or subtitle codec (30) outside ContainerValidationRegex and a level (15) \
+                   outside LevelValidationRegex are dropped; the numbers are int.Parse, long.Parse \
+                   and float.Parse with the invariant culture; Static (3) decides between the file \
+                   and the encoder for audio (AudioHelper.GetAudioStream) and not for video \
+                   (GetVideoStream branches on its own parameter), where it names the output after \
+                   the source's container (planner.rs progressive_container). The key stays in \
+                   the query the playlists forward, so the media playlist and the segments apply \
+                   it from their own URLs, and planner.rs output_id reads the subtitle fields it sets. \
+                   /Audio/{itemId}/universal declares no params and reads none. Compared at the \
+                   pinned v12.4 tag and against a stock 12.4 container (2026-12-24), by the ffmpeg \
+                   command lines of the same request made with params and with the named \
+                   parameters. Positions 0, 19, 21, 23 and 28 (DeviceProfileId, cabac, api_key, the \
+                   item id, Tag) change nothing on either side. Not part of this row: \
+                   CopyTimestamps (24), RequireAvc (29) and RequireNonAnamorphic (31), whose own \
+                   parameters are not bound either (gl-1040)",
+        date: "2026-12-24",
+        divergences: &[
+            "A number that does not parse answers 400 with nothing looked up or started. \
+             Upstream's FormatException or OverflowException is an unhandled 500. Jellyfin bug \
+             not ported.",
+            "A level is held to the whole-value match its own parameter has. Upstream's \
+             IsMatch is unanchored here alone: \" 31 \" is level 31, and 41abc is taken and \
+             then read as no level (NormalizeTranscodingLevel). Here both leave the named \
+             level standing. The codec, profile and subtitle codec patterns are held the same \
+             way, so a value ending in a line break is dropped too.",
+            "A SubtitleMethod (25) that is a comma list or a number naming no member is \
+             ignored. Enum.TryParse takes both, as a value that burns nothing in.",
+            "TranscodeReasons (33) is read as a comma list of names; other text is ignored.",
+            "A video transcode that Static (3) names after its source's container takes the first \
+             name of a list. Upstream takes the whole list (an mp4's mov,mp4,m4a,…), which no \
+             muxer knows, and answers 500. Jellyfin bug not ported.",
+        ],
+    },
+    VerifiedSubsystem {
         key: "transcode-arguments",
         upstream_file: "MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs",
         upstream_method: "GetInputArgument",
@@ -3016,11 +3104,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    request's -f with its container's input format from \
                    encoding_helper/helper.rs input_format (GetInputFormat) while any \
                    hardware acceleration type but none is configured, the container for \
-                   both being the job's input container from ferrofin-core \
-                   media_source_manager.rs input_container (AttachMediaSourceInfo reads \
-                   MediaSource.Container, which BaseItem.GetVersionInfo fills with the \
-                   item's probed Container and the path's extension only when none was \
-                   stored; an open live stream's own), upstream's \
+                   both being the source's own (AttachMediaSourceInfo's InputContainer = \
+                   MediaSource.Container; media-source-container is what it names), \
+                   upstream's \
                    never-assigned EncodingJobInfo.VideoType reading VideoFile for every job \
                    (a disc rip's -f concat comes later and wins), and the \
                    looping reconnect options) over \
@@ -4230,21 +4316,16 @@ macro_rules! plugins_version_gate {
     };
 }
 
-/// How a server configuration save prepares the metadata and cache folders
-/// (`POST /System/Configuration`, `POST /Startup/Complete`).
-const SERVER_CONFIGURATION_FOLDERS: &str = "The metadata and cache folders are prepared \
-     (created, the cache folder with its .jellyfin-cache marker and CACHEDIR.TAG) before \
-     system.json is written, so one that cannot be, or a cache folder holding another kind's \
-     .jellyfin-* marker, fails the save with a 500 and nothing is saved; upstream writes \
-     system.xml first and then throws in UpdateMetadataPath or UpdateCachePath, so its 500 \
-     answers a save that stays, and the ConfigurationUpdated subscribers never run for it. \
-     Jellyfin bug not ported.";
-
-/// The default cache folder a server configuration save leaves alone.
-const SERVER_CONFIGURATION_DEFAULT_CACHE: &str = "With CachePath empty, the cache folder in \
-     use is not prepared again, so a .jellyfin-cache marker or CACHEDIR.TAG deleted from it \
-     comes back only at a restart; upstream's UpdateCachePath prepares it after every save. \
-     Fix path: gl-2057.";
+/// How a server configuration save prepares the metadata and cache folders.
+const SERVER_CONFIGURATION_FOLDERS: &str = "The metadata folder, and the folder of a CachePath \
+     the save changes, are prepared (created, the cache folder with its .jellyfin-cache marker \
+     and CACHEDIR.TAG) before system.json is written, so one that cannot be, or a changed \
+     CachePath holding another kind's .jellyfin-* marker, fails the save with a 500 and \
+     nothing is saved. The cache folder already in use is prepared after the write, and when it cannot be, \
+     the save answers its 204 and one warning is logged. Upstream writes system.xml first and \
+     then throws in UpdateMetadataPath or UpdateCachePath, so its 500 answers a save that \
+     stays (measured on 12.4 with a cache folder it may not write to), and the \
+     ConfigurationUpdated subscribers never run for it. Jellyfin bug not ported.";
 
 /// How a server configuration save handles `IsPortAuthorized` while the saved
 /// ports differ from the ports served.
@@ -7266,11 +7347,25 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/ItemUpdateController.cs",
         upstream_method: "UpdateItemContentType",
         ferrofin: "handlers/item_update.rs update_item_content_type (GetItemById's 400 for a \
-               nil id) → ferrofin-core library_manager.rs containing_folder_path \
-               (BaseItem/Video/Playlist and the by-name ContainingFolderPath overrides) → \
-               ferrofin-model content_type_overrides.rs with_content_type_override",
-        date: "2026-11-11",
+               nil id) → on handlers.rs run_detached's task, so the synchronous action finishes \
+               for a client that hangs up → ferrofin-core library_manager.rs \
+               containing_folder_path (BaseItem/Video/Playlist and the by-name \
+               ContainingFolderPath overrides) → \
+               configuration_manager.rs edit_configuration (Configuration.ContentTypes = types, \
+               on the document read under the save lock, through ferrofin-model \
+               content_type_overrides.rs with_content_type_override) → commit \
+               (SaveConfiguration, as POST /Startup/Complete's row traces it) → that row's \
+               listeners → 204",
+        date: "2026-12-23",
         divergences: &[
+            "The list is changed on the document read under the save lock, so another item's \
+         override, or any server configuration save, that lands while this one waits is kept; \
+         upstream builds the new list from the live one and then assigns it, so of two requests \
+         at once it can drop one's override. Jellyfin bug not ported.",
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_RESTART_PENDING,
             "The 400 (nil item id) and 404 (no such item, or one the caller may not see) bodies \
          are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -7292,10 +7387,11 @@ pub const VERIFIED: &[Verified] = &[
                false while the saved ports differ from those served; prepare_metadata_path: \
                ValidateMetadataPath's 404 for a changed MetadataPath that is not a directory, \
                then UpdateMetadataPath's CreateDirectory; the same for a changed CachePath, \
-               ValidateCachePath, then UpdateCachePath's CreateAndCheckMarker and \
-               CreateCacheDirTag in prepare_cache_path; the atomic write of system.json, \
+               ValidateCachePath, then prepare_cache_path; the atomic write of system.json, \
                upstream's system.xml; the live document swapped, with publish_key_policies, \
-               set_cache_path and set_internal_metadata_path) → the listeners, for \
+               set_cache_path and set_internal_metadata_path; UpdateCachePath's \
+               CreateAndCheckMarker and CreateCacheDirTag in prepare_cache_path, on the cache \
+               folder in use, the live one when CachePath is empty) → the listeners, for \
                ConfigurationUpdated's subscribers: ApplicationHost.OnConfigurationUpdated \
                (ferrofin-server tls.rs CertificatePathCheck for ValidateSslCertificate; commit's \
                IsPortAuthorized for the port check), LibraryManager.ConfigurationUpdated and \
@@ -7309,7 +7405,7 @@ pub const VERIFIED: &[Verified] = &[
                ProviderManager.OnConfigurationUpdated (none needed: there is no provider-list \
                cache to clear, MetadataOptions are read on each call); ConfigurationUpdating \
                has no subscriber at v12.4 → 204",
-        date: "2026-12-12",
+        date: "2026-12-23",
         divergences: &[
             "A stored IsStartupWizardCompleted = true is kept whatever the body says, read \
          under the save lock so a save that raced the completion cannot clear it either: no \
@@ -7320,7 +7416,6 @@ pub const VERIFIED: &[Verified] = &[
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
             SERVER_CONFIGURATION_LISTENERS_FIRST,
             SERVER_CONFIGURATION_FOLDERS,
-            SERVER_CONFIGURATION_DEFAULT_CACHE,
             "An omitted member binds to its type's zero value (false, 0, empty), not to its C# \
          initializer (QuickConnectAvailable and EnableCaseSensitiveItemIds true, MinResumePct \
          5, MaxResumePct 90, LogFileRetentionDays 3, …), and a nested object (in \
@@ -8528,7 +8623,8 @@ pub const VERIFIED: &[Verified] = &[
                then [Required], client from query/required.json; \
                JsonBody DisplayPreferencesDto, resolve_item_id: Guid.TryParse else GetMD5, \
                take_pref/take_nullable_pref, enum_try_parse for Enum.TryParse/Enum.Parse, \
-               parse_dotnet_int/parse_dotnet_bool for int.Parse/bool.Parse) → ferrofin-core \
+               query_parse.rs parse_dotnet_int and parse_dotnet_bool for int.Parse/bool.Parse) \
+               → ferrofin-core \
                display_preferences_manager.rs (get_display_preferences, \
                get_item_display_preferences, set_custom_item_display_preferences, \
                update_item_display_preferences, update_display_preferences, \
@@ -10814,6 +10910,43 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "post",
+        path: "/Startup/Configuration",
+        upstream_file: "Jellyfin.Api/Controllers/StartupController.cs",
+        upstream_method: "UpdateInitialConfiguration",
+        ferrofin: "handlers/startup.rs update_initial_configuration (FirstTimeSetupOrElevated, \
+               the controller's [Authorize]: anyone while the wizard is not complete; once it \
+               is, an administrator or an API key; JsonBody<StartupConfigurationDto>, \
+               [FromBody, Required], member names matched ignoring case, a number or bool \
+               value its raw text (JsonStringConverter), an empty or null body a 400) → on \
+               handlers.rs run_detached's task, so the synchronous action's save finishes for \
+               a client that hangs up → ferrofin-core configuration_manager.rs \
+               edit_configuration (the four assignments, a member that is null or left out \
+               saved empty, on the document read under the save lock) → commit \
+               (SaveConfiguration, as POST /Startup/Complete's row traces it) → that row's \
+               listeners → 204. Compared live with Jellyfin 12.4 (sixteen bodies: member \
+               casing, null, omitted, number, bool, object and list members, empty, null, \
+               list, string and truncated bodies, and the content type)",
+        date: "2026-12-23",
+        divergences: &[
+            "The four members are set on the document read under the save lock, so a server \
+         configuration save that lands while this one waits is kept with them; upstream sets \
+         them one by one on the live document and then saves whatever document is live, so a \
+         ReplaceConfiguration between its statements loses those set before it. Jellyfin bug \
+         not ported.",
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_RESTART_PENDING,
+            "The 400 for a body or a member that does not bind has the binder's shape and keys \
+         with Ferrofin's wording. Once the wizard is complete, the 401 (no or bad token) and \
+         403 (not an administrator) bodies, and the 500 of a save that fails, are Ferrofin's \
+         error shape, where upstream sends an empty 401 and 403 and its exception middleware's \
+         text/plain \"Error processing request.\". Fix path: gl-666.",
+        ],
+        refs: &["body-limits"],
+    },
+    Verified {
+        method: "post",
         path: "/Startup/Complete",
         upstream_file: "Jellyfin.Api/Controllers/StartupController.cs",
         upstream_method: "CompleteWizard",
@@ -10821,7 +10954,7 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]: anyone while the wizard is not complete; once it is, \
                an administrator or an API key) → on handlers.rs run_detached's task, so the \
                synchronous action's save finishes for a client that hangs up → ferrofin-core \
-               configuration_manager.rs complete_startup_wizard \
+               configuration_manager.rs edit_configuration \
                (Configuration.IsStartupWizardCompleted = true, on the document read under the \
                save lock) → commit (SaveConfiguration: the folders and the write as POST \
                /System/Configuration's row traces them, MetadataPath and CachePath validated \
@@ -10833,7 +10966,7 @@ pub const VERIFIED: &[Verified] = &[
                queued handler for it races TaskManager.AddTasks, logging that \
                QueueScheduledTask found no task when it runs first and scanning when it runs \
                after",
-        date: "2026-12-12",
+        date: "2026-12-23",
         divergences: &[
             "The flag is set on the document read under the save lock, so a server \
          configuration save that lands while the completion waits is kept with it; upstream's \
@@ -10841,7 +10974,6 @@ pub const VERIFIED: &[Verified] = &[
          is live, so a ReplaceConfiguration between its two statements is stored without the \
          flag. Jellyfin bug not ported.",
             SERVER_CONFIGURATION_FOLDERS,
-            SERVER_CONFIGURATION_DEFAULT_CACHE,
             SERVER_CONFIGURATION_PORT_AUTHORIZED,
             SERVER_CONFIGURATION_LISTENERS_FIRST,
             SERVER_CONFIGURATION_RESTART_PENDING,
