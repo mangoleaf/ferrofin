@@ -12230,13 +12230,11 @@ mod tests {
         let tagged = || crate::guide_repository::programs_with_tag_values(&lab.mgr.db, &news_ids);
         assert!(tagged().await.expect("read").is_empty());
         let db = &lab.mgr.db;
-        crate::guide_repository::test_support::count_program_writes(db)
-            .await
-            .expect("count writes");
+        crate::guide_repository::test_support::count_program_writes(db).await;
         let writes = || crate::guide_repository::test_support::take_program_writes(db);
 
         lab.mgr.refresh_guide().await.expect("second refresh");
-        let (rows, links) = writes().await.expect("writes");
+        let (rows, links) = writes().await;
         assert_eq!(rows, 1, "the unscored row, and only it");
         assert!(links > 0, "the unindexed row's values");
         assert_eq!(
@@ -12251,7 +12249,7 @@ mod tests {
 
         // Nothing changed since: the refresh scores every airing and writes none.
         lab.mgr.refresh_guide().await.expect("third refresh");
-        assert_eq!(writes().await.expect("writes"), (0, 0));
+        assert_eq!(writes().await, (0, 0));
     }
 
     /// The names a guide read as `user` lists, in guide order.
@@ -15406,12 +15404,11 @@ mod tests {
     /// re-armed (gl-1292).
     #[tokio::test]
     async fn a_fan_out_over_an_unchanged_guide_rewrites_and_rearms_nothing() {
-        /// The rows the test database's one connection has written so far.
-        async fn writes(mgr: &FerrofinLiveTvManager) -> i64 {
-            let mut conn = mgr.db.writer().acquire().await.expect("connection");
-            crate::guide_repository::test_support::total_changes(&mut conn)
-                .await
-                .expect("changes")
+        use ferrofin_db::test_support::writes::{record_table_writes, take_writes};
+
+        /// The timers and series timers written since the last call.
+        async fn writes(mgr: &FerrofinLiveTvManager) -> usize {
+            take_writes(&mgr.db).await.len()
         }
         /// The series timer's showings' statuses, earliest first.
         async fn statuses(mgr: &FerrofinLiveTvManager) -> Vec<RecordingStatus> {
@@ -15450,12 +15447,14 @@ mod tests {
             .expect("read")
             .expect("stored series timer");
 
-        let before = writes(&mgr).await;
+        for table in ["FerrofinLiveTvTimers", "FerrofinLiveTvSeriesTimers"] {
+            record_table_writes(&mgr.db, table, "NULL").await;
+        }
         mgr.update_timers_for_series_timer(&stored, false, true)
             .await
             .expect("fan-out");
         assert_eq!(
-            writes(&mgr).await - before,
+            writes(&mgr).await,
             0,
             "an unchanged showing is not rewritten"
         );
@@ -15476,12 +15475,13 @@ mod tests {
 
         stored.dto.base.pre_padding_seconds += 60;
         let arm = Arc::clone(&mgr.armed_timers_lock()[&recorded]);
-        let before = writes(&mgr).await;
+        // Forget what the fan-out before wrote.
+        writes(&mgr).await;
         mgr.update_timers_for_series_timer(&stored, true, true)
             .await
             .expect("fan-out");
         assert_eq!(
-            writes(&mgr).await - before,
+            writes(&mgr).await,
             3,
             "each showing the series timer's new padding changes is written once"
         );
@@ -16534,33 +16534,38 @@ mod tests {
     async fn a_guide_write_rewrites_only_the_airings_that_changed() {
         use super::{CategoryClasses, GuideWrite, XmltvProgramme, xmltv_program_rows};
         use crate::guide_repository::test_support::{
-            channel_ids, pin_program_dates, program_dates, program_rows, total_changes,
+            channel_ids, pin_program_dates, program_dates, program_rows,
         };
+        use ferrofin_db::test_support::writes::{record_writes, take_writes};
 
         /// Writes `airings` in a guide write of their own, answering how many
-        /// rows that write changed.
+        /// rows that write inserted or updated.
         async fn write(
             mgr: &FerrofinLiveTvManager,
             airings: &[&XmltvProgramme],
             by_epg_channel: &HashMap<String, Vec<(String, String)>>,
-        ) -> i64 {
+        ) -> usize {
             let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
+            // Forget what `pin_program_dates` wrote.
+            take_writes(&mgr.db).await;
             let mut write = GuideWrite::begin(&mgr.db).await.expect("begin");
-            let before = total_changes(&mut write.tx).await.expect("changes");
             let mut rows: Vec<_> = airings
                 .iter()
                 .flat_map(|airing| xmltv_program_rows(airing, by_epg_channel, &classes))
                 .collect();
             write.upsert(&mut rows).await.expect("upsert");
-            let changed = total_changes(&mut write.tx).await.expect("changes") - before;
             write
                 .finish(&[], &mut std::collections::HashSet::new())
                 .await
                 .expect("finish");
-            changed
+            take_writes(&mgr.db).await.len()
         }
 
         let mgr = manager_with_relative_guide().await;
+        for event in ["INSERT", "UPDATE"] {
+            let event = format!(r#"{event} ON "FerrofinLiveTvPrograms""#);
+            record_writes(&mgr.db, &event, "TRUE", "NULL").await;
+        }
         let channel = channel_ids(&mgr.db).await.expect("channels").remove(0);
         let by_epg_channel =
             HashMap::from([("one.tv".to_owned(), vec![(channel, "external".to_owned())])]);
@@ -19218,9 +19223,7 @@ mod tests {
     /// Hides (or restores) the timers table, so a timer read fails with the
     /// pool still open: what a busy or I/O error looks like to the fire path.
     async fn hide_timers_table(mgr: &FerrofinLiveTvManager, hidden: bool) {
-        crate::dvr_repository::test_support::set_timers_table_hidden(&mgr.db, hidden)
-            .await
-            .expect("rename");
+        crate::dvr_repository::test_support::set_timers_table_hidden(&mgr.db, hidden).await;
     }
 
     /// The fire path's failed reads so far for `id`.

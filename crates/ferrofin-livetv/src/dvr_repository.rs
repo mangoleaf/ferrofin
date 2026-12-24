@@ -576,14 +576,13 @@ pub mod test_support {
 
     /// Hides (or restores) the timers table by renaming it, so a timer read
     /// fails with the pool still open.
-    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) -> Result<(), ServiceError> {
+    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) {
         let sql = if hidden {
             r#"ALTER TABLE "FerrofinLiveTvTimers" RENAME TO "HiddenTimers""#
         } else {
             r#"ALTER TABLE "HiddenTimers" RENAME TO "FerrofinLiveTvTimers""#
         };
-        sql::query(sql).execute(db.writer()).await.map_err(db_err)?;
-        Ok(())
+        ferrofin_db::test_support::writes::run_ddl(db, sql).await;
     }
 
     /// Overwrites a stored timer's `Data` with JSON that no longer parses.
