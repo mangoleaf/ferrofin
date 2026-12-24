@@ -1739,6 +1739,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "shlex",
  "tempfile",
  "thiserror 2.0.21",

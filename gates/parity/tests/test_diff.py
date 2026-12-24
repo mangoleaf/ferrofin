@@ -495,6 +495,20 @@ class Comparison(Scratch):
         self.assertEqual(kinds(pair(oracle, {"Hashes": {"Primary": {"z9": "h2"}}}, rules)[0])[0], ("Hashes.Primary", "length"))
         self.assertEqual(kinds(pair(oracle, {"Hashes": {"Primary": None}}, rules)[0]), [("Hashes.Primary", "null")])
 
+    def test_an_own_id_rule_accepts_only_the_oracles_own_id_against_another_key(self):
+        rules = self.rules('[[rule]]\npaths = ["Items[].UserData.Key"]\nkind = "own-id"\nby = "ItemId"\nreason = "cached"\n')
+        body = lambda key: {"Items": [{"UserData": {"Key": key, "ItemId": "0231b7110ceefc1870ac8e963c05cc34"}}]}
+        own, other = "0231b711-0cee-fc18-70ac-8e963c05cc34", "30e871ee-92ef-9cde-9f89-495a9000a9c9"
+        accepted, used = pair(body(own), body("102611"), rules)
+        self.assertEqual((accepted, len(used)), ([], 1))
+        for oracle, ferrofin, kind in [("102611", own, "value"), ("102611", "tt1002611", "value"), (other, "102611", "value"),
+                                       (own, own.upper(), "value"), (own, None, "null"), (own, 102611, "type")]:
+            with self.subTest(oracle=oracle, ferrofin=ferrofin):
+                differences, used = pair(body(oracle), body(ferrofin), rules)
+                self.assertEqual((kinds(differences), used), ([("Items[0].UserData.Key", kind)], set()))
+        without_id = lambda key: {"Items": [{"UserData": {"Key": key}}]}
+        self.assertEqual(kinds(pair(without_id(own), without_id("102611"), rules)[0]), [("Items[0].UserData.Key", "value")])
+
     def test_an_unordered_rule_over_elements_without_the_key_is_a_type_difference(self):
         rules = self.rules('[[rule]]\npaths = ["Tags"]\nkind = "unordered"\nby = "Id"\nreason = "r"\n')
         self.assertEqual(kinds(pair({"Tags": ["a"]}, {"Tags": ["a"]}, rules)[0]), [("Tags", "type")])
@@ -515,6 +529,16 @@ class RuleFile(Scratch):
     def test_the_rule_file_shipped_with_the_harness_is_valid(self):
         self.assertTrue(diff.load_rules(diff.HERE / "normalise.toml"))
 
+    def test_the_similar_routes_accept_only_jellyfins_cached_item_id_key(self):
+        rules = diff.load_rules(diff.HERE / "normalise.toml")
+        body = lambda key: {"Items": [{"UserData": {"Key": key, "ItemId": "0231b7110ceefc1870ac8e963c05cc34"}}]}
+        own = "0231b711-0cee-fc18-70ac-8e963c05cc34"
+        for request_id in ("GetSimilarItems", "GetSimilarMovies", "GetSimilarTrailers"):
+            with self.subTest(request_id):
+                applied = diff.rules_for(rules, request_id)
+                self.assertEqual(pair(body(own), body("102611"), applied)[0], [])
+                self.assertEqual(kinds(pair(body("102611"), body(own), applied)[0]), [("Items[0].UserData.Key", "value")])
+
     def test_invalid_rules_are_refused(self):
         cases = {
             "no wildcards": '[[rule]]\npaths = ["Items[*].X"]\nkind = "opaque"\nreason = "r"\n',
@@ -522,6 +546,7 @@ class RuleFile(Scratch):
             "`kind` is one of": '[[rule]]\npaths = ["A"]\nkind = "ignore"\nreason = "r"\n',
             "says why": '[[rule]]\npaths = ["A"]\nkind = "opaque"\n',
             "names the field its elements are keyed by": '[[rule]]\npaths = ["A"]\nkind = "unordered"\nreason = "r"\n',
+            "names the field that holds the object's own id": '[[rule]]\npaths = ["A"]\nkind = "own-id"\nreason = "r"\n',
             "already a path of rule 1": ('[[rule]]\npaths = ["A"]\nkind = "opaque"\nreason = "r"\n'
                                          '[[rule]]\npaths = ["A"]\nkind = "opaque"\nreason = "r"\n'),
             "unknown key": '[[rule]]\npaths = ["A"]\nkind = "opaque"\nreason = "r"\nextra = 1\n',

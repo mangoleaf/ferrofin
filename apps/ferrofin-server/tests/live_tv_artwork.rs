@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode, header};
@@ -66,6 +67,8 @@ async fn fixture() -> Fixture {
         server_name: "ferrofin-live-tv-artwork".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
         admin_password: ADMIN_PASSWORD.to_owned(),
+        // The image host of the Schedules Direct test.
+        image_private_http_allow: Some("127.0.0.1".to_owned()),
         ..Config::test_stub(temp.path())
     };
     let db = Database::connect(&config.database_url())
@@ -196,20 +199,20 @@ impl Fixture {
             .unwrap_or_else(|| panic!("no aspect ratio in {dto}"))
     }
 
-    /// The `PrimaryImageAspectRatio` a search hint reports for the item.
-    async fn hinted_aspect_ratio(&self, item: &str) -> f64 {
+    /// The `PrimaryImageAspectRatio` a search hint reports for the item, or
+    /// `None` when no hint is the item.
+    async fn hinted_aspect_ratio(&self, item: &str) -> Option<f64> {
         let page = json_of(
             self.admin("GET", "/Search/Hints?searchTerm=one", None)
                 .await,
         );
         let hints = page["SearchHints"].as_array().expect("hints");
-        let hint = hints
-            .iter()
-            .find(|hint| hint["Id"] == item)
-            .unwrap_or_else(|| panic!("no hint for {item} in {page}"));
-        hint["PrimaryImageAspectRatio"]
-            .as_f64()
-            .unwrap_or_else(|| panic!("no aspect ratio in {hint}"))
+        let hint = hints.iter().find(|hint| hint["Id"] == item)?;
+        Some(
+            hint["PrimaryImageAspectRatio"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("no aspect ratio in {hint}")),
+        )
     }
 
     /// A playlist with `item` as its only member. No route adds a Live TV item
@@ -758,7 +761,9 @@ async fn a_reorder_exchanges_stored_rows_files_only_in_the_metadata_directory() 
 
 /// A row with no stored size reports its file's ratio only from the internal
 /// metadata directory. Any other file is not opened: the item reports what it
-/// reports for a file that is not there, on the DTO and on a search hint.
+/// reports for a file that is not there, on the DTO and on a search hint. A
+/// programme is no hint: Jellyfin 12.4's `SqlSearchProvider` skips virtual
+/// items, and `LiveTvProgram`'s constructor makes every programme one.
 #[tokio::test]
 async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
     let fixture = fixture().await;
@@ -774,6 +779,7 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
     let gone = owned.with_file_name("gone.png");
 
     for item in [&channel, &show] {
+        let hinted = |ratio: f64| (item == &channel).then_some(ratio);
         fixture
             .set_rows(item, &[(PRIMARY, &gone.to_string_lossy())])
             .await;
@@ -786,7 +792,7 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
             assert_eq!(fixture.aspect_ratio(item).await, no_file, "{refused}");
             assert_eq!(
                 fixture.hinted_aspect_ratio(item).await,
-                no_file,
+                hinted(no_file),
                 "{refused}"
             );
         }
@@ -796,7 +802,11 @@ async fn a_stored_rows_aspect_ratio_is_read_only_from_the_metadata_directory() {
         ] {
             fixture.set_rows(item, &[(PRIMARY, &read)]).await;
             assert_eq!(fixture.aspect_ratio(item).await, 2.0, "{read}");
-            assert_eq!(fixture.hinted_aspect_ratio(item).await, 2.0, "{read}");
+            assert_eq!(
+                fixture.hinted_aspect_ratio(item).await,
+                hinted(2.0),
+                "{read}"
+            );
         }
 
         // A stored size is reported as it is: no file is opened for it.
@@ -874,6 +884,96 @@ async fn a_collage_draws_a_stored_row_only_from_the_metadata_directory() {
     fixture.set_rows(&playlist, &[]).await;
     fixture.set_rows(&channel, &[(PRIMARY, &owned)]).await;
     assert_eq!(fixture.draw_collage(&playlist).await, 1, "skipped {owned}");
+}
+
+/// An image host whose URLs name Schedules Direct, answering as it does: an
+/// image for `good`, a `404` with code 5000 for `gone`, and the used-up daily
+/// limit, which comes as a `200`, for anything else. Returns its address and
+/// the paths it was asked for.
+async fn schedules_direct_images() -> (String, Arc<Mutex<Vec<String>>>) {
+    use axum::response::IntoResponse as _;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let host = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        log.lock().expect("log").push(uri.path().to_owned());
+        async move {
+            let json = [(header::CONTENT_TYPE, "application/json")];
+            if uri.path().ends_with("/good.png") {
+                ([(header::CONTENT_TYPE, "image/png")], WIDE_PNG).into_response()
+            } else if uri.path().ends_with("/gone.png") {
+                let body = r#"{"response":"IMAGE_NOT_FOUND","code":5000}"#;
+                (StatusCode::NOT_FOUND, json, body).into_response()
+            } else {
+                (json, r#"{"response":"MAX_IMAGE_DOWNLOADS","code":5002}"#).into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, host).await.expect("serve") });
+    (format!("http://{address}/schedulesdirect/image"), asked)
+}
+
+/// gl-2135: an image Schedules Direct says does not exist leaves its programme
+/// and is never asked for again, and once the daily limit is met no image is,
+/// from the guide refresh or from a client. One already downloaded is still
+/// served.
+#[tokio::test]
+async fn schedules_direct_is_not_asked_for_an_image_it_refused() {
+    let fixture = fixture().await;
+    let (host, asked) = schedules_direct_images().await;
+    let count = |name: &str| {
+        let asked = asked.lock().expect("log");
+        asked.iter().filter(|path| path.ends_with(name)).count()
+    };
+    fixture
+        .refresh_guide(
+            "#EXTM3U\n#EXTINF:-1 tvg-id=\"gone\" tvg-chno=\"1\",gone\nhttp://tuner.invalid/gone\n\
+             #EXTINF:-1 tvg-id=\"good\" tvg-chno=\"2\",good\nhttp://tuner.invalid/good\n",
+            &format!(
+                "<tv><channel id=\"gone\"><display-name>gone</display-name></channel>\
+                 <channel id=\"good\"><display-name>good</display-name></channel>{}{}</tv>",
+                programme("gone", &format!("{host}/gone.png?token=one")),
+                programme("good", &format!("{host}/good.png?token=one")),
+            ),
+        )
+        .await;
+    let programmes = fixture.listed("/LiveTv/Programs").await;
+    let id = |name: &str| {
+        let found = programmes.iter().find(|(_, title)| title == name);
+        found.expect("the programme").0.clone()
+    };
+    let (gone, good) = (id("gone show"), id("good show"));
+
+    let stored = fixture.stored_paths().await;
+    assert_eq!(stored.len(), 3, "{stored:?}");
+    assert!(
+        stored.iter().all(|path| path.contains("good.png")),
+        "{stored:?}"
+    );
+    assert_eq!((count("gone.png"), count("good.png")), (1, 1));
+
+    // Another token names the same image.
+    let again = format!("{host}/gone.png?token=two");
+    fixture.set_rows(&gone, &[(PRIMARY, &again)]).await;
+    fixture.assert_not_served(&gone, "Primary", "gone").await;
+    assert_eq!(count("gone.png"), 1);
+
+    // The first image after the limit is met says so; the next is not asked for.
+    let limited = format!("{host}/limit-1.png?token=two");
+    fixture.set_rows(&gone, &[(PRIMARY, &limited)]).await;
+    fixture.assert_not_served(&gone, "Primary", "limit").await;
+    let limited = format!("{host}/limit-2.png?token=two");
+    fixture.set_rows(&gone, &[(PRIMARY, &limited)]).await;
+    fixture.assert_not_served(&gone, "Primary", "blocked").await;
+    assert_eq!((count("limit-1.png"), count("limit-2.png")), (1, 0));
+
+    let uri = format!("/Items/{good}/Images/Primary");
+    let (status, body) = call(&fixture.router, "GET", &uri, None, None).await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, WIDE_PNG));
+    assert_eq!(count("good.png"), 1);
 }
 
 fn authorization(token: Option<&str>) -> String {

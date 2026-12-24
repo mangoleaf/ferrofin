@@ -324,12 +324,12 @@ impl MediaSourceManager for StreamSources {
 struct StreamLibrary {
     merged: Arc<Mutex<Vec<Vec<Uuid>>>>,
     removed: Arc<Mutex<Vec<Uuid>>>,
-    split_gate: Arc<SplitGate>,
+    version_gate: Arc<VersionGate>,
 }
 
-/// Once armed, holds a split between its start and its write.
+/// Once armed, holds a split or a merge between its start and its write.
 #[derive(Default)]
-struct SplitGate {
+struct VersionGate {
     armed: std::sync::atomic::AtomicBool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -398,17 +398,25 @@ impl LibraryManager for StreamLibrary {
         })
     }
     async fn merge_versions(&self, ids: &[Uuid]) -> Result<(), ServiceError> {
+        if self
+            .version_gate
+            .armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.version_gate.started.notify_one();
+            self.version_gate.release.notified().await;
+        }
         self.merged.lock().unwrap().push(ids.to_vec());
         Ok(())
     }
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
         if self
-            .split_gate
+            .version_gate
             .armed
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            self.split_gate.started.notify_one();
-            self.split_gate.release.notified().await;
+            self.version_gate.started.notify_one();
+            self.version_gate.release.notified().await;
         }
         self.removed.lock().unwrap().push(item_id);
         Ok(())
@@ -582,8 +590,8 @@ struct Harness {
     merged: Arc<Mutex<Vec<Vec<Uuid>>>>,
     /// Ids passed to `remove_alternate_sources`.
     removed: Arc<Mutex<Vec<Uuid>>>,
-    /// Holds `remove_alternate_sources` once armed.
-    split_gate: Arc<SplitGate>,
+    /// Holds `merge_versions` and `remove_alternate_sources` once armed.
+    version_gate: Arc<VersionGate>,
     /// Bulk `MergeVersions`-plugin ops invoked, in order.
     bulk: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -621,11 +629,11 @@ fn state_with(
     let merged = Arc::new(Mutex::new(Vec::new()));
     let removed = Arc::new(Mutex::new(Vec::new()));
     let bulk = Arc::new(Mutex::new(Vec::new()));
-    let split_gate = Arc::new(SplitGate::default());
+    let version_gate = Arc::new(VersionGate::default());
     let library = StreamLibrary {
         merged: merged.clone(),
         removed: removed.clone(),
-        split_gate: split_gate.clone(),
+        version_gate: version_gate.clone(),
     };
     let app = AppState::new(
         Arc::new(library),
@@ -666,7 +674,7 @@ fn state_with(
         app,
         merged,
         removed,
-        split_gate,
+        version_gate,
         bulk,
     }
 }
@@ -1658,6 +1666,88 @@ async fn merge_versions_merges_two_ids() {
     assert_eq!(merged.lock().unwrap()[0].len(), 2);
 }
 
+/// `GetItemById(Guid.Empty)` throws `ArgumentException` for a nil id wherever
+/// it stands in the list, which `ExceptionMiddleware` answers 400 before any
+/// video is merged.
+#[tokio::test]
+async fn merge_versions_refuses_a_nil_id_before_merging() {
+    let (_dir, path) = temp_media();
+    let h = elevated_state(&path, no_subtitles());
+    let merged = h.merged.clone();
+    let router = create_router(h.app);
+    let nil = Uuid::nil();
+    for ids in [
+        format!("{ITEM_ID},{STACKED_ID},{nil}"),
+        format!("{nil},{ITEM_ID},{STACKED_ID}"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(authed("POST", &format!("/Videos/MergeVersions?ids={ids}")))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ids}");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(
+            String::from_utf8_lossy(&body).contains("Guid can't be empty"),
+            "{ids}"
+        );
+    }
+    assert!(merged.lock().unwrap().is_empty());
+}
+
+/// `.OfType<Video>()` keeps every entry, so a video named twice counts twice
+/// and passes the two-video check (`VideosController.cs:192-196`).
+#[tokio::test]
+async fn merge_versions_counts_a_repeated_id_each_time() {
+    let (_dir, path) = temp_media();
+    let h = elevated_state(&path, no_subtitles());
+    let merged = h.merged.clone();
+    let router = create_router(h.app);
+    let resp = router
+        .oneshot(authed(
+            "POST",
+            &format!("/Videos/MergeVersions?ids={ITEM_ID},{ITEM_ID}"),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(merged.lock().unwrap().as_slice(), [vec![ITEM_ID, ITEM_ID]]);
+}
+
+/// `MergeVersions` saves with `CancellationToken.None`: a client that hangs
+/// up once the merge has started does not stop it part way.
+#[tokio::test]
+async fn merge_versions_finishes_for_a_client_that_hangs_up() {
+    let (_dir, path) = temp_media();
+    let h = elevated_state(&path, no_subtitles());
+    let merged = h.merged.clone();
+    let gate = h.version_gate.clone();
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = tokio::spawn(create_router(h.app).oneshot(authed(
+        "POST",
+        &format!("/Videos/MergeVersions?ids={ITEM_ID},{STACKED_ID}"),
+    )));
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.started.notified())
+        .await
+        .expect("the merge never started");
+    // The client hangs up: the request's future is dropped mid-merge.
+    request.abort();
+    assert!(request.await.is_err_and(|e| e.is_cancelled()));
+    gate.release.notify_one();
+    for _ in 0..200 {
+        if !merged.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        merged.lock().unwrap().as_slice(),
+        [vec![ITEM_ID, STACKED_ID]]
+    );
+}
+
 #[tokio::test]
 async fn delete_alternate_sources_ok() {
     let (_dir, path) = temp_media();
@@ -1682,7 +1772,7 @@ async fn delete_alternate_sources_finishes_for_a_client_that_hangs_up() {
     let (_dir, path) = temp_media();
     let h = elevated_state(&path, no_subtitles());
     let removed = h.removed.clone();
-    let gate = h.split_gate.clone();
+    let gate = h.version_gate.clone();
     gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let request = tokio::spawn(create_router(h.app).oneshot(authed(
         "DELETE",

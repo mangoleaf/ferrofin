@@ -21,6 +21,7 @@ use super::{FakeDto, as_xmltv, hdhr_device, hdhr_tuner};
 use crate::fetch::{RequestMethod, SourceFetcher, SourceRequest, SourceResponse};
 use crate::manager::FerrofinLiveTvManager;
 use crate::schedules_direct::API_URL;
+use crate::schedules_direct::client_tests::dated_days;
 
 /// One SD route: `(method, path, a string the JSON body must hold, status, body)`.
 type Route = (RequestMethod, String, Option<String>, u16, String);
@@ -116,7 +117,7 @@ impl SourceFetcher for Upstream {
             .map_or_default(String::from_utf8_lossy);
         let routes = self.sd.lock().unwrap();
         let matches = |(m, p, _, _, _): &&Route| *m == request.method && p == path;
-        let (status, body) = routes
+        let (status, reply) = routes
             .iter()
             .filter(matches)
             .find(|(_, _, needle, _, _)| needle.as_deref().is_some_and(|n| body.contains(n)))
@@ -129,6 +130,11 @@ impl SourceFetcher for Upstream {
             .map_or((404, String::new()), |(_, _, _, status, body)| {
                 (*status, body.clone())
             });
+        let body = if path == "/schedules" {
+            dated_days(request.json.as_deref(), reply)
+        } else {
+            reply
+        };
         Ok(SourceResponse {
             status,
             body: body.into_bytes(),
@@ -389,6 +395,41 @@ async fn channel_mapping_lists_the_lineups_stations() {
     assert_eq!(five.provider_channel_id.as_deref(), Some("20454"));
 }
 
+/// While SD must not be asked the dialog says why, not that the lineup is
+/// empty, and a mapping that cannot be answered is not stored: trying again
+/// would remove it.
+#[tokio::test]
+async fn channel_mapping_says_why_there_are_no_stations() {
+    let (mgr, upstream, _dir) = setup().await;
+    let id = tuner_and_sd_provider(&mgr, &upstream).await;
+    upstream.answer(RequestMethod::Get, "/status", 403, r#"{"code":4010}"#);
+    let err = mgr
+        .get_channel_mapping_options(&id)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&err, ServiceError::Unauthorized(m) if m.contains("save the listings provider")),
+        "{err:?}"
+    );
+    mgr.set_channel_mapping(&id, "tuner", "20454")
+        .await
+        .expect_err("refused");
+    let stored = mgr.listing_provider_by_id(&id).await.expect("provider");
+    assert_eq!(stored.channel_mappings.len(), 0);
+}
+
+/// A restart on a day whose limit was reached reads the marker file, and the
+/// refresh does not log in to learn it again.
+#[tokio::test]
+async fn a_refresh_on_a_limited_day_does_not_log_in() {
+    let (mgr, upstream, dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f0Z").to_string();
+    std::fs::write(dir.path().join("sd-metadata-limit.txt"), now).expect("marker");
+    mgr.refresh_guide().await.expect("refresh");
+    assert_eq!(upstream.sent("/token").len(), 0);
+}
+
 fn airing_at(offset_minutes: i64) -> String {
     use chrono::Timelike as _;
     (Utc::now() + Duration::minutes(offset_minutes))
@@ -543,7 +584,7 @@ async fn an_unavailable_schedules_direct_keeps_the_stored_guide() {
     mgr.refresh_guide().await.expect("first refresh");
     assert_eq!(count(&mgr).await, 1);
 
-    upstream.answer(RequestMethod::Post, "/schedules", 400, r#"{"code":4100}"#);
+    upstream.answer(RequestMethod::Post, "/schedules", 403, r#"{"code":4009}"#);
     mgr.refresh_guide().await.expect("limited refresh");
     assert_eq!(count(&mgr).await, 1, "the stored guide is kept");
     mgr.refresh_guide().await.expect("refresh within the limit");
@@ -767,6 +808,232 @@ async fn a_failing_station_keeps_its_guide_while_the_others_refresh() {
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(sorted, ["New", "Old"], "{names:?}");
+}
+
+/// A stored airing, "Show", with a one-off recording scheduled on it.
+async fn a_stored_airing_with_a_timer() -> (
+    FerrofinLiveTvManager,
+    Arc<Upstream>,
+    tempfile::TempDir,
+    String,
+) {
+    let (mgr, upstream, dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    upstream.answer(RequestMethod::Post, "/schedules", 200, &one_airing());
+    upstream.answer(RequestMethod::Post, "/programs", 200, &titled("Show"));
+    mgr.refresh_guide().await.expect("first refresh");
+    let program = mgr
+        .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
+        .await
+        .expect("programs")
+        .items
+        .pop()
+        .expect("the airing");
+    let defaults = mgr
+        .get_new_timer_defaults(Some(program.id))
+        .await
+        .expect("defaults");
+    let timer = mgr
+        .create_timer(super::timer_from_defaults(&defaults))
+        .await
+        .expect("timer");
+    (mgr, upstream, dir, timer)
+}
+
+/// gl-2134: Schedules Direct sends some refusals as HTTP 200 with a `code` in
+/// the body, for the whole reply or for one entry of it. Read as "no data",
+/// each of these emptied the station's guide, and the one-off recording
+/// scheduled on the airing went with it. Neither may happen with the copy the
+/// last refresh cached, which can stand in, or without it.
+#[rstest::rstest]
+#[case::lineup_offline(
+    RequestMethod::Get,
+    "/lineups/USA-OTA-90210",
+    r#"{"response":"SERVICE_OFFLINE","code":3000,"message":"Server offline for maintenance."}"#
+)]
+#[case::lineup_unknown_code(RequestMethod::Get, "/lineups/USA-OTA-90210", r#"{"code":9999}"#)]
+#[case::lineup_message_not_a_string(
+    RequestMethod::Get,
+    "/lineups/USA-OTA-90210",
+    r#"{"code":3000,"message":{"en":"Offline"}}"#
+)]
+#[case::lineup_null(RequestMethod::Get, "/lineups/USA-OTA-90210", "null")]
+#[case::schedules_null(RequestMethod::Post, "/schedules", "null")]
+#[case::station_queued(
+    RequestMethod::Post,
+    "/schedules",
+    r#"{"stationID":"20454","response":"SCHEDULE_QUEUED","code":7100}"#
+)]
+#[case::one_day_queued(
+    RequestMethod::Post,
+    "/schedules",
+    r#"[{"stationID":"20454","programs":[{"programID":"EP000014577244","airDateTime":"{later}","duration":1800}]},
+        {"stationID":"20454","response":"SCHEDULE_QUEUED","code":7100,"message":"Queued."}]"#
+)]
+#[case::programs_null(RequestMethod::Post, "/programs", "null")]
+#[case::program_queued(
+    RequestMethod::Post,
+    "/programs",
+    r#"[{"programID":"EP000014577244","response":"PROGRAMID_QUEUED","code":6001}]"#
+)]
+#[case::md5s_offline(RequestMethod::Post, "/schedules/md5", r#"{"code":3000}"#)]
+#[case::md5s_limit(RequestMethod::Post, "/schedules/md5", r#"{"code":4009}"#)]
+#[case::md5s_of_a_day_offline(
+    RequestMethod::Post,
+    "/schedules/md5",
+    r#"{"20454":{"2015-03-13":{"code":3000}}}"#
+)]
+#[tokio::test]
+async fn a_refusal_in_a_200_keeps_the_stored_airings_and_their_timers(
+    #[case] method: RequestMethod,
+    #[case] path: &str,
+    #[case] refusal: &str,
+    #[values(true, false)] cached: bool,
+) {
+    let (mgr, upstream, dir, timer) = a_stored_airing_with_a_timer().await;
+    let cache = dir.path().join("schedulesdirect");
+    assert!(cache.exists());
+    if !cached {
+        std::fs::rename(&cache, dir.path().join("gone")).expect("move away");
+    }
+    if path == "/schedules/md5" {
+        // What it stops: a station without programmes, which clears the guide.
+        let none = r#"[{"stationID":"20454","programs":[]}]"#;
+        upstream.answer(RequestMethod::Post, "/schedules", 200, none);
+    }
+    let stored = airings(&mgr).await;
+    assert_eq!(stored.len(), 1);
+
+    // The day that did come is read next to the cached copy of the refused one.
+    let added = usize::from(cached && refusal.contains("{later}"));
+    let refusal = refusal.replace("{later}", &airing_at(24 * 60));
+    upstream.answer(method, path, 200, &refusal);
+    mgr.refresh_guide().await.expect("refused refresh");
+
+    let kept = airings(&mgr).await;
+    assert!(kept.starts_with(&stored), "the stored guide is kept");
+    assert_eq!(kept.len(), stored.len() + added);
+    assert!(
+        mgr.get_timer(&timer).await.expect("timer").is_some(),
+        "the scheduled recording is kept"
+    );
+}
+
+/// While SD says it is offline nothing it would answer is read: here a station
+/// without programmes, which would clear the guide.
+#[tokio::test]
+async fn an_offline_service_keeps_the_stored_airings() {
+    let (mgr, upstream, _dir, _timer) = a_stored_airing_with_a_timer().await;
+    let stored = airings(&mgr).await;
+    upstream.answer(
+        RequestMethod::Get,
+        "/status",
+        200,
+        r#"{"systemStatus":[{"status":"Offline"}]}"#,
+    );
+    upstream.answer(
+        RequestMethod::Post,
+        "/schedules",
+        200,
+        r#"[{"stationID":"20454","programs":[]}]"#,
+    );
+    // A save forgets the last status check, which else counts for ten minutes.
+    let save = mgr
+        .schedules_direct
+        .validate(&sd_account(), false, false)
+        .await;
+    save.expect("saved");
+    mgr.refresh_guide().await.expect("offline refresh");
+    assert_eq!(airings(&mgr).await, stored);
+}
+
+/// The other side of the rule above: a station that answers without a code
+/// and has no programmes is read as it is, and its stored airings go.
+#[tokio::test]
+async fn a_station_without_programmes_clears_its_guide() {
+    let (mgr, upstream, _dir, _timer) = a_stored_airing_with_a_timer().await;
+    upstream.answer(
+        RequestMethod::Post,
+        "/schedules",
+        200,
+        r#"[{"stationID":"20454","programs":[]}]"#,
+    );
+    mgr.refresh_guide().await.expect("refresh");
+    assert_eq!(count(&mgr).await, 0);
+    assert_eq!(
+        upstream.sent("/programs").len(),
+        1,
+        "no programme to ask about the second time"
+    );
+}
+
+/// So does a station whose days Schedules Direct says it will never have, which
+/// is no longer asked for.
+#[tokio::test]
+async fn days_that_will_never_exist_clear_the_guide() {
+    let (mgr, upstream, _dir, _timer) = a_stored_airing_with_a_timer().await;
+    let body = upstream.sent("/schedules/md5")[0].json.clone();
+    let body: serde_json::Value = serde_json::from_slice(&body.expect("body")).expect("json");
+    let days = body[0]["date"].as_array().expect("dates").iter();
+    let never = days.map(|day| {
+        let day = day.as_str().expect("date").to_owned();
+        (day, serde_json::json!({"code": 7020}))
+    });
+    let never = serde_json::json!({"20454": never.collect::<serde_json::Map<_, _>>()});
+    let never = never.to_string();
+    upstream.answer(RequestMethod::Post, "/schedules/md5", 200, &never);
+    mgr.refresh_guide().await.expect("refresh");
+    assert_eq!(count(&mgr).await, 0);
+    assert_eq!(upstream.sent("/schedules").len(), 1);
+}
+
+/// `ListingsManagerTests.GetProgramsAsync_FirstProviderCannotListChannels_FallsBackToTheNext`
+/// (jellyfin/jellyfin#18048).
+#[tokio::test]
+async fn a_provider_that_cannot_list_channels_falls_back_to_the_next() {
+    let (mgr, upstream, _dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    upstream.answer(RequestMethod::Get, "/lineups/USA-OTA-90210", 500, "");
+    upstream.serve(
+        "http://tuner/playlist.m3u",
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"one.tv\",Channel One\nhttp://tuner/one\n",
+    );
+    let guide = super::guide_of(&[("one.tv", 60, 120, "Second", "News")]);
+    upstream.serve("http://guide/xmltv.xml", &guide);
+    let xmltv = as_xmltv(ListingsProviderInfo {
+        path: Some("http://guide/xmltv.xml".to_owned()),
+        enable_all_tuners: true,
+        ..ListingsProviderInfo::default()
+    });
+    mgr.save_listing_provider(xmltv, false, false)
+        .await
+        .expect("provider");
+    mgr.refresh_guide().await.expect("refresh");
+    let names: Vec<_> = airings(&mgr).await.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["Second"]);
+}
+
+/// What `/status` says of the account and its lineup reaches the log, and stops
+/// nothing (`IsSystemOnline`, `GetLineup`).
+#[tokio::test]
+async fn a_deleted_lineup_and_an_ending_subscription_are_warned_about() {
+    let (mgr, upstream, _dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    let expires = airing_at(24 * 60);
+    let status = format!(
+        r#"{{"account":{{"expires":"{expires}"}},"lineups":[{{"ID":"usa-ota-90210","isDeleted":true}}]}}"#
+    );
+    upstream.answer(RequestMethod::Get, "/status", 200, &status);
+    upstream.answer(RequestMethod::Post, "/schedules", 200, &one_airing());
+    upstream.answer(RequestMethod::Post, "/programs", 200, &titled("Show"));
+    let logs = super::CapturedLogs::default();
+    let guard = logs.install();
+    mgr.refresh_guide().await.expect("refresh");
+    drop(guard);
+    for warning in ["no longer has this lineup", "subscription ends soon"] {
+        assert_eq!(logs.lines_at("WARN", warning).len(), 1, "{}", logs.text());
+    }
+    assert_eq!(count(&mgr).await, 1);
 }
 
 /// Waits (bounded) until `upstream` has seen `count` `/schedules` requests.

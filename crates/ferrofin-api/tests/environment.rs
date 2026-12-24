@@ -420,6 +420,38 @@ async fn environment_drives_parent_and_default_browser() {
     assert!(shares.as_array().unwrap().is_empty(), "{shares}");
 }
 
+/// `GetParentPath` answers `Path.GetDirectoryName` by .NET's Unix rules: what
+/// is before a trailing separator, repeated separators collapsed, `""` for a
+/// bare name, and a `\\server\share` path cut at its last `\`. A path with no
+/// parent (the root, a share with nothing after it) is `200` with `null`; a
+/// blank path is the `[Required]` binding's 400. Measured on Jellyfin 12.4.
+#[cfg(unix)]
+#[tokio::test]
+async fn parent_path_answers_get_directory_name() {
+    for (path, expected) in [
+        ("/a/b/", Some("/a/b")),
+        ("/a//b//c", Some("/a/b")),
+        ("/a/b/.", Some("/a/b")),
+        ("/a/./b", Some("/a/.")),
+        ("//", Some("/")),
+        ("movie.mkv", Some("")),
+        ("%5C%5Cserver%5Cshare%5Cx", Some(r"\\server\share")),
+        ("/", None),
+        ("%5C%5Cserver", None),
+        ("%5Ca", None),
+    ] {
+        let (status, body) = get(
+            full_state(),
+            &format!("/Environment/ParentPath?path={path}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(json(&body), serde_json::json!(expected), "{path}");
+    }
+    let (status, _) = get(full_state(), "/Environment/ParentPath?path=%20%20").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn environment_routes_require_an_administrator_once_setup_is_complete() {
     // Upstream gates the whole controller `FirstTimeSetupOrElevated`
