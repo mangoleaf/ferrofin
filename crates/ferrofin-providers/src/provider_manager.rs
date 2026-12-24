@@ -2082,9 +2082,8 @@ impl LocalProviderManager {
 
     /// Resolves what a refresh should fetch for `entity`: a box set or a
     /// person searches TMDB by its own name; seasons/episodes hop to their
-    /// parent series (its name/year drive the TMDB series search, the
-    /// season/episode numbers select within it). Every other kind has no
-    /// provider here — `None`.
+    /// parent series, whose stored ids name it, and their numbers select
+    /// within it. Every other kind has no provider here — `None`.
     async fn resolve_refresh_target(
         &self,
         items: &Arc<dyn ItemRepository>,
@@ -2127,29 +2126,6 @@ impl LocalProviderManager {
                 .await
                 .and_then(|series| series.data)
                 .as_deref(),
-        )
-    }
-
-    /// The parent series' TMDB id: its stored ids first (`Tmdb`, else `Imdb`
-    /// or `Tvdb` through `/find`), else the first hit of a name/year search.
-    ///
-    /// This is the key every TMDB TV lookup hangs off — season and episode
-    /// artwork included, since TMDB has no standalone season or episode id.
-    async fn series_tmdb_id(
-        tmdb: &Arc<TmdbClient>,
-        stored: &[(String, String)],
-        series_name: &str,
-        series_year: Option<i32>,
-    ) -> Option<i64> {
-        if let Some(id) = resolve_tmdb_id(tmdb, TmdbKind::Series, stored).await {
-            return Some(id);
-        }
-        Some(
-            tmdb.search(TmdbKind::Series, series_name, series_year, None)
-                .await
-                .into_iter()
-                .next()?
-                .tmdb_id,
         )
     }
 
@@ -4576,7 +4552,7 @@ enum RefreshTarget {
         name: String,
     },
     /// A person: TMDB's `/search/person` by name, then `/person/{id}`
-    /// (C# `TmdbPersonProvider` + `TmdbPersonImageProvider`).
+    /// (C# `TmdbPersonProvider`), whose id `TmdbPersonImageProvider` then reads.
     Person {
         /// The person's name to search for.
         name: String,
@@ -5144,10 +5120,10 @@ impl LocalProviderManager {
             .map(|culture| culture.two_letter_iso_language_name.to_ascii_lowercase())
     }
 
-    /// The TMDB image providers: a title's poster/backdrop/logo set (by its
-    /// stored/found id, else a title search), a box set's collection artwork,
-    /// a person's profile.
-    #[allow(clippy::too_many_lines)]
+    /// The TMDB image providers: a title's poster/backdrop/logo set, a box
+    /// set's collection artwork, a season's posters, an episode's stills, a
+    /// person's profile. None of them searches: without the id it reads, a
+    /// provider has no images.
     async fn tmdb_images(
         &self,
         source: RemoteImageSource,
@@ -5158,47 +5134,28 @@ impl LocalProviderManager {
             return Vec::new();
         };
         let request_language = self.preferred_metadata_language(entity).await;
-        let name = entity_name(entity);
-        let stored_tmdb_id = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id);
+        let tmdb_id_in = |ids: &[(String, String)]| {
+            provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id)
+        };
+        let stored_tmdb_id = tmdb_id_in(ids);
         match source {
             RemoteImageSource::TmdbTitle(kind) => {
-                // The stored Tmdb id (or an Imdb/Tvdb id via `/find`) pins the
-                // title; without any, best-match the title by name/year.
-                let mut tmdb_id = resolve_tmdb_id(tmdb, kind, ids).await;
-                if tmdb_id.is_none()
-                    && let Some((kind, name, year)) = title_lookup(entity)
-                {
-                    tmdb_id = tmdb
-                        .search(kind, &name, year, None)
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|h| h.tmdb_id);
-                }
+                // `TmdbMovieImageProvider` falls back to the Imdb id through
+                // `/find`; `TmdbSeriesImageProvider` reads the Tmdb id alone.
+                let tmdb_id = match (stored_tmdb_id, provider_id_of_pairs(ids, "Imdb")) {
+                    (None, Some(imdb)) if kind == TmdbKind::Movie => {
+                        tmdb.find_id_by_external_id(kind, "imdb_id", imdb).await
+                    }
+                    (stored, _) => stored,
+                };
                 match tmdb_id {
                     Some(id) => tmdb.all_images(kind, id, Some(&request_language)).await,
                     None => Vec::new(),
                 }
             }
             RemoteImageSource::TmdbBoxSet => {
-                // `TmdbBoxSetImageProvider`: the collection's artwork, by the
-                // box set's Tmdb id or its name.
-                let mut collection_id = stored_tmdb_id;
-                if collection_id.is_none()
-                    && let Some(name) = name
-                {
-                    let language = crate::tmdb::normalize_language(
-                        Some(&self.preferred_metadata_language(entity).await),
-                        Some(&self.preferred_metadata_country_code(entity).await),
-                    );
-                    collection_id = tmdb
-                        .search_collection(name, language.as_deref())
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|h| h.tmdb_id);
-                }
-                let Some(collection_id) = collection_id else {
+                // `TmdbBoxSetImageProvider`: the collection's artwork.
+                let Some(collection_id) = stored_tmdb_id else {
                     return Vec::new();
                 };
                 tmdb.collection_images(collection_id, Some(&request_language))
@@ -5214,18 +5171,11 @@ impl LocalProviderManager {
                 let Some(series) = self.parent_series_of(entity).await else {
                     return Vec::new();
                 };
-                let series_name = series.name.clone().filter(|n| !n.is_empty());
-                let Some(series_name) = series_name else {
-                    return Vec::new();
-                };
-                let series_year = series.production_year.and_then(|y| i32::try_from(y).ok());
                 let stored = match Uuid::parse_str(&series.id) {
                     Ok(id) => self.stored_provider_ids(id).await,
                     Err(_) => Vec::new(),
                 };
-                let Some(series_tmdb_id) =
-                    Self::series_tmdb_id(tmdb, &stored, &series_name, series_year).await
-                else {
+                let Some(series_tmdb_id) = tmdb_id_in(&stored) else {
                     return Vec::new();
                 };
                 let number = |v: Option<i64>| v.and_then(|n| i32::try_from(n).ok());
@@ -5260,29 +5210,16 @@ impl LocalProviderManager {
                 }
             }
             _ => {
-                // `TmdbPersonImageProvider`: the person's profile by Tmdb id,
-                // else the first name-search hit.
+                // `TmdbPersonImageProvider`: the person's profile.
+                let Some(id) = stored_tmdb_id else {
+                    return Vec::new();
+                };
                 let language = crate::tmdb::normalize_language(
                     Some(&request_language),
                     Some(&self.preferred_metadata_country_code(entity).await),
                 );
-                let id = match (stored_tmdb_id, name) {
-                    (Some(id), _) => Some(id),
-                    (None, Some(name)) => tmdb
-                        .search_person(name)
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|person| person.tmdb_id),
-                    (None, None) => None,
-                };
-                match id {
-                    Some(id) => {
-                        tmdb.person_images(id, language.as_deref(), Some(&request_language))
-                            .await
-                    }
-                    None => Vec::new(),
-                }
+                tmdb.person_images(id, language.as_deref(), Some(&request_language))
+                    .await
             }
         }
     }
@@ -5460,32 +5397,6 @@ fn adjust_tmdb_image_language(language: Option<String>, requested: &str) -> Opti
     }
 }
 
-/// The TMDB id an item's external ids pin it to: its own `Tmdb` id, else an
-/// `Imdb` id (or, for series, a `Tvdb` id) resolved through TMDB's `/find` —
-/// the `TmdbMovieProvider`/`TmdbSeriesProvider.GetMetadata` precedence. `None`
-/// when nothing on the item identifies it, so the caller searches by title.
-async fn resolve_tmdb_id(
-    tmdb: &Arc<TmdbClient>,
-    kind: TmdbKind,
-    ids: &[(String, String)],
-) -> Option<i64> {
-    if let Some(id) = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id) {
-        return Some(id);
-    }
-    if let Some(imdb) = provider_id_of_pairs(ids, "Imdb")
-        && let Some(id) = tmdb.find_id_by_external_id(kind, "imdb_id", imdb).await
-    {
-        return Some(id);
-    }
-    if kind == TmdbKind::Series
-        && let Some(tvdb) = provider_id_of_pairs(ids, "Tvdb")
-        && let Some(id) = tmdb.find_id_by_external_id(kind, "tvdb_id", tvdb).await
-    {
-        return Some(id);
-    }
-    None
-}
-
 /// The short (C#-unqualified) kind name of a row, e.g. the stored
 /// `MediaBrowser.Controller.Entities.TV.Episode` → `Episode`.
 fn short_kind(entity: &BaseItemEntity) -> &str {
@@ -5507,20 +5418,6 @@ fn channel_gate(entity: &BaseItemEntity) -> Option<bool> {
 fn answers_for_episode(row: &BaseItemEntity, name: &str) -> bool {
     row.path.as_deref().is_some_and(|path| !path.is_empty())
         || ![fetcher_names::TMDB, fetcher_names::OMDB].contains(&name)
-}
-
-/// The pure `(kind, name, year)` extraction for a movie/series row, shared by
-/// [`LocalProviderManager::get_available_remote_images`] and the refresh-target
-/// resolver.
-fn title_lookup(entity: &BaseItemEntity) -> Option<(TmdbKind, String, Option<i32>)> {
-    let kind = match short_kind(entity) {
-        "Movie" => TmdbKind::Movie,
-        "Series" => TmdbKind::Series,
-        _ => return None,
-    };
-    let name = entity.name.clone().filter(|n| !n.is_empty())?;
-    let year = entity.production_year.and_then(|y| i32::try_from(y).ok());
-    Some((kind, name, year))
 }
 
 /// Classifies what a refresh should fetch for `entity` — the pure half of
@@ -11919,30 +11816,130 @@ mod tests {
         assert!(refresh_target_of(&unnamed, None).is_none());
     }
 
+    /// TheMovieDb's image providers never search (gl-1045): a movie's art is
+    /// asked for by its Tmdb id, else its IMDb id through `/find`, every other
+    /// kind's by the Tmdb id alone, a season's and an episode's being the
+    /// series'. `ids` is what that item has stored (an `own` one is the
+    /// season's or episode's), `asked` every request made.
+    #[rstest::rstest]
+    #[case::movie("Movies.Movie", &[], &[])]
+    #[case::movie_imdb("Movies.Movie", &[("Imdb", "tt1")], &["/find/tt1", "/movie/9/images"])]
+    #[case::movie_imdb_unknown("Movies.Movie", &[("Imdb", "tt2")], &["/find/tt2"])]
+    #[case::movie_tmdb("Movies.Movie", &[("Tmdb", "7"), ("Imdb", "tt1")], &["/movie/7/images"])]
+    #[case::movie_no_usable_tmdb(
+        "Movies.Movie",
+        &[("Tmdb", "nm7"), ("Imdb", "tt1")],
+        &["/find/tt1", "/movie/9/images"]
+    )]
+    #[case::series("TV.Series", &[], &[])]
+    #[case::series_other_ids("TV.Series", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::series_tmdb("TV.Series", &[("Tmdb", "7")], &["/tv/7/images"])]
+    #[case::season("TV.Season", &[], &[])]
+    #[case::season_other_ids("TV.Season", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::season_tmdb("TV.Season", &[("Tmdb", "7")], &["/tv/7/season/1/images"])]
+    #[case::season_own_tmdb("TV.Season", &[("own Tmdb", "8")], &[])]
+    #[case::episode("TV.Episode", &[], &[])]
+    #[case::episode_other_ids("TV.Episode", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::episode_tmdb("TV.Episode", &[("Tmdb", "7")], &["/tv/7/season/1/episode/2/images"])]
+    #[case::episode_own_tmdb("TV.Episode", &[("own Tmdb", "8")], &[])]
+    #[case::box_set("Movies.BoxSet", &[], &[])]
+    #[case::person("Person", &[], &[])]
+    #[case::person_other_ids("Person", &[("Imdb", "nm1")], &[])]
+    #[case::person_tmdb("Person", &[("Tmdb", "7")], &["/person/7"])]
+    #[tokio::test]
+    async fn tmdb_images_are_asked_for_by_id_never_by_name(
+        #[case] kind: &str,
+        #[case] ids: &[(&str, &str)],
+        #[case] asked: &[&str],
+    ) {
+        let hit = r#"{"results":[{"id":5,"name":"A Name","title":"A Name"}]}"#;
+        let art = r#"{"posters":[{"file_path":"/p.jpg"}],"stills":[{"file_path":"/s.jpg"}]}"#;
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/search/", hit.to_owned()),
+            (
+                "/find/tt1",
+                r#"{"movie_results":[{"id":9,"title":"A Name"}]}"#.to_owned(),
+            ),
+            ("/find/tt2", r#"{"movie_results":[]}"#.to_owned()),
+            (
+                "/person/7",
+                r#"{"id":7,"name":"A Name","images":{"profiles":[{"file_path":"/f.jpg"}]}}"#
+                    .to_owned(),
+            ),
+            ("/images", art.to_owned()),
+        ])
+        .await;
+        let (item_id, series_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut item = row(kind, "A Name");
+        item.id = item_id.to_string();
+        item.parent_index_number = Some(1);
+        item.index_number = Some(2);
+        let mut identified = item_id;
+        if matches!(kind, "TV.Season" | "TV.Episode") {
+            item.series_id = Some(series_id.to_string());
+            identified = series_id;
+        }
+        if kind == "TV.Season" {
+            item.index_number = Some(1);
+        }
+        let mut series = row("TV.Series", "A Name");
+        series.id = series_id.to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = Arc::new(FakeItems {
+            rows: HashMap::from([(item_id, item), (series_id, series)]),
+            seen: tx,
+        });
+        let store = Arc::new(RecordingStore::default());
+        for (key, value) in ids {
+            let (id, key) = match key.strip_prefix("own ") {
+                Some(key) => (item_id, key),
+                None => (identified, *key),
+            };
+            let mut stored = store.stored_ids.lock().expect("lock");
+            let stored = stored.entry(id).or_default();
+            stored.push((key.to_owned(), (*value).to_owned()));
+        }
+        let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
+        let mgr = LocalProviderManager::default()
+            .with_remote_images(tmdb, items)
+            .with_image_store(store, std::env::temp_dir());
+
+        let images = mgr
+            .get_available_remote_images(item_id, &RemoteImageQuery::default())
+            .await
+            .expect("images");
+
+        let targets = server.targets();
+        assert_eq!(targets.len(), asked.len(), "{targets:?}");
+        for (target, path) in targets.iter().zip(asked) {
+            assert!(target.contains(path), "{targets:?}");
+        }
+        let art_asked = asked.last().is_some_and(|path| !path.contains("/find/"));
+        assert_eq!(!images.is_empty(), art_asked, "{images:?}");
+    }
+
     #[tokio::test]
     async fn box_set_remote_images_come_from_the_tmdb_collection() {
-        // "Choose Image" on a box set searches TMDB's collections, then lists
-        // that collection's appended candidate lists, without the single default pick.
-        let search = r#"{"results":[{"id":2344,"name":"The Matrix Collection",
-                         "poster_path":"/c.jpg","overview":"Neo."}]}"#;
+        // "Choose Image" on a box set lists its collection's appended
+        // candidate lists, without the single default pick.
         let collection = r#"{"id":2344,"name":"The Matrix Collection","overview":"Neo.",
             "poster_path":"/pick.jpg","backdrop_path":"/back.jpg",
             "images":{"posters":[{"file_path":"/alt.jpg"}],"backdrops":[{"file_path":"/alt-back.jpg"}]}}"#;
-        let server = crate::mock_http::MockServer::start(vec![
-            ("/search/collection", search.to_owned()),
-            ("/collection/", collection.to_owned()),
-        ])
-        .await;
-        let item_id = Uuid::new_v4();
-        let mut boxset = row("Movies.BoxSet", "The Matrix Collection");
-        boxset.id = item_id.to_string();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let items = Arc::new(FakeItems {
-            rows: HashMap::from([(item_id, boxset)]),
-            seen: tx,
-        });
+        let server =
+            crate::mock_http::MockServer::start(vec![("/collection/2344", collection.to_owned())])
+                .await;
         let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
-        let mgr = LocalProviderManager::default().with_remote_images(tmdb, items);
+        let store = Arc::new(RecordingStore::default());
+        let (item_id, mgr) = box_set_manager(
+            row("Movies.BoxSet", "The Matrix Collection"),
+            tmdb,
+            Arc::clone(&store),
+        );
+        store
+            .stored_ids
+            .lock()
+            .expect("lock")
+            .insert(item_id, vec![("Tmdb".to_owned(), "2344".to_owned())]);
 
         let images = mgr
             .get_available_remote_images(item_id, &RemoteImageQuery::default())

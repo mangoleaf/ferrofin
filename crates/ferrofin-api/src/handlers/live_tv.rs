@@ -1794,46 +1794,8 @@ async fn create_timer(
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     JsonBody(timer): JsonBody<TimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let program_id = timer.base.program_id.clone();
-    let id = live_tv(&state)?.create_timer(timer).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::TimerCreated,
-        &id,
-        program_id.as_deref(),
-    )
-    .await;
+    live_tv(&state)?.create_timer(timer).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-/// Pushes a timer lifecycle message (`TimerCreated` / `TimerCancelled` /
-/// `SeriesTimerCreated` / `SeriesTimerCancelled`) to the sessions of the users
-/// holding `EnableLiveTvAccess`, carrying the C# `TimerEventInfo` shape (`Id` +
-/// optional `ProgramId`) — the push Jellyfin's `RecordingNotifier.SendMessage`
-/// sends so clients refresh their recording views. Best-effort: delivery must
-/// not fail the request.
-async fn notify_timer_event(
-    state: &AppState,
-    message_type: ferrofin_model::session::SessionMessageType,
-    timer_id: &str,
-    program_id: Option<&str>,
-) {
-    let mut data = serde_json::json!({ "Id": timer_id });
-    if let Some(program_id) = program_id {
-        data["ProgramId"] = serde_json::Value::String(program_id.to_owned());
-    }
-    if let Err(error) = state
-        .sessions
-        .send_message_to_sessions_with_permission(
-            ferrofin_db::enums::PermissionKind::EnableLiveTvAccess,
-            message_type,
-            &data.to_string(),
-        )
-        .await
-    {
-        // `RecordingNotifier.SendMessage` logs the failure and carries on.
-        tracing::debug!(%error, "live tv: could not push a timer event");
-    }
 }
 
 /// `POST /LiveTv/Timers/{timerId}` — update a recording timer.
@@ -1850,8 +1812,7 @@ async fn update_timer(
 /// `DELETE /LiveTv/Timers/{timerId}` — cancel a recording timer.
 ///
 /// Port of `LiveTvManager.CancelTimer`: an id [`find_timer`] does not find is
-/// a `404`, and `TimerCancelled` goes out only when the cancel changed the
-/// timer's status (`CancelTimerInternal`'s `statusChanging`).
+/// a `404`.
 async fn cancel_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
@@ -1863,17 +1824,9 @@ async fn cancel_timer(
             "Timer with Id {timer_id} not found"
         )));
     };
-    let id = timer.base.id.as_deref().unwrap_or(&timer_id);
-    manager.cancel_timer(id).await?;
-    if timer.status != ferrofin_model::live_tv::RecordingStatus::Cancelled {
-        notify_timer_event(
-            &state,
-            ferrofin_model::session::SessionMessageType::TimerCancelled,
-            id,
-            None,
-        )
-        .await;
-    }
+    manager
+        .cancel_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1958,16 +1911,13 @@ async fn get_series_timers(
     }
 }
 
-/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
-///
 /// Port of `LiveTvManager.GetSeriesTimer`: the first series timer
 /// `GetSeriesTimers` lists whose id equals `timer_id` ignoring case.
-async fn get_series_timer(
-    State(state): State<AppState>,
-    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
-    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
-) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
-    live_tv(&state)?
+async fn find_series_timer(
+    manager: &dyn ferrofin_traits::stubs::LiveTvManager,
+    timer_id: &str,
+) -> Result<Option<SeriesTimerInfoDto>, ApiError> {
+    Ok(manager
         .get_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
         .await?
         .into_iter()
@@ -1976,8 +1926,18 @@ async fn get_series_timer(
                 .base
                 .id
                 .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(&timer_id))
-        })
+                .is_some_and(|id| id.eq_ignore_ascii_case(timer_id))
+        }))
+}
+
+/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
+async fn get_series_timer(
+    State(state): State<AppState>,
+    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
+) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
+    find_series_timer(live_tv(&state)?.as_ref(), &timer_id)
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound("series timer".into()))
 }
@@ -1988,15 +1948,7 @@ async fn create_series_timer(
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     JsonBody(timer): JsonBody<SeriesTimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let program_id = timer.base.program_id.clone();
-    let id = live_tv(&state)?.create_series_timer(timer).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::SeriesTimerCreated,
-        &id,
-        program_id.as_deref(),
-    )
-    .await;
+    live_tv(&state)?.create_series_timer(timer).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -2013,20 +1965,22 @@ async fn update_series_timer(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer.
+/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer (`404` if
+/// absent, as `LiveTvManager.CancelSeriesTimer`).
 async fn cancel_series_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    live_tv(&state)?.cancel_series_timer(&timer_id).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::SeriesTimerCancelled,
-        &timer_id,
-        None,
-    )
-    .await;
+    let manager = live_tv(&state)?;
+    let Some(timer) = find_series_timer(manager.as_ref(), &timer_id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "SeriesTimer with Id {timer_id} not found"
+        )));
+    };
+    manager
+        .cancel_series_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

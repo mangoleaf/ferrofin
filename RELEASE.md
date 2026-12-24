@@ -341,7 +341,7 @@ existing rc tag.
 
 For template/values fixes with no app change:
 
-1. `helm lint charts/ferrofin` and render-test with a real values file.
+1. `helm lint charts/ferrofin`, `bats charts/tests` and render-test with a real values file.
 2. Run the workflow with `force_version = chart-vA.B.C`. CI publishes the chart only, at
    version `A.B.C`, leaving the app version untouched.
 

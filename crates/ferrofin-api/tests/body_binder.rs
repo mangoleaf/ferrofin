@@ -46,7 +46,7 @@ fn state() -> AppState {
 async fn post(
     uri: &str,
     content_type: Option<&str>,
-    body: &'static str,
+    body: impl Into<Body>,
 ) -> (StatusCode, String, String) {
     post_to(state(), uri, content_type, body).await
 }
@@ -56,14 +56,14 @@ async fn post_to(
     state: AppState,
     uri: &str,
     content_type: Option<&str>,
-    body: &'static str,
+    body: impl Into<Body>,
 ) -> (StatusCode, String, String) {
     let mut request = Request::builder().method("POST").uri(uri);
     if let Some(ct) = content_type {
         request = request.header(header::CONTENT_TYPE, ct);
     }
     let response = create_router(state)
-        .oneshot(request.body(Body::from(body)).unwrap())
+        .oneshot(request.body(body.into()).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -80,8 +80,8 @@ async fn post_to(
 }
 
 /// gl-24: a body past what a route reads (axum's 2 MiB default on every route
-/// that is no upload) is a `413`, not a `400` whose `errors` claim the body is
-/// required.
+/// that is no upload, less on an anonymous one) is a `413`, not a `400` whose
+/// `errors` claim the body is required.
 #[tokio::test]
 async fn a_body_past_the_routes_limit_is_413_not_a_missing_body() {
     for uri in ROUTES {
@@ -104,6 +104,56 @@ async fn a_body_past_the_routes_limit_is_413_not_a_missing_body() {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains(" field is required."), "{uri}: {text}");
     }
+}
+
+/// gl-1488: Ferrofin reads at most 64 KiB on the sign-in, password and setup
+/// routes, so a caller who has not signed in cannot make it hold and parse
+/// 2 MiB. The blanks after the object are JSON's own, so only the size differs.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_anonymous_json_route_reads_at_most_64_kib(
+    #[values(
+        "/Users/AuthenticateByName",
+        "/Users/AuthenticateWithQuickConnect",
+        "/Users/ForgotPassword",
+        "/Users/ForgotPassword/Pin",
+        "/Startup/Configuration",
+        "/Startup/RemoteAccess",
+        "/Startup/User"
+    )]
+    uri: &str,
+) {
+    const LIMIT: usize = 64 * 1024;
+    let post_blank = |len: usize| {
+        let body = format!("{{}}{}", " ".repeat(len - "{}".len()));
+        post(uri, Some("application/json"), body)
+    };
+    let (status, _, payload) = post_blank(LIMIT + 1).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{payload}");
+    let (status, _, payload) = post_blank(LIMIT).await;
+    assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE, "{payload}");
+}
+
+/// gl-1488: a body of more than 262,144 JSON values is a `400`. The values sit
+/// in a member the DTO ignores, so nothing but the budget can refuse them. The
+/// longest list a client sends, the Guids that fill a 2 MiB body, still binds.
+#[tokio::test]
+async fn a_body_of_too_many_values_is_a_validation_problem() {
+    let programs = |member: &str, value: &str, count: usize| {
+        let values = vec![value; count].join(",");
+        post(
+            "/LiveTv/Programs",
+            Some("application/json"),
+            format!(r#"{{"{member}":[{values}]}}"#),
+        )
+    };
+    let (status, _, payload) = programs("Unknown", "0", 300_000).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    assert!(payload.contains(r#""errors":{"$":["#), "{payload}");
+
+    let guid = r#""11111111-1111-1111-1111-111111111111""#;
+    let (status, _, payload) = programs("ChannelIds", guid, 53_000).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
 }
 
 /// The three routes the matrix runs over, one per controller. `/LiveTv/Programs`

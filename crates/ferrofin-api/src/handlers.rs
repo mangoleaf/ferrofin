@@ -1091,7 +1091,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// starts, which the operations that queue a library scan, a guide refresh or
 /// a task run share. `query-binding` is how a query string binds and the 400
 /// one that does not bind answers, which every operation with a query
-/// parameter shares.
+/// parameter shares. `body-limits` is how large, how deep and of how many
+/// values a request body may be, and what one past a limit answers, which
+/// every operation with a body shares.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1128,6 +1130,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "sync-play-groups",
     "task-queue",
     "query-binding",
+    "body-limits",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1155,6 +1158,42 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "body-limits",
+        upstream_file: "Jellyfin.Server/Extensions/WebHostBuilderExtensions.cs",
+        upstream_method: "ConfigureWebHostBuilder",
+        ferrofin: "How large a request body may be, how deep and of how many values a JSON one \
+                   may be, and what one past a limit answers. extract.rs upload_body_limit, \
+                   anonymous_body_limit and axum's 2 MiB default elsewhere, read_required, \
+                   read_optional and unreadable_body (ConfigureWebHostBuilder and \
+                   SetupJellyfinWebServer set no Limits, so Kestrel's MaxRequestBodySize of \
+                   30,000,000 bytes holds; the only [RequestSizeLimit] is \
+                   ClientLogController's); extract/doc.rs max_depth and MAX_BODY_NODES, \
+                   with extract.rs bind_document for UpdateNamedConfiguration's [FromBody] \
+                   JsonDocument (AddJellyfinApi's AddJsonOptions sets no MaxDepth, so MVC's 32 \
+                   holds, and the binder answers a deeper body, that JsonDocument too, with its \
+                   400). Compared at the pinned v12.4 tag, and live against Jellyfin 12.4 with \
+                   bodies of 64 KiB and 3 MiB, of 300,000 values and of 31 to 65 levels on \
+                   POST /Startup/Configuration, /Users/AuthenticateByName, \
+                   /Library/Media/Updated and /System/Configuration/metadata.",
+        date: "2026-12-23",
+        divergences: &[
+            "A JSON body of more than 262,144 values is a 400 (MAX_BODY_NODES). Upstream binds \
+             from the stream, builds no tree and has no such limit. Owner decision (gl-1488, \
+             2026-12-23).",
+            "Seven JSON routes that serve a caller who has not signed in (AuthenticateByName, \
+             AuthenticateWithQuickConnect, ForgotPassword and ForgotPassword/Pin under /Users; \
+             Configuration, RemoteAccess and User under /Startup) read at most 64 KiB \
+             (MAX_ANONYMOUS_BODY_BYTES), where upstream reads 30,000,000 bytes. Owner decision \
+             (gl-1488, 2026-12-23).",
+            "Every other Jellyfin route but the uploads, the plugin configuration save and \
+             /ClientLog/Document (1,000,000 bytes on both sides) reads at most 2 MiB, axum's \
+             default, where upstream reads 30,000,000 bytes (gl-24).",
+            "A body past its route's size limit is a 413; upstream's ExceptionMiddleware maps no \
+             BadHttpRequestException, so Kestrel's \"request body too large\" reaches the client \
+             as a plain-text 500. Jellyfin bug not ported.",
+        ],
+    },
     VerifiedSubsystem {
         key: "query-binding",
         upstream_file: "Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs",
@@ -1465,14 +1504,25 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              refused lineup or day, and a null, as no airings and deletes the stored ones. A \
              day Schedules Direct will never have (7020, 7030, 2200, 2201) has no airings and \
              fails nothing. Follows jellyfin/jellyfin#18048, merged after v12.4 and in no \
-             release yet, without its md5 request (which is where it learns of such a day) \
-             and schedule cache: one queued day or programme fails the \
-             station for that refresh, where upstream serves the cached copy and refreshes \
-             the other days. A null lineup fails the provider here only: #18048 still reads \
-             it as no channels. A schedules reply that leaves a requested day out without a \
-             code is read as no airings on that day, as v12.4 does; #18048 fails the station \
-             or serves the cached copy. Re-check against the release that ships it. Fix path \
-             for the cache: gl-2137.",
+             release yet. A null lineup fails the provider here only: #18048 still reads \
+             it as no channels. #18048 learns of a day it will never have only from the md5 \
+             reply; one that only the schedules reply names has no airings here, where #18048 \
+             serves the cached copy or, without one, fails the station. Re-check against the \
+             release that ships it.",
+            "Schedules Direct is asked what changed before anything is downloaded, as \
+             jellyfin/jellyfin#18048 does, merged after v12.4 and in no release yet: a day \
+             whose /schedules/md5 hash is the cached one is read from the cache, a day it will \
+             never have is not asked for, a day it is still building (7100) is not asked for \
+             before its retryTime, the cached copy stands in for a day or programme it did not \
+             send (without one the station keeps its stored airings), programmes are asked for \
+             5,000 at a time, artwork only for airings that end within two days, and a lineup \
+             only when /status gives it another modified date (or the last one was empty, which \
+             #18048 caches). v12.4 downloads the lineup, every day and every programme at every \
+             refresh. Ferrofin caches a station in one \
+             gzipped file, without the cast and crew the guide does not read, where #18048 \
+             writes one JSON file per day; and takes the token of an image URL after the \
+             artwork request, where #18048 keeps one that request may have replaced. Re-check \
+             against the release that ships it.",
             "Schedules Direct is left alone as jellyfin/jellyfin#18048 leaves it, merged after \
              v12.4 and in no release yet: /status is asked before any guide data, at most \
              every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
@@ -1613,8 +1663,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A file being recorded is never selected; upstream's pass over the series \
              folder selects any library item past the limit, so another capture of the \
              series still running can be one. The library's delete of a non-episode \
-             video that is not in a mixed folder still removes that folder, capture included, \
-             as upstream's Video.GetDeletePaths does.",
+             video that is not in a mixed folder leaves that folder, and takes the video's own \
+             file and sidecars, while a capture is written in or below it; upstream's \
+             Video.GetDeletePaths removes the folder, capture included. Accepted divergence \
+             (owner decision 2026-12-23, gl-1693).",
             "Where the library refuses a delete (a protected folder, or a library this \
              version has not fully scanned yet), the recording and its timer stay and the \
              error is logged; upstream's DeleteItem has no such refusal.",
@@ -2092,9 +2144,16 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    envelope serializes each frame's DTOs directly, in declaration order, as \
                    WebSocketConnection.SendAsync's SerializeToUtf8Bytes does (property order \
                    compared with MediaBrowser.Model/Dto/SessionInfoDto.cs, \
-                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs)",
+                   Session/PlayerStateInfo.cs and Tasks/TaskInfo.cs); the size of an inbound \
+                   message (websocket_upgrade), compared on 2026-12-23 (gl-1489) with \
+                   WebSocketConnection.ReceiveAsync, and live against Jellyfin 12.4",
         date: "2026-11-05",
         divergences: &[
+            "An inbound message over 1 MiB (MAX_MESSAGE_BYTES) closes the socket: owner decision \
+             (gl-1489, 2026-12-23). Upstream sets no limit, but never answers a message of \
+             64 KiB or more, nor anything after it on that socket: ReceiveAsync flushes it into \
+             a Pipe that pauses at 64 KiB and is read only at the end of the message. Jellyfin \
+             bug not ported.",
             "Events already queued for a socket are drained and answered with one Sessions or \
              ActivityLogEntry frame, where upstream sends one per forced event: a burst yields \
              fewer frames with the same final state.",
@@ -2187,7 +2246,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    redirect; destination.rs ImageDestinations), provider_manager.rs \
                    cached_remote_image, and the scan's downloads of a credited person's \
                    profile photo (the credit's URL from TheMovieDb, TheTVDB, or an NFO \
-                   actor's <thumb> through library_scan.rs person_to_entity) and a studio's \
+                   actor's <thumb> through library_scan.rs person_to_entity; a local file an \
+                   NFO actor's <thumb> names is stored where it is, enrich_people) and a studio's \
                    thumb (ferrofin-core library_scan.rs \
                    download_image and studio_thumb, named from the resolved type through \
                    tmdb.rs TmdbClient::download and studios.rs StudiosClient::download; \
@@ -2195,14 +2255,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    image_save.rs ImageFileSaver through finish_artwork, which puts a person's \
                    or a studio's new art beside its own folder while that is in the server's \
                    own directories, and otherwise follows the library's opt-in; rows stored \
-                   before keep their art-folder files), and the scan's save of the artwork an \
-                   NFO names by URL, an item's <thumb> and <fanart><thumb> \
-                   (library_scan.rs fetch_local_nfo's LocalNfo.remote_images, saved by \
-                   save_nfo_images in collect_artwork before the image providers run, for each \
+                   before keep their art-folder files), and the artwork an \
+                   NFO names, an item's <thumb> and <fanart><thumb>, an album's and an \
+                   artist's included (library_scan.rs fetch_local_nfo's LocalNfo.artwork, taken \
+                   in collect_artwork before the image providers run): by URL, saved by \
+                   save_nfo_images for each \
                    type the item has no image of, whatever the library's image fetchers and \
-                   per-type limits, as upstream; downloaded through tmdb.rs \
+                   per-type limits, as upstream (downloaded through tmdb.rs \
                    TmdbClient::download, written by artwork.rs write_acquired_image and \
-                   published by finish_artwork's image saver), \
+                   published by finish_artwork's image saver; music.rs music_images leaves the \
+                   types saved for an album or an artist alone); and by local file, artwork.rs \
+                   merge_nfo_files (MergeImages, over local_images/merge.rs \
+                   merge_local_images), kept on later scans by keep_stored_images while the \
+                   file is there (ValidateImages), \
                    and where every image the server keeps is saved: the item's \
                    GetInternalMetadataPath, {metadata}/library/{idN[..2]}/{idN}, under \
                    GetStandardSavePath's name for a save that is not local (ferrofin-db \
@@ -2228,7 +2293,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
                    0x0 when the size cannot be read, an empty blurhash when it cannot be \
                    computed), dating it by its file and dropping one whose file is gone, \
-                   compared with \
+                   and what a symbolic link counts as where the local image providers list a \
+                   folder (ferrofin-providers local_images/directory_service.rs \
+                   FsDirectoryService, for a library's own folder and media locations and a \
+                   season without a folder; ferrofin-core directory_cache.rs DirectoryCache, \
+                   for every item a scan walks; both over ferrofin-util file_helper.rs \
+                   link_target): its target, a directory or a file of the target's length, \
+                   and one that dangles a file that does not exist, compared with \
+                   Emby.Server.Implementations/IO/ManagedFileSystem.cs \
+                   (GetFileSystemMetadata), \
+                   MediaBrowser.LocalMetadata/Images/LocalImageProvider.cs (GetImage, \
+                   PopulateBackdropsFromExtraFanart), \
+                   MediaBrowser.LocalMetadata/Images/EpisodeLocalImageProvider.cs \
+                   (GetImageFilesFromFolder), \
                    MediaBrowser.Providers/Manager/ProviderManager.cs (SaveImage), \
                    MediaBrowser.Providers/Manager/ItemImageProvider.cs (EnableImageStub, \
                    SaveImageStub: a Person and a Studio are IItemByName, so their remote \
@@ -2251,7 +2328,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (UpdateToRepositoryAsync), Jellyfin.Api/Controllers/ItemUpdateController.cs \
                    (UpdateItem and its cascades' UpdateToRepositoryAsync(MetadataEdit)) and \
                    src/Jellyfin.Drawing/ImageProcessor.cs (GetImageBlurHash)",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A remote image row is not downloaded into a local file when its item is saved \
              (UpdateImagesAsync's ConvertImageToLocal): it stays a URL, downloaded when it is \
@@ -2321,18 +2398,43 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              Primary, which ConvertImageToLocal removes after a 404, a 403 or a non-image, so \
              the next crediting save asks again, and keeps after any other HTTP or I/O \
              failure, so no later credit asks.",
-            "An NFO actor's <thumb> that names a local file (the path an NFO saver writes, \
-             Kodi's .actors folder) is not the credit's photo: person_to_entity keeps only an \
-             http(s) URL, so a remote provider's photo URL for the same credit fills it \
-             (merge_people) and is downloaded, and with none the person gets no photo. \
-             Upstream's MergePeople keeps the path over the remote URL and \
-             SavePeopleMetadataAsync stores it as the Primary's path. Fix path: gl-1818, \
-             which first needs the owner's decision on which files an NFO may name.",
-            "An item's NFO <thumb> that names a local file is not read, where FetchThumbNode \
-             resolves any existing file (IDirectoryService.GetFile) and RefreshWithProviders \
-             sets it with MergeImages; an album's or an artist's NFO artwork URLs are not \
-             saved, where the same loop saves every kind's. Fix path for both: gl-1818; the \
-             local file first needs the owner's decision on which files an NFO may name.",
+            "An NFO names as artwork only an existing file whose extension is in \
+             BaseItem.SupportedImageExtensions, and for a symbolic link the file it ends at too \
+             (owner decision 2026-12-23, gl-1818): local_images/directory_service.rs \
+             nfo_image_file, asked where the parser resolves an item's <thumb>, by \
+             person_to_entity for an actor's, and by enrich_people again before a person's \
+             Primary is stored. Upstream's FetchThumbNode takes any existing file and \
+             SavePeopleMetadataAsync any text, and GET /Items/{itemId}/Images/{imageType}, which \
+             asks for no sign-in, then serves it. A path refused for an actor leaves the credit to \
+             a remote provider's photo URL (merge_people), where upstream's MergePeople keeps the \
+             path.",
+            "A save beside the item, and \"Replace all metadata\" with \"Replace existing images\", \
+             delete the image they replace only in the item's own metadata folder or where its art \
+             is saved or found beside it (image_save.rs deletable, BesideArt and policy.rs \
+             in_art_folder; for a library its own folder, not its media locations, where one of \
+             its images can be found too), so a file an NFO named elsewhere stays, and so does \
+             one in an extrafanart, extrathumbs or metadata folder that is a symbolic link \
+             (gl-1828): its files are elsewhere on the disk. A backdrop saved into a linked \
+             extrafanart takes the next name free there, and its copy in a linked extrathumbs \
+             is not written over a file. For an item whose art is saved beside it, upstream's \
+             SaveImage and RemoveImages delete the replaced image wherever it is, and SaveImage \
+             writes over a file of the name it chose.",
+            "A symbolic link back to a directory on its own path is not followed (gl-1828, \
+             file_helper.rs link_target): GetFileSystemMetadata has no such guard, and a v12.4 \
+             scan of a folder with one had not ended after three minutes. Jellyfin bug not \
+             ported.",
+            "A dangling symbolic link named as an episode's image is passed over (gl-1828, \
+             episode_image_provider.rs), as every other item's is. EpisodeLocalImageProvider \
+             checks neither Exists nor Length, so v12.4 stores it as the Primary and answers its \
+             image route with 404. Jellyfin bug not ported.",
+            "A person's photo outside the metadata directory whose file is gone (an NFO named it) is \
+             dropped by the next refresh of an item that credits them with another photo, before \
+             that one is fetched (library_scan.rs people_with_primary). SavePeopleMetadataAsync \
+             sees the row and leaves it broken until the person's own refresh validates their \
+             images, which also drops it here when no credit has another photo.",
+            "The artwork an artist.nfo names is not saved for an artist known only by name, whose \
+             NFO music.rs music_fold_start reads for its metadata alone, and only when a remote \
+             provider runs. Fix path: gl-2264.",
             "Under \"Replace existing images\", an NFO's fanart saved as a Backdrop is kept and \
              the item's earlier downloaded backdrops are replaced, as for any replaced type, \
              while the image providers only fill the backdrops the limit has left. Upstream \
@@ -3585,6 +3687,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              a full metadata refresh keeps a downloaded Primary where upstream keeps the \
              copy, and Replace all images keeps the copy where upstream keeps the \
              download. Fix path: gl-1909.",
+            "A child whose Primary names a file that is gone is no source for the copy, where \
+             CreateSingleImage's File.Copy throws and the provider fails again on every refresh \
+             (gl-1818). Neither draws an image.",
         ],
     },
     VerifiedSubsystem {
@@ -3614,10 +3719,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              size and time alone, and once a sidecar is added or removed serves the track \
              that had the index before (gl-2143); it deletes the outputs only of a run it \
              killed. Re-check against the release that ships it.",
-            "When ffmpeg writes nothing for one track of a run (one without a cue), the \
-             others are recorded and served; upstream throws and records none, so v12.4 \
-             extracts them again on every request and PR 18577 answers them 404. A Jellyfin \
-             bug, deliberately not ported.",
+            "When ffmpeg writes nothing for one track of a run (one without a cue), or \
+             leaves its file out, the others are recorded and served; upstream throws and \
+             records none, so v12.4 extracts them again on every request and PR 18577 answers \
+             them 404. A Jellyfin bug, deliberately not ported.",
             "A request for a track whose cache is current checks that track alone. Upstream \
              first goes through every track of the file, and extracts the ones that are not \
              current before it answers.",
@@ -4522,10 +4627,11 @@ const REMOTE_IMAGE_PROVIDERS_DIVERGENCES: &[&str] = remote_image_provider_diverg
 /// What `GET /Items/{itemId}/RemoteImages` does unlike upstream: which
 /// providers are offered, then the providers' candidates.
 const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
-    "TheMovieDb's image providers look an item with no id up by its name (and a series by an \
-     IMDb or TVDB id through /find), and a season's or an episode's need the series' name, \
-     where upstream's ask only by the Tmdb id (a movie also by its IMDb id through /find) and \
-     return nothing without it. Fix path: gl-1045.",
+    "TheMovieDb's image providers read a Tmdb id with a sign or surrounding whitespace, one of \
+     0 or less and one past the 32-bit range as an id; v12.4's TryParseTmdbId takes digits \
+     only, within an int and above 0. Anything else is no id there, so a movie goes on to its \
+     Imdb id and the other providers offer nothing. A padded Imdb id is trimmed before \
+     TMDb's /find, where v12.4 sends it as typed. Fix path: gl-1774.",
     "TheMovieDb's candidates still pass through 10.11's AdjustImageLanguage after \
      GetImageLanguage, so under a preferred language that is neither two letters nor two \
      parts (fil, zh-Hans-CN, set through the API) an image whose code is the tag's first two \
@@ -4668,7 +4774,8 @@ macro_rules! item_delete_tail {
          the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
          delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
-         delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
+         delete_paths (GetDeletePaths with Video's and Episode's overrides; recording_beside \
+         spares LiveTvManager::paths_being_recorded) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
          500 with every row kept), the extracted data (DeleteExternalItemFiles), the rows with \
          everything under the item, then ItemRemoved through library_changed_notifier.rs \
@@ -4705,6 +4812,13 @@ const ITEM_DELETE_UNSCANNED_DIVERGENCE: &str = "A delete of an item with a file 
      Upstream has no such state and deletes. A safeguard kept so a row an older Ferrofin stored \
      (1.3.x's album at a music library's root) cannot take the library's folder with it \
      (docs/UPGRADING.md).";
+/// A recording in progress is not deleted with the video beside it.
+const ITEM_DELETE_RECORDING_DIVERGENCE: &str = "While Live TV records in or below the folder of a \
+     video not counted as in a mixed folder, deleting that video (Keep up to's delete included) takes \
+     its own file and the sidecars named after it; its other files stay. Upstream removes the \
+     whole folder, the recording in progress with it. Accepted divergence (owner decision \
+     2026-12-23, gl-1693). Deleting a series or a season still takes everything in it, as \
+     upstream.";
 /// The kind backstop for structural items, which only an API key reaches.
 const ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE: &str = "An API key's delete of the user root, the \
      aggregate root, a library's collection folder, a view or the playlists folder answers 401 \
@@ -5446,8 +5560,11 @@ pub const VERIFIED: &[Verified] = &[
                (SessionManager.OnPlaybackStopped: the negative-position refusal after releasing the \
                live stream, the reported NowPlayingQueue and PlaylistItemId, RemoveNowPlayingItem's \
                PlayState reset and ClearTranscodingInfo, save_stopped_play_state per session user \
-               unless the playback failed, close_live_stream_if_needed, the log line and the \
-               PlaybackStopped event's MediaInfo named from info.Item (PlaybackSession::stopped_item): \
+               unless the playback failed, close_live_stream_if_needed \
+               (CloseLiveStreamIfNeededAsync, whose close is media_source_manager.rs \
+               close_live_stream: MediaSourceManager.CloseLiveStream, nothing for an id with no \
+               open stream), the log line and the PlaybackStopped event's MediaInfo named from \
+               info.Item (PlaybackSession::stopped_item): \
                the stop's own Item as sent (reported_media_info), else the now-playing item when \
                the stop names it (info.Item = current), else the row the stop read \
                (playback_media_info), none once \
@@ -5764,6 +5881,11 @@ pub const VERIFIED: &[Verified] = &[
                CapabilitiesChanged raised, saved for its device)",
         date: "2026-12-21",
         divergences: &[
+            "A body past 256 KiB (session.rs MAX_CAPABILITIES_BODY_BYTES) is a 413 and changes \
+             nothing; upstream reads and keeps one up to Kestrel's 30,000,000 bytes, and past \
+             that answers its plain-text 500. The capabilities are kept per session and, for \
+             good, per device; jellyfin-web's are about 14 KB. Owner decision (gl-1491, \
+             2026-12-23).",
             "The 400 (a body that does not bind), 403 and 404 bodies are Ferrofin's error shape, \
              not upstream's. Fix path: gl-666.",
         ],
@@ -6238,6 +6360,7 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-11-05",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
+            CLIENT_STRINGS_CUT,
             "User reads the database (the user's permissions, preferences, access schedules \
          and profile image) where upstream's GetUserDto reads the user it holds in memory, \
          so a read error there answers 500 with nothing minted; upstream cannot fail at that \
@@ -6279,7 +6402,7 @@ pub const VERIFIED: &[Verified] = &[
          refusal skips it, so those attempts never reach the Alerts feed. Jellyfin bug not \
          ported; whether to keep it is an owner decision, gl-1981.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6302,7 +6425,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (unknown or expired secret) body is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6333,7 +6456,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 500 body (a PIN file that cannot be written) is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6370,7 +6493,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (no provider redeemed the PIN) and 500 bodies are Ferrofin's error shape, \
          not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6390,6 +6513,7 @@ pub const VERIFIED: &[Verified] = &[
          poll then gets 404 as an expired one does; authorized requests are exempt. \
          Upstream has no cap, so the anonymous endpoint can grow the map toward the whole \
          code space.",
+            CLIENT_STRINGS_CUT,
             "The 400 (a missing DeviceId, Device, Client or Version) and 401 (Quick Connect \
          disabled) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -6837,6 +6961,10 @@ pub const VERIFIED: &[Verified] = &[
          offline service) the answer is an error, a 500 when it is offline and a 401 that \
          says why otherwise. #18048 answers a 401 for the rest of the offline hour, and v12.4 \
          lists no provider channels.",
+            "Ahead of the pin (gl-2137), from jellyfin/jellyfin#18048, in no release yet: the \
+         stations of a Schedules Direct lineup come from the cache until /status, read at most \
+         every 10 minutes, gives the lineup another modified date. v12.4 downloads it for every \
+         request.",
             "An XMLTV guide declaring an encoding name the WHATWG labels know but .NET's \
          encoding table does not is decoded, where upstream's XmlReader refuses it and the \
          options answer 500. Fix path: gl-939.",
@@ -7247,7 +7375,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 500 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &["task-queue"],
+        refs: &["task-queue", "body-limits"],
     },
     Verified {
         method: "post",
@@ -7349,12 +7477,12 @@ pub const VERIFIED: &[Verified] = &[
                (LiveTvManager.CancelTimer's GetTimer: none is a 404) → ferrofin-livetv \
                manager.rs cancel_timer → cancel_timer_internal (DefaultLiveTvService.\
                CancelTimerAsync → CancelTimerInternal(id, false, true): Cancelled and manual, \
-               deleted without a SeriesTimerId, else kept; disarm_timer and cancel_recording for \
-               RecordingsManager.CancelRecording) → notify_timer_event TimerCancelled only when \
-               the status was not already Cancelled (statusChanging), to the sessions of the \
-               users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: ferrofin-core \
-               session_manager.rs send_message_to_sessions_with_permission)",
-        date: "2026-11-14",
+               deleted without a SeriesTimerId, else kept; raise_timer_event TimerCancelled only \
+               when the status was not already Cancelled (statusChanging); disarm_timer and \
+               cancel_recording for RecordingsManager.CancelRecording) → relay_timer_events, to \
+               the sessions of the users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: \
+               ferrofin-core session_manager.rs send_message_to_sessions_with_permission)",
+        date: "2026-12-24",
         divergences: &[
             "TimerCancelled carries the timer's own Id, as Ferrofin's TimerCreated does. \
          Upstream's default service relays its external id for both \
@@ -7468,8 +7596,9 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
         upstream_method: "GetSeriesTimer",
         ferrofin: "handlers/live_tv.rs get_series_timer (RequiredRouteString: a blank timerId \
-               is a 400; LiveTvManager.GetSeriesTimer: GetSeriesTimers with a default query, \
-               then the first whose Id equals timerId ignoring case; none is a 404) → \
+               is a 400; find_series_timer, LiveTvManager.GetSeriesTimer: GetSeriesTimers \
+               with a default query, then the first whose Id equals timerId ignoring case; \
+               none is a 404) → \
                ferrofin-livetv manager.rs get_series_timers (as GET /LiveTv/SeriesTimers: \
                series_timer_rows, build_series_timer_dto with ProgramId derived from the \
                stored listing id (as stored without one), and fill_images)",
@@ -10335,13 +10464,15 @@ pub const VERIFIED: &[Verified] = &[
                images_from, each provider's GetImages: tmdb_images through tmdb.rs \
                all_images, season_images, episode_images, collection_images and \
                person_images (TmdbMovieImageProvider, Order 0, a Tmdb id else an Imdb id \
-               through /find; TmdbSeriesImageProvider, 2; TmdbSeasonImageProvider and \
+               through /find; TmdbSeriesImageProvider, 2, a Tmdb id alone; \
+               TmdbSeasonImageProvider and \
                TmdbEpisodeImageProvider, 1, by the series' Tmdb id and the season and \
                episode numbers, an episode with no season number in season 1, an episode's \
                numbers mapped through the series' episode group of its DisplayOrder, asked \
                with no language as GetEpisodeAsync asks it, tmdb.rs episode_group (the \
                metadata-providers row), a failed group request offering nothing; \
-               TmdbBoxSetImageProvider and TmdbPersonImageProvider, 0; \
+               TmdbBoxSetImageProvider and TmdbPersonImageProvider, 0, a Tmdb id alone; none \
+               searches by name; \
                ConvertToRemoteImageInfo: the size setting per family, the ThumbnailSizes \
                preview, the dimensions only at the original size, vote average and count, \
                GetImageLanguage with the region added only when it contradicts the request \
@@ -10371,7 +10502,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-11-27",
+        date: "2026-12-23",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
@@ -10532,7 +10663,7 @@ pub const VERIFIED: &[Verified] = &[
          and アキ) compare equal, so the stored name is kept, where .NET's ICU tailoring \
          tells them apart and upstream renames. Fix path: gl-1793.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -11031,6 +11162,42 @@ pub const VERIFIED: &[Verified] = &[
              (a plugin with an update staged answers the running version's here, as upstream \
              prefers the entry with an Instance). Fix path: gl-729.",
             PLUGINS_ERROR_BODIES,
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "delete",
+        path: "/Packages/Installing/{packageId}",
+        upstream_file: "Jellyfin.Api/Controllers/PackageController.cs",
+        upstream_method: "CancelPackageInstallation",
+        ferrofin: concat!(
+            "handlers/plugins.rs cancel_package_installation (",
+            plugins_elevation!(),
+            "; DotnetGuid; 204 whether or not an install runs) → ferrofin-core \
+             plugin_manager.rs cancel_installation (InstallationManager.CancelInstallation: \
+             the first running install of the package in track_installation's list, \
+             _currentInstallations, whether POST /Packages/Installed/{name} or the Update \
+             Plugins task started it) → install_package, which until the artifact has proved \
+             valid stops where it stands (the token PerformPackageInstallation passes to the \
+             download and the checksum), closes the download's connection, stages nothing, \
+             flags no restart, logs the cancel at info and publishes \
+             PluginInstallationCancelled with the InstallationInfo, sent to the \
+             administrators' sessions as PackageInstallationCancelled \
+             (PluginInstallationCancelledNotifier); the cancelled request answers 500, \
+             ExceptionMiddleware's status for the OperationCanceledException, and the Update \
+             Plugins task goes on with its next package (PluginUpdateTask's catch)"
+        ),
+        date: "2026-12-23",
+        divergences: &[
+            "A cancelled install leaves the plugins directory as it was, and a cancel once the \
+             artifact has proved valid does nothing: the staging is one file, renamed into \
+             place. Upstream deletes the version's folder and then extracts into it under the \
+             same token, so a cancel during the extraction leaves part of the plugin's files in \
+             it. Jellyfin bug not ported.",
+            "The 401 (no or bad token) and 403 (not an administrator) bodies, the 400 for a \
+             packageId that is no Guid and the cancelled request's 500 body are Ferrofin's error \
+             shape, where upstream sends an empty 401 and 403, the binder's \
+             ValidationProblemDetails and ExceptionMiddleware's text. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -11648,6 +11815,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
+            ITEM_DELETE_RECORDING_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
@@ -11682,6 +11850,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
+            ITEM_DELETE_RECORDING_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
             ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
@@ -12200,10 +12369,21 @@ const NO_USER_USER_DATA_FILTER_DIVERGENCE: &str = "A user-data filter (`isFavori
      unfiltered (200); upstream's TranslateQuery dereferences the null User for the user-data \
      subqueries and fails (500). Jellyfin bug not ported.";
 
+/// Which live streams the playback reports register the session as a holder of
+/// (owner decision 2026-12-23, gl-1490).
+const LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS: &str = "A LiveStreamId is registered as held by the \
+     session only while the server has that stream open, and a stream's holders are dropped \
+     once it is closed (by the release that closes it, else within a minute); upstream's \
+     UpdateLiveStreamActiveSessionMappings registers any id a report names and keeps it until \
+     a release names it, so one signed-in client can grow _activeLiveStreamSessions until a \
+     restart. The report's answer and the PlayState.LiveStreamId that GET /Sessions shows are \
+     upstream's. Owner decision (gl-1490, 2026-12-23).";
+
 /// The divergences of the two playback-start reports (`POST /Sessions/Playing`,
 /// `POST /PlayingItems/{itemId}`).
 const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
      advance between reports. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
@@ -12213,6 +12393,7 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
 /// The divergences of the two playback-progress reports.
 const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "SessionInfo.StartAutomaticProgress is not re-armed by a report, so no automated progress \
      follows it. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
@@ -12278,9 +12459,22 @@ const NOW_PLAYING_ITEM_BUILT_ON_READ: &str = "A playback report keeps the item i
      item's own fields are those of the row the report read, and its streams, images and \
      chapters are those the first listing finds. Owner decision (gl-1242, 2026-11-04).";
 
+/// How much of the authorization header's client strings is kept (owner
+/// decision 2026-12-23, gl-1491), on the rows of the routes that store or show
+/// them.
+const CLIENT_STRINGS_CUT: &str = "The Authorization header's DeviceId is cut at 1,024 bytes and \
+     its Client, Device and Version at 256 bytes each, on a character boundary, when the header \
+     is parsed (authorization_context.rs AuthorizationParts::set), so the session, the Devices \
+     row and the Quick Connect request hold the cut value; upstream keeps them as sent, up to \
+     Kestrel's 32 KB of headers. No request is refused for it. A Devices row stored with a \
+     longer id keeps it and its token, so until that client signs in again its WebSocket (the \
+     stored id) and its requests (the cut one) are two sessions. Owner decision (gl-1491, \
+     2026-12-23).";
+
 /// The accepted divergences of `GET /Sessions`.
 const SESSIONS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    CLIENT_STRINGS_CUT,
     "A NowPlayingItem whose media source lookup fails is shown without its streams, and one \
      whose build fails is not shown, while the report itself has succeeded and saved the \
      user's progress; the first listing after the next report naming the item builds it \
