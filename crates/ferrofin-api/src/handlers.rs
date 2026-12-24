@@ -1027,6 +1027,8 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// `subtitle-cache` is when the extracted or converted copy of a subtitle
 /// track is served and when it is made again, which the subtitle stream
 /// operations, whose rows do not exist yet, and a burned-in track share.
+/// `subtitle-conversion` is the text those operations send when a subtitle is
+/// asked for in a format other than its own.
 /// `websocket-streams` is
 /// the `/socket` dashboard streams, which no contract operation describes;
 /// `trickplay-extraction` is the ffmpeg run that writes a video's trickplay
@@ -1061,11 +1063,14 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// which of a series timer's recordings a starting capture deletes past its
 /// "Keep up to", and `direct-recording` how the DVR copies an unshared tuner
 /// URL and how that copy's end settles the timer (completed, or failed and
-/// retried), which no HTTP response describes either. `outbound-http` is what
-/// the requests Ferrofin sends where upstream sends them through
-/// `NamedClient.Default` carry (their headers) and which redirects they
-/// follow, which shows only where a response carries what such a request got
-/// back: the remote static stream, and the Live TV source operations' errors.
+/// retried), which no HTTP response describes either. `live-stream-probe` is
+/// what an opened Live TV stream's probe writes onto its media source and how
+/// long it is kept, which the operations that open one share and whose rows do
+/// not exist yet. `outbound-http` is what the requests Ferrofin sends where
+/// upstream sends them through `NamedClient.Default` carry (their headers) and
+/// which redirects they follow, which shows only where a response carries what
+/// such a request got back: the remote static stream, and the Live TV source
+/// operations' errors.
 /// `metadata-refresh` is
 /// which metadata and image providers an item's refresh runs, in which order
 /// and with what lookup, the Identify case first, shared by Identify → Apply,
@@ -1105,6 +1110,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "static-file-ranges",
     "escape-charsets",
     "subtitle-cache",
+    "subtitle-conversion",
     "paging-sort",
     "websocket-streams",
     "scan-failure-isolation",
@@ -1120,6 +1126,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "recording-images",
     "recording-keep-up-to",
     "direct-recording",
+    "live-stream-probe",
     "outbound-http",
     "metadata-refresh",
     "metadata-providers",
@@ -1769,6 +1776,43 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A tuner answering an error status fails the attempt, which retries; upstream never \
              checks the status, records the error body as the programme and settles it \
              Completed. Jellyfin bug not ported.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "live-stream-probe",
+        upstream_file: "Emby.Server.Implementations/Library/LiveStreamHelper.cs",
+        upstream_method: "AddMediaInfoWithProbe",
+        ferrofin: "ferrofin-core media_source_manager.rs add_media_info_with_probe, as \
+                   open_live_stream calls it (OpenLiveStreamInternal: the open token for a cache \
+                   key, the probe delay on): the probe kept in \
+                   {cache}/mediainfo/{md5 of the open token}.json is used without a wait or a \
+                   probe, else the stream is given max(3000 ms, its AnalyzeDurationMs) to fill, \
+                   probed with a 3000 ms analyze duration and the result written to that file -> \
+                   apply_probed_media_info (the first video and the first audio stream, each \
+                   with index -1 and no language, the nine probed members, no default subtitle, \
+                   no runtime for a source that had none, the width's bitrate for a video \
+                   without one, IsAVC cleared, InferTotalBitrate forced) -> add_media_info when \
+                   the probe fails (OpenLiveStreamInternal's catch). Checked live against a stock \
+                   12.4 container on one synthetic M3U tuner: the same file name for the same \
+                   channel, each server reading the other's file, and the tune after a restart \
+                   without the wait on both.",
+        date: "2026-12-24",
+        divergences: &[
+            "The file holds the nine members that are read back (Bitrate, Container, Formats, \
+             MediaStreams, RunTimeTicks, Size, Timestamp, Video3DFormat, VideoType) and defaults \
+             for the rest. Upstream writes the whole MediaInfo, whose Path is the tuner's URL, and \
+             so often the provider's credentials, for a stream that is not shared.",
+            "A file last written more than 30 days ago is not read. Upstream reads it until \
+             \"Clean Cache Directory\", which deletes it at that age, has run.",
+            "A probe that names a container and neither video nor audio is not kept, nor read \
+             from a file, so the next open probes again. Upstream keeps it for the 30 days. \
+             Jellyfin bug not ported.",
+            "The file is replaced whole (a temporary file renamed over it), also one that does \
+             not parse. Upstream writes over it in place without truncating it, so one longer \
+             than the new probe stays unreadable. Jellyfin bug not ported.",
+            "When the file cannot be written, the open keeps what the probe found and logs a \
+             warning. Upstream's write throws, and the open falls back to the tuner's own info. \
+             Jellyfin bug not ported.",
         ],
     },
     VerifiedSubsystem {
@@ -3781,6 +3825,34 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              other reader of the cache does; upstream reads the static ones, whose path of a \
              symlinked file is the link and not its target, so with PR 18577 each switch \
              between a graphical and a text track there extracts the file again.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "subtitle-conversion",
+        upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
+        upstream_method: "ConvertSubtitles",
+        ferrofin: "What a text subtitle asked for in another format is answered with: \
+                   ferrofin-mediaencoding subtitles/encoder.rs convert_subtitles, filter_events \
+                   and Writer, compared with ConvertSubtitles, FilterEvents and TryGetWriter, and \
+                   a WebVTT source asked for as ASS (gl-816), ssa.rs to_text_ass and \
+                   webvtt_to_assa.rs, compared with AdvancedSubStationAlpha.ToText, \
+                   WebVttToAssa.Convert, WebVttHelper.GetStyles and GetSsaStylesFromHeader of \
+                   libse 4.0.12, the version Jellyfin 12.4 pins. The other loaders and writers \
+                   are held to the output of that libse by the byte-for-byte cases of \
+                   subtitle_libse_conversions.rs, not by a comparison of their code.",
+        date: "2026-12-23",
+        divergences: &[
+            "An SSA or ASS script's Comment: events are left out of WebVTT, SubRip, TTML and \
+             JSON, where Jellyfin shows them as subtitle lines. A Jellyfin bug, deliberately \
+             not ported.",
+            "One conversion writes at most 32 Mi UTF-16 units through the class tags of a \
+             WebVTT source, and as many bytes of repeated style fields; past that a cue only \
+             loses its tags and a style is the default one. libse has no limit, so a crafted \
+             file of a few megabytes makes it write gigabytes.",
+            "A WebVTT file asked for as ASS is converted whatever its NOTE says. libse looks \
+             for [V4+ Styles], [V4 Styles] and the two TTML namespaces anywhere in the header \
+             first, and a NOTE holding one leaves the class tags as text. A Jellyfin bug, \
+             deliberately not ported.",
         ],
     },
     VerifiedSubsystem {
