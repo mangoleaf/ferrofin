@@ -4,6 +4,9 @@
 //! `UpdateNowPlayingItem(..., updateLastCheckInTime: true)`), and
 //! `NowPlayingQueueFullItems`, a 10.11 member 12.x dropped, is never sent.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use chrono::Utc;
 use ferrofin_model::session::{ClientCapabilities, PlaybackStartInfo};
 use ferrofin_traits::session::SessionManager;
@@ -97,6 +100,10 @@ async fn liveness_in_reads_and_session_events() {
         .expect("sessions");
     assert!(listed[0].is_active && listed[0].supports_remote_control);
 
+    // A client that reconnected while its old socket closed keeps its session.
+    mgr.close_if_needed(&id).await.expect("kept");
+    assert!(ended.lock().expect("events").is_empty() && bus.is_connected(&id));
+
     assert!(!bus.unregister(&id, token), "that was the last socket");
     mgr.close_if_needed(&id).await.expect("ended");
     {
@@ -123,7 +130,20 @@ async fn liveness_in_reads_and_session_events() {
     .await
     .expect("capabilities");
     bus.register(open.clone(), Box::new(|_| {}));
+    let open_at_event = Arc::new(AtomicBool::new(true));
+    let (seen, socket_bus, id) = (Arc::clone(&open_at_event), Arc::clone(&bus), open.clone());
+    events.subscribe(
+        "SessionEnded",
+        Arc::new(move |_: &str| {
+            seen.store(socket_bus.is_connected(&id), Ordering::SeqCst);
+            crate::event_manager::consumer_done()
+        }),
+    );
     mgr.report_session_ended(&open).await.expect("logged out");
+    assert!(
+        !open_at_event.load(Ordering::SeqCst),
+        "the session's sockets are closed before a consumer can stall the end"
+    );
     let ended = ended.lock().expect("events");
     assert_eq!(ended.len(), 2);
     assert_eq!(ended[1]["IsActive"], true);

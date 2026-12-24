@@ -5321,6 +5321,40 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "post",
+        path: "/Sessions/Logout",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "ReportSessionEnded",
+        ferrofin: "handlers/session.rs report_session_ended (RequireAuth: [Authorize]; the \
+               caller's own token, User.GetToken) → ferrofin-core session_manager.rs logout \
+               (SessionManager.Logout(string): the device holding the token, none for an API \
+               key, whose logout ends nothing) → logout_device (Logout(Device): delete_device, \
+               then report_session_ended for every session whose DeviceId matches ignoring \
+               case, an error logged) → end_session (ReportSessionEnded, OnSessionEnded: the \
+               session leaves the pool, SessionEnded is raised and SessionInfo.DisposeAsync \
+               closes every socket of the session: session_bus.rs disconnect → \
+               handlers/websocket.rs handle_socket, close_ended, WebSocketController.\
+               DisposeAsync and WebSocketConnection.DisposeAsyncCore's NormalClosure, \"System \
+               Shutdown\"; a socket closed so never runs close_if_needed, as Closed is \
+               detached first). The close frame, two sockets on one session and a sign-in \
+               again on the same device compared live with 12.4",
+        date: "2026-12-23",
+        divergences: &[
+            "The session's sockets are closed before the SessionEnded consumers run, where \
+             upstream publishes the event first, so a slow consumer does not keep a revoked \
+             token's socket open. What a consumer sends the ended session (SyncPlay's GroupLeft \
+             to the member that left) is not delivered; upstream's queued SessionEnded handler \
+             races the dispose.",
+            "A socket whose token is signed out while its upgrade is under way is closed; \
+             upstream adds it to a session of the revoked token and serves it. Jellyfin bug \
+             not ported.",
+            MALFORMED_ACTIVITY_TEMPLATE,
+            "The 401 (no or bad token) body is Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
         path: "/Sessions/Playing",
         upstream_file: "Jellyfin.Api/Controllers/PlaystateController.cs",
         upstream_method: "ReportPlaybackStart",
@@ -9579,7 +9613,8 @@ pub const VERIFIED: &[Verified] = &[
                device is the 400 of devices.Any(f => f is null)) → get_devices by DeviceId \
                (GetDevices: DeviceId compared ordinally) → session_manager.rs logout_device for \
                each (SessionManager.Logout(Device): delete_device, then report_session_ended \
-               for every session whose DeviceId matches ignoring case, an error logged)",
+               for every session whose DeviceId matches ignoring case, an error logged; it \
+               closes the session's sockets as the POST /Sessions/Logout row has it)",
         date: "2026-12-23",
         divergences: &[
             "The 400 (a blank or unknown id), 401 (no or bad token) and 403 (not an \
@@ -12185,10 +12220,10 @@ const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \
 /// An activity entry whose template is malformed in the server UI culture
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in
 /// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
-/// entries), the playback stop and the subtitle download. The other writers
-/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
-/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
-/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// entries), the logout (its SessionEnded entry), the playback stop and the
+/// subtitle download. The other writers it reaches (`POST /Users/New`, the
+/// account an LDAP-Auth or Single Sign-On sign-in creates,
+/// `DELETE /Users/{userId}`, the Single Sign-On extension's refusal) have
 /// no `VERIFIED` row yet; it applies to them too.
 const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
      the server's UICulture (Cornish LabelIpAddressValue and \
