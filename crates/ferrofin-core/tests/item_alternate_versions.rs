@@ -23,16 +23,21 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::entities::CollectionTypeOptions;
+use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::EventManager;
 use ferrofin_traits::library::{LibraryManager as _, VirtualFolderManager};
+use ferrofin_traits::options::ItemImageInfo;
 use ferrofin_traits::persistence::{
     ItemPersistenceService as _, ItemRepository, LocalVersionGroup,
 };
 use uuid::Uuid;
+
+mod counting_images;
+use counting_images::CountingImages;
 
 const PRIMARY_PATH: &str = "/movies/Movie/Movie - 4K.mkv";
 const VERSION_PATH: &str = "/movies/Movie/Movie - 1080p.mkv";
@@ -534,14 +539,15 @@ async fn split_keeps_the_local_versions() {
     );
 }
 
-/// A library manager whose saves go through the provider manager, as
-/// `UpdateToRepositoryAsync` does, with each save announced to a
-/// `LibraryChangedNotifier` that the test flushes.
+/// A library manager with the provider manager and image processor the server
+/// gives it, each save announced to a `LibraryChangedNotifier` that the test
+/// flushes.
 struct Announcing {
     library: FerrofinLibraryManager,
     persistence: Arc<FerrofinItemPersistenceService>,
     notifier: Arc<LibraryChangedNotifier>,
     changes: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    images: Arc<CountingImages>,
     _metadata: tempfile::TempDir,
 }
 
@@ -567,6 +573,10 @@ impl Announcing {
             std::time::Duration::from_secs(3600),
         ));
         persistence.set_change_notifier(Arc::clone(&notifier));
+        let images = Arc::new(CountingImages::new(ImageProcessor::new(
+            Arc::new(ImageCrateEncoder::new()),
+            metadata.path().join("cache"),
+        )));
         let library = FerrofinLibraryManager::new(
             Arc::new(FerrofinItemRepository::new(
                 db.clone(),
@@ -578,13 +588,15 @@ impl Announcing {
         )
         .with_providers(Arc::new(
             ferrofin_providers::LocalProviderManager::default()
-                .with_image_store(persistence.clone(), metadata.path().join("metadata")),
+                .with_image_store(persistence.clone(), metadata.path().join("metadata"))
+                .with_image_processor(images.clone()),
         ));
         Self {
             library,
             persistence,
             notifier,
             changes,
+            images,
             _metadata: metadata,
         }
     }
@@ -619,8 +631,58 @@ async fn saved(db: &Database, id: Uuid) -> bool {
     saved != "2000-01-01 00:00:00"
 }
 
-/// `DeleteAlternateSources` saves each version, then the primary, with
-/// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+/// Logs each later save of a `DateLastSaved`, for [`saves`].
+async fn log_saves(db: &Database) {
+    for sql in [
+        r#"CREATE TABLE "Saves" ("Id" TEXT NOT NULL)"#,
+        r#"CREATE TRIGGER "log_saves" AFTER UPDATE OF "DateLastSaved" ON "BaseItems"
+           BEGIN INSERT INTO "Saves" VALUES (new."Id"); END"#,
+    ] {
+        sqlx::query(sql)
+            .execute(db.writer())
+            .await
+            .expect("log saves");
+    }
+}
+
+/// The videos saved since the last call, in order, one entry per save.
+async fn saves(db: &Database) -> Vec<Uuid> {
+    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "Saves" ORDER BY rowid"#)
+        .fetch_all(db.pool())
+        .await
+        .expect("saves");
+    sqlx::query(r#"DELETE FROM "Saves""#)
+        .execute(db.writer())
+        .await
+        .expect("clear");
+    ids.iter()
+        .map(|id| Uuid::parse_str(id).expect("guid"))
+        .collect()
+}
+
+/// Makes every write of `column` in `id`'s row fail, any row's without an
+/// `id`, until [`accept_writes`].
+async fn refuse_writes(db: &Database, column: &str, id: Option<Uuid>) {
+    let when = id.map_or_else(String::new, |id| {
+        format!(r#"WHEN old."Id" = '{}'"#, guid_to_db(id))
+    });
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE TRIGGER "refused" BEFORE UPDATE OF "{column}" ON "BaseItems" {when}
+           BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
+    )))
+    .execute(db.writer())
+    .await
+    .expect("refuse");
+}
+
+async fn accept_writes(db: &Database) {
+    sqlx::query(r#"DROP TRIGGER "refused""#)
+        .execute(db.writer())
+        .await
+        .expect("accept");
+}
+
+/// `DeleteAlternateSources` saves each version, then the primary
 /// (`VideosController.cs:160-171`): each save stamps `DateLastSaved` and is
 /// announced, so open clients are told the versions split (`ItemsUpdated`).
 #[tokio::test]
@@ -658,11 +720,11 @@ async fn split_saves_and_announces_each_version_and_the_primary() {
     }
 }
 
-/// `MergeVersions` saves each video it links, then the primary, with
-/// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+/// `MergeVersions` saves each video it links, then the primary
 /// (`VideosController.cs:224, 249, 254`): each save stamps `DateLastSaved`
 /// and is announced, so open clients are told the videos merged
-/// (`ItemsUpdated`). A video already linked to the primary is saved too.
+/// (`ItemsUpdated`). A merge that finds every video linked already saves them
+/// all again.
 #[tokio::test]
 async fn merge_saves_and_announces_each_video_and_the_primary() {
     let db = test_db().await;
@@ -731,6 +793,340 @@ async fn merging_one_video_named_twice_only_saves_it() {
     assert!(saved(&db, version).await);
     assert!(!saved(&db, primary).await);
     assert!(announcing.updated().await.contains(&key(version)));
+}
+
+/// Merging M, which has a version V, into P, which has a version O: M, V and
+/// P changed, so each is saved and announced once, P after its versions are
+/// in place. Nothing about O changed.
+#[tokio::test]
+async fn a_merge_saves_each_changed_video_once_and_the_primary_last() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (p, o, m, v) = (
+        Uuid::from_u128(0x91),
+        Uuid::from_u128(0x92),
+        Uuid::from_u128(0x93),
+        Uuid::from_u128(0x94),
+    );
+    for id in [p, o, m, v] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    for (version, of) in [(o, p), (v, m)] {
+        announcing
+            .persistence
+            .set_primary_version_id(version, Some(of))
+            .await
+            .expect("earlier merge");
+    }
+    announcing.updated().await;
+    log_saves(&db).await;
+
+    announcing
+        .library
+        .merge_versions(&[m, p])
+        .await
+        .expect("merge");
+
+    for version in [o, m, v] {
+        assert_eq!(version_of(&db, version).await, (Some(p), Some(key(p))));
+    }
+    assert_eq!(saves(&db).await, vec![m, v, p]);
+    let mut updated = announcing.updated().await;
+    updated.sort();
+    assert_eq!(updated, vec![key(p), key(m), key(v)]);
+}
+
+/// A video that joins a merged pair is saved with the primary; the version
+/// linked before is as it was.
+#[tokio::test]
+async fn a_merge_leaves_a_version_linked_before_unsaved() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, linked, joining) = (
+        Uuid::from_u128(0xa1),
+        Uuid::from_u128(0xa2),
+        Uuid::from_u128(0xa3),
+    );
+    for id in [primary, linked, joining] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    announcing
+        .persistence
+        .set_primary_version_id(linked, Some(primary))
+        .await
+        .expect("earlier merge");
+    log_saves(&db).await;
+
+    announcing
+        .library
+        .merge_versions(&[joining, linked, primary])
+        .await
+        .expect("merge");
+
+    assert_eq!(version_of(&db, joining).await.0, Some(primary));
+    assert_eq!(saves(&db).await, vec![joining, primary]);
+}
+
+/// The links come first, so a merge whose saves fail has linked every video;
+/// asked for again, it finds nothing to link and saves them all.
+#[tokio::test]
+async fn a_merge_whose_saves_failed_saves_every_video_when_asked_again() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, a, b) = (
+        Uuid::from_u128(0xb1),
+        Uuid::from_u128(0xb2),
+        Uuid::from_u128(0xb3),
+    );
+    for id in [primary, a, b] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    set_width(&db, primary, 3840).await;
+    announcing.updated().await;
+    log_saves(&db).await;
+    refuse_writes(&db, "DateLastSaved", None).await;
+
+    let merged = announcing.library.merge_versions(&[a, b, primary]).await;
+
+    assert!(merged.is_err(), "{merged:?}");
+    for version in [a, b] {
+        assert_eq!(version_of(&db, version).await.0, Some(primary));
+    }
+    assert_eq!(saves(&db).await, Vec::<Uuid>::new());
+    assert_eq!(announcing.updated().await, Vec::<String>::new());
+
+    accept_writes(&db).await;
+    announcing
+        .library
+        .merge_versions(&[a, b, primary])
+        .await
+        .expect("merge again");
+
+    assert_eq!(saves(&db).await, vec![a, b, primary]);
+    let mut updated = announcing.updated().await;
+    updated.sort();
+    assert_eq!(updated, vec![key(primary), key(a), key(b)]);
+}
+
+/// A version that moved to the primary is not named by the merge, and is
+/// saved all the same when the merge is asked for again.
+#[tokio::test]
+async fn a_moved_version_whose_save_failed_is_saved_when_asked_again() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let [p, o, m, v] = [0xb4, 0xb5, 0xb6, 0xb7].map(Uuid::from_u128);
+    for id in [p, o, m, v] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    for (version, of) in [(o, p), (v, m)] {
+        announcing
+            .persistence
+            .set_primary_version_id(version, Some(of))
+            .await
+            .expect("earlier merge");
+    }
+    log_saves(&db).await;
+    refuse_writes(&db, "DateLastSaved", None).await;
+
+    let merged = announcing.library.merge_versions(&[m, p]).await;
+
+    assert!(merged.is_err(), "{merged:?}");
+    assert_eq!(version_of(&db, v).await.0, Some(p));
+
+    accept_writes(&db).await;
+    announcing
+        .library
+        .merge_versions(&[m, p])
+        .await
+        .expect("merge again");
+
+    let mut saved = saves(&db).await;
+    assert_eq!(saved.pop(), Some(p));
+    assert!(saved.contains(&m) && saved.contains(&v), "{saved:?}");
+}
+
+/// A merge that fails on one video saves what it linked before it, which a
+/// later merge finds linked already and does not save.
+#[tokio::test]
+async fn a_merge_that_fails_part_way_saves_what_it_linked() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, linked, refused) = (
+        Uuid::from_u128(0xc1),
+        Uuid::from_u128(0xc2),
+        Uuid::from_u128(0xc3),
+    );
+    for id in [primary, linked, refused] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    set_width(&db, primary, 3840).await;
+    log_saves(&db).await;
+    refuse_writes(&db, "PrimaryVersionId", Some(refused)).await;
+    let ids = [linked, refused, primary];
+
+    let merged = announcing.library.merge_versions(&ids).await;
+
+    assert!(merged.is_err(), "{merged:?}");
+    assert_eq!(version_of(&db, linked).await.0, Some(primary));
+    assert_eq!(version_of(&db, refused).await.0, None);
+    assert_eq!(saves(&db).await, vec![linked, primary]);
+
+    accept_writes(&db).await;
+    announcing
+        .library
+        .merge_versions(&ids)
+        .await
+        .expect("merge");
+
+    assert_eq!(version_of(&db, refused).await.0, Some(primary));
+    assert_eq!(saves(&db).await, vec![refused, primary]);
+}
+
+/// A split unlinks every version before it saves any, each once and the
+/// primary last. A video with nothing to split is saved, as upstream does.
+#[tokio::test]
+async fn a_split_unlinks_every_version_before_it_saves() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, a, b) = (
+        Uuid::from_u128(0xd1),
+        Uuid::from_u128(0xd2),
+        Uuid::from_u128(0xd3),
+    );
+    for id in [primary, a, b] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    log_saves(&db).await;
+    for refused in [true, false] {
+        for version in [a, b] {
+            announcing
+                .persistence
+                .set_primary_version_id(version, Some(primary))
+                .await
+                .expect("merge");
+        }
+        if refused {
+            refuse_writes(&db, "DateLastSaved", None).await;
+        }
+
+        let split = announcing.library.remove_alternate_sources(primary).await;
+
+        assert_eq!(split.is_err(), refused, "{split:?}");
+        for version in [a, b] {
+            assert_eq!(version_of(&db, version).await.0, None, "{refused}");
+        }
+        if refused {
+            accept_writes(&db).await;
+        }
+    }
+    let mut saved = saves(&db).await;
+    assert_eq!(saved.pop(), Some(primary));
+    saved.sort();
+    assert_eq!(saved, vec![a, b]);
+
+    announcing
+        .library
+        .remove_alternate_sources(a)
+        .await
+        .expect("nothing to split");
+
+    assert_eq!(saves(&db).await, vec![a]);
+}
+
+/// Two requests at once leave what they leave one after the other: no version
+/// of a version when two merges share a video, and no group half split when a
+/// merge meets a split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merges_and_splits_at_once_leave_no_half_made_group() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let db = Database::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("race.db").display()
+    ))
+    .await
+    .expect("connect");
+    db.run_migrations().await.expect("migrations");
+    let library = Arc::new(Announcing::new(&db).library);
+    let ids @ [a, b, c] = [0xf1, 0xf2, 0xf3].map(Uuid::from_u128);
+    for id in ids {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+    }
+    set_width(&db, a, 3840).await;
+    let merge = |ids: Vec<Uuid>| {
+        let library = Arc::clone(&library);
+        tokio::spawn(async move { library.merge_versions(&ids).await })
+    };
+    for round in 0..40 {
+        for id in ids {
+            library.remove_alternate_sources(id).await.expect("split");
+        }
+
+        let (left, right) = tokio::join!(merge(vec![a, b]), merge(vec![b, c]));
+
+        left.expect("task").expect("merge");
+        right.expect("task").expect("merge");
+        for id in ids {
+            if let (Some(of), _) = version_of(&db, id).await {
+                assert_eq!(version_of(&db, of).await.0, None, "round {round}: {id}");
+            }
+        }
+
+        library.merge_versions(&ids).await.expect("merge");
+        let split = {
+            let library = Arc::clone(&library);
+            tokio::spawn(async move { library.remove_alternate_sources(a).await })
+        };
+
+        let (merged, split) = tokio::join!(merge(ids.to_vec()), split);
+
+        merged.expect("task").expect("merge");
+        split.expect("task").expect("split");
+        assert_eq!(
+            version_of(&db, b).await.0,
+            version_of(&db, c).await.0,
+            "round {round}"
+        );
+    }
+}
+
+/// Neither a merge nor a split changes an image, so neither opens one.
+#[tokio::test]
+async fn neither_a_merge_nor_a_split_measures_an_image() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let art = tempfile::tempdir().expect("tmp");
+    let (primary, merged) = (Uuid::from_u128(0xe1), Uuid::from_u128(0xe2));
+    for id in [primary, merged] {
+        movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+        let poster = art.path().join(format!("{id}.png"));
+        image::RgbImage::new(8, 12).save(&poster).expect("poster");
+        announcing
+            .persistence
+            .save_item_images(
+                id,
+                &[ItemImageInfo {
+                    path: poster.to_string_lossy().into_owned(),
+                    image_type: ImageType::Primary,
+                    date_modified: chrono::Utc::now(),
+                    ..ItemImageInfo::default()
+                }],
+            )
+            .await
+            .expect("image row");
+    }
+
+    announcing
+        .library
+        .merge_versions(&[primary, merged])
+        .await
+        .expect("merge");
+    announcing
+        .library
+        .remove_alternate_sources(primary)
+        .await
+        .expect("split");
+
+    assert_eq!(announcing.images.measured(), 0);
 }
 
 /// `GetItemById<Video>(item.PrimaryVersionId.Value)` is null for a version

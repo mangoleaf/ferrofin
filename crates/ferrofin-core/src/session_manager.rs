@@ -770,9 +770,10 @@ impl FerrofinSessionManager {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_owned())
     }
 
-    /// Removes the session from the pool and raises `SessionEnded` (C#
-    /// `ReportSessionEnded`, and the end of `CloseIfNeededAsync` when
-    /// `socket_closed`). An unknown id is a no-op.
+    /// Removes the session from the pool, closes its sockets and raises
+    /// `SessionEnded` (C# `ReportSessionEnded`, and the end of
+    /// `CloseIfNeededAsync` when `socket_closed`; both end in `OnSessionEnded`,
+    /// which disposes the session). An unknown id is a no-op.
     async fn end_session(&self, session_id: &str, socket_closed: bool) {
         let removed = {
             let mut sessions = self.sessions.lock().await;
@@ -783,10 +784,13 @@ impl FerrofinSessionManager {
             key.and_then(|k| sessions.remove(&k))
         };
         if let Some(session) = removed {
-            let _ = self
-                .event_manager
-                .publish("SessionEnded", &self.event_payload(&session, socket_closed))
-                .await;
+            let payload = self.event_payload(&session, socket_closed);
+            // Before the event, whose consumers are awaited: a revoked token's
+            // socket must not stay open for as long as they take.
+            if let Some(bus) = &self.bus {
+                bus.disconnect(session_id);
+            }
+            let _ = self.event_manager.publish("SessionEnded", &payload).await;
             self.raise(SessionEvent::SessionEnded);
         }
     }
@@ -896,7 +900,7 @@ impl FerrofinSessionManager {
             // one awaits its `SessionEnded` consumers: a request or a socket
             // since the snapshot keeps the session. This narrows the race
             // with a returning client to the close itself, which only makes
-            // its next request start the session again.
+            // it reconnect or its next request start the session again.
             let Some(session_id) = self
                 .sessions
                 .lock()
@@ -2352,6 +2356,15 @@ impl SessionManager for FerrofinSessionManager {
             }
             None => Ok(()),
         };
+        // The client reconnected during the release: the session is active again
+        // (C# `CloseIfNeededAsync`'s `IsSessionActive`).
+        if self
+            .bus
+            .as_ref()
+            .is_some_and(|bus| bus.is_connected(session_id))
+        {
+            return released;
+        }
         // Ended whatever the release returned: a session whose socket is gone
         // is not kept for it.
         self.end_session(session_id, true).await;

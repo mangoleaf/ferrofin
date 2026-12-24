@@ -67,7 +67,7 @@ impl SessionMessageBus for FerrofinSessionMessageBus {
     fn unregister(&self, session_id: &str, token: SinkToken) -> bool {
         let mut guard = self.sinks.lock().expect("session bus mutex poisoned");
         let Some(sinks) = guard.get_mut(session_id) else {
-            return false;
+            return true;
         };
         sinks.retain(|(t, _)| *t != token);
         if sinks.is_empty() {
@@ -76,6 +76,13 @@ impl SessionMessageBus for FerrofinSessionMessageBus {
             return false;
         }
         true
+    }
+
+    fn disconnect(&self, session_id: &str) {
+        self.sinks
+            .lock()
+            .expect("session bus mutex poisoned")
+            .remove(session_id);
     }
 
     fn send(&self, session_id: &str, message: String) -> bool {
@@ -190,6 +197,31 @@ mod tests {
             "that was the last socket — the session has no connection left"
         );
         assert!(!bus.is_connected("s"));
+    }
+
+    /// Ending a session drops the sinks of all its sockets, which closes them,
+    /// and no other session's. A closed socket's own unregister must then not
+    /// read as the last one going: the id may be a new sign-in's by then.
+    #[test]
+    fn disconnect_drops_every_sink_of_the_session_only() {
+        let bus = FerrofinSessionMessageBus::new();
+        let held = Arc::new(());
+        let sink = |held: &Arc<()>| -> MessageSink {
+            let held = Arc::clone(held);
+            Box::new(move |_| {
+                let _ = &held;
+            })
+        };
+        let first = bus.register("ended".into(), sink(&held));
+        bus.register("ended".into(), sink(&held));
+        bus.register("other".into(), sink(&held));
+
+        bus.disconnect("ended");
+
+        assert_eq!(Arc::strong_count(&held), 2, "only the other sink is held");
+        assert!(!bus.is_connected("ended"));
+        assert!(bus.is_connected("other"));
+        assert!(bus.unregister("ended", first), "not the last socket going");
     }
 
     #[test]

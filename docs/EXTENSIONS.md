@@ -82,9 +82,10 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
   extension, follows it too: disabled, its subtitle provider is gone from searches,
   downloads, its login check and the library options' subtitle fetchers, as Jellyfin's
-  unloaded plugin is. After an enable that turns a plugin on (LDAP-Auth's adoption import at the
-  first boot on an adopted database is one), `GET /Plugins` reports it as `Restart` until the
-  next start, although it already runs: jellyfin-web's plugin page shows its switch on
+  unloaded plugin is. The library options offer no disabled plugin's media segment provider
+  or named metadata provider either. After an enable that turns a plugin on (LDAP-Auth's
+  adoption import at the first boot on an adopted database is one), `GET /Plugins` reports it
+  as `Restart` until the next start, although it already runs: jellyfin-web's plugin page shows its switch on
   after an enable only for that status, as Jellyfin reports it, and greys the switch out until
   the restart. A disable reports `Disabled` at once.
 - **Vendored settings pages.** The upstream plugin's HTML settings page is committed into
@@ -590,12 +591,12 @@ refresh is not recorded as complete, so the next scan asks again. Albums and art
 their providers in the music pass, after their tracks, plugins included; an `album.nfo` /
 `artist.nfo` comes first there too.
 
-A plugin that declares `provider-info` becomes a **named provider**: its name appears in
-each library's *Metadata downloaders* / *Image fetchers* lists for the kinds it supports,
-where the admin ticks it per library and moves it to its rank; a fetcher a library
-unchecked never runs for its items. A plugin without `provider-info` appears in no list:
-it is asked about every item, ranked like a provider the admin left out of the order.
-A declared provider name that collides with a built-in fetcher or another loaded
+A plugin that declares `provider-info` becomes a **named provider**: while the plugin is
+enabled, its name appears in each library's *Metadata downloaders* / *Image fetchers* lists
+for the kinds it supports, where the admin ticks it per library and moves it to its rank; a
+fetcher a library unchecked never runs for its items. A plugin without `provider-info`
+appears in no list: it is asked about every item, ranked like a provider the admin left out
+of the order. A declared provider name that collides with a built-in fetcher or another loaded
 plugin (case-insensitively) is refused at load — it would ride that fetcher's
 checkbox/order and be impossible to toggle apart. "Screen Grabber", the built-in frame
 grab, is one of those names; it is also on Jellyfin's new-library image allowlist, so a

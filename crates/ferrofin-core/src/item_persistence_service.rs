@@ -4467,6 +4467,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let old = guid_to_db(promotion.old_primary);
         let new = guid_to_db(promotion.new_primary);
         let new_key = promotion.new_primary.as_simple().to_string();
+        let saved = datetime_to_db(chrono::Utc::now());
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
@@ -4488,12 +4489,13 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // and the `LocalAlternateVersions` it takes over.
         sqlx::query(
             r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL,
-                   "PresentationUniqueKey" = ?2, "Data" = ?3
+                   "PresentationUniqueKey" = ?2, "Data" = ?3, "DateLastSaved" = ?4
                WHERE "Id" = ?1"#,
         )
         .bind(&new)
         .bind(&new_key)
         .bind(with_local_versions(data.as_deref(), &promotion.local_versions).or(data))
+        .bind(&saved)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -4543,13 +4545,15 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         for &(other, local) in &promotion.others {
             sqlx::query(
                 r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2,
-                       "PresentationUniqueKey" = ?3, "OwnerId" = ?4
+                       "PresentationUniqueKey" = ?3, "OwnerId" = ?4,
+                       "DateLastSaved" = ?5
                    WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(other))
             .bind(&new)
             .bind(&new_key)
             .bind(local.then_some(new.as_str()))
+            .bind(&saved)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
