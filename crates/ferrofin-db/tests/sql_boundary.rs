@@ -715,6 +715,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "the copy of the SQLite file made before the work",
     ),
     (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
         1,
         "makes SQLite's VACUUM fail",
@@ -770,6 +775,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
+        "crates/ferrofin-core/tests/postgres_item_writes.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/tests/virtual_seasons.rs",
         1,
         "reads PRAGMA foreign_key_check",
@@ -778,6 +788,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-db/src/test_support.rs",
         2,
         "`sqlite_test_db`, and `test_db` when no server is named",
+    ),
+    (
+        "crates/ferrofin-db/src/test_support/rows.rs",
+        1,
+        "`sqlite_test_db`, to read its rows as text",
     ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
