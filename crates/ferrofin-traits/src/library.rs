@@ -858,11 +858,17 @@ pub trait LibraryManager: Send + Sync {
     /// video type / resolution) and links every other supplied id to it by
     /// setting its `PrimaryVersionId`, which also writes its link row. Their
     /// playlist and collection entries move to the primary, and so do their own
-    /// versions. Each linked video, then the primary, is saved with
-    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so open clients
-    /// are told. Returns [`ServiceError::InvalidInput`] when fewer than two
-    /// resolvable videos are supplied, a repeated id counted each time it is
-    /// named; one video named twice is only saved.
+    /// versions. Once every link is written, each video that changed, then the
+    /// primary, is stamped and announced
+    /// ([`ItemPersistenceService::touch_item_updated`]), so open clients are
+    /// told; a merge that finds every video linked already does so for all of
+    /// the primary's merged versions, so one that linked them all and then
+    /// failed to save them can be asked for again. Returns
+    /// [`ServiceError::InvalidInput`] when fewer than two resolvable videos are
+    /// supplied, a repeated id counted each time it is named; one video named
+    /// twice is only saved.
+    ///
+    /// [`ItemPersistenceService::touch_item_updated`]: crate::persistence::ItemPersistenceService::touch_item_updated
     ///
     /// The default implementation reports the operation as unsupported, so a
     /// manager that does not persist version groups need not override it; the
@@ -876,15 +882,18 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.DeleteAlternateSources`: resolves the item's
     /// primary version, then clears the `PrimaryVersionId` pointer on every
-    /// item linked to it and on the primary, saving each with
-    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so each becomes a
-    /// standalone version again and clients are told.
+    /// item linked to it and on the primary, so each becomes a standalone
+    /// version again, and then stamps and announces each
+    /// ([`ItemPersistenceService::touch_item_updated`]), so clients are told.
+    /// The primary is also saved when there was nothing to split.
     /// Returns [`ServiceError::NotFound`] when the item does not exist, or when
     /// it stands for a primary that is missing or no video.
     ///
     /// The default implementation reports the operation as unsupported (see
     /// [`merge_versions`](Self::merge_versions)); `FerrofinLibraryManager` overrides
     /// it.
+    ///
+    /// [`ItemPersistenceService::touch_item_updated`]: crate::persistence::ItemPersistenceService::touch_item_updated
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let _ = item_id;
         Err(ServiceError::backend(
