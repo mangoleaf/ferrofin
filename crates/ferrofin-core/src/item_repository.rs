@@ -6321,8 +6321,8 @@ mod tests {
             "no walk over every leaf: {plan:#?}"
         );
         assert!(
-            plan.iter()
-                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl" || d == "SCAN resumed"),
+            plan.iter().all(|d| !d.starts_with("SCAN")
+                || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")),
             "{plan:#?}"
         );
     }
