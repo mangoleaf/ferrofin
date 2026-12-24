@@ -28,8 +28,8 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner,
 };
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -187,8 +187,7 @@ impl Library {
             )
             .expect("write the nfo");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -425,8 +424,7 @@ async fn a_box_sets_refresh_asks_a_wasm_source_that_declares_it(
 ) {
     let tmp = tempfile::tempdir().expect("tmp");
     let host = load_watdb(&tmp.path().join("plugins"), kind, answer).await;
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
         db.clone(),

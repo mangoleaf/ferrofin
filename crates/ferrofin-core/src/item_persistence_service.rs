@@ -9228,10 +9228,9 @@ mod tests {
     async fn a_delete_waits_for_another_processes_write() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database opened twice: two processes' connections.
-        let url = format!("sqlite://{}", tmp.path().join("delete.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
-        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let file = tmp.path().join("delete.db");
+        let db = ferrofin_db::test_support::file_db(&file).await;
+        let other = ferrofin_db::test_support::file_db(&file).await;
         let svc = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
         for item in [gone, kept] {
@@ -9281,10 +9280,9 @@ mod tests {
     async fn an_item_value_save_waits_for_another_processes_write() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database opened twice: two processes' connections.
-        let url = format!("sqlite://{}", tmp.path().join("values.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
-        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let file = tmp.path().join("values.db");
+        let db = ferrofin_db::test_support::file_db(&file).await;
+        let other = ferrofin_db::test_support::file_db(&file).await;
         let svc = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let movie = Uuid::new_v4();
         seed_item(&db, movie, BaseItemKind::Movie).await;
@@ -9336,9 +9334,7 @@ mod tests {
     async fn retention_reattach_takes_no_writer_when_nothing_is_detached() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database: an in-memory one reads through its writer too.
-        let url = format!("sqlite://{}", tmp.path().join("reattach.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::file_db(&tmp.path().join("reattach.db")).await;
         let svc = FerrofinItemPersistenceService::new(db.clone());
         let (old, new, user) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for item in [old, new] {
@@ -9380,9 +9376,7 @@ mod tests {
     async fn a_data_merge_behind_a_held_writer_keeps_the_save_before_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database: an in-memory one reads through its writer too.
-        let url = format!("sqlite://{}", tmp.path().join("merge.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::file_db(&tmp.path().join("merge.db")).await;
         let svc = FerrofinItemPersistenceService::new(db.clone());
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Folder).await;
@@ -12598,10 +12592,9 @@ mod tests {
     async fn an_image_another_process_stores_first_is_not_deleted() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database opened twice: two processes' connections.
-        let url = format!("sqlite://{}", tmp.path().join("images.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
-        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let file = tmp.path().join("images.db");
+        let db = ferrofin_db::test_support::file_db(&file).await;
+        let other = ferrofin_db::test_support::file_db(&file).await;
         let svc = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Movie).await;

@@ -369,7 +369,7 @@ async fn restart_loads_config_toml_again_and_keeps_the_last_one_that_loaded() {
         let cli = cli.clone();
         move |config: Config| {
             let cli = cli(config.port);
-            ferrofin_server::run_reloading(config, move || {
+            boot::run_reloading(config, move || {
                 Config::load_with_vars(cli.clone(), &no_vars)
             })
         }

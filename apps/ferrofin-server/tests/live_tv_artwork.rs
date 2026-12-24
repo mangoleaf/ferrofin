@@ -19,6 +19,7 @@ use ferrofin_db::Database;
 use ferrofin_db::enums::LinkedChildType;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
 use ferrofin_traits::providers::MetadataRefreshOptions;
@@ -72,10 +73,7 @@ async fn fixture() -> Fixture {
         image_private_http_allow: Some("127.0.0.1".to_owned()),
         ..Config::test_stub(temp.path())
     };
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),

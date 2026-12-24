@@ -31,6 +31,8 @@ wasmtime-wasi.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
+# `test_support`: the database the tests open.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 # The concrete managers the tests run the host against; the host itself sees
 # only `ferrofin-traits`.
 ferrofin-core.workspace = true

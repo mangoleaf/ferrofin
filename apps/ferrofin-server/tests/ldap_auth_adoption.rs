@@ -52,10 +52,7 @@ impl Adopted {
             std::fs::create_dir_all(temp.path().join(d)).expect("dir");
         }
         let config = Config::test_stub(temp.path());
-        let db = ferrofin_db::Database::connect(&config.database_url())
-            .await
-            .expect("open db");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::file_db(&config.database_path()).await;
 
         let users = ferrofin_core::FerrofinUserManager::new(db.clone());
         let user = users.create_user("ada").await.expect("create");
