@@ -105,6 +105,7 @@ use ferrofin_traits::session_bus::SessionMessageBus;
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::db_error::db_err;
+use crate::media_source_manager::stream_key;
 use crate::user_entity_ext::{cached_permission, has_permission};
 
 /// How long a user's `LastActivityDate` stands before session activity
@@ -570,9 +571,10 @@ pub struct FerrofinSessionManager {
     /// userId`) ignoring case, matching the C# `_activeConnections` keying
     /// (`StringComparer.OrdinalIgnoreCase`).
     sessions: Arc<Mutex<HashMap<String, SessionInfo>>>,
-    /// Which sessions are still holding each open live stream, keyed by
-    /// `LiveStreamId`; the inner map pairs each session id with its play-session
-    /// id and back again.
+    /// Which sessions are still holding each open live stream, keyed by the
+    /// [`stream_key`] of its `LiveStreamId` (upstream's dictionary is
+    /// `OrdinalIgnoreCase`); the inner map pairs each session id with its
+    /// play-session id and back again.
     ///
     /// Port of `SessionManager._activeLiveStreamSessions`. It exists because a
     /// live stream's consumer count is real and shared: a Live TV channel two
@@ -587,13 +589,19 @@ pub struct FerrofinSessionManager {
     /// it counts once. A plain set of released ids would count that viewer
     /// twice and close a stream another viewer is still watching.
     ///
-    /// Entries come only from start and progress reports that name a
-    /// `LiveStreamId`, and the guard lasts only while a stream has one. A
-    /// stream with no entry (no report named it, or its last holder released)
-    /// is closed by any release, as upstream has done since 12.0-rc2: that is
-    /// what frees the tuner of a client whose reports omit the `LiveStreamId`.
-    /// So a release after the last holder's closes again, which costs nothing
-    /// unless an unregistered viewer shares the stream.
+    /// Entries come only from start and progress reports that name the
+    /// `LiveStreamId` of a stream the server has open, and go with the release
+    /// that closes it, else within a minute of another close
+    /// ([`Self::forget_closed_live_streams`]). Upstream registers any
+    /// id a report names, so one signed-in client can grow its map until a
+    /// restart (owner decision, gl-1490, 2026-12-23).
+    ///
+    /// The guard lasts only while a stream has an entry. A stream with no entry
+    /// (no report named it while open, or its last holder released) is closed
+    /// by any release, as upstream has done since 12.0-rc2: that is what frees
+    /// the tuner of a client whose reports omit the `LiveStreamId`. So a
+    /// release after the last holder's closes again, which costs nothing unless
+    /// an unregistered viewer shares the stream.
     active_live_stream_sessions: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// Serializes the `MaxActiveSessions` admission decision with the session
     /// creation that satisfies it.
@@ -918,9 +926,10 @@ impl FerrofinSessionManager {
     /// [`Self::check_for_inactive_streams`] and [`Self::evict_idle_sessions`]
     /// for as long as the host lives: the port of
     /// `SessionManager.StartCheckTimers`' two timers, plus the idle-session
-    /// sweep upstream does not have. Every minute the inactive check runs
-    /// while `InactiveSessionThreshold` (read live) is above 0 and sessions
-    /// idle past `idle_session_window` end, and every
+    /// sweep and `forget_closed_live_streams`, which upstream does not have.
+    /// Every minute the inactive check runs while `InactiveSessionThreshold`
+    /// (read live) is above 0, sessions idle past `idle_session_window` end
+    /// and closed live streams lose their holders, and every
     /// `IDLE_PLAYBACK_MINUTES` minutes the idle check runs. Upstream starts
     /// its timers with a playback and stops them while nothing plays; here
     /// they then find nothing to do. The composition root spawns this and
@@ -969,6 +978,7 @@ impl FerrofinSessionManager {
             self.check_for_idle_playback(now).await;
         }
         self.evict_idle_sessions(idle_session_window, now).await;
+        self.forget_closed_live_streams().await;
     }
 
     /// Computes the session key the pool is indexed by (C# `GetSessionKey`:
@@ -2960,7 +2970,7 @@ impl SessionManager for FerrofinSessionManager {
         //   released, or never held it): nothing is closed, so one release too
         //   many cannot take the channel from someone still watching;
         // - the stream has no holder entry at all (no start or progress report
-        //   named it, or its last holder already released): it is closed
+        //   named it while open, or its last holder already released): it is closed
         //   (upstream's `else { liveStreamNeedsToBeClosed = true; }`). That frees
         //   the tuner of a client whose play-state reports omit the
         //   `LiveStreamId`; closing a stream that is already closed is a no-op.
@@ -2968,8 +2978,9 @@ impl SessionManager for FerrofinSessionManager {
             return Ok(());
         }
         let needs_close = {
+            let key = stream_key(live_stream_id);
             let mut holders = self.active_live_stream_sessions.lock().await;
-            if let Some(mappings) = holders.get_mut(live_stream_id) {
+            if let Some(mappings) = holders.get_mut(&key) {
                 let released = if let Some(partner) = mappings.remove(session_or_play_session_id) {
                     if !partner.is_empty() {
                         mappings.remove(&partner);
@@ -2984,7 +2995,7 @@ impl SessionManager for FerrofinSessionManager {
                     false
                 };
                 if mappings.is_empty() {
-                    holders.remove(live_stream_id);
+                    holders.remove(&key);
                 }
                 released
             } else {
@@ -3007,6 +3018,7 @@ impl SessionManager for FerrofinSessionManager {
         if let Err(err) = media_sources.close_live_stream(live_stream_id).await {
             error!(%live_stream_id, %err, "error closing live stream");
         }
+        self.forget_closed_live_streams().await;
         Ok(())
     }
 
@@ -3039,7 +3051,8 @@ impl FerrofinSessionManager {
     /// Port of `SessionManager.UpdateLiveStreamActiveSessionMappings`, called
     /// from playback start and progress: both directions are stored, so a later
     /// close under either id releases the viewer exactly once. A re-report with a
-    /// new play-session id replaces the old pairing.
+    /// new play-session id replaces the old pairing. Unlike upstream, an id the
+    /// server has no open stream for is not registered (see the map's field docs).
     async fn update_live_stream_session_mapping(
         &self,
         live_stream_id: &str,
@@ -3049,8 +3062,13 @@ impl FerrofinSessionManager {
         if live_stream_id.is_empty() || session_id.is_empty() {
             return;
         }
+        // The stream is looked up under the guard, so a release that closes it
+        // meanwhile finds the entry to drop.
         let mut holders = self.active_live_stream_sessions.lock().await;
-        let mappings = holders.entry(live_stream_id.to_owned()).or_default();
+        if !self.live_stream_is_open(live_stream_id).await {
+            return;
+        }
+        let mappings = holders.entry(stream_key(live_stream_id)).or_default();
         match play_session_id.filter(|id| !id.is_empty()) {
             Some(play_session_id) => {
                 if mappings.get(session_id).map(String::as_str) != Some(play_session_id) {
@@ -3068,6 +3086,28 @@ impl FerrofinSessionManager {
                 mappings
                     .entry(session_id.to_owned())
                     .or_insert_with(String::new);
+            }
+        }
+    }
+
+    /// Whether the server has the live stream `id` open.
+    async fn live_stream_is_open(&self, id: &str) -> bool {
+        match &self.media_sources {
+            Some(sources) => sources.get_live_stream(id).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Drops the holders of every live stream that is no longer open. Run after
+    /// a release closes a stream, and every minute for the streams closed
+    /// without one (`POST /LiveStreams/Close` goes straight to the media-source
+    /// manager).
+    async fn forget_closed_live_streams(&self) {
+        let mut holders = self.active_live_stream_sessions.lock().await;
+        let ids: Vec<String> = holders.keys().cloned().collect();
+        for id in ids {
+            if !self.live_stream_is_open(&id).await {
+                holders.remove(&id);
             }
         }
     }

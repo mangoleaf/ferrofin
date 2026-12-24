@@ -1201,8 +1201,9 @@ fn parse_live_tv_open_token(token: &str) -> Option<(Uuid, Option<String>)> {
 ///
 /// Upstream's dictionary is `StringComparer.OrdinalIgnoreCase`; the ids are
 /// generated hex, so lower-casing is the whole of that comparison and a client
-/// that echoes the id back in another case still resolves its stream.
-fn stream_key(id: &str) -> String {
+/// that echoes the id back in another case still resolves its stream. The
+/// session manager keys the streams' holders by it too.
+pub(crate) fn stream_key(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 

@@ -12030,10 +12030,21 @@ const NO_USER_USER_DATA_FILTER_DIVERGENCE: &str = "A user-data filter (`isFavori
      unfiltered (200); upstream's TranslateQuery dereferences the null User for the user-data \
      subqueries and fails (500). Jellyfin bug not ported.";
 
+/// Which live streams the playback reports register the session as a holder of
+/// (owner decision 2026-12-23, gl-1490).
+const LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS: &str = "A LiveStreamId is registered as held by the \
+     session only while the server has that stream open, and a stream's holders are dropped \
+     once it is closed (by the release that closes it, else within a minute); upstream's \
+     UpdateLiveStreamActiveSessionMappings registers any id a report names and keeps it until \
+     a release names it, so one signed-in client can grow _activeLiveStreamSessions until a \
+     restart. The report's answer and the PlayState.LiveStreamId that GET /Sessions shows are \
+     upstream's. Owner decision (gl-1490, 2026-12-23).";
+
 /// The divergences of the two playback-start reports (`POST /Sessions/Playing`,
 /// `POST /PlayingItems/{itemId}`).
 const PLAYBACK_START_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "SessionInfo.StartAutomaticProgress is not run, so the session's position does not \
      advance between reports. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
@@ -12043,6 +12054,7 @@ const PLAYBACK_START_DIVERGENCES: &[&str] = &[
 /// The divergences of the two playback-progress reports.
 const PLAYBACK_PROGRESS_DIVERGENCES: &[&str] = &[
     NOW_PLAYING_ITEM_BUILT_ON_READ,
+    LIVE_STREAM_HOLDERS_OF_OPEN_STREAMS,
     "SessionInfo.StartAutomaticProgress is not re-armed by a report, so no automated progress \
      follows it. Fix path: gl-803.",
     "The 400 bodies (a body member that does not bind) are Ferrofin's error shape. Fix path: \
