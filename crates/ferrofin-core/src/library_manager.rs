@@ -2446,7 +2446,7 @@ impl FerrofinLibraryManager {
     /// `DeleteItem` of an alternate version (`LibraryManager.cs:539-552`):
     /// its playlist and collection entries move to its primary
     /// (`RerouteLinkedChildReferencesAsync`), and the primary no longer
-    /// lists it ([`ItemPersistenceService::drop_version`]).
+    /// lists it ([`ItemPersistenceService::drop_version`]) and is saved.
     async fn detach_alternate_version(
         &self,
         id: Uuid,
@@ -2458,7 +2458,8 @@ impl FerrofinLibraryManager {
         }
         self.persistence
             .drop_version(primary, id, version.path.as_deref())
-            .await
+            .await?;
+        self.save_relinked(&[primary]).await
     }
 }
 
@@ -2607,8 +2608,9 @@ impl FerrofinLibraryManager {
     /// (the Etag) and `ItemUpdated`, not upstream's whole
     /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, whose metadata
     /// savers and image measurements have nothing new to write (owner decision
-    /// 2026-12-23). One that fails keeps none of the others from being saved;
-    /// the first error is returned.
+    /// 2026-12-23 for a merge and a split; a version's delete follows them).
+    /// One that fails keeps none of the others from being saved; the first
+    /// error is returned.
     async fn save_relinked(&self, videos: &[Uuid]) -> Result<(), ServiceError> {
         let mut saved = Ok(());
         for &video in videos {

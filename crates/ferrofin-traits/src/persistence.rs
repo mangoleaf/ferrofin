@@ -1730,8 +1730,9 @@ pub trait ItemPersistenceService: Send + Sync {
     ///   otherwise.
     ///
     /// So deleting the old primary, which follows `OwnerId`, no longer takes
-    /// them. Each written row is announced as updated (`ItemUpdated`). The
-    /// default (stub/fake services) writes nothing.
+    /// them. Each written row has its `DateLastSaved` stamped and is announced
+    /// as updated (`ItemUpdated`). The default (stub/fake services) writes
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -1897,7 +1898,8 @@ pub trait ItemPersistenceService: Send + Sync {
     /// the row's `DateLastSaved` (so its Etag moves) and announces `ItemUpdated`
     /// to the library-changed notifier. Returns whether the row exists.
     ///
-    /// A version merge or split saves each video it changed this way too.
+    /// A version merge or split, and the delete of a version, save each video
+    /// whose version links they changed this way too.
     ///
     /// The default writes nothing (for stub/fake services).
     ///

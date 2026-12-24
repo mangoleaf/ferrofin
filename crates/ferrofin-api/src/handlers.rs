@@ -4637,7 +4637,9 @@ macro_rules! item_delete_tail {
          DeleteItem: under the item's refresh and metadata locks; the kinds::can_delete \
          backstop, which a by-name item passes only with allow_item_by_name, as upstream asks \
          an API key nothing; promote_alternate_version for a primary video's versions and \
-         detach_alternate_version for a version; delete_row: the metadata folders \
+         detach_alternate_version for a version, the promoted version and those under it, or \
+         the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
+         delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
          delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
@@ -4647,6 +4649,13 @@ macro_rules! item_delete_tail {
          recording being the item upstream"
     };
 }
+
+/// What the saves of the videos a delete regroups leave out.
+const ITEM_DELETE_VERSION_SAVE_DIVERGENCE: &str = "Deleting a version only stamps and announces \
+     its primary, and deleting a primary only the promoted version and those under it; upstream \
+     saves them with UpdateToRepositoryAsync(MetadataEdit), which also runs the metadata savers \
+     and measures every local image again. As POST /Videos/MergeVersions saves its videos (owner \
+     decision 2026-12-23 for the merge and split).";
 
 /// The divergences both item delete rows share.
 const ITEM_DELETE_PROTECTED_DIVERGENCE: &str = "An item whose path is a library location, a \
@@ -11488,13 +11497,14 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil id), 401 and 404 bodies are Ferrofin's error shape, not upstream's. \
              Fix path: gl-666.",
         ],
@@ -11514,7 +11524,7 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             "A malformed id in ids is a 400 before anything is deleted; upstream's \
              CommaDelimitedCollectionModelBinder drops it and deletes the rest. Fix path: gl-884.",
@@ -11528,6 +11538,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil or malformed id), 401 and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
         ],

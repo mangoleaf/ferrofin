@@ -801,6 +801,43 @@ async fn deleting_a_version_reroutes_it_to_its_primary() {
     }
 }
 
+/// `DeleteItem` saves the videos whose version group it changes
+/// (`UpdateToRepositoryAsync(MetadataEdit)`, `LibraryManager.cs:524, 535,
+/// 550`), so their Etags move: the primary of a deleted version, and with a
+/// deleted primary the promoted version and the ones under it.
+#[tokio::test]
+async fn a_delete_saves_the_videos_whose_version_group_changed() {
+    const NEVER: &str = "2000-01-01 00:00:00";
+    let f = fixture().await;
+    let g = version_group(&f).await;
+    for (deleted, saved) in [
+        (g.merged, vec![g.primary]),
+        (g.primary, vec![g.first, g.second]),
+    ] {
+        sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?1"#)
+            .bind(NEVER)
+            .execute(f.db.writer())
+            .await
+            .expect("age");
+
+        f.manager
+            .delete_item(deleted, &DeleteOptions::default())
+            .await
+            .expect("delete");
+
+        let ids: Vec<String> = sqlx::query_scalar(
+            r#"SELECT "Id" FROM "BaseItems" WHERE "DateLastSaved" <> ?1 ORDER BY "Id""#,
+        )
+        .bind(NEVER)
+        .fetch_all(f.db.pool())
+        .await
+        .expect("saved rows");
+        let mut saved: Vec<String> = saved.into_iter().map(guid_to_db).collect();
+        saved.sort();
+        assert_eq!(ids, saved, "{deleted}");
+    }
+}
+
 /// gl-1637: upstream saves the primary after taking a merged version out of
 /// its `LinkedAlternateVersions` (`LibraryManager.cs:545-550`), and the save
 /// writes its version rows from 0 (`ItemPersistenceService.cs:702-724`), so
