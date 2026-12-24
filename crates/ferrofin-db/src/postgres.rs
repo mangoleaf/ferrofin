@@ -223,7 +223,7 @@ async fn any_user(conn: &mut PgConnection) -> Result<bool> {
 }
 
 /// Connects with `options`, for no longer than a pool would wait.
-async fn open(options: &PgConnectOptions) -> Result<PgConnection> {
+pub(crate) async fn open(options: &PgConnectOptions) -> Result<PgConnection> {
     let limit = PgPoolOptions::new().get_acquire_timeout();
     tokio::time::timeout(limit, options.connect())
         .await

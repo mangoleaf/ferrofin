@@ -103,7 +103,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/next_up_service.rs", 3),
     ("crates/ferrofin-core/src/playback_metrics.rs", 4),
     ("crates/ferrofin-core/src/scheduled_tasks/library.rs", 15),
-    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 4),
+    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 3),
     ("crates/ferrofin-core/src/session_manager.rs", 1),
     ("crates/ferrofin-core/src/session_manager/tests.rs", 5),
     ("crates/ferrofin-core/src/subtitle_manager.rs", 1),
@@ -721,8 +721,8 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
-        1,
-        "makes SQLite's VACUUM fail",
+        2,
+        "makes SQLite's VACUUM fail, and reads its planner's statistics",
     ),
     (
         "crates/ferrofin-core/src/similar_items_repository.rs",

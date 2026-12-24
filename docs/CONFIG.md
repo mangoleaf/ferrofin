@@ -361,7 +361,8 @@ The user needs the right to create tables in the database, whose encoding has to
 The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an
 error and does not try again, so have systemd, Docker or Kubernetes start it again.
 `FERROFIN_DB_POOL` and `FERROFIN_DB_STATEMENT_CACHE`, [below](#library--database), size the
-connection pool, which has one connection more, for writes.
+connection pool, which has one connection more, for writes. The "Optimize database" task opens
+another one while it runs.
 
 ## Library & database
 

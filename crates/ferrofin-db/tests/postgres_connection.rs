@@ -221,3 +221,58 @@ async fn has_users_waits_for_a_copy_that_is_running() {
         assert_eq!(answer.expect("an answer"), held, "after {end}");
     }
 }
+
+/// The maintenance task's work: every table of Ferrofin's own is vacuumed and
+/// analyzed, one after the other, and a table that something else keeps in the
+/// database is left alone. It does not wait for the one writer. A table that
+/// cannot be done fails it.
+#[tokio::test]
+async fn optimize_vacuums_ferrofins_tables_and_no_other() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let database = server.migrated().await;
+    let db = database.open().await;
+    let pools = database.connect().await;
+    sqlx::raw_sql("CREATE SCHEMA other; CREATE TABLE other.notes AS SELECT 1 AS n")
+        .execute(&pools.write)
+        .await
+        .expect("another program's table");
+    let writing = db.writer().begin_write().await.expect("a write");
+
+    let seen = std::sync::Mutex::new(Vec::new());
+    db.optimize(|percent| seen.lock().expect("progress").push(percent))
+        .await
+        .expect("optimize");
+
+    writing.rollback().await.expect("rollback");
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT schemaname::text, last_vacuum IS NOT NULL AND last_analyze IS NOT NULL
+         FROM pg_stat_user_tables",
+    )
+    .fetch_all(&pools.read)
+    .await
+    .expect("statistics");
+    let (ours, others): (Vec<_>, Vec<_>) = tables
+        .into_iter()
+        .partition(|(schema, _)| schema == "public");
+    assert!(ours.iter().all(|(_, done)| *done), "{ours:?}");
+    assert_eq!(others, [("other".to_owned(), false)]);
+    let seen = seen.into_inner().expect("progress");
+    assert_eq!(seen.len(), ours.len());
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert_eq!(seen.last(), Some(&100.0));
+
+    // ANALYZE computes the expression of an index, which fails from here on.
+    sqlx::raw_sql(
+        r#"CREATE FUNCTION breaks(key text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT key';
+           CREATE INDEX ON "FerrofinMeta" (breaks("Key"));
+           CREATE OR REPLACE FUNCTION breaks(key text) RETURNS text IMMUTABLE LANGUAGE plpgsql
+           AS $$ BEGIN RAISE EXCEPTION 'broken'; END $$"#,
+    )
+    .execute(&pools.write)
+    .await
+    .expect("an index that breaks");
+    let error = db.optimize(|_| ()).await.expect_err("it fails");
+    assert!(error.to_string().contains("broken"), "{error}");
+}
