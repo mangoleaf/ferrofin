@@ -322,7 +322,7 @@ ferrofin-server existing_database::tests::set_up_server_with_empty_history_refus
 ferrofin-server::export_jellyfin *  # the export to Jellyfin reads an SQLite file
 ferrofin-server::playlist_items a_start_expands_the_containers_an_older_ferrofin_stored  # a repair of an adopted SQLite file
 ferrofin-server::playlist_xml the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_file  # a repair of an adopted SQLite file
-ferrofin-server::request_statements *  # matches the text of SQLite's statements
+ferrofin-server::request_statements *  # matches the text of SQLite's statements; gl-1534 compares what requests do on PostgreSQL
 ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # a backup archives an SQLite file, until gl-652
 ferrofin-server::restart backup_restore_applies_on_the_in_process_restart  # a backup archives an SQLite file, until gl-652
-ferrofin-server::scan_statements *  # matches the text of SQLite's statements
+ferrofin-server::scan_statements *  # matches the text of SQLite's statements; gl-2284 compares what scans do on PostgreSQL
