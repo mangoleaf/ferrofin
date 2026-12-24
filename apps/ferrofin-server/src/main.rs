@@ -10,7 +10,9 @@
 //! failure surfaces as a non-zero exit with full context.
 //!
 //! A subcommand runs instead of the server: `export-jellyfin`
-//! ([`ferrofin_server::export_cmd`]) exports a stopped data directory.
+//! ([`ferrofin_server::export_cmd`]) exports a stopped data directory, and
+//! `database copy` ([`ferrofin_server::database_cmd`]) copies a stopped
+//! server's database to PostgreSQL or back.
 
 // glibc malloc arena contention convoyed 64 threads (32 tokio + 32 sqlx-sqlite)
 // into 2200% kernel-mode CPU at moderate request rates; jemalloc eliminates it.
@@ -36,8 +38,14 @@ use ferrofin_server::config::{Cli, Command, Config};
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config = Config::load(cli.clone())?;
-    if let Some(Command::ExportJellyfin(args)) = &cli.command {
-        return ferrofin_server::export_cmd::run(&config, args).await;
+    match &cli.command {
+        Some(Command::ExportJellyfin(args)) => {
+            return ferrofin_server::export_cmd::run(&config, args).await;
+        }
+        Some(Command::Database(args)) => {
+            return ferrofin_server::database_cmd::run(&config, args).await;
+        }
+        None => {}
     }
     // Boxed: the future holds several configurations.
     Box::pin(ferrofin_server::run_reloading(config, move || {

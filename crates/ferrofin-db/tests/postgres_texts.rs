@@ -157,6 +157,16 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         PIECE,
     ),
     (
+        "crates/ferrofin-db/src/copy/side.rs",
+        "SELECT t.name, c.name FROM sqlite_master AS t …",
+        SQLX,
+    ),
+    (
+        "crates/ferrofin-db/src/copy/side.rs",
+        "SELECT t.relname::text, a.attname::text FROM pg_class AS t …",
+        SQLX,
+    ),
+    (
         "crates/ferrofin-db/src/database.rs",
         r#"SELECT COUNT(*) FROM "_sqlx_migrations""#,
         SQLX,
@@ -170,6 +180,26 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         "crates/ferrofin-db/src/export/counts.rs",
         r#"SELECT COALESCE(SUM("n" - 1), 0) FROM (SELECT COUNT(*) AS "n" FROM "BaseItems" …"#,
         SQLX,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations",
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "Key", "Value" FROM "FerrofinMeta""#,
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "Generation", CAST("MembershipImportDone" AS TEXT) …"#,
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "MigrationId", "ProductVersion" FROM "__EFMigrationsHistory" …"#,
+        BOTH,
     ),
     (
         "crates/ferrofin-db/src/postgres/schema.rs",
@@ -192,6 +222,10 @@ const WHOLE: &str = "a whole statement its call takes by AssertSqlSafe";
 
 /// A statement made with sqlx itself, for the one backend whose types it names.
 const SQLX: &str = "sqlx itself runs it";
+
+/// A statement made with sqlx itself that both databases take as it is. The tests
+/// of the copy (`src/copy/tests/postgres.rs`) run it on each.
+const BOTH: &str = "sqlx itself runs it, on both databases";
 
 /// The start of a text that a builder puts together.
 const PIECE: &str = "the start of a text a QueryBuilder puts together";

@@ -8,14 +8,12 @@
 //! without the marker was last started by a release before the repair, and its
 //! data still waits for that work. The export refuses it rather than record a
 //! routine nothing did: start this release on the data directory once, stop it
-//! and export again. The check reads the staged copy, never the source.
-
-use sqlx::SqliteConnection;
+//! and export again. `ferrofin-server database copy` refuses it too: copied,
+//! it would never get that work on PostgreSQL.
 
 use super::classify::{Disposition, JELLYFIN_MIGRATIONS};
-use super::history::SourceHistory;
-use super::paths::has_table;
-use crate::{DbError, Result, repair_markers};
+use super::refusal::{Records, START_FIRST};
+use crate::repair_markers;
 
 /// A marker of a one-shot repair, which each repair leaves only where it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,22 +73,16 @@ const PROOFS: [(&str, &[Marker]); 3] = [
 ];
 
 /// Refuses a database the export would record a code migration of as applied
-/// (one the source's history lacks) without the marker of each repair doing
-/// that migration's work.
-///
-/// # Errors
-/// [`DbError::ExportRefused`] naming each routine and the markers it lacks, or
-/// a database error.
-pub(super) async fn require(conn: &mut SqliteConnection, source: &SourceHistory) -> Result<()> {
+/// (one `ids`, its Jellyfin history, lacks) without the marker of each repair
+/// doing that migration's work, naming each routine and the markers it lacks.
+pub(super) fn require(records: &Records, ids: &[String]) -> Result<(), String> {
     let mut missing = Vec::new();
     for (id, disposition) in JELLYFIN_MIGRATIONS {
-        if disposition != Disposition::CodeRecordedAsApplied
-            || source.ids.iter().any(|held| held == id)
-        {
+        if disposition != Disposition::CodeRecordedAsApplied || ids.iter().any(|held| held == id) {
             continue;
         }
         for &marker in markers(id) {
-            if !done(conn, marker).await? {
+            if !done(records, marker) {
                 missing.push(format!(
                     "{} ({})",
                     id.split_once('_').map_or(id, |(_, name)| name),
@@ -102,14 +94,12 @@ pub(super) async fn require(conn: &mut SqliteConnection, source: &SourceHistory)
     if missing.is_empty() {
         return Ok(());
     }
-    Err(DbError::ExportRefused {
-        reason: format!(
-            "the export marks as done the Jellyfin code migrations whose work Ferrofin already did, but this \
-             database lacks the proof of that work for: {}. A Ferrofin release older than the repair doing it \
-             last started on it: start this release on the data directory once, stop it and export again",
-            missing.join(", ")
-        ),
-    })
+    Err(format!(
+        "Ferrofin does the work of these Jellyfin code migrations itself, and this database lacks the \
+         proof that it did: {}. A Ferrofin release older than the repair doing it last started on it: \
+         {START_FIRST}",
+        missing.join(", ")
+    ))
 }
 
 /// The markers of the repairs doing `id`'s work.
@@ -122,44 +112,18 @@ fn markers(id: &str) -> &'static [Marker] {
 
 /// Whether `marker` says its repair ran on the database, or that the repair
 /// does not run on it.
-async fn done(conn: &mut SqliteConnection, marker: Marker) -> Result<bool> {
-    let key = match marker {
-        Marker::Meta(key) => key,
-        Marker::From1011(key) => {
-            if membership_imported(conn).await?.is_none() {
-                return Ok(true);
-            }
-            key
-        }
-        Marker::MembershipImport => {
-            return Ok(membership_imported(conn)
-                .await?
-                .is_none_or(|imported| imported));
-        }
-    };
-    Ok(has_table(conn, "FerrofinMeta").await?
-        && sqlx::query_scalar::<_, i64>(r#"SELECT 1 FROM "FerrofinMeta" WHERE "Key" = ?1"#)
-            .bind(key)
-            .fetch_optional(&mut *conn)
-            .await?
-            .is_some())
-}
-
-/// Whether the adoption's membership import is done, on a database whose
-/// adoption record names a 10.11 release; `None` for any other. 12.0's own
-/// routine moved the links before Ferrofin adopted a 12.x database.
-async fn membership_imported(conn: &mut SqliteConnection) -> Result<Option<bool>> {
-    if !has_table(conn, "FerrofinAdoption").await? {
-        return Ok(None);
+fn done(records: &Records, marker: Marker) -> bool {
+    // The adoption record, on a database it names a 10.11 release for; 12.0's
+    // own routine moved the links before Ferrofin adopted a 12.x database.
+    let from_1011 = records
+        .adoption
+        .as_ref()
+        .filter(|(generation, _)| generation.starts_with("10.11."));
+    match marker {
+        Marker::Meta(key) => records.meta.contains_key(key),
+        Marker::From1011(key) => from_1011.is_none() || records.meta.contains_key(key),
+        Marker::MembershipImport => from_1011.is_none_or(|&(_, imported)| imported),
     }
-    let record: Option<(String, i64)> = sqlx::query_as(
-        r#"SELECT "Generation", "MembershipImportDone" FROM "FerrofinAdoption" LIMIT 1"#,
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(record
-        .filter(|(generation, _)| generation.starts_with("10.11."))
-        .map(|(_, imported)| imported != 0))
 }
 
 #[cfg(test)]

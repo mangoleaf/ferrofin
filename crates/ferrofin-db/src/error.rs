@@ -111,6 +111,32 @@ pub enum DbError {
         changed: Vec<String>,
     },
 
+    /// A database copy (`ferrofin-server database copy`) refused to run; the
+    /// reason names why. The target is as it was.
+    #[error("the copy is refused: {reason}")]
+    CopyRefused {
+        /// What would have made the copy unsafe, incomplete or wrong.
+        reason: String,
+    },
+
+    /// A database copy could not write its target, which is as it was.
+    #[error("the copy failed at {place}: {source}")]
+    CopyFailed {
+        /// The table, column and row being written, as far as they are known,
+        /// or the step.
+        place: String,
+        /// What the database said.
+        source: sqlx::Error,
+    },
+
+    /// A database copy read back other rows than it had read from its source,
+    /// so it kept nothing of the target.
+    #[error("the copy does not equal its source and was not kept: {}", .tables.join("; "))]
+    CopyDiffers {
+        /// Each table that differs, with its row counts.
+        tables: Vec<String>,
+    },
+
     /// An export (`ferrofin-server export-jellyfin`) refused to run, because
     /// completing it would be unsafe or meaningless; the reason names why.
     #[error("the export is refused: {reason}")]

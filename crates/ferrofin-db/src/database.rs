@@ -19,7 +19,7 @@ use crate::sql::{self, Pool};
 /// A migration runs while the previous version can still be writing the same
 /// database: read "Migrations and one-shot repairs" in `CONTRIBUTING.md` before
 /// adding one.
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+pub(crate) static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The version of the last migration in this build's chain: a database
 /// migrated past it was written by a newer build, and this one cannot open it
@@ -1990,7 +1990,7 @@ pub(crate) async fn jellyfin_migration_applied(
 /// The code-created adoption record — like `_sqlx_migrations`, it lives
 /// outside the migration chain (the `Ferrofin` prefix keeps it out of the
 /// schema-conformance snapshot). One row, written with the baseline.
-const ADOPTION_TABLE_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "FerrofinAdoption" (
+pub(crate) const ADOPTION_TABLE_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "FerrofinAdoption" (
     "Generation" TEXT NOT NULL,
     "AdoptedAt" TEXT NOT NULL,
     "MembershipImportDone" INTEGER NOT NULL DEFAULT 0
@@ -2677,7 +2677,7 @@ pub fn init_sqlite() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// The pool's one connection is the in-memory database. A caller dropped
     /// while it acquires that connection, as a cancelled task's is, does not
@@ -3450,7 +3450,7 @@ mod tests {
     /// applied and recorded) so a test can drive the real 0007+ upgrade path
     /// over pre-existing rows. Returns the `sqlite://` url.
     #[allow(clippy::too_many_lines)] // linear seed of many representative rows
-    async fn seed_pre_0007_database(path: &std::path::Path) -> String {
+    pub(crate) async fn seed_pre_0007_database(path: &std::path::Path) -> String {
         use sqlx::ConnectOptions;
         // Foreign keys ON here so the seeded child rows are genuinely
         // constrained — exactly the production shape that made the 0007
