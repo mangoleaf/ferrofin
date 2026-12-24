@@ -53,6 +53,18 @@ database the new one has already migrated.
 
 Back up the data directory first, as for any major upgrade.
 
+## 1.6.2
+
+This release holds two security fixes and has no migration. Upgrade soon if anyone but
+administrators has an account.
+
+- **Only an administrator, or an API key, can reset a password now.** The web client still shows
+  users who are not administrators a **Reset Password** button on their own profile: it no longer
+  works, and the page keeps showing its loading spinner. A user who knows their password can still
+  change or remove it there, and an administrator can reset it for one who does not.
+- **An administrator's reset signs the user out on every device**, as changing their password
+  already did.
+
 ## 1.6.1
 
 **If scripts or other API clients use the server**
