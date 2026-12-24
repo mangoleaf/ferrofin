@@ -6850,10 +6850,13 @@ pub const VERIFIED: &[Verified] = &[
         path: "/LiveTv/Programs",
         upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
         upstream_method: "GetPrograms",
-        ferrofin: "handlers/live_tv.rs post_programs (GetProgramsDto::into_parts, \
-               get_order_by, program_dto_options; items.rs resolve_user_opt for a non-nil \
-               body UserId only) → query_programs_inner (the StartDate default order, the \
-               LibrarySeriesId block) → ferrofin-livetv manager.rs get_programs \
+        ferrofin: "handlers/live_tv.rs post_programs (GetProgramsDto::into_parts, its four \
+               dates through json::datetime::server_local_option: EF's \
+               DateTimeKindValueConverter reads one with no offset as server-local time, as \
+               the GET form's query binder does; get_order_by, program_dto_options; items.rs \
+               resolve_user_opt for a non-nil body UserId only) → query_programs_inner (the \
+               StartDate default order, the LibrarySeriesId block) → ferrofin-livetv \
+               manager.rs get_programs \
                (stored_series_timer for SeriesTimerId, user_restrictions, program_rows_query \
                (the stored programme item joined by id) over push_program_filters, \
                push_program_order over push_apply_order and push_item_sort_key, \
@@ -6871,17 +6874,13 @@ pub const VERIFIED: &[Verified] = &[
                BaseItemRepository.TranslateQuery and ApplyOrder, OrderMapper, RemoveFields, \
                DtoService.GetBaseItemDtos, AddInfoToProgramDto, AddRecordingInfo, \
                GetTimersInternal, DefaultLiveTvService.GetTimersAsync, GetSeriesTimersInternal)",
-        date: "2026-11-26",
+        date: "2026-12-24",
         divergences: &[
             "A body UserId naming another user, sent without the administrator role, is a 403 \
          (the RequestHelpers.GetUserId rule GET applies); upstream's GetPrograms reads \
          body.UserId through GetUserById with no such check, so any Live TV user can list \
          the guide as another user, with that user's user data and parental restrictions. \
          Jellyfin bug not ported.",
-            "An offset-less MinStartDate, MaxStartDate, MinEndDate or MaxEndDate (or a bare \
-         date) is read as UTC; upstream's GetDateTime leaves it Unspecified and EF's \
-         DateTimeKindValueConverter reads it as server-local time, as the GET form here \
-         does. Fix path: gl-1033.",
             "With no body UserId, SortBy PlayCount, IsFavoriteOrLiked, IsPlayed or \
          IsUnplayed sorts by SortName, as /Items does; upstream's OrderMapper reads the \
          missing user's id (query.User!.Id), which throws. Jellyfin bug not ported.",
@@ -11620,7 +11619,9 @@ pub const VERIFIED: &[Verified] = &[
                UpdateItemUserData's order; JsonBody for the [FromBody, Required] \
                UpdateUserItemDataDto: 415 for a content type the JSON formatter does not read, \
                400 for an empty or null body or a member that does not bind, every member \
-               nullable so an omitted one is not written) → save_and_return → ferrofin-core \
+               nullable so an omitted one is not written, a LastPlayedDate with no offset read as \
+               server-local time by json::datetime::server_local_option, as EF's \
+               DateTimeKindValueConverter stores it) → save_and_return → ferrofin-core \
                user_data_manager.rs save_user_data_with_reason with UpdateUserData \
                (SaveUserData(user, item, dto, reason): the 0 to 10 Rating check before any \
                write, as UserItemData.Rating's setter throws; PlaybackPositionTicks, PlayCount, \
@@ -11628,13 +11629,8 @@ pub const VERIFIED: &[Verified] = &[
                that order to the row mutate_row resolves, Likes read back as Rating >= 6.5; \
                PlayedPercentage, UnplayedItemCount, Key and ItemId ignored; notify_saved for \
                UserDataSaved) → get_user_data_dto (GetUserDataDto, as GET)",
-        date: "2026-12-20",
+        date: "2026-12-24",
         divergences: &[
-            "An offset-less LastPlayedDate (or a bare date) is stored as UTC; upstream's \
-             GetDateTime leaves it Unspecified and EF's DateTimeKindValueConverter stores it as \
-             server-local time, so on a host not on UTC the stored and returned instant differ \
-             by the offset (2024-01-01T12:00:00 answered 11:00Z under Europe/Berlin, measured on \
-             12.4). Fix path: gl-1033.",
             "The 400 (no effective user, an API key naming no userId, a nil itemId, or a Rating \
              outside 0 to 10: ArgumentException and ArgumentOutOfRangeException, upstream's \
              text/plain), 403 (another user's userId without the administrator role, \
