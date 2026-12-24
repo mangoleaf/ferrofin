@@ -96,10 +96,8 @@ pub fn channel_fetcher_override(kind: &str, channel_id: Option<&str>) -> Option<
 ///
 /// `BaseItemManager`'s two `// Hack alert.` arms, which decide before any of
 /// this for a channel or a channel's item, are [`channel_fetcher_override`].
-/// The provider manager's gates for a whole item consult it first; its season
-/// and episode passes need not, because they run only when that item-level
-/// gate allowed metadata. The scan's callers do not either: they only ever see
-/// library items.
+/// The provider manager consults it first. The scan's callers need not: they
+/// only ever see library items.
 #[must_use]
 pub fn metadata_fetcher_enabled(
     options: Option<&ferrofin_model::configuration::LibraryOptions>,
@@ -727,7 +725,15 @@ fn metadata_providers() -> Vec<Provider> {
         Provider {
             name: fetcher_names::FANART,
             caps: &[Cap::ImageFetcher],
-            types: &["Movie", "Series", "Season"],
+            types: &[
+                "Movie",
+                "BoxSet",
+                "MusicVideo",
+                "Series",
+                "Season",
+                "MusicArtist",
+                "MusicAlbum",
+            ],
             default_enabled: true,
             compiled: true,
             images: Some(fanart_images),
@@ -975,6 +981,7 @@ fn tvdb_images(type_name: &str) -> &'static [ImageType] {
 
 /// fanart.tv's movie/series/season/artist/album image providers (the season
 /// list is `SeasonProvider.GetSupportedImages`, `SeasonProvider.cs:51-60`).
+/// `MovieProvider.Supports` takes a movie, a box set and a music video.
 fn fanart_images(type_name: &str) -> &'static [ImageType] {
     use ImageType::{Art, Backdrop, Banner, Disc, Logo, Primary, Thumb};
     const MOVIE: &[ImageType] = &[Primary, Thumb, Art, Logo, Disc, Banner, Backdrop];
@@ -983,7 +990,7 @@ fn fanart_images(type_name: &str) -> &'static [ImageType] {
     const SEASON: &[ImageType] = &[Backdrop, Thumb, Banner, Primary];
     const ALBUM: &[ImageType] = &[Primary, Disc];
     match type_name {
-        "Movie" => MOVIE,
+        "Movie" | "BoxSet" | "MusicVideo" => MOVIE,
         "Series" => SERIES,
         "Season" => SEASON,
         "MusicArtist" => ARTIST,
@@ -1829,7 +1836,7 @@ mod tests {
 
     /// `SupportedImageTypes` lists the image types in the order of the fetchers
     /// that supply them, the extractors last (`GetPluginSummary`). Jellyfin 12.4
-    /// with the Fanart and TheTVDB plugins answers the first case.
+    /// with the Fanart and TheTVDB plugins answers the cases without a server order.
     #[rstest::rstest]
     #[case("Series", &[], &[Primary, Thumb, Art, Logo, Backdrop, Banner])]
     #[case("Series", &["TheMovieDb"], &[Primary, Backdrop, Logo, Thumb, Art, Banner])]
@@ -1838,6 +1845,10 @@ mod tests {
         &["Embedded Image Extractor", "FanArt"],
         &[Primary, Thumb, Art, Logo, Disc, Banner, Backdrop]
     )]
+    #[case("BoxSet", &[], &[Primary, Backdrop, Thumb, Art, Logo, Disc, Banner])]
+    #[case("MusicVideo", &[], &[Primary, Thumb, Art, Logo, Disc, Banner, Backdrop])]
+    #[case("MusicArtist", &[], &[Primary, Logo, Art, Banner, Backdrop])]
+    #[case("MusicAlbum", &[], &[Primary, Disc])]
     fn supported_image_types_follow_the_image_fetchers_order(
         #[case] type_name: &str,
         #[case] server_order: &[&str],
@@ -2490,7 +2501,9 @@ mod tests {
     /// `ImageFetcherOrder`, then `IHasOrder` (`ProviderManager.cs:403-411`):
     /// "Screen Grabber" (`Order => 100`) last, after a plugin (50), which ties
     /// with TheTVDB and wins by loading first. A new library ticks the frame
-    /// grab and not the embedded extractor (`IsImageFetcherEnabledByDefault`).
+    /// grab and neither the embedded extractor nor fanart.tv
+    /// (`IsImageFetcherEnabledByDefault`). Jellyfin 12.4 with the Fanart plugin
+    /// lists fanart.tv for the same kinds, in the same place.
     #[rstest::rstest]
     #[case(
         "Movie",
@@ -2505,8 +2518,11 @@ mod tests {
     #[case("Series", &["FanArt", "TheMovieDb", "ArtworkPlugin", "TheTVDB"])]
     #[case(
         "MusicVideo",
-        &["ArtworkPlugin", "Embedded Image Extractor", "Screen Grabber"]
+        &["FanArt", "ArtworkPlugin", "Embedded Image Extractor", "Screen Grabber"]
     )]
+    #[case("BoxSet", &["TheMovieDb", "FanArt", "ArtworkPlugin"])]
+    #[case("MusicArtist", &["FanArt", "TheAudioDB", "ArtworkPlugin"])]
+    #[case("MusicAlbum", &["FanArt", "TheAudioDB", "ArtworkPlugin"])]
     #[case("Video", &["ArtworkPlugin", "Embedded Image Extractor", "Screen Grabber"])]
     fn image_fetchers_come_in_the_provider_order(#[case] kind: &str, #[case] expected: &[&str]) {
         let plugins = [("ArtworkPlugin".to_owned(), vec![kind.to_owned()])];
@@ -2526,6 +2542,9 @@ mod tests {
         if expected.contains(&"Screen Grabber") {
             assert_eq!(ticked("Screen Grabber"), Some(true), "{kind}");
             assert_eq!(ticked("Embedded Image Extractor"), Some(false), "{kind}");
+        }
+        if expected.contains(&"FanArt") {
+            assert_eq!(ticked("FanArt"), Some(false), "{kind}");
         }
     }
 

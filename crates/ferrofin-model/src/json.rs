@@ -17,7 +17,8 @@
 //! - [`datetime`] / [`datetime::option`] — `JsonDateTimeConverter`: ISO-8601 with
 //!   the 100 ns tick fraction; when the millisecond component is zero all seven
 //!   fraction digits are written, otherwise trailing zeros are trimmed (that is
-//!   `Utf8JsonWriter.WriteStringValue(DateTime)`).
+//!   `Utf8JsonWriter.WriteStringValue(DateTime)`). [`datetime::server_local_option`]
+//!   is the same for a body date the database compares or stores.
 
 mod datetime_input;
 pub mod delimited;
@@ -227,7 +228,7 @@ pub mod guid {
 pub mod datetime {
     use std::borrow::Cow;
 
-    use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// C# `DateTime.MinValue` — `0001-01-01T00:00:00Z`, what an unassigned
@@ -376,7 +377,10 @@ pub mod datetime {
         }
     }
 
-    /// Reads the strict ISO-8601 grammar of `Utf8JsonReader.GetDateTime`.
+    /// Reads the strict ISO-8601 grammar of `Utf8JsonReader.GetDateTime`. A date
+    /// with no offset keeps its ticks, as UTC: what upstream has of it as long
+    /// as it stays in memory. [`server_local_option`] is for one that reaches
+    /// the database.
     ///
     /// # Errors
     ///
@@ -385,14 +389,15 @@ pub mod datetime {
         deserializer: D,
     ) -> Result<DateTime<Utc>, D::Error> {
         let text = super::value::StringToken::deserialize(deserializer)?;
-        super::datetime_input::parse(&text.0).map_err(serde::de::Error::custom)
+        super::datetime_input::parse(&text.0, |date| Some(date.and_utc()))
+            .map_err(serde::de::Error::custom)
     }
 
     /// `JsonDateTimeConverter` through `JsonNullableStructConverterFactory` —
     /// `Option<DateTime<Utc>>` fields.
     pub mod option {
         use chrono::{DateTime, Utc};
-        use serde::{Deserialize, Deserializer, Serializer};
+        use serde::{Deserializer, Serializer};
 
         /// `None` is `null`; otherwise [`super::format`].
         ///
@@ -419,13 +424,48 @@ pub mod datetime {
         pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<DateTime<Utc>>, D::Error> {
-            match Option::<super::super::value::StringToken>::deserialize(deserializer)? {
-                None => Ok(None),
-                Some(text) if text.0.is_empty() => Ok(None),
-                Some(text) => super::super::datetime_input::parse(&text.0)
-                    .map(Some)
-                    .map_err(serde::de::Error::custom),
-            }
+            super::nullable(deserializer, |date| Some(date.and_utc()))
+        }
+    }
+
+    /// [`option`] for a request-body date that upstream compares or stores
+    /// through EF Core, whose `DateTimeKindValueConverter` reads a date with no
+    /// offset as the server's local time
+    /// ([`to_universal_time`](ferrofin_util::local_date_time::to_universal_time)).
+    pub mod server_local_option {
+        use chrono::{DateTime, Utc};
+        use serde::Deserializer;
+
+        pub use super::option::serialize;
+
+        /// Reads what [`super::option::deserialize`] reads, a date with no
+        /// offset as the server's local time.
+        ///
+        /// # Errors
+        ///
+        /// Fails when the value is neither a timestamp, `""` nor `null`.
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<DateTime<Utc>>, D::Error> {
+            super::nullable(
+                deserializer,
+                ferrofin_util::local_date_time::to_universal_time,
+            )
+        }
+    }
+
+    /// `JsonNullableStructConverter<DateTime>.Read`, with `unspecified` as
+    /// [`super::datetime_input::parse`] takes it.
+    fn nullable<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        unspecified: fn(NaiveDateTime) -> Option<DateTime<Utc>>,
+    ) -> Result<Option<DateTime<Utc>>, D::Error> {
+        match Option::<super::value::StringToken>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(text) if text.0.is_empty() => Ok(None),
+            Some(text) => super::datetime_input::parse(&text.0, unspecified)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
         }
     }
 }
@@ -500,6 +540,23 @@ mod tests {
         at: DateTime<Utc>,
         #[serde(default, with = "super::datetime::option")]
         maybe: Option<DateTime<Utc>>,
+    }
+
+    /// All but a date with no offset, which depends on the server's zone:
+    /// `ferrofin-api`'s tests of the routes that take one pin that.
+    #[test]
+    fn a_server_local_date_reads_an_instant_null_and_the_empty_string() {
+        let read = |json: &str| {
+            super::datetime::server_local_option::deserialize(
+                &mut serde_json::Deserializer::from_str(json),
+            )
+        };
+        let at = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        assert_eq!(read(r#""2026-01-02T03:04:05Z""#).unwrap(), Some(at));
+        assert_eq!(read(r#""2026-01-02T05:04:05+02:00""#).unwrap(), Some(at));
+        assert_eq!(read("null").unwrap(), None);
+        assert_eq!(read(r#""""#).unwrap(), None);
+        assert!(read(r#""2026-13-02""#).is_err());
     }
 
     #[test]
