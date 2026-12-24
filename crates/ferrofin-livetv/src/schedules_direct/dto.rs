@@ -13,11 +13,17 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The Schedules Direct error codes (`SdErrorCode.cs`, v12.4), as published in
-/// the SD JSON API's error table. 2200, 2201, 7020 and 7030 are not in v12.4:
-/// jellyfin/jellyfin#18048 added them, in no release yet.
+/// The Schedules Direct error codes that change what is done next
+/// (`SdErrorCode.cs`), as published in the SD JSON API's error table. 1004,
+/// 1010, 2200, 2201, 7020, 7030 and the meaning of 4100 are not in v12.4:
+/// jellyfin/jellyfin#18048 added them, in no release yet. It lists every
+/// published code to log it by name; the log here has the number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
+    /// 1004.
+    TokenMissing,
+    /// 1010.
+    TokenInvalid,
     /// 2200.
     StationIdNotFound,
     /// 2201.
@@ -46,8 +52,8 @@ pub enum SdErrorCode {
     MaxLoginAttempts,
     /// 4010.
     MaxIpAttempts,
-    /// 4100.
-    MaxScheduleRequests,
+    /// 4100: "maximum lineup changes" (v12.4 has it as a schedule limit).
+    MaxLineupChanges,
     /// 5000.
     ImageNotFound,
     /// 5002.
@@ -68,6 +74,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn from_code(value: i64) -> Option<Self> {
         Some(match value {
+            1004 => Self::TokenMissing,
+            1010 => Self::TokenInvalid,
             2200 => Self::StationIdNotFound,
             2201 => Self::StationIdDeleted,
             3000 => Self::ServiceOffline,
@@ -82,7 +90,7 @@ impl SdErrorCode {
             4008 => Self::AccountInactive,
             4009 => Self::MaxLoginAttempts,
             4010 => Self::MaxIpAttempts,
-            4100 => Self::MaxScheduleRequests,
+            4100 => Self::MaxLineupChanges,
             5000 => Self::ImageNotFound,
             5002 => Self::MaxImageDownloads,
             5003 => Self::MaxImageDownloadsTrial,
@@ -97,6 +105,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn code(self) -> i64 {
         match self {
+            Self::TokenMissing => 1004,
+            Self::TokenInvalid => 1010,
             Self::StationIdNotFound => 2200,
             Self::StationIdDeleted => 2201,
             Self::ServiceOffline => 3000,
@@ -111,7 +121,7 @@ impl SdErrorCode {
             Self::AccountInactive => 4008,
             Self::MaxLoginAttempts => 4009,
             Self::MaxIpAttempts => 4010,
-            Self::MaxScheduleRequests => 4100,
+            Self::MaxLineupChanges => 4100,
             Self::ImageNotFound => 5000,
             Self::MaxImageDownloads => 5002,
             Self::MaxImageDownloadsTrial => 5003,
@@ -119,6 +129,15 @@ impl SdErrorCode {
             Self::ScheduleRangeExceeded => 7020,
             Self::ScheduleNotInLineup => 7030,
         }
+    }
+
+    /// Whether SD rejected the token itself, which a new login replaces.
+    #[must_use]
+    pub fn is_token_error(self) -> bool {
+        matches!(
+            self,
+            Self::TokenMissing | Self::TokenInvalid | Self::TokenExpired
+        )
     }
 
     /// `IsDefinitiveScheduleError` (jellyfin/jellyfin#18048): SD will never
@@ -145,6 +164,28 @@ pub struct ErrorDto {
     #[serde(deserialize_with = "error_code")]
     pub code: Option<i64>,
     /// `message`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
+}
+
+/// `StatusDto` (jellyfin/jellyfin#18048): the `/status` response.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusDto {
+    /// `systemStatus`.
+    #[serde(rename = "systemStatus", deserialize_with = "list")]
+    pub system_status: Vec<SystemStatusDto>,
+}
+
+/// `SystemStatusDto` (jellyfin/jellyfin#18048): one entry of the service's
+/// state.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SystemStatusDto {
+    /// `status`: `Online` or `Offline`.
+    #[serde(deserialize_with = "lenient_string")]
+    pub status: Option<String>,
+    /// `message`: what SD says about it.
     #[serde(deserialize_with = "error_message")]
     pub message: Option<String>,
 }
@@ -1003,6 +1044,8 @@ mod tests {
     #[test]
     fn the_error_code_table_is_v12_2s() {
         for (code, expected) in [
+            (1004, SdErrorCode::TokenMissing),
+            (1010, SdErrorCode::TokenInvalid),
             (3000, SdErrorCode::ServiceOffline),
             (3001, SdErrorCode::ServiceBusy),
             (4001, SdErrorCode::AccountExpired),
@@ -1015,7 +1058,7 @@ mod tests {
             (4008, SdErrorCode::AccountInactive),
             (4009, SdErrorCode::MaxLoginAttempts),
             (4010, SdErrorCode::MaxIpAttempts),
-            (4100, SdErrorCode::MaxScheduleRequests),
+            (4100, SdErrorCode::MaxLineupChanges),
             (5000, SdErrorCode::ImageNotFound),
             (5002, SdErrorCode::MaxImageDownloads),
             (5003, SdErrorCode::MaxImageDownloadsTrial),

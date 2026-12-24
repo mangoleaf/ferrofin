@@ -136,7 +136,8 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
   on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
-  program details and artwork, SD's error codes and daily limits); it is verified against
+  program details and artwork, SD's error codes and daily limits), with the pauses Jellyfin added
+  after 12.4 when SD is offline or refuses a login; it is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
   Schedules Direct account**. The HDHomeRun backend is a port of Jellyfin's `HdHomerunHost`:
   `discover.json`/`lineup.json`, UDP device discovery, the per-channel HTTP stream with

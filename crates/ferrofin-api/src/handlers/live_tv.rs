@@ -1667,8 +1667,8 @@ impl SetChannelMappingDto {
 /// returns that tuner channel's recomputed
 /// [`TunerChannelMapping`](ferrofin_model::live_tv::TunerChannelMapping).
 /// `400` when an id is missing or blank, `404` when the provider id or the
-/// tuner channel id names nothing, or, after the pair is stored, when a local
-/// XMLTV guide file is not there and no copy is cached.
+/// tuner channel id names nothing, or when a local XMLTV guide file is not there
+/// and no copy is cached, which stores nothing.
 async fn set_channel_mapping(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,

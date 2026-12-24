@@ -88,6 +88,8 @@ impl SourceFetcher for FakeSd {
 
     async fn send(&self, request: SourceRequest) -> Result<SourceResponse, ServiceError> {
         self.requests.lock().unwrap().push(request.clone());
+        // As a real request does, or joined callers would run in turn.
+        tokio::task::yield_now().await;
         let path = route_path(&request.url).to_owned();
         let mut routes = self.routes.lock().unwrap();
         let Some((_, _, responses)) = routes
@@ -130,6 +132,23 @@ fn setup() -> (Arc<FakeSd>, tempfile::TempDir, SchedulesDirect) {
     let dir = tempfile::tempdir().expect("tempdir");
     let sd = provider(&fake, &dir);
     (fake, dir, sd)
+}
+
+fn info_with_lineup() -> ListingsProviderInfo {
+    ListingsProviderInfo {
+        listings_id: Some("USA-OTA-90210".to_owned()),
+        ..info()
+    }
+}
+
+/// Lets `minutes` pass for the login back-off, the offline hour and the status
+/// check.
+fn pass(sd: &SchedulesDirect, minutes: i64) {
+    let by = Duration::minutes(minutes);
+    let mut account = sd.account();
+    account.login_after = account.login_after.map(|at| at - by);
+    account.offline_until = account.offline_until.map(|at| at - by);
+    account.status_checked = account.status_checked.map(|at| at - by);
 }
 
 #[tokio::test]
@@ -327,47 +346,256 @@ async fn a_login_refused_inside_a_200_disables_the_account() {
     assert_eq!(fake.sent("/token").len(), 1);
 }
 
-/// Codes 3000/3001/4004 back off for the login window; a later save resets it.
+/// A busy service (3001) and a locked account (4004) pause the logins for 30
+/// minutes, an offline one (3000) for an hour. A later save asks at once.
+#[rstest::rstest]
+#[case(fixture("token_offline_response.json"), 60)]
+#[case(r#"{"code":3001}"#.to_owned(), 30)]
+#[case(r#"{"code":4004}"#.to_owned(), 30)]
 #[tokio::test]
-async fn a_transient_login_error_backs_off_until_the_provider_is_saved() {
-    let (fake, _dir, sd) = setup();
-    fake.answer(
-        RequestMethod::Post,
-        "/token",
-        &[(400, &fixture("token_offline_response.json"))],
-    );
-    assert!(sd.get_lineups(&info(), None, None).await.is_err());
-    // Within the back-off nothing is sent.
-    assert!(sd.get_lineups(&info(), None, None).await.is_err());
-    assert_eq!(fake.sent("/token").len(), 1);
+async fn a_transient_login_error_backs_off_until_the_provider_is_saved(
+    #[case] refusal: String,
+    #[case] minutes: i64,
+) {
+    for saved_again in [false, true] {
+        let (fake, _dir, sd) = setup();
+        fake.answer(RequestMethod::Post, "/token", &[(400, &refusal)]);
+        fake.answer(RequestMethod::Get, "/headends", &[(200, "[]")]);
+        assert!(sd.get_lineups(&info(), None, None).await.is_err());
+        fake.login_ok();
+        pass(&sd, minutes - 1);
+        assert!(sd.get_lineups(&info(), None, None).await.is_err());
+        assert_eq!(fake.sent("/token").len(), 1);
 
-    fake.login_ok();
-    sd.validate(&info(), true, false)
-        .await
-        .expect("saved again");
-    assert_eq!(fake.sent("/token").len(), 2);
+        if saved_again {
+            sd.validate(&info(), true, false).await.expect("saved");
+        } else {
+            pass(&sd, 1);
+        }
+        assert!(sd.get_lineups(&info(), None, None).await.is_ok());
+        assert_eq!(fake.sent("/token").len(), 2);
+    }
 }
 
-/// A `4xx` from `/token` that no SD code explains starts the back-off too
-/// (`GetToken`'s catch).
+/// A refusal from `/token` that no SD code explains starts the back-off too
+/// (`GetToken`'s catch), inside a `200` as well.
+#[rstest::rstest]
+#[case(429, "slow down")]
+#[case(200, r#"{"code":9998}"#)]
 #[tokio::test]
-async fn an_unexplained_4xx_login_backs_off() {
+async fn an_unexplained_login_refusal_backs_off(#[case] status: u16, #[case] body: &str) {
     let (fake, _dir, sd) = setup();
-    fake.answer(RequestMethod::Post, "/token", &[(429, "slow down")]);
-    let err = sd.get_lineups(&info(), None, None).await.expect_err("429");
+    fake.answer(RequestMethod::Post, "/token", &[(status, body)]);
+    let err = sd
+        .get_lineups(&info(), None, None)
+        .await
+        .expect_err("refused");
     assert!(matches!(err, ServiceError::Backend(_)), "{err:?}");
     assert!(sd.get_lineups(&info(), None, None).await.is_err());
     assert_eq!(fake.sent("/token").len(), 1);
 }
 
-/// An expired token (4006), or a `403` without an SD code, is refreshed and
-/// the request sent once more, with the new token.
+/// `GetLineups_AccountLimitReached_StopsLoggingIn` (jellyfin/jellyfin#18048):
+/// 4009 and 4010 count logins, so asking for a token again is what earned them.
+/// 4009 clears a day after the first login. 4010 holds until the provider is
+/// saved again.
+#[rstest::rstest]
+#[case(403, 4009)]
+#[case(200, 4009)]
+#[case(403, 4010)]
+#[tokio::test]
+async fn an_account_limit_stops_the_logins(#[case] status: u16, #[case] code: i64) {
+    let (fake, _dir, sd) = setup();
+    let refusal = format!(r#"{{"response":"TOO_MANY","code":{code}}}"#);
+    fake.answer(RequestMethod::Post, "/token", &[(status, &refusal)]);
+    fake.answer(RequestMethod::Get, "/headends", &[(200, "[]")]);
+    assert!(sd.get_lineups(&info(), None, None).await.is_err());
+
+    // The credentials would work again, but nothing may find out by asking.
+    fake.login_ok();
+    pass(&sd, 31);
+    assert!(sd.get_lineups(&info(), None, None).await.is_err());
+    pass(&sd, 23 * 60);
+    assert!(sd.get_lineups(&info(), None, None).await.is_err());
+    assert_eq!(fake.sent("/token").len(), 1);
+
+    pass(&sd, 60);
+    assert_eq!(
+        sd.get_lineups(&info(), None, None).await.is_ok(),
+        code == 4009
+    );
+    sd.validate(&info(), true, false)
+        .await
+        .expect("saved again");
+    assert!(sd.get_lineups(&info(), None, None).await.is_ok());
+}
+
+/// Callers that wait for the same login take its refusal: a second login is
+/// what a 4009 counts.
+#[tokio::test]
+async fn waiting_callers_do_not_repeat_a_refused_login() {
+    let (fake, _dir, sd) = setup();
+    fake.answer(RequestMethod::Post, "/token", &[(403, r#"{"code":4009}"#)]);
+    let info = info();
+    let (one, two) = tokio::join!(
+        sd.get_lineups(&info, None, None),
+        sd.get_lineups(&info, None, None)
+    );
+    assert!(one.is_err() && two.is_err());
+    assert_eq!(fake.sent("/token").len(), 1);
+}
+
+/// What the status check learns about the account counts before any data is
+/// asked for, and a lineup search, the channel mapping and the refresh say why.
+#[rstest::rstest]
+#[case(4009, "waiting before the next login")]
+#[case(4010, "save the listings provider again")]
+#[tokio::test]
+async fn a_status_that_refuses_the_account_stops_the_guide(
+    #[case] code: i64,
+    #[case] reason: &str,
+) {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    let refusal = format!(r#"{{"code":{code}}}"#);
+    fake.answer(RequestMethod::Get, "/status", &[(403, &refusal)]);
+    let programs = sd
+        .get_programs(&info(), "20454", start, start + Duration::days(1))
+        .await;
+    assert_eq!(programs.expect("unavailable"), None);
+    assert_eq!(fake.sent("/schedules").len(), 0);
+    assert!(sd.unavailable_reason().expect("reason").contains(reason));
+    let lineups = sd.get_lineups(&info(), None, None).await;
+    let err = lineups.expect_err("why");
+    assert!(matches!(&err, ServiceError::Unauthorized(m) if m.contains(reason)));
+    let save = sd.validate(&info_with_lineup(), false, true).await;
+    let err = save.expect_err("why");
+    assert!(matches!(&err, ServiceError::Unauthorized(m) if m.contains(reason)));
+}
+
+/// A `403` whose code the table does not define is not a rejected token: a new
+/// login would answer nothing, once for every station of a refresh
+/// (jellyfin/jellyfin#18045).
+#[tokio::test]
+async fn an_unknown_code_on_a_403_does_not_log_in_again() {
+    let (fake, _dir, sd) = setup();
+    fake.login_ok();
+    fake.answer(
+        RequestMethod::Get,
+        "/lineups/USA-OTA-90210",
+        &[(403, r#"{"code":9998}"#)],
+    );
+    assert!(sd.get_channels(&info_with_lineup()).await.is_err());
+    assert_eq!(fake.sent("/lineups/USA-OTA-90210").len(), 1);
+    assert_eq!(fake.sent("/token").len(), 1);
+}
+
+/// `GetProgramsAsync_ServiceOffline_DoesNotLogInAgainDuringTheOfflineHour`
+/// (jellyfin/jellyfin#18048): `/status` answering 3000 stops everything, logins
+/// included, for the hour SD asks for.
+#[tokio::test]
+async fn an_offline_service_is_left_alone_for_an_hour() {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    let end = start + Duration::days(1);
+    fake.answer(RequestMethod::Get, "/status", &[(200, r#"{"code":3000}"#)]);
+    for _ in 0..3 {
+        let programs = sd.get_programs(&info(), "20454", start, end).await;
+        assert_eq!(programs.expect("unavailable"), None);
+    }
+    pass(&sd, 59);
+    let programs = sd.get_programs(&info(), "20454", start, end).await;
+    assert_eq!(programs.expect("unavailable"), None);
+    assert_eq!(fake.sent("/token").len(), 1);
+    assert_eq!(fake.sent("/status").len(), 1);
+    assert_eq!(fake.sent("/schedules").len(), 0);
+
+    fake.answer(RequestMethod::Get, "/status", &[(200, r#"{"code":0}"#)]);
+    pass(&sd, 1);
+    let programs = sd.get_programs(&info(), "20454", start, end).await;
+    assert!(programs.expect("read").is_some());
+}
+
+/// `GetProgramsAsync_SystemOffline`/`GetChannels_SystemOffline`
+/// (jellyfin/jellyfin#18048): any entry of the status can be the one that says
+/// the service is offline. Nothing else is asked, and a save or a lineup search
+/// says why it failed.
+#[tokio::test]
+async fn a_status_of_offline_stops_every_request() {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    let offline = r#"{"code":0,"systemStatus":[
+        {"date":"2026-12-23T00:00:00Z","status":"Online","message":"OK"},
+        {"date":"2026-12-23T00:00:00Z","status":"offline","message":"Maintenance."}]}"#;
+    fake.answer(RequestMethod::Get, "/status", &[(200, offline)]);
+    assert_eq!(
+        sd.get_channels(&info_with_lineup())
+            .await
+            .expect("unavailable"),
+        None
+    );
+    assert_eq!(
+        sd.get_programs(&info(), "20454", start, start + Duration::days(1))
+            .await
+            .expect("unavailable"),
+        None
+    );
+    for failed in [
+        sd.get_lineups(&info(), None, None).await.map(|_| ()),
+        sd.validate(&info_with_lineup(), true, false).await,
+        sd.validate(&info_with_lineup(), false, true).await,
+    ] {
+        let err = failed.expect_err("offline");
+        assert!(err.to_string().contains("offline"), "{err}");
+    }
+    let others: Vec<String> = fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| route_path(&r.url).to_owned())
+        .filter(|path| path != "/token" && path != "/status")
+        .collect();
+    assert_eq!(others, Vec::<String>::new());
+}
+
+/// The status is asked once for the ten minutes a guide refresh takes, not once
+/// a station, and a check that fails is neither repeated nor a reason to stop.
+#[rstest::rstest]
+#[case::online(200, r#"{"code":0,"systemStatus":[{"status":"Online"}]}"#)]
+#[case::failed(500, "boom")]
+#[case::unreadable(200, "[]")]
+#[tokio::test]
+async fn the_status_is_checked_once(#[case] status: u16, #[case] body: &str) {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    fake.answer(RequestMethod::Get, "/status", &[(status, body)]);
+    for _ in 0..3 {
+        let programs = sd
+            .get_programs(&info(), "20454", start, start + Duration::days(1))
+            .await;
+        assert!(programs.expect("read").is_some());
+    }
+    let sent = fake.sent("/status");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].headers[0].0, "token");
+    pass(&sd, 10);
+    sd.get_channels(&info_with_lineup()).await.expect_err("404");
+    assert_eq!(fake.sent("/status").len(), 2);
+}
+
+/// A rejected token (missing 1004, invalid 1010, expired 4006), or a `403`
+/// without an SD code, is replaced and the request sent once more, with the new
+/// token.
 #[rstest::rstest]
 #[case(400, r#"{"code":4006}"#)]
 #[case(200, r#"{"code":4006}"#)]
+#[case(403, r#"{"code":1004}"#)]
+#[case(200, r#"{"code":1004}"#)]
+#[case(400, r#"{"code":1010}"#)]
 #[case(403, "")]
 #[tokio::test]
-async fn an_expired_token_is_refreshed_once(#[case] status: u16, #[case] body: &str) {
+async fn a_rejected_token_is_replaced_once(#[case] status: u16, #[case] body: &str) {
     let (fake, _dir, sd) = setup();
     fake.answer(
         RequestMethod::Post,
@@ -405,6 +633,40 @@ async fn an_expired_token_is_refreshed_once(#[case] status: u16, #[case] body: &
         &[(status, body)],
     );
     assert!(sd.get_channels(&listings).await.is_err());
+}
+
+/// One rejection costs one login: a request that still carries the old token
+/// takes the new one.
+#[tokio::test]
+async fn a_token_replaced_part_way_is_not_replaced_again() {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    for path in ["/schedules", "/programs"] {
+        let good = {
+            let routes = fake.routes.lock().unwrap();
+            let route = routes.iter().find(|(_, p, _)| p == path);
+            route.expect("route").2[0].1.clone()
+        };
+        fake.answer(
+            RequestMethod::Post,
+            path,
+            &[(400, r#"{"code":1010}"#), (200, &good)],
+        );
+    }
+    fake.answer(
+        RequestMethod::Post,
+        "/token",
+        &[
+            (200, r#"{"code":0,"message":"OK","token":"first"}"#),
+            (200, r#"{"code":0,"message":"OK","token":"second"}"#),
+        ],
+    );
+    let programs = sd
+        .get_programs(&info(), "20454", start, start + Duration::days(1))
+        .await;
+    assert!(programs.expect("read").is_some());
+    assert_eq!(fake.sent("/programs")[1].headers[0].1, "second");
+    assert_eq!(fake.sent("/token").len(), 2);
 }
 
 /// `GetChannels`: the station map, numbered by the logical channel number,
@@ -518,8 +780,8 @@ async fn only_adding_a_lineup_ends_at_the_response_headers() {
 }
 
 /// `Validate` with `validateListings`: the lineup is added to the account only
-/// when it is not already there; SD's `400` for an account with no lineups is
-/// "not there"; and a refusal to add it is logged, not raised.
+/// when it is not already there, and SD's `400` for an account with no lineups
+/// is "not there".
 #[tokio::test]
 async fn validate_listings_adds_a_missing_lineup_to_the_account() {
     let (fake, _dir, sd) = setup();
@@ -540,7 +802,7 @@ async fn validate_listings_adds_a_missing_lineup_to_the_account() {
         fake.answer(
             RequestMethod::Put,
             &format!("/lineups/{listings_id}"),
-            &[(400, r#"{"code":2100}"#)],
+            &[(200, r#"{"code":0}"#)],
         );
         let with_lineup = ListingsProviderInfo {
             listings_id: Some(listings_id.to_owned()),
@@ -572,6 +834,35 @@ async fn validate_listings_adds_a_missing_lineup_to_the_account() {
     }
     let err = sd.validate(&info(), false, true).await.expect_err("no id");
     assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
+
+    // A save that checks neither asks nothing, the status included.
+    fake.requests.lock().unwrap().clear();
+    sd.validate(&info(), false, false).await.expect("unchecked");
+    assert_eq!(fake.requests.lock().unwrap().len(), 0);
+}
+
+/// `Validate_LineupCannotBeAdded_Throws` (jellyfin/jellyfin#18048): a save that
+/// could not add the lineup would leave a provider without one, so it fails.
+/// Too many lineup changes today (4100) say nothing about guide data.
+#[tokio::test]
+async fn a_lineup_that_cannot_be_added_fails_the_save() {
+    let (fake, _dir, sd) = setup();
+    fake.login_ok();
+    fake.answer(RequestMethod::Get, "/lineups", &[(200, "{}")]);
+    fake.answer(
+        RequestMethod::Put,
+        "/lineups/USA-OTA-90210",
+        &[(
+            403,
+            r#"{"response":"MAX_LINEUP_CHANGES_REACHED","code":4100}"#,
+        )],
+    );
+    let err = sd
+        .validate(&info_with_lineup(), false, true)
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("code 4100"), "{err}");
+    assert!(!sd.is_metadata_limit_active());
 }
 
 /// A minimal `/programs` entry.
@@ -771,7 +1062,7 @@ fn audio_comes_from_the_audio_properties(
     assert_eq!(program.audio, expected);
 }
 
-/// A metadata limit (4100) stops guide requests until SD resets; it survives a
+/// A login limit (4009) stops guide requests until SD resets; it survives a
 /// restart through its marker file, and a marker from an earlier day expires.
 #[tokio::test]
 async fn the_metadata_limit_stops_guide_requests_and_persists() {
@@ -780,7 +1071,7 @@ async fn the_metadata_limit_stops_guide_requests_and_persists() {
     fake.answer(
         RequestMethod::Post,
         "/schedules",
-        &[(400, r#"{"code":4100}"#)],
+        &[(403, r#"{"code":4009}"#)],
     );
     let window = (Utc::now(), Utc::now() + Duration::days(1));
     assert!(
@@ -805,6 +1096,12 @@ async fn the_metadata_limit_stops_guide_requests_and_persists() {
             .await
             .expect("limited"),
         None
+    );
+    assert!(
+        again
+            .unavailable_reason()
+            .expect("reason")
+            .contains("00:00 UTC")
     );
 
     // Yesterday's marker has expired and is removed.
@@ -922,10 +1219,13 @@ async fn a_queued_programme_fails_the_station(#[case] refusal: &str) {
 }
 
 /// The login-attempt bans (4009/4010) set both daily limits.
+#[rstest::rstest]
+#[case(r#"{"code":4009}"#)]
+#[case(r#"{"code":4010}"#)]
 #[tokio::test]
-async fn a_login_attempt_ban_sets_both_daily_limits() {
+async fn a_login_attempt_ban_sets_both_daily_limits(#[case] refusal: &str) {
     let (fake, dir, sd) = setup();
-    fake.answer(RequestMethod::Post, "/token", &[(400, r#"{"code":4010}"#)]);
+    fake.answer(RequestMethod::Post, "/token", &[(400, refusal)]);
     assert!(sd.validate(&info(), true, false).await.is_err());
     assert!(sd.is_image_daily_limit_active());
     assert!(sd.is_metadata_limit_active());
