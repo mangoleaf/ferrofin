@@ -1,0 +1,367 @@
+//! `ferrofin_db::sql` on PostgreSQL: the write lock between two servers, what a
+//! failed statement does to its transaction, and values on the way in and out.
+
+use std::time::Duration;
+
+use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
+use ferrofin_db::{Database, DbError, sql};
+use futures_util::TryStreamExt as _;
+
+/// Two servers on one new database, which `schema` has set up.
+async fn two_servers(
+    schema: &'static [&'static str],
+) -> Option<(TestDatabase, Database, Database)> {
+    let server = TestServer::from_env()?;
+    let database = server.create("").await;
+    let (one, other) = (database.open().await, database.open().await);
+    for statement in schema {
+        run(&one, statement).await;
+    }
+    Some((database, one, other))
+}
+
+/// Runs one bare statement on the writer.
+async fn run(db: &Database, statement: &'static str) -> u64 {
+    sql::query(statement)
+        .execute(db.writer())
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        .rows_affected()
+}
+
+async fn number(db: &Database, query: &'static str) -> i64 {
+    sql::query_scalar::<i64>(query)
+        .fetch_one(db.pool())
+        .await
+        .expect(query)
+}
+
+const COUNTER: &[&str] = &[
+    "CREATE TABLE counter (n BIGINT NOT NULL)",
+    "INSERT INTO counter VALUES (0)",
+];
+
+/// Two servers read a row and write what they made of it, many times at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_update_is_lost_between_two_servers() {
+    const EACH: i64 = 100;
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let count = async |db: Database| {
+        for _ in 0..EACH {
+            let mut tx = db.writer().begin_write().await.expect("begin");
+            let n: i64 = sql::query_scalar("SELECT n FROM counter")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read");
+            sql::query("UPDATE counter SET n = $1")
+                .bind(n + 1)
+                .execute(&mut *tx)
+                .await
+                .expect("write");
+            tx.commit().await.expect("commit");
+        }
+    };
+    tokio::join!(count(one.clone()), count(other));
+    assert_eq!(number(&one, "SELECT n FROM counter").await, 2 * EACH);
+}
+
+/// However a write transaction ends, the next server gets the lock: dropped, as
+/// by a `?` before its commit, after a statement that failed too, or given up
+/// while it still waited, as when a client hangs up.
+#[tokio::test]
+async fn an_abandoned_transaction_gives_the_lock_back() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let write = async |db: &Database| {
+        let tx = tokio::time::timeout(Duration::from_secs(5), db.writer().begin_write()).await;
+        tx.expect("the lock is free").expect("begin")
+    };
+    for (statement, fails) in [("SELECT 1", false), ("SELECT 1 / 0", true)] {
+        let mut tx = write(&one).await;
+        let ran = sql::query(statement).execute(&mut *tx).await;
+        assert_eq!(ran.is_err(), fails);
+        drop(tx);
+        write(&other).await.commit().await.expect("commit");
+    }
+    let held = write(&one).await;
+    let waiting = other.writer().begin_write();
+    let given_up = tokio::time::timeout(Duration::from_millis(100), waiting).await;
+    assert!(given_up.is_err(), "it did not wait");
+    held.commit().await.expect("commit");
+    write(&one).await.commit().await.expect("commit");
+    write(&other).await.commit().await.expect("commit");
+}
+
+/// The reads of one transaction see the same rows, whatever is committed between
+/// them, and it does not write.
+#[tokio::test]
+async fn a_read_transaction_sees_one_state() {
+    const READ: &str = "SELECT n FROM counter";
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let mut conn = one.pool().acquire().await.expect("connection");
+    let on_conn = conn.begin().await.expect("begin");
+    let on_pool = one.pool().begin().await.expect("begin");
+    for mut tx in [on_conn, on_pool] {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let n: i64 = sql::query_scalar(READ)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read");
+            seen.push(n);
+            run(&other, "UPDATE counter SET n = n + 1").await;
+        }
+        assert_eq!(seen[0], seen[1]);
+        let write = sql::query("UPDATE counter SET n = 0")
+            .execute(&mut *tx)
+            .await;
+        assert!(write.is_err(), "it holds no lock");
+    }
+    assert_eq!(number(&one, READ).await, 4);
+}
+
+/// Reads never wait for the lock, on the writer included.
+#[tokio::test]
+async fn reads_do_not_wait_for_the_write_lock() {
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let tx = one.writer().begin_write().await.expect("begin");
+    let read = async {
+        let sql = "\n  select n FROM counter";
+        let on_pool: i64 = sql::query_scalar(sql)
+            .fetch_one(other.writer())
+            .await
+            .expect("read");
+        let mut conn = other.writer().acquire().await.expect("connection");
+        let on_conn: Vec<i64> = sql::query_scalar(sql)
+            .fetch_all(&mut conn)
+            .await
+            .expect("read");
+        (on_pool, on_conn)
+    };
+    let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+    assert_eq!(read.expect("no wait"), (0, vec![0]));
+    tx.rollback().await.expect("rollback");
+}
+
+/// A statement that failed takes the whole transaction with it, so a commit
+/// after it must not look like success.
+#[tokio::test]
+async fn a_commit_after_an_ignored_error_is_an_error() {
+    let Some((_database, db, _)) = two_servers(COUNTER).await else {
+        return;
+    };
+    for fails in [
+        "SELECT n / 0 FROM counter",
+        "INSERT INTO counter VALUES (NULL)",
+    ] {
+        let mut tx = db.writer().begin_write().await.expect("begin");
+        sql::query("UPDATE counter SET n = 7")
+            .execute(&mut *tx)
+            .await
+            .expect("write");
+        assert!(sql::query(fails).execute(&mut *tx).await.is_err());
+        let error = tx.commit().await.expect_err("nothing was kept");
+        assert!(error.to_string().contains("nothing of it was kept"));
+        assert_eq!(number(&db, "SELECT n FROM counter").await, 0, "{fails}");
+    }
+    // As rows are read, too.
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    let read: Result<Vec<sql::Row>, _> = sql::query("SELECT n / 0 FROM counter")
+        .fetch(&mut *tx)
+        .try_collect()
+        .await;
+    assert!(read.is_err());
+    let one = sql::query("SELECT 1").fetch_optional(&mut *tx).await;
+    assert!(one.is_err(), "the transaction is over");
+    assert!(tx.commit().await.is_err());
+    // An error of this side's making is none of the server's.
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    let none = sql::query("SELECT n FROM counter WHERE n < 0")
+        .fetch_one(&mut *tx)
+        .await;
+    assert!(matches!(none, Err(sqlx::Error::RowNotFound)));
+    tx.commit().await.expect("commit");
+}
+
+/// The same inside a savepoint that is rolled back leaves the rest to commit;
+/// a savepoint's own commit is refused like the transaction's.
+#[tokio::test]
+async fn a_failure_undone_with_its_savepoint_does_not_count() {
+    let Some((_database, db, _)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    sql::query("UPDATE counter SET n = 7")
+        .execute(&mut *tx)
+        .await
+        .expect("write");
+    for commits in [false, true] {
+        let mut savepoint = tx.begin().await.expect("savepoint");
+        let failed = sql::query("INSERT INTO counter VALUES (NULL)")
+            .execute(&mut *savepoint)
+            .await;
+        assert!(failed.is_err());
+        if commits {
+            savepoint.commit().await.expect_err("nothing was kept");
+        } else {
+            savepoint.rollback().await.expect("rollback");
+        }
+    }
+    let mut savepoint = tx.begin().await.expect("savepoint");
+    sql::query("UPDATE counter SET n = n + 1")
+        .execute(&mut *savepoint)
+        .await
+        .expect("write");
+    savepoint.commit().await.expect("release");
+    tx.commit().await.expect("commit");
+    assert_eq!(number(&db, "SELECT n FROM counter").await, 8);
+    // No savepoint can begin in a transaction that is over.
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    assert!(sql::query("SELECT 1 / 0").execute(&mut *tx).await.is_err());
+    assert!(tx.begin().await.is_err());
+    assert!(tx.commit().await.is_err());
+}
+
+/// Every kind of value goes in and comes out, NULL among them, through every way
+/// to read.
+#[tokio::test]
+async fn values_round_trip() {
+    type Values = (bool, i32, i64, f64, String, Vec<u8>);
+    type Nulls = (
+        Option<bool>,
+        Option<i32>,
+        Option<i64>,
+        Option<f64>,
+        Option<String>,
+        Option<Vec<u8>>,
+    );
+    const INSERT: &str = "INSERT INTO v VALUES ($1, $2, $3, $4, $5, $6) RETURNING *";
+    const READ: &str = "SELECT * FROM v";
+    let Some((_database, db, _)) = two_servers(&[
+        "CREATE TABLE v (a BOOLEAN, b INTEGER, c BIGINT, d DOUBLE PRECISION, e TEXT, f BYTEA)",
+    ])
+    .await
+    else {
+        return;
+    };
+    let values: Values = (true, 7, 1 << 40, 0.5, "é".to_owned(), vec![0, 255]);
+    let insert = || {
+        sql::query_as::<Values>(INSERT)
+            .bind(true)
+            .bind(7)
+            .bind(1_i64 << 40)
+            .bind(0.5)
+            .bind("é")
+            .bind(vec![0_u8, 255])
+    };
+    assert_eq!(insert().fetch_one(db.writer()).await.expect("one"), values);
+    let all = insert().fetch_all(db.writer()).await.expect("all");
+    assert_eq!(all, std::slice::from_ref(&values));
+    let mut conn = db.writer().acquire().await.expect("connection");
+    assert_eq!(
+        insert().fetch_optional(&mut conn).await.expect("optional"),
+        Some(values.clone())
+    );
+    let streamed: Vec<Values> = insert()
+        .fetch(&mut conn)
+        .try_collect()
+        .await
+        .expect("stream");
+    assert_eq!(streamed, std::slice::from_ref(&values));
+    drop(conn);
+    let nulls: Nulls = sql::query_as(INSERT)
+        .bind(None::<bool>)
+        .bind(None::<i32>)
+        .bind(None::<i64>)
+        .bind(None::<f64>)
+        .bind(None::<&str>)
+        .bind(None::<Vec<u8>>)
+        .fetch_one(db.writer())
+        .await
+        .expect("nulls");
+    assert_eq!(nulls, (None, None, None, None, None, None));
+    let nan: Option<f64> = sql::query_scalar("SELECT $1")
+        .bind(f64::NAN)
+        .fetch_one(db.pool())
+        .await
+        .expect("NaN");
+    assert_eq!(nan, None, "as SQLite stores it");
+    assert_eq!(run(&db, "DELETE FROM v WHERE a IS NULL").await, 1);
+
+    // The reader pool, its connections and its transactions.
+    let mut tx = db.pool().begin().await.expect("begin");
+    let in_tx: Vec<Values> = sql::query_as(READ).fetch_all(&mut *tx).await.expect("tx");
+    tx.rollback().await.expect("rollback");
+    let mut conn = db.pool().acquire().await.expect("connection");
+    let on_conn: Vec<Values> = sql::query_as(READ)
+        .fetch_all(&mut conn)
+        .await
+        .expect("connection");
+    assert!(conn.cached_statements_size() > 0);
+    let mut tx = conn.begin().await.expect("begin");
+    let row = sql::query(READ).fetch_one(&mut *tx).await.expect("row");
+    tx.commit().await.expect("commit");
+    assert_eq!((in_tx, on_conn), (vec![values.clone(); 4], vec![values; 4]));
+    assert_eq!(row.get::<i64, _>("c"), 1 << 40);
+    assert_eq!(row.try_get::<String, _>(4).expect("text"), "é");
+    assert!(row.try_get::<i64, _>("e").is_err(), "text is no number");
+}
+
+/// PostgreSQL's text holds no NUL. A value with one is stored without it, and
+/// found by the value with it.
+#[tokio::test]
+async fn a_nul_character_is_left_out_of_text() {
+    let Some((_database, db, _)) = two_servers(&["CREATE TABLE names (name TEXT)"]).await else {
+        return;
+    };
+    sql::query("INSERT INTO names VALUES ($1)")
+        .bind("Channel\0 5\0")
+        .execute(db.writer())
+        .await
+        .expect("stored");
+    let found: String = sql::query_scalar("SELECT name FROM names WHERE name = $1")
+        .bind("Channel\0 5\0".to_owned())
+        .fetch_one(db.pool())
+        .await
+        .expect("found");
+    assert_eq!(found, "Channel 5");
+}
+
+/// What the metrics sampler and the health check ask of the handle, and what
+/// only SQLite can do: an error, never a panic.
+#[tokio::test]
+async fn the_handle_answers_on_postgresql() {
+    let Some((_database, db, _)) = two_servers(COUNTER).await else {
+        return;
+    };
+    db.can_connect().await.expect("answers");
+    let held = db.pool().acquire().await.expect("connection");
+    let size = db.pool().size();
+    assert!(size >= 1);
+    assert!(db.pool().num_idle() < usize::try_from(size).expect("small"));
+    drop(held);
+
+    let file = std::path::Path::new("never-written.db");
+    for refused in [
+        db.snapshot_to(file).await.err(),
+        db.snapshot_once("db.pre-test").await.err(),
+        db.truncate_wal().await.err(),
+        db.sqlite_pool().err(),
+        db.sqlite_writer().err(),
+    ] {
+        assert!(matches!(refused, Some(DbError::SqliteOnly)), "{refused:?}");
+    }
+    assert!(!file.exists());
+    let no_schema = db.run_migrations().await.expect_err("no schema yet");
+    assert!(no_schema.to_string().contains("no schema"), "{no_schema}");
+
+    db.close().await;
+    assert!(db.is_closed() && db.writer().is_closed());
+}

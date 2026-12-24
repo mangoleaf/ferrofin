@@ -86,7 +86,9 @@ where
 {
     const STORED: &str = "SELECT typeof(?1), CAST(?1 AS TEXT)";
     let pool = pool().await;
-    let Pool::Sqlite(raw) = &pool;
+    let Pool::Sqlite(raw) = &pool else {
+        panic!("SQLite")
+    };
     let through_sqlx: (String, Option<String>) = sqlx::query_as(STORED)
         .bind(value.clone())
         .fetch_one(raw)
@@ -429,7 +431,9 @@ macro_rules! built {
 #[tokio::test]
 async fn a_built_statement_is_the_one_sqlx_builds() {
     let pool = pool().await;
-    let Pool::Sqlite(raw) = &pool;
+    let Pool::Sqlite(raw) = &pool else {
+        panic!("SQLite")
+    };
     let (sql, rows) = built!(sql, &pool);
     assert_eq!(
         sql,

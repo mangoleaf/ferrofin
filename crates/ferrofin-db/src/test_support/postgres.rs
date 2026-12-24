@@ -14,8 +14,12 @@
 //! the image's `postgres` is. Each running test holds up to seven connections,
 //! so a run of many tests at once needs the higher `max_connections`.
 //!
-//! A test asks for [`TestServer::from_env`], returns early on `None`, and
-//! creates what it needs:
+//! With the variable set, [`test_db`](super::test_db) opens a PostgreSQL
+//! database too, so a test that uses it fails until every statement it runs is
+//! ported: hence the filter above.
+//!
+//! A test that is about PostgreSQL asks for [`TestServer::from_env`], returns
+//! early on `None`, and creates what it needs:
 //!
 //! ```ignore
 //! let Some(server) = TestServer::from_env() else { return };
@@ -29,6 +33,7 @@ use ferrofin_model::secret::Secret;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions as _};
 
+use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings};
 
 /// The variable that names the PostgreSQL server for tests.
@@ -71,13 +76,19 @@ impl TestServer {
     /// When its value is no PostgreSQL URL.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let Some(url) = std::env::var(TEST_DATABASE_URL)
-            .ok()
-            .filter(|url| !url.is_empty())
-        else {
+        let server = Self::configured();
+        if server.is_none() {
             eprintln!("skipped: {TEST_DATABASE_URL} is not set");
-            return None;
-        };
+        }
+        server
+    }
+
+    /// [`from_env`](Self::from_env) without the line, for what runs on SQLite
+    /// then.
+    pub(super) fn configured() -> Option<Self> {
+        let url = std::env::var(TEST_DATABASE_URL)
+            .ok()
+            .filter(|url| !url.is_empty())?;
         let options = PgConnectOptions::from_str(&url).expect("a PostgreSQL URL");
         // As the URL spells it: sqlx has no accessor for it, and one that needs
         // percent-encoding is not supported here.
@@ -191,6 +202,15 @@ impl TestDatabase {
     /// When it cannot be opened.
     pub async fn connect(&self) -> PostgresPools {
         connect(&self.settings).await
+    }
+
+    /// [`connect`](Self::connect), as the handle the managers take. Two of them
+    /// are two servers on one database.
+    ///
+    /// # Panics
+    /// When it cannot be opened.
+    pub async fn open(&self) -> Database {
+        Database::on_postgres(self.connect().await)
     }
 }
 

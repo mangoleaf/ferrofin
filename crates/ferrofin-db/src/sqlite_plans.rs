@@ -144,7 +144,7 @@ mod tests {
         let memory = crate::Database::connect_in_memory()
             .await
             .expect("memory connect");
-        let crate::database::BackendParts::Sqlite(parts) = &file.backend;
+        let parts = file.backend.sqlite().expect("SQLite");
         for pool in [
             file.sqlite_pool().expect("reader"),
             file.sqlite_writer().expect("writer"),
