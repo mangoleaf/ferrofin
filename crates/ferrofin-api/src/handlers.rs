@@ -9809,6 +9809,59 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Libraries/AvailableOptions",
+        upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
+        upstream_method: "GetLibraryOptionsInfo",
+        ferrofin: "handlers/library.rs get_available_options (FirstTimeSetupOrAuth, \
+               Policies.FirstTimeSetupOrDefault; representative_item_types, \
+               GetRepresentativeItemTypes; the media segment providers for a Video or an \
+               Audio type only, MediaSegmentManager.GetSupportedProviders, as ferrofin-core \
+               media_segment_manager.rs enabled_segment_providers lists them) → \
+               ferrofin-providers provider_manager.rs get_library_options_info (a disabled \
+               plugin's named metadata source left out) → \
+               library_options.rs library_options_info (GetAllMetadataPlugins' summaries as \
+               the providers() registry: each list from the representative types' own \
+               providers, once by name; default_enabled_for: IsSaverEnabledByDefault, \
+               IsMetadataFetcherEnabledByDefault and IsImageFetcherEnabledByDefault; the \
+               fetchers and the readers in GetMetadataProvidersInternal's and \
+               GetImageProvidersInternal's order over new LibraryOptions(): the server-wide \
+               MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
+               fetchers' order, the extractors last; the similarity providers \
+               remote first, only the local ones ticked) → ferrofin-model configuration.rs \
+               default_image_options (TypeOptions.DefaultImageOptions)",
+        date: "2026-12-23",
+        divergences: &[
+            "TheTVDB (series, seasons and episodes), fanart.tv (movies, series and seasons), \
+             Open Subtitles, LrcLib Lyrics and Intro Skipper are listed, and the image types \
+             the first two supply are supported, without a plugin installed: Ferrofin \
+             compiles them in (CLAUDE.md, Current scope), where stock v12.4 lists them only \
+             with their plugins.",
+            "TheTVDB plugin's movie providers and its Missing Episode Fetcher (series) are not \
+             ported, so neither is listed where Jellyfin with the plugin lists them. Fix \
+             paths: gl-1405 (movies), gl-2254 (missing episodes).",
+            "fanart.tv is named FanArt, where the Fanart plugin's providers are named Fanart. \
+             Fix path: gl-1990.",
+            "fanart.tv is not listed for box sets, music videos, artists and albums, nor the \
+             image types only it supplies, where the plugin supports them. Fix path: gl-1991.",
+            "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
+             listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
+             Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
+             Fanart first (seen on 12.4 with Fanart 15). Fix path: gl-2001.",
+            "A WASM plugin's metadata source is listed as an image fetcher of its types too, \
+             and adds nothing to SupportedImageTypes: its interface names no image types. Fix \
+             path: gl-1992.",
+            "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
+             once, upstream's at the restart. Fix path: gl-729.",
+            "The 401 (no or bad token, a disabled user) and 403 (a user without remote access, \
+             from outside the LAN) bodies are Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+            "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \
+             path: gl-1840.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "get",
         path: "/Library/MediaFolders",
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetMediaFolders",

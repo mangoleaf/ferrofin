@@ -614,7 +614,7 @@ fn local_providers() -> Vec<Provider> {
             "Season",
             "Episode",
             "MusicVideo",
-            "BoxSet",
+            "Video",
             "MusicAlbum",
             "MusicArtist",
         ],
@@ -623,8 +623,9 @@ fn local_providers() -> Vec<Provider> {
         images: NO_IMAGES,
     }];
     // `BoxSetXmlProvider` and `BoxSetXmlSaver` (`XmlProviderUtils.Name`):
-    // `GetPluginSummary<BoxSet>` lists both, so a Collections library's
-    // options offer the saver its `MetadataSavers` list must name.
+    // `GetPluginSummary<BoxSet>` lists both and no NFO reader or saver, so a
+    // Collections library's options offer the saver its `MetadataSavers` list
+    // must name.
     providers.push(Provider {
         name: crate::container_xml::SAVER_NAME,
         caps: &[Cap::LocalMetadata, Cap::MetadataSaver],
@@ -858,9 +859,19 @@ fn similarity_providers() -> Vec<Provider> {
             images: NO_IMAGES,
         },
         Provider {
+            // The kinds `GetSupportedProviders` takes (`Video` or `Audio`). For
+            // `AvailableOptions` the handler applies the same rule to the providers
+            // actually registered, in place of this row.
             name: "Intro Skipper",
             caps: &[Cap::MediaSegment],
-            types: &["Episode", "Movie"],
+            types: &[
+                "Movie",
+                "Episode",
+                "MusicVideo",
+                "Video",
+                "Audio",
+                "AudioBook",
+            ],
             default_enabled: true,
             compiled: true,
             images: NO_IMAGES,
@@ -1115,14 +1126,8 @@ pub fn library_options_info(
             .iter()
             .filter(|p| p.compiled && p.caps.contains(&cap))
             // Upstream takes every list from the representative types' plugin
-            // summaries only (`LibraryController.cs:876-879`). shortcut: the
-            // saver list stays unfiltered until the `Nfo` row's types match
-            // upstream's savers, and the handler replaces the media-segment
-            // list unfiltered (gl-1830).
-            .filter(|p| {
-                !matches!(cap, Cap::LocalMetadata | Cap::Subtitle | Cap::Lyric)
-                    || item_types.iter().any(|kind| p.applies_to(kind))
-            })
+            // summaries only (`LibraryController.cs:876-879`).
+            .filter(|p| item_types.iter().any(|kind| p.applies_to(kind)))
             // The saver/reader lists are not per-type, so the saver rule sees
             // the whole request (C# `IsSaverEnabledByDefault(name, itemTypes,
             // isNewLibrary)`: no saver in a new library, else the server's
@@ -1739,29 +1744,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn books_advertise_the_three_configurable_local_readers() {
-        let options = library_options_info(&["Book".to_owned()], true, &[], &[]);
-        let names: Vec<_> = options
-            .metadata_readers
-            .iter()
-            .map(|reader| reader.name.as_deref().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            ["Comic Provider", "EPUB Metadata", "Open Packaging Format"]
-        );
-        let movies = library_options_info(&["Movie".to_owned()], true, &[], &[]);
-        assert_eq!(movies.metadata_readers.len(), 1);
-        assert_eq!(movies.metadata_readers[0].name.as_deref(), Some("Nfo"));
-        let music = library_options_info(
-            &["MusicAlbum".to_owned(), "MusicArtist".to_owned()],
-            true,
-            &[],
-            &[],
-        );
-        assert_eq!(music.metadata_readers.len(), 1);
-        assert_eq!(music.metadata_readers[0].name.as_deref(), Some("Nfo"));
+    /// `GetLibraryOptionsInfo` takes the savers and the readers from the plugin
+    /// summaries of the library's representative types only
+    /// (`LibraryController.cs:876-899`). The lists are what Jellyfin 12.4
+    /// answers for each content type: NFO for every video, music and show type
+    /// (`MovieNfoSaver` and `VideoNfoProvider` take any `Video`), the XML pair
+    /// for a box set, no saver for a book, and nothing for a playlist, which
+    /// `GetAllMetadataPlugins` has no summary of.
+    #[rstest::rstest]
+    #[case::movies(&["Movie"], &["Nfo"], &["Nfo"])]
+    #[case::tvshows(&["Series", "Season", "Episode"], &["Nfo"], &["Nfo"])]
+    #[case::music(&["MusicArtist", "MusicAlbum", "Audio", "MusicVideo"], &["Nfo"], &["Nfo"])]
+    #[case::musicvideos(&["MusicVideo"], &["Nfo"], &["Nfo"])]
+    #[case::homevideos(&["Video", "Photo"], &["Nfo"], &["Nfo"])]
+    #[case::books(
+        &["Book", "AudioBook"],
+        &[],
+        &["Comic Provider", "EPUB Metadata", "Open Packaging Format"]
+    )]
+    #[case::boxsets(&["BoxSet"], &["Emby Xml"], &["Emby Xml"])]
+    #[case::playlists(&["Playlist"], &[], &[])]
+    #[case::no_content_type(&["Series", "Season", "Episode", "Movie"], &["Nfo"], &["Nfo"])]
+    fn savers_and_readers_follow_the_library_types(
+        #[case] types: &[&str],
+        #[case] savers: &[&str],
+        #[case] readers: &[&str],
+    ) {
+        let types: Vec<String> = types.iter().map(|t| (*t).to_owned()).collect();
+        let listed = |list: &[ferrofin_model::configuration::LibraryOptionInfoDto]| {
+            list.iter()
+                .map(|o| (o.name.clone().unwrap_or_default(), o.default_enabled))
+                .collect::<Vec<_>>()
+        };
+        let named = |names: &[&str], ticked: bool| {
+            names
+                .iter()
+                .map(|n| ((*n).to_owned(), ticked))
+                .collect::<Vec<_>>()
+        };
+        for is_new_library in [true, false] {
+            let info = library_options_info(&types, is_new_library, &[], &[]);
+            // A new library starts with no saver ticked.
+            assert_eq!(
+                listed(&info.metadata_savers),
+                named(savers, !is_new_library)
+            );
+            assert_eq!(listed(&info.metadata_readers), named(readers, true));
+        }
     }
 
     /// A books library's readers come in the server-wide

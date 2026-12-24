@@ -550,9 +550,10 @@ fn representative_item_types(
 /// compiled-in provider registry (via the
 /// [`ProviderManager`](ferrofin_traits::providers::ProviderManager)) into the
 /// available metadata/image/subtitle/lyric/segment providers, grouped by the
-/// representative item types of `libraryContentType`: the subtitle and lyric
-/// fetchers only when one of those types is theirs (Open Subtitles for movies
-/// and episodes, LrcLib for audio and audiobooks).
+/// representative item types of `libraryContentType`. A saver, a reader or a
+/// fetcher is listed only when one of those types is its own (Open Subtitles for
+/// movies and episodes, LrcLib for audio and audiobooks), and the media segment
+/// providers only when one of them is a `Video` or an `Audio`.
 #[utoipa::path(
     get,
     path = "/Libraries/AvailableOptions",
@@ -592,18 +593,30 @@ async fn get_available_options(
                 .is_some_and(|name| enabled.iter().any(|enabled| enabled == name))
         });
     }
-    options.media_segment_providers = state
-        .media_segments
-        .enabled_segment_providers()
-        .await
-        .into_iter()
-        .map(
-            |provider| ferrofin_model::configuration::LibraryOptionInfoDto {
-                name: Some(provider.name),
-                default_enabled: true,
-            },
+    // `GetPluginSummary` asks `GetSupportedProviders` about each type's item,
+    // which answers none for one that is not a `Video` or an `Audio`.
+    let has_segments = item_types.iter().any(|kind| {
+        matches!(
+            kind.as_str(),
+            "Movie" | "Episode" | "MusicVideo" | "Video" | "Audio" | "AudioBook"
         )
-        .collect();
+    });
+    options.media_segment_providers = if has_segments {
+        state
+            .media_segments
+            .enabled_segment_providers()
+            .await
+            .into_iter()
+            .map(
+                |provider| ferrofin_model::configuration::LibraryOptionInfoDto {
+                    name: Some(provider.name),
+                    default_enabled: true,
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Json(options))
 }
 
