@@ -77,7 +77,7 @@ REQUEST_TIMEOUT_RANGE_S = (10, 120)
 KINDS = ("status", "value", "type", "null", "missing", "extra", "length", "order")
 #: The fields that identify an array's object items, first match wins: one present and unique on both sides.
 ITEM_KEYS = ("Id", "ItemId", "Key")
-RULE_KINDS = ("opaque", "opaque-keys", "unordered")
+RULE_KINDS = ("opaque", "opaque-keys", "own-id", "unordered")
 #: The methods the harness sends; a write runs on a fresh database copy, after every read.
 WRITES = ("POST", "DELETE")
 METHODS = ("GET", "HEAD", *WRITES)
@@ -513,6 +513,8 @@ def load_rules(path):
             raise ParityError(f"{where}: `reason` says why the rule exists")
         if row["kind"] == "unordered" and (not isinstance(row.get("by"), str) or not row["by"]):
             raise ParityError(f"{where}: an unordered rule names the field its elements are keyed by (`by`)")
+        if row["kind"] == "own-id" and (not isinstance(row.get("by"), str) or not row["by"]):
+            raise ParityError(f"{where}: an own-id rule names the field that holds the object's own id (`by`)")
         scope = row.get("requests", None)
         if scope is not None and (not isinstance(scope, list) or not scope or not all(isinstance(g, str) and g for g in scope)):
             raise ParityError(f"{where}: `requests` lists request ids or globs the rule is limited to")
@@ -626,12 +628,22 @@ class Comparison:
                     self.add(child, where, "missing", a[key], None)
                 elif key not in a:
                     self.add(child, where, "extra", None, b[key])
-                else:
+                elif not self.own_id(a, b, key, child):
                     self.walk(a[key], b[key], child, where)
         elif isinstance(a, list):
             self.arrays(a, b, path, at, rule)
         elif a != b:
             self.add(path, at, "value", a, b)
+
+    def own_id(self, a, b, key, path):
+        """Whether an own-id rule accepts the field: the oracle's value is the id its object names in the
+        rule's `by`, and Ferrofin's is another string."""
+        rule = self.by_path.get(path)
+        if not (rule and rule.kind == "own-id" and a.get(rule.by) and isinstance(b[key], str)
+                and same_id(a[key]) == same_id(a[rule.by]) != same_id(b[key])):
+            return False
+        self.used.add(rule)
+        return True
 
     def opaque_keys(self, a, b, path, at, rule):
         """Objects whose keys are opaque (an image tag): the keys may differ, the number of entries

@@ -580,12 +580,7 @@ impl SubtitleIo for FfmpegSubtitleIo {
                 status.code().unwrap_or(-1)
             )));
         }
-        // The extraction is only useful if every requested output was written.
-        for path in output_paths {
-            if !std::path::Path::new(path).is_file() {
-                return Err(failed(format!("ffmpeg did not produce {path}")));
-            }
-        }
+        // The encoder checks each output: one that is missing fails that track alone.
         Ok(stderr)
     }
 }
@@ -1235,11 +1230,14 @@ mod tests {
         }
         fn subtitle_path(
             &self,
-            _media_source_id: &str,
-            _stream_index: i32,
-            _extension: &str,
+            media_source_id: &str,
+            stream_index: i32,
+            extension: &str,
         ) -> Option<String> {
-            None
+            Some(format!(
+                "{}/{media_source_id}/{stream_index}{extension}",
+                self.root
+            ))
         }
         fn subtitle_folder_path(&self, _media_source_id: &str) -> Option<String> {
             None
@@ -2305,25 +2303,64 @@ mod tests {
         );
     }
 
-    /// A run that exits 0 without writing an output fails with what ffmpeg
-    /// wrote to stderr too.
+    /// A run that exits 0 without writing one of its outputs leaves the others
+    /// alone: that track is refused, and the rest are served from the cache
+    /// (`ExtractSubtitlesForFile` checks each output, gl-1661).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_missing_output_ends_with_ffmpegs_stderr() {
+    async fn a_missing_output_does_not_take_the_others_of_its_run_with_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let ffmpeg = fake_ffmpeg(tmp.path(), "echo 'Output file is empty' >&2");
-        let output = tmp.path().join("0.srt").to_string_lossy().into_owned();
-        let error = subtitle_io(tmp.path(), ffmpeg, 1)
-            .extract(
-                &format!("-y -i in.mkv \"{output}\""),
-                std::slice::from_ref(&output),
-            )
+        let runs = tmp.path().join("runs");
+        let ffmpeg = fake_ffmpeg(
+            tmp.path(),
+            &format!(
+                "echo run >> \"{}\"\n\
+                 for arg; do case \"$arg\" in *0.srt) printf cue > \"$arg\";; esac; done",
+                runs.display()
+            ),
+        );
+        let movie = tmp.path().join("movie.mkv");
+        std::fs::write(&movie, b"movie").unwrap();
+        let track = |index| MediaStream {
+            index,
+            codec: Some("subrip".to_owned()),
+            stream_type: MediaStreamType::Subtitle,
+            ..MediaStream::default()
+        };
+        let source = MediaSourceInfo {
+            id: Some("11111111111111111111111111111111".to_owned()),
+            path: Some(movie.to_string_lossy().into_owned()),
+            media_streams: vec![track(0), track(1)],
+            ..MediaSourceInfo::default()
+        };
+        let encoder = PureSubtitleEncoder::new(
+            SubtitleEditParser::new(),
+            subtitle_io(tmp.path(), ffmpeg, 1),
+        );
+
+        let served = encoder
+            .get_readable_file(&source, &source.media_streams[0])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&served.path).unwrap(), b"cue");
+        let refused = encoder
+            .get_readable_file(&source, &source.media_streams[1])
             .await
             .unwrap_err();
-        assert_eq!(
-            error,
-            format!("ffmpeg did not produce {output}: Output file is empty")
+        assert!(
+            matches!(
+                refused,
+                ferrofin_mediaencoding::MediaEncodingError::NotFound(_)
+            ),
+            "{refused:?}"
         );
+
+        let before = std::fs::read(&runs).unwrap();
+        encoder
+            .get_readable_file(&source, &source.media_streams[0])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&runs).unwrap(), before, "track 0 is cached");
     }
 
     /// What an error quotes of ffmpeg's stderr, from the window

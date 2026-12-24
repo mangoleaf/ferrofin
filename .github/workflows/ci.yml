@@ -327,9 +327,9 @@ jobs:
   # template, so a template error would first show on a user's `helm install` of the published
   # chart (gl-148). The first lint renders the defaults (the chart-created PVC among them), the
   # second the example values with every optional template file switched on. Lint checks rendering,
-  # not the Kubernetes schema. The helm is the runner image's, unpinned, so an image update can
-  # turn --strict red with no commit: hence outside `lint`, like `dependencies`. It blocks a
-  # release, not a merge.
+  # not the Kubernetes schema; charts/tests checks what the rendered NetworkPolicy admits. The helm
+  # (and the tests' yq) is the runner image's, unpinned, so an image update can turn --strict red
+  # with no commit: hence outside `lint`, like `dependencies`. It blocks a release, not a merge.
   chart:
     if: *not-release-pr
     runs-on: ubuntu-latest
@@ -346,6 +346,9 @@ jobs:
           helm lint --strict charts/ferrofin -f charts/ferrofin/values.example.yaml
           --set ingress.enabled=true,httpRoute.enabled=true,discovery.enabled=true,networkPolicy.enabled=true
           --set metrics.enabled=true,metrics.serviceMonitor.enabled=true,dashboards.enabled=true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck
+      - run: shellcheck -x -s bash charts/tests/networkpolicy.bats
+      - run: bats charts/tests
 
   # The 80% per-crate gate (scripts/coverage-gate.sh) runs as three parallel shards;
   # the aggregate `coverage` job below is the one status check main's branch protection

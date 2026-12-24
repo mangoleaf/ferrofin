@@ -19,6 +19,7 @@
 
 use ferrofin_traits::providers::ItemUpdateType;
 use ferrofin_util::directory_path::DirectoryPath;
+use ferrofin_util::source_url::is_http;
 use ferrofin_util::string_extensions::{equals_ordinal_ignore_case, ordinal_ignore_case_key};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +48,7 @@ use ferrofin_naming::video::video_resolver;
 use ferrofin_providers::library_options::fetcher_names;
 use ferrofin_providers::local_images::{
     file_date_modified, first_of_each_singular_type, local_image_infos, merge_local_images,
+    nfo_image_file,
 };
 #[cfg(test)]
 use ferrofin_providers::metadata_merge::audio_sort_name;
@@ -57,8 +59,8 @@ use ferrofin_providers::metadata_merge::{
 };
 use ferrofin_providers::provider_manager::{is_shared_album_artwork, parse_ymd};
 use ferrofin_providers::{
-    EpisodeLocalImageProvider, FsDirectoryService, ImageItem, ImageItemKind, LocalImageProvider,
-    RemoteImage, TmdbClient, TmdbDetails, TmdbImage, TmdbKind,
+    EpisodeLocalImageProvider, FsDirectoryService, ImageItem, ImageItemKind, LocalImageInfo,
+    LocalImageProvider, RemoteImage, TmdbClient, TmdbDetails, TmdbImage, TmdbKind,
 };
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::filesystem::FileSystem;
@@ -137,6 +139,9 @@ struct ArtworkCache {
     /// Album → the first `REPLAYGAIN_ALBUM_GAIN` its unlocked tracks' probes
     /// read this scan, for the music pass to store on an album that has none.
     album_gains: HashMap<Uuid, f64>,
+    /// Album or artist → what its walk just saved, for its
+    /// [`MusicRefresh::nfo_image_types`].
+    nfo_image_types: HashMap<Uuid, Vec<ImageType>>,
     /// The embedded cover the first track of an album and tag pair
     /// ([`AlbumCoverKey`]) extracted this scan (that track's own copy,
     /// measured), which its other tracks with a picture copy instead of
@@ -661,9 +666,8 @@ struct LocalNfo {
     is_locked: bool,
     /// `<lockedfields>`: unioned into the item's `LockedFields`.
     locked_fields: Vec<MetadataField>,
-    /// The artwork the file names by URL (`<thumb>`, `<fanart><thumb>`), the
-    /// first of each type: upstream's `localItem.RemoteImages`.
-    remote_images: Vec<(String, ImageType)>,
+    /// The artwork the file names.
+    artwork: artwork::NfoArtwork,
     /// A playlist folder's `playlist.xml`: the members and shares the walk
     /// merges once every row is saved ([`playlists`]).
     playlist: Option<playlists::PlaylistXmlRead>,
@@ -8179,6 +8183,10 @@ impl LibraryScanner {
                     owns_stamp: music_pending,
                     owns_save: false,
                     draw: draw_pending,
+                    nfo_image_types: art_cache
+                        .nfo_image_types
+                        .remove(&item.id)
+                        .unwrap_or_default(),
                 });
             }
             // A playlist's local readers run with the rest of its refresh
@@ -9866,7 +9874,7 @@ impl LibraryScanner {
             streams,
             policy,
             embedded_images,
-            nfo_images: local.remote_images,
+            nfo_artwork: local.artwork,
             remote: plan.remote_images,
             // `if (refreshOptions.RemoveOldMetadata &&
             // refreshOptions.ReplaceAllImages) ImageProvider.RemoveImages(item)`
@@ -12851,9 +12859,7 @@ impl LibraryScanner {
         entity: &mut BaseItemEntity,
         policy: FetcherPolicy<'_>,
     ) -> LocalNfo {
-        use ferrofin_providers::xbmc::{
-            self, base_parser::NoDirectoryService, config::NfoConfiguration, item::NfoItemKind,
-        };
+        use ferrofin_providers::xbmc::{self, config::NfoConfiguration, item::NfoItemKind};
         // A playlist folder's reader is `PlaylistXmlProvider`, no NFO.
         if item_type_lookup::kind_from_type_name(&entity.type_) == Some(BaseItemKind::Playlist) {
             return playlists::read_folder_xml(entity).await.unwrap_or_default();
@@ -12896,13 +12902,7 @@ impl LibraryScanner {
             .into_iter()
             .filter_map(|info| info.key),
         );
-        // TODO(parity, open work item — gl-1818): a `<thumb>` that names a
-        // local file resolves to nothing here, so it never becomes the item's
-        // image (upstream's `GetFile`, then `MergeImages(item,
-        // localItem.Images)`). Un-defer path: the owner decides which files an
-        // NFO may name, then a stat-backed service and a `MergeImages` port
-        // beside `save_nfo_images`.
-        let ds = NoDirectoryService;
+        let ds = artwork::NfoImageFiles;
         let mut result = xbmc::new_result(kind);
         // `BaseNfoProvider.GetMetadata` seeds the item with the library item's
         // index number; the series-season reader matches `namedseason` on it.
@@ -12971,7 +12971,10 @@ impl LibraryScanner {
             found: true,
             is_locked: result.item.is_locked,
             locked_fields: result.item.locked_fields.clone(),
-            remote_images: result.remote_images,
+            artwork: artwork::NfoArtwork {
+                urls: result.remote_images,
+                files: result.images,
+            },
             playlist: None,
         }
     }
@@ -14350,18 +14353,44 @@ impl LibraryScanner {
         if with_art.is_empty() {
             return Some(std::collections::HashSet::new());
         }
-        match self.persistence.image_metadata_for_items(&with_art).await {
-            Ok(rows) => Some(
-                rows.into_iter()
-                    .filter(|row| row.image_type == ImageType::Primary)
-                    .map(|row| row.item_id)
-                    .collect(),
-            ),
+        let rows = match self.persistence.image_metadata_for_items(&with_art).await {
+            Ok(rows) => rows,
             Err(err) => {
                 tracing::warn!(%err, "could not read stored person image metadata");
-                None
+                return None;
             }
+        };
+        // `{metadata}`, which holds `library` and `People`.
+        let own = self
+            .metadata_dir
+            .as_ref()
+            .and_then(|dir| dir.resolve().parent().map(Path::to_path_buf));
+        let mut people = std::collections::HashSet::new();
+        for row in rows {
+            if row.image_type != ImageType::Primary {
+                continue;
+            }
+            // A photo an NFO named, since removed from the library: it goes,
+            // and the credit's photo of this refresh takes its place. Files
+            // the server keeps are not looked at.
+            let gone = ItemImageInfo::is_local_path(&row.path)
+                && own
+                    .as_ref()
+                    .is_some_and(|own| !Path::new(&row.path).starts_with(own))
+                && !off_runtime(|| Path::new(&row.path).is_file());
+            if gone {
+                if let Err(err) = self
+                    .persistence
+                    .delete_item_image(row.item_id, row.image_type, &row.path)
+                    .await
+                {
+                    tracing::warn!(%err, item_id = %row.item_id, "failed to drop a person's missing image");
+                }
+                continue;
+            }
+            people.insert(row.item_id);
         }
+        Some(people)
     }
 
     /// The stored row and `LockedFields` of every credited person whose
@@ -14460,7 +14489,9 @@ impl LibraryScanner {
     /// The image is upstream's `SavePeopleMetadataAsync` (`if (... &&
     /// !personEntity.HasImage(ImageType.Primary)) SetImage(.., 0)`): a person
     /// with a Primary, wherever it lives, is left alone, and the one added
-    /// touches no other image. The biography is a Ferrofin head start on the
+    /// touches no other image. A credit names the photo by URL or, from an NFO,
+    /// by a local file ([`nfo_image_file`]), which is stored as it is: never
+    /// copied, moved or remembered as failed. The biography is a Ferrofin head start on the
     /// person's first refresh (upstream fetches it only there, from
     /// `PeopleValidator`), so it asks only for a person never refreshed, and
     /// each person once per process ([`Self::biographies_asked`]). A photo URL
@@ -14529,32 +14560,44 @@ impl LibraryScanner {
                 .image_url
                 .filter(|url| !has_primary && !photos_failed().contains(url))
             {
-                let (dir, stem) = art_dir_for(
-                    &meta_root.resolve(),
-                    person.id,
-                    "Person",
-                    ImageType::Primary,
-                );
-                let download = download_image(
-                    tmdb,
-                    (&dir, &stem),
-                    &id,
-                    RemoteImage {
-                        image_type: ImageType::Primary,
-                        url: url.clone(),
-                        ..Default::default()
-                    },
-                );
-                // The person's own provider work, though its credit's item's
-                // refresh runs it.
-                let mut infos: Vec<_> = for_item(person.id, download).await.into_iter().collect();
-                if infos.is_empty() {
+                let downloads = is_http(&url);
+                let mut infos: Vec<_> = if downloads {
+                    let (dir, stem) = art_dir_for(
+                        &meta_root.resolve(),
+                        person.id,
+                        "Person",
+                        ImageType::Primary,
+                    );
+                    let download = download_image(
+                        tmdb,
+                        (&dir, &stem),
+                        &id,
+                        RemoteImage {
+                            image_type: ImageType::Primary,
+                            url: url.clone(),
+                            ..Default::default()
+                        },
+                    );
+                    // The person's own provider work, though its credit's
+                    // item's refresh runs it.
+                    for_item(person.id, download).await.into_iter().collect()
+                } else {
+                    // Stored where it is, and checked again whoever named it.
+                    off_runtime(|| {
+                        let photo = nfo_image_file(&url).map(|file_info| LocalImageInfo {
+                            file_info,
+                            type_: ImageType::Primary,
+                        });
+                        local_image_infos(photo.into_iter().collect())
+                    })
+                };
+                if downloads && infos.is_empty() {
                     photos_failed().insert(url);
                 }
                 // `ConvertImageToLocal` saves it through `ImageSaver`, which
                 // keeps a person's art beside its own folder.
                 let row = match &self.item_repository {
-                    Some(items) if self.image_saver.is_some() && !infos.is_empty() => items
+                    Some(items) if downloads && self.image_saver.is_some() && !infos.is_empty() => items
                         .retrieve_item(person.id)
                         .await
                         .unwrap_or_else(|err| {
@@ -15052,7 +15095,7 @@ impl LibraryScanner {
             streams,
             policy,
             embedded_images,
-            nfo_images,
+            nfo_artwork,
             remote: fetch,
             remove_existing,
             dynamic_images,
@@ -15098,7 +15141,7 @@ impl LibraryScanner {
                 let dynamic = self.apply_dynamic_images(entity, &mut images, policy);
                 cut_short |= cancel.unless_cancelled(dynamic).await.is_none();
             } else {
-                keep_stored_images(&mut images, stored, &self.virtual_paths);
+                self.keep_stored_images(&mut images, stored);
             }
             // Embedded images mean `PhotoProvider` ran: a first, full or
             // required refresh (`GetProviders`), never a plain rescan of an
@@ -15140,11 +15183,11 @@ impl LibraryScanner {
             }
             rows => rows,
         };
-        // A track's or an album's own art (an upload, its extracted cover)
-        // takes precedence over its providers.
-        if fetch != ImageFetch::All || matches!(short, "Audio" | "MusicAlbum") {
+        // A track's own art (an upload, its extracted cover) takes precedence
+        // over its providers.
+        if fetch != ImageFetch::All || short == "Audio" {
             self.append_art_dir_images(entity, &mut images);
-            keep_stored_images(&mut images, keepable, &self.virtual_paths);
+            self.keep_stored_images(&mut images, keepable);
         }
         // `ValidateImages`' set: an image full refresh adds the art dir and
         // the kept images only after its fetch, so they are added here.
@@ -15153,19 +15196,35 @@ impl LibraryScanner {
                 let mut local = images.clone();
                 if fetch == ImageFetch::All {
                     self.append_art_dir_images(entity, &mut local);
-                    keep_stored_images(&mut local, keepable, &self.virtual_paths);
+                    self.keep_stored_images(&mut local, keepable);
                 }
                 image_files_changed(&local, stored)
             });
-        // The NFO's artwork URLs, before any image provider runs.
-        // TODO(parity, open work item — gl-1818): an album's or an artist's
-        // are not saved. Un-defer path: save them in the music pass, before
-        // `music_images`, keeping an NFO Primary ahead of the copy of a
-        // track's cover the closing dynamic image pass gives an album.
-        if !nfo_images.is_empty() && !music::owns_providers(short) {
-            let saved = self.save_nfo_images(entity, nfo_images, &mut images);
+        // The NFO's artwork, before any image provider runs: its URLs, then
+        // its files. An album's or an artist's too, whose image providers run
+        // in the music pass; the closing dynamic image pass still draws an
+        // album's copy of a track's cover over a Primary saved from a URL, as
+        // `MusicAlbumImageProvider` does.
+        let mut nfo_types = Vec::new();
+        if !nfo_artwork.urls.is_empty() {
+            let saved = self.save_nfo_images(entity, nfo_artwork.urls, &mut images, &mut nfo_types);
             cut_short |= cancel.unless_cancelled(Box::pin(saved)).await.is_none();
         }
+        let replaceable = artwork::merge_nfo_files(
+            entity,
+            nfo_artwork.files,
+            &mut images,
+            fetch == ImageFetch::All,
+        );
+        if fetch == ImageFetch::All && !nfo_types.is_empty() && music::owns_providers(short) {
+            art_cache.nfo_image_types.insert(item_id, nfo_types);
+        }
+        let has_backdrop = |images: &[ItemImageInfo]| {
+            images
+                .iter()
+                .any(|image| image.image_type == ImageType::Backdrop)
+        };
+        let backdrops_settled = has_backdrop(&images);
         let fetched = self.run_ordered_artwork(
             item_id,
             entity,
@@ -15182,6 +15241,17 @@ impl LibraryScanner {
         {
             artwork::prune_replaced_in(&written_art_dirs(&root.resolve(), entity), &images);
         }
+        let backdrops_replaced =
+            fetch == ImageFetch::All && !backdrops_settled && has_backdrop(&images);
+        // The NFO's files no image provider replaced.
+        for file in replaceable {
+            if !images
+                .iter()
+                .any(|image| image.image_type == file.image_type)
+            {
+                images.push(file);
+            }
+        }
         // The art folders again, for what the providers wrote there. Without a
         // remote fetch only the extractors run, and they add what they write
         // to `images`, so the first listing stands unless a cancel cut them
@@ -15189,8 +15259,12 @@ impl LibraryScanner {
         if remote || cut_short {
             self.append_art_dir_images(entity, &mut images);
         }
-        if !remote {
-            keep_stored_images(&mut images, keepable, &self.virtual_paths);
+        // `ValidateImages` drops only an image whose file is gone, so one no
+        // provider replaced stays, unless `RemoveImages` took the old set.
+        if backdrops_replaced && !remove_existing {
+            keep_stored_images(&mut images, keepable, &self.virtual_paths, None);
+        } else if !remote || (fetch == ImageFetch::All && !remove_existing) {
+            self.keep_stored_images(&mut images, keepable);
         }
         adopt_stored_image_metadata(&mut images, &art_cache.stored_images);
         cut_short |= self
@@ -15214,6 +15288,16 @@ impl LibraryScanner {
         )
     }
 
+    /// [`keep_stored_images`] with this scanner's path tokens and art folder.
+    fn keep_stored_images(
+        &self,
+        images: &mut Vec<ItemImageInfo>,
+        stored: Option<&[ItemImageInfo]>,
+    ) {
+        let art_root = self.metadata_dir.as_ref().map(DirectoryPath::resolve);
+        keep_stored_images(images, stored, &self.virtual_paths, art_root.as_deref());
+    }
+
     /// The artwork the item's NFO names by URL (`<thumb>`, `<fanart><thumb>`),
     /// saved as the local-provider pass of `MetadataService.
     /// RefreshWithProviders` saves `localItem.RemoteImages`
@@ -15232,7 +15316,8 @@ impl LibraryScanner {
     /// folders, and protects only images inside the item's
     /// `ContainingFolderPath`. A type saved here joins
     /// `images`, which every image provider after it counts, so none replaces
-    /// it (`UpdateReplaceImages(options, foundImageTypes)`), and only a
+    /// it (`UpdateReplaceImages(options, foundImageTypes)`; `saved` names it
+    /// for the music pass, which runs an album's or artist's), and only a
     /// Backdrop is added to, up to the library's limit, as upstream adds to
     /// one. As upstream, the library's image fetchers and per-type limits do
     /// not apply to the NFO's own artwork. A URL that gives no image is
@@ -15243,6 +15328,7 @@ impl LibraryScanner {
         entity: &BaseItemEntity,
         urls: Vec<(String, ImageType)>,
         images: &mut Vec<ItemImageInfo>,
+        saved: &mut Vec<ImageType>,
     ) {
         let (Some(client), Some(meta_root)) = (&self.tmdb, &self.metadata_dir) else {
             return;
@@ -15270,7 +15356,10 @@ impl LibraryScanner {
             match off_runtime(|| {
                 artwork::write_acquired_image(&item_dir, kind, image_type, &download)
             }) {
-                Ok(image) => images.push(image),
+                Ok(image) => {
+                    images.push(image);
+                    saved.push(image_type);
+                }
                 Err(err) => {
                     tracing::warn!(%err, item_id = %entity.id, ?image_type, "failed to write NFO artwork");
                 }
@@ -21353,9 +21442,9 @@ struct ArtworkPass<'a> {
     /// The image embedded in the item's own file — a photo (the file itself)
     /// or a book cover — when the row has one.
     embedded_images: Vec<ItemImageInfo>,
-    /// The artwork the item's NFO names by URL, when the local readers ran
-    /// and read one ([`LocalNfo::remote_images`]).
-    nfo_images: Vec<(String, ImageType)>,
+    /// The artwork the item's NFO names, when the local readers ran and read
+    /// one ([`LocalNfo::artwork`]).
+    nfo_artwork: artwork::NfoArtwork,
     /// Whether this refresh runs the remote image providers (and the dynamic
     /// ones), and whether they replace what the item already has.
     remote: ImageFetch,
@@ -21385,6 +21474,11 @@ struct ArtworkPass<'a> {
 /// images whose files are gone; it never drops one just because no local
 /// provider re-supplied it this time.
 ///
+/// Every stored backdrop outside the server's `art_root` is kept too, beside
+/// the ones discovery found (`AddImages` only adds): an NFO can name one
+/// beside a movie's own `fanart.jpg`, and is read only when it changes. `None`
+/// keeps none of them: an image provider has just replaced them.
+///
 /// A kept local image is also compared with its file, as upstream compares
 /// it: `Folder.ValidateChildrenInternal` runs `UpdateImagesAsync` over every
 /// unchanged current child, and a saved one reaches it through
@@ -21395,14 +21489,21 @@ fn keep_stored_images(
     images: &mut Vec<ItemImageInfo>,
     stored: Option<&[ItemImageInfo]>,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
+    art_root: Option<&Path>,
 ) {
     let Some(stored) = stored else {
         return;
     };
     let found: std::collections::HashSet<ImageType> = images.iter().map(|i| i.image_type).collect();
+    let unlisted_backdrop = |image: &ItemImageInfo| {
+        image.image_type == ImageType::Backdrop
+            && image.is_local_file()
+            && art_root.is_some_and(|root| !Path::new(&image.path).starts_with(root))
+            && !images.iter().any(|listed| listed.path == image.path)
+    };
     let candidates: Vec<&ItemImageInfo> = stored
         .iter()
-        .filter(|image| !found.contains(&image.image_type))
+        .filter(|image| !found.contains(&image.image_type) || unlisted_backdrop(image))
         .collect();
     if candidates.iter().any(|image| image.is_local_file()) {
         off_runtime(|| {
@@ -25431,28 +25532,24 @@ fn adopted_version_name(stored: &BaseItemEntity) -> Option<String> {
 /// to a persistable [`PeopleEntity`]. The person-type key is the Jellyfin
 /// `PersonType` name (`PersonInfo.Type.ToString()`, `PeopleRepository.cs:122`):
 /// the member name, or the C# integer of an undeclared value. The actor's
-/// `<thumb>` URL is the credit's photo URL (`GetPersonFromXmlNode`'s
-/// `ImageUrl`), which [`LibraryScanner::enrich_people`] gives a person with no
+/// `<thumb>` is the credit's photo (`GetPersonFromXmlNode`'s `ImageUrl`), a
+/// URL or a local file (the path an NFO saver writes, Kodi's `.actors`
+/// folder), which [`LibraryScanner::enrich_people`] gives a person with no
 /// Primary, as `SavePeopleMetadataAsync` does. An NFO credit has no provider
 /// id: `GetPersonFromXmlNode` reads none.
 ///
-/// TODO(parity, open work item — gl-1818): a `<thumb>` that names a local file
-/// (the path an NFO saver writes, Kodi's `.actors` folder) is left out, so the
-/// remote providers' photo URL for the credit fills it (`merge_people`) and the
-/// scan, which downloads only from a URL, still gets a photo. Upstream stores
-/// the path as the person's Primary. Un-defer path: the owner decides which
-/// files an NFO may name, then `enrich_people` sets such a path as the Primary.
+/// A path that is no [`nfo_image_file`] is left out, so the remote providers'
+/// photo URL for the credit fills it (`merge_people`): upstream keeps any text
+/// there, and a file since removed then costs the person that photo.
 fn person_to_entity(p: ferrofin_providers::container_types::PersonInfo) -> PeopleEntity {
-    let is_http = |url: &String| {
-        let url = url.to_ascii_lowercase();
-        url.starts_with("http://") || url.starts_with("https://")
-    };
     PeopleEntity {
         id: guid_to_db(Uuid::new_v4()),
         name: p.name,
         person_type: Some(p.type_.json_name().into_owned()),
         role: p.role,
-        primary_image_url: p.image_url.filter(is_http),
+        primary_image_url: p
+            .image_url
+            .filter(|url| is_http(url) || off_runtime(|| nfo_image_file(url)).is_some()),
         provider_id: None,
         // `<sortorder>` / `<order>` (`XmlReaderExtensions.GetPersonFromXmlNode`).
         sort_order: p.sort_order.map(i64::from),
@@ -31545,8 +31642,10 @@ mod tests {
             meta.clone().into(),
         );
         let movie_dir = tmp.path().join("movies").join("Heat (1995)");
+        let movie_id = super::Uuid::new_v4();
+        let art_dir = crate::dynamic_images::own_art_dir(&meta, movie_id);
         let movie = BaseItemEntity {
-            id: ferrofin_db::store::guid_to_db(super::Uuid::new_v4()),
+            id: ferrofin_db::store::guid_to_db(movie_id),
             type_: stored_type_name(BaseItemKind::Movie).unwrap().to_owned(),
             path: Some(
                 movie_dir
@@ -31565,7 +31664,7 @@ mod tests {
             blur_hash: None,
         };
         let local = image(movie_dir.join("poster.jpg"), ImageType::Primary);
-        let published = image(meta.join("heat").join("backdrop.jpg"), ImageType::Backdrop);
+        let published = image(art_dir.join("backdrop.jpg"), ImageType::Backdrop);
         saver
             .save_all(
                 &movie,
@@ -31611,7 +31710,7 @@ mod tests {
             "a rewritten file is an acquisition"
         );
 
-        let fetched = image(meta.join("heat").join("logo.png"), ImageType::Logo);
+        let fetched = image(art_dir.join("logo.png"), ImageType::Logo);
         saver
             .save_all(&movie, &mut [fetched], &[])
             .await
@@ -34612,7 +34711,7 @@ mod tests {
             ),
         ];
         let mut images = Vec::new();
-        super::keep_stored_images(&mut images, Some(&stored), &expander);
+        super::keep_stored_images(&mut images, Some(&stored), &expander, None);
         assert_eq!(
             images,
             vec![stored[0].clone()],
@@ -34625,6 +34724,7 @@ mod tests {
             &mut images,
             Some(&stored),
             &crate::virtual_paths::VirtualPathExpander::default(),
+            None,
         );
         assert_eq!(images, stored.to_vec(), "unexpanded token paths are kept");
     }
@@ -34707,7 +34807,7 @@ mod tests {
         };
 
         let mut images = Vec::new();
-        super::keep_stored_images(&mut images, Some(&stored), &expander);
+        super::keep_stored_images(&mut images, Some(&stored), &expander, None);
 
         assert_eq!(
             images,
@@ -41505,7 +41605,7 @@ mod tests {
         assert_eq!(e.role.as_deref(), Some("Self"));
         assert!(e.provider_id.is_none());
         assert_eq!(e.primary_image_url.as_deref(), Some("https://img/jane.jpg"));
-        // No `<thumb>`, or one naming a local file (gl-1818), carries none.
+        // No `<thumb>`, or one naming no local file, carries none.
         for thumb in [
             None,
             Some("/config/metadata/People/J/Jane Doe/folder.jpg"),
@@ -41526,8 +41626,8 @@ mod tests {
             upper.primary_image_url.as_deref(),
             Some("HTTP://img/jane.jpg")
         );
-        // So an NFO saver's local-path `<thumb>` still lets a remote
-        // provider's photo URL fill the credit (`MergePeople`).
+        // So a local path whose file is gone lets a remote provider's photo
+        // URL fill the credit (`MergePeople`).
         let mut nfo = [super::person_to_entity(PersonInfo {
             image_url: Some("/config/metadata/People/J/Jane Doe/folder.jpg".into()),
             ..PersonInfo::new("Jane Doe")

@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::entities::MetadataField;
+use ferrofin_model::entities::{ImageType, MetadataField};
 use ferrofin_model::providers::RemoteSearchResult;
 use ferrofin_providers::library_options::fetcher_names;
 use ferrofin_providers::metadata_merge::{
@@ -104,7 +104,7 @@ pub(super) fn owns_providers(short: &str) -> bool {
 /// the walk took for it.
 // One flag per part of the refresh the walk hands this pass or the next.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct MusicRefresh<'r> {
     /// The item.
     pub(super) id: Uuid,
@@ -153,6 +153,10 @@ pub(super) struct MusicRefresh<'r> {
     /// providers: the stamp this pass earns is left to the draw, which
     /// withholds it when the draw fails ([`refresh_music`](LibraryScanner::refresh_music)).
     pub(super) draw: bool,
+    /// The image types the walk saved from its NFO's URLs under "Replace
+    /// existing images", which the image providers then leave alone
+    /// (`UpdateReplaceImages(options, foundImageTypes)`).
+    pub(super) nfo_image_types: Vec<ImageType>,
 }
 
 /// Which of the music providers one refresh runs.
@@ -929,6 +933,7 @@ impl LibraryScanner {
                 owns_stamp: true,
                 owns_save: true,
                 draw: false,
+                nfo_image_types: Vec::new(),
             };
             if let Err(err) = Box::pin(self.refresh_music_item(
                 &work,
@@ -1003,6 +1008,7 @@ impl LibraryScanner {
             owns_stamp: true,
             owns_save: true,
             draw: false,
+            nfo_image_types: Vec::new(),
         };
         let mut skipped = super::SkippedItems::default();
         let saved = Box::pin(self.refresh_music_item(
@@ -1078,7 +1084,7 @@ impl LibraryScanner {
                 effective_locale: Some(&locale),
                 ..work.policy
             },
-            ..*work
+            ..work.clone()
         };
         let work = &resolved_work;
         let options = work.request.options;
@@ -1285,8 +1291,8 @@ impl LibraryScanner {
 
         if let Some(images) = &mut images {
             let previous = items.get_image_infos(work.id).await?;
-            // No run listings to forget: the music pass lists album folders
-            // afresh (`discover_local_images`) and nothing after it reads them.
+            // No run listings to forget: nothing after the music pass reads
+            // them.
             image_failures += self
                 .publish_media_artwork(&row, images, &previous, None)
                 .await;
@@ -1906,8 +1912,9 @@ impl LibraryScanner {
     /// The remote image providers of one item (TheAudioDB's and fanart's
     /// artwork), as `ItemImageProvider.RefreshImages` applies them: short of
     /// replacing, only the image types the item lacks are downloaded; with
-    /// `ReplaceAllImages` every type but the ones stored with the media is
-    /// replaced. Returns the item's new image set when it changed.
+    /// `ReplaceAllImages` every type but the ones stored with the media or
+    /// just saved from the NFO is replaced. Returns the item's new image set
+    /// when it changed.
     // Fetch and rank the two providers before applying the image refresh mode.
     #[allow(clippy::too_many_lines)]
     async fn music_images(
@@ -2044,11 +2051,23 @@ impl LibraryScanner {
         sources.sort_by_key(|(name, _)| policy.image_order(kind, name));
         let meta_root = meta_root.resolve();
         let dir = crate::dynamic_images::own_art_dir(&meta_root, work.id);
+        // A type with an image stored with the media is not replaced.
+        let with_media = |image: &ItemImageInfo| {
+            super::artwork::stored_with(row, &image.path)
+                || row
+                    .path
+                    .as_deref()
+                    .is_some_and(|folder| std::path::Path::new(&image.path).starts_with(folder))
+        };
         let mut images: Vec<_> = stored
             .iter()
             .filter(|image| {
                 fetch.images != ImageFetch::All
-                    || !std::path::Path::new(&image.path).starts_with(&meta_root)
+                    || work.nfo_image_types.contains(&image.image_type)
+                    || (!std::path::Path::new(&image.path).starts_with(&meta_root)
+                        && stored
+                            .iter()
+                            .any(|of| of.image_type == image.image_type && with_media(of)))
             })
             .cloned()
             .collect();
@@ -2161,6 +2180,7 @@ impl LibraryScanner {
                 owns_stamp: remote,
                 owns_save: kind == MusicKind::ByNameArtist,
                 draw: false,
+                nfo_image_types: Vec::new(),
             })
             .collect();
         self.refresh_music(

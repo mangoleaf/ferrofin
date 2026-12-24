@@ -60,9 +60,9 @@ pub trait ExternalIdSource: Send + Sync {
 
 /// A [`DirectoryService`] that resolves nothing (every path is absent).
 ///
-/// The scan parses NFOs with it, so an NFO `<thumb>` that names a local file
-/// adds no image. TODO(parity, open work item — gl-1818): pass a service that
-/// resolves files, once the owner has decided which files an NFO may name.
+/// For a parse that has no use for local artwork. The scan resolves an NFO's
+/// `<thumb>` paths with
+/// [`nfo_image_file`](crate::local_images::nfo_image_file).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoDirectoryService;
 
