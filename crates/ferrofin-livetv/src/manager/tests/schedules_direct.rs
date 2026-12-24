@@ -769,6 +769,112 @@ async fn a_failing_station_keeps_its_guide_while_the_others_refresh() {
     assert_eq!(sorted, ["New", "Old"], "{names:?}");
 }
 
+/// A stored airing, "Show", with a one-off recording scheduled on it.
+async fn a_stored_airing_with_a_timer() -> (
+    FerrofinLiveTvManager,
+    Arc<Upstream>,
+    tempfile::TempDir,
+    String,
+) {
+    let (mgr, upstream, dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    upstream.answer(RequestMethod::Post, "/schedules", 200, &one_airing());
+    upstream.answer(RequestMethod::Post, "/programs", 200, &titled("Show"));
+    mgr.refresh_guide().await.expect("first refresh");
+    let program = mgr
+        .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
+        .await
+        .expect("programs")
+        .items
+        .pop()
+        .expect("the airing");
+    let defaults = mgr
+        .get_new_timer_defaults(Some(program.id))
+        .await
+        .expect("defaults");
+    let timer = mgr
+        .create_timer(super::timer_from_defaults(&defaults))
+        .await
+        .expect("timer");
+    (mgr, upstream, dir, timer)
+}
+
+/// gl-2134: Schedules Direct sends some refusals as HTTP 200 with a `code` in
+/// the body, for the whole reply or for one entry of it. Read as "no data",
+/// each of these emptied the station's guide, and the one-off recording
+/// scheduled on the airing went with it.
+#[rstest::rstest]
+#[case::lineup_offline(
+    RequestMethod::Get,
+    "/lineups/USA-OTA-90210",
+    r#"{"response":"SERVICE_OFFLINE","code":3000,"message":"Server offline for maintenance."}"#
+)]
+#[case::lineup_unknown_code(RequestMethod::Get, "/lineups/USA-OTA-90210", r#"{"code":9999}"#)]
+#[case::lineup_message_not_a_string(
+    RequestMethod::Get,
+    "/lineups/USA-OTA-90210",
+    r#"{"code":3000,"message":{"en":"Offline"}}"#
+)]
+#[case::lineup_null(RequestMethod::Get, "/lineups/USA-OTA-90210", "null")]
+#[case::schedules_null(RequestMethod::Post, "/schedules", "null")]
+#[case::station_queued(
+    RequestMethod::Post,
+    "/schedules",
+    r#"{"stationID":"20454","response":"SCHEDULE_QUEUED","code":7100}"#
+)]
+#[case::one_day_queued(
+    RequestMethod::Post,
+    "/schedules",
+    r#"[{"stationID":"20454","programs":[{"programID":"EP000014577244","airDateTime":"{later}","duration":1800}]},
+        {"stationID":"20454","response":"SCHEDULE_QUEUED","code":7100,"message":"Queued."}]"#
+)]
+#[case::programs_null(RequestMethod::Post, "/programs", "null")]
+#[case::program_queued(
+    RequestMethod::Post,
+    "/programs",
+    r#"[{"programID":"EP000014577244","response":"PROGRAMID_QUEUED","code":6001}]"#
+)]
+#[tokio::test]
+async fn a_refusal_in_a_200_keeps_the_stored_airings_and_their_timers(
+    #[case] method: RequestMethod,
+    #[case] path: &str,
+    #[case] refusal: &str,
+) {
+    let (mgr, upstream, _dir, timer) = a_stored_airing_with_a_timer().await;
+    let stored = airings(&mgr).await;
+    assert_eq!(stored.len(), 1);
+
+    let refusal = refusal.replace("{later}", &airing_at(24 * 60));
+    upstream.answer(method, path, 200, &refusal);
+    mgr.refresh_guide().await.expect("refused refresh");
+
+    assert_eq!(airings(&mgr).await, stored, "the stored guide is kept");
+    assert!(
+        mgr.get_timer(&timer).await.expect("timer").is_some(),
+        "the scheduled recording is kept"
+    );
+}
+
+/// The other side of the rule above: a station that answers without a code
+/// and has no programmes is read as it is, and its stored airings go.
+#[tokio::test]
+async fn a_station_without_programmes_clears_its_guide() {
+    let (mgr, upstream, _dir, _timer) = a_stored_airing_with_a_timer().await;
+    upstream.answer(
+        RequestMethod::Post,
+        "/schedules",
+        200,
+        r#"[{"stationID":"20454","programs":[]}]"#,
+    );
+    mgr.refresh_guide().await.expect("refresh");
+    assert_eq!(count(&mgr).await, 0);
+    assert_eq!(
+        upstream.sent("/programs").len(),
+        1,
+        "no programme to ask about the second time"
+    );
+}
+
 /// Waits (bounded) until `upstream` has seen `count` `/schedules` requests.
 async fn until_schedules_sent(upstream: &Upstream, count: usize) {
     for _ in 0..500 {

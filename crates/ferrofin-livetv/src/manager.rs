@@ -3097,7 +3097,7 @@ impl FerrofinLiveTvManager {
     ///
     /// `Ok(None)` is "SD is unavailable" (an account error, the login
     /// back-off, the metadata daily limit): the caller keeps the stored guide.
-    /// Upstream reads that as stations without airings and drains them, a
+    /// v12.4 reads that as stations without airings and drains them, a
     /// Jellyfin bug not ported. The `bool` is whether every bound station
     /// was read.
     async fn fetch_schedules_direct_guide(
@@ -3140,6 +3140,7 @@ impl FerrofinLiveTvManager {
         let mut programs = HashMap::new();
         let mut complete = true;
         let mut failed = 0_usize;
+        let mut first_error = None;
         for station in bound {
             if self.superseded(generation) {
                 complete = false;
@@ -3164,13 +3165,15 @@ impl FerrofinLiveTvManager {
                     complete = false;
                     failed += 1;
                     tracing::debug!(%station, %error, "live tv: Schedules Direct airings fetch failed");
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        if failed > 0 {
+        if let Some(error) = first_error {
             tracing::warn!(
                 failed,
                 read = programs.len(),
+                %error,
                 "live tv: some Schedules Direct stations could not be read; they keep their stored guide"
             );
         }

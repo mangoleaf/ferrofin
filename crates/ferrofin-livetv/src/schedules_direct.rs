@@ -160,7 +160,12 @@ pub struct SdChannel {
 #[derive(Debug)]
 enum SdError {
     /// `HttpRequestException` carrying the response's status (`Request<T>`).
-    Status { status: u16, url: String },
+    Status {
+        status: u16,
+        /// The code the body carried, when it named one.
+        code: Option<i64>,
+        url: String,
+    },
     /// A transport failure or an unreadable response.
     Backend(ServiceError),
     /// `AuthenticationException` (HTTP `401`).
@@ -172,8 +177,9 @@ enum SdError {
 impl From<SdError> for ServiceError {
     fn from(error: SdError) -> Self {
         match error {
-            SdError::Status { status, url } => {
-                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}"))
+            SdError::Status { status, code, url } => {
+                let code = code.map_or_default(|code| format!(", code {code}"));
+                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}{code}"))
             }
             SdError::Backend(error) => error,
             SdError::Auth(message) => ServiceError::Unauthorized(message),
@@ -200,13 +206,22 @@ fn ascii_bytes(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The SD error code a failed response's body names, when the table defines it.
-fn sd_error_code(body: &[u8]) -> Option<SdErrorCode> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get("code")?
-        .as_i64()
-        .and_then(SdErrorCode::from_code)
+/// `TryGetErrorCode` (jellyfin/jellyfin#18048): the error a reply's body
+/// carries, if any. Only an object can carry one, which spares reading a large
+/// array twice.
+fn sd_error(body: &[u8]) -> dto::ErrorDto {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return dto::ErrorDto::default();
+    }
+    serde_json::from_slice(body).unwrap_or_default()
+}
+
+/// A `null` where SD owes guide data. It is not "no airings": the guide
+/// refresh would delete the stored ones.
+fn null_reply(path: &str) -> SdError {
+    SdError::Backend(ServiceError::backend(format!(
+        "Schedules Direct {path}: null reply"
+    )))
 }
 
 impl std::fmt::Debug for SchedulesDirect {
@@ -503,14 +518,14 @@ impl SchedulesDirect {
     /// trimmed (`GetChannelNumber`), and named by its station (or its number).
     ///
     /// `Ok(None)` is "SD gave no token": an earlier account error, the login
-    /// back-off, or no credentials. Upstream answers `[]` there; the caller
+    /// back-off, or no credentials. v12.4 answers `[]` there; the caller
     /// decides whether that is "no channels" (the mapping dialog) or "SD is
     /// unavailable" (the guide refresh, which then keeps the stored guide). A
     /// provider without a lineup id has no channels (`Ok(Some([]))`).
     ///
     /// # Errors
     ///
-    /// A failed SD request.
+    /// A failed SD request, or a `null` reply.
     pub async fn get_channels(
         &self,
         info: &ListingsProviderInfo,
@@ -522,7 +537,7 @@ impl SchedulesDirect {
             return Ok(None);
         };
 
-        let Some(root) = self
+        let root = self
             .request::<dto::ChannelDto>(
                 SdRequest::new(
                     RequestMethod::Get,
@@ -533,9 +548,7 @@ impl SchedulesDirect {
                 Some(info),
             )
             .await?
-        else {
-            return Ok(Some(Vec::new()));
-        };
+            .ok_or_else(|| null_reply("/lineups"))?;
         tracing::debug!(
             channels = root.map.len(),
             "found the lineup's channels on Schedules Direct"
@@ -784,25 +797,30 @@ impl SchedulesDirect {
     /// Port of `Request<T>`: sends `request` and reads a `2xx` body as `T`
     /// (`null` is `None`).
     ///
-    /// A failed response's SD code drives the error table: permanent account
-    /// errors disable SD, transient login errors start the back-off, the
-    /// login-attempt bans set both daily limits, the image and schedule limits
-    /// set theirs. Otherwise, with `enable_retry`, an expired token (or a `403`
-    /// with no SD code) is refreshed and the request sent once more.
+    /// SD sends some refusals as a `200` whose body is an object with a
+    /// non-zero `code` (jellyfin/jellyfin#18048, merged after v12.4). Those
+    /// fail like any other status, or they would read as an empty `T`.
+    ///
+    /// A failed response's SD code drives the error table
+    /// ([`Self::apply_error_code`]): permanent account errors disable SD,
+    /// transient login errors start the back-off, the login-attempt bans set
+    /// both daily limits, the image and schedule limits set theirs. Otherwise,
+    /// with `enable_retry`, an expired token (or a `403` with no SD code) is
+    /// refreshed and the request sent once more.
     async fn request<T: DeserializeOwned>(
         &self,
         mut request: SdRequest,
         mut enable_retry: bool,
         info: Option<&ListingsProviderInfo>,
     ) -> Result<Option<T>, SdError> {
-        use SdErrorCode as C;
         loop {
             let response = self
                 .fetcher
                 .send(request.to_source())
                 .await
                 .map_err(SdError::Backend)?;
-            if response.is_success() {
+            let dto::ErrorDto { code, message } = sd_error(&response.body);
+            if response.is_success() && code.is_none() {
                 return serde_json::from_slice::<Option<T>>(&response.body).map_err(|e| {
                     SdError::Backend(ServiceError::backend(format!(
                         "Schedules Direct {}: unreadable response: {e}",
@@ -812,83 +830,92 @@ impl SchedulesDirect {
             }
 
             let status = response.status;
-            let code = sd_error_code(&response.body);
+            let known = code.and_then(SdErrorCode::from_code);
             tracing::debug!(
                 url = %request.url,
                 status,
-                sd_code = code.map(SdErrorCode::code),
+                sd_code = code,
+                sd_message = ?message,
                 "Schedules Direct request failed"
             );
 
-            match code {
-                Some(
-                    C::AccountExpired
-                    | C::InvalidHash
-                    | C::InvalidUser
-                    | C::AccountLocked
-                    | C::AppLocked
-                    | C::AccountInactive,
-                ) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct account error: disabled until the listings provider is saved again"
-                    );
-                    let mut account = self.account();
-                    account.tokens.clear();
-                    account.account_error = true;
-                }
-                Some(C::ServiceOffline | C::ServiceBusy | C::AccountTempLock) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        minutes = LOGIN_BACKOFF_MINUTES,
-                        "Schedules Direct transient error: backing off"
-                    );
-                    let mut account = self.account();
-                    account.tokens.clear();
-                    account.last_error = Some(Utc::now());
-                }
-                Some(C::MaxLoginAttempts | C::MaxIpAttempts) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct login limit: no images or metadata until SD resets at 00:00 UTC"
-                    );
-                    self.set_image_limit_hit();
-                    self.set_metadata_limit_hit();
-                }
-                Some(C::MaxImageDownloads | C::MaxImageDownloadsTrial) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct image download limit: no images until SD resets at 00:00 UTC"
-                    );
-                    self.set_image_limit_hit();
-                }
-                Some(C::MaxScheduleRequests) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct metadata limit: no guide data until SD resets at 00:00 UTC"
-                    );
-                    self.set_metadata_limit_hit();
-                }
-                _ if enable_retry
-                    && status < 500
-                    && (code == Some(C::TokenExpired) || (status == 403 && code.is_none())) =>
-                {
-                    self.account().tokens.clear();
-                    request.token = match info {
-                        // Boxed: `get_token` logs in through this function.
-                        Some(info) => Box::pin(self.get_token(info)).await?,
-                        None => None,
-                    };
-                    enable_retry = false;
-                    continue;
-                }
-                _ => {}
+            if !known.is_some_and(|code| self.apply_error_code(code))
+                && enable_retry
+                && status < 500
+                && (known == Some(SdErrorCode::TokenExpired) || (status == 403 && known.is_none()))
+            {
+                self.account().tokens.clear();
+                request.token = match info {
+                    // Boxed: `get_token` logs in through this function.
+                    Some(info) => Box::pin(self.get_token(info)).await?,
+                    None => None,
+                };
+                enable_retry = false;
+                continue;
             }
             return Err(SdError::Status {
                 status,
+                code,
                 url: request.url,
             });
         }
+    }
+
+    /// What each SD code stops, wherever it was reported: the error table of
+    /// v12.4's `Request<T>`. `false` when it has no rule for `code`.
+    fn apply_error_code(&self, code: SdErrorCode) -> bool {
+        use SdErrorCode as C;
+        let sd_code = code.code();
+        match code {
+            C::AccountExpired
+            | C::InvalidHash
+            | C::InvalidUser
+            | C::AccountLocked
+            | C::AppLocked
+            | C::AccountInactive => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct account error: disabled until the listings provider is saved again"
+                );
+                let mut account = self.account();
+                account.tokens.clear();
+                account.account_error = true;
+            }
+            C::ServiceOffline | C::ServiceBusy | C::AccountTempLock => {
+                tracing::warn!(
+                    sd_code,
+                    minutes = LOGIN_BACKOFF_MINUTES,
+                    "Schedules Direct transient error: backing off"
+                );
+                let mut account = self.account();
+                account.tokens.clear();
+                account.last_error = Some(Utc::now());
+            }
+            C::MaxLoginAttempts | C::MaxIpAttempts => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct login limit: no images or metadata until SD resets at 00:00 UTC"
+                );
+                self.set_image_limit_hit();
+                self.set_metadata_limit_hit();
+            }
+            C::MaxImageDownloads | C::MaxImageDownloadsTrial => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct image download limit: no images until SD resets at 00:00 UTC"
+                );
+                self.set_image_limit_hit();
+            }
+            C::MaxScheduleRequests => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct metadata limit: no guide data until SD resets at 00:00 UTC"
+                );
+                self.set_metadata_limit_hit();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Port of `HasLineup`: whether the account already has `ListingsId`.
