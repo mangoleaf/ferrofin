@@ -126,7 +126,6 @@ mod tests {
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_traits::options::InternalItemsQuery;
     use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
-    use sqlx::{Execute, Row};
 
     const PLUGIN: Uuid = Uuid::from_u128(0xA11A);
     const OTHER_PLUGIN: Uuid = Uuid::from_u128(0xB22B);
@@ -363,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn not_offered_items_probe_the_offered_key() {
         let db = test_db().await;
-        let mut builder = crate::translate_query::build_query(
+        let builder = crate::translate_query::build_query(
             &InternalItemsQuery {
                 order_by: vec![(
                     ferrofin_model::live_tv::ItemSortBy::DateCreated,
@@ -373,10 +372,10 @@ mod tests {
             },
             crate::translate_query::QueryShape::IdsOnly,
         );
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")

@@ -10,13 +10,13 @@ use ferrofin_core::translate_query::{QueryShape, build_query};
 use ferrofin_core::{FerrofinItemPersistenceService, FerrofinItemRepository};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql::QueryBuilder;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
-use sqlx::{Execute, Row};
 use uuid::Uuid;
 
 const KEY: &str = "narrow-series";
@@ -45,11 +45,10 @@ fn series_query() -> InternalItemsQuery {
 }
 
 async fn plan_of(db: &Database, filter: &InternalItemsQuery, shape: QueryShape) -> Vec<String> {
-    let mut builder = build_query(filter, shape);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(filter, shape).build().into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")

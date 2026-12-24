@@ -15,8 +15,7 @@ use std::collections::HashMap;
 
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
-use ferrofin_db::sql;
-use sqlx::{QueryBuilder, Sqlite};
+use ferrofin_db::sql::{self, QueryBuilder};
 
 use ferrofin_traits::error::ServiceError;
 
@@ -117,7 +116,7 @@ impl DeviceRepository {
 }
 
 /// The statement behind [`DeviceRepository::matching`].
-fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> QueryBuilder<Sqlite> {
+fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> QueryBuilder<'static> {
     let mut query = QueryBuilder::new(r#"SELECT * FROM "Devices" WHERE 1"#);
     if let Some(user_id) = user_id {
         query

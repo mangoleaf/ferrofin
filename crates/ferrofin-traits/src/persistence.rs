@@ -30,6 +30,7 @@ use ferrofin_db::entities::base_items::{
     MediaStreamInfoEntity, PeopleEntity,
 };
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql::QueryBuilder;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
 use ferrofin_model::entities::{ImageType, MediaStreamType, MetadataField};
@@ -886,12 +887,7 @@ pub trait ParentalRestrictions: Send + Sync {
     /// Pushes the ` AND …` clauses that keep the `BaseItems` rows under
     /// `alias` a query from [`resolve`](Self::resolve) may list: its maximum
     /// rating, blocked unrated kinds and inherited tags.
-    fn push_restrictions(
-        &self,
-        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
-        query: &InternalItemsQuery,
-        alias: &str,
-    );
+    fn push_restrictions(&self, qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, alias: &str);
 }
 
 fn _assert_object_safe_parental_restrictions(_: &dyn ParentalRestrictions) {}

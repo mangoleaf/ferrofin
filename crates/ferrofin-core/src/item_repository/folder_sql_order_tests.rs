@@ -153,8 +153,8 @@ async fn a_folder_at_the_bind_limit_is_sorted_by_every_user_data_key() {
         build_query(&folder_sql_order_query(rows, &filter), QueryShape::IdsOnly)
     };
     let binds = |sql: &str| sql.matches('?').count();
-    let small = statement(&stored).into_sql();
-    let (before, _) = small.as_str().split_once(r#"bi."Id" IN ("#).unwrap();
+    let small = statement(&stored);
+    let (before, _) = small.sql().split_once(r#"bi."Id" IN ("#).unwrap();
     // The placeholder id and the two halves of the rating limit.
     assert_eq!(binds(before), 7);
 
@@ -166,12 +166,10 @@ async fn a_folder_at_the_bind_limit_is_sorted_by_every_user_data_key() {
         (crate::translate_query::MAX_BINDS + 1, true),
     ] {
         let rows = children(count);
-        let sql = statement(&rows).into_sql();
-        assert_eq!(sql.as_str().contains("json_each"), json, "{count}");
-        assert!(
-            binds(sql.as_str()) <= crate::translate_query::MAX_BINDS,
-            "{count}"
-        );
+        let built = statement(&rows);
+        let sql = built.sql();
+        assert_eq!(sql.contains("json_each"), json, "{count}");
+        assert!(binds(sql) <= crate::translate_query::MAX_BINDS, "{count}");
         let plan = explain(&db, statement(&rows)).await;
         assert!(
             plan.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),

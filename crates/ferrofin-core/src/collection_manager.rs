@@ -510,7 +510,7 @@ async fn linked_children_for_parents(
 ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<Uuid>>, ServiceError> {
     let mut result = std::collections::HashMap::new();
     for parents in ferrofin_db::padded_in_chunks(parents) {
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sql::QueryBuilder::new(
             r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" WHERE "ParentId" IN ("#,
         );
         let mut separated = query.separated(", ");

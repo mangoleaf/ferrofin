@@ -28,7 +28,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, MediaStreamInfoEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{LinkedChildType, MediaStreamTypeEntity};
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
@@ -39,7 +39,6 @@ use ferrofin_traits::persistence::{
     ItemPersistenceService as _, ItemRepository as _, MediaStreamRepository as _,
 };
 use rstest::rstest;
-use sqlx::{Execute as _, Row as _};
 use uuid::Uuid;
 
 // Upstream's fixture ids (`_library`, `_withSubtitles`, …).
@@ -1247,9 +1246,7 @@ async fn a_version_group_matching_only_on_its_alternate_lists_the_primary() {
 
 /// `(sql, bind count)` of `filter` in `shape`.
 fn sql_of(filter: &InternalItemsQuery, shape: QueryShape) -> (String, usize) {
-    let mut builder = build_query(filter, shape);
-    let query = builder.build();
-    let sql = query.sql().as_str().to_owned();
+    let sql = build_query(filter, shape).sql().to_owned();
     let binds = sql.matches('?').count();
     (sql, binds)
 }
@@ -1287,11 +1284,12 @@ async fn empty_language_lists_leave_the_browse_statement_unchanged() {
 
 /// `EXPLAIN QUERY PLAN` of `filter` as a full-row page.
 async fn plan_of(db: &Database, filter: &InternalItemsQuery) -> Vec<String> {
-    let mut builder = build_query(filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")

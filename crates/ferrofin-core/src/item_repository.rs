@@ -23,7 +23,7 @@ use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity}
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
 use ferrofin_db::row_cache::LibrarySet;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::{BaseItemKind, CollectionType};
 use ferrofin_model::dto::ItemCounts;
@@ -53,7 +53,6 @@ use crate::translate_query::{
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
 
 #[derive(sqlx::FromRow)]
 struct FolderChildRow {
@@ -527,7 +526,7 @@ impl FerrofinItemRepository {
         let mut ids: Vec<String> = Vec::new();
         if limit > 0 {
             let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut qb = crate::translate_query::build_latest_movies_query(filter, without_series);
+            let qb = crate::translate_query::build_latest_movies_query(filter, without_series);
             let mut rows = qb
                 .build_query_as::<(String, String)>()
                 .fetch(self.db.pool());
@@ -1959,7 +1958,7 @@ impl FerrofinItemRepository {
             limit: None,
             ..filter.clone()
         };
-        let mut qb = build_query(&unpaged, QueryShape::IdsOnly);
+        let qb = build_query(&unpaged, QueryShape::IdsOnly);
         let ids: Vec<Uuid> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -2016,7 +2015,7 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
         shape: QueryShape,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let mut qb = build_query(filter, shape);
+        let qb = build_query(filter, shape);
         let rows = if shape == QueryShape::EpisodeOrder {
             qb.build_query_as::<EpisodeOrderRow>()
                 .fetch_all(self.db.pool())
@@ -2051,7 +2050,7 @@ impl FerrofinItemRepository {
                 .await?;
             return Ok((rows, None));
         }
-        let mut qb = build_query(filter, QueryShape::CountedRows);
+        let qb = build_query(filter, QueryShape::CountedRows);
         let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
         let total = rows
             .first()
@@ -2061,7 +2060,7 @@ impl FerrofinItemRepository {
             .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
         let rows = rows
             .iter()
-            .map(BaseItemEntity::from_row)
+            .map(sql::Row::decode)
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok((rows, total))
@@ -2101,7 +2100,7 @@ impl FerrofinItemRepository {
                 filter,
             )));
         }
-        let mut qb = build_query(filter, QueryShape::IdAndCleanName);
+        let qb = build_query(filter, QueryShape::IdAndCleanName);
         qb.build_query_as::<(String, Option<String>)>()
             .fetch_all(self.db.pool())
             .await
@@ -2124,7 +2123,7 @@ impl FerrofinItemRepository {
         if let Some(window) = window {
             return Ok(sql_page(window, filter));
         }
-        let mut qb = build_query(filter, QueryShape::IdsOnly);
+        let qb = build_query(filter, QueryShape::IdsOnly);
         let ids: Vec<String> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -2139,7 +2138,7 @@ impl FerrofinItemRepository {
     /// Its one caller — `get_items` — resolves once for both the page and the
     /// count, so there is no resolving wrapper here to tempt a second lookup.
     async fn fetch_count_resolved(&self, filter: &InternalItemsQuery) -> Result<i32, ServiceError> {
-        let mut qb = build_query(filter, QueryShape::GroupedCount);
+        let qb = build_query(filter, QueryShape::GroupedCount);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -2181,7 +2180,7 @@ impl FerrofinItemRepository {
         // grouping the page query applies. `COUNT(DISTINCT key)` would be
         // wrong: it drops NULL keys entirely, and the whole point of the
         // grouping is that the unkeyed rows form ONE group.
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        let mut qb = QueryBuilder::new(
             r#"SELECT COUNT(*) FROM (SELECT 1 FROM "BaseItems" AS bi WHERE bi."Type" = "#,
         );
         qb.push_bind(return_type.to_owned());
@@ -2352,7 +2351,7 @@ impl FerrofinItemRepository {
         let episodes_per_series: HashMap<String, i64> = if series_ids.is_empty() {
             HashMap::new()
         } else {
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut qb = QueryBuilder::new(
                 r#"SELECT ci."SeriesId", COUNT(*) FROM "BaseItems" ci WHERE ci."Type" = "#,
             );
             qb.push_bind(episode_type)
@@ -2496,7 +2495,7 @@ impl FerrofinItemRepository {
             select.push_str(r#", COUNT(*) OVER() AS "total_count""#);
         }
         select.push_str(r" FROM (SELECT bi.*");
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
+        let mut qb = QueryBuilder::new(select);
         let scope = ByNameScope {
             filter,
             type_ints: &type_ints,
@@ -2670,7 +2669,7 @@ fn clamp_count(n: i64) -> i32 {
 /// `(Type, CleanValue)`, then the map's primary key and the content row's.
 /// Shared by the page query and the total-count query so their WHERE stays
 /// identical.
-fn push_value_exists(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inner: InnerScope) {
+fn push_value_exists(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner: InnerScope) {
     qb.push(
         r#" AND EXISTS (SELECT 1 FROM "ItemValues" iv
            JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
@@ -2686,11 +2685,7 @@ fn push_value_exists(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inn
 /// `ByName.cs:314-317`): the `ItemValues` rows of `scope.type_ints` whose
 /// `CleanValue` is one of `clean_names`, joined to the content rows (`ci`)
 /// that carry them. Ends inside the `WHERE`, ready for more `AND` terms.
-fn push_value_links(
-    qb: &mut QueryBuilder<Sqlite>,
-    scope: &ByNameScope<'_>,
-    clean_names: &[String],
-) {
+fn push_value_links(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, clean_names: &[String]) {
     qb.push(
         r#""ItemValues" iv
            JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
@@ -2706,8 +2701,8 @@ fn push_value_links(
 /// `(CleanValue, Type, SeriesId)`, the in-scope items carrying one of
 /// `clean_names`, counted distinct, so an item linked to one clean name through
 /// two value rows (two spellings, or Artist and AlbumArtist) counts once.
-fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
     );
     push_value_links(&mut qb, scope, clean_names);
@@ -2734,8 +2729,8 @@ fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> Quer
 fn tagged_series_statement(
     scope: &ByNameScope<'_>,
     clean_names: &[String],
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."CleanValue", ci."Id" FROM "BaseItems" ci
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = ci."Id"
            CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
@@ -2770,7 +2765,7 @@ enum InnerScope {
 /// primary is in the same library, no owned non-extras (v12.2
 /// `TranslateQuery.cs:798-811`).
 #[allow(clippy::too_many_lines)] // one predicate per C# field, kept in the C# order
-fn push_content_scope(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inner: InnerScope) {
+fn push_content_scope(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner: InnerScope) {
     crate::translate_query::append_parental_restrictions(qb, scope.filter, "ci");
     let ByNameScope {
         filter,
@@ -2993,11 +2988,7 @@ struct ByNameScope<'a> {
 /// `MIN(Id)` is expressed as `ROW_NUMBER() ... ORDER BY bi."Id"` so the chosen
 /// row's own columns come back with it; ids are stored as the uppercase
 /// hyphenated GUID text, so the ordering is the text ordering of that form.
-fn push_representative_rank(
-    qb: &mut QueryBuilder<Sqlite>,
-    return_type: &str,
-    top_parents: &[String],
-) {
+fn push_representative_rank(qb: &mut QueryBuilder<'_>, return_type: &str, top_parents: &[String]) {
     qb.push(r#", ROW_NUMBER() OVER (PARTITION BY bi."PresentationUniqueKey" ORDER BY "#);
     // `isMusicArtist` arm (ByName.cs:215-222): an artist that exists in a
     // library the caller can reach outranks the same artist's folder in one
@@ -3067,7 +3058,7 @@ pub(crate) async fn physical_folders_by_view(
     // Chunked: a count batch passes a whole unpaged page, which can exceed
     // SQLite's bind limit.
     for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        let mut qb = QueryBuilder::new(
             // `+"Type"`: the id list is the selective side; see `append_type_filters`.
             r#"SELECT "Id", "Data" FROM "BaseItems" WHERE "Data" IS NOT NULL AND +"Type" = "#,
         );
@@ -3358,7 +3349,7 @@ const PLAYLIST_ITEMS_SQL: &str = r#"SELECT ch.*,
 /// runs, so it runs through [`append_predicates`] over `outer`, the filter
 /// narrowed to exactly those fields (see [`by_name_outer_filter`]).
 fn append_by_name_filters(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     outer: &InternalItemsQuery,
 ) {
@@ -4544,7 +4535,7 @@ impl ItemRepository for FerrofinItemRepository {
         };
         let resolved = self.resolve_views(&scope).await?;
         let scope = resolved.as_ref().unwrap_or(&scope);
-        let mut builder = crate::translate_query::build_folder_children_query(
+        let builder = crate::translate_query::build_folder_children_query(
             scope.parent_id,
             &scope.parent_physical_folder_ids,
             query.user.is_some(),
@@ -4643,7 +4634,7 @@ impl ItemRepository for FerrofinItemRepository {
         // ancestor fallback's inner subquery. The rows come back already
         // "grouped" — an album carries no `LatestItemsIndexContainer`, so
         // the caller's grouping pass is a no-op over them.
-        let mut qb = build_latest_music_albums_query(filter);
+        let qb = build_latest_music_albums_query(filter);
         qb.build_query_as::<BaseItemEntity>()
             .fetch_all(self.db.pool())
             .await
@@ -5091,7 +5082,7 @@ impl ItemRepository for FerrofinItemRepository {
             .iter()
             .map(|&t| (i64::from(media_stream_type_disc(t)), t))
             .collect();
-        let mut qb = stream_languages_statement(filter, by_disc.keys().copied());
+        let qb = stream_languages_statement(filter, by_disc.keys().copied());
         let rows: Vec<(i64, String)> = qb
             .build_query_as()
             .fetch_all(self.db.pool())
@@ -5263,7 +5254,7 @@ impl ParentalRestrictions for FerrofinItemRepository {
 
     fn push_restrictions(
         &self,
-        qb: &mut QueryBuilder<Sqlite>,
+        qb: &mut QueryBuilder<'_>,
         query: &InternalItemsQuery,
         alias: &str,
     ) {
@@ -5284,8 +5275,8 @@ impl ParentalRestrictions for FerrofinItemRepository {
 fn stream_languages_statement(
     filter: &InternalItemsQuery,
     discs: impl IntoIterator<Item = i64>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT ms."StreamType",
              CASE WHEN ms."Language" IS NULL OR ms."Language" = '' THEN 'und'
                   ELSE ms."Language" END
@@ -5435,8 +5426,8 @@ impl FerrofinItemRepository {
 }
 
 /// The statement [`FerrofinItemRepository::distinct_years`] runs.
-fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT bi."ProductionYear" FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
     qb.push_bind(PLACEHOLDER_ID);
@@ -5453,8 +5444,8 @@ fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
 /// matches, one walk of them where a year and a rating statement walked them
 /// twice. `years_and_ratings_statement_reads_items_once_like_the_year_statement`
 /// pins it.
-fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT bi."ProductionYear", bi."OfficialRating"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
@@ -5478,8 +5469,8 @@ fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqli
 fn item_values_statement(
     filter: &InternalItemsQuery,
     value_type: ItemValueType,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
            CROSS JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId"
@@ -5509,8 +5500,8 @@ fn item_values_statement(
 /// 25,607 against 536,316). `filter` has no ancestor scope (see
 /// [`FerrofinItemRepository::distinct_genres_and_tags`]).
 /// `genres_and_tags_statement_walks_items_then_map_then_values` pins it.
-fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."Type", MIN(iv."Value") FROM "BaseItems" AS bi
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = bi."Id"
            CROSS JOIN "ItemValues" AS iv ON iv."ItemValueId" = ivm."ItemValueId"
@@ -5539,8 +5530,8 @@ fn item_value_names_statement(
     types: &[ItemValueType],
     with: &[&str],
     exclude: &[&str],
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> =
+) -> QueryBuilder<'static> {
+    let mut qb =
         QueryBuilder::new(r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv WHERE iv."Type" IN ("#);
     let mut sep = qb.separated(", ");
     for t in types {
@@ -6345,7 +6336,6 @@ mod tests {
     /// statement's candidates (`push_resume_candidates`).
     #[tokio::test]
     async fn resumable_played_arm_drives_from_the_played_leaf_list() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let user = seed_user(&db, Uuid::from_u128(0xA0F0)).await;
         let filter = InternalItemsQuery {
@@ -6353,11 +6343,11 @@ mod tests {
             is_resumable: Some(true),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -6393,18 +6383,17 @@ mod tests {
 
     #[tokio::test]
     async fn tag_query_keeps_tag_value_map_and_ancestor_index_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             include_inherited_tags: vec!["safe".into()],
             exclude_inherited_tags: vec!["private".into()],
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -6548,10 +6537,9 @@ mod tests {
         assert_eq!(resolved.block_unrated_items, [UnratedItem::LiveTvProgram]);
         let again = repository.resolve(&resolved).await.unwrap().expect("kept");
         assert_eq!(again.block_unrated_items, [UnratedItem::LiveTvProgram]);
-        let mut qb = QueryBuilder::<Sqlite>::new("");
+        let mut qb = QueryBuilder::new("");
         repository.push_restrictions(&mut qb, &resolved, "bi");
         let sql = qb.sql();
-        let sql = sql.as_str();
         assert!(
             sql.contains(r#"bi."InheritedParentalRatingValue" IS NOT NULL"#),
             "{sql}"
@@ -6855,7 +6843,6 @@ mod tests {
     /// the member's rating is a primary-key probe — never a scan.
     #[tokio::test]
     async fn max_parental_rating_container_probes_keep_their_index_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             max_parental_rating: Some(ferrofin_model::entities_media::ParentalRatingScore {
@@ -6864,11 +6851,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -7794,7 +7781,6 @@ mod tests {
     /// per-row correlated walk.
     #[tokio::test]
     async fn an_audio_walk_below_a_descendant_seed_reads_the_set_once() {
-        use sqlx::{Execute as _, Row as _};
         let db = test_db().await;
         let seed = Uuid::from_u128(0x201);
         let query = InternalItemsQuery {
@@ -7808,14 +7794,14 @@ mod tests {
             recursive: true,
             ..InternalItemsQuery::default()
         };
-        let mut builder = crate::translate_query::build_query(
+        let builder = crate::translate_query::build_query(
             &query,
             crate::translate_query::QueryShape::FullRows,
         );
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -11359,15 +11345,14 @@ mod tests {
     /// and no worse access path.
     #[tokio::test]
     async fn years_and_ratings_statement_reads_items_once_like_the_year_statement() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
-        let plan_of = |mut qb: QueryBuilder<Sqlite>| {
+        let plan_of = |qb: QueryBuilder<'static>| {
             let db = db.clone();
             async move {
-                let mut query = qb.build();
-                let args = query.take_arguments().expect("arguments").expect("binds");
-                let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-                sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+                let (sql, args) = qb.build().into_parts();
+                let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+                sql::QueryBuilder::with_arguments(sql, args)
+                    .build()
                     .fetch_all(db.pool())
                     .await
                     .expect("plan")
@@ -11424,7 +11409,6 @@ mod tests {
     /// `IX_BaseItems_Type_TopParentId_Id` ending in `Id=?`).
     #[tokio::test]
     async fn item_values_statement_walks_values_then_map_then_items() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let libraries = [Uuid::from_u128(0xA4D1), Uuid::from_u128(0xA4D2)];
         // Unscoped, under a strict parent, and a user-scoped statement
@@ -11442,11 +11426,11 @@ mod tests {
                 ancestor_ids,
                 ..InternalItemsQuery::default()
             };
-            let mut qb = item_values_statement(&filter, ItemValueType::Tags);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let qb = item_values_statement(&filter, ItemValueType::Tags);
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11478,7 +11462,6 @@ mod tests {
     #[tokio::test]
     async fn item_value_names_statement_reads_values_by_type_and_probes_the_map() {
         use crate::item_type_lookup::MUSIC_GENRE_TYPES;
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         for (types, with, exclude) in [
             (GENRE_TYPES, MUSIC_GENRE_TYPES, &[][..]),
@@ -11486,11 +11469,11 @@ mod tests {
             (STUDIO_TYPES, &[][..], &[][..]),
             (ALL_ARTIST_TYPES, &[][..], &[][..]),
         ] {
-            let mut qb = item_value_names_statement(types, with, exclude);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let qb = item_value_names_statement(types, with, exclude);
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11526,7 +11509,6 @@ mod tests {
     /// value walked the folder's whole child list.
     #[tokio::test]
     async fn by_name_semijoin_under_a_parent_probes_items_by_id() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             parent_id: Uuid::from_u128(0xA2D0),
@@ -11546,14 +11528,14 @@ mod tests {
                 ancestors: &[],
                 top_parents: &[],
             };
-            let mut qb: QueryBuilder<Sqlite> =
+            let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
             qb.push_bind(stored_type_name(BaseItemKind::Genre).expect("stored"));
             push_value_exists(&mut qb, &scope, InnerScope::Page);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11579,7 +11561,6 @@ mod tests {
     /// item of that media type: 2.6 s for an empty page on the gl-637 corpus.
     #[tokio::test]
     async fn by_name_semijoin_under_a_media_type_probes_items_by_id() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery::default();
         let type_ints = [i64::from(i32::from(ItemValueType::Artist))];
@@ -11595,14 +11576,14 @@ mod tests {
                 ancestors: &[],
                 top_parents,
             };
-            let mut qb: QueryBuilder<Sqlite> =
+            let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
             qb.push_bind(stored_type_name(BaseItemKind::MusicArtist).expect("stored"));
             push_value_exists(&mut qb, &scope, InnerScope::Page);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11717,7 +11698,6 @@ mod tests {
     /// user-scoped top-parent index.
     #[tokio::test]
     async fn media_stream_languages_plan_seeks_the_stream_index() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let repository = repo(&db);
         let user = versioned_language_library(&db).await;
@@ -11727,11 +11707,11 @@ mod tests {
         assert!(!filter.top_parent_ids.is_empty(), "user scope applied");
         let discs = [MediaStreamType::Audio, MediaStreamType::Subtitle]
             .map(|t| i64::from(media_stream_type_disc(t)));
-        let mut builder = stream_languages_statement(filter, discs);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = stream_languages_statement(filter, discs);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -11834,7 +11814,6 @@ mod tests {
     /// `IsFolder` index), the direct form `IX_BaseItems_ParentId`.
     #[tokio::test]
     async fn is_played_query_seeks_the_folders_rows() {
-        use sqlx::Execute;
         let db = test_db().await;
         let parent = Uuid::from_u128(0xC001);
         let descendants = InternalItemsQuery {
@@ -11856,12 +11835,12 @@ mod tests {
                 "SEARCH bi USING INDEX IX_BaseItems_ParentId (ParentId=?)",
             ),
         ] {
-            let mut builder =
+            let builder =
                 crate::translate_query::build_is_played_query(parent, descendants, "user");
-            let mut query = builder.build();
-            let args = query.take_arguments().unwrap().unwrap();
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .unwrap()
@@ -12281,7 +12260,7 @@ mod tests {
         use ferrofin_model::data::MediaType;
         use ferrofin_model::dto::SortOrder;
         use ferrofin_model::live_tv::ItemSortBy;
-        async fn ids(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Vec<String> {
+        async fn ids(db: &Database, qb: QueryBuilder<'static>) -> Vec<String> {
             qb.build()
                 .fetch_all(db.pool())
                 .await

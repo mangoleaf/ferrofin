@@ -27,11 +27,10 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::PeopleEntity;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::querying::QueryResult;
-use sqlx::QueryBuilder;
 
 /// A `Person` row's `SortName`.
 ///
@@ -1309,7 +1308,7 @@ fn is_valid_person_type(value: &str) -> bool {
 /// candidate rows its representative is chosen from (`d`) and to the outer row
 /// (`p`).
 #[allow(clippy::too_many_lines)] // one arm per C# `TranslateQuery` predicate
-fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, alias: &str) {
+fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alias: &str) {
     // C# `IsFavorite` (v12.2 `PeopleRepository.cs:402-416`): the names of the
     // `Person` items the user has a row for with that flag, as one
     // uncorrelated set (`favoriteNames.Contains(e.Name)`). SQLite builds it
@@ -1450,7 +1449,7 @@ fn push_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery, 
 /// for every `Peoples` row the total visits, that measured ~8x slower on the
 /// bench library than building the set once, from the libraries' items
 /// (`IX_BaseItems_TopParentId_Id`) to their credits (the map's primary key).
-fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
+fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new("");
     let Some(access) = &filter.access_filter else {
         return qb;
@@ -1513,7 +1512,7 @@ fn appears_in_item(item_id: Uuid, alias: &str) -> String {
 
 /// Opens `SELECT <cols> FROM "Peoples" p WHERE 1 = 1` (after the access
 /// filter's set, [`open_query`]), ready for [`push_predicates`].
-fn base_query(cols: &str, filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
+fn base_query(cols: &str, filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
     let mut qb = open_query(filter);
     qb.push(format!(r#"SELECT {cols} FROM "Peoples" p WHERE 1 = 1"#));
     qb
@@ -1543,7 +1542,7 @@ fn base_query(cols: &str, filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> 
 /// predicates: SQLite evaluates correlated sub-selects in written order, so a
 /// row that fails a predicate (`isFavorite`, a selective `parentId`) is
 /// rejected before its name group is probed.
-fn push_dedup_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalPeopleQuery) {
+fn push_dedup_predicate(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery) {
     qb.push(
         r#" AND NOT EXISTS (SELECT 1 FROM "Peoples" d
      WHERE d."Name" = p."Name" COLLATE NOCASE AND d."Id" < p."Id""#,
@@ -1637,7 +1636,7 @@ fn narrows_by_name(filter: &InternalPeopleQuery) -> bool {
 /// assert the emitted SQL and its `EXPLAIN QUERY PLAN` — the only way to pin
 /// "this request does not pay for a second full-table aggregate", which no
 /// response-body assertion can see.
-fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<Sqlite> {
+fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
     let total = if narrows_by_name(filter) {
         TOTAL_FILTERED_WINDOW.to_owned()
     } else {
@@ -1909,7 +1908,7 @@ impl FerrofinPeopleRepository {
     ) -> Result<QueryResult<PeopleEntity>, ServiceError> {
         // Single query: the total travels alongside each data row, so a page
         // costs one pool acquire and one statement.
-        let mut qb = by_name_page_query(filter);
+        let qb = by_name_page_query(filter);
         let start = filter.start_index.unwrap_or(0);
         let rows = qb
             .build_query_as::<PeopleWithCount>()
@@ -2021,7 +2020,7 @@ impl PeopleRepository for FerrofinPeopleRepository {
             return Ok(out);
         }
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
+            let mut qb = QueryBuilder::new(
                 // The role is read back VERBATIM, as in `credits_of`:
                 // `UpdatePeople` normalizes a null role to
                 // `string.Empty` on write (v10.11.8 `PeopleRepository.cs:77-80`)
@@ -4332,10 +4331,7 @@ mod tests {
             },
             InternalPeopleQuery::default(),
         ] {
-            let sql = super::by_name_page_query(&query)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = super::by_name_page_query(&query).sql().to_owned();
             assert!(
                 !sql.contains("OVER()"),
                 "unnarrowed page must not window-count every deduped row: {sql}"
@@ -4394,8 +4390,7 @@ mod tests {
         assert!(super::narrows_by_name(&narrowed));
         assert!(
             super::by_name_page_query(&narrowed)
-                .into_sql()
-                .as_str()
+                .sql()
                 .to_owned()
                 .contains("OVER()")
         );
@@ -4451,8 +4446,7 @@ mod tests {
             must_have_item: true,
             ..Default::default()
         })
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
@@ -4855,10 +4849,7 @@ mod tests {
             must_have_item: true,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).sql().to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(db.pool())
@@ -4896,10 +4887,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!super::narrows_by_name(&query));
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).sql().to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
         assert!(
             sql.contains(r#"COUNT(DISTINCT b."Name" COLLATE NOCASE)"#),
@@ -4913,10 +4901,7 @@ mod tests {
             ..Default::default()
         };
         for form in [&query, &unpaged] {
-            let sql = super::by_name_page_query(form)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = super::by_name_page_query(form).sql().to_owned();
             let plan: Vec<(i64, i64, i64, String)> =
                 sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .fetch_all(db.pool())
@@ -5140,10 +5125,7 @@ mod tests {
             limit: 20,
             ..Default::default()
         };
-        let sql = super::by_name_page_query(&query)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = super::by_name_page_query(&query).sql().to_owned();
         let plan: Vec<(i64, i64, i64, String)> =
             sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(db.pool())
@@ -5308,10 +5290,7 @@ mod tests {
                 must_have_item: true,
                 ..query
             };
-            let sql = super::by_name_page_query(&query)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = super::by_name_page_query(&query).sql().to_owned();
             let plan: Vec<(i64, i64, i64, String)> =
                 sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                     .fetch_all(db.pool())
@@ -5460,8 +5439,7 @@ mod tests {
         // credits; the page still walks the name index in order and the total
         // stays the scalar distinct count, so the `LIMIT` still ends the walk.
         let sql = super::by_name_page_query(&query(vec![open], 100))
-            .into_sql()
-            .as_str()
+            .sql()
             .to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
         let plan: Vec<(i64, i64, i64, String)> =
