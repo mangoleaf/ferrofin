@@ -5,22 +5,30 @@
 //! a literal, a `const` or a `concat!`. It renders each for PostgreSQL and
 //! compares the texts with `data/postgres_statements.txt`, so that a change of a
 //! rule shows every statement it touches, and a statement no test runs is
-//! rendered too. It needs no database.
+//! rendered too. That needs no database.
+//!
+//! With `FERROFIN_TEST_DATABASE_URL` set ([`ferrofin_db::test_support`]) a second
+//! test (`prepare`) has PostgreSQL prepare every rendered text with the types its
+//! call binds, and compares the columns it answers with to the types the call
+//! reads: sqlx decodes an `i64` from a BIGINT only. Both fail with the file and the
+//! line of the call.
 //!
 //! `data/postgres_pending.txt` lists the statements PostgreSQL cannot run yet,
 //! with the reason: the renderer's, or the server's (`PostgreSQL: …`) when it
-//! prepares the rendered text. The list only gets shorter. A statement that does
-//! not render and is not on it fails the test, and so does one that is on it and
-//! is gone from the sources, or renders now.
+//! prepares the rendered text. `data/postgres_undecoded.txt` lists those it runs and
+//! whose columns have another type than the source reads. The lists only get
+//! shorter. A statement that does not pass and is on neither fails the test, and so
+//! does one that is on a list and is gone from the sources, or passes now.
 //!
 //! Text put together at run time (`format!`, a `QueryBuilder`) is not here. A
 //! whole statement behind an `AssertSqlSafe` is, once [`NO_CALL_FOUND`] lists it.
 //!
-//! After a change of a statement or a rule, write the snapshot again, which also
-//! takes what is done off the list, and read what changed in them:
+//! After a change of a statement or a rule, write the snapshot again and read what
+//! changed in it. That also takes what is done off the lists, those of the second
+//! test only with the server. One test at a time, because they write the same file:
 //!
 //! ```bash
-//! FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -p ferrofin-db --test postgres_texts
+//! FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -j1 -p ferrofin-db --test postgres_texts
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +36,9 @@ use std::path::{Path, PathBuf};
 
 use ferrofin_db::sql::render;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+
+#[path = "postgres_texts/prepare.rs"]
+mod prepare;
 
 /// The files whose statements only SQLite ever runs. Beside them, the calls made
 /// with sqlx itself (`sqlx::query…`) belong to the one backend whose types they
@@ -156,6 +167,11 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         SQLX,
     ),
     (
+        "crates/ferrofin-db/src/postgres/schema.rs",
+        "SELECT pid, application_name, client_addr, state, …",
+        SQLX,
+    ),
+    (
         "crates/ferrofin-db/src/sql/render/rules.rs",
         "INSERT OR IGNORE with an ON CONFLICT",
         "an error message",
@@ -169,7 +185,7 @@ const ITEM_QUERY: &str = "crates/ferrofin-core/src/translate_query.rs";
 /// but the reader does not know what its call binds and reads.
 const WHOLE: &str = "a whole statement its call takes by AssertSqlSafe";
 
-/// A statement made with sqlx itself, for SQLite alone.
+/// A statement made with sqlx itself, for the one backend whose types it names.
 const SQLX: &str = "sqlx itself runs it";
 
 /// The start of a text that a builder puts together.
@@ -876,8 +892,11 @@ fn write_list(file: &str, listed: &Listed) {
 
 /// Writes one of the files of `data`.
 fn write(file: &str, lines: &[String]) {
-    let text = lines.join("\n");
-    std::fs::write(data(file), format!("{}\n", text.trim_start())).expect("write the file");
+    let mut text = lines.join("\n").trim_start().to_owned();
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    std::fs::write(data(file), text).expect("write the file");
 }
 
 /// Fails with `problems`, one per line, if there are any.
@@ -891,7 +910,7 @@ fn report(problems: &[String], what_to_do: &str) {
 }
 
 /// How to write the files of `data` anew.
-const UPDATE: &str = "FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -p ferrofin-db --test \
+const UPDATE: &str = "FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -j1 -p ferrofin-db --test \
                       postgres_texts";
 
 #[test]
@@ -1142,6 +1161,14 @@ fn the_reader_finds_what_a_call_runs() {
             (21, None, String::new(), vec![], false),
         ]
     );
+}
+
+/// The statement calls of a source.
+fn calls_in(source: &str) -> Vec<Call> {
+    let trees = source.parse::<TokenStream>().expect("Rust");
+    let files = BTreeMap::from([("a.rs".to_owned(), trees.into_iter().collect())]);
+    let names = Vec::new();
+    Sources { files, names }.calls()
 }
 
 /// What counts as a statement's text, wherever it stands.
