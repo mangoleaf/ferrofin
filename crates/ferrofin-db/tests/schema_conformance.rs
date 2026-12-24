@@ -157,14 +157,14 @@ async fn fresh_ferrofin_schema_equals_real_jellyfin_12_2() {
     // The real 12.2 schema, from the committed fixture dump.
     let jellyfin = Database::connect_in_memory().await.expect("jf connect");
     sqlx::raw_sql(include_str!("data/jellyfin-12.2-schema.sql"))
-        .execute(jellyfin.pool())
+        .execute(jellyfin.sqlite_pool().expect("SQLite"))
         .await
         .expect("apply fixture schema");
 
     // No code backfill: the SQL migration chain alone must own the full schema.
     let sql_only = Database::connect_in_memory().await.expect("SQL connect");
     sqlx::migrate!("./migrations")
-        .run(sql_only.pool())
+        .run(sql_only.sqlite_pool().expect("SQLite"))
         .await
         .expect("SQL chain");
 
@@ -174,11 +174,11 @@ async fn fresh_ferrofin_schema_equals_real_jellyfin_12_2() {
         .expect("ferrofin connect");
     ferrofin.run_migrations().await.expect("migrate");
 
-    let (jf_tables, jf_indexes) = snapshot(jellyfin.pool()).await;
-    let (hm_tables, hm_indexes) = snapshot(ferrofin.pool()).await;
+    let (jf_tables, jf_indexes) = snapshot(jellyfin.sqlite_pool().expect("SQLite")).await;
+    let (hm_tables, hm_indexes) = snapshot(ferrofin.sqlite_pool().expect("SQLite")).await;
     assert_eq!(
-        snapshot(sql_only.pool()).await,
-        snapshot(ferrofin.pool()).await,
+        snapshot(sql_only.sqlite_pool().expect("SQLite")).await,
+        snapshot(ferrofin.sqlite_pool().expect("SQLite")).await,
         "Rust backfill must not alter the schema produced by SQL migrations"
     );
 
@@ -312,8 +312,8 @@ fn fresh_install_schema(schema: &str) -> String {
 async fn adopted_and_fresh_databases_converge_on_one_schema() {
     let fresh = Database::connect_in_memory().await.expect("fresh connect");
     fresh.run_migrations().await.expect("fresh migrate");
-    let fresh_snapshot = snapshot(fresh.pool()).await;
-    assert!(!has_sqlite_stat1(fresh.pool()).await);
+    let fresh_snapshot = snapshot(fresh.sqlite_pool().expect("SQLite")).await;
+    assert!(!has_sqlite_stat1(fresh.sqlite_pool().expect("SQLite")).await);
 
     // Every generation is checked before failing, so one run names them all.
     let mut divergences = Vec::new();
@@ -368,7 +368,7 @@ async fn adopted_and_fresh_databases_converge_on_one_schema() {
             "{name}: the database was adopted as its own generation"
         );
 
-        let (tables, indexes) = snapshot(adopted.pool()).await;
+        let (tables, indexes) = snapshot(adopted.sqlite_pool().expect("SQLite")).await;
         if tables != fresh_snapshot.0 {
             let differing: Vec<_> = tables
                 .keys()
@@ -387,7 +387,7 @@ async fn adopted_and_fresh_databases_converge_on_one_schema() {
                  only on a fresh one: {only_fresh:?}"
             ));
         }
-        if has_sqlite_stat1(adopted.pool()).await {
+        if has_sqlite_stat1(adopted.sqlite_pool().expect("SQLite")).await {
             divergences.push(format!("{name}: sqlite_stat1 survived adoption"));
         }
         adopted.pool().close().await;

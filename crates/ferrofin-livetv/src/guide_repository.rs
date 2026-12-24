@@ -594,7 +594,7 @@ pub(crate) async fn programs_with_tag_values(
 ///
 /// Fails when the database read fails.
 pub(crate) async fn channel_program_ids(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     channel_id: &str,
 ) -> Result<Vec<String>, ServiceError> {
     sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvPrograms" WHERE "ChannelId" = ?1"#)
@@ -610,7 +610,7 @@ pub(crate) async fn channel_program_ids(
 ///
 /// Fails when the database write fails.
 pub(crate) async fn delete_programs_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<(), ServiceError> {
     for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
@@ -1187,7 +1187,7 @@ pub mod test_support {
 
     /// The rows `conn` has inserted, updated or deleted since it opened
     /// (`total_changes()`), so a test can tell what a statement wrote.
-    pub async fn total_changes(conn: &mut sqlx::SqliteConnection) -> Result<i64, ServiceError> {
+    pub async fn total_changes(conn: &mut sql::Conn<'_>) -> Result<i64, ServiceError> {
         sql::query_scalar("SELECT total_changes()")
             .fetch_one(conn)
             .await

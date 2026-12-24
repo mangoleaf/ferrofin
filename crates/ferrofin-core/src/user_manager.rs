@@ -48,7 +48,6 @@ use ferrofin_model::users::{
     ForgotPasswordResult, PinRedeemResult, SyncPlayUserAccessType, UserPolicy,
 };
 use ferrofin_util::string_extensions::upper_invariant;
-use sqlx::Sqlite;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -796,7 +795,7 @@ impl FerrofinUserManager {
     /// moved, so the caller can move it back if the transaction fails.
     async fn move_profile_image_on(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sql::Conn<'_>,
         user_id: Uuid,
         old_name: &str,
         new_name: &str,
@@ -944,12 +943,7 @@ impl FerrofinUserManager {
         };
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let was_disabled = has_permission(&mut *tx, &id, PermissionKind::IsDisabled).await?;
         if guarded {
             let state = PolicyGuardState {
@@ -1071,7 +1065,7 @@ impl FerrofinUserManager {
     ) -> Result<UserEntity, ServiceError>
     where
         F: for<'t> FnOnce(
-            &'t mut sqlx::Transaction<'_, Sqlite>,
+            &'t mut sql::Tx<'_>,
             &'t str,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), ServiceError>> + Send + 't>,
@@ -1081,12 +1075,7 @@ impl FerrofinUserManager {
         let id_str = guid_to_db(id);
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if Self::user_id_by_name_on(&mut *tx, name, None)
             .await?
             .is_some()
@@ -1239,12 +1228,7 @@ impl UserManager for FerrofinUserManager {
         // read pool loses the same way `create_user`'s did — the rename that
         // gets there second fails the index and turns a `400` into a `500`.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if Self::user_id_by_name_on(&mut *tx, new_name, Some(guid_to_db(user_id)))
             .await?
             .is_some()
@@ -1301,12 +1285,7 @@ impl UserManager for FerrofinUserManager {
             .map_err(|_| ServiceError::invalid_input("user id is not a valid guid"))?;
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let stored = Self::fetch_user_on(&mut *tx, id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {id}")))?;
@@ -1501,12 +1480,7 @@ impl UserManager for FerrofinUserManager {
         // The row deletions are in the same transaction, so a failure part-way
         // no longer strands a user's permissions/preferences either.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let user = Self::fetch_user_on(&mut *tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
@@ -2059,12 +2033,7 @@ impl UserManager for FerrofinUserManager {
     ) -> Result<AdminFlagOutcome, ServiceError> {
         let id = guid_to_db(user_id);
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let user = Self::fetch_user_on(&mut *tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
@@ -2198,7 +2167,7 @@ impl UserManager for FerrofinUserManager {
 /// `Permissions.Value` is an INTEGER bool; `CAST(… AS TEXT)` unifies the value
 /// column ("0"/"1") across the union.
 async fn load_permission_and_preference_maps(
-    pool: &sqlx::sqlite::SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
 ) -> Result<(HashMap<i32, bool>, HashMap<i32, String>), ServiceError> {
     let rows: Vec<(i64, i32, String)> = sql::query_as(
@@ -2248,7 +2217,7 @@ fn guid_pref(map: &HashMap<i32, String>, kind: PreferenceKind) -> Vec<Uuid> {
 }
 
 async fn build_user_policy(
-    pool: &sqlx::sqlite::SqlitePool,
+    pool: &sql::Pool,
     user: &UserEntity,
     user_uuid: Uuid,
     perms: &HashMap<i32, bool>,

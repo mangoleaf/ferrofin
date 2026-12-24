@@ -91,7 +91,7 @@ pub(crate) fn extra_type_name(disc: i32) -> Option<&'static str> {
 
 /// Reads an item's identity through the same batch resolver used by scan recovery.
 pub(crate) async fn load_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item_id: Uuid,
 ) -> Result<Option<Vec<String>>, ServiceError> {
     Ok(load_keys_for_items(conn, &[guid_to_db(item_id)])
@@ -102,7 +102,7 @@ pub(crate) async fn load_keys(
 
 /// Resolves one page, including series metadata, without per-item SQL calls.
 pub(crate) async fn load_keys_for_items(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<Vec<(String, Vec<String>)>, ServiceError> {
     Ok(load_identities(conn, ids)
@@ -124,7 +124,7 @@ pub(crate) async fn load_keys_for_items(
 /// for that series, which `resolve_series` then follows). One walk for the
 /// page (gl-982).
 pub(crate) async fn load_child_series_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     children: &[&BaseItemEntity],
 ) -> Result<std::collections::HashMap<String, Vec<String>>, ServiceError> {
     // (child, the series it names): `KeyRow`'s own reading of the stored `SeriesId`.
@@ -171,7 +171,7 @@ pub(crate) struct StoredIdentity {
 /// Each item's keys and retention keys, by its stored id, from one read: the items, the series a
 /// season or an episode names, and the parents one without a series walks ([`KEY_ROWS_SQL`]).
 pub(crate) async fn load_identities(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<Vec<StoredIdentity>, ServiceError> {
     let rows = key_rows(conn, ids).await?;
@@ -274,7 +274,7 @@ type RawKeyRow = (
     reason = "one repository boundary loads compact identity rows and providers together"
 )]
 async fn key_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<std::collections::HashMap<String, KeyRow>, ServiceError> {
     if ids.is_empty() {

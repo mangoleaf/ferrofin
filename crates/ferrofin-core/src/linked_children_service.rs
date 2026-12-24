@@ -194,12 +194,7 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
     ) -> Result<Vec<Uuid>, ServiceError> {
         let _edits = self.entry_edits.lock().await;
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
         let affected: Vec<String> = sql::query_scalar(
             r#"SELECT DISTINCT "ParentId" FROM "LinkedChildren"

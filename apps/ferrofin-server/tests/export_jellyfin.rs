@@ -76,25 +76,25 @@ async fn source(scratch: &Path) -> PathBuf {
         "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY)",
         r#"CREATE TABLE "FerrofinMeta" ("Key" TEXT PRIMARY KEY, "Value" TEXT NOT NULL)"#,
     ] {
-        sql::query(statement).execute(&mut conn).await.unwrap();
+        sqlx::query(statement).execute(&mut conn).await.unwrap();
     }
-    sql::query("INSERT INTO _sqlx_migrations VALUES (?1)")
+    sqlx::query("INSERT INTO _sqlx_migrations VALUES (?1)")
         .bind(ferrofin_db::schema_head())
         .execute(&mut conn)
         .await
         .unwrap();
-    sql::query(r#"INSERT INTO "FerrofinMeta" VALUES (?1, ?2)"#)
+    sqlx::query(r#"INSERT INTO "FerrofinMeta" VALUES (?1, ?2)"#)
         .bind(ferrofin_db::STARTED_KEY)
         .bind(ferrofin_health::build_version())
         .execute(&mut conn)
         .await
         .unwrap();
-    sql::query("CREATE TABLE Items (Name TEXT NOT NULL)")
+    sqlx::query("CREATE TABLE Items (Name TEXT NOT NULL)")
         .execute(&mut conn)
         .await
         .unwrap();
     for name in ["one", "two", "three"] {
-        sql::query("INSERT INTO Items (Name) VALUES (?)")
+        sqlx::query("INSERT INTO Items (Name) VALUES (?)")
             .bind(name)
             .execute(&mut conn)
             .await
@@ -232,7 +232,7 @@ async fn exported_names(out: &Path) -> Vec<String> {
         .connect()
         .await
         .unwrap();
-    let names = sql::query_scalar("SELECT Name FROM Items ORDER BY rowid")
+    let names = sqlx::query_scalar("SELECT Name FROM Items ORDER BY rowid")
         .fetch_all(&mut conn)
         .await
         .unwrap();
@@ -413,7 +413,7 @@ async fn export_jellyfin_refuses_a_jellyfin_data_directory_with_the_reason() {
         .connect()
         .await
         .unwrap();
-    sql::query(r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT PRIMARY KEY)"#)
+    sqlx::query(r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT PRIMARY KEY)"#)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -576,7 +576,7 @@ async fn export_jellyfin_refuses_a_database_in_use() {
         .connect()
         .await
         .unwrap();
-    let rows: i64 = sql::query_scalar("SELECT count(*) FROM Items")
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM Items")
         .fetch_one(&mut conn)
         .await
         .unwrap();
@@ -921,7 +921,7 @@ async fn export_jellyfin_rewrites_from_where_the_server_ran() {
         .connect()
         .await
         .unwrap();
-    let paths: Vec<String> = sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" ORDER BY rowid"#)
+    let paths: Vec<String> = sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" ORDER BY rowid"#)
         .fetch_all(&mut conn)
         .await
         .unwrap();
@@ -1063,7 +1063,7 @@ async fn stored_paths(out: &Path) -> Vec<String> {
         .connect()
         .await
         .unwrap();
-    let stored = sql::query_scalar(
+    let stored = sqlx::query_scalar(
         r#"SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
            UNION ALL SELECT "Path" FROM "BaseItemImageInfos"
            UNION ALL SELECT "ImagePath" FROM "Chapters"
@@ -1435,7 +1435,7 @@ async fn adopted_source(scratch: &Path) -> PathBuf {
         .await
         .unwrap();
     for id in generation.migration_ids {
-        sql::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '10.11.8.0')"#)
+        sqlx::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '10.11.8.0')"#)
             .bind(id)
             .execute(&mut conn)
             .await
@@ -1508,7 +1508,7 @@ async fn ferrofin_tables(path: &Path) -> Vec<(String, i64)> {
     .unwrap();
     let mut tables = Vec::new();
     for name in names {
-        let rows = sql::query_scalar(sql::AssertSqlSafe(format!(
+        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             r#"SELECT COUNT(*) FROM "{name}""#
         )))
         .fetch_one(&mut conn)
@@ -1917,7 +1917,7 @@ async fn channel_favourite(out: &Path) -> i64 {
         .connect()
         .await
         .unwrap();
-    let favourite: i64 = sql::query_scalar(
+    let favourite: i64 = sqlx::query_scalar(
         r#"SELECT u."IsFavorite" FROM "UserData" u JOIN "BaseItems" b ON b."Id" = u."ItemId"
            WHERE b."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvChannel'"#,
     )

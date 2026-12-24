@@ -7,7 +7,7 @@
 //! ids that have nothing to report — the caller joins the result back onto its
 //! page, so a missing key must mean "nothing here", never an error.
 
-use ferrofin_db::{Database, ImageParentRow, PADDED_LIST_MAX, PLACEHOLDER_ITEM_ID};
+use ferrofin_db::{Database, ImageParentRow, PADDED_LIST_MAX, PLACEHOLDER_ITEM_ID, sql};
 
 /// A migrated in-memory database.
 async fn db() -> Database {
@@ -24,7 +24,7 @@ fn guid(n: u8) -> String {
 
 /// Inserts a minimal `BaseItems` row of the given stored `Type`.
 async fn insert_item(db: &Database, id: &str, type_: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems" (
             "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Type"
@@ -39,7 +39,7 @@ async fn insert_item(db: &Database, id: &str, type_: &str) {
 
 /// Sets one nullable text column on an existing `BaseItems` row.
 async fn set_text(db: &Database, id: &str, column: &str, value: Option<&str>) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
     )))
     .bind(value)
@@ -61,7 +61,7 @@ async fn provider_ids_come_back_per_item_and_skip_items_without_any() {
         (&with_two, "Imdb", "tt0133093"),
         (&with_one, "Tvdb", "81189"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -109,7 +109,7 @@ async fn a_page_wider_than_one_bind_chunk_is_read_in_full() {
 
     let mut tx = db.writer().begin().await.expect("begin");
     for id in &ids {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems" (
                 "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                 "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Data"
@@ -205,7 +205,7 @@ async fn image_parent_rows_project_the_walk_columns() {
     )
     .await;
     insert_item(&db, &bare, "Movie").await;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems"
            SET "ParentId" = ?1, "OwnerId" = ?2, "SeriesId" = ?3, "SeasonId" = ?4,
                "AlbumArtists" = 'Nina Simone', "Path" = '/music/nina',

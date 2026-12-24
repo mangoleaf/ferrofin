@@ -18,7 +18,7 @@ async fn plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
     for _ in 0..binds {
         q = q.bind("x");
     }
-    q.fetch_all(db.pool())
+    q.fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("explain query plan")
         .into_iter()

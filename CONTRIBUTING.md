@@ -222,7 +222,7 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
 - **Keep write transactions short.** The other version waits 30 seconds for the write lock (the
   busy timeout), then its request fails.
 - **A repair's transaction that reads before it writes takes the lock first**
-  (`begin_with("BEGIN IMMEDIATE")`). A deferred one fails at once with `SQLITE_BUSY_SNAPSHOT`
+  (`Pool::begin_write`). A deferred one fails at once with `SQLITE_BUSY_SNAPSHOT`
   if the previous version commits in between, whatever the busy timeout, and fails the boot.
 - **Never answer this with a refusal or a process-long lock.** With `maxUnavailable: 0` the old
   pod stays until the new one is ready, so a new pod that waits for the old one to leave never

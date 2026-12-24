@@ -125,7 +125,7 @@ fn id_set(json: &str) -> HashSet<Uuid> {
 
 /// Inserts `segment` as a new row; a user's is stored with `Source` User.
 async fn insert_segment(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     segment: &StoredSegment,
 ) -> Result<(), ServiceError> {
     let source = if segment.is_user_provided {
@@ -165,7 +165,7 @@ fn of_pass() -> String {
 /// mode, in the caller's transaction (12.0's `ClearItemAnalysisCoreAsync`):
 /// the next pass analyses them again.
 async fn clear_records(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &str,
     mode: Option<AnalysisMode>,
 ) -> Result<(), ServiceError> {
@@ -185,7 +185,7 @@ async fn clear_records(
 /// transaction (12.0's `EnqueueProjectionsAsync`): a new marker, or one whose
 /// version is raised and due now (a backoff is superseded; the attempt count
 /// and failure stay until a publish succeeds).
-async fn enqueue(conn: &mut sqlx::SqliteConnection, ids: &str) -> Result<(), ServiceError> {
+async fn enqueue(conn: &mut sql::Conn<'_>, ids: &str) -> Result<(), ServiceError> {
     sql::query(
         r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
            SELECT DISTINCT lower(value), 1 FROM json_each(?1) WHERE true
@@ -205,7 +205,7 @@ type OperationRow = (i64, Option<String>, Option<i32>, Option<i64>, Option<i64>)
 /// An item's journaled deletes, by journal id, in order: `None` for one that
 /// cannot be read (retired with the item's next publish, never applied).
 async fn read_operations(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item_id: Uuid,
 ) -> Result<Vec<(i64, Option<PublishedDelete>)>, ServiceError> {
     let rows: Vec<OperationRow> = sql::query_as(
@@ -237,10 +237,7 @@ async fn read_operations(
 }
 
 /// The item's segments and tombstones, read on `conn`.
-async fn read_item_rows(
-    conn: &mut sqlx::SqliteConnection,
-    item_id: Uuid,
-) -> Result<ItemRows, ServiceError> {
+async fn read_item_rows(conn: &mut sql::Conn<'_>, item_id: Uuid) -> Result<ItemRows, ServiceError> {
     let mut read = async |table: &str, columns: &str| {
         let rows: Vec<SegmentRow> = sql::query_as(sql::AssertSqlSafe(format!(
             r#"SELECT {columns} FROM "{table}" WHERE "ItemId" = ?1"#
@@ -268,7 +265,7 @@ async fn read_item_rows(
 /// Runs `sql`, whose `WHERE` is [`RANGE_MATCH`], for each segment's item,
 /// mode and range.
 async fn for_each_range(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     sql: &str,
     segments: &[StoredSegment],
 ) -> Result<(), ServiceError> {
@@ -511,12 +508,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         plan: &(dyn for<'r> Fn(&'r ItemRows) -> SegmentChange + Send + Sync),
     ) -> Result<ItemRows, ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let rows = read_item_rows(&mut tx, item_id).await?;
         let change = plan(&rows);
         // A tombstone keeps its row's id, which AUTOINCREMENT never hands out again.
@@ -578,7 +570,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ?1"#,
         )
         .bind(item_id.to_string())
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut conn)
         .await
         .map_err(db_err)?;
         let Some((version, attempts, next_attempt, failure)) = marker else {
@@ -893,12 +885,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         excluded: bool,
     ) -> Result<bool, ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let was: bool = sql::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?1)"#,
         )
@@ -947,12 +934,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         const SEGMENTS: &str = "FerrofinIntroSkipperSegments";
         const TOMBSTONES: &str = "FerrofinIntroSkipperTombstones";
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let unreadable_segment =
             format!(r#"{UNREADABLE} OR typeof("IsUserProvided") <> 'integer'"#);
         let unreadable: i64 = sql::query_scalar(sql::AssertSqlSafe(format!(
@@ -1485,7 +1467,7 @@ fn spellings(id: Uuid) -> (String, String) {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the move).
 pub(crate) async fn move_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     from: Uuid,
     to: Uuid,
     listed: bool,
@@ -1539,7 +1521,7 @@ pub(crate) fn listable_type(type_name: &str) -> bool {
 /// # Errors
 /// A database failure (the caller's savepoint undoes the fold).
 pub(crate) async fn fold_item_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     loser: Uuid,
     kept: Uuid,
     listed: bool,
@@ -1605,7 +1587,7 @@ pub(crate) async fn fold_item_rows(
 /// record, an exclusion or a mode's state the target already holds) leaves
 /// the target's row, and the source's is dropped.
 async fn carry_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     from: Uuid,
     to: Uuid,
     listed: bool,

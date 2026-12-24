@@ -177,6 +177,7 @@ pub(crate) fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql;
 
     #[rstest::rstest]
     #[case("Élodie")]
@@ -201,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn sql_matches_rust(#[case] input: &str) {
         let db = crate::Database::connect_in_memory().await.unwrap();
-        let result: (String, String, String) = sqlx::query_as(
+        let result: (String, String, String) = sql::query_as(
             "SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1), ferrofin_clean_value(?1)",
         ).bind(input).fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -212,7 +213,7 @@ mod tests {
                 get_clean_value(input)
             )
         );
-        let null: Option<String> = sqlx::query_scalar("SELECT ferrofin_upper_invariant(NULL)")
+        let null: Option<String> = sql::query_scalar("SELECT ferrofin_upper_invariant(NULL)")
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -227,7 +228,7 @@ mod tests {
     async fn clean_value_functions_are_the_current_and_the_previous_derivation() {
         let db = crate::Database::connect_in_memory().await.unwrap();
         let result: (String, String) =
-            sqlx::query_as("SELECT ferrofin_clean_value(?1), ferrofin_previous_clean_value(?1)")
+            sql::query_as("SELECT ferrofin_clean_value(?1), ferrofin_previous_clean_value(?1)")
                 .bind("Zoe\u{308} Saldan\u{303}a: Stra\u{df}e")
                 .fetch_one(db.pool())
                 .await
@@ -258,7 +259,7 @@ mod tests {
     ) {
         let db = crate::Database::connect_in_memory().await.unwrap();
         let result: (String, String) =
-            sqlx::query_as("SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1)")
+            sql::query_as("SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1)")
                 .bind(input)
                 .fetch_one(db.pool())
                 .await
@@ -269,23 +270,23 @@ mod tests {
     #[tokio::test]
     async fn builtins_and_persistent_schema_keep_their_original_semantics() {
         let db = crate::Database::connect_in_memory().await.unwrap();
-        let value: String = sqlx::query_scalar("SELECT lower('É')")
+        let value: String = sql::query_scalar("SELECT lower('É')")
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(value, "É", "do not override SQLite lower");
-        sqlx::query("CREATE TABLE casing_test (name TEXT)")
+        sql::query("CREATE TABLE casing_test (name TEXT)")
             .execute(db.writer())
             .await
             .unwrap();
         assert!(
-            sqlx::query("CREATE INDEX unsafe_index ON casing_test(ferrofin_upper_invariant(name))")
+            sql::query("CREATE INDEX unsafe_index ON casing_test(ferrofin_upper_invariant(name))")
                 .execute(db.writer())
                 .await
                 .is_err()
         );
         assert!(
-            sqlx::query("SELECT ferrofin_lower_invariant(CAST(x'ff' AS TEXT))")
+            sql::query("SELECT ferrofin_lower_invariant(CAST(x'ff' AS TEXT))")
                 .fetch_one(db.pool())
                 .await
                 .is_err(),
@@ -300,7 +301,7 @@ mod tests {
         for _ in 0..2 {
             let db = crate::Database::connect(&url).await.unwrap();
             for pool in [db.pool(), db.writer()] {
-                let value: String = sqlx::query_scalar("SELECT ferrofin_upper_invariant('é')")
+                let value: String = sql::query_scalar("SELECT ferrofin_upper_invariant('é')")
                     .fetch_one(pool)
                     .await
                     .unwrap();

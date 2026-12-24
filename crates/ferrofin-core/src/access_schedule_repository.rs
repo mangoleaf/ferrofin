@@ -6,7 +6,6 @@
 use ferrofin_db::sql;
 use ferrofin_model::users::{AccessSchedule, DynamicDayOfWeek};
 use ferrofin_traits::error::ServiceError;
-use sqlx::sqlite::SqlitePool;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -21,7 +20,7 @@ use crate::db_error::db_err;
 ///
 /// Returns a backend error when the query fails.
 pub async fn list(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
     uid: Uuid,
 ) -> Result<Vec<AccessSchedule>, ServiceError> {
@@ -52,7 +51,7 @@ pub async fn list(
 ///
 /// Returns a backend error when a statement fails.
 pub async fn replace(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {
@@ -68,7 +67,7 @@ pub async fn replace(
 ///
 /// Returns a backend error when a statement fails.
 pub async fn replace_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {

@@ -140,7 +140,7 @@ async fn tagged_series_are_read_from_their_own_map_rows() {
         "EXPLAIN QUERY PLAN {}",
         tagged[0]
     )))
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("plan")
     .iter()

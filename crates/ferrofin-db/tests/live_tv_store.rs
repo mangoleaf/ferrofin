@@ -7,7 +7,7 @@
 //! track the rows exactly — a stale count either hides Live TV from every
 //! client or shows an empty view.
 
-use ferrofin_db::Database;
+use ferrofin_db::{Database, sql};
 
 /// A migrated in-memory database.
 async fn db() -> Database {
@@ -84,7 +84,7 @@ async fn the_cached_tuner_presence_follows_every_write() {
         "a delete drops the cached answer"
     );
 
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data")
            VALUES ('B', 'http://b/playlist.m3u', 'm3u', '{}')"#,
     )
