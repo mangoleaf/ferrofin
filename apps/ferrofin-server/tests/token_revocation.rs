@@ -12,8 +12,8 @@
 //! (Jellyfin 12.1's `DeviceAccessHost`), which signs out a device the saved
 //! policy no longer allows. Two cover the cache's other writers: a same-device
 //! sign-in replacing its predecessor, and an API key deleted while its
-//! resolution is cached. The last ones cover the WebSocket a signed-out device
-//! still has open.
+//! resolution is cached. The last ones cover the WebSocket a signed-out device,
+//! or a deleted API key, still has open.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -721,4 +721,70 @@ async fn a_same_device_sign_in_closes_its_predecessors_socket() {
     let mut new = open_socket(addr, &renewed).await;
     assert_closed(&mut old, "the predecessor's socket").await;
     assert_open(&mut new, "the new sign-in's socket").await;
+}
+
+/// Deleting an API key closes every socket opened with it, and no other: two
+/// keys of one name share a session, which lasts as long as either has one. A
+/// client that stopped reading, whose socket's task is blocked in a write, is
+/// no exception.
+#[tokio::test]
+async fn deleting_an_api_key_closes_its_open_sockets() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let send = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+        let (router, admin) = (s.router.clone(), s.admin.clone());
+        async move { call_as(&router, method, &uri, Some(&admin), ADMIN_DEVICE, body).await }
+    };
+    for _ in 0..2 {
+        let (status, _) = send("POST", "/Auth/Keys?app=automation".to_owned(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, body) = send("GET", "/Auth/Keys".to_owned(), None).await;
+    let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys json");
+    let key = |at: usize| {
+        let token = keys["Items"][at]["AccessToken"].as_str();
+        token.expect("key token").to_owned()
+    };
+    let key_sessions = || async {
+        let (_, body) = send("GET", "/Sessions".to_owned(), None).await;
+        let mut sessions: Vec<serde_json::Value> = serde_json::from_slice(&body).expect("json");
+        sessions.retain(|session| session["Client"] == "automation");
+        sessions
+    };
+    let mut admin = open_socket(addr, &s.admin).await;
+    let mut on_a = open_socket(addr, &s.token_a).await;
+    let mut first = open_socket(addr, &key(0)).await;
+    let mut first_again = open_socket(addr, &key(0)).await;
+    let mut second = open_socket(addr, &key(1)).await;
+    assert_eq!(key_sessions().await.len(), 1, "the keys share a session");
+
+    let (status, _) = send("DELETE", format!("/Auth/Keys/{}", key(0)), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_closed(&mut first, "the deleted key's first socket").await;
+    assert_closed(&mut first_again, "its second socket").await;
+    assert_open(&mut second, "the other key of that name").await;
+    assert_open(&mut on_a, "a signed-in device").await;
+    assert_open(&mut admin, "the administrator's device").await;
+    let left = key_sessions().await;
+    assert_eq!(left.len(), 1, "the other key's session stays");
+
+    // Far more than the kernel buffers of a loopback connection, never read.
+    let message = format!("/Sessions/{}/Message", left[0]["Id"].as_str().expect("id"));
+    for _ in 0..200 {
+        let text = serde_json::json!({ "Text": "x".repeat(256 * 1024) });
+        let (status, _) = send("POST", message.clone(), Some(text)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(key_sessions().await.len(), 1, "its socket is still served");
+    let (status, _) = send("DELETE", format!("/Auth/Keys/{}", key(1)), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !key_sessions().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the last socket ended, and the session with it");
+    assert_open(&mut admin, "the administrator's device").await;
 }
