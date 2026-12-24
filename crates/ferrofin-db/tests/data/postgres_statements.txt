@@ -137,10 +137,6 @@ UPDATE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = $1 WHERE "SeasonId" =
 DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $2
 UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperSeasonOverrides"."SeasonId")
 DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = $2
-UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)
-UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)
-DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN ($1, $2)
-DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" IN ($1, $2)
 INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version") SELECT $3, 1 FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN ($1, $2) LIMIT 1 ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "FerrofinIntroSkipperProjectionQueue"."Version" + 1, "NextAttemptAt" = NULL
 DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN ($1, $2)
 UPDATE "FerrofinIntroSkipperProjectionOperations" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)

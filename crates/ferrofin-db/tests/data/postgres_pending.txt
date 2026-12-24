@@ -15,16 +15,6 @@
   INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
 - PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
   UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3 WHERE "EpisodeId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
 
 # crates/ferrofin-core/src/item_persistence_service.rs
 - SQLite's own table sqlite_sequence
