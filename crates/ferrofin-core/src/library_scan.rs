@@ -4914,9 +4914,11 @@ pub struct LibraryScanner {
     /// ([`remote_sources`](Self::remote_sources); albums and artists in the
     /// music pass).
     dynamic_providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
-    /// Optional fanart.tv client — supplies high-quality artwork for movies (by
-    /// Tmdb/Imdb id) and series (by Tvdb id) on top of the primary provider's
-    /// images. Keys off the ids persisted during this scan.
+    /// Optional fanart.tv client — supplies high-quality artwork for movies and
+    /// music videos (by Tmdb/Imdb id), series and seasons (by the series' Tvdb
+    /// id) and, in the music pass, artists and albums (by MusicBrainz id) on top
+    /// of the primary provider's images. Keys off the ids persisted during this
+    /// scan.
     fanart: Option<Arc<ferrofin_providers::FanartClient>>,
     /// Optional MusicBrainz client — resolves `MusicBrainz*` ids for music items
     /// in the music pass ([`music`]), under each album's and artist's own
@@ -5793,9 +5795,9 @@ impl LibraryScanner {
         self
     }
 
-    /// Attaches the fanart.tv client so movies/series get fanart artwork
-    /// (posters/logos/clear-art/backgrounds/…) ranked during the scan, keyed
-    /// off the Tmdb/Imdb/Tvdb ids resolved earlier in the same pass.
+    /// Attaches the fanart.tv client so the kinds the Fanart plugin supports
+    /// get its artwork (posters/logos/clear-art/backgrounds/…) ranked during the
+    /// scan, keyed off the ids resolved earlier in the same pass.
     #[must_use]
     pub fn with_fanart(mut self, fanart: Arc<ferrofin_providers::FanartClient>) -> Self {
         self.fanart = Some(fanart);
@@ -16397,7 +16399,9 @@ impl LibraryScanner {
         // Image providers resolve recorded ids independently of metadata
         // selection, then retain dimensions until acquisition applies limits.
         match short {
-            "Movie" => {
+            // A music video has fanart.tv alone: `run_ordered_artwork` asks one
+            // provider at a time, of those with image types for the kind.
+            "Movie" | "MusicVideo" => {
                 let tmdb_id = cache
                     .item_provider_ids
                     .get(&entity.id)
@@ -40329,6 +40333,13 @@ mod tests {
                     ("404 Not Found", "{}".to_owned())
                 } else if line.contains("/img/") {
                     ("200 OK", "GIF89aimage".to_owned())
+                } else if line.contains("/movies/348") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"movieposter":[{{"url":"http://{addr}/img/fanart-poster.png"}}]}}"#
+                        ),
+                    )
                 } else if line.contains("/tv/1399/season/1/episode/1/images") {
                     (
                         "200 OK",
@@ -40546,6 +40557,72 @@ mod tests {
                 .iter()
                 .any(|image| image.image_type == ferrofin_model::entities::ImageType::Backdrop),
             "later providers fill missing slots"
+        );
+    }
+
+    /// The Fanart plugin's `MovieProvider` serves a music video by its Tmdb id;
+    /// a trailer is not one of its kinds. A library whose saved entry for the
+    /// kind does not name the fetcher asks it nothing.
+    #[rstest::rstest]
+    #[case::no_saved_entry("MusicVideo", None, &["fanart-poster.png"])]
+    #[case::ticked("MusicVideo", Some(&["FanArt"][..]), &["fanart-poster.png"])]
+    #[case::unticked("MusicVideo", Some(&[][..]), &[])]
+    #[case::trailer("Trailer", None, &[])]
+    #[tokio::test]
+    async fn a_music_video_takes_fanart_movie_artwork(
+        #[case] kind: &str,
+        #[case] saved: Option<&[&str]>,
+        #[case] expected: &[&str],
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, requests) = spawn_artwork_server(false);
+        let (scanner, mut cache) = artwork_fixture(&base, tmp.path(), &[], false).await;
+        let scanner = scanner.with_fanart(Arc::new(
+            ferrofin_providers::FanartClient::new(None).with_base_url(&base),
+        ));
+        cache.item_provider_ids.insert(
+            SERIES.to_owned(),
+            vec![("Tmdb".to_owned(), "348".to_owned())],
+        );
+        let entity = BaseItemEntity {
+            id: SERIES.to_owned(),
+            type_: format!("MediaBrowser.Controller.Entities.{kind}"),
+            ..Default::default()
+        };
+        let options = LibraryOptions {
+            type_options: saved
+                .map(|names| ferrofin_model::configuration::TypeOptions {
+                    type_: Some(kind.to_owned()),
+                    image_fetchers: names.iter().map(|n| (*n).to_owned()).collect(),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut images = Vec::new();
+        scanner
+            .run_ordered_artwork(
+                Uuid::parse_str(SERIES).unwrap(),
+                &entity,
+                &[],
+                super::FetcherPolicy {
+                    options: Some(&options),
+                    ..Default::default()
+                },
+                super::ImageFetch::MissingOnly,
+                false,
+                &mut images,
+                &mut cache,
+            )
+            .await;
+        let asked = requests.lock().unwrap().len();
+        assert_eq!(downloaded(&requests), expected);
+        assert_eq!(images.len(), expected.len(), "{images:?}");
+        assert_eq!(
+            asked,
+            expected.len() * 2,
+            "one document and its image, TheMovieDb not asked"
         );
     }
 

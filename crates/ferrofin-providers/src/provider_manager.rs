@@ -1317,9 +1317,9 @@ pub struct LocalProviderManager {
     /// The Studio Images client, used to supply a `Studio` item's thumb from the
     /// artwork repository. Absent → studios contribute no remote images.
     studios: Option<Arc<crate::studios::StudiosClient>>,
-    /// fanart.tv — movie/series/artist/album artwork keyed by the item's
-    /// stored Tmdb/Imdb/Tvdb/MusicBrainz ids. Absent → not a remote image
-    /// provider.
+    /// fanart.tv — artwork of the kinds the Fanart plugin supports, keyed by
+    /// the item's stored Tmdb/Imdb/Tvdb/MusicBrainz ids. Absent → not a remote
+    /// image provider.
     fanart: Option<Arc<crate::fanart::FanartClient>>,
     /// TheAudioDb — artist/album artwork keyed by MusicBrainz ids.
     audiodb: Option<Arc<crate::audiodb::AudioDbClient>>,
@@ -1744,7 +1744,8 @@ impl LocalProviderManager {
     }
 
     /// Attaches the fanart.tv client as a remote image provider for movies,
-    /// series, artists and albums (keyed by their stored external ids).
+    /// box sets, music videos, series, seasons, artists and albums (keyed by
+    /// their stored external ids).
     #[must_use]
     pub fn with_fanart(mut self, fanart: Arc<crate::fanart::FanartClient>) -> Self {
         self.fanart = Some(fanart);
@@ -4593,7 +4594,8 @@ enum RemoteImageSource {
     TvdbSeries,
     TvdbSeason,
     TvdbEpisode,
-    /// The fanart.tv plugin's `MovieProvider`.
+    /// The fanart.tv plugin's `MovieProvider`: a movie, a box set or a music
+    /// video.
     FanartMovie,
     /// The fanart.tv plugin's `SeriesProvider`.
     FanartSeries,
@@ -4785,13 +4787,20 @@ impl LocalProviderManager {
         let mut sources = Vec::new();
         let has = |flag: bool, source: RemoteImageSource| flag.then_some(source);
         match short_kind(entity) {
-            "Movie" | "Trailer" => {
+            kind @ ("Movie" | "Trailer") => {
                 sources.extend(has(
                     self.tmdb.is_some(),
                     RemoteImageSource::TmdbTitle(TmdbKind::Movie),
                 ));
-                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
+                // The plugin's `item is Movie`, which a `Trailer` is not.
+                sources.extend(has(
+                    kind == "Movie" && self.fanart.is_some(),
+                    RemoteImageSource::FanartMovie,
+                ));
                 sources.extend(has(self.omdb.is_some(), RemoteImageSource::Omdb));
+            }
+            "MusicVideo" => {
+                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
             }
             "Series" => {
                 sources.extend(has(self.tvdb.is_some(), RemoteImageSource::TvdbSeries));
@@ -4815,7 +4824,12 @@ impl LocalProviderManager {
                 sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbEpisode));
                 sources.extend(has(self.omdb.is_some(), RemoteImageSource::Omdb));
             }
-            "BoxSet" => sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbBoxSet)),
+            "BoxSet" => {
+                sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbBoxSet));
+                // By its TMDb collection id, as the plugin asks: fanart.tv's
+                // `/movies/{id}` answers one with the collection's artwork.
+                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
+            }
             "Person" => sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbPerson)),
             "MusicArtist" => {
                 sources.extend(has(
@@ -5251,8 +5265,9 @@ impl LocalProviderManager {
     }
 
     /// The fanart.tv image providers, each keyed by the id the plugin reads:
-    /// movies by Tmdb (else Imdb), series by Tvdb, artists by MusicBrainz
-    /// artist, albums by album artist, then release or release group.
+    /// movies, box sets and music videos by Tmdb (else Imdb), series by Tvdb,
+    /// artists by MusicBrainz artist, albums by album artist, then release or
+    /// release group.
     async fn fanart_images(
         &self,
         source: RemoteImageSource,
@@ -11284,6 +11299,51 @@ mod tests {
         // TMDB's sizes/ratings/languages ride along.
         assert_eq!(all[0].width, Some(1000));
         assert_eq!(all[0].language.as_deref(), Some("en"));
+    }
+
+    /// The Fanart plugin's `MovieProvider.Supports`: `item is Movie || item is
+    /// BoxSet || item is MusicVideo`. A trailer is none of them, and a box set's
+    /// TMDb collection id is asked as `/movies/{id}`.
+    #[rstest::rstest]
+    #[case::box_set("Movies.BoxSet", &["TheMovieDb", "FanArt"])]
+    #[case::music_video("MusicVideo", &["FanArt"])]
+    #[case::trailer("Trailer", &["TheMovieDb"])]
+    #[tokio::test]
+    async fn fanart_movie_artwork_is_offered_for_the_plugins_kinds(
+        #[case] kind: &str,
+        #[case] providers: &[&str],
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![(
+            "/movies/8091",
+            r#"{"hdmovielogo":[{"url":"https://f/logo.png"}]}"#.to_owned(),
+        )])
+        .await;
+        let base = server.base_url.clone();
+        let (item_id, mgr) = image_manager(
+            kind,
+            "Alien",
+            &[("Tmdb", "8091")],
+            Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&base)),
+            |mgr| {
+                mgr.with_fanart(Arc::new(
+                    crate::fanart::FanartClient::new(None).with_base_url(&base),
+                ))
+            },
+        );
+        let info = mgr.get_remote_image_provider_info(item_id).await.unwrap();
+        let names: Vec<&str> = info.iter().filter_map(|i| i.name.as_deref()).collect();
+        assert_eq!(names, providers);
+        let images = mgr
+            .get_available_remote_images(item_id, &RemoteImageQuery::default())
+            .await
+            .unwrap();
+        let urls: Vec<&str> = images.iter().filter_map(|i| i.url.as_deref()).collect();
+        let expected: &[&str] = if providers.contains(&"FanArt") {
+            &["https://f/logo.png"]
+        } else {
+            &[]
+        };
+        assert_eq!(urls, expected);
     }
 
     #[tokio::test]
