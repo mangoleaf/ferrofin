@@ -119,14 +119,14 @@ impl<'de> Visitor<'de> for RawMembers {
     }
 }
 
-/// The maximum nesting depth a request body may reach, mirroring
-/// `System.Text.Json`'s default `MaxDepth` of 64. Every value counts as a level
-/// (a scalar leaf included), so this is marginally stricter than STJ's
-/// container-only count — immaterial, since real clients never nest this deep. A
-/// body past the bound is rejected before its deepest level is built. MVC's
-/// own options stop at 32 containers, so a body nested deeper than that and
-/// within this binds here only.
-const MAX_BODY_DEPTH: usize = 64;
+/// The most containers a document may nest, `System.Text.Json`'s `MaxDepth`:
+/// MVC sets 32 on the options that read a request body (`Doc<true>`), which
+/// Jellyfin leaves alone (measured on 12.4: 32 containers bind, 33 are a 400),
+/// and `JsonDefaults` keeps the default 64 (`Doc<false>`). One nested deeper is
+/// rejected before its deepest level is built.
+const fn max_depth(fold: bool) -> usize {
+    if fold { 32 } else { 64 }
+}
 
 /// The most JSON values a request body may hold, containers included. An array
 /// of one value is two bytes of text around it and 128 of tree, an object of one
@@ -138,12 +138,12 @@ const MAX_BODY_DEPTH: usize = 64;
 /// setting: upstream binds from the stream and builds no tree.
 const MAX_BODY_NODES: usize = 262_144;
 
-/// What a body past [`MAX_BODY_DEPTH`] is refused with.
+/// What a body past [`max_depth`] is refused with.
 const TOO_DEEP: &str = "recursion limit exceeded";
 /// What a body past [`MAX_BODY_NODES`] is refused with.
 const TOO_MANY_VALUES: &str = "the body holds too many values";
 
-/// Whether `error` is [`Reader`]'s refusal of a body past [`MAX_BODY_DEPTH`] or
+/// Whether `error` is [`Reader`]'s refusal of a body past [`max_depth`] or
 /// [`MAX_BODY_NODES`]. serde_json's error keeps only the message.
 pub(crate) fn is_over_limit(error: &Error) -> bool {
     [TOO_DEEP, TOO_MANY_VALUES].contains(&error.to_string().as_str())
@@ -203,10 +203,8 @@ impl Reader<'_> {
         more
     }
 
+    /// The value at the current position, inside `depth` containers.
     fn value<const FOLD: bool>(&mut self, depth: usize) -> Result<Doc<FOLD>, Error> {
-        if depth >= MAX_BODY_DEPTH {
-            return Err(de::Error::custom(TOO_DEEP));
-        }
         self.nodes += 1;
         if self.nodes > MAX_BODY_NODES {
             return Err(de::Error::custom(TOO_MANY_VALUES));
@@ -214,6 +212,7 @@ impl Reader<'_> {
         self.skip_whitespace();
         let start = self.pos;
         match self.peek() {
+            b'[' | b'{' if depth >= max_depth(FOLD) => Err(de::Error::custom(TOO_DEEP)),
             b'n' => {
                 self.pos += "null".len();
                 Ok(Doc::Null)
@@ -994,20 +993,13 @@ mod tests {
                 Doc::Number(raw.into())
             );
         }
-        // The cap matches System.Text.Json's default MaxDepth (64): a value
-        // nested at `MAX_BODY_DEPTH` is rejected, one level shallower is kept.
-        let at_cap = format!(
-            "{}0{}",
-            "[".repeat(MAX_BODY_DEPTH),
-            "]".repeat(MAX_BODY_DEPTH)
-        );
-        assert!(serde_json::from_str::<Doc>(&at_cap).is_err());
-        let under_cap = format!(
-            "{}0{}",
-            "[".repeat(MAX_BODY_DEPTH - 1),
-            "]".repeat(MAX_BODY_DEPTH - 1)
-        );
-        assert!(serde_json::from_str::<Doc>(&under_cap).is_ok());
+        // MVC reads 32 containers deep, `JsonDefaults` 64; a scalar inside the
+        // deepest one is no level of its own.
+        let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(serde_json::from_str::<Doc>(&nested(32)).is_ok());
+        assert!(serde_json::from_str::<Doc>(&nested(33)).is_err());
+        assert!(serde_json::from_str::<Doc<false>>(&nested(64)).is_ok());
+        assert!(serde_json::from_str::<Doc<false>>(&nested(65)).is_err());
         assert!(serde_json::from_str::<Doc>("[1,]").is_err());
     }
 
@@ -1032,10 +1024,8 @@ mod tests {
     /// The recursive parser [`Reader`] replaced, which re-read each
     /// container's text at every level: the oracle the single pass is held to.
     fn legacy<const FOLD: bool>(raw: &str, depth: usize) -> Result<Doc<FOLD>, Error> {
-        if depth >= MAX_BODY_DEPTH {
-            return Err(de::Error::custom(TOO_DEEP));
-        }
         match raw.as_bytes()[0] {
+            b'[' | b'{' if depth >= max_depth(FOLD) => Err(de::Error::custom(TOO_DEEP)),
             b'n' => Ok(Doc::Null),
             b't' => Ok(Doc::Bool(true)),
             b'f' => Ok(Doc::Bool(false)),
@@ -1111,7 +1101,8 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
-        for depth in [MAX_BODY_DEPTH - 1, MAX_BODY_DEPTH, 128, 200] {
+        let cap = max_depth(true);
+        for depth in [cap, cap + 1, 128, 200] {
             bodies.push(nested("[", "]", depth));
             bodies.push(nested(r#"{"a":"#, "}", depth));
         }
@@ -1130,7 +1121,7 @@ mod tests {
         // The one difference: an object with an undecodable member name after
         // a member value that fails reports the value's error (document
         // order), where the old parser decoded every name first.
-        let body = format!(r#"{{"a":{},"\ud800":1}}"#, nested("[", "]", MAX_BODY_DEPTH));
+        let body = format!(r#"{{"a":{},"\ud800":1}}"#, nested("[", "]", cap));
         let error = serde_json::from_str::<Doc>(&body).expect_err("too deep");
         assert_eq!(error.to_string(), TOO_DEEP);
         let raw = serde_json::from_str::<&RawValue>(&body).expect("valid JSON");
@@ -1145,7 +1136,7 @@ mod tests {
     #[test]
     fn a_deeply_nested_body_parses_in_linear_time() {
         let payload = format!("\"{}\"", "x".repeat(2 * 1024 * 1024));
-        let depth = MAX_BODY_DEPTH - 4;
+        let depth = max_depth(true);
         let deep = format!("{}{payload}{}", "[".repeat(depth), "]".repeat(depth));
         let flat = format!("[{payload}]");
         let best = |body: &str| {

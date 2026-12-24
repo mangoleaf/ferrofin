@@ -1168,7 +1168,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    read_optional and unreadable_body (ConfigureWebHostBuilder and \
                    SetupJellyfinWebServer set no Limits, so Kestrel's MaxRequestBodySize of \
                    30,000,000 bytes holds; the only [RequestSizeLimit] is \
-                   ClientLogController's); extract/doc.rs MAX_BODY_DEPTH and MAX_BODY_NODES, \
+                   ClientLogController's); extract/doc.rs max_depth and MAX_BODY_NODES, \
                    with extract.rs bind_document for UpdateNamedConfiguration's [FromBody] \
                    JsonDocument (AddJellyfinApi's AddJsonOptions sets no MaxDepth, so MVC's 32 \
                    holds, and the binder answers a deeper body, that JsonDocument too, with its \
@@ -1192,8 +1192,6 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A body past its route's size limit is a 413; upstream's ExceptionMiddleware maps no \
              BadHttpRequestException, so Kestrel's \"request body too large\" reaches the client \
              as a plain-text 500. Jellyfin bug not ported.",
-            "A JSON body nested 33 to 63 containers deep (64 when the innermost is empty) \
-             binds, where MVC's MaxDepth of 32 refuses it.",
         ],
     },
     VerifiedSubsystem {

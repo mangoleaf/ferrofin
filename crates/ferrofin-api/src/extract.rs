@@ -526,8 +526,8 @@ fn bind<T: DeserializeOwned>(bytes: &[u8], want: TopLevel) -> Result<T, ProblemD
 /// Binds a required JsonDocument without changing its property names or
 /// number spelling. Named-configuration handlers bind its raw text separately
 /// with JsonDefaults options after resolving the configuration's type. A
-/// document that reading would refuse as too deep or of too many values is
-/// refused here: the caller's 400, not the handler's 500.
+/// document too deep for MVC's options, or of too many values, is refused here:
+/// the caller's 400, not the handler's 500.
 fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails> {
     if bytes.is_empty() {
         return Err(ProblemDetails::empty_body());
@@ -537,7 +537,7 @@ fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails>
     if raw.get() == "null" {
         return Err(ProblemDetails::empty_body());
     }
-    if let Err(e) = serde_json::from_str::<Doc<false>>(raw.get())
+    if let Err(e) = serde_json::from_str::<Doc>(raw.get())
         && doc::is_over_limit(&e)
     {
         return Err(ProblemDetails::validation("$", e.to_string()));
