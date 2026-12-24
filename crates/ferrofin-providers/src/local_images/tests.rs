@@ -780,6 +780,131 @@ fn fs_directory_service_get_file_stats_the_path() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+/// gl-1828: `ManagedFileSystem.GetFileSystemMetadata` lists a link as what it
+/// points at: a directory, or a file of its target's length. A dangling link
+/// is a file that does not exist, of no length.
+#[cfg(unix)]
+#[test]
+fn fs_directory_service_lists_a_link_as_its_target() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tmp.path().join("elsewhere");
+    let folder = tmp.path().join("Show");
+    std::fs::create_dir_all(elsewhere.join("art")).expect("mkdir");
+    std::fs::create_dir(&folder).expect("mkdir");
+    std::fs::write(elsewhere.join("cover.jpg"), b"xy").expect("write");
+    std::fs::write(elsewhere.join("empty.jpg"), b"").expect("write");
+    symlink(elsewhere.join("art"), folder.join("extrafanart")).expect("link");
+    symlink(elsewhere.join("cover.jpg"), folder.join("poster.jpg")).expect("link");
+    symlink(elsewhere.join("empty.jpg"), folder.join("logo.png")).expect("link");
+    symlink(elsewhere.join("gone.jpg"), folder.join("banner.jpg")).expect("link");
+    symlink(folder.join("disc.png"), folder.join("disc.png")).expect("link");
+
+    let mut listed: Vec<_> = FsDirectoryService::new()
+        .file_system_entries(&folder.to_string_lossy())
+        .iter()
+        .map(|e| (e.name.clone(), e.is_directory, e.exists, e.length))
+        .collect();
+    listed.sort();
+
+    assert_eq!(
+        listed,
+        [
+            ("banner.jpg".to_owned(), false, false, 0),
+            ("disc.png".to_owned(), false, false, 0),
+            ("extrafanart".to_owned(), true, true, 0),
+            ("logo.png".to_owned(), false, true, 0),
+            ("poster.jpg".to_owned(), false, true, 2),
+        ]
+    );
+}
+
+/// gl-1828: the recursive image search follows linked folders, however deep,
+/// and ends where one leads back to a folder it came through: a link to the
+/// folder itself or to one above it, or the second of two folders that link to
+/// each other.
+#[cfg(unix)]
+#[test]
+fn the_recursive_image_search_ends_at_a_link_back() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let image = |folder: &str| {
+        std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+        std::fs::write(root.join(folder).join("art.jpg"), b"x").expect("write");
+    };
+    image("a/sub");
+    symlink(root.join("a"), root.join("a/sub/up")).expect("link");
+    symlink(root.join("a/sub"), root.join("a/sub/itself")).expect("link");
+    image("b");
+    image("c");
+    symlink(root.join("c"), root.join("b/c")).expect("link");
+    symlink(root.join("b"), root.join("c/b")).expect("link");
+    for level in 0..20 {
+        image(&format!("chain{level}"));
+        symlink(
+            root.join(format!("chain{}", level + 1)),
+            root.join(format!("chain{level}/next")),
+        )
+        .expect("link");
+    }
+
+    let found = |folder: &str| {
+        FsDirectoryService::new()
+            .image_files(&root.join(folder).to_string_lossy(), true)
+            .len()
+    };
+    assert_eq!(found("a"), 1, "a/sub/art.jpg, once");
+    assert_eq!(found("b"), 2, "b's own and c's");
+    assert_eq!(found("c"), 2, "c's own and b's");
+    assert_eq!(found("chain0"), 20, "one at each level");
+}
+
+/// gl-1828: a dangling link named as an image is none, for an item, for a
+/// library and for an episode, and does not keep the next name from being
+/// tried. A linked `extrafanart` gives its images.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_is_no_image_and_a_linked_folder_gives_its_own() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tmp.path().join("elsewhere");
+    let folder = tmp.path().join("Movies");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    std::fs::create_dir(&folder).expect("mkdir");
+    std::fs::write(elsewhere.join("one.jpg"), b"x").expect("write");
+    symlink(&elsewhere, folder.join("extrafanart")).expect("link");
+    let gone = tmp.path().join("gone.jpg");
+    symlink(&gone, folder.join("folder.jpg")).expect("link");
+    std::fs::write(folder.join("poster.jpg"), b"x").expect("write");
+    symlink(&gone, folder.join("E1.jpg")).expect("link");
+    symlink(&gone, folder.join("E1-thumb.jpg")).expect("link");
+    let path = folder.to_string_lossy().into_owned();
+    let fs = FsDirectoryService::new();
+
+    let mut library = ImageItem::new(ImageItemKind::CollectionFolder);
+    library.path = Some(path.clone());
+    library.containing_folder_path = Some(path.clone());
+    library.physical_locations = vec![path.clone()];
+    assert_eq!(
+        pairs(&LocalImageProvider::get_images(&library, &fs)),
+        [
+            ("poster.jpg".to_owned(), ImageType::Primary),
+            ("one.jpg".to_owned(), ImageType::Backdrop),
+        ]
+    );
+    assert_eq!(
+        pairs(&CollectionFolderLocalImageProvider::get_images(
+            &library, &fs
+        )),
+        [("poster.jpg".to_owned(), ImageType::Primary)]
+    );
+    let mut episode = ImageItem::new(ImageItemKind::Episode);
+    episode.path = Some(format!("{path}/E1.mkv"));
+    let found = EpisodeLocalImageProvider::get_images(&episode, &fs);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// A stored or found image row of `image_type` at `path`, dated `seconds`
 /// past the epoch, with no dimensions.
 fn image_row(path: &str, image_type: ImageType, seconds: i64) -> ItemImageInfo {

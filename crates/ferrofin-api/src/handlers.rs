@@ -2234,7 +2234,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
                    0x0 when the size cannot be read, an empty blurhash when it cannot be \
                    computed), dating it by its file and dropping one whose file is gone, \
-                   compared with \
+                   and what a symbolic link counts as where the local image providers list a \
+                   folder (ferrofin-providers local_images/directory_service.rs \
+                   FsDirectoryService, for a library's own folder and media locations and a \
+                   season without a folder; ferrofin-core directory_cache.rs DirectoryCache, \
+                   for every item a scan walks; both over ferrofin-util file_helper.rs \
+                   link_target): its target, a directory or a file of the target's length, \
+                   and one that dangles a file that does not exist, compared with \
+                   Emby.Server.Implementations/IO/ManagedFileSystem.cs \
+                   (GetFileSystemMetadata), \
+                   MediaBrowser.LocalMetadata/Images/LocalImageProvider.cs (GetImage, \
+                   PopulateBackdropsFromExtraFanart), \
+                   MediaBrowser.LocalMetadata/Images/EpisodeLocalImageProvider.cs \
+                   (GetImageFilesFromFolder), \
                    MediaBrowser.Providers/Manager/ProviderManager.cs (SaveImage), \
                    MediaBrowser.Providers/Manager/ItemImageProvider.cs (EnableImageStub, \
                    SaveImageStub: a Person and a Studio are IItemByName, so their remote \
@@ -2341,9 +2353,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              delete the image they replace only in the item's own metadata folder or where its art \
              is saved or found beside it (image_save.rs deletable, BesideArt and policy.rs \
              in_art_folder; for a library its own folder, not its media locations, where one of \
-             its images can be found too), so a file an NFO named elsewhere stays. For an item \
-             whose art is saved beside it, upstream's SaveImage and RemoveImages delete it \
-             wherever it is.",
+             its images can be found too), so a file an NFO named elsewhere stays, and so does \
+             one in an extrafanart, extrathumbs or metadata folder that is a symbolic link \
+             (gl-1828): its files are elsewhere on the disk. A backdrop saved into a linked \
+             extrafanart takes the next name free there, and its copy in a linked extrathumbs \
+             is not written over a file. For an item whose art is saved beside it, upstream's \
+             SaveImage and RemoveImages delete the replaced image wherever it is, and SaveImage \
+             writes over a file of the name it chose.",
+            "A symbolic link back to a directory on its own path is not followed (gl-1828, \
+             file_helper.rs link_target): GetFileSystemMetadata has no such guard, and a v12.4 \
+             scan of a folder with one had not ended after three minutes. Jellyfin bug not \
+             ported.",
+            "A dangling symbolic link named as an episode's image is passed over (gl-1828, \
+             episode_image_provider.rs), as every other item's is. EpisodeLocalImageProvider \
+             checks neither Exists nor Length, so v12.4 stores it as the Primary and answers its \
+             image route with 404. Jellyfin bug not ported.",
             "A person's photo outside the metadata directory whose file is gone (an NFO named it) is \
              dropped by the next refresh of an item that credits them with another photo, before \
              that one is fetched (library_scan.rs people_with_primary). SavePeopleMetadataAsync \
