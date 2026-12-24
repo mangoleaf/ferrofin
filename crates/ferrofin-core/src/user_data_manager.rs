@@ -2438,13 +2438,14 @@ pub(crate) async fn seed_keyed_user_data(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
             "PlayCount", "PlaybackPositionTicks", "Played")
-           VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, ?5)"#,
+           VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, ?6)"#,
     )
     .bind(guid_to_db(item))
     .bind(guid_to_db(user))
     .bind(key)
     .bind(opt_datetime_to_db(last_played))
-    .bind(i64::from(played))
+    .bind(i32::from(played))
+    .bind(played)
     .execute(db.writer())
     .await
     .expect("insert keyed user data");

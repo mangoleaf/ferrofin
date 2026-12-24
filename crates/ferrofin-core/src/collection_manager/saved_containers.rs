@@ -109,7 +109,7 @@ impl FerrofinPlaylistManager {
         for entry in &entries {
             let container = Uuid::parse_str(&entry.0).ok().filter(|id| {
                 *id != playlist
-                    && entry.1 == i64::from(LINKED_CHILD_MANUAL)
+                    && entry.1 == LINKED_CHILD_MANUAL
                     && kinds.get(id).copied().flatten().is_some_and(expands_on_add)
             });
             if let Some(id) = container {
@@ -118,7 +118,7 @@ impl FerrofinPlaylistManager {
                     expanded.extend(
                         members
                             .into_iter()
-                            .map(|member| (guid_to_db(member), i64::from(LINKED_CHILD_MANUAL))),
+                            .map(|member| (guid_to_db(member), LINKED_CHILD_MANUAL)),
                     );
                     expands = true;
                     continue;

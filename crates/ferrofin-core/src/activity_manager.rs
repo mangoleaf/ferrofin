@@ -168,9 +168,10 @@ impl ActivityManager for FerrofinActivityManager {
             wheres.push(r#"a."ItemId" = ?"#.to_owned());
             binds.push(item_id.simple().to_string());
         }
-        if let Some(severity) = query.severity {
+        // The only number, so it is the last condition and binds after `binds`.
+        let severity = query.severity.map(LogLevel::json_value);
+        if severity.is_some() {
             wheres.push(r#"a."LogSeverity" = ?"#.to_owned());
-            binds.push(severity.json_value().to_string());
         }
 
         let where_sql = if wheres.is_empty() {
@@ -186,6 +187,9 @@ impl ActivityManager for FerrofinActivityManager {
         for b in &binds {
             count_q = count_q.bind(b);
         }
+        if let Some(severity) = severity {
+            count_q = count_q.bind(severity);
+        }
         let total: i64 = count_q.fetch_one(self.db.pool()).await.map_err(db_err)?;
 
         let skip = query.start_index.unwrap_or(0).max(0);
@@ -199,6 +203,9 @@ impl ActivityManager for FerrofinActivityManager {
         let mut select_q = sql::query_as::<ActivityLogEntity>(sql::AssertSqlSafe(select_sql));
         for b in &binds {
             select_q = select_q.bind(b);
+        }
+        if let Some(severity) = severity {
+            select_q = select_q.bind(severity);
         }
         select_q = select_q.bind(i64::from(skip));
         let rows: Vec<ActivityLogEntity> =
@@ -383,6 +390,15 @@ mod tests {
         let page = manager.get_paged_result(&query).await.expect("query");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].severity, LogLevel::Unrecognized(99));
+        // With another filter, each value goes to its own condition.
+        let query = ActivityLogQuery {
+            type_: Some("T2".to_owned()),
+            severity: Some(LogLevel::from_json_value(1)),
+            ..ActivityLogQuery::default()
+        };
+        let page = manager.get_paged_result(&query).await.expect("query");
+        assert_eq!(page.total_record_count, 1);
+        assert_eq!(page.items[0].name, "a");
     }
 
     #[tokio::test]
