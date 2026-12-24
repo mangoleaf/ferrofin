@@ -45,7 +45,7 @@ pub async fn list(
 }
 
 /// `user.AccessSchedules.Clear()` + re-add: replaces a user's schedule rows in
-/// one transaction.
+/// one transaction, on [`Database::writer`](ferrofin_db::Database::writer).
 ///
 /// # Errors
 ///
@@ -55,7 +55,7 @@ pub async fn replace(
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = pool.begin_write().await.map_err(db_err)?;
     replace_tx(&mut tx, user_id, schedules).await?;
     tx.commit().await.map_err(db_err)
 }

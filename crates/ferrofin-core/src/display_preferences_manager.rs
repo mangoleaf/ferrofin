@@ -220,7 +220,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
     ) -> Result<(), ServiceError> {
         // C#: delete-all-then-insert inside one SaveChanges. Reproduced in a
         // transaction so the replacement is atomic.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"DELETE FROM "CustomItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,

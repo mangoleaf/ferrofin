@@ -702,7 +702,7 @@ pub async fn store_listing_provider(
     path: &str,
     data: &str,
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     if let Some(stored) = renamed_from.filter(|stored| *stored != id) {
         sql::query(r#"UPDATE "FerrofinLiveTvListingProviders" SET "Id" = ?1 WHERE "Id" = ?2"#)
             .bind(id)
@@ -747,7 +747,7 @@ pub async fn store_tuner_host(
     tuner_type: &str,
     data: &str,
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     if let Some(stored) = renamed_from.filter(|stored| *stored != id) {
         sql::query(r#"UPDATE "FerrofinLiveTvTunerHosts" SET "Id" = ?1 WHERE "Id" = ?2"#)
             .bind(id)
