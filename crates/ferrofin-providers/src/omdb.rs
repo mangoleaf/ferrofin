@@ -22,10 +22,8 @@
 
 use ferrofin_util::directory_path::DirectoryPath;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-use crate::rate_limit::CountedBody as _;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use secrecy::{ExposeSecret, SecretString};
@@ -286,30 +284,10 @@ impl OmdbClient {
         imdb_id: &str,
         params: &[(&str, &str)],
     ) -> Option<T> {
-        if let Some(path) = &path
-            && let Some(body) = fresh_cache_file(path).await
-            && let Ok(value) = serde_json::from_slice(&body)
-        {
-            return Some(value);
-        }
-        let body = self
-            .limiter
-            .send_get(self.request(imdb_id, params)?, Duration::ZERO)
-            .await?
-            .counted_bytes()
+        let cache = path.as_deref().map(|path| (path, RESPONSE_CACHE_TTL));
+        self.limiter
+            .get_json_cached(self.request(imdb_id, params)?, Duration::ZERO, cache)
             .await
-            .ok()?;
-        let value = match serde_json::from_slice(&body) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(provider = "omdb", item_id = crate::rate_limit::request_item(), imdb_id, %error, "Metadata provider response could not be parsed");
-                return None;
-            }
-        };
-        if let Some(path) = path {
-            write_cache_file(&path, &body).await;
-        }
-        Some(value)
     }
 
     /// Issues one OMDb GET and deserializes the body, logging (never returning)
@@ -347,31 +325,6 @@ impl OmdbClient {
 /// `EnsureSeasonInfo` keep a file while `(UtcNow - LastWriteTimeUtc).
 /// TotalDays <= 1` (`OmdbProvider.cs:319,361`).
 const RESPONSE_CACHE_TTL: Duration = Duration::from_hours(24);
-
-/// The cache file at `path` while it was written within
-/// [`RESPONSE_CACHE_TTL`] (a write time in the future counts as fresh, as
-/// C#'s negative age does).
-async fn fresh_cache_file(path: &Path) -> Option<Vec<u8>> {
-    let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    let age = SystemTime::now()
-        .duration_since(written)
-        .unwrap_or_default();
-    if age > RESPONSE_CACHE_TTL {
-        return None;
-    }
-    tokio::fs::read(path).await.ok()
-}
-
-/// Writes a response to its cache file. Best-effort: a failed write only
-/// means the next lookup asks OMDb again.
-async fn write_cache_file(path: &Path, body: &[u8]) {
-    if let Some(dir) = path.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
-    }
-    if let Err(error) = tokio::fs::write(path, body).await {
-        tracing::debug!(provider = "omdb", %error, path = %path.display(), "OMDb response not cached");
-    }
-}
 
 /// The OMDb `type=` values Jellyfin queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1159,7 +1112,7 @@ mod tests {
             .write(true)
             .open(&file)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_hours(25))
+            .set_modified(std::time::SystemTime::now() - Duration::from_hours(25))
             .unwrap();
         assert!(
             client.item("tt1375666").await.is_none(),
@@ -1172,6 +1125,23 @@ mod tests {
             None,
             "no directory wired"
         );
+    }
+
+    /// `GetFromJsonAsync` throws on a body that is not JSON, which fails the
+    /// provider: the answer counts as a failure (so the refresh is not
+    /// recorded as complete) and is not kept.
+    #[tokio::test]
+    async fn an_answer_that_is_not_json_is_a_failure_and_is_not_kept() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = MockServer::always("<html>").await;
+        let client = OmdbClient::new("key")
+            .with_base_url(&server.base_url)
+            .with_cache_dir(cache.path().to_path_buf());
+        let (item, failures) =
+            crate::rate_limit::count_request_failures(client.item("tt1375666")).await;
+        assert!(item.is_none());
+        assert_eq!(failures, 1);
+        assert!(!cache.path().join("tt1375666.json").exists());
     }
 
     #[tokio::test]
