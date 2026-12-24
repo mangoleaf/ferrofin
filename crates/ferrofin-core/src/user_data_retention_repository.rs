@@ -107,7 +107,7 @@ pub(crate) async fn recover(
                 ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC,
                     "ItemId" ASC, "SnapshotId" DESC) AS priority
             FROM "FerrofinUserDataRetentionSnapshots" s
-            WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
+            WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
         )
         INSERT INTO "UserData" (
             "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
@@ -137,11 +137,11 @@ async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), Servic
         AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2)))
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))
         AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))"#,
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))"#,
     )
     .bind(PLACEHOLDER_ID)
     .bind(&snapshots)
@@ -150,7 +150,7 @@ async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), Servic
     .map_err(db_err)?;
     sql::query(
         r#"DELETE FROM "FerrofinUserDataRetentionSnapshots"
-        WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))"#,
+        WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))"#,
     )
     .bind(snapshots)
     .execute(&mut *tx)

@@ -23,11 +23,3 @@
 # crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
 - a VACUUM statement
   VACUUM
-
-# crates/ferrofin-core/src/user_data_retention_repository.rs
-- PostgreSQL: operator does not exist: bigint = text
-  DELETE FROM "FerrofinUserDataRetentionSnapshots" WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
-- PostgreSQL: operator does not exist: bigint = text
-  DELETE FROM "UserData" AS ud WHERE ud."ItemId" = ?1 AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2))) AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))
-- PostgreSQL: operator does not exist: bigint = text
-  WITH ranked AS MATERIALIZED ( SELECT *, ROW_NUMBER() OVER (PARTITION BY "UserId" ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC, "ItemId" ASC, "SnapshotId" DESC) AS priority FROM "FerrofinUserDataRetentionSnapshots" s WHERE "SnapshotId" IN (SELECT value FROM json_each(?1)) ) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT ?2, "UserId", keys.value, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM ranked CROSS JOIN json_each(?3) keys WHERE priority = 1 ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING

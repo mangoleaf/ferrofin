@@ -6672,10 +6672,11 @@ const LOCKED_FILLABLE_COLUMNS: &[&str] = &[
 /// the item whole. A key the incoming blob does not carry is otherwise kept,
 /// as a failed probe on a row the scan could not read sends none. Left as
 /// stored when nothing differs, or either is not a JSON object (`NULL` or
-/// empty stored is `{}`). The probe keys compare here as their `->` text and
-/// in Rust as values, so one stored with a JSON escape the other side spells
-/// out (an adopted `ShortcutPath` with `&`) is rewritten here when another
-/// difference saves the row, the same value either way.
+/// empty stored is `{}`). The `VideoType` and the probe keys compare here as
+/// their `->` text and in Rust as values, so one stored with a JSON escape the
+/// other side spells out (an adopted `ShortcutPath` with `&`; no `VideoType`
+/// Jellyfin writes has one) is rewritten here when another difference saves
+/// the row, the same value either way.
 /// [`with_resolved_video_fields`] is the video rule in Rust, which the scan's
 /// merge applies, and [`with_locked_scan_fields`] the whole rule, which
 /// [`scan_save_changes_row`] applies; the lists compare there as
@@ -6702,13 +6703,12 @@ fn locked_data_sql() -> &'static str {
         const STORED: &str = r#"coalesce(nullif("Data", ''), '{}')"#;
         const INCOMING: &str = r#"excluded."Data""#;
         // The resolver's video fields: (differs, the one-key patch applied
-        // when it does).
+        // when it does). `->` for the type, so that a stored 1 differs from an
+        // incoming "1": PostgreSQL's `json_extract` reads both as the text 1.
+        // Only an incoming string gets here (`= 'text'` below).
         let mut fields = vec![(
-            format!(
-                "json_extract({STORED}, '$.VideoType') \
-                 IS NOT json_extract({INCOMING}, '$.VideoType')"
-            ),
-            format!("json_object('VideoType', json_extract({INCOMING}, '$.VideoType'))"),
+            format!("{STORED} -> '$.VideoType' IS NOT {INCOMING} -> '$.VideoType'"),
+            format!("json_object('VideoType', json({INCOMING} -> '$.VideoType'))"),
         )];
         for key in crate::item_data::RESOLVED_VIDEO_PATH_LISTS {
             let path = format!("'$.{key}'");
@@ -6885,7 +6885,8 @@ fn build_scan_upsert_sql(writes_date_created: bool) -> String {
     }
     for col in LOCKED_PRESERVED_COLUMNS {
         let kept = if LOCKED_FILLABLE_COLUMNS.contains(col) {
-            format!(r#""IsLocked" = 1 AND nullif("{col}", '') IS NOT NULL"#)
+            // Some of them are numbers, which PostgreSQL compares with no text.
+            format!(r#""IsLocked" = 1 AND nullif(CAST("{col}" AS TEXT), '') IS NOT NULL"#)
         } else {
             r#""IsLocked" = 1"#.to_owned()
         };
@@ -12789,7 +12790,7 @@ mod tests {
         }
         for col in super::LOCKED_PRESERVED_COLUMNS {
             let kept = if super::LOCKED_FILLABLE_COLUMNS.contains(col) {
-                format!(r#""IsLocked" = 1 AND nullif("{col}", '') IS NOT NULL"#)
+                format!(r#""IsLocked" = 1 AND nullif(CAST("{col}" AS TEXT), '') IS NOT NULL"#)
             } else {
                 r#""IsLocked" = 1"#.to_owned()
             };
