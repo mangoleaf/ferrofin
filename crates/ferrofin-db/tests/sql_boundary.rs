@@ -354,7 +354,7 @@ fn a_limit_is_bound_only_where_listed() {
 /// derive that reads a row. (`#[sqlx(…)]`, its attribute, is no path.)
 const SQLX_ANYWHERE: &[&str] = &["Error", "FromRow"];
 
-/// The ways `ferrofin-db` hands out one of sqlx's SQLite handles.
+/// The ways `ferrofin-db` hands out one of sqlx's handles.
 const HANDED_OUT: &[&str] = &[
     "sqlite_pool()",
     "sqlite_writer()",
@@ -362,6 +362,10 @@ const HANDED_OUT: &[&str] = &[
     "Conn::Sqlite",
     "Handle::Sqlite",
     "Row::Sqlite",
+    "Pool::Postgres",
+    "Conn::Postgres",
+    "Handle::Postgres",
+    "Row::Postgres",
 ];
 
 /// The files outside `ferrofin-db` that may reach sqlx's SQLite handles, and why

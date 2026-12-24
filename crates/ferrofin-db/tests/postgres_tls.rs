@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ferrofin_db::postgres::{PostgresPools, PostgresSettings};
 use ferrofin_db::test_support::postgres::TestServer;
+use ferrofin_model::secret::Secret;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use sqlx::{AssertSqlSafe, PgConnection};
 
@@ -115,7 +116,11 @@ async fn connect(server: &TestServer, mode: &'static str, ca: Option<&Ca>) -> Re
     };
     let pools = PostgresPools::connect(&settings, 1, 10)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+        .inspect_err(|message| {
+            let password = server.settings.password.as_ref().map(Secret::expose);
+            assert!(password.is_none_or(|it| it.is_empty() || !message.contains(it)));
+        })?;
     let mut used = Vec::new();
     for pool in [&pools.read, &pools.write] {
         used.push(
@@ -183,10 +188,10 @@ async fn each_ssl_mode_accepts_what_it_says() {
         .env("FERROFIN_TEST_OTHER_CA", &other.file)
         .output()
         .expect("run the child test");
+    let output = String::from_utf8_lossy(&store.stdout);
     assert!(
-        store.status.success(),
-        "{}",
-        String::from_utf8_lossy(&store.stdout)
+        store.status.success() && output.contains("1 passed"),
+        "{output}"
     );
 
     ours.serve(server, "elsewhere.example").await;
