@@ -57,7 +57,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     }
     planner_pins(statement);
     no_limit(statement)?;
-    // Last, because these copy and replace what the other rules have written.
+    // Last, because these copy, replace or add to what the other rules have written.
     recursive_queries(statement)?;
     columns_beside_min(statement)?;
     joined_pages(statement)

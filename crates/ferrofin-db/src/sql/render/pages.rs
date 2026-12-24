@@ -38,7 +38,8 @@ fn is_combined(statement: &Statement<'_>, select: usize) -> bool {
 /// Two rows of a group must not have the same minimum, nor all rows NULL. Of two
 /// with the same, SQLite takes the first row it reads; of a group of NULLs, the
 /// last. Which row that is depends on the index it scans, so no text for PostgreSQL
-/// can say it, and the rule refuses an `e` that is not each row's own ([`is_own`]).
+/// can say it. The rule refuses every `e` but one that is never NULL and in no two
+/// rows the same ([`is_own`]).
 pub(super) fn columns_beside_min(statement: &mut Statement<'_>) -> Result<(), String> {
     for select in 0..statement.len() {
         if !statement.word(select, "SELECT") {
@@ -236,7 +237,7 @@ mod tests {
         r#"SELECT DISTINCT ON (bi."PresentationUniqueKey") bi."Id", bi."Name", CASE WHEN bi."PrimaryVersionId" IS NULL THEN '0' ELSE '1' END || bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = $1 ORDER BY bi."PresentationUniqueKey", CASE WHEN bi."PrimaryVersionId" IS NULL THEN '0' ELSE '1' END || bi."Id""#
     )]
     #[case(
-        r#"WITH reps AS (SELECT MIN(bi.Id) AS rep, bi.Name FROM BaseItems bi GROUP BY bi.Type, bi.Album) SELECT rep FROM reps"#,
+        "WITH reps AS (SELECT MIN(bi.Id) AS rep, bi.Name FROM BaseItems bi GROUP BY bi.Type, bi.Album) SELECT rep FROM reps",
         r#"WITH reps AS (SELECT DISTINCT ON (bi."Type", bi."Album") bi."Id" AS rep, bi."Name" FROM "BaseItems" bi ORDER BY bi."Type", bi."Album", bi."Id") SELECT rep FROM reps"#
     )]
     // No column beside it but the groups' own.
@@ -299,8 +300,8 @@ mod tests {
 
     #[rstest]
     #[case(
-        r#"SELECT bi.* FROM (SELECT bi.rowid AS "RowId", NULL FROM "BaseItems" AS bi ORDER BY bi."Id" LIMIT ? OFFSET ?) AS page_rowids CROSS JOIN "BaseItems" AS bi ON bi.rowid = page_rowids."RowId""#,
-        r#"SELECT bi.* FROM (SELECT "page".*, ROW_NUMBER() OVER () AS "Place" FROM (SELECT bi."FerrofinSeq" AS "RowId", NULL FROM "BaseItems" AS bi ORDER BY bi."Id" NULLS FIRST LIMIT $1 OFFSET $2) AS "page") AS page_rowids JOIN "BaseItems" AS bi ON bi."FerrofinSeq" = page_rowids."RowId" ORDER BY "page_rowids"."Place""#
+        r#"SELECT bi.* FROM (SELECT bi.rowid AS "RowId", NULL FROM "BaseItems" AS bi ORDER BY bi."Id" LIMIT 20 OFFSET ?) AS page_rowids CROSS JOIN "BaseItems" AS bi ON bi.rowid = page_rowids."RowId""#,
+        r#"SELECT bi.* FROM (SELECT "page".*, ROW_NUMBER() OVER () AS "Place" FROM (SELECT bi."FerrofinSeq" AS "RowId", NULL FROM "BaseItems" AS bi ORDER BY bi."Id" NULLS FIRST LIMIT 20 OFFSET $1) AS "page") AS page_rowids JOIN "BaseItems" AS bi ON bi."FerrofinSeq" = page_rowids."RowId" ORDER BY "page_rowids"."Place""#
     )]
     #[case(
         r#"SELECT t.a FROM t WHERE t.b IN (SELECT u."Id" FROM (SELECT a FROM t ORDER BY a LIMIT 1) p CROSS JOIN "BaseItems" AS u ON u.rowid = p.a)"#,
@@ -338,7 +339,7 @@ mod tests {
     #[case("SELECT 1", "p", "u.rowid = p.a OR p.a = 1")]
     #[case("SELECT 1", "p", "u.rowid = p.a CROSS JOIN t")]
     #[case("SELECT 1", "p", "u.rowid > p.a")]
-    // One row, in a form no statement has.
+    // One row at most, in a form no statement has.
     #[case("SELECT 1", "p", "p.a = u.rowid")]
     #[case("SELECT 1", "p", "u.rowid = q.a")]
     fn another_form_of_joined_page_is_refused(
