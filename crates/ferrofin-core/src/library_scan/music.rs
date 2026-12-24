@@ -1296,8 +1296,8 @@ impl LibraryScanner {
 
         if let Some(images) = &mut images {
             let previous = items.get_image_infos(work.id).await?;
-            // No run listings to forget: the music pass lists album folders
-            // afresh (`discover_local_images`) and nothing after it reads them.
+            // No run listings to forget: nothing after the music pass reads
+            // them.
             image_failures += self
                 .publish_media_artwork(&row, images, &previous, None)
                 .await;

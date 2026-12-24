@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ferrofin_util::file_helper::link_target;
+
 use crate::container_types::FileSystemMetadata;
 
 /// The image extensions the local-image providers recognise.
@@ -186,8 +188,9 @@ pub trait DirectoryService: Send + Sync {
 /// the instance**, exactly like the upstream `DirectoryService._cache`
 /// (`ConcurrentDictionary<string, FileSystemMetadata[]>`). The memo is the
 /// reason that class exists: every lookup of a folder within the instance's
-/// lifetime shares one `readdir` sweep (plus a `stat` per entry), so a caller
-/// that looks a folder up more than once lists it once. A missing directory
+/// lifetime shares one `readdir` sweep (plus a `stat` per entry, and a link's
+/// [`link_target`]), so a caller that looks a folder up more than once lists
+/// it once. A missing directory
 /// memoizes as an empty listing, matching the upstream
 /// `DirectoryNotFoundException → []` branch.
 ///
@@ -210,7 +213,9 @@ impl FsDirectoryService {
         Self::default()
     }
 
-    /// Reads `path` off disk (the uncached listing).
+    /// Reads `path` off disk (the uncached listing). A link lists as its
+    /// [`link_target`], as in the scan's own listing; one without a target is
+    /// a file of no length that does not exist (`GetFileSystemMetadata`).
     fn read_entries(path: &str) -> Vec<FileSystemMetadata> {
         let Ok(read_dir) = std::fs::read_dir(path) else {
             return Vec::new();
@@ -222,7 +227,18 @@ impl FsDirectoryService {
                 continue;
             };
             let full_path = entry.path();
-            out.push(fs_metadata_from(&full_path, &metadata));
+            out.push(if metadata.is_symlink() {
+                link_target(&full_path).map_or_else(
+                    |_| FileSystemMetadata {
+                        exists: false,
+                        length: 0,
+                        ..fs_metadata_from(&full_path, &metadata)
+                    },
+                    |target| fs_metadata_from(&full_path, &target),
+                )
+            } else {
+                fs_metadata_from(&full_path, &metadata)
+            });
         }
         out
     }
