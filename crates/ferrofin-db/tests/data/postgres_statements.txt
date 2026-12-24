@@ -342,7 +342,7 @@ SELECT "Id" FROM "BaseItems" WHERE "Type" = $1
 SELECT * FROM "Users" WHERE "Id" = $1
 SELECT * FROM "BaseItems" WHERE "Id" = $1 AND "Id" <> $2
 SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = TRUE
-WITH RECURSIVE chain(id, depth) AS ( SELECT $1, 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> $2 AND c.depth < $3) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC NULLS FIRST, "bi"."FerrofinSeq"
+WITH RECURSIVE chain(id, depth) AS ( SELECT $1 COLLATE "C", 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> $2 AND c.depth < $3) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC NULLS FIRST, "bi"."FerrofinSeq"
 SELECT 1 FROM "BaseItems" WHERE "Id" = $1
 SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = $1 AND "Id" <> $2
 SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" = 3 UNION SELECT b."Id" FROM "BaseItems" b WHERE b."PrimaryVersionId" = $1 AND b."Id" <> $2 AND NOT (b."OwnerId" IS NOT NULL AND b."OwnerId" = $1 AND b."ExtraType" IS NULL) AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" l WHERE l."ParentId" = $1 AND l."ChildId" = b."Id" AND l."ChildType" = 2)
@@ -379,7 +379,7 @@ INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ($1, $2) ON CONFLICT
 SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "ParentId" = $1 AND "IsFolder" = TRUE AND "Type" <> $2 ORDER BY "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST
 SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Path" IN ($1, $2) AND "Type" = $3 ORDER BY "FerrofinSeq" NULLS FIRST LIMIT 1
 SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = $1 AND "Type" = $2
-WITH RECURSIVE "chain"("ParentItemId") AS ( SELECT $2 UNION SELECT p."ParentId" FROM "chain" c JOIN "BaseItems" p ON p."Id" = c."ParentItemId" WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT $1, "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
+WITH RECURSIVE "chain"("ParentItemId") AS ( SELECT $2 COLLATE "C" UNION SELECT p."ParentId" FROM "chain" c JOIN "BaseItems" p ON p."Id" = c."ParentItemId" WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT $1, "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
 INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT $1, "Id" FROM "BaseItems" WHERE "Id" = $2 ON CONFLICT DO NOTHING
 INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT below."Id", $2 FROM ( SELECT "Id" FROM "BaseItems" WHERE "ParentId" = $1 UNION SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = $1) below WHERE below."Id" <> $2 ON CONFLICT DO NOTHING
 UPDATE "BaseItems" SET "ParentId" = $2 WHERE "ParentId" = $1
