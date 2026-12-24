@@ -4,15 +4,16 @@
 //!
 //! ```text
 //! docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
-//!     -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300
+//!     -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300 -c fsync=off
 //! FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
-//!     cargo nextest run -p ferrofin-db -E 'binary(/^postgres/)'
+//!     cargo nextest run -p ferrofin-db -E 'binary(/^postgres/) | test(/^postgres::/)'
 //! ```
 //!
 //! Of the URL only the host, the port, the login (written plainly, not
 //! percent-encoded) and the database count. The user has to be a superuser, as
 //! the image's `postgres` is. Each running test holds up to seven connections,
-//! so a run of many tests at once needs the higher `max_connections`.
+//! so a run of many tests at once needs the higher `max_connections`. Without
+//! `fsync`, creating a database is quick on a busy disk too.
 //!
 //! With the variable set, [`test_db`](super::test_db) opens a PostgreSQL
 //! database too, so a test that uses it fails until every statement it runs is
@@ -30,11 +31,12 @@
 use std::str::FromStr as _;
 
 use ferrofin_model::secret::Secret;
+use sha2::{Digest as _, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions as _};
 
 use crate::Database;
-use crate::postgres::{PostgresPools, PostgresSettings};
+use crate::postgres::{PostgresPools, PostgresSettings, schema};
 
 /// The variable that names the PostgreSQL server for tests.
 pub const TEST_DATABASE_URL: &str = "FERROFIN_TEST_DATABASE_URL";
@@ -45,11 +47,9 @@ const TEST_PREFIX: &str = "ferrofin_test_";
 /// How many readers a test's database gets.
 const TEST_READERS: u32 = 2;
 
-/// The PostgreSQL schema of the template that [`TestServer::migrated`] copies,
-/// in its name, so that a changed schema makes a new template.
-///
-/// gl-640 makes this the head of the PostgreSQL migration chain.
-const TEMPLATE_VERSION: &str = "0";
+/// How the template that [`TestServer::migrated`] copies is created: sorting by
+/// a language, as most servers do, so that a missing `COLLATE "C"` fails a test.
+const TEMPLATE_CLAUSE: &str = "TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US'";
 
 /// The PostgreSQL server the tests run on.
 #[derive(Clone)]
@@ -139,7 +139,7 @@ impl TestServer {
     }
 
     /// A new database made by `CREATE DATABASE … <clause>`; an empty clause
-    /// makes an empty one.
+    /// makes an empty one, which sorts by the server's own locale.
     ///
     /// # Panics
     /// When it cannot be created.
@@ -160,7 +160,7 @@ impl TestServer {
 
     /// The name of the migrated template, made by the first test that needs it.
     async fn template(&self) -> String {
-        let name = format!("ferrofin_template_{TEMPLATE_VERSION}");
+        let name = format!("ferrofin_template_{}", schema_fingerprint());
         let mut admin = self.admin().await;
         if exists(&mut admin, &name).await {
             return name;
@@ -177,14 +177,19 @@ impl TestServer {
             format!("DROP DATABASE IF EXISTS \"{unfinished}\""),
         )
         .await;
-        run(&mut admin, format!("CREATE DATABASE \"{unfinished}\"")).await;
+        run(
+            &mut admin,
+            format!("CREATE DATABASE \"{unfinished}\" {TEMPLATE_CLAUSE}"),
+        )
+        .await;
         let pools = connect(&PostgresSettings {
             name: unfinished.clone(),
             ..self.settings.clone()
         })
         .await;
-        // gl-640: the PostgreSQL migration chain runs on `pools.write` here.
-        // Until then the template, and every copy of it, is empty.
+        schema::migrate(&pools.write)
+            .await
+            .expect("migrate the template");
         pools.close().await;
         run(
             &mut admin,
@@ -212,6 +217,20 @@ impl TestDatabase {
     pub async fn open(&self) -> Database {
         Database::on_postgres(self.connect().await)
     }
+}
+
+/// What the template is made of, for its name: a changed schema, or an edit of a
+/// migration not released yet, makes a new one.
+fn schema_fingerprint() -> String {
+    let hash = schema::MIGRATOR
+        .iter()
+        .fold(
+            Sha256::new_with_prefix(TEMPLATE_CLAUSE),
+            |hash, migration| hash.chain_update(&migration.checksum),
+        )
+        .finalize();
+    let head = hash[..8].try_into().expect("a SHA-256 has 32 bytes");
+    format!("{:016x}", u64::from_be_bytes(head))
 }
 
 async fn connect(settings: &PostgresSettings) -> PostgresPools {
