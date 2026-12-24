@@ -3374,7 +3374,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    PlaylistMetadataService.MergeData's PlaylistMediaType, its LinkedChildren \
                    only outside the data directory, and its Shares by item_data.rs \
                    merge_playlist_shares_in through sync_scanned_playlists (replace on \
-                   replaceData or none stored, else the file's first, DistinctBy UserId); \
+                   replaceData or none stored, else the file's first, DistinctBy UserId), \
+                   written with the playlist's row and before its stamp (read_playlist), the \
+                   walk coming to the playlists last, so that in a scan of every library \
+                   each entry finds its item as it does after ValidateSubFolders (an entry \
+                   whose item is in a library or folder no scan has stored yet is dropped, as \
+                   by TryResolvePlaylistItem, and not added later: gl-2290); \
                    OwnerUserId is read and merged nowhere, as upstream. The credits a refresh \
                    settles are saved only for a kind that supports people (SaveItemAsync's \
                    SupportsPeople check, repeated by LibraryManager.UpdatePeopleAsync): kinds.rs \
@@ -3542,6 +3547,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              the playlist file, which empties the playlist. Jellyfin bug not ported, and \
              Ferrofin writes no such file into a media folder for a Jellyfin to read back \
              (owner decision 2026-11-24, gl-1915).",
+            "While a scan runs, a playlist that names something the scan has not stored yet \
+             is refreshed at the end of its walk (leaves_playlist), and a scan that ends \
+             early leaves the playlists it did not reach to the next scan, which also \
+             creates the rows of new ones. Upstream creates every row first \
+             (ValidateSubFolders), so it shows a new playlist sooner and refreshes one at \
+             once.",
             "A stored extra a file item's refresh does not find again stays while its file \
              is still on disk and no listing excludes it (prune_deleted's backstop against a \
              listing that came back short, which a folder validation applies too); \

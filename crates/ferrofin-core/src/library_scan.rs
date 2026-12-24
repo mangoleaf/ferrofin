@@ -468,7 +468,7 @@ struct LocalNfo {
     /// The artwork the file names.
     artwork: artwork::NfoArtwork,
     /// A playlist folder's `playlist.xml`: the members and shares the walk
-    /// merges once every row is saved ([`playlists`]).
+    /// merges once the playlist's row is saved ([`playlists`]).
     playlist: Option<playlists::PlaylistXmlRead>,
 }
 
@@ -2046,6 +2046,12 @@ pub struct LaneRefresh {
 /// for the scan that served it from its [`PriorityLane`].
 type TouchedIds = std::sync::Mutex<Vec<(Uuid, RefreshReach)>>;
 
+/// The refreshes of playlists that named something not stored yet when a scan
+/// served them, to run once its walk has stored it; `None` once the walk has
+/// stored all it planned, when a playlist is read as it stands. Read short of a track, a playlist
+/// would stay short: its unchanged file is not read again.
+type LatePlaylists = std::sync::Mutex<Option<Vec<LaneRefresh>>>;
+
 /// How far one refresh of an item went — enough to tell whether a refresh a
 /// scan served from its lane did at least what that scan decided for the
 /// item ([`ScanWork::served`]).
@@ -2120,6 +2126,12 @@ pub(crate) fn refresh_covers(
     other: &MetadataRefreshOptions,
 ) -> bool {
     RefreshReach::of(options).covers(RefreshReach::of(other))
+}
+
+/// Locks the late playlists, which stay usable after a refresh panicked.
+fn lock_late(late: &LatePlaylists) -> std::sync::MutexGuard<'_, Option<Vec<LaneRefresh>>> {
+    late.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The next refresh `run` serves from its lane: an item's, or else a folder's
@@ -2244,10 +2256,10 @@ pub struct ScanRun<'a> {
     edits: Option<&'a dyn PriorityLane>,
     /// Where it records the ids it planned, for the scan serving it.
     touched: Option<&'a TouchedIds>,
-    /// Where it leaves the playlists whose files it read, for the scan
-    /// serving it from its walk: their members may not all be stored yet, so
-    /// that scan reads them again, and writes their files back, once they are.
-    playlists: Option<&'a std::sync::Mutex<Vec<playlists::DuePlaylist>>>,
+    /// The playlists the refreshes it serves leave to it, or, when it is
+    /// served itself, those of the scan serving it; set by
+    /// [`LibraryScanner::scan_target`].
+    late: Option<&'a LatePlaylists>,
     /// Whether it may serve a folder's refresh now
     /// ([`PriorityLane::next_folder`]).
     folders: bool,
@@ -2297,7 +2309,7 @@ impl<'a> ScanRun<'a> {
             lane: None,
             edits: None,
             touched: None,
-            playlists: None,
+            late: None,
             folders: false,
             from_root: false,
             aggregate: false,
@@ -2887,6 +2899,8 @@ struct HandedOver {
     /// The planned items in them, with every member of a local version group
     /// that has one there: a group is written whole or not at all.
     ids: std::collections::HashSet<Uuid>,
+    /// Whether one of those refreshes left something of its folder undone.
+    unfinished: bool,
 }
 
 impl HandedOver {
@@ -2921,8 +2935,6 @@ struct WalkEnd<'w, 'p> {
     released: &'w mut HashMap<Uuid, Vec<Uuid>>,
     /// The videos that copy to what they own.
     owners: &'w mut OwnedCopies,
-    /// The playlists whose files are read again.
-    due_playlists: &'w mut Vec<playlists::DuePlaylist>,
     /// The items it added, not announced yet.
     added: &'w mut Vec<&'p Planned>,
     /// The items it updated, not announced yet.
@@ -3039,6 +3051,11 @@ fn ancestors_changed(links: Option<&StoredItemLinks>, item: &Planned) -> bool {
     })
 }
 
+/// Whether `item` is a playlist.
+fn is_playlist(item: &Planned) -> bool {
+    item_type_lookup::kind_from_type_name(&item.entity.type_) == Some(BaseItemKind::Playlist)
+}
+
 /// The plan indices of every copy of a repeated id but its last.
 ///
 /// Overlapping library locations plan the same kind+path id more than once,
@@ -3061,6 +3078,7 @@ fn superseded_copies(planned: &[Planned]) -> std::collections::HashSet<usize> {
 }
 
 /// One planned item's inputs to [`LibraryScanner::scan_item`].
+#[allow(clippy::struct_excessive_bools)] // independent facts of one item, not a state machine
 struct ItemPass<'a> {
     /// The item's plan index.
     index: usize,
@@ -3092,6 +3110,10 @@ struct ItemPass<'a> {
     /// (`RunCustomProvider`), so a scan stopped between the two leaves it
     /// due, as for [`music_pending`](Self::music_pending).
     draw_pending: bool,
+    /// It is a playlist whose local readers this refresh runs: the walk
+    /// writes the stamp once its members are written, not the draw. The
+    /// collage is drawn from them, and tried again by every scan until it is.
+    reads_playlist: bool,
     /// The edits recorded before its stored row was read
     /// ([`StoredRows::edit_mark`]).
     edit_mark: u64,
@@ -3126,8 +3148,11 @@ struct ItemState<'s, 'a> {
     /// which a pending draw writes ([`ItemPass::draw_pending`]).
     stamp_earned: bool,
     /// Set by [`LibraryScanner::scan_item`] when it read a playlist folder's
-    /// `playlist.xml`: what the walk merges once every row is saved.
+    /// `playlist.xml`: what the walk merges once the row is saved.
     playlist_xml: Option<playlists::PlaylistXmlRead>,
+    /// Set by [`LibraryScanner::scan_item`] when it saved a playlist
+    /// unstamped ([`ItemPass::reads_playlist`]): the stamp it is owed.
+    playlist_stamp: Option<DateTime<Utc>>,
 }
 
 /// Whether [`LibraryScanner::scan_item`] wrote the item.
@@ -4358,7 +4383,8 @@ pub struct ScanOutcome {
     /// Stored items the scan deleted because their files are gone.
     pub removed: usize,
     /// Planned items the walk could not read or write, counted under no other
-    /// field. The next scan refreshes each; a stored one is not pruned, and a
+    /// field but for a playlist whose row it saved and whose members it could
+    /// not. The next scan refreshes each; a stored one is not pruned, and a
     /// new one exists only if its row was saved before the failure.
     pub skipped: usize,
     /// The scan was cancelled and stopped before it finished: some items,
@@ -5771,8 +5797,10 @@ impl LibraryScanner {
             Arc::clone(&self.file_system),
             self.directory_cache_limits,
         ));
+        let late = LatePlaylists::new(Some(Vec::new()));
         let run = ScanRun {
             dirs: Some(run.dirs.unwrap_or(&dirs)),
+            late: run.late.or(Some(&late)),
             ..run
         };
         match target {
@@ -5843,7 +5871,7 @@ impl LibraryScanner {
     async fn serve_lane_reach(&self, run: ScanRun<'_>) -> Vec<(Uuid, RefreshReach)> {
         let mut touched = Vec::new();
         while let Some(refresh) = next_refresh(run) {
-            touched.extend(Box::pin(self.serve_refresh(refresh, run, None)).await.0);
+            touched.extend(Box::pin(self.serve_refresh(refresh, run)).await.0);
         }
         touched
     }
@@ -5851,13 +5879,10 @@ impl LibraryScanner {
     /// Runs one `refresh` taken off `run.lane` inside `run`. Returns the ids
     /// of the items it planned, each with how far it refreshed them, and how
     /// many items it left undone (at least one when it failed or stopped).
-    /// `playlists` takes the playlists it read, for a walk to finish
-    /// ([`ScanRun::playlists`]).
     async fn serve_refresh(
         &self,
         refresh: LaneRefresh,
         run: ScanRun<'_>,
-        playlists: Option<&std::sync::Mutex<Vec<playlists::DuePlaylist>>>,
     ) -> (Vec<(Uuid, RefreshReach)>, usize) {
         let planned = TouchedIds::default();
         // A folder's refresh may be as long as a scan, so it serves the item
@@ -5869,7 +5894,7 @@ impl LibraryScanner {
             lane: run.lane.filter(|_| folder && run.touched.is_none()),
             edits: run.edits,
             touched: Some(&planned),
-            playlists,
+            late: run.late,
             ..ScanRun::new(&refresh.options, &refresh.ancestors, &refresh.cancel)
                 .with_passes(refresh.passes)
         };
@@ -5905,8 +5930,12 @@ impl LibraryScanner {
             Ok(outcome) if !outcome.stopped => outcome.skipped,
             _ => 1,
         };
-        if let Some(lane) = run.lane {
-            lane.done(refresh, &outcome);
+        match (run.lane, &outcome) {
+            (Some(lane), _) => lane.done(refresh, &outcome),
+            (None, Err(err)) => {
+                tracing::warn!(%err, scope = ?refresh.target, "could not refresh a playlist");
+            }
+            (None, Ok(_)) => {}
         }
         (touched, undone)
     }
@@ -5930,22 +5959,11 @@ impl LibraryScanner {
             let handed = run.folders
                 && reach.covers(RefreshReach::of(run.options))
                 && self.hand_over(planned, &refresh.target, &mut end).await;
-            let read = std::sync::Mutex::default();
-            let (ids, undone) = Box::pin(self.serve_refresh(refresh, run, Some(&read))).await;
+            let (ids, undone) = Box::pin(self.serve_refresh(refresh, run)).await;
             touched.extend(ids);
-            let read = read
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The refresh's reading is the later one; one it did not read
-            // again stands, unless its file is gone and its row with it.
-            end.due_playlists.retain(|due| {
-                !read.iter().any(|later| later.id == due.id)
-                    && (!end.handed.ids.contains(&due.id)
-                        || off_runtime(|| Path::new(&due.path).exists()))
-            });
-            end.due_playlists.extend(read);
             if handed {
                 *end.skipped += undone;
+                end.handed.unfinished |= undone > 0;
                 touched.extend(end.handed.ids.iter().map(|&id| (id, reach)));
             }
         }
@@ -5994,6 +6012,26 @@ impl LibraryScanner {
             "the running scan leaves the folder to its refresh"
         );
         true
+    }
+
+    /// Runs the playlist refreshes left to `run` ([`ScanRun::late`]), whose
+    /// walk has stored all it is to store; returns how many it left undone.
+    /// After a walk that left a folder `unfinished`, a playlist that names
+    /// something not stored even now is the next scan's.
+    async fn refresh_late_playlists(&self, run: ScanRun<'_>, unfinished: bool) -> usize {
+        let Some(late) = run.late.filter(|_| run.touched.is_none()) else {
+            return 0;
+        };
+        let mut undone = 0;
+        let left = std::mem::replace(&mut *lock_late(late), unfinished.then(Vec::new));
+        for refresh in left.into_iter().flatten() {
+            if run.cancel.is_cancelled() {
+                break;
+            }
+            let served = self.serve_refresh(refresh, ScanRun { lane: None, ..run });
+            undone += Box::pin(served).await.1;
+        }
+        undone
     }
 
     /// Deletes each location `Folder` under the aggregate root whose path no
@@ -7460,6 +7498,10 @@ impl LibraryScanner {
                 unlisted.push(location);
             }
         }
+        // Last, once the walk has stored whatever a playlist may name (upstream
+        // creates every row before it refreshes one): a scan that ends before
+        // it comes to a playlist leaves it to the next one, never read short.
+        planned.sort_by_cached_key(is_playlist);
         // Before anything reads the planned ids: a season with no folder
         // keeps the id its series already holds it under.
         self.reuse_stored_season_ids(&mut planned).await?;
@@ -7621,9 +7663,6 @@ impl LibraryScanner {
         // The saved videos that own parts or local versions, which take
         // their metadata once every row is saved ([`Self::copy_to_owned_videos`]).
         let mut owners = OwnedCopies::default();
-        // The playlists whose local readers this walk runs, read once every
-        // row is saved ([`playlists`]).
-        let mut due_playlists: Vec<playlists::DuePlaylist> = Vec::new();
         // The new items that failed and left no row.
         let mut unwritten: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         // The first failure of an item a refresh was asked for
@@ -7653,7 +7692,6 @@ impl LibraryScanner {
                     superseded: &mut refresh.superseded,
                     released: &mut released,
                     owners: &mut owners,
-                    due_playlists: &mut due_playlists,
                     added: &mut items_added,
                     updated: &mut items_updated,
                     handed: &mut handed,
@@ -7692,8 +7730,6 @@ impl LibraryScanner {
             if run.cancel.is_cancelled() {
                 self.sync_local_version_groups(&[], &released).await;
                 self.copy_to_owned_videos(&owners, |_| false).await;
-                // A stopped walk writes no file back ([`Self::save_playlist_files`]).
-                let _ = self.sync_playlists(&due_playlists, key_folders).await;
                 let stop = self.stop_early(
                     &mut probes,
                     (&items_added, &items_updated, &moved_away),
@@ -7819,6 +7855,26 @@ impl LibraryScanner {
                 && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
                     |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
                 );
+            // `RefreshWithProviders` runs a playlist's local readers with the
+            // rest of its refresh, skipped for a locked item.
+            let reads_playlist = !locked && plan.local_metadata && is_playlist(item);
+            if reads_playlist
+                && self
+                    .leaves_playlist(item, &entity, key_folders, run, handed.unfinished)
+                    .await
+            {
+                // Nothing of it was written, so it was not added.
+                if is_new && announce {
+                    items_added.pop();
+                }
+                outcome.unchanged += 1;
+                if let Some(tracking) = run.tracking
+                    && let Some(&library) = item.ancestors.first()
+                {
+                    tracking.advance(library);
+                }
+                continue;
+            }
             art_cache.next_episode =
                 self.next_episode_for_images(&planned, scanned + 1, &stored_rows, &refresh);
             let pass = ItemPass {
@@ -7832,6 +7888,7 @@ impl LibraryScanner {
                 policy,
                 music_pending,
                 draw_pending,
+                reads_playlist,
                 edit_mark: stored_rows.edit_mark,
             };
             let mut state = ItemState {
@@ -7845,6 +7902,7 @@ impl LibraryScanner {
                 save_attempted: false,
                 stamp_earned: false,
                 playlist_xml: None,
+                playlist_stamp: None,
             };
             // Boxed: the per-item pipeline is the deepest future the scan
             // holds, and inlining it puts the scan future over clippy's
@@ -7852,7 +7910,8 @@ impl LibraryScanner {
             let scanned_item = Box::pin(self.scan_item(pass, &mut state)).await;
             let extra_renamed = state.renamed_extra;
             let titled_extra = state.titled_extra;
-            let mut playlist_xml = state.playlist_xml.take();
+            let playlist_xml = state.playlist_xml.take();
+            let playlist_stamp = state.playlist_stamp;
             let save_attempted = state.save_attempted;
             let stamp_earned = state.stamp_earned;
             if undecodable || scanned_item.is_err() {
@@ -7957,25 +8016,30 @@ impl LibraryScanner {
                         .unwrap_or_default(),
                 });
             }
-            // A playlist's local readers run with the rest of its refresh
-            // (`RefreshWithProviders`, skipped for a locked item): what they
-            // found is written once every member's row is saved.
-            if !locked
-                && plan.local_metadata
-                && !matches!(saved, ItemSaved::Cancelled)
-                && item_type_lookup::kind_from_type_name(&item.entity.type_)
-                    == Some(BaseItemKind::Playlist)
+            // After a stop, which may have cut its images short, it stays
+            // unread and unstamped: the next scan does the whole of it.
+            if reads_playlist
+                && !run.cancel.is_cancelled()
+                && matches!(saved, ItemSaved::Saved | ItemSaved::Unchanged)
                 && let Some(path) = item.entity.path.clone()
             {
-                // `isLocalLocked` merges as a replace.
-                let xml = playlist_xml.take();
-                due_playlists.push(playlists::DuePlaylist {
+                let due = playlists::DuePlaylist {
                     id: item.id,
                     path,
+                    // `isLocalLocked` merges as a replace.
                     replace: playlists::replaces_members(request.options)
-                        || xml.as_ref().is_some_and(|xml| xml.locked),
-                    xml,
-                });
+                        || playlist_xml.as_ref().is_some_and(|xml| xml.locked),
+                    xml: playlist_xml,
+                    stamp: playlist_stamp,
+                };
+                // Unstamped, so the next scan reads it again.
+                if let Err(err) = Box::pin(self.read_playlist(due, key_folders)).await {
+                    art_cache.skipped.note(item.id, &err);
+                    outcome.skipped += 1;
+                    if targeted(item) {
+                        target_failure.get_or_insert(err);
+                    }
+                }
             }
             // The draw writes the stamp the walk left it: an album's music
             // pass hands on its own. An item edited since keeps the edit's.
@@ -7994,6 +8058,7 @@ impl LibraryScanner {
                         force: plan.run_all_providers,
                         stamp: stamp_earned
                             && !music_pending
+                            && playlist_stamp.is_none()
                             && matches!(saved, ItemSaved::Saved | ItemSaved::Unchanged),
                         saved: matches!(saved, ItemSaved::Saved),
                     });
@@ -8032,8 +8097,6 @@ impl LibraryScanner {
                     let at = "inside an item, before its row was written";
                     self.sync_local_version_groups(&[], &released).await;
                     self.copy_to_owned_videos(&owners, |_| false).await;
-                    // A stopped walk writes no file back ([`Self::save_playlist_files`]).
-                    let _ = self.sync_playlists(&due_playlists, key_folders).await;
                     return Ok(self.stop_early(
                         &mut probes,
                         (&items_added, &items_updated, &moved_away),
@@ -8098,8 +8161,6 @@ impl LibraryScanner {
         if run.cancel.is_cancelled() {
             self.sync_local_version_groups(&[], &released).await;
             self.copy_to_owned_videos(&owners, |_| false).await;
-            // A stopped walk writes no file back ([`Self::save_playlist_files`]).
-            let _ = self.sync_playlists(&due_playlists, key_folders).await;
             let stop = self.stop_early(
                 &mut probes,
                 (&items_added, &items_updated, &moved_away),
@@ -8126,17 +8187,7 @@ impl LibraryScanner {
         // so an extra of theirs stored but not found is one gone.
         self.copy_to_owned_videos(&owners, |owner| PathScope::found_extras_of(scope, owner))
             .await;
-        // After every row is saved, so each entry finds its item, and before
-        // the closing passes, whose collage draws the members.
-        let synced = self.sync_playlists(&due_playlists, key_folders).await;
-        if let Some(playlists) = run.playlists {
-            playlists
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .append(&mut due_playlists);
-        } else if synced {
-            self.save_playlist_files(&due_playlists).await;
-        }
+        outcome.skipped += self.refresh_late_playlists(run, handed.unfinished).await;
         let touched = Box::pin(self.serve_lane_reach(run)).await;
         work.served(&touched);
         // What this scan did not go over itself it does not judge: the
@@ -8914,6 +8965,7 @@ impl LibraryScanner {
             policy,
             music_pending,
             draw_pending,
+            reads_playlist,
             edit_mark,
         } = pass;
         if matches!(stored, Stored::Undecodable) {
@@ -10089,14 +10141,18 @@ impl LibraryScanner {
         // stamp this refresh earned is written, or the stored one is put
         // back: a refresh with a failed provider keeps it, an album's or
         // artist's is the music pass's to write, and a row with a generated
-        // Primary the draw's. Only that column: the row's save moved
-        // `DateLastSaved`, and so the Etag, once.
-        let stamp = if decision.stamp_refreshed && !music_pending && !draw_pending {
+        // Primary the draw's, but for a playlist, whose members are yet to be
+        // written. Only that column: the row's save moved `DateLastSaved`, and
+        // so the Etag, once.
+        let draw_stamps = draw_pending && !reads_playlist;
+        let stamp = if decision.stamp_refreshed && !music_pending && !draw_stamps {
             Some(Utc::now())
         } else {
             kept_stamp
         };
-        if !cancel.is_cancelled() && stamp.is_some() {
+        if reads_playlist {
+            state.playlist_stamp = stamp;
+        } else if !cancel.is_cancelled() && stamp.is_some() {
             self.persistence
                 .set_date_last_refreshed(item.id, stamp)
                 .await?;
@@ -10867,7 +10923,7 @@ impl LibraryScanner {
     /// | first refreshes | the genres and music genres never refreshed, stamped; the root and user root too where their opening refresh cannot run; the Playlists folder never refreshed, once its directory holds an entry | `GenresValidator.cs:79-83`, `MusicGenresValidator.cs:64-67`, `ValidateTopLibraryFolders`; `Folder.cs:400-412` |
     /// | studio images | the studios never refreshed | `StudiosValidator.cs:69-84` (new studios) |
     /// | library tiles | their own 7-day staleness (`HasChangedByDate`), every tile when the validation runs every provider; never a locked library's | `CollectionFolderImageProvider` |
-    /// | dynamic images | first the music and photo albums, folders and playlist files the walk refreshed, forced where that refresh ran every provider (`runAllProviders`), each writing the stamp its refresh left the draw and saved when drawn; then per item: no generated Primary yet, or its file changed (`HasChangedByDate`, never for a music album); never a locked row; never the two root folders, which the validation refreshes at its opening | `BaseDynamicImageProvider.HasChanged`, `MetadataService.GetProviders`; `ValidateTopLibraryFolders` |
+    /// | dynamic images | first the music and photo albums, folders and playlist files the walk refreshed, forced where that refresh ran every provider (`runAllProviders`), each writing the stamp its refresh left the draw (a playlist read by it was stamped with its members) and saved when drawn; then per item: no generated Primary yet, or its file changed (`HasChangedByDate`, never for a music album); never a locked row; never the two root folders, which the validation refreshes at its opening | `BaseDynamicImageProvider.HasChanged`, `MetadataService.GetProviders`; `ValidateTopLibraryFolders` |
     /// | collections | movies in libraries with automatic collections enabled | `CollectionPostScanTask` |
     /// | splashscreen | 30 random movies and series rated at most 13, for posters and thumbs (backdrops when no thumb); rebuilt on every validation, as upstream's | `SplashscreenPostScanTask` |
     // One straight sequence of the closing passes, each timed and logged by

@@ -47,6 +47,7 @@ const BEFORE: &[&str] = &[
     "music/Artist/Album/02 - Two.mp3",
     "music/Artist/Album/Mix.m3u",
     "music/Other/Record/01 - Three.mp3",
+    "music/Other/Record/Mix.m3u",
 ];
 
 /// What changes inside a refreshed folder just before its refresh runs.
@@ -93,8 +94,19 @@ const IN_THE_ALBUM: Change = Change {
     added: &["music/Artist/Album/03 - Four.mp3"],
 };
 
-/// The album's playlist: two tracks of its own, and one of another album.
-const PLAYLIST: &str = "01 - One.mp3\n02 - Two.mp3\n../../Other/Record/01 - Three.mp3\n";
+/// Each album's playlist names its own tracks and one of the other album's,
+/// so whichever album the file system lists first, its playlist names a track
+/// the scan stores later.
+const PLAYLISTS: &[(&str, &str)] = &[
+    (
+        "music/Artist/Album/Mix.m3u",
+        "01 - One.mp3\n02 - Two.mp3\n../../Other/Record/01 - Three.mp3\n",
+    ),
+    (
+        "music/Other/Record/Mix.m3u",
+        "../../Artist/Album/01 - One.mp3\n01 - Three.mp3\n",
+    ),
+];
 
 /// Lays [`BEFORE`] out afresh under `root`.
 fn lay_out(root: &Path) {
@@ -109,11 +121,10 @@ fn lay_out(root: &Path) {
 fn write(root: &Path, file: &str) {
     let path = root.join(file);
     std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
-    let content = if file == "music/Artist/Album/Mix.m3u" {
-        PLAYLIST
-    } else {
-        "0123456789"
-    };
+    let content = PLAYLISTS
+        .iter()
+        .find(|(playlist, _)| *playlist == file)
+        .map_or("0123456789", |(_, entries)| entries);
     std::fs::write(path, content).expect("write");
 }
 
@@ -450,20 +461,22 @@ async fn a_folder_refresh_that_did_not_finish_counts_as_skipped() {
 /// writes nothing of the folder after it, and leaves the rest to the next
 /// scan, as any stopped scan does.
 #[rstest::rstest]
-#[case::rescan(true)]
-#[case::first_scan(false)]
+#[case::show_on_a_rescan("tv/Bravo", IN_THE_SHOW, true)]
+#[case::show_on_a_first_scan("tv/Bravo", IN_THE_SHOW, false)]
+#[case::album_on_a_rescan("music/Artist/Album", IN_THE_ALBUM, true)]
+#[case::album_on_a_first_scan("music/Artist/Album", IN_THE_ALBUM, false)]
+#[case::other_album_on_a_first_scan("music/Other/Record", IN_THE_ALBUM, false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_scan_stopped_while_it_serves_a_folder_loses_nothing(#[case] scanned_before: bool) {
+async fn a_scan_stopped_while_it_serves_a_folder_loses_nothing(
+    #[case] folder: &str,
+    #[case] change: Change,
+    #[case] scanned_before: bool,
+) {
     let tmp = tempfile::tempdir().expect("tmp");
     let root: PathBuf = tmp.path().canonicalize().expect("root");
     let options = MetadataRefreshOptions::default();
     let start = async || {
         lay_out(&root);
-        // TODO(gl-2271, open work item): lay Mix.m3u out again once a stopped
-        // walk keeps a playlist's members. A first scan stopped between the
-        // playlist and the other artist's track drops that member, and the
-        // next scan does not read the unchanged file again.
-        std::fs::remove_file(root.join("music/Artist/Album/Mix.m3u")).expect("remove");
         let (db, scanner) = libraries(&root).await;
         if scanned_before {
             scanner.scan_all().await.expect("first scan");
@@ -471,15 +484,15 @@ async fn a_scan_stopped_while_it_serves_a_folder_loses_nothing(#[case] scanned_b
         (db, scanner)
     };
     let (db, scanner) = start().await;
-    IN_THE_SHOW.make(&root);
+    change.make(&root);
     scanner.scan_all().await.expect("plain scan");
     let expected = stored(&db).await;
 
     for at in 0.. {
         let (db, scanner) = start().await;
         let cancel = ScanCancel::new();
-        let lane = FolderAt::new(at, &root, &["tv/Bravo"], || {
-            IN_THE_SHOW.make(&root);
+        let lane = FolderAt::new(at, &root, &[folder], || {
+            change.make(&root);
             cancel.cancel();
         });
         let run = ScanRun::new(&options, &options, &cancel).with_lane(&lane);
@@ -497,6 +510,142 @@ async fn a_scan_stopped_while_it_serves_a_folder_loses_nothing(#[case] scanned_b
         assert!(served[0].1.is_ok(), "at {at}: {served:?}");
         scanner.scan_all().await.expect("next scan");
         assert_rows(at, &expected, &stored(&db).await);
+    }
+}
+
+/// A folder's refresh that is stopped itself leaves what it did not reach to
+/// the next scan, a playlist naming one of its tracks with it: neither it nor
+/// the scan it runs in reads such a playlist short of the track. So whichever
+/// album's refresh is stopped, before any of its items.
+#[rstest::rstest]
+#[case::the_playlists_own("music/Artist/Album")]
+#[case::the_other("music/Other/Record")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_refresh_stopped_anywhere_loses_no_member(#[case] folder: &str) {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root: PathBuf = tmp.path().canonicalize().expect("root");
+    let options = MetadataRefreshOptions::default();
+    lay_out(&root);
+    let (db, scanner) = libraries(&root).await;
+    scanner.scan_all().await.expect("plain scan");
+    let expected = stored(&db).await;
+
+    for asks in 1.. {
+        let (db, scanner) = libraries(&root).await;
+        // Before the first item, when nothing is stored yet.
+        let lane = FolderAt::new(0, &root, &[folder], || {});
+        let cancel = lane.folders.lock().expect("folders")[0].cancel.clone();
+        let lane = StopsRefresh {
+            left: AtomicUsize::new(asks),
+            cancel,
+            lane,
+        };
+        let outcome = scan_with(&scanner, &options, &lane).await;
+        assert!(!outcome.stopped, "the scan itself went on");
+        let done = lane.left.load(Ordering::SeqCst) > 0;
+        scanner.scan_all().await.expect("next scan");
+        assert_rows(asks, &expected, &stored(&db).await);
+        if done {
+            assert!(asks > 3, "asked only {asks} times");
+            break;
+        }
+    }
+}
+
+/// A [`FolderAt`] whose folder refresh is stopped the `left`-th time a
+/// refresh is asked for once it was handed out.
+struct StopsRefresh<'a> {
+    left: AtomicUsize,
+    cancel: ScanCancel,
+    lane: FolderAt<'a>,
+}
+
+impl PriorityLane for StopsRefresh<'_> {
+    fn next(&self) -> Option<LaneRefresh> {
+        if self.lane.handed_out() && self.lane.served().is_empty() {
+            let left = self.left.load(Ordering::SeqCst);
+            self.left.store(left.saturating_sub(1), Ordering::SeqCst);
+            if left == 1 {
+                self.cancel.cancel();
+            }
+        }
+        None
+    }
+    fn next_folder(&self, options: &MetadataRefreshOptions) -> Option<LaneRefresh> {
+        self.lane.next_folder(options)
+    }
+    fn done(&self, refresh: LaneRefresh, outcome: &Result<ScanOutcome, ServiceError>) {
+        self.lane.done(refresh, outcome);
+    }
+}
+
+/// A playlist file refreshed by itself anywhere in a first scan, while it
+/// plans too, keeps the member the scan has yet to store: at the end of the
+/// scan, or of the next one when the scan is stopped there.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_refreshed_anywhere_in_a_first_scan_keeps_every_member(
+    #[values(0, 1)] playlist: usize,
+    #[values(false, true)] stopped: bool,
+) {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root: PathBuf = tmp.path().canonicalize().expect("root");
+    let options = MetadataRefreshOptions::default();
+    lay_out(&root);
+    let (db, scanner) = libraries(&root).await;
+    scanner.scan_all().await.expect("plain scan");
+    let expected = stored(&db).await;
+
+    for at in 0.. {
+        let (db, scanner) = libraries(&root).await;
+        let cancel = ScanCancel::new();
+        let path = root.join(PLAYLISTS[playlist].0);
+        let lane = ItemAt {
+            at,
+            asked: AtomicUsize::new(0),
+            refresh: Mutex::new(Some(folder_refresh(ScanTarget::Items(vec![
+                path.to_string_lossy().into_owned(),
+            ])))),
+            stop: stopped.then(|| cancel.clone()),
+        };
+        let run = ScanRun::new(&options, &options, &cancel).with_lane(&lane);
+        scanner
+            .scan_target(&ScanTarget::All, run)
+            .await
+            .expect("scan");
+        if lane.refresh.lock().expect("refresh").is_some() {
+            assert!(at > BEFORE.len(), "asked only {at} times");
+            break;
+        }
+        if stopped {
+            scanner.scan_all().await.expect("next scan");
+        }
+        assert_rows(at, &expected, &stored(&db).await);
+    }
+}
+
+/// A lane that hands out one item refresh the `at`-th time it is asked, and
+/// may stop the scan with it.
+struct ItemAt {
+    at: usize,
+    asked: AtomicUsize,
+    refresh: Mutex<Option<LaneRefresh>>,
+    stop: Option<ScanCancel>,
+}
+
+impl PriorityLane for ItemAt {
+    fn next(&self) -> Option<LaneRefresh> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) < self.at {
+            return None;
+        }
+        let refresh = self.refresh.lock().expect("refresh").take()?;
+        if let Some(cancel) = &self.stop {
+            cancel.cancel();
+        }
+        Some(refresh)
+    }
+    fn done(&self, _: LaneRefresh, outcome: &Result<ScanOutcome, ServiceError>) {
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
 }
 
