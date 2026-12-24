@@ -2607,14 +2607,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    compared with Jellyfin.Server.Implementations/Item/ItemCountService.cs \
                    (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
                    DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
-                   counted is not part of this row",
-        date: "2026-12-20",
+                   counted is not part of this row. And the row that answers for an item whose \
+                   rows are all under keys it no longer has: user_data_manager.rs preferred_row, \
+                   compared with Emby.Server.Implementations/Library/UserDataManager.cs \
+                   (ResolveUserDataRow) and with what a running 12.4 shows; the row a folder \
+                   listing's user-data filters read (item_repository.rs folder_own_user_data, \
+                   MediaBrowser.Controller/Entities/UserViewBuilder.cs Filter) is the same one",
+        date: "2026-12-24",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
              its detached history reattaches), each user's rows of the kept item take the values \
-             of the row the DTO reads (the first current key the user holds, else the most recent \
-             play), so an explicit unplay under that key stands against an older row's later \
+             of the row under the first current key the user holds, else of the most recent \
+             play, so an explicit unplay under that key stands against an older row's later \
              play.",
             "Each change reads the row inside its write transaction, so two overlapping saves of \
              one item both land; upstream's GetUserData hands each caller a copy and SaveUserData \
@@ -2630,6 +2635,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              alone and stops at the first that fails: here a member's write that fails also rolls \
              back the members of its chunk saved before it, and a version's save that fails \
              leaves the chunk's later members saved (gl-1321).",
+            "A folder listing without Recursive filters by IsPlayed on the item's own row, where \
+             UserViewBuilder.Filter also counts a movie as played once another of its versions is \
+             (gl-2297).",
         ],
     },
     VerifiedSubsystem {
@@ -2700,7 +2708,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ApplyItemByNameAccessFiltering) and push_access_filter for the parental, \
                    alternate-version and owner rules (compared 2026-12-21); \
                    handlers/live_tv.rs query_programs_inner \
-                   (LiveTvController.GetLiveTvPrograms, GetPrograms)",
+                   (LiveTvController.GetLiveTvPrograms, GetPrograms); and the country an \
+                   item's rating is scored by, metadata_country over the libraries in the order \
+                   of item_visibility_repository.rs LIBRARIES_SQL \
+                   (BaseItem.GetPreferredMetadataCountryCode, LibraryManager.GetCollectionFolders, \
+                   GetLibraryOptions, and BaseItemRepository.ApplyOrder's SortName, which \
+                   orders the user root's children; compared 2026-12-24)",
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \

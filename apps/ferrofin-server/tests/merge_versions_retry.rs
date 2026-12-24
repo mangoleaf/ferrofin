@@ -47,11 +47,13 @@ async fn state_of(db: &Database, ids: &[Uuid]) -> Vec<(bool, bool)> {
     states
 }
 
-async fn run(db: &Database, sql: String) {
-    sql::query(sql::AssertSqlSafe(sql))
+/// Marks every video as one that no merge has saved.
+async fn age_saves(db: &Database) {
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?1"#)
+        .bind(NEVER)
         .execute(db.writer())
         .await
-        .expect("statement");
+        .expect("age");
 }
 
 /// Three copies of one title. The first run's saves fail, and with
@@ -97,11 +99,7 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
             .await
             .expect("provider id");
     }
-    run(
-        &db,
-        format!(r#"UPDATE "BaseItems" SET "DateLastSaved" = '{NEVER}'"#),
-    )
-    .await;
+    age_saves(&db).await;
     refuse_writes(&db, r#"UPDATE OF "DateLastSaved" ON "BaseItems""#, "TRUE").await;
     if refused_link {
         let last = format!(r#"OLD."Id" = '{}'"#, guid_to_db(ids[2]));
@@ -126,11 +124,7 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
         "{kind:?}"
     );
 
-    run(
-        &db,
-        format!(r#"UPDATE "BaseItems" SET "DateLastSaved" = '{NEVER}'"#),
-    )
-    .await;
+    age_saves(&db).await;
     merge(service.as_ref(), kind).await.expect("a later run");
 
     assert_eq!(

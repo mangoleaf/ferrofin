@@ -1485,10 +1485,11 @@ pub(crate) async fn reimport_from_data(db: &Database, playlist: Uuid) {
 /// changes no `Data` key never writes it, or to fail an edit at its `Data` sync.
 #[cfg(test)]
 pub(crate) async fn fail_data_writes_of(db: &Database, item: Uuid) {
+    let of_item = format!(r#"OLD."Id" = '{}'"#, guid_to_db(item));
     ferrofin_db::test_support::writes::refuse_writes(
         db,
         r#"UPDATE OF "Data" ON "BaseItems""#,
-        &format!(r#"OLD."Id" = '{}'"#, guid_to_db(item)),
+        &of_item,
     )
     .await;
 }

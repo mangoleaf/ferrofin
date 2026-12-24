@@ -3432,6 +3432,12 @@ mod tests {
             .execute(db.writer())
             .await
             .expect("favorite");
+        // The other's data is under the same key: the first row to move stays.
+        crate::test_support::seed_user_data(&db, user_id, dup_b, true, None).await;
+        sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = 'uma'"#)
+            .execute(db.writer())
+            .await
+            .expect("one key");
 
         let repo = FerrofinPeopleRepository::new(db.clone())
             .with_identity(mode.clone(), "/data/metadata/People".to_owned());
@@ -3477,6 +3483,11 @@ mod tests {
         .await
         .expect("fav");
         assert_eq!(fav, 1);
+        let kept: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "UserData""#)
+            .fetch_one(db.pool())
+            .await
+            .expect("kept");
+        assert_eq!(kept, 1);
         // Idempotent: the marker short-circuits the second run.
         assert_eq!(repo.unify_person_identities().await.expect("again"), 0);
     }

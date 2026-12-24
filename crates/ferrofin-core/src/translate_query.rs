@@ -808,7 +808,10 @@ pub(crate) const MAX_LIST_BINDS: usize = MAX_BINDS - 1_024;
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
 fn exceeds_bind_limit(qb: &QueryBuilder<'_>) -> bool {
-    bind_count(qb) > MAX_BINDS || qb.sql().contains(JSON_IN_LIST)
+    bind_count(qb) > MAX_BINDS
+        || [JSON_IN_LIST, JSON_NUMBERS_IN_LIST]
+            .iter()
+            .any(|list| qb.sql().contains(list))
 }
 
 /// The values `qb` binds so far, counted as the `?` in its text: an upper
@@ -819,6 +822,10 @@ fn bind_count(qb: &QueryBuilder<'_>) -> usize {
 
 /// How [`push_in_list`] opens a list it binds as one JSON array.
 const JSON_IN_LIST: &str = " IN (SELECT value FROM json_each(";
+
+/// [`JSON_IN_LIST`] of numbers. The cast is for PostgreSQL, whose `json_each`
+/// gives each value as text; to SQLite the values are integers already.
+const JSON_NUMBERS_IN_LIST: &str = " IN (SELECT CAST(value AS BIGINT) FROM json_each(";
 
 /// The top parents of `filter`'s scope, when a "latest" statement can read
 /// them one at a time ([`push_newest_first_arms`]): a capped request with a
@@ -4370,10 +4377,12 @@ fn append_paging(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
 /// A list that would take the statement past [`MAX_LIST_BINDS`] binds one JSON
-/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
+/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key:
+/// texts, or whole numbers ([`JSON_NUMBERS_IN_LIST`]), which is all that callers
+/// have.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
-/// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'q` bound.
+/// the cloned owned values (`String`/`i64`) satisfy the `'q` bound.
 pub(crate) fn push_in_list<'q, T>(qb: &mut QueryBuilder<'q>, column: &str, values: &[T])
 where
     T: Bind<'q> + serde::Serialize + Clone,
@@ -4388,10 +4397,12 @@ where
     if bind_count(qb) + padded.len() > MAX_LIST_BINDS
         && let Ok(json) = serde_json::to_string(values)
     {
-        qb.push(column)
-            .push(JSON_IN_LIST)
-            .push_bind(json)
-            .push("))");
+        let list = if json.starts_with("[\"") {
+            JSON_IN_LIST
+        } else {
+            JSON_NUMBERS_IN_LIST
+        };
+        qb.push(column).push(list).push_bind(json).push("))");
         return;
     }
     qb.push(column).push(" IN (");
@@ -6070,6 +6081,37 @@ mod tests {
         assert_eq!(found, [super::guid_to_db(wanted)]);
     }
 
+    /// A list of numbers that goes as JSON finds its items too: each value is a
+    /// number again, which PostgreSQL's `json_each` gives as text (gl-2281).
+    #[tokio::test]
+    async fn a_year_list_past_the_bind_limit_finds_its_item() {
+        let db = crate::test_support::test_db().await;
+        let wanted = uuid::Uuid::from_u128(0x2281);
+        crate::test_support::seed_named_item(&db, wanted, BaseItemKind::Movie, "Wanted").await;
+        sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = 2001 WHERE "Id" = ?1"#)
+            .bind(super::guid_to_db(wanted))
+            .execute(db.writer())
+            .await
+            .expect("year");
+        for (years, expected) in [
+            ((1..40_000).collect(), vec![super::guid_to_db(wanted)]),
+            ((2_002..42_000).collect(), Vec::new()),
+        ] {
+            let filter = InternalItemsQuery {
+                years,
+                ..InternalItemsQuery::default()
+            };
+            let builder = build_query(&filter, QueryShape::IdsOnly);
+            assert!(builder.sql().contains(super::JSON_NUMBERS_IN_LIST));
+            let found: Vec<String> = builder
+                .build_query_scalar()
+                .fetch_all(db.pool())
+                .await
+                .expect("a year list past the bind limit");
+            assert_eq!(found, expected);
+        }
+    }
+
     /// A list that exactly fits what is left of [`super::MAX_LIST_BINDS`] keeps
     /// its binds; one value more and it goes as JSON (gl-2226).
     #[test]
@@ -6079,7 +6121,7 @@ mod tests {
         let pushed = |before: usize| {
             let mut qb = QueryBuilder::new("?".repeat(before));
             super::push_in_list(&mut qb, "x", &values);
-            qb.sql().contains(super::JSON_IN_LIST)
+            qb.sql().contains(super::JSON_NUMBERS_IN_LIST)
         };
         assert!(!pushed(super::MAX_LIST_BINDS - values.len()));
         assert!(pushed(super::MAX_LIST_BINDS - values.len() + 1));
@@ -6088,7 +6130,7 @@ mod tests {
         let short: Vec<i64> = (0..129).collect();
         let mut qb = QueryBuilder::new("?".repeat(super::MAX_LIST_BINDS - 200));
         super::push_in_list(&mut qb, "x", &short);
-        assert!(qb.sql().contains(super::JSON_IN_LIST));
+        assert!(qb.sql().contains(super::JSON_NUMBERS_IN_LIST));
     }
 
     /// The room [`super::MAX_LIST_BINDS`] leaves holds what an item query binds

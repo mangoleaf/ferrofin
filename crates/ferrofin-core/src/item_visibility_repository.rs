@@ -79,8 +79,10 @@ pub(crate) async fn libraries(
     Ok(rows.into_iter().partition(|row| row.type_ == library))
 }
 
-/// [`libraries`]' statement.
-const LIBRARIES_SQL: &str = r#"SELECT * FROM "BaseItems" WHERE "Type" IN (?1, ?2, ?3, ?4)"#;
+/// [`libraries`]' statement, by sort name as `ApplyOrder` orders the user root's children, those
+/// of one name as they were added: an item in two libraries takes its rating country from the first.
+const LIBRARIES_SQL: &str = r#"SELECT * FROM "BaseItems" WHERE "Type" IN (?1, ?2, ?3, ?4)
+    ORDER BY "SortName", rowid"#;
 
 /// The `Playlist` rows under `top_parents`, or every one when none are named:
 /// the rows a listing's SQL can reach, from the `(Type, TopParentId)` index.
@@ -267,6 +269,30 @@ mod tests {
             );
             assert!(!steps.iter().any(|s| s.starts_with("SCAN")), "{steps:?}");
         }
+    }
+
+    /// The libraries come by name, those of one name as they were added, whichever row was
+    /// written last.
+    #[tokio::test]
+    async fn the_library_set_comes_by_name() {
+        let db = test_db().await;
+        let [first, second, third] = [0x123, 0x122, 0x121].map(Uuid::from_u128);
+        for id in [first, second, third] {
+            seed_item(&db, id, BaseItemKind::CollectionFolder).await;
+        }
+        for (id, name) in [(third, "a"), (second, "b"), (first, "b")] {
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(name)
+                .execute(db.writer())
+                .await
+                .expect("sort name");
+        }
+
+        let (rows, _) = libraries(&db).await.unwrap();
+
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, [third, first, second].map(guid_to_db));
     }
 
     /// One read returns the whole chain above an item, and reaches every row through the

@@ -529,13 +529,19 @@ impl FerrofinUserDataManager {
 
     /// Pinned ResolveUserDataRow: exact current-key priority, then the first
     /// attached candidate when none matches. No own-GUID override is applied.
+    /// Upstream's candidates come in key order, loaded with the item, so the
+    /// first is the one with the lowest key: by byte, as both databases order
+    /// it (`"C"` on PostgreSQL), and whatever order `rows` came in.
     /// The chosen row is moved out of `rows`, which every caller owns.
-    fn preferred_row(mut rows: Vec<UserDataEntity>, keys: &[String]) -> Option<UserDataEntity> {
+    pub(crate) fn preferred_row(
+        mut rows: Vec<UserDataEntity>,
+        keys: &[String],
+    ) -> Option<UserDataEntity> {
         let index = keys
             .iter()
             .find_map(|key| rows.iter().position(|row| row.custom_data_key == *key))
-            .unwrap_or(0);
-        (index < rows.len()).then(|| rows.swap_remove(index))
+            .or_else(|| (0..rows.len()).min_by_key(|&i| &rows[i].custom_data_key))?;
+        Some(rows.swap_remove(index))
     }
 
     /// Reads what the play-state heuristics need about an item: its runtime
@@ -3395,6 +3401,71 @@ mod tests {
         assert_eq!(batch[&item].play_count, 4);
     }
 
+    /// With every row under a key the item no longer reports, the item's own
+    /// read, both lists' and a save take the same one: the row with the lowest key,
+    /// whatever its date. It does not depend on the order the rows were stored
+    /// in, nor on one of them being written again, which moves it on PostgreSQL.
+    /// Rows are `(key, day last played)`.
+    #[rstest::rstest]
+    #[case::none_has_a_date(&[("a", None), ("b", None), ("c", None)], "a")]
+    #[case::all_of_one_date(&[("a", Some(5)), ("b", Some(5)), ("c", Some(5))], "a")]
+    #[case::another_has_no_date(&[("a", Some(5)), ("b", None)], "a")]
+    #[case::as_jellyfin_12_4_answered(&[("b-old", Some(2)), ("a-old", Some(3)), ("c-old", Some(1))], "a-old")]
+    #[case::keys_compare_by_byte(&[("a", None), ("B", None)], "B")]
+    #[tokio::test]
+    async fn one_row_answers_when_no_key_is_current(
+        #[case] rows: &[(&str, Option<i64>)],
+        #[case] expected: &str,
+    ) {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let mgr = FerrofinUserDataManager::new(db.clone(), config());
+        let reversed: Vec<_> = rows.iter().rev().copied().collect();
+        for (item, stored) in [(2, rows), (3, &reversed[..])] {
+            let item = Uuid::from_u128(item);
+            seed_named_item(&db, item, BaseItemKind::Movie, "Movie").await;
+            let row = crate::test_support::fetch_item(&db, item).await;
+            for &(key, day) in stored {
+                let date = day.and_then(|day| chrono::DateTime::from_timestamp(day * 86_400, 0));
+                // Only the expected row is played.
+                seed_keyed_user_data(&db, user, item, key, key == expected, date).await;
+            }
+            for rewritten in std::iter::once(None).chain(stored.iter().map(|row| Some(row.0))) {
+                if let Some(key) = rewritten {
+                    sql::query(
+                        r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 7
+                           WHERE "ItemId" = ?1 AND "CustomDataKey" = ?2"#,
+                    )
+                    .bind(guid_to_db(item))
+                    .bind(key)
+                    .execute(db.writer())
+                    .await
+                    .expect("write a row again");
+                }
+                let context = format!("stored {stored:?}, written again {rewritten:?}");
+                assert_eq!(data(&mgr, item, user).await.key, expected, "{context}");
+                let by_id = mgr.get_user_data_dtos(&[item], user).await.expect("list");
+                assert_eq!(by_id[&item].key, expected, "list by id, {context}");
+                let listing = mgr
+                    .get_user_data_dtos_for_rows(std::slice::from_ref(&row), user, true)
+                    .await
+                    .expect("folder listing");
+                assert_eq!(listing[&item].key, expected, "folder listing, {context}");
+            }
+
+            mgr.save_user_data(user, item, &favorite_dto())
+                .await
+                .expect("save");
+            let saved = data(&mgr, item, user).await;
+            assert_eq!(saved.key, item.to_string());
+            assert!(
+                saved.played && saved.is_favorite,
+                "the save started from another row: {saved:?}"
+            );
+        }
+    }
+
     /// An episode is keyed by its SERIES' provider ids plus `SSSEEE`, never its
     /// own — the shape a real Jellyfin database holds
     /// (`[<guid>, 273181001001, tt3032476001001]`).
@@ -5792,9 +5863,21 @@ mod tests {
             "a progress report is not announced"
         );
 
-        mgr.mark_item_played(user, ep1, None).await.unwrap();
-        mgr.set_likes(user, ep2, Some(true)).await.unwrap();
-        mgr.mark_item_played(user, ep1, None).await.unwrap();
+        // The saves have to fall in one window, well before it closes, which a busy
+        // database server can miss: then what was sent is forgotten and they are made again.
+        let mut tries = 1..=5;
+        loop {
+            tries.next().expect("the saves fall in one window");
+            let started = std::time::Instant::now();
+            mgr.mark_item_played(user, ep1, None).await.unwrap();
+            mgr.set_likes(user, ep2, Some(true)).await.unwrap();
+            mgr.mark_item_played(user, ep1, None).await.unwrap();
+            if started.elapsed() < USER_DATA_CHANGE_WINDOW / 2 {
+                break;
+            }
+            tokio::time::sleep(USER_DATA_CHANGE_WINDOW * 3).await;
+            sink.0.lock().unwrap().clear();
+        }
         assert!(
             sink.0.lock().unwrap().is_empty(),
             "nothing before the window closes"

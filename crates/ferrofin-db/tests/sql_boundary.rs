@@ -694,6 +694,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "the copy of the SQLite file made before the work",
     ),
     (
+        "crates/ferrofin-core/src/intro_skipper_repository.rs",
+        2,
+        "compares the two databases, and stores a row only SQLite can hold",
+    ),
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
         1,
         "makes SQLite's VACUUM fail",
@@ -707,6 +717,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-core/tests/folder_child_sort_allocations.rs",
         1,
         "counts allocations, and never queries the database",
+    ),
+    (
+        "crates/ferrofin-core/tests/item_alternate_versions.rs",
+        1,
+        COMPARES,
     ),
     (
         "crates/ferrofin-core/tests/item_metadata_filters.rs",
@@ -739,12 +754,23 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
+        "crates/ferrofin-core/tests/postgres_item_writes.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-db/src/test_support.rs",
         2,
         "`sqlite_test_db`, and `test_db` when no server is named",
     ),
+    (
+        "crates/ferrofin-db/src/test_support/rows.rs",
+        1,
+        "`sqlite_test_db`, to read its rows as text",
+    ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
+    ("crates/ferrofin-db/tests/postgres_shapes.rs", 1, COMPARES),
     (
         "crates/ferrofin-livetv/src/manager/tests/channel_list.rs",
         2,

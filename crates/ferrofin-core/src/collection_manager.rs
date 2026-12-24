@@ -2455,11 +2455,12 @@ async fn write_entries_in(
 /// child missing from `BaseItems` (`ItemPersistenceService`'s
 /// `existingChildIds`, 12.4) where the foreign key would fail the write
 /// (gl-1858). The check runs in the writer's transaction, so no deletion
-/// lands between it and the insert.
+/// lands between it and the insert. The cast is for PostgreSQL, whose
+/// `json_extract` gives text.
 const INSERT_ENTRIES_SQL: &str = r#"
     INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
     SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1,
-           json_extract("value", '$[0]'), json_extract("value", '$[1]')
+           json_extract("value", '$[0]'), CAST(json_extract("value", '$[1]') AS BIGINT)
     FROM json_each(?2)
     WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))"#;
 

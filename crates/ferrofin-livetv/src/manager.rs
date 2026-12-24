@@ -352,6 +352,27 @@ const PROGRAM_COUNT: &str = r#"SELECT COUNT(*)
                FROM "FerrofinLiveTvPrograms" p
                JOIN "FerrofinLiveTvChannels" c ON c."Id" = p."ChannelId""#;
 
+/// The rows one upsert statement writes: each of `ids` once, with the index of
+/// its last occurrence, in the order the ids are first seen. SQLite would write a
+/// repeated row again, so that the last one stays; PostgreSQL refuses the
+/// statement.
+///
+/// That stores the same while the `ON CONFLICT` takes every column from the row
+/// but `DateCreated`, of which a statement binds one value.
+fn last_of_each(ids: impl Iterator<Item = Uuid>) -> Vec<(usize, Uuid)> {
+    let mut rows = Vec::new();
+    let mut places = HashMap::new();
+    for (at, id) in ids.enumerate() {
+        let place = *places.entry(id).or_insert(rows.len());
+        if place == rows.len() {
+            rows.push((at, id));
+        } else {
+            rows[place].0 = at;
+        }
+    }
+    rows
+}
+
 /// The `ON CONFLICT` tail of the channel upsert: a channel already in the
 /// lineup keeps its first-seen `DateCreated` (upstream stamps it only on a NEW
 /// `LiveTvChannel`; a pre-migration NULL heals to the refresh instant via the
@@ -2580,15 +2601,17 @@ impl FerrofinLiveTvManager {
                    ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") "#,
             );
             let base = chunk_index * rows_per_statement;
-            qb.push_values(chunk.iter().enumerate(), |mut b, (offset, ch)| {
-                // `GuideManager.GetChannel` stores the item under
-                // `GetInternalChannelId(serviceName, channelInfo.Id)`, where
-                // `channelInfo.Id` is the tuner's external id — a pure function
-                // of the tuner and this entry. Nothing per-instance goes in, so
-                // two servers reading the same lineup agree, and re-adding the
-                // same tuner keeps every channel's user data, timers and
-                // favourites attached.
-                let id = guid_to_db(internal_channel_id(&ch.external_id));
+            // `GuideManager.GetChannel` stores the item under
+            // `GetInternalChannelId(serviceName, channelInfo.Id)`, where
+            // `channelInfo.Id` is the tuner's external id — a pure function
+            // of the tuner and this entry. Nothing per-instance goes in, so
+            // two servers reading the same lineup agree, and re-adding the
+            // same tuner keeps every channel's user data, timers and
+            // favourites attached.
+            let listed = last_of_each(chunk.iter().map(|ch| internal_channel_id(&ch.external_id)));
+            qb.push_values(listed, |mut b, (offset, id)| {
+                let ch = &chunk[offset];
+                let id = guid_to_db(id);
                 let channel_type = if ch.is_radio { "Radio" } else { "Tv" };
                 let date_created = now.clone();
                 written.push(id.clone());
@@ -3408,11 +3431,12 @@ impl GuideWrite {
             );
             // Every row is stamped now; on a conflict the stored instant wins.
             let now = &self.now;
-            qb.push_values(&rows[..take], |mut b, row| {
+            let listed = last_of_each(rows[..take].iter().map(|row| row.id));
+            qb.push_values(listed, |mut b, (at, id)| {
+                let row = &rows[at];
                 let prog = &row.fields;
                 let class = &row.class;
-                let id = guid_to_db(row.id);
-                b.push_bind(id)
+                b.push_bind(guid_to_db(id))
                     .push_bind(row.channel_id)
                     .push_bind(&row.start)
                     .push_bind(&row.end)
@@ -16296,16 +16320,19 @@ mod tests {
             channel_ids, pin_program_dates, program_dates, program_rows,
         };
 
-        /// Writes `airing` in a guide write of its own, answering how many
+        /// Writes `airings` in a guide write of their own, answering how many
         /// rows that write changed.
         async fn write(
             mgr: &FerrofinLiveTvManager,
-            airing: &XmltvProgramme,
+            airings: &[&XmltvProgramme],
             by_epg_channel: &HashMap<String, Vec<(String, String)>>,
         ) -> usize {
             let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
             let mut write = GuideWrite::begin(&mgr.db).await.expect("begin");
-            let mut rows: Vec<_> = xmltv_program_rows(airing, by_epg_channel, &classes).collect();
+            let mut rows: Vec<_> = airings
+                .iter()
+                .flat_map(|airing| xmltv_program_rows(airing, by_epg_channel, &classes))
+                .collect();
             write.upsert(&mut rows).await.expect("upsert");
             write
                 .finish(&[], &mut std::collections::HashSet::new())
@@ -16325,21 +16352,25 @@ mod tests {
             ..XmltvProgramme::default()
         };
 
+        let earlier = XmltvProgramme {
+            title: "Earlier listing".to_owned(),
+            ..airing.clone()
+        };
         record_every_write(&mgr.db).await;
         assert_eq!(
-            write(&mgr, &airing, &by_epg_channel).await,
+            write(&mgr, &[&earlier, &airing], &by_epg_channel).await,
             1,
-            "a new airing"
+            "a new airing, listed twice, is one row written once"
         );
         assert_eq!(
-            write(&mgr, &airing, &by_epg_channel).await,
+            write(&mgr, &[&airing], &by_epg_channel).await,
             0,
             "an airing listed again unchanged is not rewritten"
         );
 
         airing.desc = Some("Now with a description".to_owned());
         assert_eq!(
-            write(&mgr, &airing, &by_epg_channel).await,
+            write(&mgr, &[&airing], &by_epg_channel).await,
             1,
             "a changed airing"
         );
@@ -16356,7 +16387,7 @@ mod tests {
         pin_program_dates(&mgr.db, None).await.expect("unpin");
         take_writes(&mgr.db).await;
         assert_eq!(
-            write(&mgr, &airing, &by_epg_channel).await,
+            write(&mgr, &[&airing], &by_epg_channel).await,
             1,
             "an airing without a DateCreated takes the write's instant"
         );
@@ -16367,6 +16398,166 @@ mod tests {
             .find(|(title, _, _)| title == "Rerun")
             .and_then(|(_, _, date)| date);
         assert!(date.is_some(), "the NULL DateCreated healed");
+    }
+
+    #[test]
+    fn each_repeated_id_is_kept_once_where_it_is_last() {
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        assert_eq!(
+            super::last_of_each([a, b, a, c, a, b].into_iter()),
+            [(4, a), (5, b), (3, c)]
+        );
+    }
+
+    /// One statement that lists an airing twice (one channel, one start) stores
+    /// what writing the listings one after the other does, in every column: the
+    /// later listing, also where it lacks what the earlier one had.
+    #[tokio::test]
+    async fn an_airing_listed_twice_keeps_its_later_listing_whole() {
+        use super::{CategoryClasses, GuideWrite, XmltvProgramme, xmltv_program_rows};
+        use ferrofin_db::test_support::rows::sorted_rows;
+
+        let start = |hour: u32| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2030-01-01T{hour:02}:00:00Z")).ok()
+        };
+        let listings = [
+            XmltvProgramme {
+                channel_id: "one.tv".to_owned(),
+                start: start(6),
+                stop: start(7),
+                title: "First listing".to_owned(),
+                sub_title: Some("An episode".to_owned()),
+                desc: Some("Described".to_owned()),
+                categories: vec!["Series".to_owned(), "News".to_owned()],
+                icon: Some("http://icon".to_owned()),
+                year: Some(1999),
+                episode_num: Some("1.2.".to_owned()),
+                program_id: Some("EP01".to_owned()),
+                season_number: Some(2),
+                episode_number: Some(3),
+                is_new: true,
+                is_premiere: true,
+                is_live: true,
+                rating: Some("TV-PG".to_owned()),
+                ..XmltvProgramme::default()
+            },
+            XmltvProgramme {
+                channel_id: "one.tv".to_owned(),
+                start: start(7),
+                title: "Another airing".to_owned(),
+                ..XmltvProgramme::default()
+            },
+            XmltvProgramme {
+                channel_id: "one.tv".to_owned(),
+                start: start(6),
+                title: "Later listing".to_owned(),
+                ..XmltvProgramme::default()
+            },
+        ];
+
+        let mut stored = Vec::new();
+        for in_one_statement in [false, true] {
+            let mgr = manager_with_relative_guide().await;
+            let channels = crate::guide_repository::test_support::channel_ids(&mgr.db)
+                .await
+                .expect("channels");
+            let by_epg_channel = HashMap::from([(
+                "one.tv".to_owned(),
+                vec![(channels[0].clone(), "external".to_owned())],
+            )]);
+            let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
+            let mut write = GuideWrite::begin(&mgr.db).await.expect("begin");
+            "2030-01-01 00:00:00.0000000".clone_into(&mut write.now);
+            let mut rows: Vec<_> = listings
+                .iter()
+                .flat_map(|airing| xmltv_program_rows(airing, &by_epg_channel, &classes))
+                .collect();
+            assert_eq!(rows[0].id, rows[2].id, "one airing");
+            // What only Schedules Direct fills.
+            let first = &mut rows[0].listing;
+            first.audio = Some(1);
+            first.is_hd = Some(true);
+            first.original_air_date = Some("1999-01-01 00:00:00".to_owned());
+            first.series_zap2it = Some("EP01".to_owned());
+            if in_one_statement {
+                write.upsert(&mut rows).await.expect("upsert");
+            } else {
+                for row in rows {
+                    write.upsert(&mut vec![row]).await.expect("upsert");
+                }
+            }
+            // The refresh's own airings go, so only these are left.
+            write
+                .finish(&channels, &mut std::collections::HashSet::new())
+                .await
+                .expect("finish");
+            stored.push(sorted_rows(&mgr.db, r#"SELECT * FROM "FerrofinLiveTvPrograms""#).await);
+        }
+        let later = stored[0]
+            .iter()
+            .find(|row| row["Title"] == "\"Later listing\"")
+            .expect("the later listing");
+        for column in ["EndDate", "Overview", "Genres", "Audio", "SeriesZap2It"] {
+            assert_eq!(later[column], "NULL", "{column}");
+        }
+        assert_eq!(stored[0], stored[1]);
+    }
+
+    /// A lineup that lists one channel twice in a statement stores its later
+    /// entry whole, at that entry's place, as if the earlier one were not there.
+    #[tokio::test]
+    async fn a_channel_listed_twice_keeps_its_later_entry_whole() {
+        use crate::tuner_host::TunerChannel;
+        use ferrofin_db::test_support::rows::sorted_rows;
+
+        let channel = |id: &str, name: &str| TunerChannel {
+            external_id: id.to_owned(),
+            name: name.to_owned(),
+            url: format!("http://{name}"),
+            ..TunerChannel::default()
+        };
+        let first = TunerChannel {
+            guide_key: "first.tv".to_owned(),
+            number: Some("7".to_owned()),
+            image_url: Some("http://logo".to_owned()),
+            is_radio: true,
+            is_hd: Some(true),
+            video_codec: Some("h264".to_owned()),
+            audio_codec: Some("aac".to_owned()),
+            // An id is folded before it is hashed, so this is the later one's.
+            ..channel("M3U_ONE", "first")
+        };
+        let (another, later) = (channel("m3u_two", "another"), channel("m3u_one", "later"));
+
+        let mut stored = Vec::new();
+        for earlier in [channel("m3u_three", "unrelated"), first] {
+            let mgr = manager_with(FakeFetcher(HashMap::new())).await;
+            let lineup = [earlier, another.clone(), later.clone()];
+            let written = mgr.replace_channels("tuner", &lineup).await.expect("save");
+            let mut rows = sorted_rows(&mgr.db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await;
+            assert_eq!(
+                rows.len(),
+                written.len(),
+                "each stored channel is named once"
+            );
+            rows.retain(|row| row["Name"] != "\"unrelated\"");
+            let created: std::collections::HashSet<_> = rows
+                .iter_mut()
+                .map(|row| row.remove("DateCreated").expect("a column"))
+                .collect();
+            assert_eq!(created.len(), 1, "one time for the statement");
+            assert!(!created.contains("NULL"));
+            stored.push(rows);
+        }
+        let entry = stored[1]
+            .iter()
+            .find(|row| row["Name"] == "\"later\"")
+            .expect("the later entry");
+        for column in ["Number", "ImageUrl", "IsHd", "VideoCodec", "AudioCodec"] {
+            assert_eq!(entry[column], "NULL", "{column}");
+        }
+        assert_eq!(entry["SortIndex"], "2");
+        assert_eq!(stored[0], stored[1]);
     }
 
     /// The upsert's unchanged-row guard compares, pairwise, exactly the

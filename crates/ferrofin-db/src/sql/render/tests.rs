@@ -410,7 +410,6 @@ fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
 )]
 #[case("PRAGMA foreign_keys", "a PRAGMA statement")]
 #[case("CREATE TABLE t (a)", "a CREATE statement")]
-#[case("UPDATE OR IGNORE t SET a = 1", "UPDATE OR IGNORE")]
 #[case("INSERT OR REPLACE INTO t (a) VALUES (1)", "INSERT OR REPLACE")]
 #[case(
     "INSERT OR IGNORE INTO t (a) VALUES (1) ON CONFLICT (a) DO NOTHING",

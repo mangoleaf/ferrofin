@@ -107,7 +107,7 @@ pub(crate) async fn recover(
                 ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC,
                     "ItemId" ASC, "SnapshotId" DESC) AS priority
             FROM "FerrofinUserDataRetentionSnapshots" s
-            WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
+            WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
         )
         INSERT INTO "UserData" (
             "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
@@ -137,11 +137,11 @@ async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), Servic
         AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2)))
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))
         AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))"#,
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))"#,
     )
     .bind(PLACEHOLDER_ID)
     .bind(&snapshots)
@@ -150,7 +150,7 @@ async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), Servic
     .map_err(db_err)?;
     sql::query(
         r#"DELETE FROM "FerrofinUserDataRetentionSnapshots"
-        WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))"#,
+        WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))"#,
     )
     .bind(snapshots)
     .execute(&mut *tx)
@@ -233,6 +233,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.user_data_detach_epoch().await.unwrap(), moved);
+    }
+
+    /// SQLite shows a detach's number with its rows, at the commit, so there the
+    /// epoch waits for no write. On PostgreSQL it does
+    /// (`tests/postgres_item_writes.rs`).
+    #[tokio::test]
+    async fn the_detach_epoch_waits_for_no_write_on_sqlite() {
+        use ferrofin_db::test_support::{file_db, postgres::TestServer};
+
+        if TestServer::configured().is_some() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // A file, as the reader and the writer of one in memory are one connection.
+        let db = file_db(&tmp.path().join("epoch.db")).await;
+        let (user, item) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_user(&db, user).await;
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        seed_user_data(&db, user, item, true, None).await;
+        let store = crate::FerrofinItemPersistenceService::new(db.clone());
+        let before = store.user_data_detach_epoch().await.unwrap();
+
+        // Holds the file's write lock and this server's one writer connection.
+        let mut detach = db.writer().begin_write().await.unwrap();
+        capture(
+            &mut detach,
+            &[guid_to_db(item)],
+            "2030-01-01 00:00:00.0000000",
+        )
+        .await
+        .unwrap();
+        let during = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.user_data_detach_epoch(),
+        )
+        .await
+        .expect("an answer during the write");
+        assert_eq!(during.unwrap(), before);
+
+        detach.commit().await.unwrap();
+        assert!(store.user_data_detach_epoch().await.unwrap() > before);
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ use crate::Database;
 use crate::sql::Pool;
 
 pub mod postgres;
+pub mod rows;
 pub mod writes;
 
 /// Opens a fresh database with the head schema applied: in memory, or on the

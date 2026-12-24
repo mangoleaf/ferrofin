@@ -7,8 +7,11 @@
 use std::ops::Range;
 
 use super::names;
+use super::pages::{columns_beside_min, joined_pages};
+use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
+use super::update_or_ignore::update_or_ignore;
 
 type Refusal = String;
 
@@ -26,7 +29,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         .try_for_each(|comparison| booleans_compared(statement, comparison))?;
     booleans_chosen(statement)?;
     conditions(statement, &comparisons);
-    updates(statement)?;
+    update_or_ignore(statement)?;
     for comparison in &comparisons {
         match comparison.operator {
             Operator::Is { not } => null_safe(statement, comparison, not),
@@ -53,7 +56,11 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         return Err("COLLATE outside a comparison, a sort key or a COUNT(DISTINCT …)".to_owned());
     }
     planner_pins(statement);
-    no_limit(statement)
+    no_limit(statement)?;
+    // Last, because these copy, replace or add to what the other rules have written.
+    recursive_queries(statement)?;
+    columns_beside_min(statement)?;
+    joined_pages(statement)
 }
 
 /// Function names, the words nothing here may hold, and the names PostgreSQL
@@ -553,7 +560,7 @@ fn any_boolean(statement: &Statement<'_>, ranges: Vec<Range<usize>>) -> Option<b
 }
 
 /// What follows each `THEN` and the `ELSE` of the `CASE` at `at`.
-fn branches(statement: &Statement<'_>, at: usize) -> Vec<Range<usize>> {
+pub(super) fn branches(statement: &Statement<'_>, at: usize) -> Vec<Range<usize>> {
     let end = statement.after(at) - 1;
     let mut found = Vec::new();
     let mut start = None;
@@ -852,19 +859,6 @@ fn conflicts_ignored(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// `UPDATE OR …` has no rule.
-fn updates(statement: &Statement<'_>) -> Result<(), Refusal> {
-    match (0..statement.len())
-        .find(|&at| statement.word(at, "UPDATE") && statement.word(at + 1, "OR"))
-    {
-        Some(at) => Err(format!(
-            "UPDATE OR {}",
-            statement.text(at + 2).to_uppercase()
-        )),
-        None => Ok(()),
-    }
-}
-
 /// `a IS b` is `a IS NOT DISTINCT FROM b`, unless `b` is `NULL` or a truth
 /// value, which PostgreSQL's `IS` takes too.
 ///
@@ -942,7 +936,7 @@ fn row_numbers(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn is_rowid(statement: &Statement<'_>, at: usize) -> bool {
+pub(super) fn is_rowid(statement: &Statement<'_>, at: usize) -> bool {
     statement.is(at, Kind::Word) && statement.text(at).eq_ignore_ascii_case("rowid")
 }
 
@@ -1108,7 +1102,7 @@ fn tie_break(statement: &Statement<'_>, order: usize, keys: &[Range<usize>]) -> 
         .iter()
         .any(|&at| statement.any_word(at, &["UNION", "GROUP"]))
         || statement.word(select + 1, "DISTINCT")
-        || aggregates(statement, select, scope)
+        || !aggregates(statement, select, scope).is_empty()
     {
         return None;
     }
@@ -1130,8 +1124,12 @@ fn tie_break(statement: &Statement<'_>, order: usize, keys: &[Range<usize>]) -> 
     (!unique).then(|| format!(", \"{alias}\".\"FerrofinSeq\""))
 }
 
-/// Whether the select list of the query makes one row of many.
-fn aggregates(statement: &Statement<'_>, select: usize, scope: Option<usize>) -> bool {
+/// Where the select list of the query calls a function that makes one row of many.
+pub(super) fn aggregates(
+    statement: &Statement<'_>,
+    select: usize,
+    scope: Option<usize>,
+) -> Vec<usize> {
     const AGGREGATES: [&str; 6] = [
         "count",
         "sum",
@@ -1140,24 +1138,24 @@ fn aggregates(statement: &Statement<'_>, select: usize, scope: Option<usize>) ->
         "group_concat",
         "json_group_array",
     ];
-    statement.select_list(select).into_iter().any(|item| {
-        item.into_iter().any(|at| {
-            let mut around = statement.parent(at);
-            while around != scope {
-                let Some(open) = around else { break };
-                if statement.any_word(open + 1, &["SELECT", "WITH"]) {
-                    return false;
-                }
-                around = statement.parent(open);
+    let is_aggregate = |&at: &usize| {
+        let mut around = statement.parent(at);
+        while around != scope {
+            let Some(open) = around else { break };
+            if statement.any_word(open + 1, &["SELECT", "WITH"]) {
+                return false;
             }
-            statement.symbol(at + 1, "(")
-                && AGGREGATES
-                    .iter()
-                    .any(|name| statement.text(at).eq_ignore_ascii_case(name))
-                && statement.arguments(at).len() < 2
-                && !statement.word(statement.after(at + 1), "OVER")
-        })
-    })
+            around = statement.parent(open);
+        }
+        statement.symbol(at + 1, "(")
+            && AGGREGATES
+                .iter()
+                .any(|name| statement.text(at).eq_ignore_ascii_case(name))
+            && statement.arguments(at).len() < 2
+            && !statement.word(statement.after(at + 1), "OVER")
+    };
+    let items = statement.select_list(select).into_iter();
+    items.flatten().filter(is_aggregate).collect()
 }
 
 /// Whether the source's rows are items, with every column of `BaseItems`.
