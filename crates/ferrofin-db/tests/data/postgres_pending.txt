@@ -1,0 +1,83 @@
+# crates/ferrofin-core/src/collection_manager.rs
+- PostgreSQL: column "ChildType" is of type integer but expression is of type text
+  INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1, json_extract("value", '$[0]'), json_extract("value", '$[1]') FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))
+
+# crates/ferrofin-core/src/intro_skipper_repository.rs
+- PostgreSQL: operator does not exist: integer = text
+  DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" IN (SELECT value FROM json_each(?2))
+- PostgreSQL: operator does not exist: bigint = text
+  DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))
+- PostgreSQL: operator does not exist: integer = text
+  DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0 AND NOT ("Source" = ?4 AND "Type" IN (SELECT value FROM json_each(?3))) AND "Type" NOT IN (SELECT value FROM json_each(?5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = 1) RETURNING "ItemId"
+- PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
+  INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4 FROM json_each(?1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
+- INSERT OR REPLACE
+  INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
+- PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
+  UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1 WHERE "ItemId" = ?2
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1 WHERE "EpisodeId" = ?2
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3 WHERE "EpisodeId" IN (?1, ?2)
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
+
+# crates/ferrofin-core/src/item_persistence_service.rs
+- INSERT OR REPLACE
+  INSERT OR REPLACE INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
+- SQLite's own table sqlite_sequence
+  SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
+- SQLite's own table sqlite_master
+  SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' FROM "sqlite_master" m JOIN pragma_foreign_key_list(m."name") p WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "AncestorIds" SET "ItemId" = ?2 WHERE "ItemId" = ?1
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "AncestorIds" SET "ParentItemId" = ?2 WHERE "ParentItemId" = ?1
+
+# crates/ferrofin-core/src/item_repository.rs
+- PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
+  WITH RECURSIVE chain(id, depth) AS ( SELECT ?1, 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> ?2 AND c.depth < ?3 ) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC
+
+# crates/ferrofin-core/src/library_structure_repository.rs
+- PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
+  WITH RECURSIVE "chain"("ParentItemId") AS ( SELECT ?2 UNION SELECT p."ParentId" FROM "chain" c JOIN "BaseItems" p ON p."Id" = c."ParentItemId" WHERE p."ParentId" IS NOT NULL) INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT ?1, "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems")
+
+# crates/ferrofin-core/src/media_stream_repository.rs
+- PostgreSQL: operator does not exist: text = boolean
+  UPDATE "BaseItems" SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) THEN 'true' ELSE 'false' END)) WHERE "Id" = ?1 AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{}')) THEN json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) ELSE 0 END
+
+# crates/ferrofin-core/src/people_repository.rs
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "BaseItemImageInfos" SET "ItemId" = ?2 WHERE "ItemId" = ?1
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1
+
+# crates/ferrofin-core/src/scheduled_tasks/library.rs
+- UPDATE OR IGNORE
+  UPDATE OR IGNORE "PeopleBaseItemMap" SET "PeopleId" = ?1 WHERE "PeopleId" = ?2
+
+# crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
+- a VACUUM statement
+  VACUUM
+
+# crates/ferrofin-core/src/user_data_retention_repository.rs
+- PostgreSQL: operator does not exist: bigint = text
+  DELETE FROM "FerrofinUserDataRetentionSnapshots" WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
+- PostgreSQL: operator does not exist: bigint = text
+  DELETE FROM "UserData" AS ud WHERE ud."ItemId" = ?1 AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2))) AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))
+- PostgreSQL: operator does not exist: bigint = text
+  WITH ranked AS MATERIALIZED ( SELECT *, ROW_NUMBER() OVER (PARTITION BY "UserId" ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC, "ItemId" ASC, "SnapshotId" DESC) AS priority FROM "FerrofinUserDataRetentionSnapshots" s WHERE "SnapshotId" IN (SELECT value FROM json_each(?1)) ) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT ?2, "UserId", keys.value, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM ranked CROSS JOIN json_each(?3) keys WHERE priority = 1 ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING

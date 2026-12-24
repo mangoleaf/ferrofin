@@ -1,0 +1,1262 @@
+//! The rules that turn SQLite's text into PostgreSQL's.
+//!
+//! Each reads the statement's tokens and leaves its edits. One that finds a form
+//! whose meaning it cannot keep returns what the form is, and the statement is
+//! refused.
+
+use std::ops::Range;
+
+use super::names;
+use super::statement::{Comparison, Operator, Source, Statement};
+use super::token::Kind;
+
+type Refusal = String;
+
+/// Runs every rule, one that edits inside an operand before one that wraps it.
+pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    let comparisons = statement.comparisons()?;
+    words(statement)?;
+    placeholders(statement)?;
+    inserts(statement)?;
+    symbols(statement)?;
+    functions(statement)?;
+    casts(statement)?;
+    comparisons
+        .iter()
+        .try_for_each(|comparison| booleans_compared(statement, comparison))?;
+    booleans_chosen(statement)?;
+    conditions(statement, &comparisons);
+    updates(statement)?;
+    for comparison in &comparisons {
+        match comparison.operator {
+            Operator::Is { not } => null_safe(statement, comparison, not),
+            Operator::Like => like(statement, comparison),
+            Operator::In => empty_list(statement, comparison),
+            Operator::InTable => {
+                statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
+            }
+            _ => {}
+        }
+    }
+    row_numbers(statement)?;
+    let mut folded = Vec::new();
+    for comparison in &comparisons {
+        no_case_compared(statement, comparison, &mut folded)?;
+    }
+    no_case_counted(statement, &mut folded);
+    for comparison in &comparisons {
+        json_ordered(statement, comparison)?;
+    }
+    sort_keys(statement, &mut folded)?;
+    conflicts_ignored(statement)?;
+    if (0..statement.len()).any(|at| statement.word(at, "COLLATE") && !folded.contains(&at)) {
+        return Err("COLLATE outside a comparison, a sort key or a COUNT(DISTINCT …)".to_owned());
+    }
+    planner_pins(statement);
+    no_limit(statement)
+}
+
+/// Function names, the words nothing here may hold, and the names PostgreSQL
+/// would fold.
+fn words(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        let name = statement.name(at).unwrap_or_default();
+        // `INDEXED BY` names an index, not a table, and `planner_pins` drops it.
+        let is_hint = statement.word(at.wrapping_sub(2), "INDEXED")
+            && statement.word(at.wrapping_sub(1), "BY");
+        if name.to_ascii_lowercase().starts_with("sqlite_") && !is_hint {
+            return Err(format!("SQLite's own table {name}"));
+        }
+        if !statement.is(at, Kind::Word) || statement.is_keyword(at) {
+            continue;
+        }
+        let word = statement.text(at);
+        if statement.is_qualified(at) {
+            if names::needs_quotes(word) {
+                statement.replace(at, &format!("\"{word}\""));
+            }
+            continue;
+        }
+        // `NULLS FIRST`: words only there.
+        if statement.word(at.wrapping_sub(1), "NULLS") {
+            continue;
+        }
+        if names::is_refused(word) {
+            return Err(format!("the keyword {}", word.to_uppercase()));
+        }
+        // `INTO x (a, b)`, `INTO x AS y (a, b)` and `WITH x(a, b) AS (…)`.
+        let as_query = statement.after(at + 1);
+        let into = |at: Option<usize>| at.is_some_and(|at| statement.word(at, "INTO"));
+        let lists_columns = into(at.checked_sub(1))
+            || (into(at.checked_sub(3)) && statement.word(at - 1, "AS"))
+            || (statement.word(as_query, "AS")
+                && (statement.symbol(as_query + 1, "(")
+                    || statement.any_word(as_query + 1, &["NOT", "MATERIALIZED"])));
+        if statement.symbol(at + 1, "(") && !lists_columns {
+            let function = names::postgres_function(word)
+                .ok_or_else(|| format!("the function {}", word.to_lowercase()))?;
+            if !function.eq_ignore_ascii_case(word) {
+                statement.replace(at, function);
+            }
+        } else if names::needs_quotes(word) {
+            statement.replace(at, &format!("\"{word}\""));
+        }
+    }
+    Ok(())
+}
+
+/// `?` and `?5` become `$N`, a bare `?` one above the highest number before it.
+///
+/// That is SQLite's number for it, but sqlx's SQLite driver binds by another: it
+/// counts the parameters that have none of their own. The two agree while every
+/// bare `?` comes below the numbered ones (`?, ?, ?3`). Where they do not
+/// (`?5, ?2, ?`), SQLite runs with another value than `$6` would have, so the
+/// statement is refused.
+fn placeholders(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    let (mut highest, mut bare) = (0_usize, 0);
+    for at in 0..statement.len() {
+        if !statement.is(at, Kind::Placeholder) {
+            continue;
+        }
+        let digits = &statement.text(at)[1..];
+        let number = if digits.is_empty() {
+            bare += 1;
+            if highest + 1 != bare {
+                return Err(
+                    "a bare ? after a numbered one, which SQLite and sqlx number apart".to_owned(),
+                );
+            }
+            bare
+        } else {
+            let number = digits.parse().ok().filter(|&number| number > 0);
+            number.ok_or_else(|| format!("the placeholder ?{digits}"))?
+        };
+        highest = highest.max(number);
+        statement.replace(at, &format!("${number}"));
+    }
+    Ok(())
+}
+
+/// The operators that mean the same on both, and `||` only where it binds the
+/// same: tighter than arithmetic in SQLite, looser in PostgreSQL.
+fn symbols(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if !statement.is(at, Kind::Symbol) {
+            continue;
+        }
+        match statement.text(at) {
+            "==" => statement.replace(at, "="),
+            "||" => {
+                let left = statement.operand_to(at);
+                let whole = left.start..statement.operand_from(at + 1).end;
+                let parts: Vec<usize> = statement.level(whole.clone()).collect();
+                if parts
+                    .iter()
+                    .any(|&at| ["+", "-", "*"].contains(&statement.text(at)))
+                {
+                    return Err("|| beside arithmetic with no brackets around it".to_owned());
+                }
+                let mut from = whole.start;
+                for end in parts
+                    .into_iter()
+                    .filter(|&at| statement.symbol(at, "||"))
+                    .chain([whole.end])
+                {
+                    refuse_boolean(statement, from..end, "||")?;
+                    refuse_fraction(statement, from..end, "||")?;
+                    from = end + 1;
+                }
+            }
+            // The schema has the operator for a text. On JSON it would be
+            // PostgreSQL's own, which looks for a key named `$.a`.
+            "->" => {
+                let is_json = |at| {
+                    let calls = ["json", "json_object", "json_array"];
+                    calls.iter().any(|call| statement.is_call(at, call))
+                };
+                if statement.operand_to(at).any(is_json) {
+                    return Err("-> on what json(…) makes".to_owned());
+                }
+            }
+            "/" | "%" | "&" | "|" | "~" | "<<" | ">>" | "->>" => {
+                return Err(format!("the operator {}", statement.text(at)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a boolean where it becomes text: `1` in SQLite, `true` in
+/// PostgreSQL.
+fn refuse_boolean(
+    statement: &Statement<'_>,
+    range: Range<usize>,
+    place: &str,
+) -> Result<(), Refusal> {
+    if is_boolean(statement, range) == Some(false) {
+        Ok(())
+    } else {
+        Err(format!("a boolean, or what may be one, in {place}"))
+    }
+}
+
+/// Refuses a fraction where it becomes text: `2.0` in SQLite, `2` in PostgreSQL.
+fn refuse_fraction(
+    statement: &Statement<'_>,
+    mut range: Range<usize>,
+    place: &str,
+) -> Result<(), Refusal> {
+    let is_fraction = |at| {
+        let is_column = |name| names::FRACTIONS.contains(&name);
+        statement.name(at).is_some_and(is_column) || statement.is_call(at, "julianday")
+    };
+    if range.any(is_fraction) {
+        return Err(format!("a fraction in {place}"));
+    }
+    Ok(())
+}
+
+/// The functions whose arguments or result need more than another name.
+fn functions(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if !statement.is(at, Kind::Word)
+            || statement.is_keyword(at)
+            || !statement.symbol(at + 1, "(")
+        {
+            continue;
+        }
+        let name = statement.text(at).to_ascii_lowercase();
+        let arguments = statement.arguments(at);
+        let whole = at..statement.after(at + 1);
+        match name.as_str() {
+            // SQLite's fold ASCII letters only, as PostgreSQL's do under "C".
+            "lower" | "upper" => {
+                if let [text] = arguments.as_slice() {
+                    statement.wrap(text.clone(), "", " COLLATE \"C\"");
+                }
+            }
+            "max" | "min" if arguments.iter().any(|value| is_json_text(statement, value)) => {
+                return Err(format!("{name} of a JSON value"));
+            }
+            "max" | "min" if arguments.len() > 1 => {
+                let function = if name == "max" { "GREATEST" } else { "LEAST" };
+                statement.null_if_any(at, function);
+            }
+            "group_concat" => match arguments.as_slice() {
+                [text] => statement.wrap(text.clone(), "", ", ','"),
+                [_, _] => {}
+                _ => return Err("GROUP_CONCAT with these arguments".to_owned()),
+            },
+            "json_object" | "json_array" => {
+                refuse_as_json(statement, arguments, &name)?;
+                if !is_read_as_json(statement, at) {
+                    // PostgreSQL writes spaces into it.
+                    statement.wrap(whole, "CAST(ferrofin_json(", ") AS TEXT)");
+                }
+            }
+            "json_set" => {
+                refuse_as_json(statement, arguments.into_iter().skip(2).collect(), &name)?;
+            }
+            // Its helper takes text only.
+            "json_group_array" => {
+                if arguments
+                    .iter()
+                    .any(|argument| holds_json(statement, argument))
+                {
+                    return Err("JSON inside json_group_array".to_owned());
+                }
+                refuse_as_json(statement, arguments, &name)?;
+            }
+            "printf" => {
+                for argument in arguments {
+                    refuse_boolean(statement, argument, "printf")?;
+                }
+            }
+            // From the end in SQLite when it is negative.
+            "substr" => {
+                let counted = arguments
+                    .get(1)
+                    .is_some_and(|start| counts_from_the_start(statement, start.clone()));
+                if !counted {
+                    return Err(
+                        "substr from a place that is neither a number above 0 nor length(…) + 1"
+                            .to_owned(),
+                    );
+                }
+                // PostgreSQL's takes a 32-bit length only, and a bind has 64.
+                if let Some(length) = arguments.get(2)
+                    && !statement.is(length.start, Kind::Number)
+                    && !statement.text(length.start).eq_ignore_ascii_case("length")
+                {
+                    statement.wrap(length.clone(), "CAST(", " AS INTEGER)");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether something in `range` is JSON to SQLite.
+fn holds_json(statement: &Statement<'_>, range: &Range<usize>) -> bool {
+    range.clone().any(|at| {
+        statement.text(at).to_ascii_lowercase().starts_with("json") || statement.symbol(at, "->")
+    })
+}
+
+/// Refuses an argument that `function` puts into a document as another value
+/// than SQLite does. SQLite puts JSON in as what it is; of PostgreSQL's helpers
+/// only `json`, `json_object` and `json_array` return it as JSON, and the others
+/// as text.
+fn refuse_as_json(
+    statement: &Statement<'_>,
+    arguments: Vec<Range<usize>>,
+    function: &str,
+) -> Result<(), Refusal> {
+    for argument in arguments {
+        refuse_boolean(statement, argument.clone(), function)?;
+        refuse_fraction(statement, argument.clone(), function)?;
+        let name = statement.text(argument.start).to_ascii_lowercase();
+        let is_json = ["json", "json_object", "json_array"].contains(&name.as_str())
+            && statement.after(argument.start + 1) == argument.end;
+        if !is_json && holds_json(statement, &argument) {
+            return Err(format!(
+                "JSON inside {function}, which would store a number as a string (json(…) keeps it)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the JSON the call at `at` makes is the argument of a function that
+/// takes JSON.
+fn is_read_as_json(statement: &Statement<'_>, at: usize) -> bool {
+    let mut around = at;
+    while let Some(open) = statement.parent(around) {
+        let name = open.checked_sub(1).map_or("", |name| statement.text(name));
+        match name.to_ascii_lowercase().as_str() {
+            "json" | "json_each" | "json_object" | "json_array" => return true,
+            // `json_patch(text, json)`, `json_set(text, path, json)`
+            "json_patch" | "json_set" => {
+                return !statement.arguments(open - 1)[0].contains(&at);
+            }
+            "coalesce" => {}
+            _ if statement.word(open, "CASE") => {}
+            _ => return false,
+        }
+        around = if statement.word(open, "CASE") {
+            open
+        } else {
+            open - 1
+        };
+    }
+    false
+}
+
+/// Whether the second argument of a `substr` is surely above 0.
+fn counts_from_the_start(statement: &Statement<'_>, start: Range<usize>) -> bool {
+    if start.len() == 1 {
+        return statement.is(start.start, Kind::Number)
+            && !statement.text(start.start).starts_with('0');
+    }
+    let length = start.start;
+    let end = statement.after(length + 1);
+    statement.text(length).eq_ignore_ascii_case("length")
+        && statement.symbol(end, "+")
+        && statement.is(end + 1, Kind::Number)
+        && end + 2 == start.end
+        && statement.text(end + 1) != "0"
+}
+
+/// `CAST`: of a boolean to a number, or to text by way of the `0`/`1` it is in
+/// SQLite; of a whole number, or a value out of a JSON document, to `BIGINT`; and
+/// of anything but a fraction to `TEXT`.
+///
+/// The others are refused. SQLite reads the number at the start of a text, where
+/// PostgreSQL fails, and cuts a fraction off, where PostgreSQL rounds it. Its
+/// `INTEGER` holds 64 bits and PostgreSQL's 32, its `REAL` 64 and PostgreSQL's
+/// 32.
+fn casts(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if !statement.word(at, "CAST") {
+            continue;
+        }
+        let end = statement.after(at + 1);
+        let to = statement
+            .level(at + 2..end - 1)
+            .find(|&at| statement.word(at, "AS"))
+            .ok_or("CAST with no type")?;
+        let kind = statement.text(to + 1).to_uppercase();
+        let value = at + 2..to;
+        let boolean = is_boolean(statement, value.clone());
+        let renders = to + 3 == end
+            && match kind.as_str() {
+                "INTEGER" => boolean == Some(true),
+                "BIGINT" => boolean == Some(true) || is_whole(statement, value.clone()),
+                "TEXT" => refuse_fraction(statement, value.clone(), "text").is_ok(),
+                _ => false,
+            };
+        if !renders {
+            return Err(format!("CAST of this to {kind}"));
+        }
+        statement.replace(to + 1, &kind);
+        match boolean {
+            Some(true) if kind != "INTEGER" => statement.wrap(value, "CAST(", " AS INTEGER)"),
+            Some(_) => {}
+            None => return Err("CAST of what may be a boolean".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the expression is surely a whole number, or a value out of a JSON
+/// document, which PostgreSQL has as text and SQLite as the number it is.
+fn is_whole(statement: &Statement<'_>, range: Range<usize>) -> bool {
+    let range = statement.bare(range);
+    let first = range.start;
+    if range.len() == 1 && statement.is(first, Kind::Number) {
+        return statement.text(first).bytes().all(|b| b.is_ascii_digit());
+    }
+    if statement.symbol(first + 1, "(") && statement.after(first + 1) == range.end {
+        let mut arguments = statement.arguments(first).into_iter();
+        return match statement.text(first).to_ascii_lowercase().as_str() {
+            "count" | "length" | "json_extract" => true,
+            "sum" | "max" | "min" | "coalesce" => {
+                arguments.all(|argument| is_whole(statement, argument))
+            }
+            _ => false,
+        };
+    }
+    is_column_of(statement, range.clone(), names::WHOLE_NUMBERS) || is_json_value(statement, &range)
+}
+
+/// Whether the expression is the `value` of a `json_each`.
+fn is_json_value(statement: &Statement<'_>, range: &Range<usize>) -> bool {
+    let column = range.end.saturating_sub(1);
+    if !statement.text(column).eq_ignore_ascii_case("value") {
+        return false;
+    }
+    let is_json_each =
+        |source: &Source<'_>| statement.text(source.at).eq_ignore_ascii_case("json_each");
+    match range.len() {
+        1 => statement.sources_around(column).iter().any(is_json_each),
+        3 => statement
+            .name(range.start)
+            .and_then(|alias| statement.source(alias, column))
+            .is_some_and(|source| is_json_each(&source)),
+        _ => false,
+    }
+}
+
+/// Whether a value out of a JSON document is in the expression as it is, with no
+/// `CAST` around it. PostgreSQL has a text for it, SQLite the number it may be.
+fn is_json_text(statement: &Statement<'_>, range: &Range<usize>) -> bool {
+    let mut at = range.start;
+    while at < range.end {
+        if statement.word(at, "CAST") {
+            at = statement.after(at + 1);
+            continue;
+        }
+        if statement.is_call(at, "json_extract")
+            || statement.symbol(at, "->")
+            || is_json_value(statement, &(at..at + 1))
+        {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Refuses `<` and the like on a value out of a JSON document: as texts, `10`
+/// comes before `9`.
+fn json_ordered(statement: &Statement<'_>, comparison: &Comparison) -> Result<(), Refusal> {
+    let orders = match comparison.operator {
+        Operator::Between => true,
+        Operator::Symbol => ["<", "<=", ">", ">="].contains(&statement.text(comparison.at)),
+        _ => false,
+    };
+    let is_json = |range| is_json_text(statement, range);
+    if orders && (is_json(&comparison.left) || is_json(&comparison.right)) {
+        return Err(format!("{} on a JSON value", statement.text(comparison.at)));
+    }
+    Ok(())
+}
+
+/// Whether the expression is a column with one of `names`.
+fn is_column_of(statement: &Statement<'_>, range: Range<usize>, names: &[&str]) -> bool {
+    let range = statement.bare(range);
+    let column = range.end.saturating_sub(1);
+    (range.len() == 1 || (range.len() == 3 && statement.is_qualified(column)))
+        && statement
+            .name(column)
+            .is_some_and(|name| names.contains(&name))
+}
+
+/// Whether PostgreSQL has a boolean for the expression, where SQLite has `0` or
+/// `1`. `None` when a column's name does not say.
+fn is_boolean(statement: &Statement<'_>, range: Range<usize>) -> Option<bool> {
+    let range = statement.bare(range);
+    let first = range.start;
+    if range.is_empty() {
+        return Some(false);
+    }
+    if statement.word(first, "SELECT") {
+        return match statement.select_list(first).as_slice() {
+            [only] => is_boolean(statement, only.clone()),
+            _ => Some(false),
+        };
+    }
+    let is_condition = |at| {
+        statement.compares(at)
+            || statement.any_word(at, &["AND", "OR", "IS", "LIKE", "IN", "BETWEEN"])
+    };
+    if statement.any_word(first, &["NOT", "EXISTS", "TRUE", "FALSE"])
+        || statement.level(range.clone()).any(is_condition)
+    {
+        return Some(true);
+    }
+    if statement.word(first, "CASE") && statement.after(first) == range.end {
+        return any_boolean(statement, branches(statement, first));
+    }
+    if statement.symbol(first + 1, "(") && statement.after(first + 1) == range.end {
+        let mut arguments = statement.arguments(first);
+        return match statement.text(first).to_ascii_lowercase().as_str() {
+            "json_valid" => Some(true),
+            "coalesce" | "max" | "min" => any_boolean(statement, arguments),
+            "nullif" => {
+                arguments.truncate(1);
+                any_boolean(statement, arguments)
+            }
+            _ => Some(false),
+        };
+    }
+    let column = range.end - 1;
+    let is_column = range.len() == 1 || (range.len() == 3 && statement.is_qualified(column));
+    match statement.name(column) {
+        Some(name) if is_column => names::is_boolean_column(statement.table_of(column), name),
+        _ => Some(false),
+    }
+}
+
+fn any_boolean(statement: &Statement<'_>, ranges: Vec<Range<usize>>) -> Option<bool> {
+    let mut known = Some(false);
+    for range in ranges {
+        match is_boolean(statement, range) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => known = None,
+        }
+    }
+    known
+}
+
+/// What follows each `THEN` and the `ELSE` of the `CASE` at `at`.
+fn branches(statement: &Statement<'_>, at: usize) -> Vec<Range<usize>> {
+    let end = statement.after(at) - 1;
+    let mut found = Vec::new();
+    let mut start = None;
+    for at in statement.level(at + 1..end) {
+        if statement.any_word(at, &["WHEN", "ELSE"]) {
+            found.extend(start.take().map(|start| start..at));
+        }
+        if statement.any_word(at, &["THEN", "ELSE"]) {
+            start = Some(at + 1);
+        }
+    }
+    found.extend(start.map(|start| start..end));
+    found
+}
+
+/// Where a `0` or `1` is the expression's value.
+fn digits(statement: &Statement<'_>, range: Range<usize>) -> Vec<usize> {
+    let range = statement.bare(range);
+    let first = range.start;
+    let inner = if range.is_empty() {
+        Vec::new()
+    } else if range.len() == 1 {
+        let digit =
+            statement.is(first, Kind::Number) && ["0", "1"].contains(&statement.text(first));
+        return if digit { vec![first] } else { Vec::new() };
+    } else if statement.word(first, "SELECT") {
+        let mut list = statement.select_list(first);
+        if list.len() > 1 {
+            list.clear();
+        }
+        list
+    } else if statement.word(first, "CASE") && statement.after(first) == range.end {
+        branches(statement, first)
+    } else if statement.symbol(first + 1, "(")
+        && statement.after(first + 1) == range.end
+        && ["coalesce", "max", "min", "nullif"]
+            .contains(&statement.text(first).to_ascii_lowercase().as_str())
+    {
+        statement.arguments(first)
+    } else {
+        Vec::new()
+    };
+    inner
+        .into_iter()
+        .flat_map(|range| digits(statement, range))
+        .collect()
+}
+
+/// Writes the `0`/`1` that are the expression's value as `FALSE`/`TRUE`.
+fn make_boolean(statement: &mut Statement<'_>, range: Range<usize>) {
+    for at in digits(statement, range) {
+        let value = if statement.text(at) == "0" {
+            "FALSE"
+        } else {
+            "TRUE"
+        };
+        statement.replace(at, value);
+    }
+}
+
+/// [`make_boolean`] on `range` when `beside`, which it is compared with, is a
+/// boolean.
+fn make_boolean_beside(
+    statement: &mut Statement<'_>,
+    beside: Range<usize>,
+    range: Range<usize>,
+) -> Result<(), Refusal> {
+    match is_boolean(statement, beside) {
+        Some(true) => make_boolean(statement, range),
+        None if !digits(statement, range).is_empty() => {
+            return Err("0 or 1 beside what may be a boolean".to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `0`/`1` compared with a boolean, or assigned to one.
+fn booleans_compared(
+    statement: &mut Statement<'_>,
+    comparison: &Comparison,
+) -> Result<(), Refusal> {
+    let Comparison { left, right, .. } = comparison;
+    match comparison.operator {
+        Operator::In => {
+            let list = right.start + 1..right.end - 1;
+            if statement.word(list.start, "SELECT") {
+                return Ok(());
+            }
+            for item in statement.split(list) {
+                make_boolean_beside(statement, left.clone(), item)?;
+            }
+            Ok(())
+        }
+        Operator::Like | Operator::Between | Operator::InTable => Ok(()),
+        Operator::Assign => {
+            if is_boolean(statement, left.clone()) == Some(false) {
+                return refuse_boolean(statement, right.clone(), "a column that is none");
+            }
+            make_boolean_beside(statement, left.clone(), right.clone())
+        }
+        Operator::Symbol | Operator::Is { .. } => {
+            make_boolean_beside(statement, left.clone(), right.clone())?;
+            make_boolean_beside(statement, right.clone(), left.clone())
+        }
+    }
+}
+
+/// `COALESCE` and `CASE` that choose between a boolean and a `0`/`1`.
+fn booleans_chosen(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        let whole = if statement.word(at, "CASE") {
+            at..statement.after(at)
+        } else if statement.text(at).eq_ignore_ascii_case("coalesce")
+            && statement.symbol(at + 1, "(")
+        {
+            at..statement.after(at + 1)
+        } else {
+            continue;
+        };
+        make_boolean_beside(statement, whole.clone(), whole)?;
+    }
+    Ok(())
+}
+
+/// A `0`/`1` that is a whole condition: `WHERE 1`, `AND 0`.
+fn conditions(statement: &mut Statement<'_>, comparisons: &[Comparison]) {
+    let bounds: Vec<usize> = comparisons
+        .iter()
+        .filter(|comparison| comparison.operator == Operator::Between)
+        .map(|comparison| statement.operand_from(comparison.right.start).end)
+        .collect();
+    let compares = |statement: &Statement<'_>, at: usize| {
+        statement.compares(at)
+            || statement.any_word(at, &["IS", "IN", "LIKE", "BETWEEN", "NOT", "ESCAPE"])
+    };
+    for at in 0..statement.len() {
+        let joins = statement.any_word(at, &["AND", "OR"]) && !bounds.contains(&at);
+        let searched = statement.word(at, "WHEN")
+            && statement
+                .parent(at)
+                .is_some_and(|case| statement.word(case + 1, "WHEN"));
+        let starts = statement.any_word(at, &["WHERE", "HAVING", "ON"])
+            || (statement.word(at, "NOT") && !statement.word(at.wrapping_sub(1), "IS"));
+        if joins || searched || starts {
+            let next = statement.operand_from(at + 1);
+            if !compares(statement, next.end) {
+                make_boolean(statement, next);
+            }
+        }
+        if joins {
+            let previous = statement.operand_to(at);
+            let before = previous.start.checked_sub(1);
+            let is_operand = before.is_some_and(|before| {
+                compares(statement, before) || statement.any_word(before, &["AND", "OR"])
+            });
+            if !is_operand {
+                make_boolean(statement, previous);
+            }
+        }
+    }
+}
+
+/// `INSERT`: a `0`/`1` in a boolean column's place, and `OR IGNORE`.
+fn inserts(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if !statement.word(at, "INSERT") {
+            continue;
+        }
+        let mut into = at + 1;
+        if statement.word(into, "OR") {
+            let action = statement.text(at + 2);
+            if !action.eq_ignore_ascii_case("IGNORE") {
+                return Err(format!("INSERT OR {}", action.to_uppercase()));
+            }
+            into = at + 3;
+            statement.drop(at + 1..into);
+        }
+        let table = statement
+            .name(into + 1)
+            .filter(|_| statement.word(into, "INTO"))
+            .ok_or("an INSERT into nothing")?;
+        let open = if statement.word(into + 2, "AS") {
+            into + 4
+        } else {
+            into + 2
+        };
+        if !statement.symbol(open, "(") {
+            return Err("an INSERT with no list of columns".to_owned());
+        }
+        let target = statement.name(open - 1).unwrap_or(table);
+        upserted_columns(statement, at, target);
+        let booleans: Vec<bool> = statement
+            .split(open + 1..statement.after(open) - 1)
+            .into_iter()
+            .map(|column| {
+                statement
+                    .name(column.start)
+                    .is_some_and(|name| names::is_boolean_column(Some(table), name) == Some(true))
+            })
+            .collect();
+        let rows = inserted_rows(statement, statement.after(open));
+        for (value, &boolean) in rows
+            .into_iter()
+            .flat_map(|row| row.into_iter().zip(&booleans))
+        {
+            if boolean {
+                make_boolean(statement, value);
+            } else {
+                refuse_boolean(statement, value, "a column that is none")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The values of each row an `INSERT` adds, whose `VALUES` or `SELECT` comes
+/// after `from`.
+fn inserted_rows(statement: &Statement<'_>, from: usize) -> Vec<Vec<Range<usize>>> {
+    let level: Vec<usize> = statement.level(from..statement.len()).collect();
+    if statement.word(from, "VALUES") {
+        return level
+            .into_iter()
+            .skip(1)
+            .take_while(|&at| statement.symbol(at, "(") || statement.symbol(at, ","))
+            .filter(|&at| statement.symbol(at, "("))
+            .map(|at| statement.split(at + 1..statement.after(at) - 1))
+            .collect();
+    }
+    level
+        .into_iter()
+        .filter(|&at| statement.word(at, "SELECT"))
+        .map(|at| statement.select_list(at))
+        .collect()
+}
+
+/// `ON CONFLICT … DO UPDATE SET n = n + 1`: a column with no table before it is
+/// the stored row's in SQLite, and ambiguous to PostgreSQL. One inside a
+/// subquery is left alone: it may be the subquery's.
+fn upserted_columns(statement: &mut Statement<'_>, insert: usize, target: &str) {
+    let level: Vec<usize> = statement.level(insert..statement.len()).collect();
+    let Some(set) = level.iter().copied().find(|&at| {
+        statement.word(at, "SET")
+            && statement.word(at - 1, "UPDATE")
+            && statement.word(at - 2, "DO")
+    }) else {
+        return;
+    };
+    let end = level
+        .into_iter()
+        .find(|&at| at > set && (statement.word(at, "RETURNING") || statement.closes(at)))
+        .unwrap_or(statement.len());
+    let assigned: Vec<Range<usize>> = statement
+        .assignments()
+        .into_iter()
+        .map(|equals| statement.operand_to(equals))
+        .collect();
+    for at in set + 1..end {
+        let is_column = statement.name(at).is_some()
+            && !statement.is_qualified(at)
+            && !statement.symbol(at + 1, ".")
+            && !statement.symbol(at + 1, "(")
+            && !statement.any_word(at - 1, &["AS", "COLLATE"])
+            && !assigned.iter().any(|left| left.contains(&at));
+        let mut around = statement.parent(at);
+        while around
+            .is_some_and(|open| open > set && !statement.any_word(open + 1, &["SELECT", "WITH"]))
+        {
+            around = around.and_then(|open| statement.parent(open));
+        }
+        if is_column && around.is_none_or(|open| open < set) {
+            statement.wrap(at..at + 1, &format!("\"{target}\"."), "");
+        }
+    }
+}
+
+/// Ends the `INSERT` at `at` with `ON CONFLICT DO NOTHING`, before what it
+/// returns.
+fn conflicts_ignored(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    let Some(at) = (0..statement.len())
+        .find(|&at| statement.word(at, "INSERT") && statement.word(at + 1, "OR"))
+    else {
+        return Ok(());
+    };
+    let mut end = statement.len();
+    for at in statement.level(at..end) {
+        if statement.word(at, "CONFLICT") {
+            return Err("INSERT OR IGNORE with an ON CONFLICT".to_owned());
+        }
+        if statement.word(at, "RETURNING") {
+            end = at;
+            break;
+        }
+    }
+    statement.wrap(at..end, "", " ON CONFLICT DO NOTHING");
+    Ok(())
+}
+
+/// `UPDATE OR …` has no rule.
+fn updates(statement: &Statement<'_>) -> Result<(), Refusal> {
+    match (0..statement.len())
+        .find(|&at| statement.word(at, "UPDATE") && statement.word(at + 1, "OR"))
+    {
+        Some(at) => Err(format!(
+            "UPDATE OR {}",
+            statement.text(at + 2).to_uppercase()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `a IS b` is `a IS NOT DISTINCT FROM b`, unless `b` is `NULL` or a truth
+/// value, which PostgreSQL's `IS` takes too.
+///
+/// PostgreSQL 17 reads no index for it, so an `IS` that SQLite looks a row up by
+/// has to be written another way in the source.
+fn null_safe(statement: &mut Statement<'_>, comparison: &Comparison, not: bool) {
+    let value = comparison.right.clone();
+    if statement.word(value.end, "DISTINCT") {
+        return;
+    }
+    let truth = value.len() == 1
+        && (statement.any_word(value.start, &["NULL", "TRUE", "FALSE"])
+            || statement.is_replaced_by(value.start, &["TRUE", "FALSE"]));
+    if truth {
+        return;
+    }
+    if not {
+        statement.replace(comparison.at + 1, "DISTINCT FROM");
+    } else {
+        statement.replace(comparison.at, "IS NOT DISTINCT FROM");
+    }
+}
+
+/// `a IN ()` is false in SQLite, and `a NOT IN ()` true, for a NULL too. That is
+/// what PostgreSQL makes of an array that holds nothing.
+fn empty_list(statement: &mut Statement<'_>, comparison: &Comparison) {
+    if comparison.right.len() > 2 {
+        return;
+    }
+    if comparison.left.end < comparison.at {
+        statement.replace(comparison.at - 1, "<>");
+        statement.replace(comparison.at, "ALL");
+    } else {
+        statement.replace(comparison.at, "= ANY");
+    }
+    statement.replace(comparison.right.start, "('{}'");
+}
+
+/// `LIKE` ignores the case of ASCII letters in SQLite and knows no escape:
+/// `ILIKE` under `"C"`, which folds no others, and with none.
+fn like(statement: &mut Statement<'_>, comparison: &Comparison) {
+    let at = comparison.at;
+    if comparison.left.end < at {
+        statement.replace(at - 1, "COLLATE \"C\" NOT");
+        statement.replace(at, "ILIKE");
+    } else {
+        statement.replace(at, "COLLATE \"C\" ILIKE");
+    }
+    if !statement.word(comparison.right.end, "ESCAPE") {
+        statement.wrap(comparison.right.clone(), "", " ESCAPE ''");
+    }
+}
+
+/// `rowid`, of the tables that number their rows.
+fn row_numbers(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if !is_rowid(statement, at) {
+            continue;
+        }
+        let tables: Vec<Option<&str>> = if statement.is_qualified(at) {
+            vec![statement.table_of(at)]
+        } else {
+            let sources = statement.sources_around(at);
+            sources.iter().map(|source| source.table).collect()
+        };
+        if tables.is_empty()
+            || !tables
+                .iter()
+                .all(|table| table.is_some_and(names::is_sequenced))
+        {
+            return Err("the rowid of a table that has no \"FerrofinSeq\"".to_owned());
+        }
+        statement.replace(at, "\"FerrofinSeq\"");
+    }
+    Ok(())
+}
+
+fn is_rowid(statement: &Statement<'_>, at: usize) -> bool {
+    statement.is(at, Kind::Word) && statement.text(at).eq_ignore_ascii_case("rowid")
+}
+
+/// Compares `range` without regard to the case of ASCII letters, as SQLite's
+/// `NOCASE` does.
+fn fold(statement: &mut Statement<'_>, range: Range<usize>) {
+    statement.wrap(range, "lower(", " COLLATE \"C\")");
+}
+
+/// `range` without the `COLLATE NOCASE` at its end, which it drops.
+fn without_no_case(
+    statement: &mut Statement<'_>,
+    range: Range<usize>,
+    folded: &mut Vec<usize>,
+) -> Option<Range<usize>> {
+    let collate = range.end.checked_sub(2).filter(|&at| {
+        at > range.start
+            && statement.word(at, "COLLATE")
+            && statement.text(at + 1).eq_ignore_ascii_case("NOCASE")
+    })?;
+    statement.drop(collate..range.end);
+    folded.push(collate);
+    Some(range.start..collate)
+}
+
+/// `x COLLATE NOCASE = y` compares both sides without regard to case, whichever
+/// side names it, so both are folded.
+fn no_case_compared(
+    statement: &mut Statement<'_>,
+    comparison: &Comparison,
+    folded: &mut Vec<usize>,
+) -> Result<(), Refusal> {
+    let left = without_no_case(statement, comparison.left.clone(), folded);
+    if comparison.operator == Operator::In {
+        // Only the left side's collation counts.
+        let Some(left) = left else { return Ok(()) };
+        fold(statement, left);
+        let list = comparison.right.start + 1..comparison.right.end - 1;
+        let items = if statement.word(list.start, "SELECT") {
+            statement
+                .level(list)
+                .filter(|&at| statement.word(at, "SELECT"))
+                .flat_map(|at| statement.select_list(at))
+                .collect()
+        } else {
+            statement.split(list)
+        };
+        for item in items {
+            fold(statement, item);
+        }
+        return Ok(());
+    }
+    let right = without_no_case(statement, comparison.right.clone(), folded);
+    if left.is_none() && right.is_none() {
+        return Ok(());
+    }
+    if comparison.operator != Operator::Symbol {
+        return Err("COLLATE NOCASE with IS, LIKE, BETWEEN, SET or IN a table".to_owned());
+    }
+    fold(statement, left.unwrap_or_else(|| comparison.left.clone()));
+    fold(statement, right.unwrap_or_else(|| comparison.right.clone()));
+    Ok(())
+}
+
+/// `COUNT(DISTINCT x COLLATE NOCASE)`.
+fn no_case_counted(statement: &mut Statement<'_>, folded: &mut Vec<usize>) {
+    for at in 0..statement.len() {
+        if statement.text(at).eq_ignore_ascii_case("count")
+            && statement.symbol(at + 1, "(")
+            && statement.word(at + 2, "DISTINCT")
+        {
+            let value = at + 3..statement.after(at + 1) - 1;
+            if let Some(value) = without_no_case(statement, value, folded) {
+                fold(statement, value);
+            }
+        }
+    }
+}
+
+/// `ORDER BY`: a NULL is the lowest value in SQLite and the highest in
+/// PostgreSQL. An item query that can tie ends with the order its rows were
+/// inserted in, which SQLite's `rowid` gives.
+fn sort_keys(statement: &mut Statement<'_>, folded: &mut Vec<usize>) -> Result<(), Refusal> {
+    const AFTER: [&str; 5] = ["LIMIT", "OFFSET", "UNION", "ON", "RETURNING"];
+    for order in 0..statement.len() {
+        if !statement.word(order, "ORDER") {
+            continue;
+        }
+        let end = statement
+            .level(order + 2..statement.len())
+            .find(|&at| statement.closes(at) || statement.any_word(at, &AFTER))
+            .unwrap_or(statement.len());
+        let keys = statement.split(order + 2..end);
+        let tie = tie_break(statement, order, &keys);
+        for key in &keys {
+            let find = |word| {
+                statement
+                    .level(key.clone())
+                    .find(|&at| statement.word(at, word))
+            };
+            let (descending, nulls) = (find("DESC"), find("NULLS"));
+            let value = key.start
+                ..descending
+                    .or_else(|| find("ASC"))
+                    .or(nulls)
+                    .unwrap_or(key.end);
+            if is_json_text(statement, &value) {
+                return Err("a JSON value as a sort key".to_owned());
+            }
+            let pinned = statement.symbol(value.start, "+");
+            if let Some(value) = without_no_case(statement, value.clone(), folded) {
+                refuse_alias(statement, order, value.clone())?;
+                fold(statement, value);
+            } else if pinned {
+                refuse_alias(statement, order, value)?;
+            }
+            if nulls.is_none() {
+                let place = if descending.is_some() {
+                    " NULLS LAST"
+                } else {
+                    " NULLS FIRST"
+                };
+                statement.wrap(key.clone(), "", place);
+            }
+        }
+        if let (Some(tie), Some(last)) = (tie, keys.last()) {
+            statement.wrap(last.clone(), "", &tie);
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the sort key `+name` or `name COLLATE NOCASE` when the select list has
+/// something else as `name`. Of the two that name then has, a column's and the
+/// result's, the text without the `+`, or with the function around it, would mean
+/// the other one.
+fn refuse_alias(statement: &Statement<'_>, order: usize, key: Range<usize>) -> Result<(), Refusal> {
+    let key = statement.bare(key);
+    let Some(name) = statement.name(key.start).filter(|_| key.len() == 1) else {
+        return Ok(());
+    };
+    let start = statement.parent(order).map_or(0, |open| open + 1);
+    let renamed = statement.level(start..order).any(|at| {
+        statement.word(at, "AS")
+            && statement.name(at + 1) == Some(name)
+            && statement.name(at - 1) != Some(name)
+    });
+    if renamed {
+        return Err(format!("the sort key {name}, a name the select list gives"));
+    }
+    Ok(())
+}
+
+/// The last sort key an item query needs: rows that tie on every key come back
+/// in any order from PostgreSQL, another one for the next page.
+fn tie_break(statement: &Statement<'_>, order: usize, keys: &[Range<usize>]) -> Option<String> {
+    let scope = statement.parent(order);
+    let start = scope.map_or(0, |open| open + 1);
+    let before: Vec<usize> = statement.level(start..order).collect();
+    let select = *before.iter().rfind(|&&at| statement.word(at, "SELECT"))?;
+    // One row per group, or rows that are no item's.
+    if before
+        .iter()
+        .any(|&at| statement.any_word(at, &["UNION", "GROUP"]))
+        || statement.word(select + 1, "DISTINCT")
+        || aggregates(statement, select, scope)
+    {
+        return None;
+    }
+    let source = statement
+        .sources_around(order)
+        .into_iter()
+        .find(|source| source.parent == scope && carries_items(statement, *source, 0))?;
+    let alias = source.alias?;
+    let unique = keys.iter().any(|key| {
+        let key = statement.bare(key.clone());
+        let last = key.start + usize::from(statement.symbol(key.start + 1, ".")) * 2;
+        let of_source = last == key.start
+            || statement
+                .name(key.start)
+                .is_some_and(|name| name.eq_ignore_ascii_case(alias));
+        let plain = last + 1 == key.end || statement.any_word(last + 1, &["ASC", "DESC"]);
+        plain && of_source && (statement.name(last) == Some("Id") || is_rowid(statement, last))
+    });
+    (!unique).then(|| format!(", \"{alias}\".\"FerrofinSeq\""))
+}
+
+/// Whether the select list of the query makes one row of many.
+fn aggregates(statement: &Statement<'_>, select: usize, scope: Option<usize>) -> bool {
+    const AGGREGATES: [&str; 6] = [
+        "count",
+        "sum",
+        "max",
+        "min",
+        "group_concat",
+        "json_group_array",
+    ];
+    statement.select_list(select).into_iter().any(|item| {
+        item.into_iter().any(|at| {
+            let mut around = statement.parent(at);
+            while around != scope {
+                let Some(open) = around else { break };
+                if statement.any_word(open + 1, &["SELECT", "WITH"]) {
+                    return false;
+                }
+                around = statement.parent(open);
+            }
+            statement.symbol(at + 1, "(")
+                && AGGREGATES
+                    .iter()
+                    .any(|name| statement.text(at).eq_ignore_ascii_case(name))
+                && statement.arguments(at).len() < 2
+                && !statement.word(statement.after(at + 1), "OVER")
+        })
+    })
+}
+
+/// Whether the source's rows are items, with every column of `BaseItems`.
+fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) -> bool {
+    if source.table == Some("BaseItems") {
+        return true;
+    }
+    let query = match source.table {
+        None => statement.symbol(source.at, "(").then_some(source.at),
+        Some(name) => (0..source.at).find_map(|at| {
+            let defines = statement.name(at) == Some(name) && statement.word(at + 1, "AS");
+            defines
+                .then(|| (at + 2..at + 5).find(|&at| statement.symbol(at, "(")))
+                .flatten()
+        }),
+    };
+    let Some(open) = query.filter(|_| depth < 4) else {
+        return false;
+    };
+    let Some(select) = statement
+        .level(open + 1..statement.after(open) - 1)
+        .find(|&at| statement.word(at, "SELECT"))
+    else {
+        return false;
+    };
+    statement.select_list(select).into_iter().any(|item| {
+        item.len() == 3
+            && statement.symbol(item.end - 1, "*")
+            && statement
+                .name(item.start)
+                .and_then(|alias| {
+                    statement
+                        .sources_around(item.start)
+                        .into_iter()
+                        .find(|source| source.alias == Some(alias))
+                })
+                .is_some_and(|source| carries_items(statement, source, depth + 1))
+    })
+}
+
+/// What only steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`,
+/// and the `CROSS` of a join that has an `ON`, which PostgreSQL takes none with.
+fn planner_pins(statement: &mut Statement<'_>) {
+    for at in 0..statement.len() {
+        if statement.symbol(at, "+") && is_unary(statement, at) {
+            statement.drop(at..at + 1);
+        } else if statement.word(at, "INDEXED") {
+            if statement.word(at + 1, "BY") {
+                statement.drop(at..at + 3);
+            } else {
+                statement.drop(at - 1..at + 1);
+            }
+        } else if statement.word(at, "CROSS") && joins_on(statement, at + 1) {
+            statement.drop(at..at + 1);
+        }
+    }
+}
+
+/// Whether the sign at `at` has nothing on its left.
+fn is_unary(statement: &Statement<'_>, at: usize) -> bool {
+    let Some(previous) = at.checked_sub(1) else {
+        return true;
+    };
+    if statement.closes(previous) {
+        return false;
+    }
+    match statement.token(previous).map(|token| token.kind) {
+        Some(Kind::Symbol) => true,
+        Some(Kind::Word) => {
+            statement.is_keyword(previous)
+                && !statement.any_word(previous, &["NULL", "TRUE", "FALSE"])
+        }
+        _ => false,
+    }
+}
+
+/// Whether the `JOIN` at `join` has an `ON`.
+fn joins_on(statement: &Statement<'_>, join: usize) -> bool {
+    const AFTER: [&str; 11] = [
+        "JOIN", "CROSS", "LEFT", "INNER", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION",
+        "SET",
+    ];
+    statement
+        .level(join + 1..statement.len())
+        .take_while(|&at| {
+            !statement.closes(at) && !statement.symbol(at, ",") && !statement.any_word(at, &AFTER)
+        })
+        .any(|at| statement.word(at, "ON") && !statement.word(at + 1, "CONFLICT"))
+}
+
+/// A negative `LIMIT` is no limit in SQLite and an error in PostgreSQL.
+fn no_limit(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+    for at in 0..statement.len() {
+        if statement.word(at, "LIMIT") && statement.symbol(at + 1, "-") {
+            if !statement.is(at + 2, Kind::Number) {
+                return Err("LIMIT of a negated expression".to_owned());
+            }
+            statement.drop(at..at + 3);
+        }
+    }
+    Ok(())
+}

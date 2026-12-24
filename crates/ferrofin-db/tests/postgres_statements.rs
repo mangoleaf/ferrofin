@@ -8,6 +8,21 @@ use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use ferrofin_db::{Database, DbError, sql};
 use futures_util::TryStreamExt as _;
 
+/// The statements here are written in PostgreSQL's own spelling.
+fn query<'q>(text: &'static str) -> sql::Query<'q> {
+    sql::query("").on_postgres(text)
+}
+
+/// As [`query`].
+fn query_as<'q, T>(text: &'static str) -> sql::QueryAs<'q, T> {
+    sql::query_as("").on_postgres(text)
+}
+
+/// As [`query`].
+fn query_scalar<'q, T>(text: &'static str) -> sql::QueryScalar<'q, T> {
+    sql::query_scalar("").on_postgres(text)
+}
+
 /// Two servers on one new database, which `schema` has set up.
 async fn two_servers(
     schema: &'static [&'static str],
@@ -23,7 +38,7 @@ async fn two_servers(
 
 /// Runs one bare statement on the writer.
 async fn run(db: &Database, statement: &'static str) -> u64 {
-    sql::query(statement)
+    query(statement)
         .execute(db.writer())
         .await
         .unwrap_or_else(|error| panic!("{statement}: {error}"))
@@ -31,7 +46,7 @@ async fn run(db: &Database, statement: &'static str) -> u64 {
 }
 
 async fn number(db: &Database, query: &'static str) -> i64 {
-    sql::query_scalar::<i64>(query)
+    query_scalar::<i64>(query)
         .fetch_one(db.pool())
         .await
         .expect(query)
@@ -69,11 +84,11 @@ async fn no_update_is_lost_between_two_servers() {
     let count = async |db: Database| {
         for _ in 0..EACH {
             let mut tx = db.writer().begin_write().await.expect("begin");
-            let n: i64 = sql::query_scalar("SELECT n FROM counter")
+            let n: i64 = query_scalar("SELECT n FROM counter")
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read");
-            sql::query("UPDATE counter SET n = $1")
+            query("UPDATE counter SET n = $1")
                 .bind(n + 1)
                 .execute(&mut *tx)
                 .await
@@ -93,13 +108,13 @@ async fn a_bare_write_waits_for_another_servers_transaction() {
         return;
     };
     let mut tx = one.writer().begin_write().await.expect("begin");
-    let n: i64 = sql::query_scalar("SELECT n FROM counter")
+    let n: i64 = query_scalar("SELECT n FROM counter")
         .fetch_one(&mut *tx)
         .await
         .expect("read");
     let bare = tokio::spawn(async move { run(&other, "UPDATE counter SET n = n + 5").await });
     let waited = waits_for_the_lock(&one).await;
-    sql::query("UPDATE counter SET n = $1")
+    query("UPDATE counter SET n = $1")
         .bind(n + 1)
         .execute(&mut *tx)
         .await
@@ -115,7 +130,7 @@ async fn a_bare_write_waits_for_another_servers_transaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whatever_writes_on_the_writer_waits() {
     async fn add_one(conn: &mut sql::Conn<'_>) {
-        sql::query("UPDATE counter SET n = n + 1")
+        query("UPDATE counter SET n = n + 1")
             .execute(conn)
             .await
             .expect("write");
@@ -163,7 +178,7 @@ async fn a_bare_delete_sees_what_another_server_was_writing() {
         return;
     };
     let mut tx = one.writer().begin_write().await.expect("begin");
-    sql::query("INSERT INTO children VALUES (1)")
+    query("INSERT INTO children VALUES (1)")
         .execute(&mut *tx)
         .await
         .expect("write");
@@ -195,7 +210,7 @@ async fn an_abandoned_transaction_gives_the_lock_back() {
     };
     for (statement, fails) in [("SELECT 1", false), ("SELECT 1 / 0", true)] {
         let mut tx = write(&one).await;
-        let ran = sql::query(statement).execute(&mut *tx).await;
+        let ran = query(statement).execute(&mut *tx).await;
         assert_eq!(ran.is_err(), fails);
         drop(tx);
         write(&other).await.commit().await.expect("commit");
@@ -223,17 +238,12 @@ async fn a_read_transaction_sees_one_state() {
     for mut tx in [on_conn, on_pool] {
         let mut seen = Vec::new();
         for _ in 0..2 {
-            let n: i64 = sql::query_scalar(READ)
-                .fetch_one(&mut *tx)
-                .await
-                .expect("read");
+            let n: i64 = query_scalar(READ).fetch_one(&mut *tx).await.expect("read");
             seen.push(n);
             run(&other, "UPDATE counter SET n = n + 1").await;
         }
         assert_eq!(seen[0], seen[1]);
-        let write = sql::query("UPDATE counter SET n = 0")
-            .execute(&mut *tx)
-            .await;
+        let write = query("UPDATE counter SET n = 0").execute(&mut *tx).await;
         assert!(write.is_err(), "it holds no lock");
     }
     assert_eq!(number(&one, READ).await, 4);
@@ -241,7 +251,7 @@ async fn a_read_transaction_sees_one_state() {
 
 /// The session of `pool`'s only connection, once that is back in the pool.
 async fn session(pool: &sql::Pool) -> i32 {
-    let pid = sql::query_scalar("SELECT pg_backend_pid()")
+    let pid = query_scalar("SELECT pg_backend_pid()")
         .fetch_one(pool)
         .await
         .expect("read");
@@ -258,7 +268,7 @@ async fn session(pool: &sql::Pool) -> i32 {
 
 /// Ends the session `pid`, as a restart of the database server does.
 async fn terminate(db: &Database, pid: i32) {
-    let ended: bool = sql::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+    let ended: bool = query_scalar("SELECT pg_terminate_backend($1, 5000)")
         .bind(pid)
         .fetch_one(db.pool())
         .await
@@ -290,12 +300,12 @@ async fn a_writer_that_died_in_use_fails_one_write() {
     };
     let add = "UPDATE counter SET n = n + 1";
     let mut tx = one.writer().begin_write().await.expect("begin");
-    let pid: i32 = sql::query_scalar("SELECT pg_backend_pid()")
+    let pid: i32 = query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *tx)
         .await
         .expect("read");
     terminate(&other, pid).await;
-    let failed = sql::query(add).execute(&mut *tx).await;
+    let failed = query(add).execute(&mut *tx).await;
     failed.expect_err("the session is gone");
     drop(tx);
     assert_eq!(run(&one, add).await, 1);
@@ -303,7 +313,7 @@ async fn a_writer_that_died_in_use_fails_one_write() {
     // connection is pinged first.
     let idle_at_most = Instant::now();
     terminate(&other, session(one.writer()).await).await;
-    let failed = sql::query(add).execute(one.writer()).await;
+    let failed = query(add).execute(one.writer()).await;
     assert!(failed.is_err() || idle_at_most.elapsed() >= Duration::from_secs(1));
     assert_eq!(run(&one, add).await, 1);
 }
@@ -317,15 +327,12 @@ async fn reads_do_not_wait_for_the_write_lock() {
     let tx = one.writer().begin_write().await.expect("begin");
     let read = async {
         let sql = "\n  select n FROM counter";
-        let on_pool: i64 = sql::query_scalar(sql)
+        let on_pool: i64 = query_scalar(sql)
             .fetch_one(other.writer())
             .await
             .expect("read");
         let mut conn = other.writer().acquire().await.expect("connection");
-        let on_conn: Vec<i64> = sql::query_scalar(sql)
-            .fetch_all(&mut conn)
-            .await
-            .expect("read");
+        let on_conn: Vec<i64> = query_scalar(sql).fetch_all(&mut conn).await.expect("read");
         (on_pool, on_conn)
     };
     let read = tokio::time::timeout(Duration::from_secs(5), read).await;
@@ -347,28 +354,28 @@ async fn a_commit_after_an_ignored_error_is_an_error() {
         "INSERT INTO counter VALUES (NULL)",
     ] {
         let mut tx = db.writer().begin_write().await.expect("begin");
-        sql::query("UPDATE counter SET n = 7")
+        query("UPDATE counter SET n = 7")
             .execute(&mut *tx)
             .await
             .expect("write");
-        assert!(sql::query(fails).execute(&mut *tx).await.is_err());
+        assert!(query(fails).execute(&mut *tx).await.is_err());
         let error = tx.commit().await.expect_err("nothing was kept");
         assert!(error.to_string().contains("nothing of it was kept"));
         assert_eq!(number(&db, "SELECT n FROM counter").await, 0, "{fails}");
     }
     // As rows are read, too.
     let mut tx = db.writer().begin_write().await.expect("begin");
-    let read: Result<Vec<sql::Row>, _> = sql::query("SELECT n / 0 FROM counter")
+    let read: Result<Vec<sql::Row>, _> = query("SELECT n / 0 FROM counter")
         .fetch(&mut *tx)
         .try_collect()
         .await;
     assert!(read.is_err());
-    let one = sql::query("SELECT 1").fetch_optional(&mut *tx).await;
+    let one = query("SELECT 1").fetch_optional(&mut *tx).await;
     assert!(one.is_err(), "the transaction is over");
     assert!(tx.commit().await.is_err());
     // An error of this side's making is none of the server's.
     let mut tx = db.writer().begin_write().await.expect("begin");
-    let none = sql::query("SELECT n FROM counter WHERE n < 0")
+    let none = query("SELECT n FROM counter WHERE n < 0")
         .fetch_one(&mut *tx)
         .await;
     assert!(matches!(none, Err(sqlx::Error::RowNotFound)));
@@ -383,13 +390,13 @@ async fn a_failure_undone_with_its_savepoint_does_not_count() {
         return;
     };
     let mut tx = db.writer().begin_write().await.expect("begin");
-    sql::query("UPDATE counter SET n = 7")
+    query("UPDATE counter SET n = 7")
         .execute(&mut *tx)
         .await
         .expect("write");
     for commits in [false, true] {
         let mut savepoint = tx.begin().await.expect("savepoint");
-        let failed = sql::query("INSERT INTO counter VALUES (NULL)")
+        let failed = query("INSERT INTO counter VALUES (NULL)")
             .execute(&mut *savepoint)
             .await;
         assert!(failed.is_err());
@@ -400,7 +407,7 @@ async fn a_failure_undone_with_its_savepoint_does_not_count() {
         }
     }
     let mut savepoint = tx.begin().await.expect("savepoint");
-    sql::query("UPDATE counter SET n = n + 1")
+    query("UPDATE counter SET n = n + 1")
         .execute(&mut *savepoint)
         .await
         .expect("write");
@@ -409,7 +416,7 @@ async fn a_failure_undone_with_its_savepoint_does_not_count() {
     assert_eq!(number(&db, "SELECT n FROM counter").await, 8);
     // No savepoint can begin in a transaction that is over.
     let mut tx = db.writer().begin_write().await.expect("begin");
-    assert!(sql::query("SELECT 1 / 0").execute(&mut *tx).await.is_err());
+    assert!(query("SELECT 1 / 0").execute(&mut *tx).await.is_err());
     assert!(tx.begin().await.is_err());
     assert!(tx.commit().await.is_err());
 }
@@ -438,7 +445,7 @@ async fn values_round_trip() {
     };
     let values: Values = (true, 7, 1 << 40, 0.5, "é".to_owned(), vec![0, 255]);
     let insert = || {
-        sql::query_as::<Values>(INSERT)
+        query_as::<Values>(INSERT)
             .bind(true)
             .bind(7)
             .bind(1_i64 << 40)
@@ -461,7 +468,7 @@ async fn values_round_trip() {
         .expect("stream");
     assert_eq!(streamed, std::slice::from_ref(&values));
     drop(conn);
-    let nulls: Nulls = sql::query_as(INSERT)
+    let nulls: Nulls = query_as(INSERT)
         .bind(None::<bool>)
         .bind(None::<i32>)
         .bind(None::<i64>)
@@ -472,7 +479,7 @@ async fn values_round_trip() {
         .await
         .expect("nulls");
     assert_eq!(nulls, (None, None, None, None, None, None));
-    let nan: Option<f64> = sql::query_scalar("SELECT $1")
+    let nan: Option<f64> = query_scalar("SELECT $1")
         .bind(f64::NAN)
         .fetch_one(db.pool())
         .await
@@ -482,16 +489,16 @@ async fn values_round_trip() {
 
     // The reader pool, its connections and its transactions.
     let mut tx = db.pool().begin().await.expect("begin");
-    let in_tx: Vec<Values> = sql::query_as(READ).fetch_all(&mut *tx).await.expect("tx");
+    let in_tx: Vec<Values> = query_as(READ).fetch_all(&mut *tx).await.expect("tx");
     tx.rollback().await.expect("rollback");
     let mut conn = db.pool().acquire().await.expect("connection");
-    let on_conn: Vec<Values> = sql::query_as(READ)
+    let on_conn: Vec<Values> = query_as(READ)
         .fetch_all(&mut conn)
         .await
         .expect("connection");
     assert!(conn.cached_statements_size() > 0);
     let mut tx = conn.begin().await.expect("begin");
-    let row = sql::query(READ).fetch_one(&mut *tx).await.expect("row");
+    let row = query(READ).fetch_one(&mut *tx).await.expect("row");
     tx.commit().await.expect("commit");
     assert_eq!((in_tx, on_conn), (vec![values.clone(); 4], vec![values; 4]));
     assert_eq!(row.get::<i64, _>("c"), 1 << 40);
@@ -506,12 +513,12 @@ async fn a_nul_character_is_left_out_of_text() {
     let Some((_database, db, _)) = two_servers(&["CREATE TABLE names (name TEXT)"]).await else {
         return;
     };
-    sql::query("INSERT INTO names VALUES ($1)")
+    query("INSERT INTO names VALUES ($1)")
         .bind("Channel\0 5\0")
         .execute(db.writer())
         .await
         .expect("stored");
-    let found: String = sql::query_scalar("SELECT name FROM names WHERE name = $1")
+    let found: String = query_scalar("SELECT name FROM names WHERE name = $1")
         .bind("Channel\0 5\0".to_owned())
         .fetch_one(db.pool())
         .await
@@ -552,4 +559,92 @@ async fn the_handle_answers_on_postgresql() {
 
     db.close().await;
     assert!(db.is_closed() && db.writer().is_closed());
+}
+
+/// A statement with a text of its own for PostgreSQL runs that one there, whichever
+/// way it is made, and the writer takes it for the write it is.
+#[tokio::test]
+async fn a_text_written_for_postgres_runs_in_place_of_the_other() {
+    const SQLITE: &str = "PRAGMA nothing";
+    const ADD: &str = "UPDATE counter SET n = n + $1 RETURNING n";
+    let Some((_database, db, _other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let added = sql::query(SQLITE).on_postgres(ADD).bind(1_i64);
+    let added = added.execute(db.writer()).await.expect("add");
+    assert_eq!(added.rows_affected(), 1);
+    let read = sql::query_as::<(i64,)>(SQLITE).on_postgres(ADD).bind(2_i64);
+    assert_eq!(read.fetch_one(db.writer()).await.expect("a row"), (3,));
+    let read = sql::query_scalar::<i64>(SQLITE)
+        .on_postgres(ADD)
+        .bind(4_i64);
+    assert_eq!(read.fetch_all(db.writer()).await.expect("rows"), [7]);
+}
+
+/// A statement in SQLite's spelling runs as PostgreSQL's text, whatever it runs on
+/// and however it is read, and one that is built too.
+#[tokio::test]
+async fn a_statement_written_for_sqlite_runs() {
+    const INSERT: &str = "INSERT OR IGNORE INTO names (name) VALUES (?1), (?2), (?1)";
+    const FIND: &str = "SELECT name FROM names WHERE name = ?1 COLLATE NOCASE AND ?2 IS NOT ?3";
+    let names = &["CREATE TABLE names (name TEXT COLLATE \"C\" PRIMARY KEY)"];
+    let Some((_database, db, _other)) = two_servers(names).await else {
+        return;
+    };
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    let insert = sql::query(INSERT).bind("Ab").bind("c%");
+    let added = insert.execute(&mut *tx).await.expect("insert");
+    assert_eq!(added.rows_affected(), 2);
+    tx.commit().await.expect("commit");
+
+    let find = || {
+        sql::query_scalar::<String>(FIND)
+            .bind("aB")
+            .bind(1_i64)
+            .bind(None::<i64>)
+    };
+    assert_eq!(find().fetch_one(db.pool()).await.expect("a name"), "Ab");
+    let found = find().fetch_all(db.pool()).await.expect("the names");
+    assert_eq!(found, ["Ab"]);
+
+    let mut built = sql::QueryBuilder::new("SELECT name FROM names WHERE name IN (");
+    let mut list = built.separated(", ");
+    for name in ["Ab", "c%", "d"] {
+        list.push_bind(name);
+    }
+    built
+        .push(") AND name LIKE ")
+        .push_bind("C%")
+        .push(" LIMIT -1");
+    let found: Vec<String> = built
+        .build_query_scalar()
+        .fetch_all(db.pool())
+        .await
+        .expect("the names");
+    assert_eq!(found, ["c%"]);
+}
+
+/// A statement no rule renders fails with the reason and sends nothing: the
+/// transaction it is in goes on.
+#[tokio::test]
+async fn a_statement_that_does_not_render_fails_alone() {
+    const UNKNOWN: &str = "UPDATE counter SET n = nothing_known(n)";
+    let Some((_database, db, _other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let mut tx = db.writer().begin_write().await.expect("begin");
+    let executed = sql::query(UNKNOWN).execute(&mut *tx).await.map(|_| ());
+    let read = sql::query(UNKNOWN)
+        .fetch_optional(&mut *tx)
+        .await
+        .map(|_| ());
+    let streamed = sql::query(UNKNOWN).fetch_all(&mut *tx).await.map(|_| ());
+    for failed in [executed, read, streamed] {
+        let error = failed.expect_err("no rule").to_string();
+        assert!(error.contains("the function nothing_known"), "{error}");
+    }
+    let added = sql::query("UPDATE counter SET n = n + 1");
+    added.execute(&mut *tx).await.expect("the next one");
+    tx.commit().await.expect("commit");
+    assert_eq!(number(&db, "SELECT n FROM counter").await, 1);
 }

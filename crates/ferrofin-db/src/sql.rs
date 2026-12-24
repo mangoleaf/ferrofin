@@ -4,7 +4,7 @@
 //! [`query`], [`query_as`] and [`query_scalar`] have sqlx's names and call
 //! shape, so a call site moves from `sqlx::query(…)` to `sql::query(…)` and
 //! keeps its SQL text, which is SQLite's and which SQLite executes unchanged. On
-//! PostgreSQL it runs as written too, so only what both accept runs there yet.
+//! PostgreSQL [`render()`]'s text of it runs, or an error names what no rule knows.
 //! Four things differ from sqlx:
 //!
 //! - [`query_as`] and [`query_scalar`] take one type argument, the result
@@ -43,9 +43,12 @@ pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
 mod postgres;
 mod query_builder;
+mod render;
+mod rendered;
 
 pub use postgres::On;
 pub use query_builder::{QueryBuilder, Separated};
+pub use render::{RenderError, render};
 
 /// A database a statement can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,6 +600,8 @@ impl QueryResult {
 #[must_use = "a statement does nothing until it is executed or fetched"]
 pub struct Query<'q> {
     sql: SqlStr,
+    /// PostgreSQL's text, for a statement that has its own there.
+    on_postgres: Option<&'static str>,
     binds: Binds<'q>,
 }
 
@@ -621,6 +626,7 @@ pub struct QueryScalar<'q, T> {
 pub fn query<'q>(sql: impl SqlSafeStr) -> Query<'q> {
     Query {
         sql: sql.into_sql_str(),
+        on_postgres: None,
         binds: Binds::default(),
     }
 }
@@ -662,6 +668,18 @@ impl<'q> Execute<'q, Sqlite> for Query<'q> {
 }
 
 impl<'q> Query<'q> {
+    /// Runs `sql`, in PostgreSQL's own spelling (`$1`), when the backend is
+    /// PostgreSQL. It takes the same binds and answers with the same columns.
+    ///
+    /// The last resort, for what no rule of [`render()`] can say, such as
+    /// `sqlite_sequence`. `tests/postgres_texts.rs` lists every statement that has
+    /// one, and with a server refuses it where the rendered text would run. One that
+    /// writes must not start with `SELECT`, which runs without the write lock.
+    pub fn on_postgres(mut self, sql: &'static str) -> Self {
+        self.on_postgres = Some(sql);
+        self
+    }
+
     /// Binds the next value.
     pub fn bind(mut self, value: impl Bind<'q>) -> Self {
         self.binds.push(value.into_bind());
@@ -669,9 +687,11 @@ impl<'q> Query<'q> {
     }
 
     /// The statement's text and its binds, for a [`QueryBuilder`] that goes on
-    /// from them ([`QueryBuilder::with_arguments`]).
+    /// from them ([`QueryBuilder::with_arguments`]). A text of
+    /// [`Query::on_postgres`] would be lost, which a debug build refuses.
     #[must_use]
     pub fn into_parts(self) -> (SqlStr, Binds<'q>) {
+        debug_assert!(self.on_postgres.is_none(), "{:?}", self.on_postgres);
         (self.sql, self.binds)
     }
 
@@ -762,6 +782,12 @@ impl<'q> Query<'q> {
 }
 
 impl<'q, T> QueryAs<'q, T> {
+    /// As [`Query::on_postgres`].
+    pub fn on_postgres(mut self, sql: &'static str) -> Self {
+        self.inner.on_postgres = Some(sql);
+        self
+    }
+
     /// Binds the next value.
     pub fn bind(mut self, value: impl Bind<'q>) -> Self {
         self.inner = self.inner.bind(value);
@@ -810,6 +836,12 @@ where
 }
 
 impl<'q, T> QueryScalar<'q, T> {
+    /// As [`Query::on_postgres`].
+    pub fn on_postgres(mut self, sql: &'static str) -> Self {
+        self.inner.inner.on_postgres = Some(sql);
+        self
+    }
+
     /// Binds the next value.
     pub fn bind(mut self, value: impl Bind<'q>) -> Self {
         self.inner = self.inner.bind(value);
