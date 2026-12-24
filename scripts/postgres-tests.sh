@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ferrofin-db's tests that need a PostgreSQL server, on the one FERROFIN_TEST_DATABASE_URL names. A test
 # that needs one lives in a test binary named `postgres*` or in a module named `postgres`: no other is run
-# here. Set the variable for these alone, since it moves every test that opens `test_db()` to PostgreSQL.
+# here. Set the variable for these alone, since it moves every test that opens `test_db()` or `file_db()` to
+# PostgreSQL.
 #
 #   FERROFIN_TEST_DATABASE_URL=postgres://... postgres-tests.sh [cargo nextest run options]
 #

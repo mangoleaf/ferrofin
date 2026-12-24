@@ -25,7 +25,7 @@
 //!
 //! A fifth makes the tests of the other crates open their database through
 //! `ferrofin_db::test_support`, so that they run on PostgreSQL too; those of
-//! [`OPENS_SQLITE`] open SQLite.
+//! [`OPENS_SQLITE`] open SQLite. It counts `sqlite_test_db` in every crate.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -583,6 +583,11 @@ fn sqlite_handles_stay_in_ferrofin_db() {
     );
 }
 
+/// `test_support::sqlite_test_db`, for a test that compares the two databases.
+/// Counted in `ferrofin-db` too, and in two parts here, so that this file has no
+/// use of it.
+const SQLITE_TEST_DB: &str = concat!("sqlite_test_db", "(");
+
 /// What opens SQLite, whatever `FERROFIN_TEST_DATABASE_URL` says: ferrofin-db's
 /// calls, and the server, which opens the database of its configuration.
 /// `test_support`'s `open_sqlite_file` and `create_sqlite_file` are not counted:
@@ -595,12 +600,21 @@ const SQLITE_OPENS: &[&str] = &[
     "open_database(",
     "ferrofin_server::run",
     "CARGO_BIN_EXE_ferrofin-server",
+    SQLITE_TEST_DB,
 ];
 
-/// The reason of a test that runs the server's own code from its start.
-const THE_SERVER: &str = "starts a server, on SQLite until gl-641 starts one on PostgreSQL";
+/// The reason of a test whose server opens the database `on_test_database`
+/// (`tests/support/boot.rs`) gives it: PostgreSQL's when the suite runs there.
+const THE_SERVER: &str = "starts a server on the test's database";
 
-/// How many times each file outside `ferrofin-db` opens SQLite itself, and why.
+/// The reason of a test that needs SQLite beside PostgreSQL.
+const COMPARES: &str = "compares the two databases";
+
+/// The reason of a test that runs the server's binary, by hand only.
+const THE_BINARY: &str = "`#[ignore]`d, and starts the server's binary on SQLite";
+
+/// How many times each file outside `ferrofin-db` opens SQLite itself, or a
+/// file of `ferrofin-db` calls `sqlite_test_db`, and why.
 const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "apps/ferrofin-server/src/bootstrap.rs",
@@ -632,12 +646,12 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "apps/ferrofin-server/tests/image_limits_cgroup.rs",
         1,
-        THE_SERVER,
+        THE_BINARY,
     ),
     (
         "apps/ferrofin-server/tests/no_repeat_extraction_ffmpeg.rs",
         1,
-        THE_SERVER,
+        THE_BINARY,
     ),
     (
         "apps/ferrofin-server/tests/playlist_xml.rs",
@@ -649,7 +663,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         1,
         "matches the text of the statements SQLite runs",
     ),
-    ("apps/ferrofin-server/tests/restart.rs", 3, THE_SERVER),
+    (
+        "apps/ferrofin-server/tests/restart.rs",
+        2,
+        "refuses to start: a clashing layout, and a missing SQLite file",
+    ),
     (
         "apps/ferrofin-server/tests/scan_bench.rs",
         1,
@@ -673,9 +691,9 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "apps/ferrofin-server/tests/subtitle_streams_ffmpeg.rs",
         1,
-        THE_SERVER,
+        THE_BINARY,
     ),
-    ("apps/ferrofin-server/tests/support/boot.rs", 1, THE_SERVER),
+    ("apps/ferrofin-server/tests/support/boot.rs", 2, THE_SERVER),
     (
         "crates/ferrofin-core/src/adoption_repairs.rs",
         2,
@@ -752,6 +770,13 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads PRAGMA foreign_key_check",
     ),
     (
+        "crates/ferrofin-db/src/test_support.rs",
+        2,
+        "`sqlite_test_db`, and `test_db` when no server is named",
+    ),
+    ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
+    ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
+    (
         "crates/ferrofin-livetv/src/manager/tests/channel_list.rs",
         2,
         "reads EXPLAIN QUERY PLAN",
@@ -763,14 +788,13 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
 ];
 
-/// The line of each place where `source` opens SQLite itself. A comment line is
-/// not read.
-fn sqlite_opens(source: &str) -> Vec<usize> {
+/// The line of each of `calls` in `source`. A comment line is not read.
+fn lines_calling(calls: &[&str], source: &str) -> Vec<usize> {
     (1..)
         .zip(source.lines())
         .filter(|(_, line)| !line.trim_start().starts_with("//"))
         .flat_map(|(number, line)| {
-            let calls = SQLITE_OPENS.iter();
+            let calls = calls.iter();
             calls.flat_map(move |call| line.matches(call).map(move |_| number))
         })
         .collect()
@@ -793,9 +817,11 @@ fn tests_open_their_database_through_the_helper() {
         ("let db = file_db(&config.database_path()).await;", 0),
         ("// `Database::connect_in_memory()` shares one pool", 0),
     ] {
-        assert_eq!(sqlite_opens(source).len(), opens, "{source}");
+        let found = lines_calling(SQLITE_OPENS, source);
+        assert_eq!(found.len(), opens, "{source}");
     }
-    assert_eq!(sqlite_opens("fn a() {\n    open_database(&config)\n}"), [2]);
+    let source = format!("fn a() {{\n    {SQLITE_TEST_DB}).await\n}}");
+    assert_eq!(lines_calling(SQLITE_OPENS, &source), [2]);
 
     let (root, files) = rust_files_of_crates("");
     // A listed file that is gone still has to leave the list.
@@ -805,8 +831,15 @@ fn tests_open_their_database_through_the_helper() {
         .collect();
     for path in files {
         let rel = path.trim_prefix(&root).to_string_lossy().replace('\\', "/");
-        let opens = sqlite_opens(&std::fs::read_to_string(&path).unwrap_or_default());
-        if !opens.is_empty() && !rel.starts_with("crates/ferrofin-db/") {
+        // The other tests of `ferrofin-db` that open SQLite are about it.
+        let calls: &[&str] = if rel.starts_with("crates/ferrofin-db/") {
+            &[SQLITE_TEST_DB]
+        } else {
+            SQLITE_OPENS
+        };
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        let opens = lines_calling(calls, &source);
+        if !opens.is_empty() {
             found.insert(rel, opens);
         }
     }
@@ -831,11 +864,13 @@ fn tests_open_their_database_through_the_helper() {
          - `file_db(path).await` for a file, such as a server's \
          (`file_db(&config.database_path())`) or one the test opens twice;\n\
          - `spawn_server` (apps/ferrofin-server/tests/support/boot.rs) for a \
-         running server.\n\
+         running server; there too, `on_test_database` for its configuration and \
+         `run_reloading` for one that loads it again.\n\
          A test that opens SQLite itself stays on it when the suite runs on \
          PostgreSQL, and passes without having tested anything. What counts is \
          SQLITE_OPENS in crates/ferrofin-db/tests/sql_boundary.rs. A test of \
-         SQLite itself (EXPLAIN QUERY PLAN, PRAGMA, the file) goes on the list \
+         SQLite itself (EXPLAIN QUERY PLAN, PRAGMA, the file), or one that \
+         compares it with PostgreSQL (`sqlite_test_db`), goes on the list \
          below it, OPENS_SQLITE, with its number of opens and the reason. Fewer \
          than listed: lower or remove the entry in this same commit.",
         violations.join("\n  ")

@@ -35,6 +35,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+#[path = "support/boot.rs"]
+mod boot;
+
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "cleanup-admin-pw";
 
@@ -416,7 +419,7 @@ async fn boot_repairs_delete_the_folders_of_the_rows_they_delete() {
     for d in ["config", "data", "cache"] {
         std::fs::create_dir_all(root.join(d)).expect("dir");
     }
-    let config = Config::test_stub(root);
+    let config = boot::on_test_database(Config::test_stub(root)).await;
     let (extra, live, keeper, dup) = (
         Uuid::new_v4(),
         Uuid::new_v4(),
