@@ -48,6 +48,12 @@ pub const ITEMS_CHANGED: &str = "ItemsChanged";
 /// `{"Id": "<plugin id>"}`; never forwarded to clients.
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "PluginConfigurationChanged";
 
+/// The event a cancelled package install publishes
+/// (`PluginInstallationCancelledEventArgs`), its payload the
+/// `InstallationInfo`; administrators' sessions get it as
+/// `PackageInstallationCancelled`.
+pub const PLUGIN_INSTALLATION_CANCELLED: &str = "PluginInstallationCancelled";
+
 /// The future a consumer returns, awaited in registration order by the
 /// event manager's `publish`.
 pub type EventFuture =

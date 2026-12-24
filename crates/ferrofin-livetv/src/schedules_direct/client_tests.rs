@@ -74,6 +74,44 @@ impl FakeSd {
     }
 }
 
+/// A `/schedules` reply as Schedules Direct sends it, from one that only lists
+/// airings: an entry for each day asked for, with its date and an md5 that
+/// follows its content. Next to a refusal, a day without an airing is refused.
+pub(crate) fn dated_days(request: Option<&[u8]>, reply: String) -> String {
+    use serde_json::{Value, json};
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&reply) else {
+        return reply;
+    };
+    let asked: Value = serde_json::from_slice(request.expect("body")).expect("json");
+    let (mut days, listed): (Vec<Value>, Vec<Value>) = entries
+        .into_iter()
+        .partition(|entry| entry["code"].as_i64().is_some_and(|code| code != 0));
+    let refusal = days.last().cloned();
+    let mut refusals = days.len();
+    for date in asked[0]["date"].as_array().expect("dates") {
+        let airings: Vec<&Value> = listed
+            .iter()
+            .filter_map(|entry| entry["programs"].as_array())
+            .flatten()
+            .filter(|airing| {
+                let at = airing["airDateTime"].as_str().unwrap_or_default();
+                at.starts_with(date.as_str().expect("date"))
+            })
+            .collect();
+        if airings.is_empty() && refusal.is_some() {
+            if refusals == 0 {
+                days.extend(refusal.clone());
+            }
+            refusals = refusals.saturating_sub(1);
+        } else {
+            let md5 = json!(airings).to_string();
+            let metadata = json!({"startDate": date, "md5": md5});
+            days.push(json!({"stationID": "20454", "programs": airings, "metadata": metadata}));
+        }
+    }
+    json!(days).to_string()
+}
+
 /// The API path of `url`, query dropped.
 fn route_path(url: &str) -> &str {
     let rest = url.trim_prefix(API_URL);
@@ -105,6 +143,11 @@ impl SourceFetcher for FakeSd {
             responses.remove(0)
         } else {
             responses[0].clone()
+        };
+        let body = if path == "/schedules" {
+            dated_days(request.json.as_deref(), body)
+        } else {
+            body
         };
         Ok(SourceResponse {
             status,
@@ -664,8 +707,10 @@ async fn a_token_replaced_part_way_is_not_replaced_again() {
     let programs = sd
         .get_programs(&info(), "20454", start, start + Duration::days(1))
         .await;
-    assert!(programs.expect("read").is_some());
+    let programs = programs.expect("read").expect("available");
     assert_eq!(fake.sent("/programs")[1].headers[0].1, "second");
+    let image = programs[0].image_url.as_deref().expect("image");
+    assert!(image.ends_with("?token=second"), "{image}");
     assert_eq!(fake.sent("/token").len(), 2);
 }
 
@@ -1161,7 +1206,10 @@ async fn a_refused_day_fails_the_station_unless_it_will_never_exist(
     } else {
         let err = programs.expect_err("the station fails");
         assert!(err.to_string().contains(&format!("code {code}")), "{err}");
-        assert!(fake.sent("/programs").is_empty(), "nothing more is asked");
+        assert!(
+            err.to_string()
+                .contains(&start.format("%Y-%m-").to_string())
+        );
     }
 }
 

@@ -30,8 +30,7 @@
 //! - `GET /Repositories`, `POST /Repositories` — package-repository list (POST admin)
 //! - `GET /Packages`, `GET /Packages/{name}` — the aggregated repository catalog
 //! - `POST /Packages/Installed/{name}` — install from a repository (admin)
-//! - `DELETE /Packages/Installing/{packageId}` — cancel an install (admin;
-//!   none tracked — installs are synchronous)
+//! - `DELETE /Packages/Installing/{packageId}` — cancel a running install (admin)
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest as _, Path, Request, State};
@@ -784,27 +783,32 @@ async fn install_package(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
     let assembly_guid = parse_assembly_guid(query.assembly_guid.as_deref())?;
-    state
-        .plugins
-        .install_package(
-            &name,
-            assembly_guid,
-            query.version.as_deref().filter(|v| !v.is_empty()),
-            query.repository_url.as_deref().filter(|r| !r.is_empty()),
-        )
-        .await?;
+    // Only a cancel stops the install, not a client that hangs up: upstream
+    // passes `InstallPackage` no request token.
+    crate::handlers::run_detached(async move {
+        state
+            .plugins
+            .install_package(
+                &name,
+                assembly_guid,
+                query.version.as_deref().filter(|v| !v.is_empty()),
+                query.repository_url.as_deref().filter(|r| !r.is_empty()),
+            )
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /Packages/Installing/{packageId}` — cancel a running install.
 ///
-/// Installs are not tracked as cancellable, so this answers `404` for every
-/// id.
+/// Answers `204` whether or not one runs. The install it cancels stages
+/// nothing, and its `POST /Packages/Installed/{name}` answers `500`.
 #[utoipa::path(
     delete,
     path = "/Packages/Installing/{packageId}",
     params(("packageId" = String, Path, description = "Package id")),
-    responses((status = 404, description = "No such active installation")),
+    responses((status = 204, description = "Installation cancelled")),
     tag = "ferrofin"
 )]
 async fn cancel_package_installation(
@@ -813,10 +817,8 @@ async fn cancel_package_installation(
     Path(DotnetGuid(package_id)): Path<DotnetGuid>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
-    // TODO(gl-844): track an install while its `POST /Packages/Installed/{name}`
-    // runs, cancel it here and answer `204`, as upstream's `CancelInstallation`
-    // does.
-    Err(ApiError::NotFound(format!("installation {package_id}")))
+    state.plugins.cancel_installation(package_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Credential-bearing request headers a guest must never see (the WIT

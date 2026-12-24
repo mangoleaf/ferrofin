@@ -161,7 +161,8 @@ impl ApiError {
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Problem(p) => p.status(),
             // `Db`/`Backend` (and any future non-exhaustive variant) are internal
-            // failures the client cannot act on.
+            // failures the client cannot act on; upstream's exception
+            // middleware has no other status for `Cancelled`.
             Self::Service(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -215,7 +216,10 @@ impl ApiError {
             // Load shedding, not a failure. Its volume follows the request
             // rate (an anonymous flood), so it is debug, not error.
             tracing::debug!(error = %self, "request shed");
-        } else if status.is_server_error() {
+        } else if status.is_server_error()
+            // Nothing failed: the service that stopped it has logged the cancel.
+            && !matches!(self, Self::Service(ServiceError::Cancelled(_)))
+        {
             tracing::error!(error = %self, "handler failed");
         }
         if let Self::Service(ServiceError::Busy {
